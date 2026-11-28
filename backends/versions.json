@@ -101,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218",
+    "patched_tree": "73e12ed13d9a4db3be3411ee7db82c7a2ddbbfef",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -255,6 +255,16 @@
           "ninfer-generated-history-multimodal"
         ],
         "after_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218"
+      },
+      {
+        "id": "ninfer-responses-tool-preview",
+        "path": "backends/patches/ninfer-responses-tool-preview.patch",
+        "sha256": "c34297a4338f90fa74d890b09a04a5abd9be97609f76cd43f1e08157a80b19be",
+        "requires": [
+          "ninfer-startup-stats"
+        ],
+        "after_tree": "73e12ed13d9a4db3be3411ee7db82c7a2ddbbfef",
+        "source": "Responses provisional ordinary tool arguments; committed event transport adapted from Neroued/ninfer@bc70d7c872df188183265d2016ac23244a6911ec"
       }
     ]
   },
