@@ -25,7 +25,7 @@ CONSOLE_PATHS = {
     'tests/test_windows_worker_args.py', 'scripts/windows/start-backend.ps1',
     'START-HERE-CN.sh', 'START-HERE-EN.sh', 'START-HERE-CN.bat', 'START-HERE-EN.bat',
     'scripts/local-console.py', 'scripts/launcher-cli.py', 'scripts/launcher-capabilities.json',
-    'scripts/console_chat.py', 'scripts/console_radiance.py', 'scripts/console_state.py', 'scripts/console_hardware.py', 'scripts/model_health.py',
+    'scripts/console_chat.py', 'scripts/console_memory.py', 'scripts/console_radiance.py', 'scripts/console_state.py', 'scripts/console_hardware.py', 'scripts/model_health.py',
     'scripts/requirements-console.txt', 'scripts/speculative-capabilities.json',
     'scripts/linux/start-ui.sh', 'scripts/linux/package-console.py',
     'scripts/windows/start-ui.ps1', 'scripts/windows/package-console.ps1',

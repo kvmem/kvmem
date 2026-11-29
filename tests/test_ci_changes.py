@@ -202,8 +202,10 @@ class DocumentationChangesTest(unittest.TestCase):
             self.assertTrue(full)
             self.assertTrue(changes.requires_native(paths))
             self.assertFalse(cuda)
+            self.assertFalse(changes.requires_native(['scripts/console_memory.py']))
             self.assertFalse(changes.classify('push', {'before': before, 'after': after}, root)[1])
             self.assertFalse(changes.requires_cuda(paths + ['docs/guide.md', 'tests/test_ci_changes.py',
+                                                         'scripts/console_memory.py',
                                                          'tests/test_ninfer_dflash_conditioning.py',
                                                          'tests/query-pressure-regression.py'],
                                                   before, after, root))

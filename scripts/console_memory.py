@@ -104,15 +104,25 @@ def validate_budget_plan(output, parameters, token_settings):
         if any(type(report[k]) is not int or not 0 <= report[k] < 2**63 for k in numeric):
             raise ValueError('invalid numeric field')
         effective = token_settings['effective']
-        minimum = max(128, max(1, effective['SinkTokens']//64)*64 + effective['RecentTokens']//64*64,
-                      256-effective['Reserve'])
         maximum = (effective['Context']-effective['Reserve'])//64*64
+        strategy = parameters.get('RecallStrategy', 'legacy')
+        minimum = report['minimum_budget']
+        if strategy == 'layerwise':
+            sink, recent = effective['SinkTokens'], effective['RecentTokens']
+            fixed_minimum = max(64, 256-effective['Reserve'], (sink or 0) + (recent or 0))
+            if (minimum % 64 or not fixed_minimum <= minimum <= maximum
+                    or (sink is not None and recent is not None and minimum != fixed_minimum)):
+                raise ValueError('invalid layerwise minimum')
+        elif minimum != max(128, max(1, effective['SinkTokens']//64)*64 + effective['RecentTokens']//64*64,
+                            256-effective['Reserve']):
+            raise ValueError('invalid legacy minimum')
         if (report['version'] != 1 or type(report['available']) is not bool
+                or report.get('recall_strategy', 'legacy') != strategy
                 or any(report[k] != effective[v] for k,v in
                        (('reserve','Reserve'),('prefill','Prefill'),('context','Context')))
                 or report['concurrency'] != parameters.get('Concurrency',1)
                 or report['kv_storage'] != KV_STORAGE.get(parameters.get('KvType','int8'))
-                or report['minimum_budget'] != minimum or report['maximum_budget'] != maximum
+                or report['maximum_budget'] != maximum
                 or report['safety_bytes'] != max(128*MIB, report['available_bytes']//20)):
             raise ValueError('different planning settings')
         if report['available']:

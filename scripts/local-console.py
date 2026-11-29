@@ -936,15 +936,22 @@ class Controller:
             raise ValueError('自动调整暂支持 Windows 控制台 / Automatic budget adjustment currently requires Windows')
         clean = normalize(data, self.backends, path_root=self.backend_root)
         p = clean['parameters']
-        if p.get('RecallStrategy', 'legacy') == 'layerwise':
-            raise ValueError('分层召回尚无独立自动预算报告；请保留所选 KV 格式并手动设置预算 / Layerwise auto budget is not qualified; set its budget explicitly')
+        layerwise = p.get('RecallStrategy', 'legacy') == 'layerwise'
         if p['Backend'] != 'ninfer' or not p.get('Gpu') or ',' in p['Gpu'] or p.get('TensorParallel'):
             raise ValueError('自动调整暂支持 NInfer 单卡，请选择一张显卡 / Auto budget requires single-GPU NInfer')
         # Budget is the output of this operation, not an input constraint. Use a
         # legal seed so an oversized or zero current value cannot block planning.
-        p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
-                              + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
-                          max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
+        reserve = p.get('Reserve', DEFAULTS['Reserve']) // 64 * 64
+        if layerwise:
+            # The seed passes launch validation. Native keep bands set the lower bound,
+            # and the worker sizes any temporary graph probe from a fitting quote.
+            p['Budget'] = (p.get('Context', DEFAULTS['Context']) - reserve) // 64 * 64
+            if p['Budget'] < max(64, 256-reserve):
+                raise ValueError('Context 无法容纳 Gen 与最低 Budget / Context cannot fit Gen and minimum Budget')
+        else:
+            p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
+                                  + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
+                              max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
         with self.lock:
             if self.budget_busy or (self.process and self.process.poll() is None):
                 raise ValueError('请等待测算完成或停止运行中的服务 / Wait for planning or stop the running service')
@@ -959,6 +966,8 @@ class Controller:
             plan = self.plan(clean)
             if plan['worker'].get('budget_planning_version') != 1:
                 raise ValueError('后端尚不支持自动调整 budget，请更新后端 / Update worker to support automatic budget planning')
+            if layerwise and (strategy_profile(plan['worker'], 'layerwise') or {}).get('budget_planning_version') != 1:
+                raise ValueError('请更新后端以支持分层召回自动预算 / Update worker to support layerwise automatic budget planning')
             result = validate_budget_plan(self._run_budget_plan(plan), p, plan['token_settings'])
             if self.budget_cancelled:
                 raise ValueError('Budget 测算已取消 / Budget planning cancelled')
