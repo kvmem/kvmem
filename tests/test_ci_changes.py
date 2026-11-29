@@ -270,6 +270,37 @@ class DocumentationChangesTest(unittest.TestCase):
                 self.assertTrue(cuda)
                 self.assertFalse(changes.requires_llama_server(all_paths, cuda))
 
+    def test_nariq_mtp_patch_alone_uses_the_focused_model_objects(self):
+        from unittest.mock import patch
+
+        manifest = 'backends/versions.json'
+        paths = [manifest, changes.NARIQ_MTP_PATCH]
+        existing = {'path': 'mtp.patch', 'after_tree': 'original'}
+        shared = {'path': changes.NARIQ_MTP_PATCH, 'after_tree': 'candidate'}
+        old = {'llamacpp': {'base_commit': 'base', 'patched_tree': 'original', 'patches': [existing]},
+               'polystrata': {'base_commit': 'polystrata'}}
+        new = {**old, 'llamacpp': {**old['llamacpp'], 'patched_tree': 'candidate', 'patches': [existing, shared]}}
+        source = (b'diff --git a/src/llama-model.cpp b/src/llama-model.cpp\n'
+                  b'diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp\n')
+        inputs = {'old:' + manifest: json.dumps(old).encode(),
+                  'new:' + manifest: json.dumps(new).encode(),
+                  'new:' + changes.NARIQ_MTP_PATCH: source}
+
+        with patch.object(changes, 'git', side_effect=lambda _op, ref, **_: inputs[ref]):
+            self.assertTrue(changes.requires_native(paths))
+            self.assertFalse(changes.requires_cuda(paths, 'old', 'new'))
+            self.assertTrue(changes.requires_cuda(paths + ['backends/llamacpp'], 'old', 'new'))
+            inputs['new:' + changes.NARIQ_MTP_PATCH] += b'diff --git a/ggml/kernels.cu b/ggml/kernels.cu\n'
+            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+            inputs['new:' + changes.NARIQ_MTP_PATCH] = source
+            changed_backend = {**new, 'polystrata': {'base_commit': 'updated'}}
+            inputs['new:' + manifest] = json.dumps(changed_backend).encode()
+            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+            replaced_patch = {**new, 'llamacpp': {**new['llamacpp'],
+                              'patches': [{**existing, 'path': 'replaced.patch'}, shared]}}
+            inputs['new:' + manifest] = json.dumps(replaced_patch).encode()
+            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+
     def test_launchers_do_not_recompile_unchanged_cuda(self):
         paths = ['scripts/windows/start-ninfer.ps1', 'scripts/windows/test-backend-launcher.ps1', 'README.md']
         self.assertTrue(changes.requires_ci(paths))
