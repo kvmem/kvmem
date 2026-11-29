@@ -1,0 +1,37 @@
+diff --git a/src/models/qwen3_5/program/program_impl.h b/src/models/qwen3_5/program/program_impl.h
+index 3cb5573f0cf28a599eb516cb3f0c0db4867bf713..b073727b5bd464c15573009bfdad1b93617af228 100644
+--- a/src/models/qwen3_5/program/program_impl.h
++++ b/src/models/qwen3_5/program/program_impl.h
+@@ -765,7 +765,7 @@ struct KvmemWindowState {
+     std::uint32_t query_probe_swaps = 0;
+     std::vector<std::uint32_t> query_selected;
+     std::vector<std::uint32_t> query_required;
+-    std::uint32_t pending_window_begin = 0, pending_window_end = 0;
++    std::uint32_t pending_window_begin = 0;
+     std::uint64_t pending_io_epoch = 0;
+     std::unique_ptr<KvmemAppendPreparation> pending_append;
+     std::unique_ptr<NativeLayerwiseRequest> layerwise_request;
+diff --git a/src/models/qwen3_5/program/storage/kvmem_window.cpp b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+index 52ccc9768da12523d4adbf7111f28c4903c5bff1..08893c97f8767e2e451dab1bf800d3df62cd5d27 100644
+--- a/src/models/qwen3_5/program/storage/kvmem_window.cpp
++++ b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+@@ -2163,8 +2163,9 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
+     }
+     auto& pending = sequence.window.pending_window;
+     if (pending) {
+-        if (sequence.window.pending_window_begin != begin ||
+-            (end > sequence.window.pending_window_end && sequence.window.pending_window_end != begin))
++        // The backend owns the original append bound. Resume the same prefix
++        // before preparing the append chosen by this scheduling step.
++        if (sequence.window.pending_window_begin != begin)
+             throw std::logic_error("KVMem pending window no longer matches its request boundary");
+         for (;;) {
+             const auto epoch = memory_io->completion_epoch();
+@@ -2272,7 +2273,6 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
+             auto session = std::make_unique<kvmem::MemorySession>(backend);
+             session->prepare(backend->stamp(), selected, mandatory, budget);
+             sequence.window.pending_window_begin = begin;
+-            sequence.window.pending_window_end = end;
+             pending = std::move(session);
+             return prepare_window(sequence, begin, end, false, allow_pending, reason);
+         }
