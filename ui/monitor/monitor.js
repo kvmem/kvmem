@@ -78,19 +78,20 @@
       : t("预填充 {0}s · 首 token {1}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2),
         fmt(number(row?.ttft_ms) ? row.ttft_ms / 1000 : null, 2));
   }
-  // NInfer's operational log reports engine throughput for the preceding interval.
-  // The request's decode_tps is cumulative and must remain the request mean.
-  function intervalRate(fields, phase) {
+  // NInfer reports the engine's token counts and rates for the preceding interval.
+  const throughputTrendMs = 60000;
+  function intervalPhase(fields, phase) {
     const field = fields.find((value) => value.startsWith(`${phase} `));
-    if (field === undefined) return 0; // The worker omits phases with no tokens.
-    const match = field.match(/^\w+ ([\d.]+)([kMGT]?) tok\/s \([\d,]+ tok\)$/);
+    if (field === undefined) return {rate:0, tokens:0}; // The worker omits phases with no tokens.
+    const match = field.match(/^\w+ ([\d.]+)([kMGT]?) tok\/s \(([\d,]+) tok\)$/);
     if (!match) return null;
     const rate = Number(match[1]) * 1000 ** ['', 'k', 'M', 'G', 'T'].indexOf(match[2]);
-    return Number.isFinite(rate) ? rate : null;
+    const tokens = Number(match[3].replaceAll(',', ''));
+    return Number.isFinite(rate) && Number.isFinite(tokens) ? {rate, tokens} : null;
   }
   function parseNinferThroughput(log) {
-    if (!log?.running || log.backend !== 'ninfer' || typeof log.text !== 'string') return null;
-    let sample = null;
+    const samples = [];
+    if (!log?.running || log.backend !== 'ninfer' || typeof log.text !== 'string') return samples;
     const lines = log.text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trimEnd().split(/\r?\n/);
     // Native timestamps are in the worker's wall time. Use the last complete
     // line and the controller's epoch file timestamp to recover its UTC offset.
@@ -109,22 +110,45 @@
       const fields = match[4].split(' | ');
       if (!fields.some((field) => /^running \d+/.test(field))) continue;
       if (at >= log.started_at && Number.isFinite(seconds) && seconds > 0) {
-        const prefillRate = intervalRate(fields, 'prefill');
-        const rate = intervalRate(fields, 'decode');
-        sample = prefillRate === null && rate === null ? null : {at, seconds, rate, prefillRate};
+        const prefill = intervalPhase(fields, 'prefill');
+        const decode = intervalPhase(fields, 'decode');
+        samples.push({at, seconds, prefill, decode});
       }
     }
-    return sample;
+    return samples;
   }
   function freshNinferThroughput(snapshot, sample) {
-    if (!sample) return null;
+    if (!sample?.prefill && !sample?.decode) return null;
     const age = snapshot.sampled_at_ms - sample.at;
     return age >= -1000 && age <= sample.seconds * 2000 + 2000 ? sample : null;
   }
-  function ninferLiveSpeed(row, active, sample) {
-    if (!active || !sample) return null;
-    if (row.status === 'processing') return sample.rate;
-    return row.status === 'generating' && sample.at >= row.started_at_ms ? sample.rate : null;
+  function throughputPaths(samples, phase, end, latest) {
+    const start = end - throughputTrendMs;
+    const points = samples.filter(sample => sample.at > start && sample.at <= end && sample[phase]);
+    const scale = Math.max(1, ...points.map(sample => sample[phase].rate)) * 1.1;
+    const x = time => (2 + 236 * (time - start) / throughputTrendMs).toFixed(1);
+    const segments = [];
+    let previousEnd = -Infinity, marker = "";
+    for (const sample of points) {
+      const from = Math.max(start, sample.at - sample.seconds * 1000);
+      const y = (43 - 36 * sample[phase].rate / scale).toFixed(1);
+      // A small tolerance accounts for the interval duration being rounded in the log.
+      if (Math.abs(from - previousEnd) > 250) {
+        const left = x(from);
+        segments.push({left, path:`M${left},${y}`});
+      } else {
+        segments.at(-1).path += `V${y}`;
+      }
+      const right = x(sample.at);
+      segments.at(-1).path += `H${right}`;
+      previousEnd = sample.at;
+      if (sample === latest) marker = `M${right},${y}h0.01`;
+    }
+    return {
+      line: segments.map(({path}) => path).join(" "),
+      area: segments.map(({left, path}) => `${path}V43H${left}Z`).join(" "),
+      marker,
+    };
   }
   let throughputLog = null;
   function requestLiveSpeed(snapshot, row, active) {
@@ -972,32 +996,44 @@
         String(Math.min(100, ratio(r.generated_tokens, r.limit))),
       );
     else meter.removeAttribute("aria-valuenow");
-    const nativeThroughput = freshNinferThroughput(state, throughputLog?.sample);
     const engineThroughput = $("[data-engine-throughput]");
     if (engineThroughput) {
       engineThroughput.hidden = state.backend !== "ninfer";
+      const samples = throughputLog?.samples || [];
+      const nativeThroughput = freshNinferThroughput(state, samples.at(-1));
+      const end = Math.max(state.sampled_at_ms, nativeThroughput?.at ?? 0);
       text("engine-throughput-window", nativeThroughput
-        ? t("{0}s 统计窗口", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 1))
-        : t(state.active.length ? "未采集" : "空闲"));
-      text("engine-prefill-speed", fmt(nativeThroughput?.prefillRate, 1));
-      text("engine-decode-speed", fmt(nativeThroughput?.rate, 1));
+        ? t("最近 {0} 秒", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 1))
+        : t("未采集"));
+      text("engine-throughput-trend", t("近 {0} 秒趋势", fmt(throughputTrendMs / 1000)));
+      for (const [phase, counted, idle] of [
+        ["prefill", "新处理 {0} tokens", "本窗口无预填充"],
+        ["decode", "生成 {0} tokens", "本窗口无生成"],
+      ]) {
+        const metrics = nativeThroughput?.[phase];
+        text(`engine-${phase}-speed`, fmt(metrics?.rate, 1));
+        text(`engine-${phase}-summary`, metrics ? (metrics.tokens ? t(counted, fmt(metrics.tokens)) : t(idle)) : "");
+        const tile = engineThroughput.querySelector(`[data-engine-phase="${phase}"]`);
+        if (!tile) continue;
+        tile.toggleAttribute("data-active", Boolean(metrics?.tokens));
+        const waveform = tile.querySelector(".s-throughput-wave");
+        if (!waveform) continue;
+        const paths = throughputPaths(samples, phase, end, nativeThroughput);
+        for (const path of waveform.querySelectorAll("[data-wave-path]")) {
+          path.setAttribute("d", paths[path.dataset.wavePath]);
+        }
+      }
     }
     const requestSpeed = requestLiveSpeed(state, r, liveRequest);
-    const engineDecode = state.backend === "ninfer" ? ninferLiveSpeed(r, liveRequest, nativeThroughput) : null;
-    const realtimeSpeed = state.backend === "ninfer"
-      ? requestSpeed ?? engineDecode
-      : ["llamacpp","radiance"].includes(state.backend) ? requestLiveSpeed(state, r, liveRequest)
+    const realtimeSpeed = ["ninfer","llamacpp","radiance"].includes(state.backend) ? requestSpeed
       : liveRequest && state.backend === "polystrata" ? r?.decode_tps : null;
     text("decode", fmt(realtimeSpeed, 1));
-    text("decode-label", state.backend === "ninfer" && requestSpeed !== null
-      ? t("实时 · {0}s", fmt(r.decode_tps_window_ms / 1000, 0))
-      : engineDecode !== null
-      ? t("引擎生成 · {0}s", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 0))
-      : ["llamacpp","radiance"].includes(state.backend) && number(r?.decode_tps_window_ms)
-        ? t("实时 · {0}s", fmt(r.decode_tps_window_ms / 1000, 1)) : t("实时速度"));
-    $("[data-live-speed]").title = engineDecode !== null && requestSpeed === null
-      ? t("引擎区间吞吐，包含同期所有请求；本轮平均仅统计所选请求。") : "";
-    $("[data-live-speed]").hidden = !liveRequest;
+    const requestWindow = r?.decode_tps_window_ms;
+    const hasRequestWindow = state.backend === "ninfer" ? requestSpeed !== null
+      : ["llamacpp","radiance"].includes(state.backend) && number(requestWindow);
+    text("decode-label", hasRequestWindow
+      ? t("实时 · {0}s", fmt(requestWindow / 1000, state.backend === "ninfer" ? 0 : 1)) : t("实时速度"));
+    $("[data-live-speed]").hidden = !liveRequest || (state.backend === "ninfer" && requestSpeed === null);
     text("decode-mean", fmt(meanSpeed(r), 1));
     const prefill = prefillMetrics(state, r, liveRequest);
     text("prefill", fmt(prefill.rate, 0));
@@ -1189,10 +1225,10 @@
       // Read complete native log lines from this worker's current log session.
       const previous = throughputLog;
       pending.push(load("../api/launcher/logs?revision=" + encodeURIComponent(previous?.revision || ""), log => {
-        const sample = log?.running && log.backend === "ninfer"
-          ? log.text === null && log.session === previous?.session ? previous?.sample : parseNinferThroughput(log)
-          : null;
-        throughputLog = log ? {session: log.session, revision: log.revision, sample} : null;
+        const unchanged = previous && log?.running && log.backend === "ninfer" &&
+          log.text === null && log.session === previous.session;
+        const samples = unchanged ? previous.samples : parseNinferThroughput(log);
+        throughputLog = log ? {session: log.session, revision: log.revision, samples} : null;
       }, () => null));
     }
     void Promise.allSettled(pending).finally(() => {
@@ -1262,7 +1298,7 @@
       lastError = error;
       renderConnection();
       renderRuntimeConfiguration();
-      $$(".s-state,.s-metrics,.s-cpu,.s-gpus,.s-bottom,.s-cache")
+      $$(".s-state,.s-engine-throughput,.s-metrics,.s-cpu,.s-gpus,.s-bottom,.s-cache")
         .filter((e) => e.closest('[data-view="monitor"]'))
         .forEach((e) => (e.dataset.stale = "true"));
       previousDisk = null;

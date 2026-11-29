@@ -21,18 +21,51 @@
 <div class="s-state-row"><span data-value="request-scope">暂无请求</span><span class="s-muted" data-value="output">等待服务数据</span></div>
 <div class="s-track" role="meter" aria-label="输出 token 预算使用，非完成百分比" aria-valuemin="0" aria-valuemax="100"><div class="s-bar" data-bar="output" style="width:0"></div></div>
 </section>
-<section class="s-metrics" aria-label="所选请求统计">
+<section class="s-card s-engine-throughput" aria-labelledby="engine-throughput-title" data-engine-throughput hidden>
+  <div class="s-card-head">
+    <div><h2 id="engine-throughput-title" class="s-title">引擎总吞吐</h2><p class="s-sub">本实例所有请求合计</p></div>
+    <div class="s-throughput-meta">
+      <span class="s-badge" data-value="engine-throughput-window">未采集</span>
+      <span class="s-sub" data-value="engine-throughput-trend"></span>
+    </div>
+  </div>
+  <div class="s-throughput-grid">
+    <div class="s-throughput-phase" data-engine-phase="prefill">
+      <h3>输入处理 · 预填充</h3>
+      <div class="s-throughput-reading">
+        <div class="s-throughput-number"><strong data-value="engine-prefill-speed">—</strong><small>tok/s</small></div>
+        <svg class="s-throughput-wave" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="预填充吞吐趋势">
+          <defs><linearGradient id="prefill-wave-fill" x2="0" y2="1"><stop offset="0" stop-opacity=".3"/><stop offset="1" stop-opacity=".03"/></linearGradient></defs>
+          <path class="s-wave-grid" d="M2 5H238 M2 24H238 M2 43H238 M61 5V43 M120 5V43 M179 5V43"/>
+          <path data-wave-path="area" fill="url(#prefill-wave-fill)"/>
+          <path data-wave-path="line"/>
+          <path data-wave-path="marker"/>
+        </svg>
+      </div>
+      <div class="s-sub" data-value="engine-prefill-summary"></div>
+    </div>
+    <div class="s-throughput-phase" data-engine-phase="decode">
+      <h3>输出生成 · 解码</h3>
+      <div class="s-throughput-reading">
+        <div class="s-throughput-number"><strong data-value="engine-decode-speed">—</strong><small>tok/s</small></div>
+        <svg class="s-throughput-wave" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="生成吞吐趋势">
+          <defs><linearGradient id="decode-wave-fill" x2="0" y2="1"><stop offset="0" stop-opacity=".3"/><stop offset="1" stop-opacity=".03"/></linearGradient></defs>
+          <path class="s-wave-grid" d="M2 5H238 M2 24H238 M2 43H238 M61 5V43 M120 5V43 M179 5V43"/>
+          <path data-wave-path="area" fill="url(#decode-wave-fill)"/>
+          <path data-wave-path="line"/>
+          <path data-wave-path="marker"/>
+        </svg>
+      </div>
+      <div class="s-sub" data-value="engine-decode-summary"></div>
+    </div>
+  </div>
+</section>
+<section class="s-metrics" aria-labelledby="selected-request-metrics-title">
+<h2 class="s-title s-selected-request-title" id="selected-request-metrics-title">所选请求统计</h2>
 <article class="s-card s-metric"><button class="s-metric-help" type="button" popovertarget="monitor-note-decode" aria-label="生成速度说明">i</button><div class="s-speed-pair"><div data-live-speed><div class="s-label" data-value="decode-label">生成速度</div><div class="s-number"><span data-value="decode">—</span><small>tok/s</small></div></div><div><div class="s-label">本轮平均</div><div class="s-number"><span data-value="decode-mean">—</span><small>tok/s</small></div></div></div><svg class="s-spark" data-series="speed" viewBox="0 0 240 32" preserveAspectRatio="none" role="img" aria-label="生成速度，尚无采样"></svg></article>
 <article class="s-card s-metric"><button class="s-metric-help" type="button" popovertarget="monitor-note-prefill" aria-label="预填充说明">i</button><div class="s-label">预填充速度</div><div class="s-number"><span data-value="prefill">—</span><small>tok/s</small></div><span class="s-sub" data-value="prefill-times">—</span></article>
 <article class="s-card s-metric"><button class="s-metric-help" type="button" popovertarget="monitor-note-context" aria-label="上下文说明">i</button><div class="s-label">逻辑上下文</div><div class="s-context-dial"><div class="s-dial" data-dial="context"><div class="s-dial-value"><span class="s-number" data-value="context-percent">—</span></div></div><span class="s-sub" data-value="context">未采集</span></div></article>
 <article class="s-card s-metric"><button class="s-metric-help" type="button" popovertarget="monitor-note-reuse" aria-label="输入复用说明">i</button><div class="s-label">输入 token 复用</div><div class="s-number" data-value="reuse">—</div><span class="s-sub" data-value="reused-tokens">未采集</span><div class="s-track"><div class="s-bar" data-bar="reuse" style="width:0"></div></div></article>
-</section>
-<section class="s-card" aria-label="引擎区间吞吐" data-engine-throughput hidden>
-  <div class="s-card-head"><h2 class="s-title">引擎区间吞吐</h2><span class="s-sub" data-value="engine-throughput-window">未采集</span></div>
-  <div class="s-state-row">
-    <span><span>预填充速度</span> <strong data-value="engine-prefill-speed">—</strong> tok/s</span>
-    <span><span>生成速度</span> <strong data-value="engine-decode-speed">—</strong> tok/s</span>
-  </div>
 </section>
 <section class="s-gpus" aria-label="推理显卡"><div class="s-card-head"><div class="s-title-with-help"><h2 class="s-title">推理显卡</h2><button class="s-metric-help" type="button" popovertarget="monitor-note-gpu" aria-label="显卡指标说明">i</button></div><span class="s-note-text s-muted" data-value="gpu-count">正在读取</span></div><div class="s-gpu-grid" data-gpus></div><p class="s-note-text s-muted s-device-note" data-device-note>只显示当前服务实际使用的设备。</p><button class="s-text-button" data-hardware>查看全部硬件 →</button></section>
 <section class="s-card s-cpu" aria-label="CPU 使用率"><div class="s-card-head"><div><h2 class="s-title">CPU 使用率</h2><p class="s-sub">整机读数，包含其他程序</p></div><div class="s-number"><span data-value="cpu">—</span><small>%</small></div></div><div class="s-track" aria-hidden="true"><div class="s-bar" data-bar="cpu" style="width:0"></div></div></section>

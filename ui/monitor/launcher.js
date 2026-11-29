@@ -107,6 +107,15 @@
     {id:'ninfer-quality',title:['NInfer · 质量档','NInfer · Quality'],
       parameters:{...ninferDefaultPreset,SpeculativeMode:'mtp',DraftTokens:3,Budget:48*1024,Reserve:4*1024,NgramDrafts:0},
       note:['启用 MTP，历史 KV 预算较大，侧重保留更多历史信息。','Uses MTP with a larger history KV budget, retaining more historical context.']},
+    {id:'ninfer-bonsai-8gb',title:['Bonsai 2.5 27B · 8 GB 单卡','Bonsai 2.5 27B · 8 GB single GPU'],
+      parameters:{Backend:'ninfer',RecallStrategy:'layerwise',Context:262144,Budget:26944,Reserve:4096,
+        Prefill:256,MaxTokens:0,HostMiB:8192,SinkTokens:'',RecentTokens:'',KvType:'rk4v4',
+        Concurrency:1,RetainedSessions:2,SpeculativeMode:'mtp',DraftTokens:3,DraftPolicy:'adaptive',
+        NgramDrafts:0,FastPrefill:false,DeviceProfile:'off',ThinkingMode:'off',PreserveThinking:false,
+        Vision:true,VisionResidency:'overlay',VisionTokens:1024,
+        EmbeddingPlacement:'ram',WorkerArgs:['--cuda-graph-allowance-mib','16']},
+      note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
+        'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
     {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:36*1024,Reserve:4*1024,ThinkingBudget:0,ThinkingMode:'on',KvType:'q8_0',Prefill:512,DraftTokens:2,DraftPolicy:'adaptive',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
       note:['256K 上下文 · 36K 驻留 · 4K 生成预留 · 思考不限额','256K context · 36K resident · 4K reserve · no fixed thinking cap']},
@@ -394,6 +403,7 @@
     const parameters={};
     root.querySelectorAll('[data-param]').forEach(el=>{
       if((el.disabled&&el.dataset.keepDraft!=='true')||el.dataset.secret==='true')return;
+      if(el.dataset.param==='CudaGraphAllowanceMiB')return;
       if(el.dataset.param==='LayerwiseCheckpointTarget'&&el.value==='')return;
       if(Object.hasOwn(layerwiseResources,el.dataset.param)&&(el.value===''||!resourceOverride(el)))return;
       const value=el.dataset.booleanSelect==='true'?el.value==='true':el.type==='checkbox'?(el.dataset.inverted==='true'?!el.checked:el.checked):el.multiple?Array.from(el.selectedOptions).map(x=>x.value).join(','):(el.type==='number'||el.dataset.valueType==='number')&&el.value!==''?Number(el.value):el.value;
@@ -424,11 +434,29 @@
     draftStatus();
   }
   function scheduleSave(){if(configurationLocked())return;dirty=true;saveError=false;draftStatus();clearTimeout(saveTimer);saveTimer=setTimeout(saveEditing,400);}
+  function migrateLegacyEmbedding(parameters,args=parameters.WorkerArgs){
+    if(parameters.Backend!=='ninfer'||!Array.isArray(args))return parameters;
+    const flag='--embedding-residency',index=args.indexOf(flag);
+    if(index<0||index!==args.lastIndexOf(flag))return parameters;
+    const value=args[index+1];
+    if(value!=='host'&&value!=='device')return parameters;
+    const placement=value==='host'?'ram':'vram';
+    if(parameters.EmbeddingPlacement&&parameters.EmbeddingPlacement!==placement)return parameters;
+    return {...parameters,EmbeddingPlacement:placement,WorkerArgs:[...args.slice(0,index),...args.slice(index+2)]};
+  }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
-    render(draft.parameters);
-    if(draft.raw){const weights=root.querySelector('[data-param=TensorSplit]');if(weights&&typeof draft.raw.TensorSplit==='string'){weights.value=draft.raw.TensorSplit;weights.dispatchEvent(new Event('input'));}const layers=root.querySelector('[data-param=StageLayers]');if(layers&&typeof draft.raw.StageLayers==='string'){layers.value=draft.raw.StageLayers;layers.dispatchEvent(new Event('input'));}const native=root.querySelector('[data-native]');if(native&&typeof draft.raw.WorkerArgs==='string'){native.value=draft.raw.WorkerArgs;native.dispatchEvent(new Event('input'));}}
+    let parameters=draft.parameters;
+    let nativeArgs=draft.raw?.WorkerArgs;
+    if(typeof nativeArgs==='string'){
+      try{
+        parameters=migrateLegacyEmbedding(parameters,JSON.parse(nativeArgs));
+        if(parameters!==draft.parameters)nativeArgs=JSON.stringify(parameters.WorkerArgs);
+      }catch{}
+    }
+    render(parameters);
+    if(draft.raw){const weights=root.querySelector('[data-param=TensorSplit]');if(weights&&typeof draft.raw.TensorSplit==='string'){weights.value=draft.raw.TensorSplit;weights.dispatchEvent(new Event('input'));}const layers=root.querySelector('[data-param=StageLayers]');if(layers&&typeof draft.raw.StageLayers==='string'){layers.value=draft.raw.StageLayers;layers.dispatchEvent(new Event('input'));}const native=root.querySelector('[data-native]');if(native&&typeof nativeArgs==='string'){native.value=nativeArgs;native.dispatchEvent(new Event('input'));}}
     draftStatus();
   }
   function markResourceEdit(event){if(Object.hasOwn(layerwiseResources,event.target.dataset.param)){delete event.target.dataset.workerDefault;delete event.target.dataset.defaultWorker;delete event.target.dataset.uiOnly;}}
@@ -552,6 +580,51 @@
   function message(text,error=false){const el=root.querySelector('[data-launch-message]');if(el){el.textContent=text;el.classList.toggle('l-error',error);el.setAttribute('role',error?'alert':'status');}}
   async function api(path,data,timeout=60000){const response=await fetch('/api/launcher/'+path,{method:data===undefined?'GET':'POST',headers:data===undefined?{}:{'Content-Type':'application/json','X-KVMem-Token':info.token},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(timeout)});const value=await response.json();if(!response.ok)throw Error(value.error||'HTTP '+response.status);return value;}
   function collect(){const params={};root.querySelectorAll('[data-param]').forEach(el=>{if(el.disabled||el.dataset.uiOnly==='true')return;const k=el.dataset.param;if(el.type==='checkbox'){const checked=el.dataset.inverted==='true'?!el.checked:el.checked;if(checked||el.dataset.explicitBoolean==='true'||k==='PreserveThinking')params[k]=checked;}else if(el.multiple){params[k]=Array.from(el.selectedOptions).map(x=>x.value).join(',');}else if(el.value!==''){params[k]=el.dataset.booleanSelect==='true'?el.value==='true':(el.type==='number'||el.dataset.valueType==='number')?Number(el.value)+(el.dataset.idleSessions==='true'?1:0):el.value;}});for(const key of ['StageLayers','TensorSplit'])if(params[key])params[key]=params[key].split(',').map(x=>Number(x.trim()));const raw=root.querySelector('[data-native]');if(raw&&!raw.checkValidity())throw Error(raw.validationMessage);if(raw?.value.trim()){const args=JSON.parse(raw.value);if(!Array.isArray(args))throw Error(tr('原生参数必须为 JSON 数组','Native arguments must be a JSON array'));params.WorkerArgs=args;}return {schema_version:1,parameters:params};}
+  const cudaGraphFlag='--cuda-graph-allowance-mib';
+  function cudaGraphAllowanceControl(parent,raw){
+    const key='CudaGraphAllowanceMiB';
+    const input=field(parent,{},key,'CUDA Graph 预留 · MiB','CUDA Graph allowance · MiB','number',null,[
+      '为 CUDA Graph 驱动状态预留显存。留空或填 0 由 NInfer 自动规划。',
+      'Reserve GPU memory for CUDA Graph driver state. Leave blank or enter 0 for NInfer automatic planning.'
+    ]);
+    input.dataset.uiOnly='true';input.max='999999';input.placeholder=tr('自动','Auto');
+    const error=tr('原生参数须为 JSON 字符串数组，CUDA Graph 预留只能设置一次，且为 0–999999 的整数。','Native options must be a JSON string array. Set CUDA Graph allowance once, using an integer from 0 to 999999.');
+    function parse(){
+      const args=JSON.parse(raw.value.trim()||'[]');
+      if(!Array.isArray(args)||args.some(value=>typeof value!=='string'))throw Error(error);
+      const index=args.indexOf(cudaGraphFlag);
+      if(index>=0&&(!/^\d{1,6}$/.test(args[index+1]??'')||args.indexOf(cudaGraphFlag,index+1)>=0))throw Error(error);
+      return {args,index};
+    }
+    function read(){
+      try{
+        const {args,index}=parse();
+        input.value=index<0?'':args[index+1];
+        raw.setCustomValidity('');
+      }catch{
+        input.value='';
+        raw.setCustomValidity(error);
+      }
+      dependency(key,raw.validity.valid,error);
+      applyConfigurationLock();
+    }
+    function write(){
+      if(configurationLocked())return;
+      if(!input.checkValidity()){raw.setCustomValidity(input.validationMessage);return;}
+      try{
+        const {args,index}=parse();
+        const value=input.value===''?[]:[cudaGraphFlag,String(input.valueAsNumber)];
+        args.splice(index<0?args.length:index,index<0?0:2,...value);
+        raw.value=JSON.stringify(args);
+        raw.setCustomValidity('');
+      }catch{read();}
+    }
+    for(const event of ['input','change']){
+      raw.addEventListener(event,read);
+      input.addEventListener(event,write);
+    }
+    read();
+  }
   function elasticControls(parent,p,raw){
     const section=make('section',{class:'l-elastic l-wide','data-elastic-controls':''});
     section.append(make('h3',{class:'s-title'},tr('专家缓存','Expert cache')));
@@ -954,7 +1027,7 @@
       finally{pickingModel=false;other.disabled=false;}
     };
     browse.onclick = async () => {
-      if(pickingModel || busy) return;
+      if(pickingModel || busy || configurationLocked()) return;
       pickingModel = true; browse.disabled = true;
       const original = input.value;
       browse.textContent = tr('等待选择…','Waiting…');
@@ -966,11 +1039,18 @@
         if(!response.ok) throw Error(result.error || 'HTTP '+response.status);
         if(result.path) {
           rememberModel(p.Backend,result.path);
-          if(input.isConnected && input.value === original){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));refreshRecent();message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));}
+          if(!configurationLocked() && input.isConnected && input.value === original){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));refreshRecent();message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));}
           else message(tr('已加入该引擎的最近选择列表。','Added to the recent models for that backend.'));
         } else message(tr('已取消，原模型保持不变。','Cancelled; the original model is unchanged.'));
       } catch(error) {message(error.message,true);}
-      finally {pickingModel=false;root.querySelectorAll('[data-browse-model]').forEach(button=>{button.disabled=false;button.textContent=tr('选择模型…','Choose model…');});}
+      finally {
+        pickingModel=false;
+        root.querySelectorAll('[data-browse-model]').forEach(button=>{
+          if(lockedControls.has(button))lockedControls.set(button,false);
+          button.disabled=configurationLocked();
+          button.textContent=tr('选择模型…','Choose model…');
+        });
+      }
     };
     parent.append(box);
   }
@@ -1046,6 +1126,7 @@
     const log=side.querySelector('.l-log');if(log)side.insertBefore(panel,log);else side.append(panel);
   }
   function render(p){
+    p=migrateLegacyEmbedding(p);
     if(configLocked&&runningParameters)p=runningParameters;
     // Migrate old templates in memory; only canonical fields are submitted.
     p={...p,SpeculativeMode:p.SpeculativeMode??(p.MtpEnabled===false?'none':Number(p.MtpDrafts)>0?'mtp':'none'),
@@ -1414,6 +1495,7 @@
     const raw=make('textarea',{'data-native':'',rows:'4',spellcheck:'false','aria-label':tr('原生选项 · JSON 参数数组','Native options · JSON argument array')});raw.value=JSON.stringify(p.WorkerArgs||[]);nativeLabel.append(raw);
     help(nativeTitle,tr('原生启动参数','Native launch arguments'),tr('仅用于界面未提供的选项。弹性专家等常用设置请使用对应页签；此处保留完整参数供高级检查。允许的选项：','Use for options without a dedicated control. Configure common settings such as elastic experts in their tabs; the full arguments remain available here for advanced inspection. Allowed options: ')+(info.native_options[b].join(', ')||tr('无','None')),raw);
     argumentsPanel.grid.append(nativeLabel);form.append(native);
+    if(n&&info.native_options.ninfer?.includes(cudaGraphFlag))cudaGraphAllowanceControl(panels[1],raw);
     if(poly)elasticControls(panels[7],p,raw);
     const actions=make('div',{class:'l-actions l-draft-actions'});const save=make('button',{type:'button',class:'s-button','data-action':'template'},tr('另存为模板','Save as template'));const preview=make('button',{type:'button',class:'s-button','data-action':'preview'},tr('检查配置','Check configuration'));actions.append(preview,save);heading.append(actions);const output=make('pre',{class:'l-result l-notice','data-launch-message':'','aria-live':'polite'});heading.after(output);
     if(info.script_export_version){const generate=make('button',{type:'button',class:'s-button','data-action':'export'},tr('生成启动脚本','Generate launch script'));generate.onclick=exportDialog;actions.append(generate);}

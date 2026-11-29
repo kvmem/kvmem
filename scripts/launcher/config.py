@@ -135,7 +135,7 @@ INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
 NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPTIONS['llamacpp']},
-          'radiance': {'--http-threads'}, 'ninfer': {'--threads'},
+          'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
                         '--attn-requant', '--expert-swaps', MCP_OPTIONS['polystrata']}}
 NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
@@ -335,6 +335,18 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError(f'{flag} requires an existing MCP configuration file')
             args[index] = str(path.resolve())
             index += 1
+            continue
+        if p['Backend'] == 'ninfer' and flag == '--embedding-residency':
+            # Drafts saved by the local Bonsai template used the native flag.
+            choices = {'device': 'vram', 'host': 'ram'}
+            if index == len(args) or args[index] not in choices:
+                raise ValueError('Embedding residency must be device or host')
+            placement = choices[args[index]]
+            if p.get('EmbeddingPlacement', placement) != placement:
+                raise ValueError('EmbeddingPlacement conflicts with the saved native option')
+            p['EmbeddingPlacement'] = placement
+            del args[index - 1:index + 1]
+            index -= 1
             continue
         if flag not in NATIVE[p['Backend']] or index == len(args):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
