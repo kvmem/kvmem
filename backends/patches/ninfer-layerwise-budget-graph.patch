@@ -1,0 +1,135 @@
+diff --git a/docs/serving.md b/docs/serving.md
+index 9c11b516527d738966ef0b18fff5afb2ae19b138..fd820e5eb7bc780688b543d5b95aff1d3b651fa6 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -14,9 +14,11 @@ file, and `configs/` holds one for each [launch recipe](recipes.md)
+ For single-GPU Qwen3.5-family KVMem with device-resident weights, append
+ `--plan-budget` to a valid launch command to estimate the largest history KV
+ budget with GPU memory headroom. Legacy and layerwise both use their native
+-layouts and retention limits. The command loads the model once and reports
+-`KVMEM_BUDGET_PLAN` without opening a server. Start the server with the quoted
+-budget to validate the reservation under the actual workload.
++layouts and retention limits. Layerwise includes the startup CUDA Graph allowance
++and probes a provisional window when automatic graph calibration is eligible.
++The command loads the model once and reports `KVMEM_BUDGET_PLAN` without opening a
++server. Start with the quoted budget to validate the reservation under the actual
++workload.
+ 
+ ```bash
+ ./build/apps/ninfer-serve models/qwen3_8_27b.ninfer \
+diff --git a/include/ninfer/budget_plan.h b/include/ninfer/budget_plan.h
+index ad9a995cdb32467a75fb74bc9bbe3aadc8a34a7c..7d8a6435490059593a78eca6122834a8530ea72f 100644
+--- a/include/ninfer/budget_plan.h
++++ b/include/ninfer/budget_plan.h
+@@ -4,8 +4,8 @@
+ #include <cstdint>
+ 
+ namespace ninfer {
+-// A static native reservation quote after loading weights. No runtime arenas or
+-// CUDA graphs are allocated; readiness and peak inference memory remain untested.
++// A native reservation quote after loading weights. Layerwise can run a temporary
++// CUDA Graph calibration. The quote does not start a serving runtime.
+ struct KvmemBudgetPlan {
+     bool available = false;
+     std::uint32_t budget = 0, minimum_budget = 0, maximum_budget = 0;
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 45da6dfc1fe6d8a149bf994c9e40d3e9927a4c58..8619600d0797afcc2c23b5efe44b3bab0aaee5dd 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -1256,37 +1256,22 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
+                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
+             .prefill_signature = signature},
+         options.context_cost.preset_path);
+-    if (budget_plan) {
+-        const EngineOptions budget_options = planning_options();
+-        const auto available = free_bytes_by_rank(device, kernel_reserve(options), options.wddm_evictable_budget,
+-            instance->model->storage_stats().device_capacity_bytes).front();
+-        *budget_plan = maximum_memory_budget(budget_options, available,
+-            budget_options.max_context - budget_options.kvmem.reserve_tokens,
+-            [&](const EngineOptions& candidate) {
+-                const auto planner = models::qwen3_5::make_sequence_planner(
+-                    instance->parameters, device, candidate, graft_main_pages);
+-                const auto pages = (candidate.kv_capacity.explicit_tokens + 63ULL) / 64 + graft_main_pages;
+-                return planner.capacity_curve().reservation_bytes(static_cast<std::uint32_t>(pages));
+-            });
+-        planning->complete();
+-        return {}; // Destroy the loaded model; do not allocate a Program or run a graph probe.
+-    }
+     // Calibrate dense single-device execution uniformly, including MTP and DFlash2.
+     // Expert streaming, grafts and suspend need separate qualification of
+     // temporary Program ownership. Do not reopen production disk stores in a probe.
+-    if (options.use_cuda_graph && options.cuda_graph_allowance_bytes == 0 &&
++    const bool can_probe_graphs = options.use_cuda_graph && options.cuda_graph_allowance_bytes == 0 &&
+         device.size() == 1 && options.lora_adapters.empty() && options.control_vectors.empty() &&
+         instance->model->expert_sources().layers.empty() && options.grafts.empty() &&
+         !options.suspend.enabled && options.kvmem.disk_bytes == 0 &&
+-        options.context_cache.disk_kv_path.empty()) {
++        options.context_cache.disk_kv_path.empty();
++    const auto calibrate_graphs = [&](const EngineOptions& probe_options) {
+         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                            "CUDA graph probe starting");
+         const auto result = ninfer::detail::calibrate_graph_allowance([&] {
+             return models::qwen3_5::measure_cuda_graph_bytes(
+-                instance->parameters, device, planning_options());
++                instance->parameters, device, probe_options);
+         });
+         if (result.allowance) {
+-            options.cuda_graph_allowance_bytes = *result.allowance;
+             if (result.second) {
+                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                     "CUDA graph probe first %.1f MiB, second %.1f MiB; planning allowance %.1f MiB",
+@@ -1304,6 +1289,54 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
+             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                                "CUDA graph probe unavailable; retaining static allowance");
+         }
++        return result.allowance;
++    };
++    if (budget_plan) {
++        auto budget_options = planning_options();
++        const bool probe_budget = can_probe_graphs &&
++            options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise;
++        const auto available_bytes = [&] {
++            return free_bytes_by_rank(device, kernel_reserve(options), options.wddm_evictable_budget,
++                instance->model->storage_stats().device_capacity_bytes).front();
++        };
++        const auto quote = [&](const EngineOptions& candidate) {
++            const auto planner = models::qwen3_5::make_sequence_planner(
++                instance->parameters, device, candidate, graft_main_pages);
++            const auto pages = (candidate.kv_capacity.explicit_tokens + 63ULL) / 64 + graft_main_pages;
++            return planner.capacity_curve().reservation_bytes(static_cast<std::uint32_t>(pages));
++        };
++        const auto maximum = budget_options.max_context - budget_options.kvmem.reserve_tokens;
++        const auto available = available_bytes();
++        if (probe_budget) {
++            // Startup charges at least this allowance after a successful probe.
++            // Bound the probe's physical window with a quote before allocating it.
++            budget_options.cuda_graph_allowance_bytes = ninfer::detail::kGraphProbeFloor;
++        }
++        *budget_plan = maximum_memory_budget(budget_options, available, maximum, quote);
++        if (probe_budget && budget_plan->available) {
++            auto probe_options = budget_options;
++            probe_options.kvmem.selected_tokens = budget_plan->budget;
++            const auto tokens = probe_options.kvmem.device_tokens() * probe_options.max_concurrency;
++            probe_options.kv_capacity = KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(tokens));
++            const auto allowance = calibrate_graphs(probe_options);
++            budget_options.cuda_graph_allowance_bytes = allowance.value_or(ninfer::detail::kGraphProbeFloor);
++            *budget_plan = maximum_memory_budget(budget_options, std::min(available, available_bytes()), maximum,
++                [&](const EngineOptions& candidate) {
++                    const auto required = quote(candidate);
++                    if (allowance) return required;
++                    // With no measurement, cover both static and calibrated startup.
++                    auto static_candidate = candidate;
++                    static_candidate.cuda_graph_allowance_bytes = 0;
++                    return std::max(required, quote(static_candidate));
++                });
++        }
++        planning->complete();
++        return {}; // Release the model and any temporary probe before returning the quote.
++    }
++    if (can_probe_graphs) {
++        if (const auto allowance = calibrate_graphs(planning_options())) {
++            options.cuda_graph_allowance_bytes = *allowance;
++        }
+     }
+     plan_sequences();
+     free_by_rank = free_bytes_by_rank(device, kernel_reserve(options), options.wddm_evictable_budget,

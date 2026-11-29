@@ -31,6 +31,46 @@ class AutoBudget(unittest.TestCase):
         self.plan={'argv':['test-worker'], 'token_settings':self.tokens,'worker':{'budget_planning_version':1}}
         self.output=lambda: 'KVMEM_BUDGET_PLAN '+json.dumps(self.report)
 
+    def test_layerwise_seed_and_single_field_result(self):
+        profile = dict(available=True, current_layer_q=True, query_replay=False,
+                       position_policy='original', budget_planning_version=1)
+        config = copy.deepcopy(self.config)
+        p = config['parameters']
+        p.update(RecallStrategy='layerwise', Budget=0, SinkTokens=0, Reserve=4097, Prefill=4096)
+        p.pop('RecentTokens')
+        seed = (p['Context'] - 4096) // 64 * 64
+        tokens = token_settings('ninfer', dict(p, Budget=seed))
+        _, report = budget_evidence(tokens['effective'] | {'KvType': p['KvType']})
+        report.update(recall_strategy='layerwise', minimum_budget=4096)
+        plan = dict(self.plan, token_settings=tokens, worker={
+            'budget_planning_version': 1, 'recall_strategy_revision': 1,
+            'recall_strategies': {'layerwise': profile}})
+        original = copy.deepcopy(config)
+        with patch.object(self.c, 'inspect_model', return_value={'can_start': True}), \
+                patch.object(self.c, 'plan', return_value=plan) as make_plan, \
+                patch.object(self.c, '_run_budget_plan', return_value='KVMEM_BUDGET_PLAN ' + json.dumps(report)) as run:
+            result = self.c.adjust_budget(config)
+            self.assertEqual(make_plan.call_args.args[0]['parameters']['Budget'], seed)
+            self.assertEqual(result['changes'], {'Budget': 49152})
+            self.assertEqual(config, original)
+            profile.pop('budget_planning_version')
+            with self.assertRaisesRegex(ValueError, 'support layerwise'):
+                self.c.adjust_budget(config)
+            run.assert_called_once_with(plan)
+
+    def test_layerwise_report_binds_strategy_and_explicit_bands(self):
+        p = dict(self.p, RecallStrategy='layerwise', SinkTokens=0, RecentTokens=65)
+        tokens = token_settings('ninfer', p)
+        _, report = budget_evidence(tokens['effective'] | {'KvType': p['KvType']})
+        report.update(recall_strategy='layerwise', minimum_budget=128)
+        def validate(value):
+            return validate_budget_plan('KVMEM_BUDGET_PLAN ' + json.dumps(value), p, tokens)
+        self.assertEqual(validate(report)['minimum_budget'], 128)
+        for update in ({'recall_strategy': 'legacy'}, {'minimum_budget': 64}, {'minimum_budget': 192},
+                       {'minimum_budget': 129}, {'budget': 64}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                validate(report | update)
+
     def test_only_budget_changes_and_growth_is_allowed(self):
         before=self.c.status();original=copy.deepcopy(self.config)
         with patch.object(self.c,'inspect_model',return_value={'can_start':True}),patch.object(self.c,'plan',return_value=self.plan),patch.object(self.c,'_run_budget_plan',side_effect=lambda _:self.output()),patch.object(self.c,'start') as start:

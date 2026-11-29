@@ -1558,9 +1558,10 @@
     const gpu=root.querySelector('[data-param=Gpu]'),selection=gpu?.multiple?Array.from(gpu.selectedOptions).map(x=>x.value):(gpu?.value||'').split(',').filter(Boolean);
     const tensor=root.querySelector('[data-param=TensorParallel]');
     const layerwise=root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise';
-    const unavailable=layerwise||selection.length!==1||(tensor?.checked&&!tensor.disabled);
-    button.disabled=busy||configurationLocked()||runtime?.budget_planning||unavailable;
-    button.dataset.disabledReason=layerwise?tr('分层召回需手动设置预算；尚无独立自动预算报告。','Set the layerwise budget explicitly; its automatic budget report is not qualified.'):unavailable?tr('请选择一张显卡；自动调整暂支持 NInfer 单卡。','Select one GPU; automatic adjustment currently supports single-GPU NInfer.'):'';
+    const unsupported=layerwise&&currentWorkerProfile()?.budget_planning_version!==1;
+    const unavailable=selection.length!==1||(tensor?.checked&&!tensor.disabled);
+    button.disabled=busy||configurationLocked()||runtime?.budget_planning||unavailable||unsupported;
+    button.dataset.disabledReason=unsupported?tr('所选 worker 需支持分层召回自动预算。','The selected worker must support layerwise automatic budget planning.'):unavailable?tr('请选择一张显卡；自动调整暂支持 NInfer 单卡。','Select one GPU; automatic adjustment currently supports single-GPU NInfer.'):'';
     button.textContent=budgetPending?tr('测算中…','Planning…'):tr('自动调整','Auto adjust');
     status.hidden=!budgetAdjustment;status.classList.toggle('l-error',budgetAdjustment?.kind==='error');
     if(!budgetAdjustment)return;
