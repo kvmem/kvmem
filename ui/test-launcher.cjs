@@ -194,6 +194,71 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  await page.reload();await page.locator('[data-browse-model]').waitFor();
  assert.equal(await page.locator('[data-recent-model] option').count(),2);
  await page.unroute('**/api/launcher/browse-model');
+ const chooserPage=await browser.newPage();
+ try{
+  const chooserErrors=[];chooserPage.on('pageerror',error=>chooserErrors.push(error.message));
+  let chooserStatus={state:'stopped'},releasePicker;
+  await chooserPage.route('**/api/launcher/status',route=>route.fulfill({json:chooserStatus}));
+  await chooserPage.route('**/api/launcher/browse-model',async route=>{
+   await new Promise(resolve=>{releasePicker=resolve;});
+   await route.fulfill({json:{path:picked}});
+  });
+  const model='C:/models/active.ninfer';
+  await chooserPage.addInitScript(model=>{
+   const args=['--embedding-residency','host','--cuda-graph-allowance-mib','16'];
+   localStorage.setItem('kvmem-launch-draft-v2',JSON.stringify({
+    version:2,parameters:{Backend:'ninfer',Model:model,WorkerArgs:args},
+    raw:{WorkerArgs:JSON.stringify(args)},
+   }));
+  },model);
+  await chooserPage.goto(base+'/monitor/?lang=zh-CN#config');
+  const browse=chooserPage.locator('[data-browse-model]');
+  await browse.waitFor();
+  assert.equal(await chooserPage.locator('[data-param=Model]').inputValue(),model);
+  assert.equal(await chooserPage.locator('[data-param=EmbeddingPlacement]').inputValue(),'ram');
+  assert.deepEqual(JSON.parse(await chooserPage.locator('[data-native]').inputValue()),['--cuda-graph-allowance-mib','16']);
+  await browse.click();
+  await until(()=>releasePicker);
+  chooserStatus={state:'ready',instance:'picker-lock',active_config:{parameters:{Backend:'ninfer',Model:model,Prefill:4096}}};
+  await chooserPage.locator('[data-running-config]').waitFor();
+  assert.equal(await browse.isDisabled(),true);
+  releasePicker();
+  await chooserPage.getByText('已加入该引擎的最近选择列表。',{exact:true}).waitFor();
+  assert.equal(await browse.isDisabled(),true);
+  assert.equal(await chooserPage.locator('[data-param=Model]').inputValue(),model);
+  chooserStatus={state:'stopped'};
+  await chooserPage.locator('[data-running-config]').waitFor({state:'detached'});
+  assert.equal(await browse.isEnabled(),true);
+  assert.deepEqual(chooserErrors,[]);
+ }finally{await chooserPage.close();}
+ // The built-in recipe uses the regular embedding control and one native graph option.
+ const beforePreset=await page.locator('[data-param=Model]').inputValue();
+ await page.locator('[data-preset=ninfer-bonsai-8gb]').click();
+ assert.equal(await page.locator('[data-param=Model]').inputValue(),beforePreset);
+ assert.equal(await page.locator('[data-param=Context]').inputValue(),'262144');
+ assert.equal(await page.locator('[data-param=EmbeddingPlacement]').inputValue(),'ram');
+ await page.getByRole('tab',{name:'硬件与加速',exact:true}).click();
+ const graphAllowance=page.locator('[data-param=CudaGraphAllowanceMiB]'),rawOptions=page.locator('[data-native]');
+ const graphFlag='--cuda-graph-allowance-mib';
+ assert.equal(await graphAllowance.inputValue(),'16');
+ assert.deepEqual(JSON.parse(await rawOptions.inputValue()),[graphFlag,'16']);
+ await graphAllowance.fill('24');
+ assert.deepEqual(JSON.parse(await rawOptions.inputValue()),[graphFlag,'24']);
+ await graphAllowance.clear();
+ assert.deepEqual(JSON.parse(await rawOptions.inputValue()),[]);
+ await rawOptions.evaluate((control,flag)=>{
+  control.value=JSON.stringify([flag,'16',flag,'24']);
+  control.dispatchEvent(new Event('input'));
+ },graphFlag);
+ assert.equal(await graphAllowance.isDisabled(),true);
+ await rawOptions.evaluate(control=>{
+  control.value='[]';
+  control.dispatchEvent(new Event('input'));
+ });
+ assert.equal(await graphAllowance.isEnabled(),true);
+ await page.locator('[data-preset-undo]').click();
+ assert.equal(await page.locator('[data-param=Model]').inputValue(),beforePreset);
+ console.log('PASS: picker result during a running launch, unlock, Bonsai recipe and CUDA Graph option');
  const scanned='C:/models/scanned model.ninfer';
  await page.route('**/api/launcher/scan-models',route=>route.fulfill({json:{models:[{path:scanned,name:'scanned model.ninfer',bytes:1024**3,format:'ninfer'}],roots:['C:/models'],limited:false,skipped:0}}));
  await page.locator('[data-scan-models]').click();
@@ -243,7 +308,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  assert.equal(await page.locator('[data-param=Model]').inputValue(),'C:/models/my-existing-model.ninfer');
  assert.ok(mutations.every(url=>['/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(new URL(url).pathname)),
   'select/undo may inspect the draft but must not mutate the server');
- assert.deepEqual(await page.locator('[data-preset]').evaluateAll(nodes=>nodes.map(n=>n.dataset.preset).sort()),['ninfer-layerwise','ninfer-quality','ninfer-speed']);
+ assert.deepEqual(await page.locator('[data-preset]').evaluateAll(nodes=>nodes.map(n=>n.dataset.preset).sort()),['ninfer-bonsai-8gb','ninfer-layerwise','ninfer-quality','ninfer-speed']);
  await page.locator('[data-preset=ninfer-quality]').click();
  await page.getByRole('tab',{name:'服务与并发'}).click();
  assert.equal(await page.locator('[data-param=ListenHost]').isEnabled(),true);

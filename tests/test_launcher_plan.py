@@ -102,6 +102,32 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'configures NInfer and Radiance only'):
             self.plan('llamacpp', EmbeddingPlacement='ram')
 
+    def test_ninfer_legacy_embedding_and_cuda_graph_allowance(self):
+        graph = ['--cuda-graph-allowance-mib', '16']
+        config = self.config(WorkerArgs=['--embedding-residency', 'host', *graph])
+        plan = build_plan(config)
+        argv = plan['argv']
+        self.assertEqual(plan['effective_parameters']['EmbeddingPlacement'], 'ram')
+        self.assertEqual(plan['effective_parameters']['WorkerArgs'], graph)
+        self.assertEqual(argv.count('--embedding-residency'), 1)
+        self.assertEqual(argv[argv.index('--embedding-residency') + 1], 'host')
+        self.assertEqual(argv[argv.index(graph[0]) + 1], graph[1])
+        self.assertEqual(config['parameters']['WorkerArgs'], ['--embedding-residency', 'host', *graph])
+
+        device = self.plan(WorkerArgs=['--embedding-residency', 'device'])
+        self.assertEqual(device['effective_parameters']['EmbeddingPlacement'], 'vram')
+        self.assertNotIn('--embedding-residency', device['argv'])
+        with self.assertRaisesRegex(ValueError, 'EmbeddingPlacement conflicts'):
+            self.plan(EmbeddingPlacement='vram', WorkerArgs=['--embedding-residency', 'host'])
+        with self.assertRaisesRegex(ValueError, 'duplicate native option'):
+            self.plan(WorkerArgs=['--embedding-residency', 'host'] * 2)
+        with self.assertRaisesRegex(ValueError, 'duplicate native option'):
+            self.plan(WorkerArgs=graph * 2)
+        with self.assertRaisesRegex(ValueError, 'Unsupported or incomplete native option'):
+            self.plan(WorkerArgs=[graph[0], '-1'])
+        with self.assertRaisesRegex(ValueError, 'Unsupported or incomplete native option'):
+            self.plan('llamacpp', WorkerArgs=graph)
+
     def test_full_query_limits_require_new_worker_without_changing_requested_values(self):
         cases = ({}, {'QueryMaxTokens': 512}, {'QueryReplayMaxTokens': 2048},
                  {'QueryMaxTokens': 0, 'QueryReplayMaxTokens': 2048},

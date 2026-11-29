@@ -301,9 +301,9 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     fixtureScenario = {liveLlama:true,staleSpeed:true};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '—');
     fixtureScenario = {backend:'ninfer'};
-    await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '58.4');
+    await page.waitForFunction(() => document.querySelector('[data-value="engine-decode-speed"]').textContent === '58.4');
     assert.equal(await page.locator('[data-value="decode-mean"]').textContent(),'8.0');
-    assert.equal(await page.locator('[data-value="decode-label"]').textContent(),'引擎生成 · 5s');
+    assert.equal(await page.locator('[data-live-speed]').isVisible(),false);
     assert.equal(await page.locator('[data-value="queue"]').textContent(),'活动 1 · 排队 2');
     fixtureScenario={backend:'ninfer',nativeStats:{queue:{depth:2,entries:[{request_id:'<img onerror=bad()>',prompt:'must-not-render'}]},
       kvmem:{history_misses:3,disk_errors:2,disk_written_bytes:2097152,statistics_bytes:1048576},
@@ -329,9 +329,17 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await expectEngineRate('prefill', '1,250.0');
     await expectEngineRate('decode', '17.2');
     assert.equal(await page.locator('[data-engine-throughput]').isVisible(), true);
-    assert.equal(await page.locator('[data-value="engine-throughput-window"]').textContent(), '5.0s 统计窗口');
-    assert.equal(await page.locator('[data-value="decode"]').textContent(), '17.2');
-    assert.equal(await page.locator('[data-value="decode-label"]').textContent(), '引擎生成 · 5s');
+    assert.equal(await page.locator('[data-value="engine-throughput-window"]').textContent(), '最近 5.0 秒');
+    assert.equal(await page.locator('[data-value="engine-throughput-trend"]').textContent(), '近 60 秒趋势');
+    assert.equal(await page.locator('[data-value="engine-prefill-summary"]').textContent(), '新处理 6,250 tokens');
+    assert.equal(await page.locator('[data-value="engine-decode-summary"]').textContent(), '生成 86 tokens');
+    for (const phase of ['prefill','decode']) {
+      const tile = page.locator(`[data-engine-phase="${phase}"]`);
+      assert.equal(await tile.getAttribute('data-active'), '');
+      assert.match(await tile.locator('[data-wave-path="line"]').getAttribute('d'), /^M[\d.,]+H[\d.]+/);
+    }
+    assert.equal(await page.locator('[data-value="decode"]').textContent(), '—');
+    assert.equal(await page.locator('[data-live-speed]').isVisible(), false);
     assert.equal(await page.locator('[data-value="decode-mean"]').textContent(), '—');
     assert.equal(await page.locator('[data-value="prefill"]').textContent(), '—');
     await page.selectOption('[data-language-select]', 'en');
@@ -340,11 +348,13 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     const utc = await browser.newPage({timezoneId:'UTC'});
     try {
       await utc.goto(url);
-      await utc.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '17.2');
+      await utc.waitForFunction(() => document.querySelector('[data-value="engine-decode-speed"]').textContent === '17.2');
       assert.equal(await utc.locator('[data-value="engine-decode-speed"]').textContent(), '17.2');
     } finally { await utc.close(); }
     fixtureScenario.logThroughput = 'prefill 1.25k tok/s (6,250 tok)';
     await expectEngineRate('decode', '0.0');
+    assert.equal(await page.locator('[data-value="engine-decode-summary"]').textContent(), '本窗口无生成');
+    assert.equal(await page.locator('[data-engine-phase="decode"]').getAttribute('data-active'), null);
     fixtureScenario.staleThroughput = true;
     await expectEngineRate('prefill', '—');
     await expectEngineRate('decode', '—');
@@ -355,6 +365,7 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
       mtp_drafts_offered:30,mtp_drafts_accepted:20,drafts_offered:40,drafts_accepted:25,
       speculative:{ngram_drafted_tokens:10,ngram_accepted_tokens:5}}};
     await page.waitForFunction(()=>document.querySelector('[data-value="decode"]').textContent==='21.0');
+    assert.equal(await page.locator('[data-live-speed]').isVisible(), true);
     assert.match(await page.locator('[data-value="prefill-times"]').textContent(),/0.25s/);
     assert.match(await page.locator('[data-value="speculative-live"]').textContent(),/MTP.*接受 20 \/ 提议 30.*N-gram.*5.*10/);
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('kvmem-runtime-status',
@@ -366,8 +377,6 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await page.waitForFunction(() => /推测.*接受 25 \/ 提议 40/.test(
       document.querySelector('[data-value="speculative-live"]').textContent));
     assert.match(await page.locator('[data-value="speculative-live"]').textContent(),/推测.*接受 25 \/ 提议 40/);
-    await page.evaluate(()=>window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:{state:'stopped'}})));
-    assert.equal(await page.locator('[data-live-speed]').getAttribute('title'),'');
     fixtureScenario = {backend:'ninfer',logFailure:true};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '—');
     await expectEngineRate('decode', '—');
