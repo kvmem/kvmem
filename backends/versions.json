@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
+    "patched_tree": "0dfb6236341c26022f4a615f85b3cbe4c26cf160",
     "patches": [
       {
         "id": "kvmem",
@@ -82,6 +82,15 @@
         ],
         "after_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
         "source": "Preserve KVMem logical rows for multimodal MTP with device-backed hidden states."
+      },
+      {
+        "id": "nariq-mtp-shared-output",
+        "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
+        "sha256": "3c26506d3f6d76fe1fe26cb5638b0a10fab629185def7237842ccf041e358ca2",
+        "requires": [
+          "mtp-logical-position"
+        ],
+        "after_tree": "0dfb6236341c26022f4a615f85b3cbe4c26cf160"
       }
     ]
   },

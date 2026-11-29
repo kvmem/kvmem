@@ -8,6 +8,7 @@ import subprocess
 DOC_SUFFIXES = {'.md', '.rst', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.pdf'}
 WORKFLOW = '.github/workflows/server-compat.yml'
 LLAMA_SERVER = 'tools/llama-kvmem-server.cpp'
+NARIQ_MTP_PATCH = 'backends/patches/llamacpp-nariq-mtp-shared-output.patch'
 CUDA_JOBS = ('cuda-build-linux', 'polystrata-cuda-build-linux', 'polystrata-hip-build-linux')
 NON_CUDA_PATHS = {
     WORKFLOW, '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py',
@@ -261,10 +262,42 @@ def ninfer_only_backend_change(paths, before, after, cwd=None):
         return False
 
 
+def nariq_mtp_host_only(paths, before, after, cwd=None):
+    manifest = 'backends/versions.json'
+    inputs = {manifest, NARIQ_MTP_PATCH}
+    if not before or not after or not inputs <= set(paths):
+        return False
+    if any(path not in inputs and path not in NON_CUDA_PATHS
+           and not is_documentation(path) and not is_console_path(path) for path in paths):
+        return False
+    try:
+        old, new = (json.loads(git('show', ref + ':' + manifest, cwd=cwd)) for ref in (before, after))
+        old_llama, new_llama = (record.pop('llamacpp') for record in (old, new))
+        old_stack, new_stack = (llama.pop('patches') for llama in (old_llama, new_llama))
+        old_tree, new_tree = (llama.pop('patched_tree') for llama in (old_llama, new_llama))
+        if old != new or old_llama != new_llama or not old_stack or new_stack[:-1] != old_stack:
+            return False
+        entry = new_stack[-1]
+        if (entry['path'] != NARIQ_MTP_PATCH or entry['after_tree'] != new_tree
+                or old_stack[-1]['after_tree'] != old_tree):
+            return False
+        patch = git('show', after + ':' + NARIQ_MTP_PATCH, cwd=cwd)
+        touched = re.findall(rb'^diff --git (.+)$', patch, re.MULTILINE)
+        # The host job compiles both affected objects. Any other native input
+        # or a change to the existing patch stack keeps the full CUDA route.
+        return sorted(touched) == [
+            b'a/src/llama-model.cpp b/src/llama-model.cpp',
+            b'a/src/models/qwen35.cpp b/src/models/qwen35.cpp',
+        ]
+    except (IndexError, KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError):
+        return False
+
+
 def requires_cuda(paths, before, after, cwd=None):
     if not paths or any(not is_documentation(path) and path not in NON_CUDA_PATHS and not is_console_path(path) and path not in EVIDENCE_PATHS for path in paths):
         if not (ninfer_only_backend_change(paths, before, after, cwd)
-                or radiance_only_change(paths, before, after, cwd)):
+                or radiance_only_change(paths, before, after, cwd)
+                or nariq_mtp_host_only(paths, before, after, cwd)):
             return True
     if WORKFLOW in paths:
         try:
@@ -320,14 +353,17 @@ def main():
     native = full and requires_native(paths, before, after)
     radiance = full and (native or radiance_only_change(paths, before, after))
     llama_server = requires_llama_server(paths, cuda)
+    nariq_mtp_host = not cuda and NARIQ_MTP_PATCH in paths
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         output.write('run_ci=' + str(full).lower() + '\n')
         output.write('run_cuda=' + str(cuda).lower() + '\n')
         output.write('run_native=' + str(native).lower() + '\n')
         output.write('run_radiance=' + str(radiance).lower() + '\n')
         output.write('run_llama_server=' + str(llama_server).lower() + '\n')
+        output.write('run_nariq_mtp_host=' + str(nariq_mtp_host).lower() + '\n')
     print(json.dumps({'run_ci': full, 'run_cuda': cuda, 'run_native': native,
                       'run_radiance': radiance, 'run_llama_server': llama_server,
+                      'run_nariq_mtp_host': nariq_mtp_host,
                       'reason': reason, 'paths': paths}, ensure_ascii=True))
 
 
