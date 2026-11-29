@@ -371,6 +371,76 @@ jobs:
       - name: Compiler cache statistics
         if: ${{ always() && steps.toolchain.outcome == 'success' }}
         run: ccache --show-stats
+  pascal-sm60-cuda-build-linux:
+    needs: changes
+    if: needs.changes.outputs.run_cuda == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache-pascal-sm60
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - name: Prepare reliable Ubuntu package downloads
+        shell: bash
+        run: *prepare-ubuntu-apt
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y --no-install-recommends git ca-certificates build-essential cmake ninja-build libssl-dev python3 time ccache zstd
+      - uses: actions/checkout@v4
+      - name: Trust the checked-out workspace in the CUDA container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Prepare pinned llama.cpp integration
+        run: |
+          python3 scripts/prepare-backends.py --backend llamacpp
+          python3 scripts/prepare-backends.py --backend llamacpp --check
+      - name: Identify the compiler toolchain
+        id: toolchain
+        run: |
+          c++ --version > "$RUNNER_TEMP/pascal-sm60-compiler-versions.txt"
+          nvcc --version >> "$RUNNER_TEMP/pascal-sm60-compiler-versions.txt"
+          ccache --version >> "$RUNNER_TEMP/pascal-sm60-compiler-versions.txt"
+          sha256sum "$(command -v c++)" "$(command -v nvcc)" "$(command -v ccache)" >> "$RUNNER_TEMP/pascal-sm60-compiler-versions.txt"
+          printf 'id=%s\n' "$(sha256sum "$RUNNER_TEMP/pascal-sm60-compiler-versions.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: cuda12.8.1-sm60-ccache-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('.github/workflows/server-compat.yml', 'CMakeLists.txt', 'kvmem/CMakeLists.txt', 'backends/versions.json', 'backends/patches/**', 'backends/llamacpp/ggml/src/ggml-cuda/**') }}
+          restore-keys: |
+            cuda12.8.1-sm60-ccache-v1-${{ steps.toolchain.outputs.id }}-
+            cuda12.8.1-sm60-ccache-v1-
+      - name: Prepare the CUDA driver stub for linking
+        run: |
+          mkdir -p "$RUNNER_TEMP/pascal-sm60-driver-stubs"
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/pascal-sm60-driver-stubs/libcuda.so.1"
+      - name: Configure the Pascal sm_60 CUDA build
+        run: >-
+          cmake -S . -B build-pascal-sm60 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_SHARED_LIBS=ON -DKVMEM_BUILD_LLAMA=ON
+          -DGGML_CUDA=ON -DGGML_NATIVE=OFF
+          -DGGML_CCACHE=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_ARCHITECTURES=60
+          -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,$RUNNER_TEMP/pascal-sm60-driver-stubs"
+      - name: Build and link all Pascal targets
+        run: |
+          nproc
+          free -h
+          python3 .github/scripts/inspect_ninja.py --build build-pascal-sm60 --target all --resolve-regeneration --output pascal-sm60-build-plan.json
+          ccache --zero-stats
+          /usr/bin/time -v cmake --build build-pascal-sm60 --parallel 2
+          if [ -r /sys/fs/cgroup/memory.peak ]; then
+            printf 'Container peak memory (bytes): '
+            cat /sys/fs/cgroup/memory.peak
+          fi
+      - name: Pascal compiler cache statistics
+        if: ${{ always() && steps.toolchain.outcome == 'success' }}
+        run: ccache --show-stats
   polystrata-cuda-build-linux:
     needs: changes
     if: needs.changes.outputs.run_cuda == 'true'
@@ -635,7 +705,7 @@ jobs:
   # Keep required status names; only verified documentation changes may skip builds.
   host-and-server-units-linux:
     if: ${{ always() }}
-    needs: [changes, console, host-linux, host-windows, cuda-build-linux, polystrata-cuda-build-linux, polystrata-hip-build-linux, radiance-host-contracts, ninfer-pinned-sources]
+    needs: [changes, console, host-linux, host-windows, cuda-build-linux, pascal-sm60-cuda-build-linux, polystrata-cuda-build-linux, polystrata-hip-build-linux, radiance-host-contracts, ninfer-pinned-sources]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -650,6 +720,7 @@ jobs:
           LINUX_RESULT: ${{ needs.host-linux.result }}
           WINDOWS_RESULT: ${{ needs.host-windows.result }}
           CUDA_RESULT: ${{ needs.cuda-build-linux.result }}
+          PASCAL_RESULT: ${{ needs.pascal-sm60-cuda-build-linux.result }}
           POLYSTRATA_CUDA_RESULT: ${{ needs.polystrata-cuda-build-linux.result }}
           POLYSTRATA_HIP_RESULT: ${{ needs.polystrata-hip-build-linux.result }}
           RADIANCE_RESULT: ${{ needs.radiance-host-contracts.result }}
@@ -678,11 +749,13 @@ jobs:
           fi
           if [ "$RUN_CUDA" = true ]; then
             test "$CUDA_RESULT" = success
+            test "$PASCAL_RESULT" = success
             test "$POLYSTRATA_CUDA_RESULT" = success
             test "$POLYSTRATA_HIP_RESULT" = success
           else
             test "$RUN_CUDA" = false
             test "$CUDA_RESULT" = skipped
+            test "$PASCAL_RESULT" = skipped
             test "$POLYSTRATA_CUDA_RESULT" = skipped
             test "$POLYSTRATA_HIP_RESULT" = skipped
           fi
