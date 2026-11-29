@@ -108,15 +108,19 @@ class LayerwiseProductTest(unittest.TestCase):
         controller.parse_scoring([report])
         self.assertEqual(controller.observed_scoring, plan['resolved_scoring'])
 
-    def test_layerwise_never_uses_legacy_auto_budget_recommendations(self):
+    def test_layerwise_never_uses_legacy_budget_recommendations_or_quotes(self):
         p = self.config()['parameters']
         result = diagnose('FATAL CUDA out of memory', p, {'effective': {}})
         self.assertEqual(result['reason'], 'layerwise_planning_unavailable')
         self.assertEqual(result['options'], [])
         controller = console.Controller(ROOT, self.directory / 'state', 18199)
+        caps = contract()
+        caps['budget_planning_version'] = 1
         with patch.object(console, 'AUTO_BUDGET_SUPPORTED', True), \
+             patch.object(controller, 'inspect_model', return_value={'can_start': True}), \
+             patch.object(controller, 'plan', return_value={'worker': caps}), \
              patch.object(controller, '_run_budget_plan') as run:
-            with self.assertRaisesRegex(ValueError, 'Layerwise auto budget'):
+            with self.assertRaisesRegex(ValueError, 'support layerwise automatic budget planning'):
                 controller.adjust_budget(self.config())
             run.assert_not_called()
 
