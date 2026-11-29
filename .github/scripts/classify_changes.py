@@ -146,6 +146,7 @@ WORKFLOW_JOB_DOMAINS = {
     'host-linux': ('run_host_core', 'run_host_server_tests'),
     'host-windows': ('run_host_core', 'run_host_server_tests'),
     'cuda-build-linux': ('run_llamacpp_cuda',),
+    'pascal-sm60-cuda-build-linux': ('run_llamacpp_cuda',),
     'polystrata-python': ('run_polystrata_py',),
     'polystrata-cuda-build-linux': ('run_polystrata_native',),
     'polystrata-hip-build-linux': ('run_polystrata_native',),
