@@ -1,0 +1,143 @@
+diff --git a/docs/serving.md b/docs/serving.md
+index b16a81b0dc1f90ab310febbe35210edf716e0cd1..8560ffcd7df3fc2df90a67ac9db1513940d32dac 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -3465,16 +3465,16 @@ begin. It requires a trusted current Query; no cached old question is borrowed.
+ `off` disables Query selection for this request and forbids a manual range.
+ Ordinary tool continuation cannot recall with a cached old question.
+ 
+-When an exact continuation has no effective Query and its actual resident
+-rows, remaining prompt and output reserve fit with the required block
+-headroom, it retains the selected views (`keep_selected`). Otherwise the
+-ordinary Pressure schedule applies. When a request executes a new Query,
+-selection can use the full configured historical KV budget, independently of
+-the requested output limit. During generation, accepted rows fill the remaining
+-physical window and trigger resident Pressure at block boundaries. The logical
+-context and output limits still bound generation. The complete Query and fixed
+-bands must fit at the selected checkpoint before its owner is restored or
+-consumed. An invalid range or capacity failure is a request error.
++When an exact continuation has no effective Query and its actual resident rows
++and remaining prompt fit with the required block headroom, it retains the
++selected views (`keep_selected`). Otherwise the ordinary Pressure schedule
++applies. Layerwise prefill, cache import and decode use the configured history
++and append budgets independently of the requested output limit. Accepted output
++rows fill the remaining device window and trigger resident Pressure at block
++boundaries. The logical context and output limits still bound generation. The
++complete Query and fixed bands must fit at the selected checkpoint before its
++owner is restored or consumed. An invalid range or capacity failure is a request
++error.
+ 
+ Nondefault Query policy requires enabled `--kvmem-recall-strategy layerwise`
+ with a positive selected-token budget.
+diff --git a/src/models/qwen3_5/program/native_layerwise_frontend.cpp b/src/models/qwen3_5/program/native_layerwise_frontend.cpp
+index 27968e7389ac2b60fad235e4dad5408de5fa84d9..d8d5ec470c6acb2ab1f2a8f36bcca155442d817c 100644
+--- a/src/models/qwen3_5/program/native_layerwise_frontend.cpp
++++ b/src/models/qwen3_5/program/native_layerwise_frontend.cpp
+@@ -28,7 +28,7 @@ TokenSpan ProgramImpl::memory_query_span(const PreparedPromptData& prompt) const
+ }
+ 
+ LayerwisePromptPolicy ProgramImpl::layerwise_policy_at_source(const PreparedPromptData& prompt,
+-    std::uint32_t output_tokens,const KvmemPrefixCheckpoint* checkpoint) const {
++    std::uint32_t /*output_tokens*/,const KvmemPrefixCheckpoint* checkpoint) const {
+     std::uint64_t history=0,visible=0;std::optional<KvmemQuerySpan> previous;
+     if (checkpoint) {
+         history=checkpoint->prefix.size();
+@@ -43,8 +43,9 @@ LayerwisePromptPolicy ProgramImpl::layerwise_policy_at_source(const PreparedProm
+         visible=checkpoint->layer_views.validate(static_cast<std::uint32_t>(history));
+         if (checkpoint->layer_views.feedback) previous=checkpoint->layer_views.feedback->original_query;
+     }
++    // A rolling decode keeps output out of the resident append fit calculation.
+     return finalize_layerwise_query_source(prompt,previous,history,visible,checkpoint!=nullptr,
+-        kvmem_window_tokens,64,output_tokens);
++        kvmem_window_tokens,64,0);
+ }
+ 
+ kvmem::LayerwiseRequestEnvelope ProgramImpl::layerwise_envelope(const PreparedPromptData& prompt,
+@@ -63,11 +64,9 @@ kvmem::LayerwiseRequestEnvelope ProgramImpl::layerwise_envelope(const PreparedPr
+                            "layerwise prompt exceeds the logical context");
+     // The last sampled token can be returned without a KV write at the logical limit.
+     result.output_tokens = std::min<std::uint64_t>(output_tokens, capacity - result.prompt_end);
+-    // If reserving the complete output would leave no selectable block at the
+-    // final prompt checkpoint, reuse the bounded, resident-only decode pressure path.
+-    const auto prompt_tail = (result.prompt_end - 1) % result.block_tokens + 1;
+-    result.rolling_active_window = result.output_tokens &&
+-        result.output_tokens + prompt_tail + 2 * result.block_tokens > kvmem_window_tokens;
++    // The output span bounds logical feedback storage. Physical append uses
++    // Gen and resident-only Pressure during prefill, import and decode.
++    result.rolling_active_window = true;
+     if (keep_selected) result.prefill_window=kvmem::LayerwiseWindowPolicy::KeepSelected;
+     if (query.count) {
+         if (query.begin>result.prompt_end || query.count>result.prompt_end-query.begin)
+@@ -78,9 +77,6 @@ kvmem::LayerwiseRequestEnvelope ProgramImpl::layerwise_envelope(const PreparedPr
+         result.query=kvmem::QueryRange{query.begin,query.begin+query.count};
+         validate_layerwise_media(prompt);
+         result.replay=kvmem::QueryRange{layerwise_media_replay_begin(prompt,query.begin,64),result.prompt_end};
+-        // Keep the full historical budget for this Query. Decode already admits
+-        // accepted rows at block boundaries and compacts the resident KV when full.
+-        result.rolling_active_window=true;
+     }
+     try {
+         const kvmem::LayerwiseWindowPlan validate(result,kvmem_window_tokens);
+diff --git a/tests/models/qwen3_5/test_layerwise_program_query.cpp b/tests/models/qwen3_5/test_layerwise_program_query.cpp
+index 6c44ab54f1c744f2ba01321f96a1af3db58d4d45..c565ec3223bdf9c51a1280ac36125788c8a70bc8 100644
+--- a/tests/models/qwen3_5/test_layerwise_program_query.cpp
++++ b/tests/models/qwen3_5/test_layerwise_program_query.cpp
+@@ -4,8 +4,10 @@
+ #include "models/qwen3_5/program/program_impl.h"
+ #include "models/qwen3_5/program/context.h"
+ #include "models/qwen3_5/program/native_mtp_boundary.h"
++#include "models/qwen3_5/frontend/layerwise_query_policy.h"
+ #include "cuda_availability.h"
+ #include "layerwise_pressure_wait.h"
++#include "kvmem/layerwise_import.hpp"
+ #include "kvmem/snapshot.hpp"
+ #include <cmath>
+ #include <cstring>
+@@ -271,6 +273,34 @@ public:
+             const auto begin=sequence.text_kv_valid;auto& prompt=staged.prompt;
+             prompt.memory_query.reset();prompt.token_ids.resize(prompt_end,0);prompt.token_types.resize(prompt_end);
+             prompt.positions.resize(3*prompt_end);for (std::uint32_t axis=0;axis<3;++axis) for (std::uint32_t at=0;at<prompt_end;++at) prompt.positions[axis*prompt_end+at]=at;
++            if (begin == End) {
++                // End is an exact partial-page checkpoint. The suffix fits
++                // without an eviction and the requested output extends past Gen.
++                for (const auto output_tokens : {1U, 80U, 192U, 256U}) {
++                    auto continuation = prompt;
++                    program.bind_layerwise_request_source(continuation, output_tokens, next.get());
++                    const kvmem::LayerwiseWindowPlan window(
++                        program.layerwise_envelope(continuation, output_tokens), program.kvmem_window_tokens);
++                    const auto& policy = *continuation.layerwise_policy;
++                    check(policy.keep_selected && !window.query_evaluation(),
++                        "output cap changed the exact tool continuation's resident append policy");
++                    const auto imported = kvmem::plan_layerwise_import(window,
++                        {policy.source_history, policy.source_visible});
++                    check(!imported.pressure() && imported.restore_tokens == policy.source_visible,
++                        "output cap compacted an exact partial-page checkpoint");
++                    const auto visible_at_boundary = program.kvmem_window_tokens - 64;
++                    check(window.action({448, visible_at_boundary}) == kvmem::LayerwiseWindowAction::Pressure &&
++                        window.selection_budget(448) == options.kvmem.selected_tokens,
++                        "retained views did not allow resident Pressure during rolling decode");
++                }
++            }
++            if (begin == 384) {
++                const kvmem::LayerwiseWindowPlan window(
++                    program.layerwise_envelope(prompt, 80), program.kvmem_window_tokens);
++                check(window.action({begin, options.kvmem.selected_tokens}) == kvmem::LayerwiseWindowAction::None &&
++                    window.selection_budget(begin) == options.kvmem.selected_tokens,
++                    "declared output cap forced terminal prefill Pressure or reduced the historical budget");
++            }
+             sequence.ledger=prompt.token_ids;sequence.prefix_identity.assign(prompt);sequence.prefix_digests.assign(prompt);
+             staged.prompt_tokens=prompt_end;staged.cursor=begin;
+             auto envelope=resources.envelope;envelope.prompt_end=prompt_end;envelope.query.reset();envelope.reserve_query_output=false;
+@@ -1019,10 +1049,11 @@ public:
+                 const std::array<std::uint32_t,1> lanes{0};
+                 const std::array<runtime::RoundBudget,1> budgets{runtime::RoundBudget{64}};
+                 const std::array<std::optional<std::uint32_t>,1> splits{};
++                const std::array<std::optional<std::uint32_t>,1> stop_holds{};
+                 const auto resolve=[&](std::uint32_t keep,bool terminal,bool cancelled) {
+                     const std::array<std::uint32_t,1> accepted{keep};
+                     const std::array<std::uint8_t,1> terminals{std::uint8_t(terminal)},cancels{std::uint8_t(cancelled)};
+-                    (void)program.resolve_pending_raw(lanes,accepted,terminals,cancels,splits,nullptr);
++                    (void)program.resolve_pending_raw(lanes,accepted,terminals,cancels,splits,stop_holds,nullptr);
+                 };
+                 std::uint32_t rounds=0,valid_total=0,maximum_licensed=0;
+                 bool rejected_draft=false,clipped_boundary=false;

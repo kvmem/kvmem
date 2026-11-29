@@ -1,0 +1,421 @@
+diff --git a/docs/serving.md b/docs/serving.md
+index 8560ffcd7df3fc2df90a67ac9db1513940d32dac..ec1ef2bf260d894b5b202e9308ced12953c0193f 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -498,6 +498,18 @@ The server can also set that default with `--default-tool-constraints basic|auto
+ default applies only when a request omits `tool_constraints` and still declares tools; plain
+ requests without tools and `tool_choice:"none"` keep the native automatic path, and an explicit
+ request field always wins.
++
++`--agent-adapter auto` (the default) recognizes the `WorkBuddy/<version>` product in the
++`User-Agent` of a Chat Completions request. The KVMem adapter replaces verbose descriptions
++of known WorkBuddy tools before the chat template runs. It preserves tool names, schema
++constraints, tool order, and the complete deferred-tool, skill, and subagent catalogs.
++Catalog tools with unrecognized or ambiguous delimiters keep their original descriptions.
++Each turn uses the same rules so an unchanged tool list produces a stable prefix.
++`POST /apply-template` applies the same rules. Use `--agent-adapter workbuddy` on a dedicated
++worker when a proxy replaces the user agent. Use `--agent-adapter off` to preserve original
++descriptions. Tool adaptation reduces prompt size, with the final length determined by the
++model tokenizer and the messages, catalogs, and attachments in the request.
++
+ Explicit `tool_constraints:"basic"` restricts native Qwen calls to declared/allowed tool names and complete
+ terminal call sequences. Non-strict parameter values retain best-effort normalization.
+ An empty non-strict value may share its opening and closing framing newline; it is normalized
+diff --git a/src/serve/agent_adapter.h b/src/serve/agent_adapter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0472f3f505fb6ee739c91522a9c973814f45aad
+--- /dev/null
++++ b/src/serve/agent_adapter.h
+@@ -0,0 +1,171 @@
++#pragma once
++
++#include <initializer_list>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace kvmem {
++
++enum class AgentAdapterMode { Off, Automatic, WorkBuddy };
++
++inline std::optional<AgentAdapterMode> parse_agent_adapter_mode(std::string_view value) {
++    if (value == "off") return AgentAdapterMode::Off;
++    if (value == "auto") return AgentAdapterMode::Automatic;
++    if (value == "workbuddy") return AgentAdapterMode::WorkBuddy;
++    return std::nullopt;
++}
++
++inline bool is_workbuddy_user_agent(std::string_view user_agent) {
++    std::size_t comment_depth = 0;
++    while (!user_agent.empty()) {
++        const char next = user_agent.front();
++        if (comment_depth) {
++            if (next == '(') ++comment_depth;
++            if (next == ')') --comment_depth;
++            user_agent.remove_prefix(next == '\\' && user_agent.size() > 1 ? 2 : 1);
++            continue;
++        }
++        if (next == '(' || next == ' ' || next == '\t') {
++            if (next == '(') ++comment_depth;
++            user_agent.remove_prefix(1);
++            continue;
++        }
++        const auto separator = user_agent.find_first_of(" \t(");
++        const auto product = user_agent.substr(0, separator);
++        constexpr std::string_view workbuddy = "WorkBuddy/";
++        if (product.starts_with(workbuddy) && product.size() > workbuddy.size()) {
++            const auto version = product.substr(workbuddy.size());
++            constexpr std::string_view token_chars =
++                "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++            if (version.find_first_not_of(token_chars) == std::string_view::npos) return true;
++        }
++        if (separator == std::string_view::npos) break;
++        user_agent.remove_prefix(separator);
++    }
++    return false;
++}
++
++namespace agent_adapter_detail {
++
++struct ToolDescription {
++    std::string_view name;
++    std::string_view summary;
++    std::string_view catalog_open = {};
++    std::string_view catalog_close = {};
++};
++
++inline constexpr ToolDescription workbuddy_descriptions[] = {
++    {"Bash", "Run Bash. Prefer file tools. Keep sandboxing on. Retrieve background results with TaskOutput."},
++    {"DeferExecuteTool", "Invoke the exact deferred tool with parameters from ToolSearch."},
++    {"Edit", "Replace exact text in a file. Read it first. Use replace_all deliberately."},
++    {"Glob", "Find paths matching a glob."},
++    {"Grep", "Find regex matches in files. Choose paths, count or content."},
++    {"MultiEdit", "Read the file first. Apply exact replacements in order."},
++    {"PowerShell", "Run Windows PowerShell. Prefer file tools. Keep sandboxing on."},
++    {"Read", "Read a file by absolute path. Use ViewImage for images."},
++    {"TaskCreate", "Create a task with a concrete subject and description."},
++    {"TaskGet", "Get a task and dependencies by ID."},
++    {"TaskOutput", "Retrieve output of a background task. Block only when needed."},
++    {"TaskUpdate", "Update a task by ID. Mark complete after verification."},
++    {"ViewImage", "Inspect an image file."},
++    {"WebFetch", "Fetch a known URL."},
++    {"WebSearch", "Search the web using focused queries. Cite sources used."},
++    {"Write", "Write or overwrite a file. Read existing files first. Prefer Edit for targeted changes."},
++    {"automation_update", "Manage scheduled automations. Supply schedule, time zone and prompt for recurring changes."},
++    {"present_files", "Present existing local deliverables to the user."},
++    {"show_widget", "Render a widget using widget_guidelines."},
++    {"widget_guidelines", "Get authoring rules for the requested widget modules."},
++    {"Agent", "Delegate an independent task. Match subagent_type to its access. Assign research only to read-only agents.",
++     "<avaliable_subagents>", "</avaliable_subagents>"},
++    {"Skill", "Load a matching skill before acting. Skip already-loaded skills. Use ToolSearch for names in the deferred directory.",
++     "<available_skills>", "</available_skills>"},
++    {"TaskList", "List tasks, IDs, states and dependencies."},
++    {"ToolSearch", "Discover deferred tools by exact tool_names or keyword queries. Load schema, then call DeferExecuteTool.",
++     "<available_deferred_tools>", "</available_deferred_tools>"},
++};
++
++inline std::optional<std::string> compact_description(const ToolDescription& tool,
++                                                       std::string_view original) {
++    std::string result(tool.summary);
++    if (tool.catalog_open.empty()) return result;
++    const auto start = original.find(tool.catalog_open);
++    const auto end = original.find(tool.catalog_close);
++    if (start == std::string_view::npos || end == std::string_view::npos ||
++        end < start + tool.catalog_open.size() ||
++        original.find(tool.catalog_open, start + tool.catalog_open.size()) != std::string_view::npos ||
++        original.find(tool.catalog_close, end + tool.catalog_close.size()) != std::string_view::npos) {
++        return std::nullopt;
++    }
++    result += '\n';
++    result += original.substr(start, end + tool.catalog_close.size() - start);
++    return result;
++}
++
++template<class Json>
++void remove_schema_descriptions(Json& schema) {
++    if (!schema.is_object()) return;
++    const auto description = schema.find("description");
++    if (description != schema.end() && description->is_string()) schema.erase(description);
++
++    // Visit schema-bearing keywords only. Literal defaults, examples, consts and enums
++    // may themselves contain an application field named "description".
++    for (const auto* key : {"properties", "patternProperties", "$defs", "definitions",
++                            "dependentSchemas", "dependencies"}) {
++        auto child = schema.find(key);
++        if (child != schema.end() && child->is_object()) {
++            for (auto& entry : *child) remove_schema_descriptions(entry);
++        }
++    }
++    for (const auto* key : {"allOf", "anyOf", "oneOf", "prefixItems", "items"}) {
++        auto child = schema.find(key);
++        if (child != schema.end() && child->is_array()) {
++            for (auto& entry : *child) remove_schema_descriptions(entry);
++        }
++    }
++    for (const auto* key : {"items", "additionalItems", "additionalProperties", "contains",
++                            "if", "then", "else", "not", "propertyNames", "unevaluatedItems",
++                            "unevaluatedProperties", "contentSchema"}) {
++        auto child = schema.find(key);
++        if (child != schema.end()) remove_schema_descriptions(*child);
++    }
++}
++
++} // namespace agent_adapter_detail
++
++// Apply once per request, before chat-template rendering. Uses the caller's
++// OpenAI JSON type and has no dependency on a backend, a tokenizer, or sessions.
++template<class Json>
++void adapt_agent_tools(Json& request, std::string_view user_agent,
++                       AgentAdapterMode mode = AgentAdapterMode::Automatic) {
++    if (mode == AgentAdapterMode::Off ||
++        (mode == AgentAdapterMode::Automatic && !is_workbuddy_user_agent(user_agent))) return;
++    if (!request.is_object()) return;
++    auto tools = request.find("tools");
++    if (tools == request.end() || !tools->is_array()) return;
++    for (auto& item : *tools) {
++        if (!item.is_object()) continue;
++        const auto type = item.find("type");
++        auto function = item.find("function");
++        if (type == item.end() || *type != "function" || function == item.end() ||
++            !function->is_object()) continue;
++        const auto name = function->find("name");
++        auto description = function->find("description");
++        auto schema = function->find("parameters");
++        if (name == function->end() || !name->is_string() || description == function->end() ||
++            !description->is_string() || (schema != function->end() && !schema->is_object())) continue;
++        const std::string_view name_text = name->template get_ref<const std::string&>();
++        for (const auto& tool : agent_adapter_detail::workbuddy_descriptions) {
++            if (tool.name != name_text) continue;
++            auto summary = agent_adapter_detail::compact_description(
++                tool, description->template get_ref<const std::string&>());
++            if (summary) {
++                *description = *summary;
++                if (schema != function->end()) agent_adapter_detail::remove_schema_descriptions(*schema);
++            }
++            break;
++        }
++    }
++}
++
++} // namespace kvmem
+diff --git a/src/serve/llamacpp_http.cpp b/src/serve/llamacpp_http.cpp
+index b0e4ed663edce1113a958b30bc40efc2861e0640..243c2e904ac2f7528c0cfc177dd68da3c4706ad8 100644
+--- a/src/serve/llamacpp_http.cpp
++++ b/src/serve/llamacpp_http.cpp
+@@ -173,7 +173,8 @@ void HttpServer::handle_detokenize(const httplib::Request& req, httplib::Respons
+ }
+ 
+ void HttpServer::handle_apply_template(const httplib::Request& req, httplib::Response& res) const {
+-    const RequestJson body          = parse_object_body(req);
++    RequestJson body = parse_object_body(req);
++    kvmem::adapt_agent_tools(body, req.get_header_value("User-Agent"), options_.agent_adapter);
+     const OpenAIChatRequest request = parse_chat_completion_request(body, request_limits(options_));
+     const ModelRegistry::Lease lease = lease_host_model(request.model, req);
+     const std::string prompt         = lease.service().render_prompt(
+diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
+index 2ac2db8319ce2fed5ea1356750f2000eddea037e..3e9c9ea6b934c1de110189884d1335be6ee78aaa 100644
+--- a/src/serve/openai_chat_http.cpp
++++ b/src/serve/openai_chat_http.cpp
+@@ -27,8 +27,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
+     ContextCacheHints cache_hints;
+     ModelRegistry::Lease lease;
+     try {
+-        const RequestLimits limits       = request_limits(options_);
+-        const auto body                  = parse_json_body(req);
++        const RequestLimits limits = request_limits(options_);
++        auto body = parse_json_body(req);
++        kvmem::adapt_agent_tools(body, req.get_header_value("User-Agent"), options_.agent_adapter);
+         request                          = parse_chat_completion_request(body, limits);
+         cache_hints                      = parse_chat_context_cache_hints(body);
+         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index 3d5b34b14561c01158f569366f9b292bcc7a4b8d..cf241762ca9b7fd0c8dc5b0d56261f6829a43d2c 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -724,6 +724,9 @@ std::string serve_usage_text(const char* argv0) {
+            "                                default for requests omitting the tool_constraints\n"
+            "                                field; upgrades only requests that declare tools,\n"
+            "                                an explicit request field always wins\n"
++           "  --agent-adapter off|auto|workbuddy\n"
++           "                                compact WorkBuddy tool descriptions in Chat Completions\n"
++           "                                auto (default) recognizes the WorkBuddy User-Agent\n"
+            "  --unconstrained-response-format\n"
+            "                                without --structured-output, generate such a\n"
+            "                                request unconstrained instead of refusing it\n"
+@@ -1888,6 +1891,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+             }
+             continue;
+         }
++        if (arg == "--agent-adapter") {
++            const auto mode = kvmem::parse_agent_adapter_mode(require_value("--agent-adapter"));
++            if (!mode) throw std::invalid_argument("--agent-adapter must be 'off', 'auto', or 'workbuddy'");
++            options.agent_adapter = *mode;
++            continue;
++        }
+         if (product::switch_option(arg, "structured-output-instruction", [&](bool on) { options.structured_output_instruction = on; })) {
+             continue;
+         }
+diff --git a/src/serve/serve_options.h b/src/serve/serve_options.h
+index b8a6f5f895d17947fc00b9023700bb210e6e8ca1..f2b0d21046f54fe305929dee8a398d96211f0e92 100644
+--- a/src/serve/serve_options.h
++++ b/src/serve/serve_options.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "serve/agent_adapter.h"
+ #include "ninfer/base.h"
+ #include "ninfer/engine_options.h"
+ #include "ninfer/kv_cache_storage.h"
+@@ -227,6 +228,7 @@ struct ServeOptions {
+     // tool_constraints field. Only tool-carrying requests are upgraded; an explicit request
+     // field still wins. Nullopt keeps the native automatic default.
+     std::optional<ToolConstraintMode> default_tool_constraints;
++    kvmem::AgentAdapterMode agent_adapter = kvmem::AgentAdapterMode::Automatic;
+     bool concurrent_prefill = false; // admit to free lanes while other requests prefill
+     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
+     bool recover_invariant_failures = false;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 909a230f460bd649398991c32885d01b06492a0b..fc5ef48c5d0627a8f1f8c6edf5f4090760f40269 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -16,6 +16,8 @@ include(models/dspine/tests.cmake)
+ ninfer_add_test(ninfer_tool_constraints_test STANDALONE
+   SOURCES models/qwen3_5/test_tool_constraints.cpp LIBRARIES ninfer_serve ninfer_model_runtime ninfer_text)
+ ninfer_stage_runtime_dlls(ninfer_tool_constraints_test)
++ninfer_add_test(ninfer_agent_adapter_test STANDALONE
++  SOURCES serve/test_agent_adapter.cpp LIBRARIES ninfer::json)
+ include(ops/tests.cmake)
+ 
+ ninfer_finalize_bundle(ninfer_tests)
+diff --git a/tests/serve/test_agent_adapter.cpp b/tests/serve/test_agent_adapter.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e8264878aa7baeb196953b2b04ae62cbf51ac01
+--- /dev/null
++++ b/tests/serve/test_agent_adapter.cpp
+@@ -0,0 +1,126 @@
++#include "serve/agent_adapter.h"
++
++#include <nlohmann/json.hpp>
++
++#include <iostream>
++#include <stdexcept>
++
++namespace {
++
++using Json = nlohmann::ordered_json;
++using kvmem::AgentAdapterMode;
++constexpr std::string_view workbuddy = "CLI/2.176.0 WorkBuddy/2.176.0";
++
++void require(bool result, const char* message) {
++    if (!result) throw std::runtime_error(message);
++}
++
++void check_detection() {
++    require(kvmem::is_workbuddy_user_agent(workbuddy), "WorkBuddy product detection");
++    require(kvmem::is_workbuddy_user_agent("CLI/2.176.0 (comment) WorkBuddy/2.176.0"),
++            "WorkBuddy product after a comment");
++    for (const auto* user_agent : {"", "OtherWorkBuddy/1.0", "curl/8.0", "CLI/2.176.0 WorkBuddy/",
++                                  "CLI/2.176.0 (like WorkBuddy/2.176.0)",
++                                  "CLI/2.176.0 (nested (product WorkBuddy/2.176.0) comment)",
++                                  R"(CLI/2.176.0 (escaped \) WorkBuddy/2.176.0))",
++                                  "CLI/2.176.0 WorkBuddy/2.176.0)"}) {
++        require(!kvmem::is_workbuddy_user_agent(user_agent), "unrelated User-Agent matched");
++    }
++    require(kvmem::parse_agent_adapter_mode("auto") == AgentAdapterMode::Automatic, "automatic mode");
++    require(kvmem::parse_agent_adapter_mode("off") == AgentAdapterMode::Off, "off mode");
++    require(kvmem::parse_agent_adapter_mode("workbuddy") == AgentAdapterMode::WorkBuddy, "explicit mode");
++    require(!kvmem::parse_agent_adapter_mode("other"), "unknown mode accepted");
++}
++
++void check_request() {
++    const Json input = Json::parse(R"({
++      "messages":[{"role":"system","content":"Project rules"},{"role":"user","content":"Edit a file"}],
++      "tool_choice":{"type":"function","function":{"name":"Write"}},
++      "tools":[
++        {"type":"function","function":{"name":"Write","description":"Original Write notes","strict":true,
++          "parameters":{"type":"object","description":"Root notes","additionalProperties":false,
++            "properties":{"file_path":{"type":"string","description":"Absolute file path","minLength":1},
++              "content":{"type":"string","description":"Complete replacement"},
++              "description":{"type":"object","description":"A field named description",
++                "default":{"description":"Default literal"},
++                "enum":[{"description":"An enum literal"}],
++                "properties":{"description":{"const":{"description":"A constant literal"}}}}},
++            "required":["file_path","content"]}}},
++        {"type":"function","function":{"name":"UnknownMcpTool","description":"Keep these notes",
++          "parameters":{"description":"Keep this parameter annotation"}}},
++        {"type":"function","function":{"name":"ToolSearch",
++          "description":"Lookup instructions\n<available_deferred_tools>\nnamespace__one: First\nnamespace__two: Second\n</available_deferred_tools>\n"}},
++        {"type":"function","function":{"name":"Skill",
++          "description":"Skill instructions\n<available_skills>\n- workbuddy-pptx\n</available_skills>"}},
++        {"type":"function","function":{"name":"Agent",
++          "description":"Delegation instructions\n<avaliable_subagents>\n- general-purpose\n</avaliable_subagents>"}}
++      ]
++    })");
++
++    Json request = input;
++    kvmem::adapt_agent_tools(request, "curl/8.0");
++    require(request == input, "automatic mode must leave other clients alone");
++    kvmem::adapt_agent_tools(request, workbuddy, AgentAdapterMode::Off);
++    require(request == input, "off mode must leave WorkBuddy alone");
++    kvmem::adapt_agent_tools(request, workbuddy);
++    require(request["messages"] == input["messages"] && request["tool_choice"] == input["tool_choice"],
++            "conversation and tool choice must survive adaptation");
++    require(request["tools"].size() == input["tools"].size(), "tool count changed");
++    require(request["tools"][1] == input["tools"][1], "unknown tool changed");
++
++    auto expected = input["tools"][0]["function"];
++    auto& schema = expected["parameters"];
++    schema.erase("description");
++    schema["properties"]["file_path"].erase("description");
++    schema["properties"]["content"].erase("description");
++    schema["properties"]["description"].erase("description");
++    const auto& rewritten = request["tools"][0]["function"];
++    const auto write_summary = rewritten["description"].get<std::string>();
++    require(write_summary.find("Read existing files first") != std::string::npos,
++            "Write must retain its read-before-overwrite instruction");
++    expected["description"] = write_summary;
++    require(rewritten == expected, "only Write annotations should change");
++
++    for (int i = 2; i < 5; ++i) {
++        const auto old_description = input["tools"][i]["function"]["description"].get<std::string>();
++        const auto new_description = request["tools"][i]["function"]["description"].get<std::string>();
++        const auto catalog = old_description.substr(old_description.find('<'));
++        require(new_description.find(catalog.substr(0, catalog.rfind('>') + 1)) != std::string::npos,
++                "client discovery catalog was modified");
++    }
++
++    Json replay = request;
++    replay["messages"].push_back({{"role", "assistant"}, {"content", "Continuing"}});
++    kvmem::adapt_agent_tools(replay, workbuddy);
++    require(replay["tools"] == request["tools"], "later rounds must keep a stable adapted tool prefix");
++    Json forced = input;
++    kvmem::adapt_agent_tools(forced, "", AgentAdapterMode::WorkBuddy);
++    require(forced == request, "explicit WorkBuddy mode must work without a User-Agent");
++
++    Json malformed = Json::parse(R"({"tools":[null,{"type":"function","function":{"name":"ToolSearch",
++        "description":"Preserve <available_deferred_tools> if the closing marker is absent."}}]})");
++    const auto original = malformed;
++    kvmem::adapt_agent_tools(malformed, workbuddy);
++    require(malformed == original, "malformed declarations and partial catalogs must survive");
++
++    for (const auto* description : {
++             "New catalog format without the known markers",
++             "</available_deferred_tools><available_deferred_tools>catalog</available_deferred_tools>",
++             "<available_deferred_tools>catalog</available_deferred_tools></available_deferred_tools>"}) {
++        malformed["tools"][1]["function"]["description"] = description;
++        const auto unchanged = malformed;
++        kvmem::adapt_agent_tools(malformed, workbuddy);
++        require(malformed == unchanged, "unknown or ambiguous catalogs must survive");
++    }
++}
++
++} // namespace
++
++int main() try {
++    check_detection();
++    check_request();
++    return 0;
++} catch (const std::exception& error) {
++    std::cerr << error.what() << '\n';
++    return 1;
++}
