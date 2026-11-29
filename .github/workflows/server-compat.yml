@@ -21,6 +21,7 @@ jobs:
       run_ci: ${{ steps.classify.outputs.run_ci }}
       run_cuda: ${{ steps.classify.outputs.run_cuda }}
       run_native: ${{ steps.classify.outputs.run_native }}
+      run_llama_server: ${{ steps.classify.outputs.run_llama_server }}
       run_radiance: ${{ steps.classify.outputs.run_radiance }}
     steps:
       - uses: actions/checkout@v4
@@ -175,6 +176,18 @@ jobs:
         run: |
           python3 scripts/prepare-backends.py --backend llamacpp
           python3 scripts/prepare-backends.py --backend llamacpp --check
+      - name: Compile the changed llama.cpp server object
+        if: needs.changes.outputs.run_llama_server == 'true'
+        run: |
+          build="$RUNNER_TEMP/llama-server-host"
+          cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DKVMEM_BUILD_LLAMA=ON -DKVMEM_BUILD_SERVER_TESTS=OFF \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DGGML_HIP=OFF
+          target=CMakeFiles/llama-kvmem-server.dir/tools/llama-kvmem-server.cpp.o
+          plan="$(ninja -C "$build" -n -d explain "$target" 2>&1)" || { printf '%s\n' "$plan"; exit 1; }
+          printf '%s\n' "$plan"
+          grep -Fx "[1/1] Building CXX object $target" <<<"$plan"
+          ninja -C "$build" -j8 "$target"
       - name: Validate PolyStrata integration patch and adapters
         run: |
           python3 scripts/prepare-backends.py --backend polystrata

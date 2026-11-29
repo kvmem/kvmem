@@ -2350,6 +2350,17 @@ int main(int argc, char ** argv) {
         st.log.start();
         LOG_INF("slot   processing task, n_prompt = %d, n_predict = %d\n", (int) toks.size(), cr.max_tokens);
         auto timings = std::make_shared<json>(json::object());
+        const auto report_prefill = [&st, &monitor, monitor_id, request_metrics](int rows, int remaining, int cached) {
+            st.log.prefilled(rows, remaining);
+            auto & partial = request_metrics->stats.native;
+            partial.n_prompt_processed += rows;
+            partial.t_prompt_last = ggml_time_us();
+            monitor.update(monitor_id, {
+                {"cached_tokens", cached},
+                {"prompt_processed_tokens", cached + partial.n_prompt_processed},
+                {"prefill_elapsed_ms", double(partial.t_prompt_last - partial.t_start) / 1000.0},
+            });
+        };
         kvmem_diag("KVMEM_TRACE generated_history_rows=%zu\n", history_rows);
         // 1:1 upstream timings block (server-context.cpp): prompt/predicted counts, ms, per-token and per-second rates.
         // 中文：对齐上游的 timings 统计块——prompt/predicted 的计数、耗时、每 token 与每秒速率，供 /v1 响应回传
@@ -2515,16 +2526,10 @@ int main(int argc, char ** argv) {
             auto monitor_error = std::make_shared<std::atomic<bool>>(false);
             res.set_chunked_content_provider("text/event-stream",
                 [slot, &st, &req, toks, cid, request_id, created, max_tokens, sparams, formatted, stops, publish_history,
-                 spec_stream, ctx, vocab, make_emit_gen_wall, timings, request_metrics, set_spec_metrics, timings_per_token, include_usage, is_responses, monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
+                 spec_stream, ctx, vocab, make_emit_gen_wall, report_prefill, timings, request_metrics, set_spec_metrics,
+                 timings_per_token, include_usage, is_responses, monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
                     kvmem_execution_scope execution(st.execution.get());
                     StreamIo io;
-                    io.on_prefill = [&st, request_metrics](int rows, int remaining) {
-                        st.log.prefilled(rows, remaining);
-                        auto & partial = request_metrics->stats.native;
-                        partial.n_prompt_processed += rows;
-                        partial.t_prompt_last = ggml_time_us();
-                    };
-                    request_metrics->stats.start(ggml_time_us());
                     io.sink = &sink;
                     io.req = &req;
                     auto send = [&](const std::string & payload) -> bool {
@@ -2593,8 +2598,12 @@ int main(int argc, char ** argv) {
                         sink.done();
                         return true;
                     }
-                    const auto t_turn0 = std::chrono::steady_clock::now();
                     int n_cache_hit = 0;
+                    io.on_prefill = [&report_prefill, &n_cache_hit](int rows, int remaining) {
+                        report_prefill(rows, remaining, n_cache_hit);
+                    };
+                    request_metrics->stats.start(ggml_time_us());
+                    const auto t_turn0 = std::chrono::steady_clock::now();
                     if (!llama_driver_prepare(st, toks, &io, &n_cache_hit)) {
                         if (!io.aborted) {
                             send(json{{"error", st.mm_error.empty() ? "prefill/retrieval failed" : st.mm_error}}.dump());
@@ -2855,14 +2864,11 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"error", st.mm_error}}.dump(), "application/json");
             return false;
         };
-        io.on_prefill = [&st, request_metrics](int rows, int remaining) {
-            st.log.prefilled(rows, remaining);
-            auto & partial = request_metrics->stats.native;
-            partial.n_prompt_processed += rows;
-            partial.t_prompt_last = ggml_time_us();
+        io.on_prefill = [&report_prefill, &n_cache_hit](int rows, int remaining) {
+            report_prefill(rows, remaining, n_cache_hit);
         };
-        request_metrics->stats.start(ggml_time_us());
         io.req = &req;
+        request_metrics->stats.start(ggml_time_us());
         const auto t_turn0 = std::chrono::steady_clock::now();
         if (!llama_driver_prepare(st, toks, &io, &n_cache_hit)) {
             if (io.aborted) {

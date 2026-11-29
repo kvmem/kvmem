@@ -59,11 +59,11 @@
   }
   function meanSpeed(row) { return row?.decode_tps_mean ?? row?.decode_tps; }
   function prefillMetrics(snapshot, row, active) {
-    const live = ['ninfer','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
+    const live = ['llamacpp','ninfer','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
     if (!live) return {live: false, rate: row?.prefill_tps, ms: row?.prefill_ms,
       tokens: row?.prompt_new_tokens ?? (number(row?.prompt_tokens) && number(row?.cached_tokens)
         ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null)};
-    // NInfer's completed prompt frontier includes the reused prefix. Only newly
+    // The completed prompt frontier includes the reused prefix. Only newly
     // computed tokens belong in the rate, using the same native progress clock.
     const processed = row.prompt_processed_tokens, cached = row.cached_tokens;
     const valid = number(processed) && number(cached) && cached >= 0 && processed >= cached &&
