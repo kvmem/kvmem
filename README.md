@@ -34,7 +34,7 @@ The table covers the main GPU families for **KVMem**, with package and source-bu
 | Backend | GPU families / example cards | Scope |
 |---|---|---|
 | **NInfer** | **NVIDIA RTX 20 / 30 / 40 / 50**, **TITAN RTX**, **Tesla V100** | CUDA only. V100 needs an `sm_70` / CUDA 12 build or a matching older package. A100-class `sm_80` is a source compatibility target without KVMem hardware qualification. |
-| **llama.cpp** | **NVIDIA RTX 20 / 30 / 40 / 50** (CUDA); **AMD Radeon RX 6800 / 6900**, **RX 7700 XT / 7800 XT / 7900 XT / XTX**, **RX 9060 XT / 9070 / 9070 XT** (HIP/ROCm) | AMD availability depends on the SDK, OS and compiled GPU targets; see the [ROCm guide](docs/rocm.md). RX 9060 XT has recorded KVMem long-context tests. |
+| **llama.cpp** | **NVIDIA RTX 20 / 30 / 40 / 50** (CUDA); **Tesla P100** (experimental `sm_60` source build only); **AMD Radeon RX 6800 / 6900**, **RX 7700 XT / 7800 XT / 7900 XT / XTX**, **RX 9060 XT / 9070 / 9070 XT** (HIP/ROCm) | The Tesla P100 path is experimental and source-build-only; see the [Pascal guide](docs/llamacpp-pascal-sm60.md). AMD availability depends on the SDK, OS and compiled GPU targets; see the [ROCm guide](docs/rocm.md). RX 9060 XT has recorded KVMem long-context tests. |
 | **PolyStrata** | **NVIDIA RTX 20 / 30 / 40 / 50** | KVMem uses one CUDA GPU. The opt-in AMD HIP source integration is **experimental**, pending AMD inference qualification; see [integration status](docs/polystrata-integration.md). |
 
 RTX examples include **2060 / 2080 Ti**, **3060 / 3090**, **4060 Ti / 4090**, and **5050 Laptop / 5060 Ti / 5090**. The series name alone does not guarantee enough VRAM for a chosen model and configuration.
@@ -115,7 +115,7 @@ The NInfer worker also builds as a container image: `scripts/docker/build.sh` pr
 | KV retrieval and memory | [Graph recall](docs/graph-recall.md) · [RAM / SSD tiering](docs/active-kv-tiering.md) |
 | Design and backend integration | [Architecture](docs/architecture.md) · [Memory backend contract](docs/memory-backend-contract.md) |
 | Radiance on AMD | [Windows and Linux integration guide](docs/radiance-integration.md) · [Benchmark comparisons](docs/radiance/PERFORMANCE-COMPARISON.md) · [Radiance 1.17 execution and transfer measurements](docs/radiance-execution-overhead-20261107.md) |
-| Builds and releases | [Development workflow](docs/multi-backend-repository.md) · [Backend versions and licenses](backends/versions.json) · [Docker image](docs/docker-image.md) |
+| Builds and releases | [Development workflow](docs/multi-backend-repository.md) · [Experimental NVIDIA Pascal / Tesla P100 source build](docs/llamacpp-pascal-sm60.md) · [Backend versions and licenses](backends/versions.json) · [Docker image](docs/docker-image.md) |
 | Tests and performance | [Validation records](docs/multi-backend-validation.md) · [Performance report](docs/recommended-config-performance.md) · [Benchmark data](docs/benchmarks/) |
 
 Reports retain their original versions, hardware and settings; their results do not apply to every package or device. Browse [docs/](docs/) for more topics.
