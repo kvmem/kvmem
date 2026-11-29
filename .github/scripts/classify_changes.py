@@ -7,6 +7,7 @@ import subprocess
 
 DOC_SUFFIXES = {'.md', '.rst', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.pdf'}
 WORKFLOW = '.github/workflows/server-compat.yml'
+LLAMA_SERVER = 'tools/llama-kvmem-server.cpp'
 CUDA_JOBS = ('cuda-build-linux', 'polystrata-cuda-build-linux', 'polystrata-hip-build-linux')
 NON_CUDA_PATHS = {
     WORKFLOW, '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py',
@@ -15,6 +16,7 @@ NON_CUDA_PATHS = {
     'scripts/windows/start-backend.ps1', 'scripts/windows/start-ninfer.ps1',
     'scripts/windows/start-server.ps1', 'scripts/windows/test-backend-launcher.ps1',
     'scripts/windows/test-launcher.ps1',
+    LLAMA_SERVER,
 }
 CONSOLE_PATHS = {
     'scripts/windows/token-settings.ps1', 'scripts/windows/start-ninfer.ps1', 'scripts/windows/test-backend-launcher.ps1',
@@ -275,6 +277,12 @@ def requires_cuda(paths, before, after, cwd=None):
     return False
 
 
+def requires_llama_server(paths, cuda):
+    # The HTTP server translation unit can be built with the CPU-only llama
+    # headers. Changes to backend inputs still take the full CUDA route.
+    return not cuda and LLAMA_SERVER in paths
+
+
 def classify(event_name, event, cwd=None):
     if event_name == 'workflow_dispatch':
         return True, True, 'manual dispatch always runs full CI', []
@@ -311,13 +319,16 @@ def main():
         before, after = event.get('before'), event.get('after')
     native = full and requires_native(paths, before, after)
     radiance = full and (native or radiance_only_change(paths, before, after))
+    llama_server = requires_llama_server(paths, cuda)
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         output.write('run_ci=' + str(full).lower() + '\n')
         output.write('run_cuda=' + str(cuda).lower() + '\n')
         output.write('run_native=' + str(native).lower() + '\n')
         output.write('run_radiance=' + str(radiance).lower() + '\n')
+        output.write('run_llama_server=' + str(llama_server).lower() + '\n')
     print(json.dumps({'run_ci': full, 'run_cuda': cuda, 'run_native': native,
-                      'run_radiance': radiance, 'reason': reason, 'paths': paths}, ensure_ascii=True))
+                      'run_radiance': radiance, 'run_llama_server': llama_server,
+                      'reason': reason, 'paths': paths}, ensure_ascii=True))
 
 
 if __name__ == '__main__':

@@ -256,6 +256,20 @@ class DocumentationChangesTest(unittest.TestCase):
                       'scripts/linux/build-engine.sh', 'scripts/launcher/../../CMakeLists.txt'):
             self.assertTrue(changes.requires_native(paths + [extra]))
 
+    def test_llama_server_changes_compile_the_server_object_without_cuda(self):
+        paths = ['tools/llama-kvmem-server.cpp', 'ui/monitor/monitor.js', 'ui/test-monitor.cjs']
+        self.assertTrue(changes.requires_native(paths))
+        cuda = changes.requires_cuda(paths, 'a', 'b')
+        self.assertFalse(cuda)
+        self.assertTrue(changes.requires_llama_server(paths, cuda))
+        self.assertFalse(changes.requires_llama_server(paths[1:], cuda))
+        for extra in ('CMakeLists.txt', 'backends/llamacpp', 'kvmem/src/cuda/quantize.cu'):
+            with self.subTest(extra=extra):
+                all_paths = paths + [extra]
+                cuda = changes.requires_cuda(all_paths, 'a', 'b')
+                self.assertTrue(cuda)
+                self.assertFalse(changes.requires_llama_server(all_paths, cuda))
+
     def test_launchers_do_not_recompile_unchanged_cuda(self):
         paths = ['scripts/windows/start-ninfer.ps1', 'scripts/windows/test-backend-launcher.ps1', 'README.md']
         self.assertTrue(changes.requires_ci(paths))

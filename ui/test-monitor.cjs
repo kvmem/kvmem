@@ -425,6 +425,19 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('历史请求'));
     await expectPrefill('1,234');
     await page.selectOption('[data-request-select]','');recent=[];
+    const llamaPrefill = {...prefillRow, id:'llama-prefill'};
+    fixtureScenario = {backend:'llamacpp',active:[{...llamaPrefill,
+      prompt_processed_tokens:null,prefill_elapsed_ms:null,cached_tokens:null}]};
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('llama-prefill'));
+    await expectPrefill('—');
+    fixtureScenario.active = [{...llamaPrefill,prompt_processed_tokens:1024,cached_tokens:0}];
+    await expectPrefill('2,000');
+    assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 0/);
+    fixtureScenario.active = [{...llamaPrefill,prefill_elapsed_ms:1024}];
+    await expectPrefill('1,000');
+    assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
+    fixtureScenario.active = [{...finalPrefill,id:llamaPrefill.id}];
+    await expectPrefill('1,234');
     fixtureScenario = {backend:'polystrata'};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '8.0');
     await expectPrefill('50');
