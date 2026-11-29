@@ -91,7 +91,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "c56b0a27087e32ab26215110bd2732f95eb1f251",
+    "patched_tree": "5f6560ff0629cd92ee9da9997b03a08d820248a7",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -154,6 +154,24 @@
           "ninfer-kvmem-vision-overlay"
         ],
         "after_tree": "c56b0a27087e32ab26215110bd2732f95eb1f251"
+      },
+      {
+        "id": "ninfer-layerwise-rolling-gen",
+        "path": "backends/patches/ninfer-layerwise-rolling-gen.patch",
+        "sha256": "4497a572468ba29387c0bc13eb008cef74ab6ef9c95a1a557584edd90f9a1140",
+        "requires": [
+          "ninfer-layerwise-output-budget"
+        ],
+        "after_tree": "64d954cc8c7376be64a8ef7153a946c78c3e9994"
+      },
+      {
+        "id": "ninfer-workbuddy-agent-adapter",
+        "path": "backends/patches/ninfer-workbuddy-agent-adapter.patch",
+        "sha256": "93ed1a0a744df5e7b5c7d9a76ccf1f1ab616c8e66a2510d8d34a9bd2912206d4",
+        "requires": [
+          "ninfer-layerwise-rolling-gen"
+        ],
+        "after_tree": "5f6560ff0629cd92ee9da9997b03a08d820248a7"
       }
     ]
   },
