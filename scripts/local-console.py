@@ -302,7 +302,7 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'INFO '):
+            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:

@@ -105,6 +105,14 @@ class LayerwiseLauncherTest(unittest.TestCase):
         profile = strategy_profile(cap, 'layerwise')
         self.assertEqual(resource_defaults(profile)['LayerwiseMetadataMiB'], 1024<<20)
         self.assertEqual(resource_defaults(contract()['recall_strategies']['layerwise']), {})
+        auto_staging_cap = contract(
+            staging_default='auto',
+            default_resources=dict(activation_ram_bytes=256<<20,activation_disk_bytes=0,
+                                   activation_metadata_bytes=128<<20))
+        auto_profile = strategy_profile(auto_staging_cap, 'layerwise')
+        self.assertEqual(auto_profile.get('staging_default'), 'auto')
+        self.assertNotIn('LayerwiseStagingMiB', resource_defaults(auto_profile))
+        require_launch_features(auto_staging_cap, build_plan(self.config())['effective_parameters'])
         p = build_plan(self.config(LayerwiseMetadataMiB=256))['effective_parameters']
         require_launch_features(cap, p)
         self.assertEqual(p['LayerwiseMetadataMiB'],256)

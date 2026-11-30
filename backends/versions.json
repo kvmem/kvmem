@@ -100,7 +100,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a",
+    "patched_tree": "7a63c2fe8042b3003b714c271e253f31e169be62",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -199,6 +199,15 @@
           "ninfer-layerwise-auto-budget"
         ],
         "after_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a"
+      },
+      {
+        "id": "ninfer-layerwise-auto-staging",
+        "path": "backends/patches/ninfer-layerwise-auto-staging.patch",
+        "sha256": "9d92a104f3d6649bb2d7facc72090019327bc48c6c3577863d57efc8c94fbada",
+        "requires": [
+          "ninfer-layerwise-budget-graph"
+        ],
+        "after_tree": "7a63c2fe8042b3003b714c271e253f31e169be62"
       }
     ]
   },

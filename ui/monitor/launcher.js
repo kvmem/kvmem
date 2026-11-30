@@ -210,7 +210,9 @@
         if(input.value===input.dataset.workerDefault)input.value='';
         delete input.dataset.workerDefault;delete input.dataset.defaultWorker;delete input.dataset.uiOnly;
       }
-      input.placeholder=tr('未报告','Not reported');
+      const autoDefault=(name==='LayerwiseMetadataMiB'&&profile?.checkpoint_retention?.metadata_default==='auto')||
+        (name==='LayerwiseStagingMiB'&&profile?.staging_default==='auto');
+      input.placeholder=autoDefault?tr('自动','Auto'):tr('未报告','Not reported');
       if(input.value===''&&Object.hasOwn(values,name)){
         input.value=String(values[name]);input.dataset.workerDefault=input.value;input.dataset.defaultWorker=key;input.dataset.uiOnly='true';
       }else if(input.dataset.workerDefault!==undefined&&input.value===input.dataset.workerDefault&&Object.hasOwn(values,name)){
@@ -789,6 +791,8 @@
       const metadata=get('LayerwiseMetadataMiB');
       if(metadata)metadata.placeholder=retention?.metadata_default==='auto'?tr('自动','Auto'):'';
     }
+    const staging=get('LayerwiseStagingMiB');
+    if(staging&&profile?.staging_default==='auto')staging.placeholder=tr('自动','Auto');
     const profiles=layerwise?(profile?.speculative||{}):(info.speculative_capabilities?.[backend]||{none:{},...(backend==='ninfer'?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8}}:{})});
     const baseCap=profiles[mode]||{},historyDefault=mtpHistoryDefault(baseCap),selectedHistory=get('LayerwiseMtpHistory')?.value||historyDefault;
     const historyInput=get('LayerwiseMtpHistory');if(historyInput){historyInput.required=layerwise&&mode==='mtp'&&!historyDefault;const blank=[...historyInput.options].find(option=>!option.value);if(blank)blank.textContent=historyDefault?tr('后端默认：','Worker default: ')+historyDefault:tr('请选择，无默认值','Choose; no default');}
