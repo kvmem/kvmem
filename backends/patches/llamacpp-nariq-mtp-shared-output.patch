@@ -30,13 +30,14 @@ diff --git a/src/llama-model.cpp b/src/llama-model.cpp
          }
      }
  }
-@@ -2570,7 +2570,10 @@
+@@ -2570,7 +2570,11 @@
  
  ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
      const buft_list_t * buft_list_layer = nullptr;
 -    if (tn.bid != -1) {
-+    if (arch == LLM_ARCH_QWEN35 && tn.tensor == LLM_TENSOR_NEXTN_EMBED_TOKENS && !trellis.embed_bands.empty()) {
-+        // Keep the draft's input lookup on the same host buffer path as the banded input embedding.
++    if (arch == LLM_ARCH_QWEN35 && tn.tensor == LLM_TENSOR_NEXTN_EMBED_TOKENS
++            && (!trellis.embed_bands.empty() || (tok_embd != nullptr && trellis_weight(tok_embd) != nullptr))) {
++        // Keep the draft's input lookup on the same host buffer path as a coded input embedding.
 +        buft_list_layer = pimpl->dev_input.buft_list;
 +    } else if (tn.bid != -1) {
          // blocks that are not model layers (e.g. the blocks of a head) go with the output

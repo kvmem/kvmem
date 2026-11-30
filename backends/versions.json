@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "0dfb6236341c26022f4a615f85b3cbe4c26cf160",
+    "patched_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
     "patches": [
       {
         "id": "kvmem",
@@ -86,11 +86,12 @@
       {
         "id": "nariq-mtp-shared-output",
         "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
-        "sha256": "3c26506d3f6d76fe1fe26cb5638b0a10fab629185def7237842ccf041e358ca2",
+        "sha256": "5e71e37b918d90777d8fa97e314a58662b79f2e63c4f9d3c5ffa4ad3e96d6f95",
         "requires": [
           "mtp-logical-position"
         ],
-        "after_tree": "0dfb6236341c26022f4a615f85b3cbe4c26cf160"
+        "after_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
+        "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path."
       }
     ]
   },
