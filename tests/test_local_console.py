@@ -288,6 +288,28 @@ class ConsoleTests(unittest.TestCase):
         self.controller.active_plan['resolved_scoring']=dict(planned,metadata_bytes=256<<20)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
+    def test_layerwise_auto_staging_waits_for_resolved_marker(self):
+        planned=self.controller.scoring_from_argv(['worker','--kvmem-recall-strategy','layerwise'])
+        self.controller.active=self.config
+        self.controller.active_plan={'resolved_scoring':planned}
+        self.controller.log_path.write_text(
+            'KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 '
+            'requested_staging_bytes=0 (0=auto) requested_metadata_bytes=0 (0=auto) '
+            'activation_metadata_bytes=134217728\n'
+            'KVMEM_CHECKPOINT_RETENTION mode=auto target=10 estimated=10 metadata_bytes=1073741824 unit_bytes=1048576 state_bytes=524288\n',
+            encoding='utf-8')
+        status=self.controller.status()
+        self.assertFalse(status['scoring_confirmed'])
+        self.assertNotIn('staging_bytes', status['effective_scoring'])
+        with self.controller.log_path.open('a',encoding='utf-8') as stream:
+            stream.write('KVMEM_LAYERWISE_STAGING mode=auto staging_bytes=39845888 query_chunk=512 projection_bytes=22028288 graph_bytes=136 transfer_min_bytes=16777216\n')
+        status=self.controller.status()
+        self.assertTrue(status['scoring_confirmed'])
+        self.assertEqual(status['effective_scoring']['staging_bytes'], 38 << 20)
+        self.controller.active_plan['resolved_scoring']=dict(planned,staging_bytes=16<<20)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
     def test_mixed_package_components_are_rejected(self):
         package = Path(self.tmp.name) / 'mixed-package'; package.mkdir()
         asset = package / 'launcher.js'; asset.write_text('original', encoding='utf-8')

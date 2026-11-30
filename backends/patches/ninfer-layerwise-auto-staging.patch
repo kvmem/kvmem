@@ -1,0 +1,864 @@
+diff --git a/apps/cli/options.cpp b/apps/cli/options.cpp
+index de644cf0b3130e363be6a2f997f8d6e66c082298..4b98bdda8dcf191d0f771c410045af2582b62066 100644
+--- a/apps/cli/options.cpp
++++ b/apps/cli/options.cpp
+@@ -201,7 +201,7 @@ std::string usage_text(const char* argv0) {
+            "                                layerwise without --spec starts with no drafter\n"
+            "  --kvmem-layerwise-activation-ram-mib N   Query tape RAM (default 256)\n"
+            "  --kvmem-layerwise-activation-disk-mib N  Query tape SSD (default 0)\n"
+-           "  --kvmem-layerwise-staging-mib N          bounded transfer staging (default 16)\n"
++           "  --kvmem-layerwise-staging-mib auto|N     bounded transfer staging in MiB (default auto)\n"
+            "  --kvmem-layerwise-score-tokens N   Mean-K statistics per 64-token page: 32 or 64 (default 64)\n"
+            "  --kvmem-layerwise-half-reduce MODE   32-token half-page scores: sum (default) or max\n"
+            "  --kvmem-re-rope                    Rotate KVMem keys at compact positions\n"
+@@ -867,6 +867,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
+         }
+     }
+     product::apply_kvmem_cli_options(memory,options.kvmem);
++    options.kvmem.layerwise.staging_bytes = retention.staging_bytes;
+     options.kvmem.layerwise.metadata_bytes = retention.metadata_bytes;
+     options.kvmem.checkpoint_target = retention.target;
+     options.kvmem.layerwise_unique_query_anchor = retention.query_anchor;
+diff --git a/apps/serve/main.cpp b/apps/serve/main.cpp
+index fff3824a8257e28b7b4054daadb520c3dc60a85f..dd7edb5f89e4f20e92c6fcf0ccc0ad8d570efbec 100644
+--- a/apps/serve/main.cpp
++++ b/apps/serve/main.cpp
+@@ -241,12 +241,12 @@ int main(int argc, char** argv) {
+                 {"vision_residency", {"resident", "overlay", "cpu"}},
+                 {"model_architectures", {"Qwen3_5ForCausalLM"}},
+                 {"retained_metadata_scope", "program"},
++                {"staging_default", "auto"},
+                 {"checkpoint_retention", {{"default_target", ninfer::kDefaultLayerwiseCheckpointTarget},
+                     {"max_target", ninfer::kMaxLayerwiseCheckpointTarget}, {"metadata_default", "auto"}}},
+                 {"default_resources", {
+                     {"activation_ram_bytes", layerwise_defaults.activation_ram_bytes},
+                     {"activation_disk_bytes", layerwise_defaults.activation_disk_bytes},
+-                    {"staging_bytes", layerwise_defaults.staging_bytes},
+                     {"activation_metadata_bytes", layerwise_defaults.activation_metadata_bytes}
+                 }},
+                 {"speculative", {
+diff --git a/include/ninfer/engine_options.h b/include/ninfer/engine_options.h
+index 989b3ae28079480200ccb564345908ef028eaef6..9331bfd69fb76f3f4bec8940c58b0008b64ee008 100644
+--- a/include/ninfer/engine_options.h
++++ b/include/ninfer/engine_options.h
+@@ -509,6 +509,7 @@ inline constexpr std::uint32_t kDefaultLayerwiseCheckpointTarget = 10;
+ inline constexpr std::uint32_t kMaxLayerwiseCheckpointTarget = 256;
+ inline kvmem::LayerwiseOptions native_layerwise_defaults() noexcept {
+     kvmem::LayerwiseOptions result;
++    result.staging_bytes=0; // Resolve auto after model geometry, prefill chunk and KV layout are known.
+     result.metadata_bytes=0; // Resolve auto after the model StateImage layout is known.
+     return result;
+ }
+diff --git a/src/models/qwen3_5/program/native_layerwise_frontend.cpp b/src/models/qwen3_5/program/native_layerwise_frontend.cpp
+index d8d5ec470c6acb2ab1f2a8f36bcca155442d817c..276e244164778f06c94b221cc2ba71f7529041df 100644
+--- a/src/models/qwen3_5/program/native_layerwise_frontend.cpp
++++ b/src/models/qwen3_5/program/native_layerwise_frontend.cpp
+@@ -1,4 +1,5 @@
+ #include "models/qwen3_5/program/native_layerwise_media.h"
++#include "models/qwen3_5/program/native_layerwise_staging.h"
+ #include "models/qwen3_5/execution/vision.h"
+ #include "models/qwen3_5/frontend/layerwise_query_policy.h"
+ #include <cstdio>
+@@ -132,18 +133,17 @@ void ProgramImpl::activate_layerwise_request(SequenceState& sequence,RequestCont
+     options.query.activation.disk_bytes=limits.activation_disk_bytes;
+     options.query.activation.disk_directory=kvmem_options.disk_path;
+     options.query.activation.metadata_host_bytes=limits.activation_metadata_bytes;
++    const auto effective_query_chunk = layerwise_query_chunk
++        ? layerwise_query_chunk
++        : native_query_tile_capacity(prefill_chunk);
++    options.query.activation.max_tile_tokens = effective_query_chunk;
+     auto projection_staging=std::uint64_t(0);
+     if (const auto evaluation=window.query_evaluation()) {
+-        const auto chunk=static_cast<std::uint32_t>(std::min<std::uint64_t>(prefill_chunk,evaluation->end-evaluation->begin));
+-        projection_staging=parameters.text.tensor_parallel()
+-            ?native_query_tensor_staging_bytes(parameters.model.config().text,chunk,static_cast<std::uint32_t>(device.size()),prompt.has_media()?3u:1u)
+-            :native_query_staging_bytes(parameters.model.config().text,chunk,prompt.has_media()?3u:1u);
+-    }
+-    if (const auto evaluation=window.query_evaluation();evaluation && speculative_backend==SpeculativeBackend::DFlash2) {
+-        const auto extra=native_dflash_feature_staging_bytes(parameters.model.config().text,
+-            static_cast<std::uint32_t>(std::min<std::uint64_t>(prefill_chunk,evaluation->end-evaluation->begin)));
+-        if (extra>UINT64_MAX-projection_staging) throw std::length_error("native DFlash feature staging overflows");
+-        projection_staging+=extra;
++        const auto chunk=native_layerwise_request_query_chunk(effective_query_chunk,evaluation->end-evaluation->begin);
++        projection_staging=native_layerwise_query_projection_bytes(
++            parameters.model.config().text,chunk,parameters.text.tensor_parallel(),
++            static_cast<std::uint32_t>(device.size()),prompt.has_media()?3u:1u,
++            speculative_backend==SpeculativeBackend::DFlash2);
+     }
+     const auto graph_staging=layerwise_graph_feedback?layerwise_graph_feedback->staging_bytes():0;
+     if (graph_staging>=limits.staging_bytes)
+diff --git a/src/models/qwen3_5/program/native_layerwise_staging.h b/src/models/qwen3_5/program/native_layerwise_staging.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0402ec824c37a8fafc6f9741b6f79b978760d1e3
+--- /dev/null
++++ b/src/models/qwen3_5/program/native_layerwise_staging.h
+@@ -0,0 +1,193 @@
++#pragma once
++
++#include "models/qwen3_5/program/native_dflash_features.h"
++#include "models/qwen3_5/program/native_query_runner.h"
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <stdexcept>
++#include <string>
++
++namespace ninfer::models::qwen3_5::detail {
++
++// Decouple internal layerwise Query projection tiling from large external
++// prefill_chunk values (e.g. 2K/4K): ordinary prefill still uses full
++// prefill_chunk, while per-layer Query projection caps its tile at 512 tokens
++// so pinned staging, GPU Query slabs and activation RAM remain bounded.
++inline constexpr std::uint32_t kMaxNativeQueryTileTokens = 512;
++inline constexpr std::uint64_t kDefaultLayerwiseTransferHeadroomBytes = 16ULL << 20;
++
++inline std::uint32_t native_query_tile_capacity(std::uint32_t prefill_chunk) noexcept {
++    return std::min(prefill_chunk, kMaxNativeQueryTileTokens);
++}
++
++inline std::uint32_t native_layerwise_request_query_chunk(std::uint32_t resolved_query_chunk,
++                                                          std::uint64_t evaluation_rows) noexcept {
++    return static_cast<std::uint32_t>(std::min<std::uint64_t>(resolved_query_chunk, evaluation_rows));
++}
++
++inline std::uint64_t native_layerwise_checked_add(std::uint64_t a, std::uint64_t b, const char* what) {
++    if (b > UINT64_MAX - a) throw std::length_error(what);
++    return a + b;
++}
++
++inline std::uint64_t native_layerwise_checked_mul(std::uint64_t a, std::uint64_t b, const char* what) {
++    if (b && a > UINT64_MAX / b) throw std::length_error(what);
++    return a * b;
++}
++
++inline std::uint64_t native_layerwise_round_up_mib(std::uint64_t bytes) {
++    constexpr std::uint64_t mib = 1ULL << 20;
++    const auto rounded = native_layerwise_checked_add(bytes, mib - 1, "layerwise staging MiB rounding overflows");
++    return (rounded / mib) * mib;
++}
++
++inline std::uint64_t native_layerwise_query_projection_bytes(
++    const TextConfig& config, std::uint32_t chunk, bool tensor_parallel, std::uint32_t ranks,
++    std::uint32_t rope_axes, bool dflash2) {
++    auto bytes = tensor_parallel
++        ? native_query_tensor_staging_bytes(config, chunk, ranks, rope_axes)
++        : native_query_staging_bytes(config, chunk, rope_axes);
++    if (dflash2) {
++        const auto extra = native_dflash_feature_staging_bytes(config, chunk);
++        bytes = native_layerwise_checked_add(bytes, extra, "native DFlash feature staging overflows");
++    }
++    return bytes;
++}
++
++struct NativeLayerwiseStagingPlan {
++    bool automatic = false;
++    std::uint64_t staging_bytes = 0;
++    std::uint32_t query_chunk = 0;
++    std::uint64_t graph_bytes = 0;
++    std::uint64_t projection_bytes = 0;
++    std::uint64_t min_transfer_bytes = 0;
++    std::uint64_t transfer_budget_bytes = 0;
++};
++
++inline NativeLayerwiseStagingPlan resolve_native_layerwise_staging(
++    const TextConfig& config, std::uint32_t prefill_chunk, bool tensor_parallel, std::uint32_t ranks,
++    std::uint32_t rope_axes, bool dflash2, std::uint64_t graph_bytes, std::uint64_t min_transfer_bytes,
++    std::uint64_t requested_staging_bytes) {
++    if (!config.attention || !prefill_chunk || !ranks || !min_transfer_bytes || requested_staging_bytes == UINT64_MAX)
++        throw std::invalid_argument("layerwise staging resolution requires valid geometry and finite bounds");
++    const auto nominal_chunk = native_query_tile_capacity(prefill_chunk);
++    const auto per_token = native_layerwise_query_projection_bytes(
++        config, 1u, tensor_parallel, ranks, rope_axes, dflash2);
++    if (!per_token)
++        throw std::invalid_argument("layerwise Query projection staging per token must be positive");
++    const auto full_projection = native_layerwise_query_projection_bytes(
++        config, nominal_chunk, tensor_parallel, ranks, rope_axes, dflash2);
++    const auto fixed_floor = native_layerwise_checked_add(
++        graph_bytes, min_transfer_bytes, "layerwise fixed staging floor overflows");
++
++    if (requested_staging_bytes == 0) {
++        const auto headroom = std::max(kDefaultLayerwiseTransferHeadroomBytes, min_transfer_bytes);
++        const auto required = native_layerwise_checked_add(
++            native_layerwise_checked_add(graph_bytes, full_projection, "layerwise auto staging sum overflows"),
++            headroom, "layerwise auto staging sum overflows");
++        const auto resolved = native_layerwise_round_up_mib(required);
++        return {true, resolved, nominal_chunk, graph_bytes, full_projection, min_transfer_bytes,
++                resolved - graph_bytes - full_projection};
++    }
++
++    const auto hard_minimum = native_layerwise_checked_add(
++        fixed_floor, per_token, "layerwise minimum staging bound overflows");
++    if (requested_staging_bytes < hard_minimum) {
++        const auto min_mib = native_layerwise_round_up_mib(hard_minimum) >> 20;
++        const auto req_mib = requested_staging_bytes >> 20;
++        throw std::invalid_argument(
++            "layerwise staging budget (" + std::to_string(req_mib) +
++            " MiB) cannot fit graph control, one KV/state transfer page and a Query projection tile; "
++            "raise --kvmem-layerwise-staging-mib to at least " + std::to_string(min_mib) + " or use auto");
++    }
++
++    const auto available_for_projection = requested_staging_bytes - fixed_floor;
++    const auto max_fit = std::min<std::uint64_t>(nominal_chunk, available_for_projection / per_token);
++    const auto fitted = static_cast<std::uint32_t>(max_fit >= 64u ? (max_fit / 64u) * 64u : max_fit);
++    const auto active_projection = native_layerwise_query_projection_bytes(
++        config, fitted, tensor_parallel, ranks, rope_axes, dflash2);
++    return {false, requested_staging_bytes, fitted, graph_bytes, active_projection, min_transfer_bytes,
++            requested_staging_bytes - graph_bytes - active_projection};
++}
++
++struct NativeLayerwiseQueryResourceCheck {
++    bool ok = true;
++    std::string reason;
++};
++
++inline NativeLayerwiseQueryResourceCheck check_native_layerwise_query_resources(
++    const TextConfig& config, std::uint32_t resolved_query_chunk, std::uint64_t evaluation_rows,
++    bool tensor_parallel, std::uint32_t ranks, std::uint32_t attention_ranks, bool has_media,
++    bool retain_for_mtp, bool dflash2, std::uint32_t dflash_taps, std::uint64_t graph_bytes,
++    std::uint64_t min_transfer_bytes, std::uint64_t staging_bytes, std::uint64_t activation_ram_bytes,
++    std::uint64_t activation_disk_bytes, bool has_disk_directory) {
++    if (!evaluation_rows) return {true, {}};
++    if (!config.attention || !resolved_query_chunk || !ranks)
++        return {false, "native Query resource check lacks valid model geometry"};
++    const auto rope_axes = has_media ? 3u : 1u;
++    const auto chunk = native_layerwise_request_query_chunk(resolved_query_chunk, evaluation_rows);
++    try {
++        const auto projection_staging = native_layerwise_query_projection_bytes(
++            config, chunk, tensor_parallel, ranks, rope_axes, dflash2);
++        if (graph_bytes >= staging_bytes)
++            return {false, "native graph control staging exhausts explicit transfer resources"};
++        const auto transfer_budget = staging_bytes - graph_bytes;
++        if (projection_staging >= transfer_budget ||
++            transfer_budget - projection_staging < min_transfer_bytes)
++            return {false, "native Query projection leaves insufficient KV/state transfer staging space"};
++
++        auto host_bytes = activation_ram_bytes;
++        auto disk_bytes = activation_disk_bytes;
++        const auto h = std::uint64_t(config.hidden_size);
++        const auto q = std::uint64_t(config.attention->query_width());
++        const auto k = std::uint64_t(config.attention->key_width());
++        const auto residual_row = native_layerwise_checked_mul(h, 2, "residual row overflows");
++
++        if (dflash2) {
++            const auto dflash_pin = native_dflash_feature_staging_bytes(config, chunk);
++            const auto dflash_runner_pin = native_query_staging_bytes(config, chunk);
++            if (dflash_pin > host_bytes || dflash_runner_pin > host_bytes - dflash_pin)
++                return {false, "DFlash whole-Query staging exceeds activation RAM"};
++            const auto dflash_payload = native_layerwise_checked_mul(
++                native_layerwise_checked_mul(evaluation_rows, residual_row, "DFlash payload overflows"),
++                dflash_taps, "DFlash payload overflows");
++            const bool use_ram = dflash_payload <= host_bytes - dflash_pin - dflash_runner_pin;
++            if (!use_ram && (dflash_payload > disk_bytes || !has_disk_directory))
++                return {false, "DFlash whole-Query feature payload exceeds configured activation RAM/SSD"};
++            host_bytes -= dflash_pin + (use_ram ? dflash_payload : 0);
++            if (!use_ram) disk_bytes -= dflash_payload;
++        }
++
++        const auto runner_pin = tensor_parallel
++            ? native_query_tensor_staging_bytes(config, chunk, ranks, rope_axes)
++            : native_query_staging_bytes(config, chunk, rope_axes);
++        if (host_bytes < runner_pin)
++            return {false, "native Query activation RAM cannot admit its bounded transfer staging"};
++        const auto ram_tapes = host_bytes - runner_pin;
++
++        const auto active_ranks = tensor_parallel ? std::uint64_t(std::max<std::uint32_t>(1u, attention_ranks)) : 1ULL;
++        const auto per_rank_ctrl = native_layerwise_checked_add(residual_row, 4ULL + 4ULL * rope_axes, "projection row overflows");
++        const auto projection_rows = native_layerwise_checked_add(
++            native_layerwise_checked_add(
++                native_layerwise_checked_mul(4, q, "projection row overflows"),
++                native_layerwise_checked_mul(8, k, "projection row overflows"),
++                "projection row overflows"),
++            native_layerwise_checked_mul(active_ranks, per_rank_ctrl, "projection row overflows"),
++            "projection row overflows");
++        const auto residual_tapes = (has_media && retain_for_mtp) ? 3ULL : 2ULL;
++        const auto tape_peak = native_layerwise_checked_mul(
++            evaluation_rows,
++            native_layerwise_checked_add(
++                native_layerwise_checked_mul(residual_row, residual_tapes, "tape peak overflows"),
++                projection_rows, "tape peak overflows"),
++            "tape peak overflows");
++        if (tape_peak > ram_tapes && (tape_peak > disk_bytes || !has_disk_directory))
++            return {false, "native Query activation peak exceeds configured RAM/SSD resources"};
++        return {true, {}};
++    } catch (const std::exception& error) {
++        return {false, error.what()};
++    }
++}
++
++} // namespace ninfer::models::qwen3_5::detail
+diff --git a/src/models/qwen3_5/program/native_query_runner.cpp b/src/models/qwen3_5/program/native_query_runner.cpp
+index a827d3fad8c2438855e71b700cdda75941a2068f..6bba6722fa98a5b9f72108f49ec201ea047b5d7c 100644
+--- a/src/models/qwen3_5/program/native_query_runner.cpp
++++ b/src/models/qwen3_5/program/native_query_runner.cpp
+@@ -1,4 +1,5 @@
+ #include "models/qwen3_5/program/native_query_runner.h"
++#include "models/qwen3_5/program/native_layerwise_staging.h"
+ #include "models/qwen3_5/execution/attention.h"
+ #include "models/qwen3_5/execution/linear.h"
+ #include "models/qwen3_5/execution/vision.h"
+@@ -148,7 +149,10 @@ struct NativeLayerwiseQueryExecution::Impl {
+          NativeQueryActivationLimits limits, NativeQueryRunnerBindings hooks, std::int32_t delta,NativeQueryPromptInput source)
+         : parameters(&context.execution.parameters), config(parameters->model.config().text),
+           device(context.execution.device),execution_workspace(context.execution.work), request(transaction), identity(request.identity()),
+-          bindings(std::move(hooks)), prompt_input(source),rope_axes(source.prompt?3:1),chunk(context.execution.prefill_chunk), rope_delta(delta),
++          bindings(std::move(hooks)), prompt_input(source),rope_axes(source.prompt?3:1),
++          chunk(limits.max_tile_tokens ? std::min(context.execution.prefill_chunk,limits.max_tile_tokens)
++                                       : native_query_tile_capacity(context.execution.prefill_chunk)),
++          rope_delta(delta),
+           source_slot(context.state_source_slot), destination_slot(context.state_destination_slot),
+           cursor(identity.evaluation.begin),stages(context.execution.stages),
+           tensor(stages && stages->tensor_parallel.has_value()) {
+diff --git a/src/models/qwen3_5/program/native_query_runner.h b/src/models/qwen3_5/program/native_query_runner.h
+index 2c6ab0e1505a7327362f72f1a2ddab7aae1fa061..8b6295ba9bcd6f54f064c9bd84400bb46440da35 100644
+--- a/src/models/qwen3_5/program/native_query_runner.h
++++ b/src/models/qwen3_5/program/native_query_runner.h
+@@ -24,6 +24,9 @@ struct NativeQueryActivationLimits {
+     // Index r-1 is the startup-admitted slab of pipeline/tensor rank r.
+     std::vector<DeviceSpan> extra_rank_storage;
+     std::uint64_t staging_host_bytes = UINT64_MAX;
++    // Optional upper bound on the internal Query projection/execution tile size
++    // (0 uses the default decoupled tile cap <= prefill_chunk).
++    std::uint32_t max_tile_tokens = 0;
+ };
+ std::uint64_t native_query_device_bound(const TextConfig&,std::uint32_t chunk);
+ std::uint64_t native_query_device_bound(const TextConfig&,std::uint32_t chunk,std::uint32_t rope_axes);
+diff --git a/src/models/qwen3_5/program/planning/startup.cpp b/src/models/qwen3_5/program/planning/startup.cpp
+index 533b72f6256eebe1001bdb1703015e885014d7a0..d17c6dbcfa96934dff3857337ce34735dde7f69f 100644
+--- a/src/models/qwen3_5/program/planning/startup.cpp
++++ b/src/models/qwen3_5/program/planning/startup.cpp
+@@ -10,6 +10,7 @@
+ #include "models/qwen3_5/program/planning/startup.h"
+ #include "models/qwen3_5/frontend/graft.h"
+ #include "models/qwen3_5/program/planning/prefill_contract.h"
++#include "models/qwen3_5/program/native_layerwise_staging.h"
+ #include "models/qwen3_5/program/native_query_runner.h"
+ #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
+ #include "models/qwen3_5/execution/vision.h"
+@@ -470,9 +471,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
+                 return add_tensor(builder, dtype, shape, label);
+             });
+         if (plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise) {
++            const auto query_chunk=native_query_tile_capacity(static_cast<std::uint32_t>(effective_prefill_chunk));
+             const auto bytes=plan.speculative_backend==SpeculativeBackend::Mtp?
+-                native_query_mtp_device_bound(config,static_cast<std::uint32_t>(effective_prefill_chunk),plan.features.vision?3u:1u):
+-                native_query_device_bound(config,static_cast<std::uint32_t>(effective_prefill_chunk),plan.features.vision?3u:1u);
++                native_query_mtp_device_bound(config,query_chunk,plan.features.vision?3u:1u):
++                native_query_device_bound(config,query_chunk,plan.features.vision?3u:1u);
+             out.memory_layerwise_query_storage=add_tensor(builder,DType::I8,{dimension(bytes)},"layerwise stable Query planes");
+             out.memory_layerwise_extra_storage.reserve(ranks-1);
+             out.memory_layerwise_extra_workspace.resize(ranks-1);
+diff --git a/src/models/qwen3_5/program/program_impl.cpp b/src/models/qwen3_5/program/program_impl.cpp
+index 90be87574a4f33d6836f10eda9f021aca462fc05..de78f00ee814e31337b595205fa74c6127d6856e 100644
+--- a/src/models/qwen3_5/program/program_impl.cpp
++++ b/src/models/qwen3_5/program/program_impl.cpp
+@@ -1,6 +1,7 @@
+ #include "core/device_wait.h"
+ #include <unordered_set>
+ #include "models/qwen3_5/program/native_feedback_workspace.h"
++#include "models/qwen3_5/program/native_layerwise_staging.h"
+ #include "models/qwen3_5/program/storage/layerwise_statistics_admission.h"
+ #include "kvmem/spill_io.hpp"
+ #include "models/qwen3_5/program/structured_round.h"
+@@ -632,6 +633,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
+             *backend_kv_pages, backend->execution_tables(), address_capacity,
+             backend->execution_tables().logical_page_capacity());
+     }
++    std::uint64_t expected_graph_staging = 0;
+     if (kvmem_window_tokens) {
+         if (kvmem_options.layerwise_compact_rope) {
+             std::fprintf(stderr, "KVMEM_ROPE mode=compact source=%s reuse_limit=%u recall=%s\n",
+@@ -681,6 +683,34 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
+             std::fprintf(stderr, "KVMEM_CHECKPOINT_RETENTION mode=%s target=%u estimated=%u metadata_bytes=%llu unit_bytes=%llu state_bytes=%llu\n",
+                 automatic_checkpoint_budget ? "auto" : "manual", target, estimated_hot_capacity,
+                 (unsigned long long)bytes, (unsigned long long)unit, (unsigned long long)image);
++            if (plan.use_cuda_graph) {
++                std::uint64_t stat_layers = 0;
++                for (const auto& rank : plan.persistent.memory_statistics)
++                    stat_layers = native_layerwise_checked_add(stat_layers, rank.layers, "graph layer count overflows");
++                expected_graph_staging = native_layerwise_checked_mul(
++                    native_layerwise_checked_add(device.size(), stat_layers, "graph staging slot count overflows"),
++                    sizeof(std::uint64_t), "graph staging bytes overflow");
++            }
++            const auto state_proof_floor = std::min<std::uint64_t>(image, 64ULL << 10);
++            layerwise_min_transfer_bytes = std::max<std::uint64_t>({
++                native_layerwise_checked_add(text_host_kv_page_stride, backend_host_kv_page_stride,
++                    "layerwise KV page stride overflows"),
++                state_proof_floor, 1ULL});
++            const auto staging_plan = resolve_native_layerwise_staging(
++                text, prefill_chunk, parameters.text.tensor_parallel(), static_cast<std::uint32_t>(device.size()),
++                vision_enabled ? 3u : 1u, speculative_backend == SpeculativeBackend::DFlash2,
++                expected_graph_staging, layerwise_min_transfer_bytes, kvmem_options.layerwise.staging_bytes);
++            automatic_staging_budget = staging_plan.automatic;
++            kvmem_options.layerwise.staging_bytes = staging_plan.staging_bytes;
++            layerwise_query_chunk = staging_plan.query_chunk;
++            std::fprintf(stderr,
++                "KVMEM_LAYERWISE_STAGING mode=%s staging_bytes=%llu query_chunk=%u projection_bytes=%llu graph_bytes=%llu transfer_min_bytes=%llu\n",
++                automatic_staging_budget ? "auto" : "manual",
++                (unsigned long long)staging_plan.staging_bytes,
++                layerwise_query_chunk,
++                (unsigned long long)staging_plan.projection_bytes,
++                (unsigned long long)staging_plan.graph_bytes,
++                (unsigned long long)staging_plan.min_transfer_bytes);
+             kvmem::validate_layerwise_options(kvmem_options.layerwise);
+             const auto part=kvmem_options.layerwise.metadata_bytes/8;
+             if (!part) throw std::length_error("native Program metadata partition is too small");
+@@ -939,8 +969,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
+         if (kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise &&
+             memory_candidate_ranges!=native_output_candidate_ranges(memory_candidate_statistics->columns))
+             throw std::logic_error("bound candidate columns differ from their immutable startup upload source");
+-        if (plan.use_cuda_graph && kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise)
++        if (plan.use_cuda_graph && kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+             layerwise_graph_feedback=std::make_unique<NativeLayerwiseGraphFeedbackStorage>(*this,plan,backings);
++            if (layerwise_graph_feedback->staging_bytes() != expected_graph_staging)
++                throw std::logic_error("graph feedback staging differed from its resolved startup budget");
++        }
+         // Mean-K/Query consumers copy into owned sequence stores before feedback
+         // runs. Reuse that pinned readback space then; the candidate readback
+         // remains separate because another lane may still need its accepted rows.
+diff --git a/src/models/qwen3_5/program/program_impl.h b/src/models/qwen3_5/program/program_impl.h
+index 3cb5573f0cf28a599eb516cb3f0c0db4867bf713..7e81082bb0e2473b1346d236fc138b4fe0ac6954 100644
+--- a/src/models/qwen3_5/program/program_impl.h
++++ b/src/models/qwen3_5/program/program_impl.h
+@@ -1255,6 +1255,9 @@ public:
+     KvmemOptions kvmem_options;
+     std::uint32_t estimated_hot_capacity = 0;
+     bool automatic_checkpoint_budget = false;
++    bool automatic_staging_budget = false;
++    std::uint32_t layerwise_query_chunk = 0;
++    std::uint64_t layerwise_min_transfer_bytes = 0;
+     std::uint64_t count_evictions = 0, count_demotions = 0, metadata_evictions = 0;
+     const kvmem::LayerwiseKeepBands layerwise_keep_bands;
+     std::optional<Tensor> layerwise_query_storage;
+diff --git a/src/models/qwen3_5/program/storage/kvmem_window.cpp b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+index 52ccc9768da12523d4adbf7111f28c4903c5bff1..468f17b3ec2660d99322d27067c35e932fff0f4c 100644
+--- a/src/models/qwen3_5/program/storage/kvmem_window.cpp
++++ b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+@@ -1,4 +1,5 @@
+ #include "models/qwen3_5/program/native_layerwise_media.h"
++#include "models/qwen3_5/program/native_layerwise_staging.h"
+ #include "models/qwen3_5/execution/vision.h"
+ #include "models/qwen3_5/frontend/layerwise_query_policy.h"
+ #include "models/qwen3_5/program/program_impl.h"
+@@ -919,7 +920,7 @@ struct NativeLayerwiseProgramQuery::Impl {
+     kvmem::HostKvRecord auxiliary_boundary_record;
+     kvmem::LayerwiseQueryIdentity identity;
+     NativeQueryWorkIdentity work_identity;
+-    std::uint32_t history_tokens=0,auxiliary_tokens=0,rows=0,auxiliary_lead=0;
++    std::uint32_t history_tokens=0,auxiliary_tokens=0,rows=0,auxiliary_lead=0,tile_limit=0;
+     std::uint64_t scored_rows=0;
+     bool accepted=false,invalid=false,mutated=false,auxiliary_restored=false,auxiliary_boundary_ready=false;
+ 
+@@ -1123,6 +1124,11 @@ struct NativeLayerwiseProgramQuery::Impl {
+             if (!resources.auxiliary_selected.empty())
+                 throw std::logic_error("upstream-global MTP requires its own private probe, not supplied target IDs");
+         }
++        tile_limit=resources.activation.max_tile_tokens
++            ? std::min(p.prefill_chunk,resources.activation.max_tile_tokens)
++            : (p.layerwise_query_chunk ? std::min(p.prefill_chunk,p.layerwise_query_chunk)
++                                       : native_query_tile_capacity(p.prefill_chunk));
++        resources.activation.max_tile_tokens=tile_limit;
+         std::uint64_t control_bytes=0;
+         if (p.backend_kv_pages) {
+             kvmem::validate_layerwise_mtp_history(p.kvmem_options.recall_strategy,
+@@ -1149,7 +1155,8 @@ struct NativeLayerwiseProgramQuery::Impl {
+             if (p.kvmem_options.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::FirstLayer &&
+                 !resources.auxiliary_selected.empty())
+                 throw std::logic_error("first-layer MTP cannot accept a preselected auxiliary history");
+-            LayoutBuilder controls;const auto count=dimension(std::min(rows,p.prefill_chunk));
++            LayoutBuilder controls;
++            const auto count=dimension(std::min(rows,tile_limit));
+             const auto ids_plane=controls.add_tensor(DType::I32,{count},256,"auxiliary shifted IDs");
+             const auto positions=controls.add_tensor(DType::I32,{count},256,"auxiliary compact positions");
+             const auto rope=controls.add_tensor(DType::I32,{count,dimension(rope_axes)},256,"auxiliary original RoPE positions");
+@@ -1192,7 +1199,7 @@ struct NativeLayerwiseProgramQuery::Impl {
+                 throw std::logic_error("native DFlash2 Query lost its exact independent source ring");
+             DeviceBinding binding(p.device.device);
+             dflash_features=std::make_unique<NativeLayerwiseDFlashFeatures>(config,*p.parameters.model.config().draft,
+-                identity,std::min(rows,p.prefill_chunk),resources.activation);
++                identity,std::min(rows,tile_limit),resources.activation);
+         }
+         NativeQueryRunnerBindings hooks;
+         hooks.historical_tokens=history_tokens;hooks.attention_scale=resources.attention_scale;
+@@ -1391,6 +1398,7 @@ struct NativeLayerwiseProgramQuery::Impl {
+             p.bind_sequence_kv(s);p.state_store->begin_active_overwrite(s.state.write);
+         };
+         auto private_context=context;private_context.text_kv=p.text_kv_view(s);
++        if (tile_limit) private_context.execution.prefill_chunk=std::min(private_context.execution.prefill_chunk,tile_limit);
+         Tensor tensor_query;std::span<std::byte> tensor_host;
+         if (p.parameters.text.tensor_parallel()) {
+             tensor_query=runner->tensor_probe_query();tensor_host=runner->tensor_probe_staging();
+@@ -3908,6 +3916,39 @@ void ProgramImpl::prepare_layerwise_admission(MaterializationTransaction& transa
+             allocated,idle,allocated-idle,count);
+     };
+     log("begin",phases.checkpoint_count);
++    if (const auto evaluation=window.query_evaluation()) {
++        std::uint32_t attention_ranks=1;
++        if (parameters.text.tensor_parallel() && stage_runtime && stage_runtime->tensor_parallel) {
++            attention_ranks=0;
++            for (const auto& share:stage_runtime->tensor_parallel->shares) {
++                if (share.kv_head_end>share.kv_head_begin) ++attention_ranks;
++            }
++        }
++        const auto dflash_taps=speculative_backend==SpeculativeBackend::DFlash2 &&
++                parameters.model.config().draft
++            ? static_cast<std::uint32_t>(parameters.model.config().draft->target_layer_ids.size())
++            : 0u;
++        const auto query_chunk=layerwise_query_chunk
++            ? layerwise_query_chunk
++            : native_query_tile_capacity(prefill_chunk);
++        const auto graph_staging=layerwise_graph_feedback?layerwise_graph_feedback->staging_bytes():0ULL;
++        const auto min_transfer=layerwise_min_transfer_bytes
++            ? layerwise_min_transfer_bytes
++            : std::max<std::uint64_t>({text_host_kv_page_stride+backend_host_kv_page_stride,
++                std::min<std::uint64_t>(state_images->host_layout().image_bytes,64ULL<<10),1ULL});
++        const auto resource_check=check_native_layerwise_query_resources(
++            parameters.model.config().text,query_chunk,evaluation->end-evaluation->begin,
++            parameters.text.tensor_parallel(),static_cast<std::uint32_t>(device.size()),
++            attention_ranks,staged.prompt.has_media(),staged.prompt.has_media() && bool(backend_kv_pages),
++            speculative_backend==SpeculativeBackend::DFlash2,dflash_taps,
++            graph_staging,min_transfer,kvmem_options.layerwise.staging_bytes,
++            kvmem_options.layerwise.activation_ram_bytes,kvmem_options.layerwise.activation_disk_bytes,
++            !kvmem_options.disk_path.empty());
++        if (!resource_check.ok) {
++            log("denied",phases.checkpoint_count);
++            throw ContextCacheExhausted(resource_check.reason);
++        }
++    }
+     auto build=[&]() {
+         // Charge the owner, bounded phase vector and optional new Work before
+         // allocating their control blocks. Existing v1 Work is already funded.
+diff --git a/src/product/kvmem_cli_options.h b/src/product/kvmem_cli_options.h
+index bf5ce4663d345b8a4a28cee7e7f490e4e89ed2b3..069251e58eaabd08e318049a7c3a7e3bd401c904 100644
+--- a/src/product/kvmem_cli_options.h
++++ b/src/product/kvmem_cli_options.h
+@@ -10,6 +10,7 @@ namespace ninfer::product {
+ // The shared parser validates finite worker-independent resource values. Resolve
+ // NInfer's model-dependent auto setting separately after parsing all arguments.
+ struct NativeRetentionOptions {
++    std::uint64_t staging_bytes = 0;
+     std::uint64_t metadata_bytes = 0;
+     std::uint32_t target = kDefaultLayerwiseCheckpointTarget;
+     bool query_anchor = false;
+@@ -50,6 +51,9 @@ struct NativeRetentionOptions {
+             score_tokens = memory.integer(arg, need(arg.c_str()), 1);
+             if (score_tokens != 32 && score_tokens != 64)
+                 throw std::invalid_argument("native layerwise score tokens must be 32 or 64");
++        } else if (arg == "--kvmem-layerwise-staging-mib") {
++            const std::string value(need(arg.c_str()));
++            staging_bytes = value == "auto" ? 0 : std::uint64_t(memory.integer(arg, value.c_str(), 1)) << 20;
+         } else if (arg == "--kvmem-layerwise-metadata-mib") {
+             const std::string value(need(arg.c_str()));
+             metadata_bytes = value == "auto" ? 0 : std::uint64_t(memory.integer(arg, value.c_str(), 1)) << 20;
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 8619600d0797afcc2c23b5efe44b3bab0aaee5dd..3592fe3bdb300b58368058d9fcac0bdb44eed72b 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -371,7 +371,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+     }
+     if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+         auto limits = options.kvmem.layerwise;
+-        // The exact automatic limit is validated again with the loaded StateImage.
++        // Exact automatic limits are resolved and validated with the loaded model, KV and StateImage layouts.
++        if (!limits.staging_bytes) limits.staging_bytes = 1;
+         if (!limits.metadata_bytes) limits.metadata_bytes = 1;
+         kvmem::validate_layerwise_options(limits);
+         if (!options.kvmem.checkpoint_target || options.kvmem.checkpoint_target > kMaxLayerwiseCheckpointTarget)
+@@ -416,7 +417,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+         const auto& limits=options.kvmem.layerwise;
+         publish_diagnostic(options.diagnostic_observer,DiagnosticLevel::Info,
+             "KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 mtp_history=%s "
+-            "activation_ram_bytes=%llu activation_disk_bytes=%llu staging_bytes=%llu "
++            "activation_ram_bytes=%llu activation_disk_bytes=%llu requested_staging_bytes=%llu (0=auto) "
+             "requested_metadata_bytes=%llu (0=auto) activation_metadata_bytes=%llu",
+             kvmem::layerwise_mtp_history_name(options.kvmem.layerwise_mtp_history),
+             static_cast<unsigned long long>(limits.activation_ram_bytes),
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index cf241762ca9b7fd0c8dc5b0d56261f6829a43d2c..fb01dea91385da5ddc2ea8e0c1b51af9e10c5868 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -224,7 +224,7 @@ std::string serve_usage_text(const char* argv0) {
+            "                                layerwise sink/recent defaults resolve once at startup B; explicit 0 stays 0\n"
+            "  --kvmem-layerwise-activation-ram-mib N  bounded Query activation RAM (default 256)\n"
+            "  --kvmem-layerwise-activation-disk-mib N bounded Query activation SSD (default 0)\n"
+-           "  --kvmem-layerwise-staging-mib N bounded Query/KV transfer staging (default 16)\n"
++           "  --kvmem-layerwise-staging-mib auto|N  Query/KV transfer staging in MiB (default auto)\n"
+            "  --kvmem-layerwise-score-tokens N   Mean-K statistics per 64-token page: 32 or 64 (default 64)\n"
+            "  --kvmem-re-rope                    Rotate KVMem keys at compact positions\n"
+            "  --kvmem-re-rope-source MODE        native (default) or bf16 reference\n"
+@@ -2012,6 +2012,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+         memory.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::Unspecified)
+         memory.layerwise_mtp_history=kvmem::LayerwiseMtpHistory::FirstLayer;
+     product::apply_kvmem_cli_options(memory, options.kvmem);
++    options.kvmem.layerwise.staging_bytes = retention.staging_bytes;
+     options.kvmem.layerwise.metadata_bytes = retention.metadata_bytes;
+     options.kvmem.checkpoint_target = retention.target;
+     options.kvmem.layerwise_unique_query_anchor = retention.query_anchor;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index fc5ef48c5d0627a8f1f8c6edf5f4090760f40269..18c3fa1f9603612862a2989233eb659eadbfeb66 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -132,6 +132,9 @@ ninfer_stage_runtime_dlls(ninfer_layerwise_graph_feedback_plan)
+ ninfer_add_test(ninfer_layerwise_output_physical_test STANDALONE
+   SOURCES models/qwen3_5/test_layerwise_output_physical.cpp LIBRARIES ninfer_model_runtime)
+ ninfer_stage_runtime_dlls(ninfer_layerwise_output_physical_test)
++ninfer_add_test(ninfer_layerwise_staging_test STANDALONE
++  SOURCES models/qwen3_5/test_layerwise_staging.cpp LIBRARIES ninfer_model_runtime)
++ninfer_stage_runtime_dlls(ninfer_layerwise_staging_test)
+ ninfer_add_test(ninfer_layerwise_physical_native_test STANDALONE
+   SOURCES models/qwen3_5/test_layerwise_physical_native.cpp LIBRARIES ninfer_engine ninfer::json
+   TEST_ARGS --cpu)
+diff --git a/tests/models/qwen3_5/test_layerwise_staging.cpp b/tests/models/qwen3_5/test_layerwise_staging.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d41b7375c6a24bbf1db128c185277c7b090fafd
+--- /dev/null
++++ b/tests/models/qwen3_5/test_layerwise_staging.cpp
+@@ -0,0 +1,191 @@
++#include "models/qwen3_5/program/native_layerwise_staging.h"
++
++#include <iostream>
++#include <stdexcept>
++#include <string>
++
++using namespace ninfer::models::qwen3_5;
++using namespace ninfer::models::qwen3_5::detail;
++
++namespace {
++
++void check(bool condition, const char* message) {
++    if (!condition) throw std::runtime_error(message);
++}
++
++TextConfig bonsai27b_geometry() {
++    TextConfig config;
++    config.hidden_size = 5120;
++    config.attention.emplace();
++    config.attention->num_attention_heads = 24;
++    config.attention->num_key_value_heads = 4;
++    config.attention->head_dim = 256;
++    return config;
++}
++
++void test_auto_and_manual_staging_resolution() {
++    constexpr std::uint64_t kMiB = 1ULL << 20;
++    const auto config = bonsai27b_geometry();
++    constexpr std::uint64_t kGraph = 136;
++    constexpr std::uint64_t kMinTransfer = 64ULL << 10;
++
++    // Auto mode at prefill=256 (media, axes=3): 256 * 43024 = 11,014,144 B (~10.50 MiB)
++    // + 16 MiB headroom + 136 B => 27 MiB.
++    const auto auto_256 = resolve_native_layerwise_staging(
++        config, 256, false, 1, 3, false, kGraph, kMinTransfer, 0);
++    check(auto_256.automatic, "auto_256 must report automatic mode");
++    check(auto_256.query_chunk == 256, "auto_256 must preserve 256-token Query tile");
++    check(auto_256.staging_bytes == 27 * kMiB, "auto_256 staging must round up to 27 MiB");
++    check(auto_256.transfer_budget_bytes >= 16 * kMiB, "auto_256 must keep >=16 MiB transfer headroom");
++
++    // Auto mode at prefill=512 (media, axes=3): 512 * 43024 = 22,028,288 B (~21.01 MiB)
++    // + 16 MiB headroom + 136 B => 38 MiB.
++    const auto auto_512 = resolve_native_layerwise_staging(
++        config, 512, false, 1, 3, false, kGraph, kMinTransfer, 0);
++    check(auto_512.automatic, "auto_512 must report automatic mode");
++    check(auto_512.query_chunk == 512, "auto_512 must keep 512-token Query tile");
++    check(auto_512.projection_bytes == 512ULL * 43024ULL, "auto_512 projection bytes mismatch");
++    check(auto_512.staging_bytes == 38 * kMiB, "auto_512 staging must round up to 38 MiB");
++    check(auto_512.transfer_budget_bytes >= 16 * kMiB, "auto_512 must keep >=16 MiB transfer headroom");
++
++    // Auto mode at prefill=4096 decouples Query tile to 512 rather than exploding to ~185 MiB.
++    const auto auto_4096 = resolve_native_layerwise_staging(
++        config, 4096, false, 1, 3, false, kGraph, kMinTransfer, 0);
++    check(auto_4096.automatic, "auto_4096 must report automatic mode");
++    check(auto_4096.query_chunk == kMaxNativeQueryTileTokens, "auto_4096 must cap Query tile at 512");
++    check(auto_4096.staging_bytes == auto_512.staging_bytes, "auto_4096 staging must match 512-tile bound");
++
++    // Manual 16 MiB at prefill=512 or 4096 shrinks Query tile safely instead of failing at request time.
++    for (const std::uint32_t prefill : {512u, 4096u}) {
++        const auto manual_16 = resolve_native_layerwise_staging(
++            config, prefill, false, 1, 3, false, kGraph, kMinTransfer, 16 * kMiB);
++        check(!manual_16.automatic, "manual 16 MiB must report manual mode");
++        check(manual_16.staging_bytes == 16 * kMiB, "manual 16 MiB must honor explicit byte cap");
++        check(manual_16.query_chunk == 384, "manual 16 MiB (64 KiB floor) on Bonsai 27B must shrink tile to 384");
++        check(manual_16.projection_bytes == 384ULL * 43024ULL, "manual 16 MiB projection size mismatch");
++        check(manual_16.transfer_budget_bytes >= kMinTransfer, "manual 16 MiB must preserve min transfer floor");
++        const auto manual_16_big_floor = resolve_native_layerwise_staging(
++            config, prefill, false, 1, 3, false, kGraph, 2 * kMiB, 16 * kMiB);
++        check(manual_16_big_floor.query_chunk == 320, "manual 16 MiB (2 MiB floor) must shrink tile to 320");
++        check(manual_16_big_floor.transfer_budget_bytes >= 2 * kMiB, "manual 16 MiB must preserve 2 MiB floor");
++    }
++
++    // Manual cap smaller than 64 tokens still fits the exact feasible sub-64 tile.
++    const auto tiny_budget = kGraph + kMinTransfer + 20ULL * 43024ULL;
++    const auto manual_sub64 = resolve_native_layerwise_staging(
++        config, 512, false, 1, 3, false, kGraph, kMinTransfer, tiny_budget);
++    check(manual_sub64.query_chunk == 20, "sub-64 manual cap must fit exact 20-token tile");
++    check(manual_sub64.transfer_budget_bytes == kMinTransfer, "sub-64 manual cap must preserve floor");
++
++    // Impossibly small manual cap fails fast at startup with an actionable MiB message.
++    bool rejected = false;
++    try {
++        (void)resolve_native_layerwise_staging(
++            config, 512, false, 1, 3, false, kGraph, 2 * kMiB, 1 * kMiB);
++    } catch (const std::invalid_argument& error) {
++        const std::string text = error.what();
++        rejected = text.find("at least 3") != std::string::npos &&
++                   text.find("or use auto") != std::string::npos;
++    }
++    check(rejected, "impossibly small manual staging must throw actionable invalid_argument");
++
++    // Auto mode with DFlash2 includes feature staging (512 * 10244 = 5,244,928 B -> 43 MiB).
++    const auto auto_dflash = resolve_native_layerwise_staging(
++        config, 4096, false, 1, 3, true, kGraph, kMinTransfer, 0);
++    check(auto_dflash.query_chunk == 512, "DFlash2 auto must cap tile at 512");
++    check(auto_dflash.projection_bytes == 512ULL * (43024ULL + 10244ULL), "DFlash2 projection bytes mismatch");
++    check(auto_dflash.staging_bytes == 43 * kMiB, "DFlash2 auto staging must round up to 43 MiB");
++
++    // Auto mode with TP=2 uses tensor staging bytes and keeps >=16 MiB headroom.
++    const auto auto_tp2 = resolve_native_layerwise_staging(
++        config, 4096, true, 2, 3, false, 272, kMinTransfer, 0);
++    check(auto_tp2.query_chunk == 512, "TP=2 auto must cap tile at 512");
++    check(auto_tp2.projection_bytes == native_query_tensor_staging_bytes(config, 512, 2, 3),
++          "TP=2 auto projection bytes mismatch");
++    check(auto_tp2.transfer_budget_bytes >= 16 * kMiB, "TP=2 auto must preserve 16 MiB transfer headroom");
++
++    // Large min_transfer_bytes (>16 MiB) dominates headroom in auto mode.
++    const auto auto_large_floor = resolve_native_layerwise_staging(
++        config, 512, false, 1, 1, false, kGraph, 24 * kMiB, 0);
++    check(auto_large_floor.transfer_budget_bytes >= 24 * kMiB,
++          "auto mode must respect transfer floors larger than 16 MiB");
++}
++
++void test_waiting_query_resource_precheck() {
++    constexpr std::uint64_t kMiB = 1ULL << 20;
++    const auto config = bonsai27b_geometry();
++    constexpr std::uint64_t kGraph = 136;
++    constexpr std::uint64_t kMinTransfer = 64ULL << 10;
++
++    // Zero evaluation rows always passes.
++    const auto empty = check_native_layerwise_query_resources(
++        config, 512, 0, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 16 * kMiB, 16 * kMiB, 0, false);
++    check(empty.ok, "zero evaluation rows must pass precheck");
++
++    // Auto staging (38 MiB) + 256 MiB activation RAM admits a 1984-token multimodal MTP Query.
++    const auto ok_mm = check_native_layerwise_query_resources(
++        config, 512, 1984, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 38 * kMiB, 256 * kMiB, 0, false);
++    check(ok_mm.ok, "Bonsai 27B 1984-token multimodal MTP Query should fit in 38 MiB staging + 256 MiB RAM");
++
++    // Insufficient activation RAM without SSD rejects cleanly (for Waiting fault isolation).
++    const auto low_ram = check_native_layerwise_query_resources(
++        config, 512, 1984, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 38 * kMiB, 64 * kMiB, 0, false);
++    check(!low_ram.ok && !low_ram.reason.empty(), "insufficient activation RAM without SSD must be rejected");
++
++    // Same low RAM passes when activation SSD has enough quota and a disk directory exists.
++    const auto ssd_spill = check_native_layerwise_query_resources(
++        config, 512, 1984, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 38 * kMiB, 64 * kMiB, 256 * kMiB, true);
++    check(ssd_spill.ok, "activation SSD spill with disk directory must be admitted");
++
++    // Without a disk directory, SSD quota cannot rescue low RAM.
++    const auto ssd_no_dir = check_native_layerwise_query_resources(
++        config, 512, 1984, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 38 * kMiB, 64 * kMiB, 256 * kMiB, false);
++    check(!ssd_no_dir.ok, "activation SSD spill without disk directory must be rejected");
++
++    // RAM smaller than pinned runner staging cannot be rescued by SSD.
++    const auto too_small_pin_ram = check_native_layerwise_query_resources(
++        config, 512, 1984, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 38 * kMiB, 16 * kMiB, 1024 * kMiB, true);
++    check(!too_small_pin_ram.ok, "RAM smaller than pinned Query staging must be rejected even with SSD");
++
++    // Misconfigured unshrunk 512-tile with 16 MiB staging is rejected in Waiting before activation.
++    const auto bad_staging = check_native_layerwise_query_resources(
++        config, 512, 512, false, 1, 1, true, false, false, 0, kGraph, kMinTransfer, 16 * kMiB, 256 * kMiB, 0, false);
++    check(!bad_staging.ok, "512-tile exceeding 16 MiB staging must be rejected in precheck");
++
++    // Manual 16 MiB with shrunk 320-tile passes precheck cleanly.
++    const auto shrunk_ok = check_native_layerwise_query_resources(
++        config, 320, 1984, false, 1, 1, true, true, false, 0, kGraph, kMinTransfer, 16 * kMiB, 256 * kMiB, 0, false);
++    check(shrunk_ok.ok, "manual 16 MiB with shrunk 320-tile must pass precheck");
++
++    // DFlash2 with 5 taps: fits in 256 MiB RAM for 1024 rows (~50 MiB features + ~86 MiB tapes + ~27 MiB pin).
++    const auto dflash_ok = check_native_layerwise_query_resources(
++        config, 512, 1024, false, 1, 1, false, false, true, 5, kGraph, kMinTransfer, 43 * kMiB, 256 * kMiB, 0, false);
++    check(dflash_ok.ok, "DFlash2 1024-row Query should fit in 43 MiB staging + 256 MiB RAM");
++
++    // DFlash2 with tiny RAM (20 MiB < dflash_pin + runner_pin) must reject even with SSD.
++    const auto dflash_pin_fail = check_native_layerwise_query_resources(
++        config, 512, 1024, false, 1, 1, false, false, true, 5, kGraph, kMinTransfer, 43 * kMiB, 20 * kMiB, 1024 * kMiB, true);
++    check(!dflash_pin_fail.ok, "DFlash2 RAM below pinned staging must reject");
++
++    // TP=2 check: admits 1024 rows with auto TP=2 staging and 256 MiB RAM.
++    const auto auto_tp2 = resolve_native_layerwise_staging(
++        config, 4096, true, 2, 3, false, 272, kMinTransfer, 0);
++    const auto tp2_ok = check_native_layerwise_query_resources(
++        config, auto_tp2.query_chunk, 1024, true, 2, 2, true, false, false, 0, 272, kMinTransfer,
++        auto_tp2.staging_bytes, 256 * kMiB, 0, false);
++    check(tp2_ok.ok, "TP=2 1024-row multimodal Query should pass precheck");
++}
++
++} // namespace
++
++int main() {
++    try {
++        test_auto_and_manual_staging_resolution();
++        test_waiting_query_resource_precheck();
++        std::cout << "ninfer_layerwise_staging_test: PASS\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << "ninfer_layerwise_staging_test: FAIL: " << error.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/test_cli_options.cpp b/tests/test_cli_options.cpp
+index e36713016e1b6732ae1a3d3f4f805e30174ea2f9..30a77cdd126259b3fccd5757688af3fb48603bd6 100644
+--- a/tests/test_cli_options.cpp
++++ b/tests/test_cli_options.cpp
+@@ -231,11 +231,13 @@ int run_tests() {
+     }
+     {
+         auto args=layerwise_args();args.insert(args.end(),{"--spec","mtp","--draft-tokens","3",
+-            "--kvmem-layerwise-checkpoint-target","3","--kvmem-layerwise-metadata-mib","auto"});
++            "--kvmem-layerwise-checkpoint-target","3","--kvmem-layerwise-metadata-mib","auto",
++            "--kvmem-layerwise-staging-mib","24","--kvmem-layerwise-staging-mib","auto"});
+         const auto parsed=parse(args);
+         failures+=check(parsed.kvmem.checkpoint_target==3 && parsed.kvmem.layerwise.metadata_bytes==0 &&
++            parsed.kvmem.layerwise.staging_bytes==0 &&
+             parsed.kvmem.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::FirstLayer,
+-            "CLI lost explicit auto retention or the worker's first-layer default");
++            "CLI lost explicit auto retention/staging or the worker's first-layer default");
+     }
+     for (const auto * policy:{"first-layer","upstream-global"}) {
+         auto args=layerwise_args();args.insert(args.end(),{"--spec","mtp","--draft-tokens","3",
+diff --git a/tests/test_serve_options.cpp b/tests/test_serve_options.cpp
+index 3e30e306d341ff067ce52ce746943c9c7d12d9a6..655be24a16e1cd1c5bab5486bf83fc650ad43d5d 100644
+--- a/tests/test_serve_options.cpp
++++ b/tests/test_serve_options.cpp
+@@ -227,16 +227,25 @@ static int kvmem_option_tests() {
+         base.insert(base.end(),{"--kvmem-recall-strategy","layerwise","--kvmem-gen-reserve","256",
+             "--kvmem-sink-tokens","0","--kvmem-recent-tokens","0"});
+         const auto automatic=make_engine_options(parse(base)).kvmem;
+-        failures+=check(automatic.layerwise.metadata_bytes==0 && automatic.checkpoint_target==10,
+-            "omitted retention limits must use model-sized auto and ten hot points");
++        failures+=check(automatic.layerwise.metadata_bytes==0 && automatic.layerwise.staging_bytes==0 &&
++            automatic.checkpoint_target==10,
++            "omitted retention/staging limits must use model-sized auto and ten hot points");
+         auto args=base;
+-        args.insert(args.end(),{"--kvmem-layerwise-metadata-mib","1024","--kvmem-layerwise-checkpoint-target","3"});
++        args.insert(args.end(),{"--kvmem-layerwise-metadata-mib","1024","--kvmem-layerwise-staging-mib","32",
++            "--kvmem-layerwise-checkpoint-target","3"});
+         const auto manual=make_engine_options(parse(args)).kvmem;
+-        failures+=check(manual.layerwise.metadata_bytes==(1024ULL<<20) && manual.checkpoint_target==3,
+-            "manual metadata cap or hot target lost");
+-        args.insert(args.end(),{"--kvmem-layerwise-metadata-mib","auto"});
+-        failures+=check(make_engine_options(parse(args)).kvmem.layerwise.metadata_bytes==0,
+-            "explicit auto did not reset the earlier manual cap");
++        failures+=check(manual.layerwise.metadata_bytes==(1024ULL<<20) &&
++            manual.layerwise.staging_bytes==(32ULL<<20) && manual.checkpoint_target==3,
++            "manual metadata/staging cap or hot target lost");
++        args.insert(args.end(),{"--kvmem-layerwise-metadata-mib","auto","--kvmem-layerwise-staging-mib","auto"});
++        const auto reset=make_engine_options(parse(args)).kvmem;
++        failures+=check(reset.layerwise.metadata_bytes==0 && reset.layerwise.staging_bytes==0,
++            "explicit auto did not reset the earlier manual metadata/staging caps");
++        for (const char* invalid:{"0","-1","2.5","none"}) {
++            auto wrong=base; wrong.insert(wrong.end(),{"--kvmem-layerwise-staging-mib",invalid});
++            bool rejected=false; try { (void)parse(wrong); } catch (const std::invalid_argument&) { rejected=true; }
++            failures+=check(rejected,"accepted invalid layerwise staging MiB");
++        }
+         for (const char* invalid:{"0","257","-1","2.5"}) {
+             auto wrong=base; wrong.insert(wrong.end(),{"--kvmem-layerwise-checkpoint-target",invalid});
+             bool rejected=false; try { (void)parse(wrong); } catch (const std::invalid_argument&) { rejected=true; }
