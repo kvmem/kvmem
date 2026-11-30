@@ -6,6 +6,12 @@ if (WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY AND NOT GGML_STATIC)
     # cudart.lib (LNK2005/LNK1169) in static Windows builds.
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared CACHE STRING "CUDA runtime library")
 endif()
+if (WIN32 AND NOT DEFINED GGML_OPENMP)
+    # MSVC OpenMP (VCOMP140.DLL) spins ~200 ms after every parallel region and ignores
+    # OMP_WAIT_POLICY=PASSIVE, pinning helper threads at 100% CPU during per-token host
+    # embedding lookups. Default to ggml's native threadpool on Windows.
+    set(GGML_OPENMP OFF CACHE BOOL "ggml: use OpenMP")
+endif()
 option(KVMEM_CUDA_TESTS "Build the independent CUDA recall qualification" OFF)
 if (KVMEM_CUDA_TESTS)
     enable_language(CUDA)
