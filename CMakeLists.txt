@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(kvmem_llamacpp LANGUAGES CXX)
+if (WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY AND NOT GGML_STATIC)
+    # Match the explicit CUDA::cudart import library linked by ggml-cuda, llama and kvmem.
+    # CUDA 12.9 defaults CMAKE_CUDA_RUNTIME_LIBRARY_DEFAULT to Static, which collides with
+    # cudart.lib (LNK2005/LNK1169) in static Windows builds.
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared CACHE STRING "CUDA runtime library")
+endif()
 option(KVMEM_CUDA_TESTS "Build the independent CUDA recall qualification" OFF)
 if (KVMEM_CUDA_TESTS)
     enable_language(CUDA)
