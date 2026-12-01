@@ -551,15 +551,19 @@ index ff06154..79adee8 100644
  void truncation_does_not_leave_a_future_floor() {
      struct Case { std::uint32_t floor, frontier, expected; };
 diff --git a/tests/models/qwen3_5/test_layerwise_program_query.cpp b/tests/models/qwen3_5/test_layerwise_program_query.cpp
-index 9b832ec..babd9c8 100644
+index 9b832ec..c0d5ab1 100644
 --- a/tests/models/qwen3_5/test_layerwise_program_query.cpp
 +++ b/tests/models/qwen3_5/test_layerwise_program_query.cpp
-@@ -557,7 +557,7 @@ public:
-         const std::uint32_t capacity=minimal_budget?256:448;
+@@ -554,10 +554,10 @@ public:
+         auto model=qwen::materialize_model(qwen::plan_load(reader,{}, {},qwen::rank_tiers(device)),device);
+         const execution::Parameters parameters(*model);
+         const std::uint32_t prefix=minimal_budget?128:320,query_rows=minimal_budget?80:144,end=prefix+query_rows;
+-        const std::uint32_t capacity=minimal_budget?256:448;
++        const std::uint32_t capacity=minimal_budget?320:448;
          EngineOptions options;options.max_context=512;options.prefill_chunk=128;options.max_concurrency=1;
          options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
 -        options.kvmem.selected_tokens=minimal_budget?64:192;options.kvmem.reserve_tokens=minimal_budget?192:256;
-+        options.kvmem.selected_tokens=minimal_budget?128:192;options.kvmem.reserve_tokens=minimal_budget?128:256;
++        options.kvmem.selected_tokens=minimal_budget?128:192;options.kvmem.reserve_tokens=minimal_budget?192:256;
          options.kvmem.layerwise_score_tokens=score_tokens;
          options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
          options.kvmem.layerwise_sink_tokens=minimal_budget?0:64;options.kvmem.layerwise_recent_tokens=minimal_budget?0:64;
