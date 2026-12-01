@@ -392,14 +392,28 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await expectPrefill('2,000');
     assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
     assert.equal(await page.locator('[data-value="prefill-times"]').textContent(),'预填充中 · 累计平均 · 0.51s');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),true);
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 13% · 1,024 \/ 8,192 新算 · 约剩 3\.6s/);
+    assert.equal(await page.locator('[data-bar="prefill"]').evaluate(e => e.style.width),'12.5%');
+    assert.match(await page.locator('[data-value="output"]').textContent(),/预填充进度 13% · 1,024 \/ 8,192 新算 tokens · 约剩 3\.6s/);
+    assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),'prefill');
+    assert.equal(await page.locator('[data-bar="output"]').evaluate(e => e.style.width),'12.5%');
+    assert.equal(await page.locator('[role="meter"]').getAttribute('aria-valuenow'),'13');
+    assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'预填充 13%');
     fixtureScenario.active=[{...prefillRow,prompt_processed_tokens:11264,prefill_elapsed_ms:2048}];
     await expectPrefill('1,500');
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 38% · 3,072 \/ 8,192 新算 · 约剩 3\.4s/);
+    assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'预填充 38%');
     await page.locator('[data-requests] button').first().click();
     assert.match(await page.locator('[data-detail-body]').textContent(),/预填充 1,500.0 tok\/s/);
     assert.match(await page.locator('[data-detail-body]').textContent(),/累计平均 · 2.05s/);
+    assert.match(await page.locator('[data-detail-body]').textContent(),/预填充进度 38% · 3,072 \/ 8,192 新算 tokens/);
     await page.locator('[data-close]').click();
     await page.locator('[data-language-select]').selectOption('en');
     assert.match(await page.locator('[data-value="prefill-times"]').textContent(),/Prefilling · Cumulative mean/);
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/Progress 38% · 3,072 \/ 8,192 new · ~3\.4s left/);
+    assert.match(await page.locator('[data-value="output"]').textContent(),/Prefill 38% · 3,072 \/ 8,192 new tokens · ~3\.4s left/);
+    assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'Prefilling 38%');
     await page.locator('[data-language-select]').selectOption('zh-CN');
     for(const missing of [{prefill_elapsed_ms:0},{prefill_elapsed_ms:null},{cached_tokens:null},
       {prompt_processed_tokens:8191},{prompt_processed_tokens:16385}]) {
@@ -408,19 +422,31 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
       fixtureScenario.active[0].id='invalid-'+JSON.stringify(missing);
       await page.waitForFunction(id => document.querySelector('[data-value="request-scope"]').textContent.includes(id),fixtureScenario.active[0].id);
       await expectPrefill('—');
+      if (missing.cached_tokens === null || missing.prompt_processed_tokens === 8191 || missing.prompt_processed_tokens === 16385) {
+        assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+        assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),null);
+        assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'预填充');
+      }
     }
     fixtureScenario.active=[{...prefillRow,prompt_processed_tokens:8192}];
     await expectPrefill('0');
+    assert.equal(await page.locator('[data-value="prefill-progress"]').textContent(),'进度 0% · 0 / 8,192 新算');
     fixtureScenario.active=[prefillRow,{...prefillRow,id:'other-prefill',prompt_processed_tokens:8704,prefill_elapsed_ms:1024}];
     await page.locator('[data-request-select] option[value="other-prefill"]').waitFor({state:'attached'});
+    const concurrentBadges = await page.locator('[data-requests] .s-badge').allTextContents();
+    assert.deepEqual(concurrentBadges.slice(0,2).sort(),['预填充 13%','预填充 6%']);
     await page.selectOption('[data-request-select]','other-prefill');
     await expectPrefill('500');
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 6% · 512 \/ 8,192 新算/);
     await page.selectOption('[data-request-select]','prefill-progress');
     await expectPrefill('2,000');
     const finalPrefill={...prefillRow,status:'generating',generated_tokens:1,prefill_tps:1234,prefill_ms:6638,ttft_ms:6638};
     fixtureScenario.active=[finalPrefill];
     await expectPrefill('1,234');
     assert.equal(await page.locator('[data-value="prefill-times"]').textContent(),'预填充 6.64s · 首 token 6.64s');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+    assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),null);
+    assert.match(await page.locator('[data-value="output"]').textContent(),/已生成 1 tokens · 输出预算 128/);
     recent=[{...finalPrefill,status:'completed'}];fixtureScenario.active=[];
     await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('历史请求'));
     await expectPrefill('1,234');

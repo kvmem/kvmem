@@ -62,7 +62,8 @@
     const live = ['llamacpp','ninfer','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
     if (!live) return {live: false, rate: row?.prefill_tps, ms: row?.prefill_ms,
       tokens: row?.prompt_new_tokens ?? (number(row?.prompt_tokens) && number(row?.cached_tokens)
-        ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null)};
+        ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null),
+      progress: null};
     // The completed prompt frontier includes the reused prefix. Only newly
     // computed tokens belong in the rate, using the same native progress clock.
     const processed = row.prompt_processed_tokens, cached = row.cached_tokens;
@@ -71,7 +72,38 @@
     const tokens = valid ? processed - cached : null;
     const ms = number(row.prefill_elapsed_ms) && row.prefill_elapsed_ms >= 0 ? row.prefill_elapsed_ms : null;
     const rate = number(tokens) && ms > 0 ? tokens / ms * 1000 : null;
-    return {live: true, rate: number(rate) ? rate : null, ms, tokens};
+    const totalNew = valid && number(row.prompt_tokens) && row.prompt_tokens >= cached
+      ? row.prompt_tokens - cached : null;
+    const progress = number(tokens) && number(totalNew) && totalNew > 0
+      ? {
+          done: tokens,
+          total: totalNew,
+          percent: Math.min(100, Math.max(0, (tokens / totalNew) * 100)),
+          etaSec: number(rate) && rate > 0 && tokens < totalNew ? (totalNew - tokens) / rate : null,
+        }
+      : null;
+    return {live: true, rate: number(rate) ? rate : null, ms, tokens, progress};
+  }
+  function formatEta(seconds) {
+    if (!number(seconds) || seconds < 0) return null;
+    if (seconds < 60) return t("约剩 {0}s", fmt(seconds, seconds < 10 ? 1 : 0));
+    let mins = Math.floor(seconds / 60), secs = Math.round(seconds % 60);
+    if (secs === 60) { mins += 1; secs = 0; }
+    return t("约剩 {0}m {1}s", mins, secs);
+  }
+  function prefillCardProgress(progress) {
+    if (!progress) return "";
+    const eta = formatEta(progress.etaSec);
+    return eta
+      ? t("进度 {0}% · {1} / {2} 新算 · {3}", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total), eta)
+      : t("进度 {0}% · {1} / {2} 新算", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total));
+  }
+  function prefillHeaderProgress(progress) {
+    if (!progress) return "";
+    const eta = formatEta(progress.etaSec);
+    return eta
+      ? t("预填充进度 {0}% · {1} / {2} 新算 tokens · {3}", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total), eta)
+      : t("预填充进度 {0}% · {1} / {2} 新算 tokens", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total));
   }
   function prefillTimes(metrics, row) {
     return metrics.live ? t("预填充中 · 累计平均 · {0}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2))
@@ -313,7 +345,20 @@
       const badge = document.createElement("span");
       badge.className = "s-badge";
       badge.dataset.kind = displayState(row);
-      badge.textContent = requestStatus(row);
+      const rowActive = state.active.some((x) => x.id === row.id);
+      const rowPrefill = prefillMetrics(state, row, rowActive);
+      if (rowPrefill.live && rowPrefill.progress) {
+        if (processingMedia(row)) {
+          badge.textContent = rowPrefill.progress.done > 0
+            ? t("{0} · {1}%", requestStatus(row), fmt(rowPrefill.progress.percent, 0))
+            : requestStatus(row);
+        } else {
+          badge.textContent = t("预填充 {0}%", fmt(rowPrefill.progress.percent, 0));
+        }
+        badge.title = t("新算 {0} / {1} tokens", fmt(rowPrefill.progress.done), fmt(rowPrefill.progress.total));
+      } else {
+        badge.textContent = requestStatus(row);
+      }
       td.append(badge);
       tr.append(td);
       const values = [
@@ -352,6 +397,9 @@
       t("入口：{0}\n输入 {1} tokens · 复用 {2} · 输出 {3}\n预填充 {4} tok/s · 输入复用率 {5}%\n输出上限 {6} · 耗时 {7} 秒", row.endpoint, fmt(row.prompt_tokens), fmt(row.cached_tokens), fmt(row.generated_tokens), fmt(prefill.rate, 1), fmt(ratio(row.cached_tokens, row.prompt_tokens), 1), fmt(row.limit), fmt(row.elapsed_ms / 1000, 2)) + "\n" +
       prefillTimes(prefill, row);
     const lines = [];
+    if (prefill.live && prefill.progress) {
+      lines.push(prefillHeaderProgress(prefill.progress));
+    }
     if(row.image) {
       const v=row.image;
       lines.push((i18n.language==='en'?'Image decode / preprocess / queue / encode ms: ':'图片解码 / 预处理 / 排队 / 编码 ms：')+
@@ -979,23 +1027,35 @@
     text("media-hint", t("正在处理含图片的输入，请稍候。") +
       (state.active.length > 1 ? t(" · {0} 个请求", mediaRequests.length) : ""));
     const liveRequest = state.active.some((x) => x.id === r?.id);
+    const prefill = prefillMetrics(state, r, liveRequest);
     const requestScope = !r ? t("暂无请求") : liveRequest ? t("当前请求") : followLatest ? t("上次请求") : t("历史请求");
     text("request-scope", r ? `${requestScope} #${r.id} · ${requestStatus(r)}` : requestScope);
     $$("[data-request-scope]").forEach((e) => e.textContent = requestScope);
-    text(
-      "output",
-      r
-        ? t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), number(r.limit) && r.limit > 0 ? fmt(r.limit) : t("未设上限"))
-        : t("等待请求"),
-    );
-    bar("output", ratio(r?.generated_tokens, r?.limit));
+    const outputBar = $('[data-bar="output"]');
     const meter = $('[role="meter"]');
-    if (number(ratio(r?.generated_tokens, r?.limit)))
-      meter.setAttribute(
-        "aria-valuenow",
-        String(Math.min(100, ratio(r.generated_tokens, r.limit))),
+    if (prefill.live && prefill.progress) {
+      text("output", prefillHeaderProgress(prefill.progress));
+      bar("output", prefill.progress.percent);
+      if (outputBar) outputBar.dataset.phase = "prefill";
+      meter.setAttribute("aria-label", t("预填充进度百分比"));
+      meter.setAttribute("aria-valuenow", String(Math.min(100, Math.round(prefill.progress.percent))));
+    } else {
+      text(
+        "output",
+        r
+          ? t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), number(r.limit) && r.limit > 0 ? fmt(r.limit) : t("未设上限"))
+          : t("等待请求"),
       );
-    else meter.removeAttribute("aria-valuenow");
+      bar("output", ratio(r?.generated_tokens, r?.limit));
+      if (outputBar) delete outputBar.dataset.phase;
+      meter.setAttribute("aria-label", t("输出 token 预算使用，非完成百分比"));
+      if (number(ratio(r?.generated_tokens, r?.limit)))
+        meter.setAttribute(
+          "aria-valuenow",
+          String(Math.min(100, ratio(r.generated_tokens, r.limit))),
+        );
+      else meter.removeAttribute("aria-valuenow");
+    }
     const engineThroughput = $("[data-engine-throughput]");
     if (engineThroughput) {
       engineThroughput.hidden = state.backend !== "ninfer";
@@ -1035,10 +1095,16 @@
       ? t("实时 · {0}s", fmt(requestWindow / 1000, state.backend === "ninfer" ? 0 : 1)) : t("实时速度"));
     $("[data-live-speed]").hidden = !liveRequest || (state.backend === "ninfer" && requestSpeed === null);
     text("decode-mean", fmt(meanSpeed(r), 1));
-    const prefill = prefillMetrics(state, r, liveRequest);
     text("prefill", fmt(prefill.rate, 0));
     text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefill.tokens), fmt(r?.cached_tokens)));
     text("prefill-times", prefillTimes(prefill, r));
+    const prefillProgressBox = $("[data-prefill-progress]");
+    if (prefillProgressBox) {
+      const showProgress = Boolean(prefill.live && prefill.progress);
+      prefillProgressBox.hidden = !showProgress;
+      text("prefill-progress", showProgress ? prefillCardProgress(prefill.progress) : "");
+      bar("prefill", showProgress ? prefill.progress.percent : 0);
+    }
     const queued = state.queued_count ?? (state.backend === "ninfer" ? stats?.queue?.depth
       : ["llamacpp", "radiance"].includes(state.backend) && !state.dropped_records ? state.active.filter(x => x.status === "queued").length : null);
     const pending=number(queued)?fmt(queued):"—";
