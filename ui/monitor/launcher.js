@@ -33,7 +33,7 @@
         key.placeholder='';delete key.dataset.launchKeyHidden;
       }
     }
-    draftStatus();renderBudgetAdjustment();syncRecallOptions();
+    draftStatus();renderBudgetAdjustment();syncRecallOptions();renderHostCapacityHint();
   }
   function syncRunningConfiguration(status){
     const running=['starting','ready'].includes(status.state);
@@ -147,13 +147,19 @@
   const make=(tag,attrs={},text)=>{const el=document.createElement(tag);Object.entries(attrs).forEach(([k,v])=>el.setAttribute(k,v));if(text!==undefined)el.textContent=text;return el;};
   function healthParameters(){
     const parameters={};
+    const backend=root.querySelector('[data-param=Backend]')?.value;
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
-    if(root.querySelector('[data-param=Backend]')?.value==='polystrata')keys.push('Concurrency','RetainedSessions');
+    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions');
+    if(backend==='ninfer')keys.push('Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
       if(!el||el.disabled)continue;
       if(el.type==='checkbox')parameters[key]=el.checked;
-      else if(el.value!=='')parameters[key]=el.dataset.booleanSelect==='true'?el.value==='true':(el.type==='number'||el.dataset.valueType==='number')?Number(el.value):el.value;
+      else if(el.value!==''){
+        const val=el.dataset.booleanSelect==='true'?el.value==='true':(el.type==='number'||el.dataset.valueType==='number')?Number(el.value):el.value;
+        if(typeof val==='number'&&(!Number.isInteger(val)||val<0||val>2147483647))continue;
+        parameters[key]=val;
+      }
     }
     if(parameters.RetainedSessions!==undefined)parameters.RetainedSessions+=1;
     return parameters;
@@ -315,6 +321,42 @@
       finally{clearTimeout(timeout);if(sequence===healthSequence){renderHealth();updateStatus(runtime);}}
     },force?0:400);
   }
+  function renderHostCapacityHint(){
+    const hint=root.querySelector('[data-host-capacity-hint]');if(!hint)return;
+    const cap=!configurationLocked()?health?.model?.host_kv_capacity:null;
+    if(!cap||!Number.isInteger(cap.max_retained_tokens)||!cap.page_bytes){
+      hint.hidden=true;hint.textContent='';delete hint.dataset.severity;return;
+    }
+    const pageMiB=(cap.page_bytes/1048576).toFixed(2);
+    const fmtInt=v=>Number(v).toLocaleString(window.monitorI18n.language);
+    const modeTag=cap.kv_type+(cap.backend_full_attention_layers>0?' + '+String(cap.speculative_mode||'').toUpperCase():'');
+    if(cap.ssd_headroom_shortfall){
+      hint.dataset.severity='warning';
+      hint.textContent=tr(
+        `启用 SSD 时 RAM 历史预算需至少 ${fmtInt(cap.ssd_headroom_mib)} MiB 容纳 B+R 传输窗口；当前 ${modeTag} 建议至少 ${fmtInt(cap.recommended_host_mib)} MiB（单页 ${pageMiB} MiB）。`,
+        `SSD mode requires at least ${fmtInt(cap.ssd_headroom_mib)} MiB RAM for the active B+R transfer window; ${modeTag} needs at least ${fmtInt(cap.recommended_host_mib)} MiB (${pageMiB} MiB/64-token page).`
+      );
+    }else if(!cap.covers_full_context){
+      hint.dataset.severity='warning';
+      const shortfall=cap.max_retained_tokens<cap.context_tokens;
+      hint.textContent=shortfall
+        ?tr(
+          `当前 ${modeTag} 最多容纳 ${fmtInt(cap.max_retained_tokens)} tokens（低于上下文 ${fmtInt(cap.context_tokens)}）；单会话满上下文至少需 ${fmtInt(cap.recommended_host_mib)} MiB（单页 ${pageMiB} MiB）。`,
+          `With ${modeTag}, this budget holds at most ${fmtInt(cap.max_retained_tokens)} tokens (below ${fmtInt(cap.context_tokens)} context); 1 full session needs at least ${fmtInt(cap.recommended_host_mib)} MiB (${pageMiB} MiB/64-token page).`
+        )
+        :tr(
+          `当前 ${modeTag} 可容纳 ${fmtInt(cap.max_retained_tokens)} tokens，但缺少满上下文预填充余量；单会话至少需 ${fmtInt(cap.recommended_host_mib)} MiB（单页 ${pageMiB} MiB）。`,
+          `With ${modeTag}, this budget fits ${fmtInt(cap.max_retained_tokens)} tokens but lacks full-context prefill headroom; 1 full session needs at least ${fmtInt(cap.recommended_host_mib)} MiB (${pageMiB} MiB/64-token page).`
+        );
+    }else{
+      delete hint.dataset.severity;
+      hint.textContent=tr(
+        `预计最多容纳 ${fmtInt(cap.max_retained_tokens)} tokens（单会话满上下文需 ${fmtInt(cap.required_mib)} MiB，单页 ${pageMiB} MiB）。`,
+        `Estimated capacity: up to ${fmtInt(cap.max_retained_tokens)} tokens (1 full session needs ${fmtInt(cap.required_mib)} MiB; ${pageMiB} MiB/64-token page).`
+      );
+    }
+    hint.hidden=false;
+  }
   function renderHealth(){
     const box=root.querySelector('[data-model-health]');if(!box)return;
     const expanded=box.querySelector('details')?.open||false;
@@ -328,7 +370,7 @@
       retry.disabled=healthState==='checking';retry.onclick=()=>scheduleHealth(true);head.append(retry);
     }
     box.append(head);
-    if(healthState==='idle')return;
+    if(healthState==='idle'){renderHostCapacityHint();return;}
     const model=health?.model||{},facts=[model.format,model.architecture,model.files?tr(`${model.files} 个文件`,`${model.files} file(s)`):'',model.bytes?`${(model.bytes/1024**3).toFixed(2)} GiB`:''].filter(Boolean);
     if(facts.length)box.append(make('p',{class:'l-health-meta'},facts.join(' · ')));
     box.append(make('p',{class:'l-health-note'},tr('仅检查文件与资源；worker 加载、显存用量与推理结果尚未验证。','Files and resources only; worker loading, VRAM use and inference remain unverified.')));
@@ -349,6 +391,15 @@
       const action=make('button',{type:'button',class:'s-button','data-health-fix':fix},fix==='disable_vision'?tr('关闭图像，重新检查','Disable vision and recheck'):tr('关闭推测解码，重新检查','Disable speculation and recheck'));
       action.onclick=()=>{const key=fix==='disable_vision'?'Vision':'SpeculativeMode',el=root.querySelector(`[data-param=${key}]`);if(!el)return;if(el.type==='checkbox')el.checked=false;else el.value='none';el.dispatchEvent(new Event('change',{bubbles:true}));};box.append(action);
     }
+    const hostCap=health?.model?.host_kv_capacity;
+    if(fixes.has('raise_host_mib')&&Number.isInteger(hostCap?.recommended_host_mib)&&hostCap.recommended_host_mib>0){
+      const targetMib=hostCap.recommended_host_mib;
+      const action=make('button',{type:'button',class:'s-button','data-health-fix':'raise_host_mib'},
+        tr(`将 RAM 历史缓存调至 ${targetMib} MiB，重新检查`,`Raise RAM history cache to ${targetMib} MiB and recheck`));
+      action.onclick=()=>{const el=root.querySelector('[data-param=HostMiB]');if(!el)return;el.value=String(targetMib);el.dispatchEvent(new Event('input',{bubbles:true}));scheduleHealth(true);};
+      box.append(action);
+    }
+    renderHostCapacityHint();
     if(checks.length){
       const details=make('details',{'data-health-details':''});details.open=expanded;details.append(make('summary',{},tr('查看检查详情','View check details')));
       const labels={file:['文件结构','File structure'],config:['所选配置','Selected configuration'],worker:['引擎兼容性','Worker compatibility']};
@@ -552,6 +603,19 @@
       const gpuSummary=ids.length?ids.map((id,i)=>`${i+1}. ${info.gpus.find(g=>g.uuid===id)?.name||id}${p.StageLayers?.[i]?tr(` · ${p.StageLayers[i]} 层`,` · ${p.StageLayers[i]} layers`):''}`).join('\n'):tr('请选择显卡','Choose a GPU');
       row(tr('显卡顺序','GPU order'),gpuSummary+(gpuIssue?'\n'+gpuIssue:''),'Gpu',ids.length>0&&!missing.length&&!gpuIssue);
       row(tr('上下文 / GPU 历史 / RAM 缓存','Context / GPU history / RAM cache'),`${p.Context??'—'} tokens / ${p.Budget??'—'} tokens / ${p.HostMiB??'—'} MiB`,'Context');
+      if(p.Backend==='ninfer'&&health?.model?.host_kv_capacity){
+        const cap=health.model.host_kv_capacity;
+        const pageMiB=(cap.page_bytes/1048576).toFixed(2);
+        const text=cap.covers_full_context
+          ?tr(`预计最多 ${cap.max_retained_tokens.toLocaleString()} tokens · 单会话满上下文需 ${cap.required_mib.toLocaleString()} MiB（单页 ${pageMiB} MiB）`,
+              `Up to ${cap.max_retained_tokens.toLocaleString()} tokens · 1 full session needs ${cap.required_mib.toLocaleString()} MiB (${pageMiB} MiB/page)`)
+          :cap.max_retained_tokens<cap.context_tokens
+            ?tr(`⚠ 最多 ${cap.max_retained_tokens.toLocaleString()} tokens（低于上下文 ${cap.context_tokens.toLocaleString()}）；单会话满上下文至少需 ${cap.recommended_host_mib.toLocaleString()} MiB（单页 ${pageMiB} MiB）`,
+                `⚠ Holds at most ${cap.max_retained_tokens.toLocaleString()} tokens (below ${cap.context_tokens.toLocaleString()} context); 1 full session needs at least ${cap.recommended_host_mib.toLocaleString()} MiB (${pageMiB} MiB/page)`)
+            :tr(`⚠ 可容纳 ${cap.max_retained_tokens.toLocaleString()} tokens，但缺少满上下文预填充余量；单会话至少需 ${cap.recommended_host_mib.toLocaleString()} MiB（单页 ${pageMiB} MiB）`,
+                `⚠ Fits ${cap.max_retained_tokens.toLocaleString()} tokens but lacks full-context prefill headroom; 1 full session needs at least ${cap.recommended_host_mib.toLocaleString()} MiB (${pageMiB} MiB/page)`);
+        row(tr('历史池容量核算','History pool capacity'),text,'HostMiB',true);
+      }
       row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`:p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
       if(p.Backend==='radiance')row(tr('循环状态缓存格式','Recurrent state cache format'),p.StateCacheType||'f32','StateCacheType');
       for(const input of root.querySelectorAll('form [data-param]'))if(input.dataset.param!=='Gpu'&&input.willValidate&&!input.checkValidity())row(input.getAttribute('aria-label')||input.dataset.param,input.validationMessage,input.dataset.param,false);
@@ -1479,7 +1543,8 @@
       ?tr('默认由后端自动分配。关闭张量并行时可指定每卡层数；开启后可指定 TP 权重。更换显卡会清空原分配，调整顺序会同步调整分配。','Allocation is automatic by default. Specify layers per GPU with tensor parallelism off, or TP weights with it on. Changing devices clears allocation; reordering also reorders allocation.')
       :rad&&(info.backend_capabilities?.radiance?.supported_combinations?.text?.max_devices||1)>1?tr('Radiance 选择多张兼容显卡后自动使用张量并行，无需手动设置层数或 TP 权重。可用显卡数量以当前后端支持范围为准。','Radiance automatically uses tensor parallelism with multiple compatible GPUs. No manual layer split or TP weights are needed. The GPU count is limited by the current backend.')
       :tr('请在上方“推理显卡”中选择一张显卡。','Select one GPU under Inference GPUs above.')));
-    field(panels[0],p,'HostMiB','RAM 历史缓存 · MiB','RAM history cache · MiB','number',null,['活动与空闲历史共享的原生 KV 数据硬预算；不含模型、统计索引等其他内存；1024 MiB = 1 GiB','Shared hard budget for active and idle native KV data; excludes model weights, statistics and other memory; 1024 MiB = 1 GiB']);
+    const hostMibInput=field(panels[0],p,'HostMiB','RAM 历史缓存 · MiB','RAM history cache · MiB','number',null,['活动与空闲历史共享的原生 KV 数据硬预算；不含模型、统计索引等其他内存；1024 MiB = 1 GiB','Shared hard budget for active and idle native KV data; excludes model weights, statistics and other memory; 1024 MiB = 1 GiB']);
+    if(n)hostMibInput.closest('label').append(make('small',{class:'l-host-capacity-hint','data-host-capacity-hint':'',hidden:''}));
     if(l){
       const kv=['q8_0','q5_0','q4_0','f16','f32'],aliases={fp16:'f16',fp32:'f32',q8:'q8_0',q5:'q5_0',q4:'q4_0'};
       const canonical=value=>aliases[value]||value;

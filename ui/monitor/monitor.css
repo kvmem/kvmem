@@ -1210,7 +1210,9 @@ html[lang="en"] #app .s-metric .s-number[data-value="reuse"] { font-size:clamp(1
 #app .s-runtime-grid [data-runtime-key=Worker],#app .s-runtime-grid [data-runtime-key=DiskPath],#app .s-runtime-grid [data-runtime-key=DraftModel] { grid-column:1/-1; justify-content:flex-start; }
 #app .s-runtime-change { margin:0; color:var(--s-muted); font-size:12px; line-height:1.6; }
 #app [data-runtime-adjustments] { margin:6px 0; }
-#app .s-runtime-item[data-differs=true] .s-runtime-change { color:var(--s-warn-text); }
+#app .s-runtime-item[data-differs=true] .s-runtime-change,
+#app .s-runtime-item[data-warning=true] .s-runtime-value,
+#app .s-runtime-item[data-warning=true] .s-runtime-change { color:var(--s-warn-text); }
 #app[data-density=compact] .s-runtime-config { padding-top:6px; }
 @media(max-width:950px) { #app .s-runtime-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:480px) { #app .s-runtime-grid { grid-template-columns:1fr; } #app [data-runtime-primary] { column-gap:12px; } }

@@ -381,10 +381,120 @@ class HealthTests(unittest.TestCase):
         self.assertNotIn('resource/tokenizer.json',read_ids)
 
     def test_inspector_ignores_credentials_and_rejects_bad_parameters(self):
-        p=health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer','ApiKey':'secret','Vision':True}})
+        p=health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer','ApiKey':'secret','Vision':True,
+            'Context':262144,'HostMiB':8193,'DiskEnabled':False,'DiskMiB':4096,'Budget':24576,'Reserve':4096}})
         self.assertNotIn('ApiKey',p)
-        with self.assertRaises(ValueError):
-            health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer','Vision':'true'}})
+        self.assertEqual(p['HostMiB'], 8193)
+        self.assertIs(p['DiskEnabled'], False)
+        for bad in ({'Vision':'true'}, {'HostMiB':-1}, {'Context':262144.5}, {'DiskEnabled':'false'}):
+            with self.assertRaises(ValueError):
+                health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer',**bad}})
+
+    def test_ninfer_host_kv_capacity_warning_and_exact_strides(self):
+        path = self.root / 'bonsai27b.ninfer'
+        layer_types = ['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'] * 16
+        def make_bonsai(d):
+            d['components']['text']['config'].update(
+                num_hidden_layers=64, num_key_value_heads=4, head_dim=256,
+                layer_types=layer_types, max_position_embeddings=262144)
+            d['components']['mtp'] = {'config': {'num_hidden_layers': 1}, 'resources': {}}
+            d['components']['dflash2'] = {
+                'config': {'num_hidden_layers': 5, 'num_key_value_heads': 4, 'head_dim': 256,
+                           'layer_types': ['sliding_attention'] * 5},
+                'resources': {},
+            }
+        ninfer(path, mutate=make_bonsai)
+
+        # Live 18590 scenario: int8 + MTP with HostMiB=8193 MiB under 256K context.
+        warn = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                            RecallStrategy='layerwise', Context=262144, HostMiB=8193)
+        self.assertEqual(warn['status'], 'warning')
+        self.assertTrue(warn['can_start'])
+        cap = warn['model']['host_kv_capacity']
+        self.assertEqual(cap['page_bytes'], 2297856)
+        self.assertEqual(cap['max_retained_tokens'], 239232)
+        self.assertEqual(cap['required_mib'], 8981)
+        self.assertEqual(cap['recommended_host_mib'], 8981)
+        self.assertFalse(cap['covers_full_context'])
+        cap_check = next(c for c in warn['checks'] if c['code'] == 'host_kv_capacity')
+        self.assertEqual(cap_check['status'], 'warning')
+        self.assertEqual(cap_check['fix'], 'raise_host_mib')
+
+        # 8980 MiB fits 4096 pages (262,144 tokens) but misses 2-page layerwise MTP prefill headroom.
+        edge = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                            RecallStrategy='layerwise', Context=262144, HostMiB=8980)
+        self.assertEqual(edge['status'], 'warning')
+        self.assertTrue(edge['can_start'])
+        self.assertFalse(edge['model']['host_kv_capacity']['covers_full_context'])
+        self.assertEqual(edge['model']['host_kv_capacity']['recommended_host_mib'], 8981)
+
+        # Raising to recommended 8981 MiB clears the warning cleanly.
+        ok = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                          RecallStrategy='layerwise', Context=262144, HostMiB=8981)
+        self.assertEqual(ok['status'], 'ready')
+        self.assertTrue(ok['can_start'])
+        self.assertTrue(ok['model']['host_kv_capacity']['covers_full_context'])
+        ok_check = next(c for c in ok['checks'] if c['code'] == 'host_kv_capacity')
+        self.assertEqual(ok_check['status'], 'pass')
+        self.assertNotIn('fix', ok_check)
+
+        # rk4v4 + MTP under 8193 MiB easily covers 256K (exact 1,218,560 B/page, 451,200 tokens).
+        rk4 = self.inspect(path, 'ninfer', KvType='rk4v4', SpeculativeMode='mtp',
+                           RecallStrategy='layerwise', Context=262144, HostMiB=8193)
+        self.assertEqual(rk4['status'], 'ready')
+        self.assertEqual(rk4['model']['host_kv_capacity']['page_bytes'], 1218560)
+        self.assertEqual(rk4['model']['host_kv_capacity']['max_retained_tokens'], 451200)
+        self.assertEqual(rk4['model']['host_kv_capacity']['required_mib'], 4763)
+
+        # No MTP: 16 text layers only -> 2,162,688 B/page, exact 8448 MiB for 256K.
+        no_mtp = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='none',
+                              RecallStrategy='layerwise', Context=262144, HostMiB=8448)
+        self.assertEqual(no_mtp['status'], 'ready')
+        self.assertEqual(no_mtp['model']['host_kv_capacity']['page_bytes'], 2162688)
+        self.assertEqual(no_mtp['model']['host_kv_capacity']['required_mib'], 8448)
+
+        # Sliding-window DFlash2 adds no paged host KV layers.
+        df = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='dflash2',
+                          RecallStrategy='layerwise', Context=262144, HostMiB=8448)
+        self.assertEqual(df['status'], 'ready')
+        self.assertEqual(df['model']['host_kv_capacity']['page_bytes'], 2162688)
+
+        # Canonical SSD covers full context when HostMiB holds the B+R transfer window.
+        ssd_ok = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                              RecallStrategy='layerwise', Context=262144, HostMiB=6144,
+                              DiskEnabled=True, DiskMiB=4096, Budget=24576, Reserve=4096, Concurrency=1)
+        self.assertEqual(ssd_ok['status'], 'ready')
+        self.assertTrue(ssd_ok['model']['host_kv_capacity']['covers_full_context'])
+
+        # DiskEnabled=False ignores DiskMiB.
+        ssd_off = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                               RecallStrategy='layerwise', Context=262144, HostMiB=6144,
+                               DiskEnabled=False, DiskMiB=16384, Budget=24576, Reserve=4096)
+        self.assertEqual(ssd_off['status'], 'warning')
+        self.assertFalse(ssd_off['model']['host_kv_capacity']['disk_enabled'])
+
+        # SSD headroom shortfall warns when HostMiB cannot hold one B+R transfer window.
+        ssd_short = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                                 RecallStrategy='layerwise', Context=262144, HostMiB=512,
+                                 DiskEnabled=True, DiskMiB=16384, Budget=24576, Reserve=4096, Concurrency=1)
+        self.assertEqual(ssd_short['status'], 'warning')
+        self.assertTrue(ssd_short['can_start'])
+        self.assertTrue(ssd_short['model']['host_kv_capacity']['ssd_headroom_shortfall'])
+        self.assertGreaterEqual(ssd_short['model']['host_kv_capacity']['recommended_host_mib'], 982)
+
+        # Isolated CLI round-trip preserves host_kv_capacity warning.
+        proc = subprocess.run(
+            [sys.executable, '-I', str(ROOT / 'scripts' / 'model_health.py')],
+            input=json.dumps({'schema_version': 1, 'parameters': {
+                'Backend': 'ninfer', 'Model': str(path), 'KvType': 'int8',
+                'SpeculativeMode': 'mtp', 'RecallStrategy': 'layerwise',
+                'Context': 262144, 'HostMiB': 8193}}),
+            cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_report = json.loads(proc.stdout)
+        self.assertEqual(cli_report['status'], 'warning')
+        self.assertTrue(cli_report['can_start'])
+        self.assertEqual(cli_report['model']['host_kv_capacity']['recommended_host_mib'], 8981)
 
     def test_controller_timeout_and_fresh_start_gate(self):
         spec=importlib.util.spec_from_file_location('health_console',ROOT/'scripts/local-console.py')

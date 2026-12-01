@@ -1,11 +1,13 @@
 /* Configuration uses the monitor palette. Its layout must not restyle other views. */
 #app .s-launch .l-model-health { border:1px solid var(--s-line); border-radius:12px; padding:14px 16px; background:var(--s-soft); min-width:0; font-size:13px; }
 #app .s-launch .l-model-health[data-state=blocked] { border-color:var(--s-error-text); }
+#app .s-launch .l-model-health[data-state=warning] { border-color:var(--s-warn); }
 #app .s-launch .l-health-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 #app .s-launch .l-health-head .s-button { min-height:30px; padding:4px 10px; }
 #app .s-launch .l-model-health[data-state=ready] .l-health-head strong { color:var(--s-green-text); }
+#app .s-launch .l-model-health[data-state=warning] .l-health-head strong { color:var(--s-warn-text); }
 #app .s-launch .l-model-health[data-state=blocked] .l-health-head strong, #app .s-launch .l-model-health [data-severity=error] { color:var(--s-error-text); }
-#app .s-launch .l-model-health [data-severity=warning] { color:var(--s-warn-text); }
+#app .s-launch .l-model-health [data-severity=warning], #app .s-launch .l-host-capacity-hint[data-severity=warning] { color:var(--s-warn-text); font-weight:500; }
 #app .s-launch .l-health-meta, #app .s-launch .l-health-note { margin:7px 0; color:var(--s-muted); line-height:1.6; }
 #app .s-launch .l-health-features { display:flex; flex-wrap:wrap; gap:7px; margin:12px 0; }
 #app .s-launch .l-health-features span { padding:4px 8px; border:1px solid var(--s-line); border-radius:6px; background:var(--s-surface); font-size:11px; }
