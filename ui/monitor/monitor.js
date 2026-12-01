@@ -615,6 +615,9 @@
     statistics_bytes:['统计数据占用','Statistics memory'], statistics_staging_bytes:['统计暂存占用','Statistics staging'],
     transfer_staging_bytes:['传输暂存占用','Transfer staging'], active_payload_reservation_bytes:['活动数据预留','Active payload reservation'],
     retained_payload_budget_bytes:['保留数据预算','Retained payload budget'], evaluated_tokens:['已计算 tokens','Evaluated tokens'],
+    payload_page_bytes:['单页 KV 大小 (64 tokens)','KV page size (64 tokens)'],
+    full_context_payload_bytes:['满上下文历史需求','Full-context history need'],
+    max_retained_tokens:['历史池容量上限','History pool token capacity'],
     selected_tokens:['驻留 token 预算','Resident token budget'], reserve_tokens:['生成预留 tokens','Generation reserve tokens'],
     host_payload_bytes:['RAM 数据占用','RAM payload'], host_payload_budget_bytes:['RAM 数据预算','RAM payload budget'],
     retained_logical_bytes:['保留缓存逻辑大小','Retained logical bytes'],
@@ -753,6 +756,7 @@
       'payload_references','unique_payload_records',
       'history_misses','history_swaps','history_restored_bytes','history_spilled_bytes',
       'active_sessions','retained_sessions_limit','active_payload_reservation_bytes','retained_payload_budget_bytes',
+      'max_retained_tokens','payload_page_bytes','full_context_payload_bytes',
       'retained_records','retained_records_limit','retained_recovery_points',
       'checkpoint_kv_capture_bytes','checkpoint_kv_logical_bytes',
       'checkpoint_bytes','checkpoint_tokens','resident_pages','mtp_resident_pages','evaluated_tokens',
@@ -760,7 +764,12 @@
     ]) if (Object.hasOwn(cache,name)) {
       const dt=document.createElement('dt'),dd=document.createElement('dd');
       dt.textContent=metricName(name);dt.title=name;dd.textContent=metricValue([name],cache[name]);
-      if (name==='disk_errors' && cache[name]>0) dd.className='s-metric-warning';
+      const ctx=props.default_generation_settings?.n_ctx;
+      const underCap=name==='max_retained_tokens' && number(cache[name]) && cache[name]>0 && (
+        (number(ctx) && cache[name]<ctx) ||
+        (number(cache.retained_payload_budget_bytes) && number(cache.full_context_payload_bytes) &&
+          cache.retained_payload_budget_bytes<cache.full_context_payload_bytes));
+      if ((name==='disk_errors' && cache[name]>0) || underCap) dd.className='s-metric-warning';
       fragment.append(dt,dd);
     }
     root.replaceChildren(fragment);
@@ -812,7 +821,7 @@
       if (differs) notes.push(tr('启动值','Launch value') + ` ${display(expected)} · ` + tr('服务报告不同','Service differs'));
       if (options.note) notes.push(options.note);
       rows.push({group,id,label:tr(...labels),source,value:present(value)?display(value):tr('未报告','Not reported'),
-        note:notes.join(' · '),differs});
+        note:notes.join(' · '),differs,warning:!!options.warning});
     }
     function token(group,key,labels,reported) {
       row(group,key,labels,numeric(reported),numeric(config[key]),{format:tokens,
@@ -840,6 +849,26 @@
     const diskOff = k.ssd === false || caps.ssd_enabled === false;
     row('cache','DiskMiB',['SSD 历史预算','SSD history budget'],diskOff?0:first(caps.disk_budget_bytes,number(k.disk_mib)?k.disk_mib*MiB:undefined),
       config.DiskEnabled===false?0:number(config.DiskMiB)?config.DiskMiB*MiB:undefined,{format:memory});
+    const capTokens = numeric(k.usage?.max_retained_tokens);
+    if (capTokens > 0) {
+      const capCtx = numeric(generation.n_ctx);
+      const fullNeed = numeric(k.usage?.full_context_payload_bytes);
+      const retainedBudget = numeric(k.usage?.retained_payload_budget_bytes);
+      const pageBytes = numeric(k.usage?.payload_page_bytes);
+      const underCap = Boolean((capCtx && capTokens < capCtx) || (fullNeed && retainedBudget && retainedBudget < fullNeed));
+      const reqMiB = fullNeed ? Math.ceil(fullNeed / MiB) : null;
+      const pageMiB = pageBytes ? fmt(pageBytes / MiB, 2) : null;
+      const capNote = underCap
+        ? (capCtx && capTokens < capCtx
+          ? tr(`低于上下文上限 ${fmt(capCtx)}；单会话满上下文至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高预算'}${pageMiB ? '（单页 ' + pageMiB + ' MiB）' : ''}`,
+               `Below context limit ${fmt(capCtx)}; 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger budget'}${pageMiB ? ' (' + pageMiB + ' MiB/page)' : ''}`)
+          : tr(`缺少满上下文预填充余量；单会话至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高预算'}${pageMiB ? '（单页 ' + pageMiB + ' MiB）' : ''}`,
+               `Lacks full-context prefill headroom; 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger budget'}${pageMiB ? ' (' + pageMiB + ' MiB/page)' : ''}`))
+        : pageMiB ? tr(`单页 ${pageMiB} MiB${reqMiB ? ' · 单会话满上下文需 ' + fmt(reqMiB) + ' MiB' : ''}`,
+                       `${pageMiB} MiB/page${reqMiB ? ' · 1 full session needs ' + fmt(reqMiB) + ' MiB' : ''}`) : undefined;
+      row('cache','HostKvCapacity',['历史池容量上限','History pool capacity'],capTokens,undefined,
+          {format:tokens,note:capNote,warning:underCap});
+    }
     if (config.DiskEnabled !== false) row('cache','DiskPath',['SSD 目录','SSD directory'],undefined,config.DiskPath,{optional:true});
     const retained = backend === 'polystrata' ? number(k.retained_sessions)?Math.max(0,k.retained_sessions-1):undefined
       : first(k.retained_sessions_limit,caps.retained_sessions_limit);
@@ -951,6 +980,7 @@
       for (const item of items) {
         const cell = document.createElement('div');cell.className='s-runtime-item';cell.dataset.runtimeKey=item.id;cell.dataset.source=item.source;
         if (item.differs) cell.dataset.differs='true';
+        if (item.warning) cell.dataset.warning='true';
         const dt = document.createElement('dt');
         dt.textContent=compact && compactLabels[item.id] ? tr(...compactLabels[item.id]) : item.label;
         const dd = document.createElement('dd'), value = document.createElement('span');
@@ -1155,6 +1185,28 @@
     text("cache-age", state.backend === "polystrata" ? number(cache.sampled_at_ms)?t("请求结束时更新 · 读取于 {0}",new Date(cache.sampled_at_ms).toLocaleTimeString(i18n.language)):t("等待首个请求完成后的缓存统计") : "");
     capacity("host", cache.host_payload_bytes, cache.host_payload_budget_bytes);
     capacity("ssd", cache.disk_payload_bytes, cache.disk_payload_budget_bytes);
+    const capWarn = $('[data-value="host-capacity-warning"]');
+    if (capWarn) {
+      const capTokens = number(cache.max_retained_tokens) && cache.max_retained_tokens > 0 ? cache.max_retained_tokens : null;
+      const fullNeed = number(cache.full_context_payload_bytes) && cache.full_context_payload_bytes > 0 ? cache.full_context_payload_bytes : null;
+      const retainedBudget = number(cache.retained_payload_budget_bytes) ? cache.retained_payload_budget_bytes : null;
+      const under = Boolean(capTokens && ((number(context) && capTokens < context) || (fullNeed && retainedBudget && retainedBudget < fullNeed)));
+      capWarn.hidden = !under;
+      if (under) {
+        const reqMiB = fullNeed ? Math.ceil(fullNeed / MiB) : null;
+        const pageMiB = number(cache.payload_page_bytes) && cache.payload_page_bytes > 0 ? fmt(cache.payload_page_bytes / MiB, 2) : null;
+        const tokenShort = number(context) && capTokens < context;
+        capWarn.textContent = i18n.language === 'en'
+          ? (tokenShort
+            ? `History KV budget holds at most ${fmt(capTokens)} tokens (below ${fmt(context)} context); 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger RAM/SSD budget'}${pageMiB ? ` (${pageMiB} MiB/64-token page)` : ''}.`
+            : `History KV budget fits ${fmt(capTokens)} tokens but lacks full-context prefill headroom; 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger RAM/SSD budget'}${pageMiB ? ` (${pageMiB} MiB/64-token page)` : ''}.`)
+          : (tokenShort
+            ? `历史 KV 预算最多容纳 ${fmt(capTokens)} tokens（低于 ${fmt(context)} 上下文）；单会话满上下文至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高 RAM/SSD 预算'}${pageMiB ? `（单页 ${pageMiB} MiB）` : ''}。`
+            : `历史 KV 预算可容纳 ${fmt(capTokens)} tokens，但缺少满上下文预填充余量；单会话至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高 RAM/SSD 预算'}${pageMiB ? `（单页 ${pageMiB} MiB）` : ''}。`);
+      } else {
+        capWarn.textContent = '';
+      }
+    }
     text(
       "sessions",
       number(cache.retained_sessions) ? fmt(cache.retained_sessions) : t("未采集"),

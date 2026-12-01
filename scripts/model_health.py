@@ -19,7 +19,150 @@ MAX_TENSORS = 200000
 MAX_PARTS = 128
 FIELDS = {'Backend', 'Model', 'Worker', 'Vision', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel', 'KvType',
-          'RecallStrategy', 'Concurrency', 'RetainedSessions'}
+          'RecallStrategy', 'Concurrency', 'RetainedSessions',
+          'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
+
+# Mirrors NInfer's plan_host_kv_page_layout (src/core/host_kv_arena.cpp) and
+# d256_kv_cache_profile (src/ops/kv_cache/d256_profile.h) for 64-token pages.
+NINFER_PAGE_TOKENS = 64
+NINFER_HOST_ALIGN = 256
+NINFER_D256_KV_PLANES = {
+    'bf16': ((256, 2), (256, 2)),
+    'fp16': ((256, 2), (256, 2)),
+    'f16': ((256, 2), (256, 2)),
+    'int8': ((256, 1), (256, 1), (4, 2), (4, 2)),
+    'fp8': ((256, 1), (256, 1), (1, 2), (1, 2)),
+    'rk8v4': ((256, 1), (128, 1), (4, 2), (8, 2)),
+    'rk4v4': ((128, 1), (128, 1), (4, 2), (8, 2)),
+    'rk4v4-e8': ((128, 1), (128, 1), (4, 2), (8, 2)),
+    'rk2v4-e8': ((64, 1), (128, 1), (4, 2), (8, 2)),
+    'nvfp4': ((128, 1), (128, 1), (16, 1), (16, 1)),
+    'k8v4': ((256, 1), (128, 1), (1, 2), (16, 1)),
+    'bf16p': ((384, 1), (384, 1), (8, 1), (8, 1)),
+}
+
+
+def _align_up(value, alignment):
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
+def ninfer_pool_page_stride(layers, kv_heads, planes, page_tokens=NINFER_PAGE_TOKENS):
+    if layers <= 0 or kv_heads <= 0 or not planes:
+        return 0
+    cursor = 0
+    for _ in range(layers):
+        for leading_extent, dtype_bytes in planes:
+            cursor = _align_up(cursor, NINFER_HOST_ALIGN)
+            cursor += leading_extent * page_tokens * dtype_bytes * kv_heads
+    return _align_up(cursor, NINFER_HOST_ALIGN)
+
+
+def estimate_ninfer_host_kv_capacity(components, parameters):
+    text_cfg = (components.get('text') or {}).get('config') or {}
+    head_dim = text_cfg.get('head_dim')
+    kv_heads = text_cfg.get('num_key_value_heads')
+    if type(head_dim) is not int or head_dim != 256 or type(kv_heads) is not int or kv_heads <= 0:
+        return None
+    kv_type = str(parameters.get('KvType') or 'int8').strip().lower()
+    planes = NINFER_D256_KV_PLANES.get(kv_type)
+    if not planes:
+        return None
+    layer_types = text_cfg.get('layer_types')
+    if isinstance(layer_types, list) and layer_types:
+        text_layers = sum(1 for kind in layer_types if kind == 'full_attention')
+    else:
+        total_layers = text_cfg.get('num_hidden_layers')
+        if type(total_layers) is not int or total_layers <= 0:
+            return None
+        interval = text_cfg.get('full_attention_interval')
+        text_layers = total_layers // interval if type(interval) is int and interval > 0 else total_layers
+    if text_layers <= 0:
+        return None
+    mode = parameters.get('SpeculativeMode') or ('mtp' if parameters.get('MtpDrafts', 0) else 'none')
+    backend_stride = 0
+    backend_layers = 0
+    if mode == 'mtp' and isinstance(components.get('mtp'), dict):
+        mtp_cfg = components['mtp'].get('config') or {}
+        mtp_layers = mtp_cfg.get('num_hidden_layers')
+        backend_layers = mtp_layers if type(mtp_layers) is int and mtp_layers > 0 else 1
+        backend_stride = ninfer_pool_page_stride(backend_layers, kv_heads, planes)
+    elif mode == 'dflash2' and isinstance(components.get('dflash2'), dict):
+        df_cfg = components['dflash2'].get('config') or {}
+        df_layers = df_cfg.get('num_hidden_layers')
+        df_types = df_cfg.get('layer_types')
+        df_heads = df_cfg.get('num_key_value_heads')
+        df_dim = df_cfg.get('head_dim')
+        if (type(df_layers) is int and df_layers > 0 and type(df_heads) is int and df_heads > 0
+                and type(df_dim) is int and df_dim > 0):
+            if isinstance(df_types, list) and df_types:
+                local_layers = sum(1 for kind in df_types if kind == 'sliding_attention')
+                full_df_layers = max(0, df_layers - local_layers)
+            else:
+                full_df_layers = 0 if df_cfg.get('sliding_window') else df_layers
+            if full_df_layers > 0:
+                backend_layers = full_df_layers
+                backend_stride = ninfer_pool_page_stride(full_df_layers, df_heads, ((df_dim, 2), (df_dim, 2)))
+    page_bytes = ninfer_pool_page_stride(text_layers, kv_heads, planes) + backend_stride
+    if page_bytes <= 0:
+        return None
+    context = parameters.get('Context')
+    host_mib = parameters.get('HostMiB')
+    if type(context) is not int or context <= 0 or type(host_mib) is not int or host_mib <= 0:
+        return None
+    mib = 1 << 20
+    host_bytes = host_mib * mib
+    disk_mib = parameters.get('DiskMiB', 0) if parameters.get('DiskEnabled') is not False else 0
+    if type(disk_mib) is not int or disk_mib < 0:
+        disk_mib = 0
+    disk_bytes = disk_mib * mib
+    concurrency = parameters.get('Concurrency', 1)
+    if type(concurrency) is not int or concurrency <= 0:
+        concurrency = 1
+    budget = parameters.get('Budget', 0)
+    reserve = parameters.get('Reserve', 0)
+    window_tokens = ((budget if type(budget) is int and budget > 0 else 0)
+                     + (reserve if type(reserve) is int and reserve > 0 else 0))
+    retained_bytes = host_bytes
+    headroom_bytes = 0
+    ssd_headroom_shortfall = False
+    if disk_bytes > 0:
+        headroom_pages = (window_tokens // NINFER_PAGE_TOKENS) * concurrency
+        headroom_bytes = headroom_pages * page_bytes
+        if headroom_bytes > host_bytes:
+            ssd_headroom_shortfall = True
+        else:
+            retained_bytes = max(host_bytes, host_bytes + disk_bytes - headroom_bytes)
+    recall = parameters.get('RecallStrategy') or 'legacy'
+    private_pages = 2 if (recall == 'layerwise' and mode == 'mtp' and backend_layers > 0) else 0
+    full_pages = (context + NINFER_PAGE_TOKENS - 1) // NINFER_PAGE_TOKENS
+    full_context_bytes = (full_pages + private_pages) * page_bytes
+    required_mib = (full_context_bytes + mib - 1) // mib
+    max_tokens = (retained_bytes // page_bytes) * NINFER_PAGE_TOKENS
+    covers_full_context = (not ssd_headroom_shortfall and max_tokens >= context
+                           and retained_bytes >= full_context_bytes)
+    if disk_bytes > 0:
+        needed_host_bytes = max(headroom_bytes, full_context_bytes + headroom_bytes - disk_bytes)
+        recommended_host_mib = max(host_mib, (needed_host_bytes + mib - 1) // mib)
+    else:
+        recommended_host_mib = required_mib
+    return {
+        'kv_type': kv_type,
+        'speculative_mode': mode,
+        'text_full_attention_layers': text_layers,
+        'backend_full_attention_layers': backend_layers,
+        'page_bytes': page_bytes,
+        'retained_budget_bytes': retained_bytes,
+        'context_tokens': context,
+        'max_retained_tokens': max_tokens,
+        'full_context_bytes': full_context_bytes,
+        'required_mib': required_mib,
+        'recommended_host_mib': recommended_host_mib,
+        'covers_full_context': covers_full_context,
+        'disk_enabled': disk_bytes > 0,
+        'ssd_headroom_shortfall': ssd_headroom_shortfall,
+        'ssd_headroom_mib': (headroom_bytes + mib - 1) // mib if headroom_bytes > 0 else 0,
+        'concurrency': concurrency,
+    }
 
 
 class Incomplete(Exception):
@@ -37,9 +180,10 @@ def request_parameters(data):
     if p.get('Backend') not in {'llamacpp', 'ninfer', 'polystrata', 'radiance'}:
         raise ValueError('Unsupported inspection backend')
     for k, v in p.items():
-        if k == 'Vision':
+        if k in ('Vision', 'DiskEnabled'):
             valid = type(v) is bool
-        elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions'):
+        elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions',
+                   'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
             valid = type(v) is int and 0 <= v <= 2147483647
         else:
             valid = isinstance(v, str) and '\0' not in v and len(v) <= 8192
@@ -408,6 +552,43 @@ class Inspection:
                 mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
                 if mode in ('mtp','dflash2') and mode not in components:
                     self.check('no_draft', 'error', '模型缺少所选推测解码组件', 'Selected speculative component missing', mode, 'config', 'disable_speculative')
+                capacity = estimate_ninfer_host_kv_capacity(components, self.p)
+                if capacity is not None:
+                    self.report['model']['host_kv_capacity'] = capacity
+                    tag = capacity['kv_type'] + (
+                        '+' + capacity['speculative_mode'].upper()
+                        if capacity['backend_full_attention_layers'] > 0 else '')
+                    budget_mib = capacity['retained_budget_bytes'] // (1 << 20)
+                    page_mib = capacity['page_bytes'] / float(1 << 20)
+                    detail = (
+                        f"{tag} · {capacity['page_bytes']:,} B ({page_mib:.2f} MiB)/64-tok page · "
+                        f"budget {budget_mib:,} MiB -> max {capacity['max_retained_tokens']:,} tokens "
+                        f"(Context {capacity['context_tokens']:,}; 1 full session needs >= {capacity['required_mib']:,} MiB)"
+                    )
+                    if capacity['concurrency'] > 1:
+                        detail += f"; Concurrency={capacity['concurrency']} may need up to {capacity['required_mib'] * capacity['concurrency']:,} MiB"
+                    if capacity['ssd_headroom_shortfall']:
+                        ssd_detail = (
+                            f"SSD requires HostMiB >= {capacity['ssd_headroom_mib']:,} MiB for active B+R transfer window; "
+                            + detail
+                        )
+                        self.check(
+                            'host_kv_capacity', 'warning',
+                            'RAM 历史预算低于 SSD 传输窗口或完整上下文需求',
+                            'RAM history budget is below the SSD transfer window or full-context requirement',
+                            ssd_detail, 'config', 'raise_host_mib')
+                    elif not capacity['covers_full_context']:
+                        self.check(
+                            'host_kv_capacity', 'warning',
+                            '历史 KV 缓存预算不足以覆盖完整上下文',
+                            'History KV cache budget cannot cover the full context',
+                            detail, 'config', 'raise_host_mib')
+                    else:
+                        self.check(
+                            'host_kv_capacity', 'pass',
+                            '历史 KV 缓存预算可覆盖完整上下文',
+                            'History KV cache budget covers the full context',
+                            detail, 'config')
                 # Read only small resources; tokenizer vocabulary and all tensor payloads stay unread.
                 resource_bytes = 0
                 for component, body in components.items():
