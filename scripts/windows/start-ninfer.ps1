@@ -54,6 +54,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseMetadataMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseCheckpointTarget,
+    [switch]$LayerwiseSampleThinking,
     [ValidateRange(1, 2147483647)][int]$LayerwiseActivationMetadataMiB,
     [ValidateSet('page-softmax', 'meanq-cosine')][string]$QueryScorer = 'page-softmax',
     [ValidateRange(0.0, 1.0)][double]$GraphAlpha,

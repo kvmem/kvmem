@@ -101,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "cbccf0b76c8cbd6b4452a271499086065d782aae",
+    "patched_tree": "b05e56eb25d109f0a4a778cef7db3c329b10e147",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -220,13 +220,22 @@
         "after_tree": "4bdab11217bcd67dec26cfac903676107a9fa11c"
       },
       {
-        "id": "ninfer-unified-auto-keep",
-        "path": "backends/patches/ninfer-unified-auto-keep.patch",
-        "sha256": "20b3016de27fd943afa4030c3b038e42518e2a2826b380856c120a5de428f0ad",
+        "id": "ninfer-layerwise-pressure-tail-thinking",
+        "path": "backends/patches/ninfer-layerwise-pressure-tail-thinking.patch",
+        "sha256": "fabc333173121baccf4f1172dcbf8d10f93b4a52fba606a93c66aae472acd174",
         "requires": [
           "ninfer-host-kv-capacity-warning"
         ],
-        "after_tree": "cbccf0b76c8cbd6b4452a271499086065d782aae",
+        "after_tree": "fe289faa99ec92c37e82dab9c612079fc33bfbe5"
+      },
+      {
+        "id": "ninfer-unified-auto-keep",
+        "path": "backends/patches/ninfer-unified-auto-keep.patch",
+        "sha256": "fda7c30c2ac7358961dced879c3875b3b84c8c486cc589a5a7c2adcb0f2469ad",
+        "requires": [
+          "ninfer-host-kv-capacity-warning"
+        ],
+        "after_tree": "b05e56eb25d109f0a4a778cef7db3c329b10e147",
         "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and /props + KVMEM_KEEP reporting."
       }
     ]

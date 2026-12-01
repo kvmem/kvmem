@@ -1,0 +1,453 @@
+diff --git a/apps/cli/options.cpp b/apps/cli/options.cpp
+index 4b98bdda8dcf191d0f771c410045af2582b62066..b016cf30eb40516f44b1b579a063f133e5706c1b 100644
+--- a/apps/cli/options.cpp
++++ b/apps/cli/options.cpp
+@@ -209,6 +209,7 @@ std::string usage_text(const char* argv0) {
+            "  --kvmem-re-rope-reuse-limit N      Resident moves before reload (default by KV format)\n"
+            "  --kvmem-layerwise-unique-query-anchor    keep a long unique exact match within the history budget\n"
+            "  --kvmem-layerwise-checkpoint-target N    retained hot checkpoints per instance (default 10, 1..256)\n"
++           "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking  sample decode attention inside <think> for layerwise Pressure (default on)\n"
+            "  --kvmem-layerwise-metadata-mib auto|N    model-sized budget or hard cap in MiB (default auto)\n"
+            "  --kvmem-layerwise-activation-metadata-mib N tape descriptors (default 128)\n"
+            "  --kvmem-host-mib N            canonical native KV RAM quota (default 16384)\n"
+@@ -870,6 +871,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
+     options.kvmem.layerwise.staging_bytes = retention.staging_bytes;
+     options.kvmem.layerwise.metadata_bytes = retention.metadata_bytes;
+     options.kvmem.checkpoint_target = retention.target;
++    options.kvmem.layerwise_sample_thinking = retention.sample_thinking;
+     options.kvmem.layerwise_unique_query_anchor = retention.query_anchor;
+     options.kvmem.layerwise_score_tokens = retention.score_tokens;
+     options.kvmem.layerwise_half_max = retention.half_max;
+diff --git a/apps/serve/main.cpp b/apps/serve/main.cpp
+index dd7edb5f89e4f20e92c6fcf0ccc0ad8d570efbec..5b27b364223334a951061fdd7c5cd49ca42d70b5 100644
+--- a/apps/serve/main.cpp
++++ b/apps/serve/main.cpp
+@@ -242,6 +242,7 @@ int main(int argc, char** argv) {
+                 {"model_architectures", {"Qwen3_5ForCausalLM"}},
+                 {"retained_metadata_scope", "program"},
+                 {"staging_default", "auto"},
++                {"sample_thinking_default", true},
+                 {"checkpoint_retention", {{"default_target", ninfer::kDefaultLayerwiseCheckpointTarget},
+                     {"max_target", ninfer::kMaxLayerwiseCheckpointTarget}, {"metadata_default", "auto"}}},
+                 {"default_resources", {
+diff --git a/include/ninfer/engine_options.h b/include/ninfer/engine_options.h
+index 9331bfd69fb76f3f4bec8940c58b0008b64ee008..c96654f0364886b2d0cf1e35a6c75021de1b5bed 100644
+--- a/include/ninfer/engine_options.h
++++ b/include/ninfer/engine_options.h
+@@ -518,6 +518,7 @@ struct KvmemOptions {
+     kvmem::RecallStrategy recall_strategy = kvmem::RecallStrategy::Legacy;
+     kvmem::LayerwiseOptions layerwise=native_layerwise_defaults();
+     std::uint32_t checkpoint_target = kDefaultLayerwiseCheckpointTarget;
++    bool layerwise_sample_thinking = true;
+     bool layerwise_unique_query_anchor = false;
+     std::uint32_t layerwise_score_tokens = 64;
+     bool layerwise_half_max = false;
+diff --git a/src/models/qwen3_5/program/native_layerwise_frontend.cpp b/src/models/qwen3_5/program/native_layerwise_frontend.cpp
+index 276e244164778f06c94b221cc2ba71f7529041df..ba6ebf070da8988ddc14508cd6fd6cb7179db7d0 100644
+--- a/src/models/qwen3_5/program/native_layerwise_frontend.cpp
++++ b/src/models/qwen3_5/program/native_layerwise_frontend.cpp
+@@ -118,6 +118,8 @@ void ProgramImpl::activate_layerwise_request(SequenceState& sequence,RequestCont
+     const auto& limits=kvmem_options.layerwise;kvmem::validate_layerwise_options(limits);
+     NativeLayerwiseRequestOptions options;
+     options.prefill=native_layerwise_prefill_options(kvmem_options.selected_tokens,kvmem_options.reserve_tokens);
++    options.output.scope=kvmem_options.layerwise_sample_thinking
++        ?kvmem::LayerwiseOutputScope::All:kvmem::LayerwiseOutputScope::NonThinking;
+     options.sink_blocks=layerwise_keep_bands.sink_blocks;options.recent_blocks=layerwise_keep_bands.recent_blocks;
+     // The finite retained metadata envelope is partitioned explicitly: source
+     // versions keep3/4, feedback/private reducers1/8, frozen request index1/8.
+diff --git a/src/models/qwen3_5/program/native_layerwise_request.cpp b/src/models/qwen3_5/program/native_layerwise_request.cpp
+index a1db53a83a49f32c2e7750b99afd3ffc1005dcc2..4cde915c7c95669fc39bddbdf547c37d80ac3ab1 100644
+--- a/src/models/qwen3_5/program/native_layerwise_request.cpp
++++ b/src/models/qwen3_5/program/native_layerwise_request.cpp
+@@ -139,6 +139,7 @@ struct NativeLayerwiseRequest::Impl {
+     std::shared_ptr<NativeLayerwiseAdmission> admission;
+     std::optional<KvmemQuerySpan> original_query;
+     kvmem::LayerwiseWindowPlan window;
++    const std::uint32_t prefill_turn_start;
+     NativeSourceVersionCharge runtime_metadata,retained_feedback_credit;
+     std::shared_ptr<NativeSourceVersionAccount> runtime_account;
+     std::uint64_t runtime_budget=0,query_extra_bytes=0;
+@@ -296,7 +297,8 @@ struct NativeLayerwiseRequest::Impl {
+         std::shared_ptr<NativeLayerwiseAdmission> admitted)
+         :p(program),sequence(s),request(r),input_owner(r.prefill?&*r.prefill:nullptr),
+          input(input_owner?&input_owner->prompt:nullptr),request_id(id),options(std::move(opts)),
+-         window(std::move(envelope),p.kvmem_window_tokens),admission(std::move(admitted)) {
++         window(std::move(envelope),p.kvmem_window_tokens),prefill_turn_start(s.text_kv_valid),
++         admission(std::move(admitted)) {
+         owner();
+         const auto& config=p.parameters.model.config().text;
+         if (!id || !p.memory_statistics || !p.memory_statistics_host ||
+@@ -516,6 +518,14 @@ struct NativeLayerwiseRequest::Impl {
+     kvmem::LayerwiseWindowState state() const {
+         return {sequence.text_kv_valid,p.text_kv_addresses->committed_frontier(sequence.kv->text)};
+     }
++    std::uint32_t pressure_tail_blocks(const kvmem::LayerwiseMemoryCatalog& catalog,std::uint64_t budget) const {
++        if (catalog.layers().empty() || budget<64) return 0;
++        const std::size_t budget_blocks=static_cast<std::size_t>(budget/64);
++        const std::size_t resident_blocks=catalog.snapshot(catalog.layers().front().model_layer).resident.size();
++        const std::size_t excess_blocks=resident_blocks>budget_blocks?resident_blocks-budget_blocks:0;
++        const std::uint64_t tail=std::max<std::uint64_t>(excess_blocks,options.recent_blocks);
++        return static_cast<std::uint32_t>(std::min<std::uint64_t>(tail,UINT32_MAX));
++    }
+     void reclaim_metadata() {
+         const auto& account=runtime_account;
+         const auto charged=account->charged_bytes();
+@@ -1098,12 +1108,33 @@ std::uint32_t NativeLayerwiseRequest::admit_prefill(std::uint32_t desired) {
+         const bool time_selection=Impl::flag("NINFER_TIME_LAYER_REFRESH");
+         const auto selection_start=time_selection?Impl::FeedbackClock::now():Impl::FeedbackClock::time_point{};
+         const auto catalog=q.p.layerwise_catalog(q.sequence);std::vector<std::uint64_t> mandatory;
+-        // Literal resident-only Pressure uses no recent band. Query's separate
+-        // sink/recent policy never becomes a set of Pressure hard pins.
++        // Resident-only Pressure preserves newly appended gen/tail pages
++        // (at least resident excess over budget and recent_blocks, clamped
++        // within budget - sink) so evictions come from older budget blocks.
+         const auto budget=q.window.selection_budget(state.history);
+         kvmem::validate_layerwise_selection_bands({q.options.sink_blocks,q.options.recent_blocks},64,budget,true);
+-        const auto choices=q.output?q.output->select(catalog,*q.prefill,mandatory,budget,q.options.sink_blocks):
+-            q.prefill->select(catalog,mandatory,budget,q.options.sink_blocks);
++        const auto tail_blocks=q.pressure_tail_blocks(catalog,budget);
++        const bool use_prefill_for_large_turn_prefill=
++            state.history<q.window.envelope().prompt_end &&
++            state.history>std::uint64_t(q.prefill_turn_start)+std::uint64_t(tail_blocks)*64 &&
++            q.output && !q.output->snapshot().layers.empty() &&
++            q.output->snapshot().layers.front().samples==0 &&
++            !q.prefill->snapshot().layers.empty() &&
++            q.prefill->snapshot().layers.front().end>q.prefill_turn_start;
++        const auto choices=(q.output && !use_prefill_for_large_turn_prefill)
++            ?q.output->select(catalog,*q.prefill,mandatory,budget,q.options.sink_blocks,tail_blocks)
++            :q.prefill->select(catalog,mandatory,budget,q.options.sink_blocks,tail_blocks);
++        if (std::getenv("KVMEM_TRACE_LAYERWISE_SELECTION") && !choices.empty()) {
++            const auto& c0=choices.front();
++            std::fprintf(stderr,"KVMEM_PRESSURE_SELECT lane=%u frontier=%u visible=%llu budget=%llu "
++                "source=%s output_samples=%llu tail_blocks=%u candidates=%zu fixed=%zu selected=%zu prefill_override=%u\n",
++                q.sequence.lane,q.sequence.text_kv_valid,static_cast<unsigned long long>(state.visible_tokens),
++                static_cast<unsigned long long>(budget),
++                c0.source==kvmem::LayerwisePressureSource::Output?"output":"prefill",
++                static_cast<unsigned long long>(c0.output_samples),tail_blocks,
++                c0.candidates.size(),c0.fixed.size(),c0.selected.size(),
++                unsigned(use_prefill_for_large_turn_prefill));
++        }
+         if (time_selection) std::fprintf(stderr,"REFRESH_SELECT lane=%u frontier=%u select_ms=%.3f\n",
+             q.sequence.lane,q.sequence.text_kv_valid,Impl::milliseconds(selection_start));
+         q.reclaim_metadata();
+@@ -1186,8 +1217,9 @@ bool NativeLayerwiseRequest::prepare_mtp_probe_window() {
+     const auto budget=std::min<std::uint64_t>(state.history,q.options.prefill.select_tokens);
+     const auto catalog=q.p.layerwise_catalog(q.sequence);std::vector<std::uint64_t> mandatory;
+     kvmem::validate_layerwise_selection_bands({q.options.sink_blocks,q.options.recent_blocks},64,budget,true);
+-    const auto choices=q.output?q.output->select(catalog,*q.prefill,mandatory,budget,q.options.sink_blocks):
+-        q.prefill->select(catalog,mandatory,budget,q.options.sink_blocks);
++    const auto tail_blocks=q.pressure_tail_blocks(catalog,budget);
++    const auto choices=q.output?q.output->select(catalog,*q.prefill,mandatory,budget,q.options.sink_blocks,tail_blocks):
++        q.prefill->select(catalog,mandatory,budget,q.options.sink_blocks,tail_blocks);
+     q.p.compact_layerwise_pressure(q.sequence,choices);
+     if (q.state().visible_tokens+rows>q.window.capacity()-64)
+         throw std::length_error("native startup-K resident Pressure did not admit the complete private probe");
+@@ -1203,10 +1235,11 @@ bool NativeLayerwiseRequest::prepare_import_start() {
+     // reference preserve_tail geometry, separate from configured sink bands.
+     if (q.sequence.text_kv_valid%64) mandatory.push_back(q.sequence.text_kv_valid/64);
+     kvmem::validate_layerwise_selection_bands({q.options.sink_blocks,q.options.recent_blocks},64,start.selection_budget,true);
++    const auto tail_blocks=q.pressure_tail_blocks(catalog,start.selection_budget);
+     // begin() already reset the new request's N while preserving old S.
+     // Never re-decay a closed old scope or infer scores from recency.
+-    const auto choices=q.output?q.output->select(catalog,*q.prefill,mandatory,start.selection_budget,q.options.sink_blocks):
+-        q.prefill->select(catalog,mandatory,start.selection_budget,q.options.sink_blocks);
++    const auto choices=q.output?q.output->select(catalog,*q.prefill,mandatory,start.selection_budget,q.options.sink_blocks,tail_blocks):
++        q.prefill->select(catalog,mandatory,start.selection_budget,q.options.sink_blocks,tail_blocks);
+     q.p.compact_layerwise_pressure(q.sequence,choices);
+     if (q.state().visible_tokens!=start.restore_tokens)
+         throw std::logic_error("native import Pressure differs from exact partial-tail restore extent");
+diff --git a/src/product/kvmem_cli_options.h b/src/product/kvmem_cli_options.h
+index 069251e58eaabd08e318049a7c3a7e3bd401c904..4a037caa4c1db446b2d60c910520235cda051505 100644
+--- a/src/product/kvmem_cli_options.h
++++ b/src/product/kvmem_cli_options.h
+@@ -13,6 +13,7 @@ struct NativeRetentionOptions {
+     std::uint64_t staging_bytes = 0;
+     std::uint64_t metadata_bytes = 0;
+     std::uint32_t target = kDefaultLayerwiseCheckpointTarget;
++    bool sample_thinking = true;
+     bool query_anchor = false;
+     std::uint32_t score_tokens = 64;
+     bool half_max = false;
+@@ -36,7 +37,11 @@ struct NativeRetentionOptions {
+             memory.auxiliary_set = true;
+             return true;
+         }
+-        if (arg == "--kvmem-layerwise-unique-query-anchor") {
++        if (arg == "--kvmem-layerwise-sample-thinking") {
++            sample_thinking = true;
++        } else if (arg == "--no-kvmem-layerwise-sample-thinking") {
++            sample_thinking = false;
++        } else if (arg == "--kvmem-layerwise-unique-query-anchor") {
+             query_anchor = true;
+         } else if (arg == "--kvmem-layerwise-checkpoint-target") {
+             target = memory.integer(arg, need(arg.c_str()), 1);
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 47a99d04f48d25d2b5180b72cf0043eb31a38776..249bd7664258047a939cd46e58c7dbd6fcb9cf2b 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -416,9 +416,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+     if (options.kvmem.selected_tokens && options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+         const auto& limits=options.kvmem.layerwise;
+         publish_diagnostic(options.diagnostic_observer,DiagnosticLevel::Info,
+-            "KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 mtp_history=%s "
++            "KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 sample_thinking=%u mtp_history=%s "
+             "activation_ram_bytes=%llu activation_disk_bytes=%llu requested_staging_bytes=%llu (0=auto) "
+             "requested_metadata_bytes=%llu (0=auto) activation_metadata_bytes=%llu",
++            unsigned(options.kvmem.layerwise_sample_thinking),
+             kvmem::layerwise_mtp_history_name(options.kvmem.layerwise_mtp_history),
+             static_cast<unsigned long long>(limits.activation_ram_bytes),
+             static_cast<unsigned long long>(limits.activation_disk_bytes),
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index fb01dea91385da5ddc2ea8e0c1b51af9e10c5868..8ba3e0910741ed16e8e39877ccb996ad48c09b02 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -232,6 +232,7 @@ std::string serve_usage_text(const char* argv0) {
+            "  --kvmem-layerwise-half-reduce MODE   32-token half-page scores: sum (default) or max\n"
+            "  --kvmem-layerwise-unique-query-anchor    keep a long unique exact match within the history budget\n"
+            "  --kvmem-layerwise-checkpoint-target N    retained hot checkpoints per instance (default 10, 1..256)\n"
++           "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking  sample decode attention inside <think> for layerwise Pressure (default on)\n"
+            "  --kvmem-layerwise-metadata-mib auto|N    model-sized budget or hard cap in MiB (default auto)\n"
+            "  --kvmem-layerwise-activation-metadata-mib N bounded tape descriptors (default 128)\n"
+            "  --kvmem-query-replay-max-tokens N  complete Query replay cap (default 0: unlimited)\n"
+@@ -2015,6 +2016,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+     options.kvmem.layerwise.staging_bytes = retention.staging_bytes;
+     options.kvmem.layerwise.metadata_bytes = retention.metadata_bytes;
+     options.kvmem.checkpoint_target = retention.target;
++    options.kvmem.layerwise_sample_thinking = retention.sample_thinking;
+     options.kvmem.layerwise_unique_query_anchor = retention.query_anchor;
+     options.kvmem.layerwise_score_tokens = retention.score_tokens;
+     options.kvmem.layerwise_half_max = retention.half_max;
+diff --git a/tests/models/qwen3_5/test_layerwise_program_query.cpp b/tests/models/qwen3_5/test_layerwise_program_query.cpp
+index c565ec3223bdf9c51a1280ac36125788c8a70bc8..9b832ec4acc882cf4bc7abac6d22e5af0cab47a3 100644
+--- a/tests/models/qwen3_5/test_layerwise_program_query.cpp
++++ b/tests/models/qwen3_5/test_layerwise_program_query.cpp
+@@ -389,6 +389,164 @@ public:
+         check(program.state_store->release(*state),"Program fixture leaked native StateImage");sequence.state={};
+         std::cout<<"PASS actual Program prefix320 + fresh Query3 + tool61/64/64 + Output80: cold page1, whole Query once, independent native mass, unsampled accepted frontier, nonrolling budget128, rolling Output Pressure and accepted scope60/N4\n";
+     }
++    static void run_thinking_tail_pressure(bool sample_thinking) {
++        DeviceContext device(0);fixture::ModelFixture artifact(true,2,
++            "{%- for message in messages -%}{{ message['content'] }}{%- endfor -%}");
++        ninfer::artifact::Reader reader(artifact.file.entry);
++        auto model=qwen::materialize_model(qwen::plan_load(reader,{},{},qwen::rank_tiers(device)),device);
++        const execution::Parameters parameters(*model);
++        constexpr std::uint32_t capacity=384,budget=192,reserve=192;
++        EngineOptions options;options.max_context=1024;options.prefill_chunk=128;options.max_concurrency=1;
++        options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
++        options.kvmem.selected_tokens=budget;options.kvmem.reserve_tokens=reserve;
++        options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
++        options.kvmem.layerwise_sample_thinking=sample_thinking;
++        options.kvmem.layerwise_sink_tokens=64;options.kvmem.layerwise_recent_tokens=64;
++        options.kvmem.layerwise.metadata_bytes=64u<<20;
++        options.kvmem.host_bytes=16u<<20;options.kvmem.disk_bytes=0;
++        options.context_cache.device_state_slots=1;options.context_cache.host_state_slots=0;options.context_cache.host_kv_capacity_bytes=0;
++        options.context_cache.max_private_continuations=2;options.context_cache.max_shared_prefixes=0;options.context_cache.max_long_anchors_per_continuation=0;
++        auto planner=make_sequence_planner_impl(parameters,device,options,0);
++        auto plan=finalize_sequence_plan_impl(std::move(planner),capacity/64);
++        ProgramImpl program(parameters,*plan,device,{},{},nullptr);
++        auto& sequence=program.continuation_states[0];sequence.lane=0;
++        const auto state=program.state_store->reserve_reset(program.compute_streams);
++        const auto address=program.text_kv_addresses->create_active(capacity/64,0,program.compute_streams);
++        check(bool(state)&&bool(address),"thinking-tail fixture could not admit state/address");
++        sequence.state.read=sequence.state.write=*state;sequence.kv=SequenceKVBundle{*address,{}};
++        program.refresh_state_views(sequence);
++        const auto slot=program.state_store->physical_slot(*state);
++        auto& request=program.requests[0];
++        auto make_prompt=[](std::uint32_t n) {
++            PreparedPromptData prompt;prompt.token_ids.assign(n,0);prompt.token_types.assign(n,0);
++            prompt.positions.resize(3*n);
++            for (std::uint32_t axis=0;axis<3;++axis)
++                for (std::uint32_t at=0;at<n;++at) prompt.positions[axis*n+at]=static_cast<std::int32_t>(at);
++            return prompt;
++        };
++        execution::ExecutionCore core{device,parameters,program.work,program.state_images->linear(0),nullptr,program.io,program.prefill_hidden,program.prefill_chunk,ProposalHead::Full};
++        // Turn 1: prefill 256 tokens (pages 0..3) and decode 16 non-thinking tokens
++        // so Turn 1 commits positive output scores on pages 0..3 and ends at history=272 (page 4 partial).
++        request.prefill.emplace();request.lifecycle=Lifecycle::Prefilling;
++        request.prefill->prompt=make_prompt(256);request.prefill->prompt_tokens=256;request.prefill->cursor=0;
++        sequence.ledger=request.prefill->prompt.token_ids;
++        sequence.prefix_identity.assign(request.prefill->prompt);sequence.prefix_digests.assign(request.prefill->prompt);
++        program.activate_layerwise_request(sequence,request,32);
++        const auto expected_scope=sample_thinking?kvmem::LayerwiseOutputScope::All:kvmem::LayerwiseOutputScope::NonThinking;
++        check(sequence.window.layerwise_request->options().output.scope==expected_scope,
++            "activate_layerwise_request did not wire layerwise_sample_thinking to output.scope");
++        core.memory_statistics=&*program.memory_statistics;
++        execution::PrefillContext pctx{core,{},{},program.decoder->text_kv,nullptr,nullptr,0,nullptr,nullptr,slot,slot};
++        pctx.sampling=static_cast<const ops::SamplingConfig*>(program.sampling_config.slice(1,0,1).data);
++        for (std::uint32_t begin=0;begin<256;begin+=64) {
++            auto& owner=*sequence.window.layerwise_request;
++            check(ninfer::test::admit_layerwise_prefill(owner,64)==64,"turn1 prefill admission failed");
++            owner.prepare_prefill(begin,64);
++            check(program.prepare_window(sequence,begin,begin+64,false,false),"turn1 prepare_window failed");
++            program.bind_sequence_kv(sequence);pctx.text_kv=program.text_kv_view(sequence);pctx.text_kv_base=begin;
++            pctx.cache_position_shift=sequence.window.removed_tokens;program.set_device_i32(program.io.rope_delta,sequence.window.removed_tokens);
++            const auto res=execution::prefill_text_chunk(pctx,request.prefill->prompt.token_ids,64,{},false,&owner.boundary());
++            check(res.processed_tokens==64,"turn1 prefill lost rows");
++            program.commit_memory_statistics(sequence,begin,begin+64);
++            sequence.text_kv_valid=sequence.execution_frontier=request.prefill->cursor=begin+64;
++            program.commit_sequence_kv(sequence,begin+64,0);
++            owner.accept_prefill(begin,begin+64);
++            program.copy_tail(sequence,program.prefill_hidden.slice(1,63,1));
++        }
++        sequence.window.layerwise_request->detach_prefill();request.prefill.reset();request.lifecycle=Lifecycle::Active;
++        program.arm_logprobs(false);
++        core.memory_statistics=&*program.memory_candidate_statistics;
++        execution::OrdinaryBatchContext batch{core,program.decoder->text_kv,*program.io.ordinary,
++            *program.ordinary_host_ingress,*program.ordinary_host_egress,program.state_images->continuation_hidden_store()};
++        auto decode_tokens=[&](const std::vector<TokenId>& tokens) {
++            auto& out=*sequence.window.layerwise_request;
++            for (TokenId consumed:tokens) {
++                const auto begin=sequence.text_kv_valid;
++                sequence.ledger.push_back(consumed);sequence.prefix_identity.append_generated(1,0);
++                sequence.prefix_digests.append_generated(std::span<const TokenId>(&consumed,1),0);
++                check(ninfer::test::admit_layerwise_output(out,1)==1,"decode output admission failed");
++                out.prepare_output(begin,std::span<const TokenId>(&consumed,1));
++                check(program.prepare_window(sequence,begin,begin+1,false,false),"decode prepare_window failed");
++                program.bind_sequence_kv(sequence);auto& ingress=*program.ordinary_host_ingress;
++                const auto local=program.compact_position(sequence,begin);
++                ingress.tokens[0]=consumed;ingress.cache_positions[0]=static_cast<std::int32_t>(local);
++                ingress.sample_positions[0]=static_cast<std::int32_t>(begin+1);ingress.rope_positions[0]=static_cast<std::int32_t>(begin);
++                ingress.text_kv_table_rows[0]=program.text_kv_addresses->bound_row(*address);
++                ingress.state_source_slots[0]=ingress.state_destination_slots[0]=slot;ingress.sampling[0]=request.sampling_host;
++                execution::ordinary_decode_batch(batch,1,{local+1,local+1},nullptr,&out.boundary());
++                CUDA_CHECK(cudaStreamSynchronize(device.stream));
++                program.read_memory_candidates();program.commit_memory_candidates(sequence,begin,begin+1,0,1);
++                sequence.text_kv_valid=sequence.execution_frontier=begin+1;
++                program.commit_sequence_kv(sequence,begin+1,0);
++                out.accept_output(sequence.window.stamp,1);
++                program.copy_tail(sequence,program.io.ordinary->hidden.slice(1,0,1));
++            }
++        };
++        // 16 non-thinking tokens (row 0 is sampled -> positive output scores on pages 0..3).
++        decode_tokens(std::vector<TokenId>(16,0));
++        sequence.window.layerwise_request->retire();sequence.window.layerwise_request.reset();
++        const auto turn1_out=sequence.window.layer_views.feedback->output.value();
++        check(turn1_out.layers[0].rounds==1 && !turn1_out.layers[0].scores.empty(),"turn1 did not commit prior output scores");
++
++        // Turn 2: ordinary tool continuation (keep_selected=true, no Query span)
++        // prefilling 48 new tokens (272..320, filling page 4) so resident pages are
++        // {0,1,2,3,4} (visible=320 == capacity-64) with page 4 newly appended.
++        request.prefill.emplace();request.lifecycle=Lifecycle::Prefilling;
++        request.prefill->prompt=make_prompt(320);request.prefill->prompt_tokens=320;request.prefill->cursor=272;
++        bind_layerwise_query_source(request.prefill->prompt,LayerwisePromptPolicy{.bound=true,.keep_selected=true});
++        sequence.ledger=request.prefill->prompt.token_ids;
++        sequence.prefix_identity.assign(request.prefill->prompt);sequence.prefix_digests.assign(request.prefill->prompt);
++        program.activate_layerwise_request(sequence,request,256);
++        core.memory_statistics=&*program.memory_statistics;
++        {
++            auto& owner=*sequence.window.layerwise_request;
++            check(ninfer::test::admit_layerwise_prefill(owner,48)==48,"turn2 tool continuation prefill admission failed");
++            owner.prepare_prefill(272,48);
++            check(program.prepare_window(sequence,272,320,false,false),"turn2 prepare_window failed");
++            program.bind_sequence_kv(sequence);pctx.text_kv=program.text_kv_view(sequence);pctx.text_kv_base=272;
++            pctx.cache_position_shift=sequence.window.removed_tokens;program.set_device_i32(program.io.rope_delta,sequence.window.removed_tokens);
++            const auto res=execution::prefill_text_chunk(pctx,request.prefill->prompt.token_ids,48,{},false,&owner.boundary());
++            check(res.processed_tokens==48,"turn2 prefill lost rows");
++            program.commit_memory_statistics(sequence,272,320);
++            sequence.text_kv_valid=sequence.execution_frontier=request.prefill->cursor=320;
++            program.commit_sequence_kv(sequence,320,0);
++            owner.accept_prefill(272,320);
++            program.copy_tail(sequence,program.prefill_hidden.slice(1,47,1));
++        }
++        sequence.window.layerwise_request->detach_prefill();request.prefill.reset();request.lifecycle=Lifecycle::Active;
++        core.memory_statistics=&*program.memory_candidate_statistics;
++        check(sequence.window.layer_views.layer(1).pages==std::vector<std::uint32_t>({0,1,2,3,4}),
++            "turn2 prefill did not reach capacity-64 with new gen page 4");
++
++        // Decode 1 token (<think> = 259): triggers rolling decode Pressure #1 (5 -> 3 pages).
++        // Sink (0) + newly appended tail pages (3, 4) MUST survive; older pages (1, 2) evict.
++        const auto swaps_before_p1=sequence.window.swaps;
++        decode_tokens({259});
++        check(sequence.window.swaps==swaps_before_p1+1,"rolling decode Pressure #1 did not fire at capacity-64");
++        check(sequence.window.layer_views.layer(1).pages==std::vector<std::uint32_t>({0,3,4,5}),
++            "Pressure #1 evicted newly appended gen page 4 instead of older budget pages");
++
++        // Decode 128 pure <think> body tokens (321..449): crosses history=448 (visible=320 == capacity-64),
++        // triggering rolling decode Pressure #2 mid-<think>!
++        const auto swaps_before_p2=sequence.window.swaps;
++        decode_tokens(std::vector<TokenId>(128,0));
++        check(sequence.window.swaps==swaps_before_p2+1,"rolling decode Pressure #2 did not fire mid-<think>");
++        check(sequence.window.layer_views.layer(1).pages==std::vector<std::uint32_t>({0,5,6,7}),
++            "Pressure #2 evicted newly generated <think> pages (5,6) instead of older budget pages");
++        const auto turn2_out=sequence.window.layer_views.feedback->output.value();
++        check(turn2_out.parser.thinking,"output scope parser lost <think> state");
++        if (sample_thinking) {
++            check(turn2_out.layers[0].samples==8,"sample_thinking=true did not sample <think> decode rows");
++        } else {
++            check(turn2_out.layers[0].samples==0,"sample_thinking=false unexpectedly sampled <think> decode rows");
++        }
++        sequence.window.layerwise_request->retire();sequence.window.layerwise_request.reset();
++        request.retire();
++        check(program.text_kv_addresses->release_after_deactivate(*address),"thinking-tail fixture leaked KV address");sequence.kv.reset();
++        check(program.state_store->release(*state),"thinking-tail fixture leaked StateImage");sequence.state={};
++        std::cout<<"PASS thinking-tail rolling Pressure (sample_thinking="<<(sample_thinking?"on":"off")
++                 <<", samples="<<turn2_out.layers[0].samples<<"): preserved gen/tail pages {3,4}->{5,6} across two mid-<think> Pressure compactions\n";
++    }
+     static void run_public_owner(bool minimal_budget=false,std::uint32_t score_tokens=64) {
+         DeviceContext device(0);fixture::ModelFixture artifact(true,2,
+             "{%- for message in messages -%}{{ message['content'] }}{%- endfor -%}");
+@@ -1630,6 +1788,13 @@ int main(int argc,char** argv) {
+             qwen::detail::NativeLayerwiseQueryFixture::run_mtp(argv[2],mode=="cancel"?2:1);return 0;}
+         catch(const std::exception& error) {std::cerr<<"FAIL MTP Output "<<error.what()<<'\n';return 1;}
+     }
+-    try {qwen::detail::NativeLayerwiseQueryFixture::run_public_owner();qwen::detail::NativeLayerwiseQueryFixture::run_public_owner(true);qwen::detail::NativeLayerwiseQueryFixture::run_public_owner(false,32);qwen::detail::NativeLayerwiseQueryFixture::run();qwen::detail::NativeLayerwiseQueryFixture::run_branch();qwen::detail::NativeLayerwiseQueryFixture::run_no_refresh();qwen::detail::NativeLayerwiseQueryFixture::run_no_refresh(true);return 0;}
++    if (argc==2 && std::string_view(argv[1])=="--thinking-tail") {
++        try {
++            qwen::detail::NativeLayerwiseQueryFixture::run_thinking_tail_pressure(true);
++            qwen::detail::NativeLayerwiseQueryFixture::run_thinking_tail_pressure(false);
++            return 0;
++        } catch (const std::exception& error) {std::cerr<<"FAIL thinking-tail "<<error.what()<<'\n';return 1;}
++    }
++    try {qwen::detail::NativeLayerwiseQueryFixture::run_public_owner();qwen::detail::NativeLayerwiseQueryFixture::run_public_owner(true);qwen::detail::NativeLayerwiseQueryFixture::run_public_owner(false,32);qwen::detail::NativeLayerwiseQueryFixture::run();qwen::detail::NativeLayerwiseQueryFixture::run_thinking_tail_pressure(true);qwen::detail::NativeLayerwiseQueryFixture::run_thinking_tail_pressure(false);qwen::detail::NativeLayerwiseQueryFixture::run_branch();qwen::detail::NativeLayerwiseQueryFixture::run_no_refresh();qwen::detail::NativeLayerwiseQueryFixture::run_no_refresh(true);return 0;}
+     catch (const std::exception& error) {std::cerr<<"FAIL "<<error.what()<<'\n';return 1;}
+ }
+diff --git a/tests/test_cli_options.cpp b/tests/test_cli_options.cpp
+index 30a77cdd126259b3fccd5757688af3fb48603bd6..73a733cb76b051d6c1445c10b689509ec6ae23c4 100644
+--- a/tests/test_cli_options.cpp
++++ b/tests/test_cli_options.cpp
+@@ -235,9 +235,18 @@ int run_tests() {
+             "--kvmem-layerwise-staging-mib","24","--kvmem-layerwise-staging-mib","auto"});
+         const auto parsed=parse(args);
+         failures+=check(parsed.kvmem.checkpoint_target==3 && parsed.kvmem.layerwise.metadata_bytes==0 &&
+-            parsed.kvmem.layerwise.staging_bytes==0 &&
++            parsed.kvmem.layerwise.staging_bytes==0 && parsed.kvmem.layerwise_sample_thinking &&
+             parsed.kvmem.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::FirstLayer,
+-            "CLI lost explicit auto retention/staging or the worker's first-layer default");
++            "CLI lost explicit auto retention/staging, thinking sampling default or first-layer default");
++        auto no_think=layerwise_args();no_think.push_back("--no-kvmem-layerwise-sample-thinking");
++        failures+=check(!parse(no_think).kvmem.layerwise_sample_thinking,
++            "CLI --no-kvmem-layerwise-sample-thinking did not disable thinking sampling");
++        no_think.push_back("--kvmem-layerwise-sample-thinking");
++        failures+=check(parse(no_think).kvmem.layerwise_sample_thinking,
++            "CLI --kvmem-layerwise-sample-thinking did not re-enable thinking sampling");
++        failures+=check(rejects([&]{
++            (void)parse({"ninfer-cli","model.ninfer","--prompt","x","--kvmem-budget","128","--no-kvmem-layerwise-sample-thinking"});
++        }),"CLI legacy recall accepted layerwise thinking sampling flag");
+     }
+     for (const auto * policy:{"first-layer","upstream-global"}) {
+         auto args=layerwise_args();args.insert(args.end(),{"--spec","mtp","--draft-tokens","3",
+diff --git a/tests/test_serve_options.cpp b/tests/test_serve_options.cpp
+index 655be24a16e1cd1c5bab5486bf83fc650ad43d5d..46ec3fbca0166f10073ec87bf668894f60b8f372 100644
+--- a/tests/test_serve_options.cpp
++++ b/tests/test_serve_options.cpp
+@@ -273,6 +273,20 @@ static int kvmem_option_tests() {
+         failures+=check(make_engine_options(parse(quoted)).kvmem.layerwise_unique_query_anchor &&
+             !make_engine_options(parse(base)).kvmem.layerwise_unique_query_anchor,
+             "explicit native exact Query anchor option was lost");
++        failures+=check(automatic.layerwise_sample_thinking,
++            "layerwise Pressure thinking sampling must default to on");
++        auto no_think=base;no_think.push_back("--no-kvmem-layerwise-sample-thinking");
++        failures+=check(!make_engine_options(parse(no_think)).kvmem.layerwise_sample_thinking,
++            "--no-kvmem-layerwise-sample-thinking did not disable thinking sampling");
++        auto re_think=no_think;re_think.push_back("--kvmem-layerwise-sample-thinking");
++        failures+=check(make_engine_options(parse(re_think)).kvmem.layerwise_sample_thinking,
++            "--kvmem-layerwise-sample-thinking did not re-enable thinking sampling");
++        for (const char* flag:{"--kvmem-layerwise-sample-thinking","--no-kvmem-layerwise-sample-thinking"}) {
++            auto legacy_wrong=memory_args;legacy_wrong.push_back(flag);
++            bool legacy_rejected=false;
++            try {(void)parse(legacy_wrong);} catch (const std::invalid_argument&) {legacy_rejected=true;}
++            failures+=check(legacy_rejected,"legacy recall accepted layerwise thinking sampling flag");
++        }
+         auto missing=base;missing.insert(missing.end(),{"--spec","mtp","--draft-tokens","1"});
+         failures+=check(make_engine_options(parse(missing)).kvmem.layerwise_mtp_history==
+             ::kvmem::LayerwiseMtpHistory::FirstLayer,"layerwise MTP lost its approved first-layer default");

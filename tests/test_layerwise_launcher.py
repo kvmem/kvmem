@@ -79,6 +79,27 @@ class LayerwiseLauncherTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_plan(self.config(LayerwiseCheckpointTarget=invalid))
 
+    def test_thinking_sampling_switch_is_boolean_and_requires_worker_support(self):
+        on_flag = '--kvmem-layerwise-sample-thinking'
+        off_flag = '--no-kvmem-layerwise-sample-thinking'
+        omitted = build_plan(self.config())
+        self.assertNotIn(on_flag, omitted['argv'])
+        self.assertNotIn(off_flag, omitted['argv'])
+        self.assertNotIn('sample_thinking', omitted['resolved_scoring'])
+        for enabled, flag in ((True, on_flag), (False, off_flag)):
+            plan = build_plan(self.config(LayerwiseSampleThinking=enabled))
+            self.assertIn(flag, plan['argv'])
+            self.assertEqual(plan['resolved_scoring']['sample_thinking'], enabled)
+            p = plan['effective_parameters']
+            require_launch_features(contract(sample_thinking_default=True), p)
+            with self.assertRaisesRegex(ValueError, 'thinking sampling'):
+                require_launch_features(contract(), p)
+        with self.assertRaisesRegex(ValueError, 'layerwise'):
+            build_plan(self.fixture.config('ninfer', LayerwiseSampleThinking=False))
+        for invalid in (0, 1, 'true', 'off'):
+            with self.assertRaises(ValueError):
+                build_plan(self.config(LayerwiseSampleThinking=invalid))
+
     def test_omitted_resources_preserve_backend_defaults_and_explicit_values(self):
         missing = self.config()
         normalized = normalize(missing, ['ninfer'])['parameters']

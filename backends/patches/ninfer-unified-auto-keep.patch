@@ -1,8 +1,8 @@
 diff --git a/apps/cli/options.cpp b/apps/cli/options.cpp
-index 4b98bdd..1a99f8a 100644
+index b016cf3..da8851d 100644
 --- a/apps/cli/options.cpp
 +++ b/apps/cli/options.cpp
-@@ -215,8 +215,8 @@ std::string usage_text(const char* argv0) {
+@@ -216,8 +216,8 @@ std::string usage_text(const char* argv0) {
             "  --kvmem-cache-min-tokens N    minimum complete restorable history to retain (default 0, disabled)\n"
             "  --kvmem-disk-path PATH        native KV/activation spill directory\n"
             "  --kvmem-disk-mib N            canonical native KV SSD quota (default 0)\n"
@@ -13,7 +13,7 @@ index 4b98bdd..1a99f8a 100644
             "  --kvmem-query-max-tokens N    legacy Query tail cap (default 0: full Query)\n"
             "  --kvmem-query-replay-max-tokens N legacy replay cap (default 0: unlimited)\n"
             "  --kvmem-reselect MODE         per-request auto (default) | force | off; layerwise only\n"
-@@ -845,8 +845,20 @@ Options parse_arguments(const std::vector<std::string>& arguments,
+@@ -846,8 +846,20 @@ Options parse_arguments(const std::vector<std::string>& arguments,
          if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
              kvmem::normalize_memory_tokens(memory.budget,memory.gen_reserve,memory.sink_tokens,
                                            memory.recent_tokens,64,false,false);
@@ -88,10 +88,10 @@ index 8bba4d6..1129d69 100644
      if (!saw_artifact) { throw std::invalid_argument("--weights is required"); }
      if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
 diff --git a/include/ninfer/engine_options.h b/include/ninfer/engine_options.h
-index 9331bfd..0c4407c 100644
+index c96654f..e94100e 100644
 --- a/include/ninfer/engine_options.h
 +++ b/include/ninfer/engine_options.h
-@@ -549,8 +549,9 @@ struct KvmemOptions {
+@@ -550,8 +550,9 @@ struct KvmemOptions {
      // independent K/V for these original historical IDs; target selection is
      // fresh and per layer under either explicit experimental alternative.
      kvmem::LayerwiseMtpHistory layerwise_mtp_history = kvmem::LayerwiseMtpHistory::Unspecified;
@@ -103,7 +103,7 @@ index 9331bfd..0c4407c 100644
      std::optional<std::uint32_t> layerwise_sink_tokens,layerwise_recent_tokens;
      // Gate lookup copies against request-local neural draft yield.
      bool ngram_arbitration = true;
-@@ -565,16 +566,38 @@ struct KvmemOptions {
+@@ -566,16 +567,38 @@ struct KvmemOptions {
      std::uint32_t selected_tokens = 0; // B; zero disables KVMem
      std::uint32_t reserve_tokens = 0;  // R; also covers each prefill chunk
      // Whole-page rounding uses this backend's fixed 64-token page.
@@ -149,10 +149,10 @@ index 9331bfd..0c4407c 100644
      std::uint32_t retained_sessions = 4; // bounded inactive Host histories, 1..16
      bool verify_transfers = false;    // correctness diagnostics, off in product runs
 diff --git a/src/product/kvmem_cli_options.h b/src/product/kvmem_cli_options.h
-index 069251e..e0e88e9 100644
+index 4a037ca..4f382ef 100644
 --- a/src/product/kvmem_cli_options.h
 +++ b/src/product/kvmem_cli_options.h
-@@ -84,8 +84,17 @@ inline void apply_kvmem_cli_options(const kvmem::CliOptions& source,KvmemOptions
+@@ -89,8 +89,17 @@ inline void apply_kvmem_cli_options(const kvmem::CliOptions& source,KvmemOptions
      target.recall_strategy=source.recall_strategy;
      target.layerwise=source.layerwise;
      target.layerwise_mtp_history=source.layerwise_mtp_history;
@@ -291,7 +291,7 @@ index b2c5cd1..80464ef 100644
          const auto limit = available - out.safety_bytes;
          auto candidate = original;
 diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
-index 47a99d0..b3e4201 100644
+index 249bd76..7abf4c1 100644
 --- a/src/runtime/engine/model_instance.cpp
 +++ b/src/runtime/engine/model_instance.cpp
 @@ -391,8 +391,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
@@ -303,7 +303,7 @@ index 47a99d0..b3e4201 100644
          if (options.kvmem.layerwise.activation_disk_bytes && options.kvmem.disk_path.empty())
              throw std::invalid_argument("layerwise activation SSD requires an explicit KVMem disk directory");
          // The native Program owns per-row feedback and stable Graph capture
-@@ -458,14 +456,31 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+@@ -459,14 +457,31 @@ EngineOptions normalize_engine_options(EngineOptions options) {
              throw std::invalid_argument(
                  "KVMem disables legacy --lookup-ngram; use --ngram-draft-tokens and --ngram-min-match");
          }
@@ -342,7 +342,7 @@ index 47a99d0..b3e4201 100644
          }
          const auto window = options.kvmem.device_tokens();
          const bool ordinary = options.speculative.backend == SpeculativeBackend::None &&
-@@ -1158,6 +1173,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
+@@ -1159,6 +1174,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
                  "KVMEM_DFLASH_RECENT requested=%u effective=%u ring=%u",
                  options.kvmem.recent_tokens, recent, draft_ring);
              options.kvmem.recent_tokens = recent;
@@ -376,10 +376,10 @@ index daea057..823c049 100644
          props["kvmem"]["usage"] = kvmem_status_json(service.runtime_stats().kvmem);
          props["kvmem"]["capabilities"] = {{"text_chat", true}, {"streaming", true},
 diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
-index fb01dea..c22bee1 100644
+index 8ba3e09..3c4d241 100644
 --- a/src/serve/serve_options.cpp
 +++ b/src/serve/serve_options.cpp
-@@ -245,10 +245,10 @@ std::string serve_usage_text(const char* argv0) {
+@@ -246,10 +246,10 @@ std::string serve_usage_text(const char* argv0) {
             "  --kvmem-query-max-tokens N  Query scoring tail cap (default 0: full Query)\n"
              "  --kvmem-gen-reserve N         positive append workspace R (default 1024), rounded down to 64\n"
             "  --kvmem-host-mib N            positive Host native KV payload budget H, MiB (default 16384)\n"
@@ -394,7 +394,7 @@ index fb01dea..c22bee1 100644
             "                                DFlash2 raises this to its draft ring (usually 2048);\n"
             "                                B must hold sink plus the effective recent span\n"
             "  --kvmem-sessions N            inactive histories, 1..16 (default 4); active requests excluded\n"
-@@ -1993,8 +1993,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+@@ -1994,8 +1994,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
          if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
              kvmem::normalize_memory_tokens(memory.budget, memory.gen_reserve, memory.sink_tokens,
                                            memory.recent_tokens, 64, false, false);
@@ -417,7 +417,7 @@ index fb01dea..c22bee1 100644
          }
          // Zero selects the device-resident engine default. Resolve it before applying R.
          const auto requested_prefill = options.prefill_chunk ? options.prefill_chunk : 1024U;
-@@ -2378,21 +2390,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+@@ -2380,21 +2392,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
              throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
                  "and exclusive ownership of history caching");
          }
@@ -551,10 +551,10 @@ index ff06154..79adee8 100644
  void truncation_does_not_leave_a_future_floor() {
      struct Case { std::uint32_t floor, frontier, expected; };
 diff --git a/tests/models/qwen3_5/test_layerwise_program_query.cpp b/tests/models/qwen3_5/test_layerwise_program_query.cpp
-index c565ec3..7fdae70 100644
+index 9b832ec..babd9c8 100644
 --- a/tests/models/qwen3_5/test_layerwise_program_query.cpp
 +++ b/tests/models/qwen3_5/test_layerwise_program_query.cpp
-@@ -399,7 +399,7 @@ public:
+@@ -557,7 +557,7 @@ public:
          const std::uint32_t capacity=minimal_budget?256:448;
          EngineOptions options;options.max_context=512;options.prefill_chunk=128;options.max_concurrency=1;
          options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
@@ -564,7 +564,7 @@ index c565ec3..7fdae70 100644
          options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
          options.kvmem.layerwise_sink_tokens=minimal_budget?0:64;options.kvmem.layerwise_recent_tokens=minimal_budget?0:64;
 diff --git a/tests/test_cli_options.cpp b/tests/test_cli_options.cpp
-index 30a77cd..e202914 100644
+index 73a733c..e7b3dcd 100644
 --- a/tests/test_cli_options.cpp
 +++ b/tests/test_cli_options.cpp
 @@ -217,6 +217,8 @@ int run_tests() {
@@ -604,10 +604,10 @@ index e9ae685..f9518b7 100644
          options.kvmem.layerwise_recent_tokens = 1;
          const auto explicit_bands = layerwise(2400 * MiB, options.max_context);
 diff --git a/tests/test_serve_options.cpp b/tests/test_serve_options.cpp
-index 655be24..894127f 100644
+index 46ec3fb..fe8356b 100644
 --- a/tests/test_serve_options.cpp
 +++ b/tests/test_serve_options.cpp
-@@ -292,22 +292,37 @@ static int kvmem_option_tests() {
+@@ -306,22 +306,37 @@ static int kvmem_option_tests() {
          const auto chosen=make_engine_options(parse(args)).kvmem;
          failures+=check(chosen.recall_strategy==::kvmem::RecallStrategy::Layerwise &&
              chosen.layerwise_sink_tokens==0 && chosen.layerwise_recent_tokens==0 &&
@@ -650,7 +650,7 @@ index 655be24..894127f 100644
      }
      {
          const auto boundary = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--max-context", "256",
-@@ -392,22 +407,40 @@ static int kvmem_option_tests() {
+@@ -406,22 +421,40 @@ static int kvmem_option_tests() {
          std::replace(args.begin(), args.end(), std::string("384"), std::string("2048"));
          args.insert(args.end(), {"--kvmem-sink-tokens", "100", "--kvmem-recent-tokens", "1024"});
          const auto kept = make_engine_options(parse(args)).kvmem;

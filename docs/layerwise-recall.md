@@ -83,6 +83,7 @@ NInfer dense Qwen 27B 可设置 `NINFER_LAYERWISE_HYBRID_QUERY=1`：最终 Query
 | `LayerwiseActivationDiskMiB` | `--kvmem-layerwise-activation-disk-mib` | 所选后端的原生默认值 |
 | `LayerwiseStagingMiB` | `--kvmem-layerwise-staging-mib auto\|N` | 新版 NInfer 根据模型、Query tile 与传输下限自动计算，显式 MiB 数值是硬上限 |
 | `LayerwiseCheckpointTarget` | `--kvmem-layerwise-checkpoint-target N` | 支持该选项的 NInfer worker 默认保留 10 个热检查点，可设为 1–256 |
+| `LayerwiseSampleThinking` | `--kvmem-layerwise-sample-thinking` / `--no-kvmem-layerwise-sample-thinking` | 支持该选项的 NInfer worker 默认开启（采样思考与非思考输出）；关闭后仅采样非思考输出，Pressure 仍保护新追加的尾部页 |
 | `LayerwiseMetadataMiB` | `--kvmem-layerwise-metadata-mib auto\|N` | 新版 NInfer 根据模型自动计算，显式 MiB 数值是硬上限 |
 | `LayerwiseActivationMetadataMiB` | `--kvmem-layerwise-activation-metadata-mib` | 所选后端的原生默认值 |
 
@@ -197,7 +198,7 @@ Layerwise 的单 GPU 普通目标或 DFlash2 路径，默认在 GPU 内整理已
 
 未完成的搬运持有自己的复制流、完成事件和已计费的元数据；该请求暂时让出执行，其他就绪请求仍可调度。原生地址在此期间不发布有效覆盖，完成后才校验请求版本和 lane epoch 并发布全部目标层。取消或失败先排空复制流，再使未完成的目标失效。部分 prefill 进度按实际切分累计服务预算，纯等待不消耗计算配额。
 
-归档新接受的 KV、选页和建立共享页写入保护仍发生在提交前；本改动没有把所有准备工作移到后台。在 Qwen3.5 系列的 NInfer 后端，预填充、缓存恢复和解码都使用配置的历史预算 K 和追加空间 Gen。解码按实际接受的 token 占用剩余设备窗口，到达物理块边界后按需执行驻留页 Pressure。请求的输出上限继续约束生成长度，设备选页预算由 K 决定。分析刷新性能应核对实际刷新事件，并单独观察混合 prefill/decode。
+归档新接受的 KV、选页和建立共享页写入保护仍发生在提交前；本改动没有把所有准备工作移到后台。在 Qwen3.5 系列的 NInfer 后端，预填充、缓存恢复和解码都使用配置的历史预算 K 和追加空间 Gen。解码按实际接受的 token 占用剩余设备窗口，到达物理块边界后按需执行驻留页 Pressure。驻留页 Pressure 会按层保护新追加到 Gen 空间的尾部页（及 `RecentTokens` 尾部保护范围，受 `Budget - Sink` 约束），从旧的 Budget 驻留页中淘汰低分页；解码期默认同时采样思考与非思考输出（`--kvmem-layerwise-sample-thinking`，可通过 `--no-kvmem-layerwise-sample-thinking` 或控制台 `LayerwiseSampleThinking` 关闭思考期采样）。请求的输出上限继续约束生成长度，设备选页预算由 K 决定。分析刷新性能应核对实际刷新事件，并单独观察混合 prefill/decode。
 
 排障对照可设置 `NINFER_RESIDENT_LAYER_PRESSURE=0` 恢复 Host 搬运，或设置 `NINFER_ASYNC_LAYER_PRESSURE=0` 保留 GPU 搬运但等待完成。`NINFER_LAYER_RESTORE_PIPELINE=0` 关闭 Host 恢复的双缓冲。清除变量恢复默认；`NINFER_TIME_LAYER_REFRESH=1` 仅用于阶段计时，性能对照应关闭计时。
 

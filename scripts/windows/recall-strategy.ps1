@@ -18,6 +18,9 @@ function Get-KVMemRecallArgs($Bound, [string]$Backend = '', [string]$Mode = '') 
     if ($Bound.ContainsKey('LayerwiseCheckpointTarget') -and $strategy -ne 'layerwise') {
         throw 'LayerwiseCheckpointTarget requires layerwise recall'
     }
+    if ($Bound.ContainsKey('LayerwiseSampleThinking') -and $strategy -ne 'layerwise') {
+        throw 'LayerwiseSampleThinking requires layerwise recall'
+    }
     if ($strategy -eq 'legacy') {
         foreach($key in $resources.Keys) {if($Bound.ContainsKey($key)){throw 'Layerwise resource limits require RecallStrategy=layerwise'}}
         return
@@ -34,6 +37,7 @@ function Get-KVMemRecallArgs($Bound, [string]$Backend = '', [string]$Mode = '') 
     @('--kvmem-recall-strategy','layerwise')
     foreach($key in $resources.Keys) {if($values.ContainsKey($key)){@($resources[$key][0],[string]$values[$key])}}
     if($Bound.ContainsKey('LayerwiseCheckpointTarget')) {@('--kvmem-layerwise-checkpoint-target',[string]$Bound.LayerwiseCheckpointTarget)}
+    if($Bound.ContainsKey('LayerwiseSampleThinking')) {if([bool]$Bound.LayerwiseSampleThinking){'--kvmem-layerwise-sample-thinking'}else{'--no-kvmem-layerwise-sample-thinking'}}
     if($history) {@('--kvmem-layerwise-mtp-history',$history)}
     if($Backend -eq 'llamacpp' -and $Mode -eq 'mtp') {@('--kvmem-mtp-state','replay')}
 }

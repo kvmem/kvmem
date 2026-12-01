@@ -64,6 +64,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseMetadataMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseCheckpointTarget,
+    [switch]$LayerwiseSampleThinking,
     [ValidateRange(1, 2147483647)][int]$LayerwiseActivationMetadataMiB,
     [ValidateSet('page-softmax', 'meanq-cosine')][string]$QueryScorer = 'page-softmax',
     [ValidateRange(0.0, 1.0)][double]$GraphAlpha,
@@ -224,6 +225,7 @@ foreach ($setting in @(
     @('Mmproj', '^--mmproj(=|$)'),
     @('Lora', '^--lora(-scale)?(=|$)'),
     @('PreserveThinking', '^--((no-)?preserve-thinking|chat-template-kwargs)(=|$)'),
+    @('LayerwiseSampleThinking', '^--(no-)?kvmem-layerwise-sample-thinking(=|$)'),
     @('CpuVisionIdleSeconds', '^--cpu-vision-idle-seconds(=|$)'),
     @('Concurrency', '^(-np|--parallel|--max-concurrency)(=|$)')
 )) {
@@ -448,6 +450,7 @@ $effective.BlockTokens=$resolvedBlock;$effective.SpeculativeMode=$SpeculativeMod
 $effective.CacheMinTokens=$CacheMinTokens
 $effective.DraftPolicy=if($AdaptiveMtp){'adaptive'}else{'fixed'}
 $effective.Vision=[bool]$Vision;$effective.TensorParallel=[bool]$TensorParallel;$effective.AdaptiveMtp=[bool]$AdaptiveMtp
+if ($PSBoundParameters.ContainsKey('LayerwiseSampleThinking')) { $effective.LayerwiseSampleThinking = [bool]$LayerwiseSampleThinking }
 if ($DiskPath) { $effective.DiskPath=$DiskPath; $effective.DiskMiB=$DiskMiB }
 $launchEnvironment = @{ CUDA_VISIBLE_DEVICES = $Gpu; CUDA_DEVICE_ORDER = 'PCI_BUS_ID' }
 if ($Backend -eq 'ninfer') {
