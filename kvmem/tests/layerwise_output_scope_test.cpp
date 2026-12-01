@@ -43,7 +43,7 @@ LayerwiseOutputAcceptance packet(uint64_t begin,uint32_t accepted,const std::vec
     p.layers.push_back(std::move(layer));return p;
 }
 void chunk_and_clock() {
-    for(auto scope:{LayerwiseOutputScope::ToolCall,LayerwiseOutputScope::NonThinking})
+    for(auto scope:{LayerwiseOutputScope::ToolCall,LayerwiseOutputScope::NonThinking,LayerwiseOutputScope::All})
     for(size_t tile:{1u,2u,3u,5u,16u,64u}) {
         LayerwiseOutputGrammar grammar(config());
         LayerwiseOutputOptions options;options.scope=scope;options.interval=2;
@@ -59,14 +59,26 @@ void chunk_and_clock() {
             CHECK(output.accept(p)==mask);grammar.accept(uint32_t(count));
             CHECK(output.accept(p)==0);grammar.accept(uint32_t(count));at+=count;
         }
-        const bool all=scope==LayerwiseOutputScope::NonThinking;
-        CHECK(global_mask==(all?((uint64_t(1)<<9)|(uint64_t(1)<<12)):(uint64_t(1)<<11)));
-        CHECK(output.snapshot().parser.tokens==(all?4u:2u));
-        CHECK(output.snapshot().layers[0].samples==(all?2u:1u));
+        const uint64_t expected_mask = scope==LayerwiseOutputScope::All
+            ? ((uint64_t(1)<<7)|(uint64_t(1)<<11)|(uint64_t(1)<<14))
+            : scope==LayerwiseOutputScope::NonThinking
+                ? ((uint64_t(1)<<9)|(uint64_t(1)<<12))
+                : (uint64_t(1)<<11);
+        const uint64_t expected_tokens = scope==LayerwiseOutputScope::All ? 5u
+            : scope==LayerwiseOutputScope::NonThinking ? 4u : 2u;
+        const uint64_t expected_samples = scope==LayerwiseOutputScope::All ? 3u
+            : scope==LayerwiseOutputScope::NonThinking ? 2u : 1u;
+        const double expected_s0 = scope==LayerwiseOutputScope::All ? (0.5+0.8+0.5)/3.
+            : scope==LayerwiseOutputScope::NonThinking ? .375 : .8;
+        const double expected_s4 = scope==LayerwiseOutputScope::All ? (0.5+0.2+0.5)/3.
+            : scope==LayerwiseOutputScope::NonThinking ? .625 : .2;
+        CHECK(global_mask==expected_mask);
+        CHECK(output.snapshot().parser.tokens==expected_tokens);
+        CHECK(output.snapshot().layers[0].samples==expected_samples);
         CHECK(grammar.snapshot().header==LayerwiseOutputHeader::Turn);
         output.finish(9,catalog(8+stream.size()));
-        CHECK(std::abs(score(output.snapshot(),0)-(all?.375:.8))<1e-14);
-        CHECK(std::abs(score(output.snapshot(),4)-(all?.625:.2))<1e-14);
+        CHECK(std::abs(score(output.snapshot(),0)-expected_s0)<1e-14);
+        CHECK(std::abs(score(output.snapshot(),4)-expected_s4)<1e-14);
     }
 }
 void accepted_prefix_and_prompt() {

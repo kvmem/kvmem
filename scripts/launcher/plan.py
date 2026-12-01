@@ -41,6 +41,11 @@ def scoring_settings(argv):
         result = {'strategy': 'layerwise', 'current_layer_q': True, 'query_replay': False}
         if '--kvmem-layerwise-checkpoint-target' in argv:
             result['checkpoint_target'] = int(value('--kvmem-layerwise-checkpoint-target', None))
+        for arg in argv:
+            if arg == '--kvmem-layerwise-sample-thinking':
+                result['sample_thinking'] = True
+            elif arg == '--no-kvmem-layerwise-sample-thinking':
+                result['sample_thinking'] = False
         if '--kvmem-layerwise-mtp-history' in argv:
             result['mtp_history'] = value('--kvmem-layerwise-mtp-history', None)
         for _, (flag, _) in LAYERWISE_RESOURCES.items():

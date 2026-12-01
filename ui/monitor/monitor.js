@@ -889,6 +889,7 @@
         row('cache','metadata_evictions',['元数据额度淘汰次数','Metadata evictions'],retention.metadata_evictions);
       }
       row('cache','LayerwiseMtpHistory',['MTP 历史来源','MTP history'],scoring.mtp_history,config.LayerwiseMtpHistory,{optional:true});
+      row('cache','LayerwiseSampleThinking',['思考期注意力采样','Sample thinking attention'],boolean(scoring.sample_thinking),boolean(config.LayerwiseSampleThinking),{optional:true});
       for(const [key,name,label] of [
         ['LayerwiseActivationRamMiB','activation_ram_bytes',['前向暂存 RAM','Forward storage RAM']],
         ['LayerwiseActivationDiskMiB','activation_disk_bytes',['前向暂存 SSD','Forward storage SSD']],

@@ -420,6 +420,87 @@ void output_request_prefill_boundary() {
     rejects(MemoryErrorCode::Stale,[&]{output.accept_prefill(stamp(12),1,11);});
     same_output(expected,output.snapshot());
 }
+
+void thinking_scope_and_tail_protection() {
+    // 1. LayerwiseOutputScope::All samples body tokens during thinking as well as
+    // plain text and tool calls, while still skipping control markers.
+    auto all_out=output_policy(2,LayerwiseOutputScope::All);
+    all_out.begin(stamp(8),1,{14,12}); // starts inside <think>
+    CHECK(all_out.snapshot().parser.thinking);
+    // tokens: [0]=42(body,tok0->sample), [1]=42(body,tok1), [2]=13(</think>),
+    //         [3]=42(body,tok2->sample), [4]=10(<tool_call>), [5]=42(body,tok3), [6]=42(body,tok4->sample)
+    const uint64_t expected_mask=(uint64_t(1)<<0)|(uint64_t(1)<<3)|(uint64_t(1)<<6);
+    CHECK(all_out.prepare(1,8,{42,42,13,42,10,42,42})==expected_mask);
+    LayerwiseOutputAcceptance all_pkt;
+    all_pkt.history=stamp(15); all_pkt.request=1; all_pkt.accepted=7; all_pkt.rows={0,3,6};
+    all_pkt.layers={{2,{0,4},{.2,.8, .5,.5, .8,.2}}, {7,{0,4},{.9,.1, .5,.5, .1,.9}}};
+    CHECK(all_out.accept(all_pkt)==expected_mask);
+    CHECK(!all_out.snapshot().parser.thinking && all_out.snapshot().parser.action);
+    CHECK(all_out.snapshot().parser.tokens==5 && all_out.snapshot().layers[0].samples==3);
+    close(value(all_out.snapshot().layers[0].pending,0),1.5);
+    close(value(all_out.snapshot().layers[0].pending,4),1.5);
+
+    // 2. Compare NonThinking vs All on the same thinking-only stream.
+    auto non_think=output_policy(2,LayerwiseOutputScope::NonThinking);
+    non_think.begin(stamp(8),1,{14,12});
+    CHECK(non_think.prepare(1,8,{42,42,42,42})==0);
+    auto all_think=output_policy(2,LayerwiseOutputScope::All);
+    all_think.begin(stamp(8),1,{14,12});
+    CHECK(all_think.prepare(1,8,{42,42,42,42})==((uint64_t(1)<<0)|(uint64_t(1)<<2)));
+
+    // 3. tail_blocks protects newly appended 0-scored gen/tail blocks and evicts
+    // the lowest-scoring old budget blocks instead (per-layer resident lineages).
+    const LayerwisePrefillOptions pf_opts{4,16,8,6,2,8.};
+    LayerwisePrefillPressure pf({42,3},{2,7},pf_opts);
+    LayerwiseOutputPressure out({42,3},{2,7},pf_opts,markers,{LayerwiseOutputScope::NonThinking,2,.5,16777216});
+    MemorySnapshot m2,m7; m2.stamp=m7.stamp=stamp(28);
+    // 7 logical blocks (0..24); Layer 2 has resident {0,4,12,16,20,24}, Layer 7 has {0,8,12,16,20,24}
+    for (uint64_t at=0;at<28;at+=4) {
+        const uint64_t id=100+at;
+        m2.blocks.push_back({{{42,3},id,at,4,1,1},1});
+        m7.blocks.push_back({{{42,3},id,at,4,1,1},1});
+    }
+    m2.resident={100,104,112,116,120,124}; // 6 resident blocks (4 old + 2 new gen: 120,124)
+    m7.resident={100,108,112,116,120,124};
+    LayerwiseMemoryCatalog cat(native_descriptor(),{{2,m2},{7,m7}});
+    auto snap=out.snapshot(); snap.accepted_end=28;
+    // All 4 old blocks have positive scores; the 2 newly appended gen blocks (20,24) have score 0.
+    snap.layers[0].scores={{0,.4},{4,.05},{12,.35},{16,.15}};
+    snap.layers[1].scores={{0,.4},{8,.50},{12,.10},{16,.20}};
+    out.restore(snap,28);
+
+    // Without tail protection: all 4 old blocks beat the 2 new gen blocks (120,124 evicted!).
+    const auto buggy=out.select(cat,pf,{},16,1,0);
+    CHECK(buggy[0].selected==std::vector<uint64_t>({100,104,112,116}));
+    CHECK(buggy[1].selected==std::vector<uint64_t>({100,108,112,116}));
+
+    // With tail_blocks=2 (excess=6-4=2): sink (100) + gen tail (120,124) are pinned;
+    // the 2 lowest-scoring old budget blocks are evicted per layer.
+    const auto protected_out=out.select(cat,pf,{},16,1,2);
+    CHECK(protected_out[0].source==LayerwisePressureSource::Output);
+    CHECK(protected_out[0].fixed==std::vector<uint64_t>({100,120,124}));
+    CHECK(protected_out[0].selected==std::vector<uint64_t>({100,112,120,124})); // kept 112(.35), evicted 104(.05) & 116(.15)
+    CHECK(protected_out[1].fixed==std::vector<uint64_t>({100,120,124}));
+    CHECK(protected_out[1].selected==std::vector<uint64_t>({100,108,120,124})); // kept 108(.50), evicted 112(.10) & 116(.20)
+
+    // Clamping: when sinks + tail_blocks > budget_blocks (budget=12 => 3 blocks, sinks=2, tail=3),
+    // sinks are preserved and tail fills remaining 1 slot without throwing BudgetExceeded.
+    m2.resident={100,104,108,116,120,124};
+    m7.resident={100,104,108,116,120,124};
+    LayerwiseMemoryCatalog cat_clamp(native_descriptor(),{{2,m2},{7,m7}});
+    const auto clamped=out.select(cat_clamp,pf,{},12,2,3);
+    CHECK(clamped[0].fixed==std::vector<uint64_t>({100,104,124}));
+    CHECK(clamped[0].selected==std::vector<uint64_t>({100,104,124}));
+    CHECK(clamped[1].selected==std::vector<uint64_t>({100,104,124}));
+
+    // Prefill select also respects tail_blocks.
+    auto pf2=policy(); for (unsigned i=0;i<3;++i) CHECK(pf2.accept(packet(i)));
+    const auto pf_tail=pf2.select(catalog(true),{},8,1,1);
+    CHECK(pf_tail[0].fixed==std::vector<uint64_t>({900,500}));
+    CHECK(pf_tail[0].selected==std::vector<uint64_t>({900,500}));
+    CHECK(pf_tail[1].fixed==std::vector<uint64_t>({900,500}));
+    CHECK(pf_tail[1].selected==std::vector<uint64_t>({900,500}));
+}
 } // namespace
 
 int main() {
@@ -427,5 +508,6 @@ int main() {
     atomic_acceptance_and_raw_mass(); unequal_partial_geometry_rejected();
     pinned_output_mass_oracle(); native_parser_oracle(); output_atomic_failures_and_fallback();
     output_request_prefill_boundary();
-    std::puts("layerwise Pressure: pinned prefill/output fixtures, native scope parser oracle, atomic accept and resident candidates passed");
+    thinking_scope_and_tail_protection();
+    std::puts("layerwise Pressure: pinned prefill/output fixtures, native scope parser oracle, atomic accept, thinking scope and tail protection passed");
 }

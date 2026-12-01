@@ -86,6 +86,20 @@ if($child.ExitCode){throw $errorText.Result};$output.Result}finally{$child.Dispo
                 plan=json.loads(run.stdout)
                 self.assertEqual(plan['effective_parameters']['NgramDrafts'],15)
                 self.assertEqual(plan['argv'][plan['argv'].index('--ngram-draft-tokens')+1],'15')
+                # LayerwiseSampleThinking forwards explicit on/off and bool effective parameter.
+                for enabled, flag in ((True, '--kvmem-layerwise-sample-thinking'),
+                                      (False, '--no-kvmem-layerwise-sample-thinking')):
+                    ps_val = '$true' if enabled else '$false'
+                    ps_args = ' '.join(a if a.startswith('-') else f"'{a}'" for a in [
+                        *common, '-RecallStrategy', 'layerwise', '-LayerwiseMtpHistory', 'first-layer',
+                        '-Reserve', '64', '-Prefill', '64', '-SinkTokens', '0', '-RecentTokens', '0'])
+                    run=subprocess.run([shell,'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',
+                        f"& '{ROOT / 'scripts/windows/start-backend.ps1'}' {ps_args} -LayerwiseSampleThinking:{ps_val}"],
+                        capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=25)
+                    self.assertEqual(run.returncode,0,run.stderr)
+                    plan=json.loads(run.stdout)
+                    self.assertIn(flag,plan['argv'])
+                    self.assertIs(plan['effective_parameters']['LayerwiseSampleThinking'],enabled)
 
 
 if __name__=='__main__':unittest.main()

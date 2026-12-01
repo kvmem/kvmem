@@ -313,6 +313,24 @@ class ConsoleTests(unittest.TestCase):
         self.controller.active_plan['resolved_scoring']=dict(planned,staging_bytes=16<<20)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
+    def test_layerwise_sample_thinking_observation_and_mismatch(self):
+        planned=self.controller.scoring_from_argv([
+            'worker','--kvmem-recall-strategy','layerwise','--no-kvmem-layerwise-sample-thinking'])
+        self.assertIs(planned['sample_thinking'], False)
+        self.controller.active=self.config
+        self.controller.active_plan={'resolved_scoring':planned}
+        self.controller.log_path.write_text(
+            'KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 sample_thinking=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 staging_bytes=16777216 '
+            'metadata_bytes=1073741824 activation_metadata_bytes=134217728\n',
+            encoding='utf-8')
+        status=self.controller.status()
+        self.assertTrue(status['scoring_confirmed'])
+        self.assertFalse(status['scoring_mismatch'])
+        self.assertIs(status['effective_scoring']['sample_thinking'], False)
+        self.controller.active_plan['resolved_scoring']=dict(planned,sample_thinking=True)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
     def test_mixed_package_components_are_rejected(self):
         package = Path(self.tmp.name) / 'mixed-package'; package.mkdir()
         asset = package / 'launcher.js'; asset.write_text('original', encoding='utf-8')

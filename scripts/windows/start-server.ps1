@@ -25,6 +25,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseMetadataMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseCheckpointTarget,
+    [switch]$LayerwiseSampleThinking,
     [ValidateRange(1, 2147483647)][int]$LayerwiseActivationMetadataMiB,
     [ValidateSet('page-softmax', 'meanq-cosine')][string]$QueryScorer = 'page-softmax',
     [ValidateRange(0.0, 1.0)][double]$GraphAlpha,
@@ -117,6 +118,7 @@ $effective.Backend='llamacpp';$effective.Worker=$binary;$effective.Model=$Model;
 $effective.Budget=$budget;$effective.Reserve=$reserve;$effective.BlockTokens=$BlockTokens;$effective.Concurrency=1
 $effective.KvType=$kv;$effective.SpeculativeMode='mtp';$effective.DraftTokens=$Mtp;$effective.DraftPolicy='fixed'
 $effective.Vision=!$NoVision;$effective.VisionResidency=if($VisionDevice -eq 'cpu'){'cpu'}else{'resident'}
+if ($PSBoundParameters.ContainsKey('LayerwiseSampleThinking')) { $effective.LayerwiseSampleThinking = [bool]$LayerwiseSampleThinking }
 if($CacheTypeK){$effective.KvTypeK=$CacheTypeK};if($CacheTypeV){$effective.KvTypeV=$CacheTypeV}
 if ($DryRun) {
     @{ argv = @($binary) + $serverArgs; effective_parameters=$effective; environment = @{ CUDA_VISIBLE_DEVICES = $Gpu; CUDA_DEVICE_ORDER = 'PCI_BUS_ID' } } |
