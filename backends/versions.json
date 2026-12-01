@@ -101,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "b05e56eb25d109f0a4a778cef7db3c329b10e147",
+    "patched_tree": "e78c777901146eac449af8c4bed83d9d8602f31a",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -237,6 +237,15 @@
         ],
         "after_tree": "b05e56eb25d109f0a4a778cef7db3c329b10e147",
         "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and /props + KVMEM_KEEP reporting."
+      },
+      {
+        "id": "ninfer-generated-history-multimodal",
+        "path": "backends/patches/ninfer-generated-history-multimodal.patch",
+        "sha256": "ee342a608d204bd3a38fed90a2aba87419079cc29ee26710d86e70843a272658",
+        "requires": [
+          "ninfer-unified-auto-keep"
+        ],
+        "after_tree": "e78c777901146eac449af8c4bed83d9d8602f31a"
       }
     ]
   },
@@ -246,7 +255,7 @@
     "base_commit": "36e654b1b7eb4cb462202445be296ba012c75edf",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini, including Inkling FP8 KV on Windows CUDA, with the Terminal frontend, monitor and chat contracts. Inkling DSpark drafting is opt-in with FP16 or FP8 target KV and a draft cache bounded by the history budget. Inkling text requests support isolated active slots and retained histories with per-slot dSpark.",
-    "patched_tree": "6199dea3d8123a3861049953a8b6b8d64a05c653",
+    "patched_tree": "d6614a3047a585d61fddfdd4ac2639098467646e",
     "patches": [
       {
         "id": "kvmem",
@@ -327,6 +336,15 @@
         ],
         "after_tree": "6199dea3d8123a3861049953a8b6b8d64a05c653",
         "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and INFO + /props + KVMEM_KEEP reporting."
+      },
+      {
+        "id": "generated-history-multimodal",
+        "path": "backends/patches/polystrata-generated-history-multimodal.patch",
+        "sha256": "5fbabd554dd18b3fcb0c070e4fcf8576eb8d129ea766dcd1b888d48573e085fd",
+        "requires": [
+          "polystrata-unified-auto-keep"
+        ],
+        "after_tree": "d6614a3047a585d61fddfdd4ac2639098467646e"
       }
     ]
   }
