@@ -145,6 +145,9 @@ class ConsoleTests(unittest.TestCase):
                 normalize(Backend='llamacpp', **{'DraftModel': str(draft), **invalid})
 
     def setUp(self):
+        self.update_check_env = patch.dict(os.environ, {'KVMEM_NO_UPDATE_CHECK': '1'})
+        self.update_check_env.start()
+        self.addCleanup(self.update_check_env.stop)
         self.tmp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
         self.controller = console.Controller(console.ROOT, self.tmp.name, 18199)
         self.capability_stub = patch.object(self.controller, 'worker_capabilities', return_value={

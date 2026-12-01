@@ -126,6 +126,10 @@ Reports retain their original versions, hardware and settings; their results do 
 
 Include the version, GPU, driver, model, launch settings and error logs when reporting an issue. Remove private conversation content from logs.
 
+## Update checks and privacy
+
+By default, the local console checks `updates.kvmem.ai` at most once every 24 hours for new KVMem releases (sending only the KVMem version, release package channel, and OS platform—**no device/install ID, hardware details, model paths, or prompts**; client IPs are stripped at the edge and the server only returns release metadata and aggregates version distribution; updates are never downloaded or installed automatically). Disable automatic checks in the console UI or set `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`. See [Automatic update checks](scripts/windows/README.md#automatic-update-checks--自动检查更新) and [update_check.py](scripts/launcher/update_check.py).
+
 ## Credits and licenses
 
 KVMem's original source code and documentation are licensed under the [Apache License, Version 2.0](LICENSE).

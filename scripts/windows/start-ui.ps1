@@ -27,7 +27,8 @@ try {
                           'scripts/windows_gpu_hardware.py', 'scripts/windows_amd_hardware.py',
                           'scripts/launcher/__init__.py', 'scripts/launcher/config.py', 'scripts/launcher/plan.py',
                           'scripts/launcher/export.py', 'scripts/launcher/systemd.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json',
-                          'scripts/launcher/recall.py', 'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1',
+                          'scripts/launcher/recall.py', 'scripts/launcher/update_check.py',
+                          'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1',
                           'scripts/model_health_ninfer/__init__.py', 'scripts/model_health_ninfer/reader.py',
                           'scripts/model_health_ninfer/schema.py', 'scripts/model_health_ninfer/layouts.py',
                           'scripts/model_health_ninfer/formats.py', 'scripts/model_health_ninfer/framing.py',
@@ -55,7 +56,7 @@ try {
     $env:PYLAUNCHER_ALLOW_INSTALL = $null
     $env:PYLAUNCHER_ALWAYS_INSTALL = $null
     $env:PYTHON_MANAGER_AUTOMATIC_INSTALL = 'false'
-    $probe = 'import sys,ctypes,json,http.server,urllib.request,webbrowser,psutil; assert sys.version_info >= (3,10); assert sys.maxsize > 2**32; print(sys.executable)'
+    $probe = 'import sys,ctypes,json,http.server,sqlite3,urllib.request,webbrowser,psutil; assert sys.version_info >= (3,10); assert sys.maxsize > 2**32; print(sys.executable)'
     $embedded = Join-Path $root 'runtime/python/python.exe'
     $python = $null
     if (Test-Path -LiteralPath $embedded -PathType Leaf) {

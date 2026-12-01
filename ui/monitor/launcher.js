@@ -1129,6 +1129,211 @@
     }
     const log=side.querySelector('.l-log');if(log)side.insertBefore(panel,log);else side.append(panel);
   }
+  const DISMISSED_UPDATE_KEY = 'kvmem-dismissed-update-v1';
+  const ALLOWED_RELEASE_HOSTS = new Set(['github.com', 'kvmem.ai', 'www.kvmem.ai', 'updates.kvmem.ai']);
+  let updatePollTimer = null;
+  function safeReleaseUrl(url) {
+    if (typeof url !== 'string' || !url) return '';
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' || !ALLOWED_RELEASE_HOSTS.has(parsed.hostname.toLowerCase())) return '';
+      if (parsed.hostname.toLowerCase() === 'github.com' && parsed.pathname !== '/kvmem/kvmem/releases' && !parsed.pathname.startsWith('/kvmem/kvmem/releases/')) return '';
+      return parsed.href;
+    } catch { return ''; }
+  }
+  function isDismissedUpdate(version) {
+    try { return Boolean(version && localStorage.getItem(DISMISSED_UPDATE_KEY) === version); } catch { return false; }
+  }
+  function dismissUpdateVersion(version) {
+    try { if (version) localStorage.setItem(DISMISSED_UPDATE_KEY, version); } catch {}
+  }
+  function syncAllUpdateViews(state) {
+    if (!info) return;
+    info.update_check = state;
+    document.querySelectorAll('[data-update-card]').forEach(card => card._syncUpdate?.(state));
+    const banner = root.querySelector('[data-update-banner]');
+    if (banner) banner._syncUpdate?.(state);
+  }
+  function scheduleUpdateRefresh(attempts = 0) {
+    clearTimeout(updatePollTimer);
+    if (!info?.update_check?.checking || attempts >= 4) return;
+    updatePollTimer = setTimeout(async () => {
+      try {
+        const updated = await api('update-check', undefined, 5000);
+        syncAllUpdateViews(updated);
+        if (updated.checking) scheduleUpdateRefresh(attempts + 1);
+      } catch {}
+    }, 1200);
+  }
+  function updateBanner() {
+    const box = make('section', {class:'l-notice', 'data-update-banner':'', role:'status', hidden:'',
+      style:'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:var(--s-info);background:var(--s-info-tint)'});
+    const textWrap = make('div', {style:'min-width:0;flex:1 1 240px'});
+    const headline = make('strong', {style:'display:block;font-size:13px;color:var(--s-info-text)'});
+    const noteEl = make('span', {class:'l-muted', style:'display:block;font-size:12px;margin-top:2px'});
+    textWrap.append(headline, noteEl);
+    const actions = make('div', {class:'l-actions', style:'gap:8px'});
+    const link = make('a', {class:'s-button l-primary', target:'_blank', rel:'noopener noreferrer', style:'text-decoration:none'}, tr('前往下载 ↗','Download ↗'));
+    const dismiss = make('button', {type:'button', class:'s-button'}, tr('暂不提示','Dismiss'));
+    actions.append(link, dismiss);
+    box.append(textWrap, actions);
+    let currentLatest = '';
+    dismiss.onclick = () => {
+      dismissUpdateVersion(currentLatest);
+      box.hidden = true;
+      box.style.display = 'none';
+    };
+    box._syncUpdate = (state) => {
+      const href = safeReleaseUrl(state?.release_url);
+      const show = Boolean(state?.update_available && state?.latest_version && href && !isDismissedUpdate(state.latest_version));
+      currentLatest = state?.latest_version || '';
+      box.hidden = !show;
+      box.style.display = show ? 'flex' : 'none';
+      if (!show) return;
+      headline.textContent = tr(`发现 KVMem 新版本 v${state.latest_version}`, `KVMem v${state.latest_version} is available`);
+      const summary = tr(state.notes_zh || state.notes_en || '', state.notes_en || state.notes_zh || '');
+      noteEl.textContent = summary || tr(`当前版本：v${state.current_version || '—'} · 不会自动下载或安装`, `Current version: v${state.current_version || '—'} · Updates are never installed automatically`);
+      link.href = href;
+    };
+    box._syncUpdate(info?.update_check);
+    return box;
+  }
+  function createUpdateCard(scope) {
+    const initial = info?.update_check;
+    if (!initial || !initial.supported) return null;
+    const isAbout = scope === 'about';
+    const panel = make('section', {class: isAbout ? 's-card s-cache' : 's-card l-updates', 'data-update-card':scope});
+    const title = make('h2', {class:'s-title'}, tr('检查更新','Update check'));
+    panel.append(title);
+    const helpText = tr(
+      '默认开启。控制台每 24 小时最多自动向 updates.kvmem.ai 查询一次最新版本，请求仅包含当前版本号、安装包类型、操作系统和检查方式，不含设备 ID、硬件信息、模型路径或对话内容。服务端在边缘剥离客户端 IP，仅用于返回新版信息并聚合版本分布；不会自动下载或安装更新。',
+      'Enabled by default. At most once every 24 hours, the console queries updates.kvmem.ai for the latest version. Only the KVMem version, package channel, OS platform, and check mode are sent—never device IDs, hardware info, model paths, or prompts. The edge proxy strips client IPs and only returns release info and aggregates version distribution. Updates are never downloaded or installed automatically.');
+    if (isAbout) {
+      panel.append(make('p', {class:'s-small s-muted', style:'margin:6px 0 8px;line-height:1.55'}, helpText));
+    } else {
+      help(title, tr('检查更新','Update check'), helpText);
+    }
+    const versionEl = make('p', {class:'s-small s-muted', 'data-update-check-version':'', style:'margin:8px 0 6px;font-size:12px;line-height:1.5'});
+    const alertBox = make('div', {'data-update-check-available':'', hidden:'',
+      style:'margin:8px 0;padding:10px 12px;border:1px solid var(--s-info);border-radius:10px;background:var(--s-info-tint)'});
+    const alertTitle = make('strong', {style:'display:block;font-size:13px;color:var(--s-info-text)'});
+    const alertNote = make('p', {class:'s-small s-muted', style:'margin:4px 0 8px;font-size:12px;line-height:1.5'});
+    const alertLink = make('a', {class: isAbout ? 's-button' : 's-button l-primary', target:'_blank', rel:'noopener noreferrer', style:'display:inline-flex;align-items:center;text-decoration:none'}, tr('前往下载 ↗','Download ↗'));
+    alertBox.append(alertTitle, alertNote, alertLink);
+    const label = make('label', {style:'display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;margin:10px 0 8px'});
+    const toggle = make('input', {type:'checkbox', 'data-update-check-toggle':'', style:'flex:none;margin:2px 0 0;width:16px;height:16px;accent-color:var(--s-info)'});
+    label.append(toggle, make('span', {}, tr('启动时自动检查更新（每 24 小时最多 1 次）','Check for updates on startup (at most once per 24 h)')));
+    const actionRow = make('div', {style:'display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:wrap;margin:6px 0'});
+    const checkBtn = make('button', {type:'button', class:'s-button', 'data-update-check-now':''}, tr('立即检查','Check now'));
+    actionRow.append(checkBtn);
+    const statusEl = make('p', {class:'s-small s-muted', 'data-update-check-status':'', role:'status', style:'margin:6px 0 0;font-size:12px;line-height:1.55'});
+    const metaEl = make('p', {class:'s-small s-muted', 'data-update-check-meta':'', style:'margin:6px 0 0;font-size:11px;line-height:1.5;overflow-wrap:anywhere'});
+    const details = make('details', {class:'s-cache-details', style:'margin-top:8px'});
+    const summary = make('summary', {style:'font-size:12px'}, tr('查看最近一次请求','Last request details'));
+    const jsonPre = make('pre', {'data-update-check-json':'', style:'margin:6px 0 0;padding:8px 10px;border:1px solid var(--s-line);border-radius:8px;background:var(--s-soft);font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere'});
+    details.append(summary, jsonPre);
+    panel.append(versionEl, alertBox, label, actionRow, statusEl, metaEl, details);
+    function sync(state) {
+      if (!state) return;
+      versionEl.textContent = tr(
+        `当前版本：${state.current_version ? 'v' + state.current_version : '未知'} · 通道：${state.channel || '—'}`,
+        `Current version: ${state.current_version ? 'v' + state.current_version : 'Unknown'} · Channel: ${state.channel || '—'}`);
+      const href = safeReleaseUrl(state.release_url);
+      const hasUpdate = Boolean(state.update_available && state.latest_version && href);
+      alertBox.hidden = !hasUpdate;
+      if (hasUpdate) {
+        alertTitle.textContent = tr(`发现新版本 v${state.latest_version}`, `New version available: v${state.latest_version}`);
+        const note = tr(state.notes_zh || state.notes_en || '', state.notes_en || state.notes_zh || '');
+        alertNote.textContent = note;
+        alertNote.hidden = !note;
+        alertLink.href = href;
+      }
+      const locked = Boolean(state.do_not_track || ['env_enabled','env_disabled','invalid_endpoint'].includes(state.source));
+      toggle.checked = locked ? Boolean(state.enabled) : Boolean(state.preference);
+      toggle.disabled = locked;
+      label.style.cursor = locked ? 'default' : 'pointer';
+      checkBtn.disabled = Boolean(state.checking || state.source === 'invalid_endpoint' || !state.supported);
+      checkBtn.textContent = state.checking ? tr('正在检查…','Checking…') : tr('立即检查','Check now');
+      const policyNotes = {
+        do_not_track: ['自动检查已由 DO_NOT_TRACK=1 关闭（仍可手动点击“立即检查”）。','Automatic checks disabled by DO_NOT_TRACK=1 (manual check remains available).'],
+        env_disabled: ['自动检查已由环境变量（KVMEM_NO_UPDATE_CHECK=1 / KVMEM_UPDATE_CHECK=0）在本次会话关闭。','Automatic checks disabled for this session by environment variable.'],
+        env_enabled: ['自动检查已由 KVMEM_UPDATE_CHECK=1 在本次会话开启。','Automatic checks enabled for this session by KVMEM_UPDATE_CHECK=1.'],
+        invalid_endpoint: ['环境变量 KVMEM_UPDATE_CHECK_URL 无效，当前已停用。','Disabled because KVMEM_UPDATE_CHECK_URL is invalid.'],
+        opt_out_file: ['自动检查已由本地 no_update_check 标记文件关闭。','Automatic checks disabled by local no_update_check marker file.'],
+        preference_off: ['自动检查已关闭（跨版本保存；未开启时不发起后台请求）。','Automatic checks off (saved across releases; no background requests).'],
+        preference_on: ['自动检查已开启（跨版本保存；每 24 小时最多 1 次）。','Automatic checks enabled (saved across releases; at most once per 24 h).'],
+        default_on: ['默认开启（每 24 小时最多自动检查 1 次；可随时关闭）。','Enabled by default (at most once per 24 h; disable anytime).'],
+      };
+      const parts = [];
+      if (state.checking) {
+        parts.push(tr('正在检查新版本…','Checking for updates…'));
+      } else if (hasUpdate) {
+        parts.push(tr(`可更新至 v${state.latest_version}。`,`Update available: v${state.latest_version}.`));
+      } else if (state.last_check_ok === true && state.latest_version) {
+        parts.push(tr(`当前已是最新版本（v${state.latest_version}）。`,`You are up to date (v${state.latest_version}).`));
+      } else if (state.last_check_ok === false) {
+        parts.push(tr('上次检查未连接到更新服务器（不影响离线使用）。','Last check could not reach the update server (offline use unaffected).'));
+      }
+      parts.push(tr(...(policyNotes[state.source] || policyNotes.default_on)));
+      statusEl.textContent = parts.join(' ');
+      metaEl.textContent = state.endpoint_host
+        ? tr(`更新源：${state.endpoint_host} · 仅含版本、安装包类型与平台，无设备标识`,
+             `Endpoint: ${state.endpoint_host} · Version, package channel, and platform only; no device ID`)
+        : '';
+      if (state.last_request) {
+        jsonPre.textContent = JSON.stringify({
+          checked_at: state.last_checked_at,
+          mode: state.last_check_mode,
+          ok: state.last_check_ok,
+          error: state.last_error,
+          request: state.last_request,
+          latest_version: state.latest_version,
+        }, null, 2);
+      } else {
+        jsonPre.textContent = tr('尚未发起更新检查请求。','No update check request has been sent yet.');
+      }
+    }
+    panel._syncUpdate = sync;
+    sync(initial);
+    toggle.onchange = async () => {
+      const desired = toggle.checked;
+      toggle.disabled = true;
+      try {
+        const updated = await api('update-check', {enabled: desired});
+        syncAllUpdateViews(updated);
+      } catch (error) {
+        toggle.checked = !desired;
+        sync(info.update_check || initial);
+        statusEl.textContent = error.message || String(error);
+      }
+    };
+    checkBtn.onclick = async () => {
+      checkBtn.disabled = true;
+      checkBtn.textContent = tr('正在检查…','Checking…');
+      try {
+        const updated = await api('update-check/run', {}, 10000);
+        syncAllUpdateViews(updated);
+      } catch (error) {
+        sync(info.update_check || initial);
+        statusEl.textContent = error.message || String(error);
+      }
+    };
+    return panel;
+  }
+  function updatePanel(side) {
+    const card = createUpdateCard('sidebar');
+    if (card) side.append(card);
+  }
+  function syncAboutUpdateCard() {
+    const aboutView = document.querySelector('[data-view="about"]');
+    if (!aboutView || !info?.update_check?.supported) return;
+    aboutView.querySelector('[data-update-card="about"]')?.remove();
+    const card = createUpdateCard('about');
+    if (!card) return;
+    const cards = aboutView.querySelectorAll(':scope > .s-card');
+    if (cards.length) aboutView.insertBefore(card, cards[cards.length - 1]);
+    else aboutView.append(card);
+  }
   function render(p){
     p=migrateLegacyEmbedding(p);
     if(configLocked&&runningParameters)p=runningParameters;
@@ -1501,7 +1706,7 @@
     argumentsPanel.grid.append(nativeLabel);form.append(native);
     if(n&&info.native_options.ninfer?.includes(cudaGraphFlag))cudaGraphAllowanceControl(panels[1],raw);
     if(poly)elasticControls(panels[7],p,raw);
-    const actions=make('div',{class:'l-actions l-draft-actions'});const save=make('button',{type:'button',class:'s-button','data-action':'template'},tr('另存为模板','Save as template'));const preview=make('button',{type:'button',class:'s-button','data-action':'preview'},tr('检查配置','Check configuration'));actions.append(preview,save);heading.append(actions);const output=make('pre',{class:'l-result l-notice','data-launch-message':'','aria-live':'polite'});heading.after(output);
+    const actions=make('div',{class:'l-actions l-draft-actions'});const save=make('button',{type:'button',class:'s-button','data-action':'template'},tr('另存为模板','Save as template'));const preview=make('button',{type:'button',class:'s-button','data-action':'preview'},tr('检查配置','Check configuration'));actions.append(preview,save);heading.append(actions);const output=make('pre',{class:'l-result l-notice','data-launch-message':'','aria-live':'polite'});heading.after(updateBanner(),output);
     if(info.script_export_version){const generate=make('button',{type:'button',class:'s-button','data-action':'export'},tr('生成启动脚本','Generate launch script'));generate.onclick=exportDialog;actions.append(generate);}
     if(info.script_export_version){const services=make('button',{type:'button',class:'s-button','data-services-open':''},tr('后台服务管理','Background services'));services.onclick=servicesDialog;actions.append(services);}
     const status=make('section',{class:'s-card l-runtime'}),statusTitle=make('h2',{class:'s-title'},tr('当前运行服务','Running service'));status.append(statusTitle,make('p',{class:'l-status s-badge','data-runtime-state':''},tr('读取中','Loading')));help(statusTitle,tr('当前运行服务','Running service'),tr('只管理此控制台启动的服务。停止会卸载模型并清空其内存缓存。','Only services started here are managed. Stopping unloads the model and its in-memory cache.'));const progress=make('div',{class:'l-launch-progress','data-launch-progress':'',hidden:''});progress.append(make('p',{'data-launch-phase':'',role:'status'}),make('div',{class:'l-launch-track',role:'progressbar','data-launch-track':''}),make('small',{class:'l-muted','data-launch-help':''}));status.append(progress,make('dl',{'data-runtime-details':''}));const lifecycle=make('div',{class:'l-actions'});const start=make('button',{type:'button',class:'s-button l-primary','data-action':'start'},tr('启动服务','Start service'));const stop=make('button',{type:'button',class:'s-button','data-action':'stop',disabled:''},tr('停止服务','Stop service'));lifecycle.append(start,stop);status.append(lifecycle);side.append(status);
@@ -1510,6 +1715,8 @@
     const log=make('details',{class:'s-card l-log'});log.append(make('summary',{},tr('启动日志','Startup log')));const refresh=make('button',{type:'button',class:'s-button l-secondary'},tr('刷新日志','Refresh log'));log.append(refresh,make('pre',{class:'l-result','data-log':''}));side.append(log);refresh.onclick=async()=>{try{log.querySelector('[data-log]').textContent=(await api('log')).text||tr('暂无日志','No log yet');}catch(e){message(e.message,true);}};
     const liveLog=make('button',{type:'button',class:'s-button l-secondary'},tr('打开实时日志 →','Open live logs →'));log.insertBefore(liveLog,refresh);liveLog.onclick=()=>document.querySelector('[data-page=logs]').click();
     const origin=make('div',{class:'l-environment'});origin.append(make('span',{class:'l-muted'},tr('后端安装目录','Backend checkout')),make('p',{class:'l-muted',style:'overflow-wrap:anywhere'},info.backend_root));log.append(origin);
+    updatePanel(side);
+    syncAboutUpdateCard();
     backend.onchange=()=>{
       try{
         const target=backend.value,previous=captureDraft();previous.parameters.Backend=b;perBackend[b]=previous;
@@ -1757,7 +1964,7 @@
   async function poll(){if(info&&!busy){try{updateStatus(await api('status'),true);}catch(e){message(e.message,true);}}setTimeout(poll,document.hidden?5000:2000);}
   // The shared i18n bindings translate navigation, including its mobile label.
   window.addEventListener('kvmem-language-change',()=>{if(info){try{restoreDraft(captureDraft());}catch(e){message(e.message,true);}}});
-  async function init(){try{info=await api('info');let saved;try{saved=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{saveError=true;}try{const drafts=JSON.parse(localStorage.getItem(BACKENDS_KEY)||'{}');for(const [key,value] of Object.entries(drafts))if(usableDraft(value)&&value.parameters.Backend===key)perBackend[key]=value;}catch{saveError=true;}if(usableDraft(saved))restoreDraft(saved);else render(info.draft.parameters);updateStatus(info.status,true);if(location.pathname!=='/chat/'&&!location.hash&&!['starting','ready'].includes(info.status.state))document.querySelector('[data-page=config]').click();poll();}catch(e){root.replaceChildren(make('section',{class:'s-card'},tr('启动配置需要独立的本地控制台。请运行 scripts/local-console.py，然后打开它显示的地址；推理服务停止后，这个控制台仍然可用。','Launch settings require the independent local console. Run scripts/local-console.py and open its printed URL; the console remains available when inference stops.')));}}
+  async function init(){try{info=await api('info');let saved;try{saved=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{saveError=true;}try{const drafts=JSON.parse(localStorage.getItem(BACKENDS_KEY)||'{}');for(const [key,value] of Object.entries(drafts))if(usableDraft(value)&&value.parameters.Backend===key)perBackend[key]=value;}catch{saveError=true;}if(usableDraft(saved))restoreDraft(saved);else render(info.draft.parameters);updateStatus(info.status,true);scheduleUpdateRefresh();if(location.pathname!=='/chat/'&&!location.hash&&!['starting','ready'].includes(info.status.state))document.querySelector('[data-page=config]').click();poll();}catch(e){root.replaceChildren(make('section',{class:'s-card'},tr('启动配置需要独立的本地控制台。请运行 scripts/local-console.py，然后打开它显示的地址；推理服务停止后，这个控制台仍然可用。','Launch settings require the independent local console. Run scripts/local-console.py and open its printed URL; the console remains available when inference stops.')));}}
   init();
   document.documentElement.dataset.launcherReady = "true";
 })();
