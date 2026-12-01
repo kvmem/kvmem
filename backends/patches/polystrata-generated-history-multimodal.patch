@@ -1,0 +1,551 @@
+diff --git a/terminal/serve/generated_history.py b/terminal/serve/generated_history.py
+index 919b2a7..0039bc1 100644
+--- a/terminal/serve/generated_history.py
++++ b/terminal/serve/generated_history.py
+@@ -1,4 +1,4 @@
+-"""Bounded, model-local storage for accepted text generation IDs, independent of native KV."""
++"""Bounded, model-local storage for accepted generation IDs (text and multimodal), independent of native KV."""
+ from array import array
+ from collections import OrderedDict
+ from hashlib import sha256
+@@ -6,8 +6,82 @@ import json
+ import threading
+ 
+ 
+-def extend(key, message):
+-    encoded = json.dumps(message, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
++def _history_field(value):
++    data = value.encode("utf-8") if isinstance(value, str) else value
++    return f"{len(data)}#".encode("ascii") + data
++
++
++def media_fingerprint(modality, data, options=""):
++    digest = sha256(data).hexdigest()
++    return (
++        _history_field(modality)
++        + _history_field(str(len(data)))
++        + _history_field(digest)
++        + _history_field(options)
++    ).decode("utf-8")
++
++
++def find_marker_media(text, marker, identities):
++    if not identities:
++        return ()
++    if not marker:
++        return None
++    text_bytes = text.encode("utf-8")
++    marker_bytes = marker.encode("utf-8")
++    spans = []
++    pos = 0
++    for identity in identities:
++        if not identity:
++            return None
++        at = text_bytes.find(marker_bytes, pos)
++        if at < 0:
++            return None
++        end = at + len(marker_bytes)
++        spans.append((at, end, identity))
++        pos = end
++    if text_bytes.find(marker_bytes, pos) >= 0:
++        return None
++    return tuple(spans)
++
++
++def match_prefix_media(seam, prefix_media, incoming_media):
++    if len(incoming_media) < len(prefix_media):
++        return False, 0
++    prev_end = 0
++    for i, span in enumerate(prefix_media):
++        b_begin, b_end, identity = span
++        if b_begin < prev_end or b_begin >= b_end or b_end > seam or not identity:
++            return False, 0
++        if incoming_media[i] != span:
++            return False, 0
++        prev_end = b_end
++    for span in incoming_media[len(prefix_media):]:
++        if span[0] < seam:
++            return False, 0
++    return True, len(prefix_media)
++
++
++def extend(key, message, media_identities=None, cursor=None):
++    target = message
++    content = message.get("content") if isinstance(message, dict) else None
++    if media_identities is not None and cursor is not None and isinstance(content, list):
++        parts = []
++        changed = False
++        for part in content:
++            if isinstance(part, dict) and part.get("type") == "image":
++                idx = cursor[0]
++                cursor[0] += 1
++                copied = dict(part)
++                if idx < len(media_identities):
++                    copied["source"] = media_identities[idx]
++                parts.append(copied)
++                changed = True
++            else:
++                parts.append(part)
++        if changed:
++            target = dict(message)
++            target["content"] = parts
++    encoded = json.dumps(target, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+     return sha256(key + encoded.encode("ascii")).digest()
+ 
+ 
+@@ -23,20 +97,28 @@ class Directory:
+         self.size = 0
+         self.lock = threading.Lock()
+ 
+-    def begin(self, domain, messages, lookup=True):
++    def begin(self, domain, messages, lookup=True, media_identities=None):
+         parent = domain
+         ancestors = []
++        cursor = [0] if media_identities is not None else None
+         for message in messages:
+-            parent = extend(parent, message)
++            parent = extend(parent, message, media_identities, cursor)
+             if message["role"] == "assistant":
+                 ancestors.append(parent)
++        if media_identities is not None and cursor[0] != len(media_identities):
++            return None
+         with self.lock:
+             candidates = [self.entries[k] for k in reversed(ancestors) if self.entries.get(k)] if lookup else []
+-        return Request(self, parent, candidates)
++        return Request(self, parent, candidates, media_identities=media_identities or ())
+ 
+     @staticmethod
+     def charge(key, record):
+-        return len(key) + (sum(map(len, record)) if record else 0)
++        if not record:
++            return len(key)
++        total = len(key) + len(record[0]) + len(record[1])
++        if len(record) > 2 and record[2]:
++            total += sum(24 + len(span[2]) for span in record[2])
++        return total
+ 
+     def publish(self, key, record):
+         with self.lock:
+@@ -56,21 +138,45 @@ class Directory:
+ 
+ 
+ class Request:
+-    def __init__(self, directory, parent, candidates):
++    def __init__(self, directory, parent, candidates, media_identities=()):
+         self.directory = directory
+         self.parent = parent
+         self.candidates = candidates
++        self.media_identities = tuple(media_identities)
++        self.incoming_media = ()
++        self.media_ok = True
++        self.prompt_ids = None
+         self.reused = 0
++        self.pre_expansion_reused = 0
+         self.original = ""
+         self.output = None
+ 
+     def encoder(self, service, original, tokenize, limit):
+         from .frontend import unmark_think_literals
+         self.original = original
++        if self.media_identities:
++            marks = getattr(service, "image_marks", None)
++            if not marks:
++                self.media_ok = False
++                return tokenize
++            mark, before, _ = marks
++            marker = (before + mark) if before else mark
++            found = find_marker_media(original, marker, self.media_identities)
++            if found is None:
++                self.media_ok = False
++                return tokenize
++            self.incoming_media = found
++        else:
++            self.incoming_media = ()
+         original_bytes = original.encode("utf-8")
+         eog = getattr(service.engine, "eos_ids", ())
+-        for marked_prefix, packed in self.candidates:
+-            if not original_bytes.startswith(marked_prefix):
++        for entry in self.candidates:
++            marked_prefix, packed = entry[0], entry[1]
++            prefix_media = entry[2] if len(entry) > 2 else ()
++            if not original_bytes.startswith(marked_prefix) or len(marked_prefix) >= len(original_bytes):
++                continue
++            ok, _ = match_prefix_media(len(marked_prefix), prefix_media, self.incoming_media)
++            if not ok:
+                 continue
+             seam = len(marked_prefix.decode("utf-8"))
+             suffix = original[seam:]
+@@ -92,6 +198,7 @@ class Request:
+                 continue
+             ids = saved.tolist()
+             self.reused = len(ids)
++            self.pre_expansion_reused = len(ids)
+ 
+             def effective(text):
+                 if text == original:
+@@ -115,6 +222,9 @@ class Request:
+                     call = value.call
+                     calls.append({"id": call.id, "function": {"name": call.name, "arguments": call.arguments}})
+             elif kind == "done" and value["finish"] in ("stop", "length") and not cancel.is_set():
++                if not self.media_ok:
++                    yield kind, value
++                    continue
+                 assistant = {"role": "assistant", "content": "".join(text)}
+                 if reasoning:
+                     assistant["reasoning_content"] = "".join(reasoning)
+@@ -122,13 +232,14 @@ class Request:
+                     assistant["tool_calls"] = calls
+                 key = extend(self.parent, assistant)
+                 record = None
++                base_ids = self.prompt_ids if self.prompt_ids is not None else ids
+                 if self.output and not any(k in value for k in ("stop_sequence", "tool_markup_retry",
+                                                                 "unread_tool_markup", "rejected_tool_calls")):
+                     raw = self.output
+                     if raw[-1] in getattr(service.engine, "eos_ids", ()):
+                         raw = raw[:-1]
+                     prompt_text, _ = unmark_think_literals(self.original, service.literals)
+-                    if raw and pieces(service.tok, ids) == prompt_text.encode("utf-8"):
++                    if raw and pieces(service.tok, base_ids) == prompt_text.encode("utf-8"):
+                         suffix = pieces(service.tok, raw)
+                         try:
+                             decoded = suffix.decode("utf-8")
+@@ -139,6 +250,8 @@ class Request:
+                             # An actual model output containing one would change bytes on the next unmark.
+                             _, translated = unmark_think_literals(decoded, service.literals)
+                             if not translated:
+-                                record = (self.original.encode("utf-8") + suffix, array("i", list(ids) + raw).tobytes())
++                                record = (self.original.encode("utf-8") + suffix,
++                                          array("i", list(base_ids) + raw).tobytes(),
++                                          self.incoming_media)
+                 self.directory.publish(key, record)
+             yield kind, value
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 938b747..2dd2b92 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6195,20 +6195,51 @@ class Service:
+             messages = self.restore_reasoning(messages)
+         history = None
+         options = req or {}
++        raw_images = images_of(messages)
+         domain = getattr(self.embeddings, "history_domain", None) if getattr(self, "api_key", "") else b""
+         if (kvmem.enabled(self.engine) and getattr(self, "generated_history", None) is not None
+                 and domain is not None and messages and messages[-1].get("role") in ("user", "tool")
+-                and not force and not self.drop_oldest and not images_of(messages)
++                and not force and not self.drop_oldest and not (raw_images and self.hy4)
+                 and not options.get("strata_prefix") and not options.get("response_format")
+                 and not (isinstance(options.get("text"), dict) and options["text"].get("format"))
+                 and hasattr(self.tok, "token_bytes")):
+-            lookup = not options.get("cache_reset") and "kvmem_query" not in options
+-            history = self.generated_history.begin(domain, messages, lookup)
++            media_identities = []
++            media_ready = True
++            if raw_images:
++                if (self.vision is None or
++                        (self.offline and any(src.startswith(("http://", "https://")) for src in raw_images))):
++                    media_ready = False
++                else:
++                    from serve.generated_history import media_fingerprint
++                    marks_opts = f"marks={self.image_marks!r}"
++                    for src in raw_images:
++                        if cancel is not None and cancel.is_set():
++                            raise ClientGone()
++                        try:
++                            if src in fetched:
++                                data = fetched[src]
++                            elif src.startswith(("http://", "https://")):
++                                data = Vision.download(src)
++                                fetched[src] = data
++                            else:
++                                data = Vision.load(src)
++                        except (ValueError, OSError):
++                            media_ready = False
++                            break
++                        media_identities.append(media_fingerprint("image", data, marks_opts))
++            if media_ready:
++                lookup = not options.get("cache_reset") and "kvmem_query" not in options
++                history = self.generated_history.begin(
++                    domain, messages, lookup, media_identities=media_identities if raw_images else None)
+             ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+             reserve = max_new if max_new and max_new > 0 else 1
+             if self.fit_max_tokens:
+                 reserve = min(reserve, fit_floor(ctx))
+-            ids = encoded_ids = kvmem.encode(self, messages, tools, kwargs, history, ctx - CTX_SLACK - reserve)
++            if history is not None:
++                ids = encoded_ids = kvmem.encode(self, messages, tools, kwargs, history, ctx - CTX_SLACK - reserve)
++                history.prompt_ids = list(encoded_ids)
++            else:
++                ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+         else:
+             ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+         if self.drop_oldest:
+@@ -6278,41 +6309,65 @@ class Service:
+             # images, and the model's own tokens go around each image's rows here, as llama.cpp puts them.
+             literal = self.tok.encode(mark, parse_special=False)
+             begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
+-            query = getattr(ids, "kvmem_query", None)
+-            canonical = getattr(ids, "kvmem_canonical_end", -1)
+-            expanded_canonical = -1
+-            no_query = query == (0, 0)  # an assistant-final continuation: (0, 0) means "no Query", not a span
+-            if no_query:
+-                query = None
+-            query_begin = query_end = None
+-            out, k = [], 0
+-            for j, t in enumerate(ids):
+-                if query and j == query[0]:
+-                    query_begin = len(out)
+-                if j == canonical:expanded_canonical = len(out)
+-                if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
+-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+-                    if k == len(encoded):
+-                        raise ValueError("the prompt and its images do not match")
+-                    out += begin + [pad] * encoded[k][1] + end
+-                    k += 1
+-                elif t == pad:
+-                    out += literal
+-                else:
+-                    out.append(t)
+-                if query and j + 1 == query[1]:
+-                    query_end = len(out)
+-                if j + 1 == canonical:expanded_canonical = len(out)
+-            if k != len(encoded):
+-                raise ValueError("the prompt and its images do not match")
+-            if query:
+-                if query_begin is None or query_end is None or query_begin >= query_end:
+-                    raise ValueError("the expanded image prompt lost its KVMem query span")
+-                ids = kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical)
+-            elif no_query:
+-                ids = kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical)     # the engine's turn key still needs the sentinel
+-            else:
+-                ids = out
++
++            def _expand_images(base_ids, pre_reused=0):
++                query = getattr(base_ids, "kvmem_query", None)
++                canonical = getattr(base_ids, "kvmem_canonical_end", -1)
++                expanded_canonical = -1
++                expanded_reused = 0
++                no_query = query == (0, 0)  # an assistant-final continuation: (0, 0) means "no Query", not a span
++                if no_query:
++                    query = None
++                query_begin = query_end = None
++                out, k = [], 0
++                for j, t in enumerate(base_ids):
++                    if pre_reused > 0 and j == pre_reused:
++                        expanded_reused = len(out)
++                    if query and j == query[0]:
++                        query_begin = len(out)
++                    if j == canonical: expanded_canonical = len(out)
++                    if t == pad and (k < len(encoded) if start is None else j > 0 and base_ids[j - 1] == start):
++                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
++                        if k == len(encoded):
++                            raise ValueError("the prompt and its images do not match")
++                        out += begin + [pad] * encoded[k][1] + end
++                        k += 1
++                    elif t == pad:
++                        out += literal
++                    else:
++                        out.append(t)
++                    if query and j + 1 == query[1]:
++                        query_end = len(out)
++                    if j + 1 == canonical: expanded_canonical = len(out)
++                if pre_reused > 0 and pre_reused == len(base_ids):
++                    expanded_reused = len(out)
++                if k != len(encoded):
++                    raise ValueError("the prompt and its images do not match")
++                if query:
++                    if query_begin is None or query_end is None or query_begin >= query_end:
++                        raise ValueError("the expanded image prompt lost its KVMem query span")
++                    return kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical), expanded_reused
++                if no_query:
++                    return kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical), expanded_reused     # the engine's turn key still needs the sentinel
++                return out, expanded_reused
++
++            pre_reused = history.pre_expansion_reused if history is not None else 0
++            ids, expanded_reused = _expand_images(ids, pre_reused)
++            if history is not None and pre_reused > 0:
++                history.reused = expanded_reused
++                check_ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
++                if check_ctx > 0:
++                    check_fit = self.fit_max_tokens or self.drop_oldest
++                    check_room = check_ctx - CTX_SLACK - len(ids)
++                    overflows = check_room < 1 or (
++                        max_new is not None and max_new > 0 and max_new > check_room and
++                        (not check_fit or check_room < fit_floor(check_ctx)))
++                    if overflows:
++                        encoded_ids = kvmem.encode(self, messages, tools, kwargs, None, 0)
++                        history.reused = 0
++                        history.pre_expansion_reused = 0
++                        history.prompt_ids = list(encoded_ids)
++                        ids, _ = _expand_images(encoded_ids, 0)
+         if kvmem.enabled(self.engine):
+             ids = kvmem.Prompt(ids, getattr(ids, "kvmem_query", (0, 0)), kvmem.cache_owner(req), getattr(ids, "kvmem_canonical_end", -1))
+             ids.generated_history = history
+diff --git a/terminal/serve/test_generated_history.py b/terminal/serve/test_generated_history.py
+index 72584a1..0404ec5 100644
+--- a/terminal/serve/test_generated_history.py
++++ b/terminal/serve/test_generated_history.py
+@@ -1,11 +1,12 @@
+ """Exercise accepted IDs at the Service/worker boundary, including cold native KV."""
++import base64
+ from pathlib import Path
+ import tempfile
+ import threading
+ import unittest
+ 
+ from serve.frontend import ChatTemplate, Event, ToolCall
+-from serve.generated_history import Directory, extend
++from serve.generated_history import Directory, extend, find_marker_media, match_prefix_media, media_fingerprint
+ from serve.server import ByteTokenizer, MockEngine, Service
+ 
+ 
+@@ -175,3 +176,150 @@ class GeneratedHistoryTests(unittest.TestCase):
+             writer.join()
+         self.assertIsNone(directory.entries[key])
+         self.assertFalse(directory.begin(b"D", [self.echo]).candidates)
++
++
++class MultimodalTokens(Tokens):
++    SPECIALS = Tokens.SPECIALS + ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
++
++
++class FakeVision:
++    def __init__(self, directory, token_counts):
++        self.dir = Path(directory)
++        self.token_counts = token_counts
++
++    def all_cached(self, images):
++        return True
++
++    def encode_all(self, images, cancel=None):
++        out = []
++        for i, src in enumerate(images):
++            emb = self.dir / f"emb-{i}.bin"
++            emb.write_bytes(b"\x00" * 16)
++            out.append((str(emb), self.token_counts[src]))
++        return out
++
++
++class MultimodalGeneratedHistoryTests(unittest.TestCase):
++    def setUp(self):
++        path = tempfile.TemporaryDirectory()
++        self.addCleanup(path.cleanup)
++        self.dir = Path(path.name)
++        template = self.dir / "mm.jinja"
++        template.write_text(
++            "{% for m in messages %}<|im_start|>{{m.role}}\n"
++            "{% if m.content is string %}{{m.content}}{% else %}"
++            "{% for p in m.content %}{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
++            "{% elif p.type == 'text' %}{{p.text}}{% endif %}{% endfor %}{% endif %}"
++            "<|im_end|>{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
++            encoding="utf-8",
++        )
++        self.img_a = "data:image/png;base64," + base64.b64encode(b"FAKEPNG-A-001").decode("ascii")
++        self.img_b = "data:image/png;base64," + base64.b64encode(b"FAKEPNG-B-002").decode("ascii")
++        self.tok = MultimodalTokens()
++        self.worker = Worker(self.tok, "x", max_context=8192)
++        self.worker.info = {"kvmem": 1}
++        self.worker.last = None
++        self.worker.script = [97, 98] * 4 + [257]
++        self.service = Service(self.worker, self.tok, ChatTemplate(template))
++        self.service.vision = FakeVision(self.dir, {self.img_a: 4, self.img_b: 6})
++        self.service.image_marks = ("<|image_pad|>", "<|vision_start|>", None)
++        self.echo = {"role": "assistant", "content": "ab" * 4}
++
++    def prepare(self, messages, req=None):
++        return self.service.prepare(messages, None, {"enable_thinking": False}, 32, req=req)[0]
++
++    def generate(self, ids):
++        return dict((kind, value) for kind, value in self.service.run(
++            ids, False, None, 32, {}, threading.Event()) if kind == "done")["done"]
++
++    def test_text_history_followed_by_media_and_multi_turn_media(self):
++        # Turn 1: pure text history (matches req#92 -> req#93 pattern).
++        turn1_msgs = [{"role": "user", "content": "first"}]
++        turn1 = self.prepare(turn1_msgs)
++        self.generate(turn1)
++
++        # Turn 2: appends image A after seam; must reuse all Turn 1 + generated tokens.
++        turn2_msgs = turn1_msgs + [
++            self.echo,
++            {"role": "user", "content": [{"type": "image", "source": self.img_a}, {"type": "text", "text": "describe A"}]},
++        ]
++        turn2 = self.prepare(turn2_msgs)
++        expected_reused_2 = len(turn1) + 8
++        self.assertEqual(turn2.generated_history.reused, expected_reused_2)
++        self.assertEqual(turn2[:expected_reused_2], list(turn1) + [97, 98] * 4)
++        self.assertEqual(self.tok.decode(turn2[slice(*turn2.kvmem_query)]), "describe A")
++        pad_id = self.tok.encode("<|image_pad|>", parse_special=True)[0]
++        self.assertEqual(turn2.count(pad_id), 4)
++        done2 = self.generate(turn2)
++        self.assertEqual(done2["timings"]["cache_reuse"]["generated_history_tokens"], expected_reused_2)
++
++        # Turn 3: pure-text follow-up after multimodal Turn 2; must reuse expanded Turn 2 + generated tokens.
++        turn3_msgs = turn2_msgs + [self.echo, {"role": "user", "content": "follow up"}]
++        turn3 = self.prepare(turn3_msgs)
++        expected_reused_3 = len(turn2) + 8
++        self.assertEqual(turn3.generated_history.reused, expected_reused_3)
++        self.assertEqual(turn3[:expected_reused_3], list(turn2) + [97, 98] * 4)
++        self.assertEqual(self.tok.decode(turn3[slice(*turn3.kvmem_query)]), "follow up")
++        self.generate(turn3)
++
++        # Turn 4: adds second image B after Turn 3; must reuse Turn 3 + generated tokens and expand both images.
++        turn4_msgs = turn3_msgs + [
++            self.echo,
++            {"role": "user", "content": [{"type": "image", "source": self.img_b}, {"type": "text", "text": "compare"}]},
++        ]
++        turn4 = self.prepare(turn4_msgs)
++        expected_reused_4 = len(turn3) + 8
++        self.assertEqual(turn4.generated_history.reused, expected_reused_4)
++        self.assertEqual(turn4[:expected_reused_4], list(turn3) + [97, 98] * 4)
++        self.assertEqual(turn4.count(pad_id), 10)
++        self.assertEqual(self.tok.decode(turn4[slice(*turn4.kvmem_query)]), "compare")
++
++        # Swapping image A for image B in prefix must reject Turn 2/3 reuse (falls back only to Turn 1 pure-text ancestor!).
++        swapped_msgs = turn1_msgs + [
++            self.echo,
++            {"role": "user", "content": [{"type": "image", "source": self.img_b}, {"type": "text", "text": "describe A"}]},
++            self.echo,
++            {"role": "user", "content": "follow up"},
++        ]
++        swapped = self.prepare(swapped_msgs)
++        self.assertEqual(swapped.generated_history.reused, expected_reused_2)
++
++    def test_file_image_mutation_rejects_and_post_expansion_overflow_falls_back(self):
++        img_file = self.dir / "sample.png"
++        img_file.write_bytes(b"FILE-IMAGE-V1")
++        src = str(img_file)
++        self.service.vision.token_counts[src] = 5
++
++        msgs1 = [{"role": "user", "content": [{"type": "image", "source": src}, {"type": "text", "text": "look"}]}]
++        p1 = self.prepare(msgs1)
++        self.generate(p1)
++
++        msgs2 = msgs1 + [self.echo, {"role": "user", "content": "again"}]
++        p2 = self.prepare(msgs2)
++        self.assertEqual(p2.generated_history.reused, len(p1) + 8)
++
++        # Mutate the bytes on disk at the same path -> SHA-256 identity changes -> must NOT reuse!
++        img_file.write_bytes(b"FILE-IMAGE-V2-CHANGED")
++        p2_mutated = self.prepare(msgs2)
++        self.assertEqual(p2_mutated.generated_history.reused, 0)
++
++        # Restore original bytes and tighten max_context so spliced+expanded overflows while canonical+expanded fits.
++        img_file.write_bytes(b"FILE-IMAGE-V1")
++        from serve.server import CTX_SLACK
++        self.service.fit_max_tokens = False
++        self.worker.max_context = len(p2) + 32 + CTX_SLACK - 1
++        p2_tight = self.prepare(msgs2)
++        self.assertEqual(p2_tight.generated_history.reused, 0)
++
++    def test_common_media_helpers_and_budget_accounting(self):
++        id_a = media_fingerprint("image", b"abc", "opts=1")
++        id_b = media_fingerprint("image", b"abd", "opts=1")
++        self.assertEqual(id_a, "5#image1#364#ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad6#opts=1")
++        self.assertNotEqual(id_a, id_b)
++        spans = find_marker_media("pre<M>mid<M>post", "<M>", [id_a, id_b])
++        self.assertEqual(spans, ((3, 6, id_a), (9, 12, id_b)))
++        self.assertIsNone(find_marker_media("pre<M>post", "<M>", [id_a, id_b]))
++        self.assertEqual(match_prefix_media(8, (spans[0],), spans), (True, 1))
++        self.assertEqual(match_prefix_media(5, (), spans), (False, 0))  # seam splits first marker
++        self.assertEqual(match_prefix_media(8, ((3, 6, id_b),), spans), (False, 0))  # identity mismatch
++        self.assertGreater(Directory.charge(b"k", (b"p", b"ids", spans)), Directory.charge(b"k", (b"p", b"ids", ())))

@@ -430,10 +430,45 @@ static json message_to_nlohmann(const common_chat_msg & msg) {
     return json::parse(msg.to_json_oaicompat().dump());
 }
 
-static std::string history_message(const common_chat_msg & msg) {
+static std::string history_message(const common_chat_msg & msg,
+        const std::vector<std::string> * media_identities = nullptr, size_t * next_media = nullptr,
+        std::string_view marker = {}) {
     // Responses echoes even a single output string as one typed text part.
     const bool single_text = msg.content_parts.size() == 1 && msg.content_parts.front().type == "text";
-    return json::parse(msg.to_json_oaicompat(single_text).dump()).dump() + "\n";
+    std::string out = json::parse(msg.to_json_oaicompat(single_text).dump()).dump();
+    if (media_identities && next_media && !marker.empty() && !media_identities->empty()) {
+        auto count_markers = [&](const std::string & s) -> size_t {
+            size_t count = 0;
+            for (size_t pos = s.find(marker); pos != std::string::npos; pos = s.find(marker, pos + marker.size())) {
+                ++count;
+            }
+            return count;
+        };
+        size_t n = msg.content_parts.empty() ? count_markers(msg.content) : 0;
+        for (const auto & part : msg.content_parts) n += count_markers(part.text);
+        if (n > 0) {
+            out += "|media:";
+            for (size_t i = 0; i < n && *next_media < media_identities->size(); ++i) {
+                kvmem::append_history_field(out, (*media_identities)[(*next_media)++]);
+            }
+        }
+    }
+    out += "\n";
+    return out;
+}
+
+static bool history_seam_part_limit(const common_chat_params & formatted, size_t seam, size_t & limit) {
+    size_t begin = 0;
+    for (const auto & part : formatted.prompt.parts) {
+        const size_t end = begin + part.text.size();
+        if (seam < end) {
+            if (part.is_input) return false;
+            limit = end - seam;
+            return true;
+        }
+        begin = end;
+    }
+    return false;
 }
 
 // End a splice only at a template-owned, indivisible end-of-turn token.
@@ -441,25 +476,18 @@ static bool history_suffix(const llama_vocab * vocab, const common_chat_params &
         const std::string & prompt, const std::string & prefix, std::vector<llama_token> & suffix) {
     const size_t seam = prefix.size();
     if (seam >= prompt.size() || prompt.compare(0, seam, prefix) != 0) return false;
-    size_t begin = 0;
-    for (const auto & part : formatted.prompt.parts) {
-        const size_t end = begin + part.text.size();
-        if (seam < end) {
-            if (part.is_input) return false;
-            suffix = llama_driver_tokenize(vocab, prompt.substr(seam), false);
-            if (suffix.empty() || !llama_vocab_is_eog(vocab, suffix.front())) return false;
-            size_t offset = seam;
-            for (const auto id : suffix) {
-                const auto piece = common_token_to_piece(vocab, id, true);
-                if (piece.empty() || prompt.compare(offset, piece.size(), piece) != 0) return false;
-                if (offset == seam && piece.size() > end - seam) return false;
-                offset += piece.size();
-            }
-            return offset == prompt.size();
-        }
-        begin = end;
+    size_t part_limit = 0;
+    if (!history_seam_part_limit(formatted, seam, part_limit)) return false;
+    suffix = llama_driver_tokenize(vocab, prompt.substr(seam), false);
+    if (suffix.empty() || !llama_vocab_is_eog(vocab, suffix.front())) return false;
+    size_t offset = seam;
+    for (const auto id : suffix) {
+        const auto piece = common_token_to_piece(vocab, id, true);
+        if (piece.empty() || prompt.compare(offset, piece.size(), piece) != 0) return false;
+        if (offset == seam && piece.size() > part_limit) return false;
+        offset += piece.size();
     }
-    return false;
+    return offset == prompt.size();
 }
 
 // OpenAI Responses "output" items for one assistant message. Kept as a free
@@ -2076,8 +2104,23 @@ int main(int argc, char ** argv) {
         std::string history_key;
         size_t history_rows = 0;
         std::shared_ptr<kvmem_prompt> parsed_prompt;
+        std::vector<kvmem::GeneratedHistory::MediaSpan> incoming_media;
         try {
-            if (st.kparams.enabled && media_files.empty() &&
+            const std::string marker = media_files.empty() ? std::string() : std::string(kvmem_vision_media_marker());
+            std::vector<std::string> media_identities;
+            if (!media_files.empty()) {
+                const std::string media_opts = "min=" + std::to_string(image_min_tokens) +
+                        ";max=" + std::to_string(image_max_tokens) +
+                        ";fps=" + std::to_string(video_fps);
+                media_identities.reserve(media_files.size());
+                for (const auto & file : media_files) {
+                    media_identities.push_back(kvmem::media_fingerprint("media", file.data(), file.size(), media_opts));
+                }
+            }
+            bool media_ok = media_files.empty() ||
+                    (st.vision != nullptr && !marker.empty() &&
+                     kvmem::GeneratedHistory::find_marker_media(prompt, marker, media_identities, incoming_media));
+            if (st.kparams.enabled && media_ok &&
                     (cr.msgs.back().role == "user" || cr.msgs.back().role == "tool")) {
                 size_t domain = 0;
                 if (!options.api_keys.empty()) {
@@ -2089,21 +2132,53 @@ int main(int argc, char ** argv) {
                 history_key = std::to_string(domain) + "\n";
                 std::vector<size_t> assistant_ends;
                 const bool allow_lookup = !body.value("cache_reset", false) && cr.query_begin < 0 && cr.query_end < 0;
+                size_t next_media = 0;
                 for (const auto & msg : cr.msgs) {
-                    history_key += history_message(msg);
+                    history_key += history_message(msg, media_files.empty() ? nullptr : &media_identities,
+                            media_files.empty() ? nullptr : &next_media, marker);
                     if (allow_lookup && msg.role == "assistant") assistant_ends.push_back(history_key.size());
                 }
-                for (const auto & prefix : generated_history.candidates(history_key, assistant_ends)) {
-                    std::vector<llama_token> suffix;
-                    int limit = cr.max_tokens;
-                    std::string reason;
-                    if (history_suffix(st.vocab, formatted, prompt, prefix->text, suffix) &&
-                            kvmem_resolve_output_limit(generation_limit, prefix->ids.size() + suffix.size(), limit, reason)) {
-                        auto effective = prefix->ids;
-                        effective.insert(effective.end(), suffix.begin(), suffix.end());
-                        parsed_prompt = std::make_shared<kvmem_prompt>(effective);
-                        history_rows = prefix->ids.size();
-                        break;
+                if (!media_files.empty() && next_media != media_identities.size()) {
+                    history_key.clear();
+                    incoming_media.clear();
+                } else {
+                    for (const auto & prefix : generated_history.candidates(history_key, assistant_ends)) {
+                        if (!kvmem::GeneratedHistory::verify_prefix_bytes(
+                                *prefix, prompt, std::numeric_limits<size_t>::max())) continue;
+                        const auto match = kvmem::GeneratedHistory::match_prefix_media(
+                                prefix->text.size(), prefix->media, incoming_media);
+                        if (!match.ok) continue;
+                        int limit = cr.max_tokens;
+                        std::string reason;
+                        if (media_files.empty()) {
+                            std::vector<llama_token> suffix;
+                            if (history_suffix(st.vocab, formatted, prompt, prefix->text, suffix) &&
+                                    kvmem_resolve_output_limit(generation_limit, prefix->ids.size() + suffix.size(), limit, reason)) {
+                                auto effective = prefix->ids;
+                                effective.insert(effective.end(), suffix.begin(), suffix.end());
+                                parsed_prompt = std::make_shared<kvmem_prompt>(effective);
+                                history_rows = prefix->ids.size();
+                                break;
+                            }
+                        } else if (st.vision) {
+                            size_t part_limit = 0;
+                            if (!history_seam_part_limit(formatted, prefix->text.size(), part_limit)) continue;
+                            const std::vector<std::vector<uint8_t>> prefix_files(
+                                    media_files.begin(),
+                                    media_files.begin() + (ptrdiff_t) match.prefix_media_count);
+                            const std::vector<std::vector<uint8_t>> suffix_files(
+                                    media_files.begin() + (ptrdiff_t) match.prefix_media_count,
+                                    media_files.end());
+                            auto spliced = st.vision->splice_generated_prefix(
+                                    st.vocab, *prefix, prefix_files, prompt.substr(prefix->text.size()),
+                                    suffix_files, part_limit);
+                            if (spliced &&
+                                    kvmem_resolve_output_limit(generation_limit, spliced->tokens.size(), limit, reason)) {
+                                parsed_prompt = std::move(spliced);
+                                history_rows = prefix->ids.size();
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2116,7 +2191,8 @@ int main(int argc, char ** argv) {
             return;
         }
         auto toks = parsed_prompt->tokens;
-        auto publish_history = [&generated_history, history_key = std::move(history_key), parsed_prompt,
+        auto publish_history = [&generated_history, history_key = std::move(history_key),
+                incoming_media = std::move(incoming_media), parsed_prompt,
                 vocab = st.vocab](const common_chat_msg & assistant, const std::string & rendered_prompt,
                 const std::string & content, const std::vector<llama_token> & gen) {
             if (history_key.empty() || gen.empty() || assistant.empty()) return;
@@ -2134,7 +2210,19 @@ int main(int argc, char ** argv) {
                 generated_history.mark_ambiguous(std::move(key));
                 return;
             }
-            kvmem::GeneratedHistory::Prefix prefix{rendered_prompt + content, parsed_prompt->tokens};
+            kvmem::GeneratedHistory::Prefix prefix{rendered_prompt + content, parsed_prompt->tokens, {}};
+            if (!incoming_media.empty()) {
+                const auto ranges = parsed_prompt->media_ranges();
+                if (ranges.size() != incoming_media.size()) {
+                    generated_history.mark_ambiguous(std::move(key));
+                    return;
+                }
+                prefix.media = incoming_media;
+                for (size_t i = 0; i < ranges.size(); ++i) {
+                    prefix.media[i].token_begin = ranges[i].first;
+                    prefix.media[i].token_end = ranges[i].second;
+                }
+            }
             prefix.ids.insert(prefix.ids.end(), gen.begin(), gen.end());
             generated_history.publish(std::move(key), std::move(prefix));
         };
