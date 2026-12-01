@@ -234,6 +234,21 @@
   height: 100%;
   border-radius: inherit;
   background: var(--s-accent);
+  transition: width 0.25s ease;
+}
+#app .s-bar[data-phase="prefill"],
+#app .s-bar-info {
+  background: var(--s-info);
+}
+#app .s-prefill-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #app .s-bar {
+    transition: none;
+  }
 }
 #app .s-metrics {
   display: grid;
