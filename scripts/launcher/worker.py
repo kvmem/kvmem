@@ -101,6 +101,12 @@ def supports_inkling_fp8(capabilities):
     return isinstance(formats, list) and 'fp8' in formats
 
 
+def supports_inkling_q8(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('inkling2_loop') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'q8_0' in formats
+
+
 def supports_vision_overlay(capabilities):
     # The KVMem Vision overlay patch advertises this mode in the layerwise
     # profile and enables it on the legacy path as well.

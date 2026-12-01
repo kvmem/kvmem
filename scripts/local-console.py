@@ -63,7 +63,8 @@ from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
 from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
-from launcher.worker import require_launch_features, strategy_profile, supports_inkling_fp8, supports_vision_overlay
+from launcher.worker import (require_launch_features, strategy_profile,
+    supports_inkling_fp8, supports_inkling_q8, supports_vision_overlay)
 
 
 def private_log(path, *, truncate=False):
@@ -1038,7 +1039,7 @@ class Controller:
             if not isinstance(report, dict) or report.get('schema_version') != 1 or type(report.get('can_start')) is not bool:
                 return unchecked('Unsupported inspector response')
             model = report.get('model', {})
-            if model.get('architecture') == 'inkling2_loop' and 'fp8' in model.get('kv_types', []):
+            if model.get('architecture') == 'inkling2_loop' and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
                 try:
                     worker = self.worker_capabilities(parameters['Worker'], 'polystrata')
                 except (OSError, ValueError):
@@ -1070,13 +1071,21 @@ class Controller:
                         'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
                         'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
                     })
-                if not supports_inkling_fp8(worker):
+                if 'fp8' in model.get('kv_types', []) and not supports_inkling_fp8(worker):
                     model['kv_types'].remove('fp8')
                     if parameters.get('KvType') == 'fp8':
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
                             'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
                             'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                        })
+                if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
+                    model['kv_types'].remove('q8_0')
+                    if parameters.get('KvType') == 'q8_0':
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'inkling_q8_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序不支持 Inkling Q8_0 KV', 'en': 'Worker does not support Inkling Q8_0 KV',
                         })
             return report
         except (OSError, subprocess.TimeoutExpired, ValueError):

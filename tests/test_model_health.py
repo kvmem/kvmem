@@ -91,12 +91,12 @@ class HealthTests(unittest.TestCase):
         ready = self.inspect(model, 'polystrata', KvType='f16', RetainedSessions=1)
         self.assertTrue(ready['can_start'])
         self.assertNotIn('poly_arch', {check['code'] for check in ready['checks']})
-        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8'])
-        for kv_type in ('f16', 'fp8'):
+        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0'])
+        for kv_type in ('f16', 'fp8', 'q8_0'):
             for concurrency, retained in ((1, 2), (2, 1), (2, 2)):
                 self.assertTrue(self.inspect(model, 'polystrata', KvType=kv_type, Concurrency=concurrency,
                                              RetainedSessions=retained)['can_start'])
-        rejected = self.inspect(model, 'polystrata', KvType='q8_0', RetainedSessions=2, Vision=True,
+        rejected = self.inspect(model, 'polystrata', KvType='int8', RetainedSessions=2, Vision=True,
                                 SpeculativeMode='mtp')
         self.assertFalse(rejected['can_start'])
         self.assertEqual({check['code'] for check in rejected['checks'] if check['status'] == 'error'},
@@ -107,7 +107,7 @@ class HealthTests(unittest.TestCase):
         draft = self.root / 'draft.gguf'
         gguf(model, meta={'general.architecture': 'inkling2_loop'})
         gguf(draft, meta={'general.architecture': 'dflash'}, tensor='markov_w1.weight')
-        for kv_type in ('f16', 'fp8'):
+        for kv_type in ('f16', 'fp8', 'q8_0'):
             result = self.inspect(model, 'polystrata', SpeculativeMode='mtp', DraftTokens=3,
                                   DraftModel=str(draft), KvType=kv_type)
             self.assertTrue(result['can_start'])
@@ -148,6 +148,26 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(result['can_start'], supported, result)
             self.assertEqual('inkling_multi_session_worker' in {check['code'] for check in result['checks']},
                              not supported)
+
+    def test_inkling_q8_requires_a_compatible_worker(self):
+        console, controller = self.polystrata_console()
+        model = self.root / 'inkling.gguf'
+        gguf(model, meta={'general.architecture': 'inkling2_loop'})
+        worker = self.root / 'worker.exe'
+        worker.write_bytes(b'fixture')
+        parameters = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                      'Concurrency': 1, 'RetainedSessions': 1, 'KvType': 'q8_0'}
+        data = {'schema_version': 1, 'parameters': parameters}
+        for supported in (False, True):
+            report = self.inspect(model, 'polystrata', KvType='q8_0')
+            caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'q8_0'] if supported else ['f16']}}
+            with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(report))), patch.object(
+                    controller, 'worker_capabilities', return_value=caps):
+                result = controller.inspect_model(data)
+            self.assertEqual(result['can_start'], supported, result)
+            self.assertEqual('inkling_q8_worker' in {check['code'] for check in result['checks']}, not supported)
+            self.assertEqual('q8_0' in result['model']['kv_types'], supported)
 
     def test_inkling_dspark_batch_requires_a_compatible_worker(self):
         console, controller = self.polystrata_console()

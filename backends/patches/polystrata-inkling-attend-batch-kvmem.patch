@@ -1,0 +1,330 @@
+diff --git a/engine/include/strata/poly/kernels.hpp b/engine/include/strata/poly/kernels.hpp
+index 88177fed2733102b13006586bc101166aba36cd3..f241a0978677ad6eff17c991f525006628415407 100644
+--- a/engine/include/strata/poly/kernels.hpp
++++ b/engine/include/strata/poly/kernels.hpp
+@@ -500,6 +500,9 @@ struct AttnBias {
+     const float* sink = nullptr;
+     const float* table = nullptr;
+     int n_rel = 0, extent = 0;
++    // KVMem full attention: compact page table mapping each physical page to its logical start token.
++    const int64_t* page_starts = nullptr;
++    int page_tokens = 0;
+ };
+ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
+                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index 8bc3cb001316998dab14289298979425005fdb61..3f1f53b9093b102e4d333b654a07ba96e38bfb65 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -3314,7 +3314,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
+     } else if (n >= kStageRows && ink_attend_batch(a, st_)) {
+         // a prompt batch on the tensor cores with no score written out: attend_batch()'s path below wrote 1.6e11
+         // scores of a 30,954-token read and read them back, 8.9 of its 16.8 s of attention on the RTX 4070 Laptop
+-    } else if (n >= kStageRows && !a.page_starts) {
++    } else if (n >= kStageRows) {
+         // a prompt batch: the engine's products on the tensor cores, which round the queries and the softmax's
+         // weights to halves; the sink's own term of the softmax has score 0 (zeros_)
+         if (kv8_ || kvq4_) throw std::logic_error("Inkling 2: FP8 and Q4_0 caches need ink_attend_batch()");
+@@ -3324,6 +3324,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
+         bias.table = fp(B.rel_bias);
+         bias.n_rel = n_rel_;
+         bias.extent = B.extent;
++        bias.page_starts = a.page_starts;
++        bias.page_tokens = a.page_tokens;
+         ck(cudaMemsetAsync(zeros_, 0, (size_t) n_head_ * sizeof(float), cs(st_)), "attention");
+         // a Q8_0 cache: a row's codes, then its scales (Kvq8::ss), the products reading rows dequantized into kvw_
+         const size_t row = kv_row(), codes = (size_t) n_kv_ * head_dim_;
+@@ -3332,7 +3334,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
+                          : Kvq8{};
+         };
+         uint16_t* kw = kvq8_ ? (uint16_t*) kvw_ : nullptr;
+-        attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, pos_, n, score_, score_n_, awork_,
++        attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, a.pos, n, score_, score_n_, awork_,
+                      att_, head_dim_, n_head_, n_kv_, a.scale, st_, a.window, a.ring, false, q8(S.keys), q8(S.vals),
+                      kw, kw ? kw + kvw_halves_ : nullptr, kvw_halves_, zeros_, nullptr, &bias);
+         ink_mul_sigmoid(att_, gate_, (size_t) n * hq, st_);
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index 4799c4d24bf7c1b81336a5c83d7ba08450cf3be0..15d16672aa0a5e8c1cdeb781de940e36a2337bb0 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -2306,14 +2306,36 @@ __global__ void attn_softmax_block_kernel(float* __restrict__ score, half* __res
+         __syncthreads();
+         const float sink = b.sink[size_t(tok) * n_head + head];
+         const long long p = pos + tok;
+-        for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
+-            const long long dist = p - (row0 + j);
+-            float add = 0.0f;
+-            if (dist >= 0 && dist < b.extent) {
+-                const float* col = b.table + size_t(dist) * b.n_rel;
+-                for (int i = 0; i < b.n_rel; ++i) add += col[i] * rs[i];
++        if (b.page_starts) {
++            const unsigned pt = unsigned(b.page_tokens);
++            const bool pow2 = pt > 0u && (pt & (pt - 1u)) == 0u;
++            const int shift = pow2 ? (__ffs(int(pt)) - 1) : 0;
++            const unsigned long long mask = pow2 ? (unsigned long long)(pt - 1u) : 0ull;
++            const unsigned long long up = (unsigned long long) p;
++            const long long lp = pow2 ? (b.page_starts[up >> shift] + (long long) (up & mask))
++                                      : (b.page_starts[up / pt] + (long long) (up % pt));
++            for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
++                const unsigned long long uk = (unsigned long long) (row0 + j);
++                const long long lk = pow2 ? (b.page_starts[uk >> shift] + (long long) (uk & mask))
++                                          : (b.page_starts[uk / pt] + (long long) (uk % pt));
++                const long long dist = lp - lk;
++                float add = 0.0f;
++                if (dist >= 0 && dist < b.extent) {
++                    const float* col = b.table + size_t(dist) * b.n_rel;
++                    for (int i = 0; i < b.n_rel; ++i) add += col[i] * rs[i];
++                }
++                row[j] += add - sink;
++            }
++        } else {
++            for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
++                const long long dist = p - (row0 + j);
++                float add = 0.0f;
++                if (dist >= 0 && dist < b.extent) {
++                    const float* col = b.table + size_t(dist) * b.n_rel;
++                    for (int i = 0; i < b.n_rel; ++i) add += col[i] * rs[i];
++                }
++                row[j] += add - sink;
+             }
+-            row[j] += add - sink;
+         }
+     }
+     float mx = -INFINITY;
+@@ -5228,6 +5250,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
+     const int per = n_head / kv_heads, width = kv_heads * dim;
+     if (bias && (bias->n_rel < 1 || bias->n_rel > 64 || !bias->r || !bias->sink || !bias->table))
+         throw std::invalid_argument("attend_batch: a bias has 1 to 64 values a head, a sink a head and a table");
++    if (bias && bias->page_starts && bias->page_tokens <= 0)
++        throw std::invalid_argument("attend_batch: page_starts needs a positive page_tokens");
+     // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (a q8 cache is load-restricted
+     // to qwen35moe's head_dim 128, so it never reaches here); guard explicitly so it is provably not taken for q8.
+     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && !sinks && !ml_out && kq8.codes == nullptr &&
+diff --git a/engine/tools/poly_kvmem_kernel_test.cpp b/engine/tools/poly_kvmem_kernel_test.cpp
+index 6cc44c2efde9240618352221535df925b40398e8..c114c655fd9b72fd9235e5bb9dd1be002e2e99dc 100644
+--- a/engine/tools/poly_kvmem_kernel_test.cpp
++++ b/engine/tools/poly_kvmem_kernel_test.cpp
+@@ -1,4 +1,5 @@
+ #include "strata/poly/kernels.hpp"
++#include <cublas_v2.h>
+ #include <cuda_runtime.h>
+ #include <cuda_fp16.h>
+ #include "../src/poly/inkling2_kernels.hpp"
+@@ -13,6 +14,7 @@
+ namespace {
+ void check(cudaError_t code) { if (code != cudaSuccess) throw std::runtime_error(cudaGetErrorString(code)); }
+ template<class T> T* allocate(size_t n) { T* p = nullptr; check(cudaMalloc(&p, n * sizeof(T))); return p; }
++uint16_t half_bits(__half h) { uint16_t u = 0; std::memcpy(&u, &h, sizeof(u)); return u; }
+ void close(float a, float b, float tolerance, const char* label) {
+     if (!std::isfinite(a) || !std::isfinite(b) || std::abs(a-b) > tolerance * std::max(1.f, std::abs(b)))
+         throw std::runtime_error(label);
+@@ -132,6 +134,190 @@ void feedback_graph_test(int block_tokens,int dim=256,int heads=4) {
+     cudaFree(q);cudaFree(k);cudaFree(config);cudaFree(samples);cudaFree(mass);cudaFree(scratch);
+ }
+ 
++void attend_batch_page_starts_test() {
++    cublasHandle_t blas = nullptr;
++    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS)
++        throw std::runtime_error("cublasCreate failed for attend_batch_page_starts_test");
++    try {
++        constexpr int dim = 128, kvheads = 2, heads = 8, rel_dim = 16, extent = 192, pages = 4, rows = 36;
++        const int per = heads / kvheads;
++        const float scale = 1.f / std::sqrt(float(dim));
++        // Non-linear post-eviction logical page starts: physical distance to page 0/1 is < extent,
++        // while logical distance is >= 384 >= extent (must receive 0 bias); page 2 is logically shifted.
++        const int64_t logical_pages[pages] = {0, 128, 384, 512};
++        const size_t q8_row_bytes = strata::poly::ink_kvq8_row(kvheads, dim);
++        const size_t q8_codes_bytes = size_t(kvheads) * dim;
++
++        for (int page_tokens : {32, 24}) {  // power-of-2 shift/mask path and general division path
++            const int total = pages * page_tokens;
++            const int64_t pos = total - rows;  // spans page 2 -> page 3 boundary
++            std::vector<float> q_host(size_t(rows) * heads * dim), rel_host(size_t(rows) * heads * rel_dim);
++            std::vector<float> sink_host(size_t(rows) * heads), table_host(size_t(extent) * rel_dim);
++            std::vector<float> k_f32(size_t(total) * kvheads * dim), v_f32(size_t(total) * kvheads * dim);
++            for (size_t i = 0; i < q_host.size(); ++i) q_host[i] = float(int(i % 29) - 14) / 18.f;
++            for (size_t i = 0; i < rel_host.size(); ++i) rel_host[i] = float(int(i % 17) - 8) / 16.f;
++            for (size_t i = 0; i < sink_host.size(); ++i) sink_host[i] = float(int(i % 11) - 5) / 8.f;
++            for (size_t i = 0; i < table_host.size(); ++i) table_host[i] = float(int(i % 23) - 11) / 20.f;
++            for (size_t i = 0; i < k_f32.size(); ++i) k_f32[i] = float(int(i % 37) - 18) / 22.f;
++            for (size_t i = 0; i < v_f32.size(); ++i) v_f32[i] = float(int(i % 31) - 15) / 19.f;
++
++            // FP16 caches
++            std::vector<uint16_t> k_f16(k_f32.size()), v_f16(v_f32.size());
++            std::vector<float> k_f16_ref(k_f32.size()), v_f16_ref(v_f32.size());
++            for (size_t i = 0; i < k_f32.size(); ++i) {
++                const __half hk = __float2half(k_f32[i]), hv = __float2half(v_f32[i]);
++                k_f16[i] = half_bits(hk);
++                v_f16[i] = half_bits(hv);
++                k_f16_ref[i] = __half2float(hk);
++                v_f16_ref[i] = __half2float(hv);
++            }
++
++            // Inkling Q8_0 strided row caches (contiguous int8 codes + per-32 half scales)
++            std::vector<uint8_t> k_q8(size_t(total) * q8_row_bytes, 0), v_q8(size_t(total) * q8_row_bytes, 0);
++            std::vector<float> k_q8_ref(k_f32.size()), v_q8_ref(v_f32.size());
++            auto fill_q8 = [&](std::vector<uint8_t>& buf, std::vector<float>& ref, int salt) {
++                for (int r = 0; r < total; ++r) {
++                    uint8_t* dst = buf.data() + size_t(r) * q8_row_bytes;
++                    auto* codes = reinterpret_cast<int8_t*>(dst);
++                    auto* scales = reinterpret_cast<uint16_t*>(dst + q8_codes_bytes);
++                    for (int blk = 0; blk < kvheads * dim / 32; ++blk) {
++                        const float sc = 0.015f + 0.004f * float((r * 7 + blk * 3 + salt) % 11);
++                        const __half hsc = __float2half(sc);
++                        const float asc = __half2float(hsc);
++                        scales[blk] = half_bits(hsc);
++                        for (int j = 0; j < 32; ++j) {
++                            const int idx = blk * 32 + j;
++                            const int8_t c = int8_t(((r * 13 + idx * 5 + salt * 17) % 181) - 90);
++                            codes[idx] = c;
++                            ref[size_t(r) * kvheads * dim + idx] = __half2float(__float2half(float(c) * asc));
++                        }
++                    }
++                }
++            };
++            fill_q8(k_q8, k_q8_ref, 1);
++            fill_q8(v_q8, v_q8_ref, 5);
++
++            auto* dq = allocate<float>(q_host.size());
++            auto* dr = allocate<float>(rel_host.size());
++            auto* dsink = allocate<float>(sink_host.size());
++            auto* dtable = allocate<float>(table_host.size());
++            auto* dp = allocate<int64_t>(pages);
++            auto* dzeros = allocate<float>(heads);
++            auto* dk16 = allocate<uint16_t>(k_f16.size());
++            auto* dv16 = allocate<uint16_t>(v_f16.size());
++            auto* dkq8 = allocate<uint8_t>(k_q8.size());
++            auto* dvq8 = allocate<uint8_t>(v_q8.size());
++            // Size score_floats so cells / (rows * heads) = 48, forcing multiple k0 softmax blocks.
++            const size_t score_floats = size_t(rows) * heads * 48 * 3 / 2;
++            const size_t work_floats = size_t(rows) * heads * dim * 2 + size_t(rows) * heads * 4;
++            const size_t kvw_halves = size_t(32) * kvheads * dim;  // forces q8 dequant workspace splitting
++            auto* dscore = allocate<float>(score_floats);
++            auto* dwork = allocate<float>(work_floats);
++            auto* dout = allocate<float>(q_host.size());
++            auto* dkvw = allocate<uint16_t>(2 * kvw_halves);
++
++            check(cudaMemcpy(dq, q_host.data(), q_host.size() * sizeof(float), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dr, rel_host.data(), rel_host.size() * sizeof(float), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dsink, sink_host.data(), sink_host.size() * sizeof(float), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dtable, table_host.data(), table_host.size() * sizeof(float), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dp, logical_pages, sizeof(logical_pages), cudaMemcpyHostToDevice));
++            check(cudaMemset(dzeros, 0, size_t(heads) * sizeof(float)));
++            check(cudaMemcpy(dk16, k_f16.data(), k_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dv16, v_f16.data(), v_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dkq8, k_q8.data(), k_q8.size(), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dvq8, v_q8.data(), v_q8.size(), cudaMemcpyHostToDevice));
++
++            // Negative guard: page_starts set with page_tokens <= 0 must throw std::invalid_argument.
++            if (page_tokens == 32) {
++                strata::poly::AttnBias bad{dr, dsink, dtable, rel_dim, extent, dp, 0};
++                bool threw = false;
++                try {
++                    strata::poly::attend_batch(blas, dq, dk16, dv16, pos, rows, dscore, score_floats, dwork, dout,
++                                               dim, heads, kvheads, scale, nullptr, 0, 0, false, {}, {}, nullptr,
++                                               nullptr, 0, dzeros, nullptr, &bad);
++                } catch (const std::invalid_argument&) {
++                    threw = true;
++                }
++                if (!threw) throw std::runtime_error("attend_batch failed to reject page_starts with page_tokens <= 0");
++            }
++
++            strata::poly::AttnBias bias{dr, dsink, dtable, rel_dim, extent, dp, page_tokens};
++            for (bool use_q8 : {false, true}) {
++                strata::poly::Kvq8 kq{}, vq{};
++                if (use_q8) {
++                    kq = {reinterpret_cast<const int8_t*>(dkq8),
++                          reinterpret_cast<const uint16_t*>(dkq8 + q8_codes_bytes), q8_row_bytes, q8_row_bytes / 2};
++                    vq = {reinterpret_cast<const int8_t*>(dvq8),
++                          reinterpret_cast<const uint16_t*>(dvq8 + q8_codes_bytes), q8_row_bytes, q8_row_bytes / 2};
++                }
++                check(cudaMemset(dout, 0, q_host.size() * sizeof(float)));
++                strata::poly::attend_batch(blas, dq, use_q8 ? nullptr : dk16, use_q8 ? nullptr : dv16, pos, rows,
++                                           dscore, score_floats, dwork, dout, dim, heads, kvheads, scale, nullptr,
++                                           0, 0, false, kq, vq, use_q8 ? dkvw : nullptr,
++                                           use_q8 ? dkvw + kvw_halves : nullptr, use_q8 ? kvw_halves : 0,
++                                           dzeros, nullptr, &bias);
++                check(cudaDeviceSynchronize());
++                std::vector<float> got(q_host.size(), 0.f);
++                check(cudaMemcpy(got.data(), dout, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
++
++                const auto& kref = use_q8 ? k_q8_ref : k_f16_ref;
++                const auto& vref = use_q8 ? v_q8_ref : v_f16_ref;
++                for (int t = 0; t < rows; ++t) {
++                    const int64_t p = pos + t;
++                    const int64_t lp = logical_pages[p / page_tokens] + (p % page_tokens);
++                    const int end = int(p) + 1;
++                    for (int h = 0; h < heads; ++h) {
++                        const int kv = h / per;
++                        const float sink = sink_host[size_t(t) * heads + h];
++                        std::vector<double> sc(end, 0.0);
++                        double mx = -1e300;
++                        for (int k = 0; k < end; ++k) {
++                            double dot = 0.0;
++                            for (int d = 0; d < dim; ++d) {
++                                const double qh = double(__half2float(__float2half(q_host[(size_t(t) * heads + h) * dim + d])));
++                                dot += qh * double(kref[(size_t(k) * kvheads + kv) * dim + d]);
++                            }
++                            const int64_t lk = logical_pages[k / page_tokens] + (k % page_tokens);
++                            const int64_t dist = lp - lk;
++                            double add = 0.0;
++                            if (dist >= 0 && dist < extent) {
++                                for (int i = 0; i < rel_dim; ++i)
++                                    add += double(table_host[size_t(dist) * rel_dim + i]) *
++                                           double(rel_host[(size_t(t) * heads + h) * rel_dim + i]);
++                            }
++                            sc[k] = dot * double(scale) + add - double(sink);
++                            mx = std::max(mx, sc[k]);
++                        }
++                        std::vector<double> w(end, 0.0);
++                        double sum = std::exp(0.0 - mx);  // zeros_ sink contribution
++                        for (int k = 0; k < end; ++k) {
++                            w[k] = double(__half2float(__float2half(float(std::exp(sc[k] - mx)))));
++                            sum += w[k];
++                        }
++                        for (int d = 0; d < dim; ++d) {
++                            double acc = 0.0;
++                            for (int k = 0; k < end; ++k)
++                                acc += w[k] * double(vref[(size_t(k) * kvheads + kv) * dim + d]);
++                            const float expected = float(acc / sum);
++                            close(got[(size_t(t) * heads + h) * dim + d], expected, 3e-3f,
++                                  use_q8 ? "attend_batch Q8_0 page_starts mismatch"
++                                         : "attend_batch FP16 page_starts mismatch");
++                        }
++                    }
++                }
++            }
++
++            cudaFree(dq); cudaFree(dr); cudaFree(dsink); cudaFree(dtable); cudaFree(dp); cudaFree(dzeros);
++            cudaFree(dk16); cudaFree(dv16); cudaFree(dkq8); cudaFree(dvq8);
++            cudaFree(dscore); cudaFree(dwork); cudaFree(dout); cudaFree(dkvw);
++        }
++    } catch (...) {
++        cublasDestroy(blas);
++        throw;
++    }
++    cublasDestroy(blas);
++}
++
+ int main(int argc,char** argv) {
+     try {
+         const bool benchmark=argc==1;
+@@ -267,7 +453,7 @@ int main(int argc,char** argv) {
+                     const float sc = 0.02f + 0.005f * float((r * 7 + blk) % 11);
+                     const __half hsc = __float2half(sc);
+                     const float asc = __half2float(hsc);
+-                    scales[blk] = __half_as_ushort(hsc);
++                    scales[blk] = half_bits(hsc);
+                     for (int j = 0; j < 32; ++j) {
+                         const int idx = blk * 32 + j;
+                         const int8_t c = int8_t(((r * 13 + idx * 5) % 181) - 90);
+@@ -339,7 +525,8 @@ int main(int argc,char** argv) {
+             cudaFree(dq); cudaFree(dr); cudaFree(db); cudaFree(dk);
+             cudaFree(dp); cudaFree(dcfg); cudaFree(dsamp); cudaFree(dmass); cudaFree(dscratch);
+         }
+-        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 causal page-mass reference, Inkling Q8_0 page-mass reference, packed MeanK layout");
++        attend_batch_page_starts_test();
++        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, packed MeanK layout");
+         return 0;
+     } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+ }
