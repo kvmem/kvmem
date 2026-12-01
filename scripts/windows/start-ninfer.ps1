@@ -45,8 +45,8 @@ param(
     [ValidateRange(1, 16384)][int]$VisionTokens = 1024,
     [ValidateSet('off', 'auto')][string]$DeviceProfile = 'off',
     [ValidateRange(0, 2147483647)][int]$ThinkingBudget = 8192,
-    [ValidateRange(0, 2147483647)][int]$SinkTokens = 12288,
-    [ValidateRange(0, 2147483647)][int]$RecentTokens = 1024,
+    [ValidateRange(0, 2147483647)][int]$SinkTokens = 0,
+    [ValidateRange(0, 2147483647)][int]$RecentTokens = 0,
     [ValidateSet('legacy', 'layerwise')][string]$RecallStrategy = 'legacy',
     [ValidateSet('upstream-global', 'first-layer')][string]$LayerwiseMtpHistory,
     [ValidateRange(0, 2147483647)][int]$LayerwiseActivationRamMiB,
@@ -97,9 +97,9 @@ foreach ($entry in $PSBoundParameters.GetEnumerator()) { $forward[$entry.Key] = 
 foreach ($name in @('WorkerArgs', 'WorkerArgsFile', 'WorkerArgsTail')) { $null = $forward.Remove($name) }
 $forward['WorkerArgs'] = $resolvedArgs
 $forward['Backend'] = 'ninfer'
-foreach ($parameterName in @('Gpu', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'KvType', 'MtpDrafts', 'AdaptiveMtp', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions', 'Vision', 'VisionResidency', 'CpuVisionIdleSeconds', 'VisionTokens', 'DeviceProfile', 'ThinkingBudget', 'SinkTokens', 'RecentTokens')) {
+foreach ($parameterName in @('Gpu', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'KvType', 'MtpDrafts', 'AdaptiveMtp', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions', 'Vision', 'VisionResidency', 'CpuVisionIdleSeconds', 'VisionTokens', 'DeviceProfile', 'ThinkingBudget')) {
     if ($RecallStrategy -eq 'layerwise' -and !$PSBoundParameters.ContainsKey($parameterName) -and
-        $parameterName -in @('Budget','Reserve','HostMiB','SinkTokens','RecentTokens')) { continue }
+        $parameterName -in @('Budget','Reserve','HostMiB')) { continue }
     if (!$forward.ContainsKey($parameterName)) { $forward[$parameterName] = Get-Variable -Name $parameterName -ValueOnly }
 }
 $null = $forward.Remove('NoVision')

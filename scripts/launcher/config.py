@@ -11,7 +11,7 @@ SPECULATIVE_PROFILES = json.loads((ROOT / 'scripts/speculative-capabilities.json
 DEFAULTS = dict(Backend='ninfer', Model='', Worker='', Gpu='', Context=262144,
                 Budget=32768, Reserve=1024, HostMiB=16384, Prefill=128,
                 MaxTokens=1024, Port=18200, ListenHost='127.0.0.1',
-                SinkTokens=12288, RecentTokens=1024, CacheMinTokens=0)
+                CacheMinTokens=0)
 # Initial UI recipes; never merge engine-specific flags into saved configurations.
 ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
             'Budget': 47104,
@@ -21,8 +21,6 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
             'ReasoningEffort': 'xhigh',
             'PreserveThinking': True,
             'HostMiB': 12288,
-            'SinkTokens': 12288,
-            'RecentTokens': 1024,
             'Concurrency': 1,
             'QueryScorer': 'page-softmax',
             'ScoreAggregation': 'mean',
@@ -55,8 +53,6 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
               'ReasoningEffort': 'xhigh',
               'PreserveThinking': True,
               'HostMiB': 12288,
-              'SinkTokens': 12288,
-              'RecentTokens': 1024,
               'Concurrency': 1,
               'QueryScorer': 'page-softmax',
               'ScoreAggregation': 'mean',
@@ -84,8 +80,6 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'ReasoningEffort': 'xhigh',
                 'PreserveThinking': True,
                 'HostMiB': 12288,
-                'SinkTokens': 12288,
-                'RecentTokens': 1024,
                 'Concurrency': 1,
                 'QueryScorer': 'page-softmax',
                 'ScoreAggregation': 'mean',
@@ -110,14 +104,14 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                                '512']}}
 # Backward-compatible fallback for partial requests; the UI sends its full recipe.
 RADIANCE_LAUNCH_DEFAULTS = dict(Backend='radiance', Context=65536, Budget=4096, Reserve=1024,
-    HostMiB=8192, SinkTokens=128, RecentTokens=512, Concurrency=1, RetainedSessions=8,
+    HostMiB=8192, Concurrency=1, RetainedSessions=8,
     QueryScorer='page-softmax', ScoreAggregation='mean', GraphAlpha=.2, Lrfu=False,
     QueryMaxTokens=512, QueryReplayMaxTokens=2048, KvType='fp8', StateCacheType='f32', Prefill=256,
     SpeculativeMode='none', DraftTokens=0, DraftPolicy='fixed', Vision=False, MaxTokens=0,
     ThinkingMode='default', ThinkingBudget=0, VramReserveMiB=1024,
     VisionTokens=1024, VisionResidency='resident', EmbeddingPlacement='vram', CpuThreads=2, VisionCacheMiB=256,
     WeightPlacement='all_vram', WeightHostMiB=0)
-ENGINE_DEFAULTS['radiance'] = {'Backend': 'radiance', 'Context': 262144, 'Budget': 36864, 'Reserve': 4096, 'HostMiB': 12288, 'SinkTokens': 12288, 'RecentTokens': 1024, 'Concurrency': 1, 'RetainedSessions': 1, 'QueryScorer': 'page-softmax', 'ScoreAggregation': 'mean', 'GraphAlpha': 0.2, 'Lrfu': False, 'QueryMaxTokens': 512, 'QueryReplayMaxTokens': 2048, 'KvType': 'fp8', 'StateCacheType': 'f32', 'Prefill': 256, 'SpeculativeMode': 'dflash2', 'DraftTokens': 7, 'DraftPolicy': 'fixed', 'Vision': True, 'MaxTokens': 0, 'ThinkingMode': 'on', 'ThinkingBudget': 0, 'VramReserveMiB': 256, 'EmbeddingPlacement': 'ram', 'CpuThreads': 8, 'VisionResidency': 'cpu', 'VisionTokens': 256, 'VisionCacheMiB': 64, 'ReasoningEffort': 'xhigh', 'PreserveThinking': True, 'NgramDrafts': 0, 'NgramMinMatch': 12}
+ENGINE_DEFAULTS['radiance'] = {'Backend': 'radiance', 'Context': 262144, 'Budget': 36864, 'Reserve': 4096, 'HostMiB': 12288, 'Concurrency': 1, 'RetainedSessions': 1, 'QueryScorer': 'page-softmax', 'ScoreAggregation': 'mean', 'GraphAlpha': 0.2, 'Lrfu': False, 'QueryMaxTokens': 512, 'QueryReplayMaxTokens': 2048, 'KvType': 'fp8', 'StateCacheType': 'f32', 'Prefill': 256, 'SpeculativeMode': 'dflash2', 'DraftTokens': 7, 'DraftPolicy': 'fixed', 'Vision': True, 'MaxTokens': 0, 'ThinkingMode': 'on', 'ThinkingBudget': 0, 'VramReserveMiB': 256, 'EmbeddingPlacement': 'ram', 'CpuThreads': 8, 'VisionResidency': 'cpu', 'VisionTokens': 256, 'VisionCacheMiB': 64, 'ReasoningEffort': 'xhigh', 'PreserveThinking': True, 'NgramDrafts': 0, 'NgramMinMatch': 12}
 
 STRINGS = {'StateCacheType', 'EmbeddingPlacement', 'WeightPlacement', 'RadianceHome', 'RocmPath', 'Tokenizer','PolystrataSource','Python','VisionWorker','Mmproj','Lora','QueryScorer','Backend', 'Model', 'Worker', 'Gpu', 'ListenHost', 'KvType', 'KvTypeK', 'KvTypeV', 'DiskPath',
            'VisionResidency',

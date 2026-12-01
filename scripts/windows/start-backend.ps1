@@ -55,8 +55,8 @@ param(
     [ValidateRange(1, 16384)][int]$VisionTokens = 1024,
     [ValidateSet('off', 'auto')][string]$DeviceProfile = 'off',
     [ValidateRange(0, 2147483647)][int]$ThinkingBudget = 0,
-    [ValidateRange(0, 2147483647)][int]$SinkTokens = 12288,
-    [ValidateRange(0, 2147483647)][int]$RecentTokens = 1024,
+    [ValidateRange(0, 2147483647)][int]$SinkTokens = 0,
+    [ValidateRange(0, 2147483647)][int]$RecentTokens = 0,
     [ValidateSet('legacy', 'layerwise')][string]$RecallStrategy = 'legacy',
     [ValidateSet('upstream-global', 'first-layer')][string]$LayerwiseMtpHistory,
     [ValidateRange(0, 2147483647)][int]$LayerwiseActivationRamMiB,
@@ -153,7 +153,6 @@ $resolvedBlock = if ($Backend -eq 'llamacpp') { 32 } else { $BlockTokens }
 # A native logical-batch override must not change the independently emitted ubatch.
 $llamaPhysicalPrefill=$Prefill
 $tokenInputs = Resolve-KVMemTokenOverrides $Backend $WorkerArgs $Context $Prefill $resolvedBlock
-if($RecallStrategy -ne 'layerwise' -and $Budget -lt 128) {throw 'Legacy Budget must be at least 128 tokens'}
 $WorkerArgs = @($tokenInputs.WorkerArgs)
 $resolvedBlock = $tokenInputs.BlockTokens
 $resolvedContext = $tokenInputs.Context
@@ -319,14 +318,6 @@ if ($Backend -eq 'ninfer') {
     }
     if ($VisionResidency -eq 'cpu' -and !$Vision) { throw 'CPU Vision requires -Vision' }
     if ($VisionResidency -eq 'overlay' -and (!$Vision -or $gpuIds.Count -ne 1)) { throw 'GPU Vision overlay requires -Vision and a single GPU' }
-    if ($RecallStrategy -ne 'layerwise') {
-        if ($RecentTokens -lt 64) { throw 'ninfer -RecentTokens must be at least 64 to keep the newest append page' }
-        $sinkBlocks = if ($SinkTokens -lt 64) { 1 } else { [int][Math]::Floor($SinkTokens / 64) }
-        $recentBlocks = [int][Math]::Floor($RecentTokens / 64)
-        if (($sinkBlocks + $recentBlocks) * 64 -gt $Budget) {
-            throw 'ninfer sink and recent tokens exceed -Budget after rounding down to 64-token pages'
-        }
-    }
     if ($RecallStrategy -ne 'layerwise' -and $NgramDrafts -and (!$MtpDrafts -or
         ([Math]::Max($MtpDrafts, $NgramDrafts) + $MtpDrafts) -gt $Reserve)) {
         throw 'ngram requires MTP and reserve >= max(MTP drafts, effective ngram drafts) + MTP drafts'
@@ -337,8 +328,9 @@ if ($Backend -eq 'ninfer') {
     $nativeArgs = @($Model, '--host', $ListenHost, '--port', "$Port", '--max-context', "$resolvedContext",
         '--max-concurrency', "$Concurrency", '--prefill-chunk', "$Prefill",
         '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve", '--kvmem-host-mib', "$HostMiB",
-        '--kvmem-sink-tokens', "$SinkTokens", '--kvmem-recent-tokens', "$RecentTokens",
         '--kvmem-sessions', "$RetainedSessions", '--kv-dtype', $KvType, '--device-profile', $DeviceProfile)
+    if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
+    if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
     if ($MaxTokens -gt 0) { $nativeArgs += @('--default-max-tokens', "$MaxTokens") }
     if ($gpuIds.Count -gt 1) { $nativeArgs += @('--devices', ((0..($gpuIds.Count - 1)) -join ',')) }
     else { $nativeArgs += @('--device', '0') }
@@ -389,8 +381,9 @@ if ($Backend -eq 'ninfer') {
     } else { $nativeArgsSpec = @() }
     $nativeArgs = @('-m', $Model, '--host', $ListenHost, '--port', "$Port", '-c', "$resolvedContext",
         '-n', $(if ($MaxTokens -eq 0) { '-1' } else { "$MaxTokens" }), '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve",
-        '-b', "$Prefill", '-ub', "$llamaPhysicalPrefill",
-        '--kvmem-sink-tokens', "$SinkTokens", '--kvmem-recent-tokens', "$RecentTokens")
+        '-b', "$Prefill", '-ub', "$llamaPhysicalPrefill")
+    if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
+    if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
     if ($separateKv) { $nativeArgs += @('--cache-type-k', $effectiveK, '--cache-type-v', $effectiveV) }
     else { $nativeArgs += @('--kv-dtype', $KvType) }
     $nativeArgs += @('--kvmem-host-mib', "$HostMiB", '--kvmem-sessions', "$RetainedSessions")
@@ -445,13 +438,13 @@ if ($RecallStrategy -ne 'layerwise') {
     }
 }
 $nativeArgs += @(Get-KVMemQueryScoringArgs $scoringParameters)
-$nativeArgs = @(Remove-KVMemImplicitRecallBands $nativeArgs $PSBoundParameters)
 if($RecallStrategy -eq 'layerwise' -and @($WorkerArgs | Where-Object {$_ -match '^--(kvmem-mtp-state|spec[^=]*|draft[^=]*|mtp[^=]*|adaptive-mtp|ngram[^=]*)(=|$)'}).Count) {throw 'Use named layerwise speculative settings; WorkerArgs cannot override the qualified draft owner'}
+$workerArgsInsertAt = $nativeArgs.Count
 $nativeArgs += $WorkerArgs
 $effective=@{};foreach($entry in $PSBoundParameters.GetEnumerator()) {if($entry.Key -ne 'ApiKey'){$effective[$entry.Key]=$entry.Value}}
 foreach($name in @('Backend','Model','Worker','Gpu','Concurrency','KvType','Budget','Reserve','HostMiB','RetainedSessions','MaxTokens','Context','Prefill','Vision','VisionResidency','NgramDrafts','TensorParallel')) {$effective[$name]=Get-Variable -Name $name -ValueOnly}
 foreach ($name in @('SinkTokens','RecentTokens')) {
-    if ($effective.ContainsKey($name)) { $effective[$name] = $tokenPlan.effective[$name] }
+    $effective[$name] = [int]$tokenPlan.effective[$name]
 }
 $effective.BlockTokens=$resolvedBlock;$effective.SpeculativeMode=$SpeculativeMode;$effective.DraftTokens=$MtpDrafts
 $effective.CacheMinTokens=$CacheMinTokens
@@ -481,7 +474,9 @@ Invoke-KVMemRecallWorkerCheck $Worker $effective $root
 $fullQueryReplay = $Backend -eq 'ninfer' -and $RecallStrategy -ne 'layerwise' -and
     ($scoringParameters.QueryMaxTokens -eq 0 -or $scoringParameters.QueryReplayMaxTokens -eq 0)
 $legacyOverlay = $VisionResidency -eq 'overlay' -and $RecallStrategy -eq 'legacy'
-if ($fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0) {
+$autoKeepBands = ($tokenPlan.sources.SinkTokens -eq 'auto') -or ($tokenPlan.sources.RecentTokens -eq 'auto')
+$strictProbe = $fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0
+if ($strictProbe -or $autoKeepBands) {
     $probeInfo = New-KVMemProcessInfo $Worker @('--kvmem-capabilities')
     $probeInfo.RedirectStandardOutput = $true
     $probeInfo.RedirectStandardError = $true
@@ -492,10 +487,21 @@ if ($fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $Check
         $null = $probe.Start()
         $stdout = $probe.StandardOutput.ReadToEndAsync()
         $stderr = $probe.StandardError.ReadToEndAsync()
-        if (!$probe.WaitForExit(10000)) { $probe.Kill(); $probe.WaitForExit(); throw 'NInfer capability probe timed out' }
-        $contract = $stdout.Result | ConvertFrom-Json
+        if (!$probe.WaitForExit(10000)) {
+            $probe.Kill(); $probe.WaitForExit()
+            if ($strictProbe) { throw 'Worker capability probe timed out' }
+            $contract = $null
+        } elseif ($probe.ExitCode -ne 0) {
+            if ($strictProbe) { throw 'Worker capability probe failed' }
+            $contract = $null
+        } else {
+            try { $contract = $stdout.Result | ConvertFrom-Json }
+            catch {
+                if ($strictProbe) { throw }
+                $contract = $null
+            }
+        }
         $revision = if ($contract) { $contract.PSObject.Properties['heads_tensor_parallel_revision'] } else { $null }
-        if ($probe.ExitCode -ne 0) { throw 'NInfer capability probe failed' }
         $queryRevision = if ($contract) { $contract.PSObject.Properties['legacy_query_replay_revision'] } else { $null }
         $workerBackend = if ($contract) { $contract.PSObject.Properties['backend'] } else { $null }
         if ($fullQueryReplay -and (!$workerBackend -or $workerBackend.Value -ne 'ninfer' -or !$queryRevision -or
@@ -527,6 +533,20 @@ if ($fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $Check
         if ($CheckpointExtraRecomputeTokens -gt 0 -and (!$checkpointRevision -or
             ($checkpointRevision.Value -isnot [int] -and $checkpointRevision.Value -isnot [long]) -or $checkpointRevision.Value -lt 1)) {
             throw 'Worker does not support checkpoint recompute limits; update the complete NInfer package'
+        }
+        if ($autoKeepBands) {
+            $keepRev = if ($contract) { $contract.PSObject.Properties['keep_allocation_revision'] } else { $null }
+            $supportsUnifiedKeep = $keepRev -and ($keepRev.Value -is [int] -or $keepRev.Value -is [long]) -and $keepRev.Value -ge 1
+            if (!$supportsUnifiedKeep) {
+                $compatKeep = @()
+                if ($tokenPlan.sources.SinkTokens -eq 'auto') { $compatKeep += @('--kvmem-sink-tokens', "$SinkTokens") }
+                if ($tokenPlan.sources.RecentTokens -eq 'auto') { $compatKeep += @('--kvmem-recent-tokens', "$RecentTokens") }
+                if ($compatKeep.Count -gt 0) {
+                    $prefixArgs = if ($workerArgsInsertAt -gt 0) { @($nativeArgs[0..($workerArgsInsertAt - 1)]) } else { @() }
+                    $tailArgs = if ($workerArgsInsertAt -lt $nativeArgs.Count) { @($nativeArgs[$workerArgsInsertAt..($nativeArgs.Count - 1)]) } else { @() }
+                    $nativeArgs = @($prefixArgs) + @($compatKeep) + @($tailArgs)
+                }
+            }
         }
     } finally { $probe.Dispose() }
 }

@@ -45,7 +45,7 @@ $files += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $files += 'scripts/launcher-capabilities.json'
 $files += 'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1'
 $files += 'backends/radiance/tools/inspect_rad.py', 'backends/radiance/tools/draft_control.py'
-foreach ($name in '__init__.py', 'config.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'update_check.py') {
+foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'update_check.py') {
     $files += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {

@@ -60,6 +60,7 @@ def media_type(name):
 from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     STRINGS, INTEGERS, BOOLEANS, DECIMALS, NATIVE, NATIVE_SWITCHES,
     without_secrets, normalize)
+from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
 from launcher.worker import require_launch_features, strategy_profile, supports_inkling_fp8, supports_vision_overlay
@@ -306,7 +307,7 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
+            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:
@@ -317,14 +318,14 @@ class Controller:
                         key = 'checkpoint_target'
                     if key.startswith('layerwise_'):
                         key = key.removeprefix('layerwise_')
-                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind'}:
+                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
                         self.observed_scoring[key] = value
                     elif key in {'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
                         self.observed_scoring[key] = value == '1'
                     elif key in {'lambda', 'top_frac', 'graph_alpha'}:
                         self.observed_scoring[key] = float(value)
                     elif key in {'query_max_tokens', 'query_replay_max_tokens', 'block_tokens', 'checkpoint_target', 'activation_ram_bytes',
-                                 'activation_disk_bytes', 'staging_bytes', 'metadata_bytes', 'activation_metadata_bytes'}:
+                                 'activation_disk_bytes', 'staging_bytes', 'metadata_bytes', 'activation_metadata_bytes', 'sink_tokens', 'recent_tokens'}:
                         self.observed_scoring[key] = int(value)
 
     def worker_defaults(self):
@@ -423,6 +424,7 @@ class Controller:
             if params['Backend']=='radiance' and params.get('Vision') and not result['worker'].get('multimodal'):
                 raise ValueError('该 Radiance worker 未编入图片解码支持，请使用带 FFmpeg 的视觉构建。 This Radiance worker has no image decoder; use a vision build with FFmpeg.')
             require_launch_features(result['worker'], result['effective_parameters'])
+            apply_worker_keep_compat(result, result['worker'])
             result['resolved_scoring'] = self.scoring_from_argv(result['argv'])
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -471,6 +473,8 @@ class Controller:
             native_argv = result.get('native_argv', argv)
             result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'])
             require_launch_features(result['worker'], result.get('effective_parameters', params))
+            apply_worker_keep_compat(result, result['worker'])
+            native_argv = result.get('native_argv', result['argv'])
             result['resolved_scoring'] = self.scoring_from_argv(native_argv)
             if params['Backend'] == 'polystrata':
                 block = params.get('BlockTokens', 32)
@@ -946,16 +950,16 @@ class Controller:
         # Budget is the output of this operation, not an input constraint. Use a
         # legal seed so an oversized or zero current value cannot block planning.
         reserve = p.get('Reserve', DEFAULTS['Reserve']) // 64 * 64
+        min_budget = minimum_budget_for_keep_bands(
+            64, p.get('SinkTokens'), p.get('RecentTokens'), max(128, 256 - reserve))
         if layerwise:
             # The seed passes launch validation. Native keep bands set the lower bound,
             # and the worker sizes any temporary graph probe from a fitting quote.
             p['Budget'] = (p.get('Context', DEFAULTS['Context']) - reserve) // 64 * 64
-            if p['Budget'] < max(64, 256-reserve):
+            if p['Budget'] < min_budget:
                 raise ValueError('Context 无法容纳 Gen 与最低 Budget / Context cannot fit Gen and minimum Budget')
         else:
-            p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
-                                  + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
-                              max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
+            p['Budget'] = min_budget
         with self.lock:
             if self.budget_busy or (self.process and self.process.poll() is None):
                 raise ValueError('请等待测算完成或停止运行中的服务 / Wait for planning or stop the running service')

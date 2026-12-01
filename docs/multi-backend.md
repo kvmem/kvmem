@@ -8,7 +8,7 @@ Windows 入口 `scripts/windows/start-backend.ps1` 在当前源码可选择 `lla
 
 当前源码统一了 MTP/DFlash2 的启动配置、能力描述及 `/props` 统计，控制台按后端、并发和显卡数量启用选项。llama.cpp 的 DFlash2 使用上游原生草稿实现和独立 GGUF，NInfer 使用模型内置组件；详见 [公共推测解码接口](speculative-interface.md) 和 [本轮功能验证](speculative-validation-20261019.md)。已有发布包需更新 worker 后才能使用新增方式。
 
-切换后端时的参数、默认值和执行行为区别见 [两后端实现差异](multi-backend-differences.md)，包括 ninfer 固定 64-token block、recent 默认保留一页（DFlash2 会按草稿环自动提高下限）、R 与输出上限，以及 Host 和磁盘预算的不同含义。
+切换后端时的参数、默认值和执行行为区别见 [两后端实现差异](multi-backend-differences.md)，包括 ninfer 固定 64-token block、全后端统一的 sink/recent 对称 auto 规则（DFlash2 会按草稿环自动提高 recent 下限）、R 与输出上限，以及 Host 和磁盘预算的不同含义。
 
 Qwen3.5 dense 的 0.8B/2B/4B/9B/27B 规格与原生 MTP 适配范围、4B 两后端验收及模型复用方法见 [家族适配记录](qwen35-dense-family.md)。
 
@@ -79,7 +79,7 @@ llama.cpp 示例：
 ```powershell
 ./scripts/windows/start-backend.ps1 -Backend llamacpp `
   -Model 'D:/models/model.gguf' -Gpu 'GPU-your-device-uuid' `
-  -Budget 4096 -Reserve 1024 -KvType q8_0 -SinkTokens 128 -RecentTokens 0
+  -Budget 4096 -Reserve 1024 -KvType q8_0
 ```
 
 已有的 llama.cpp 可执行文件、`start-server.ps1`、IQ3/IQ4 启动脚本仍可使用。原生参数通过 `-WorkerArgs @('--flag', 'value')` 传入，例如 llama 的 MTP、mmproj 和会话配置。后端参数保留各自含义；`.gguf` 与 `.ninfer` 不互换，也不迁移跨引擎 KV。当前源码的 `-HostMiB` 对应两个后端共用的原生 KV payload RAM 预算；llama 仅在显式指定或启用 SSD 时传入，保持未配置时的行为。

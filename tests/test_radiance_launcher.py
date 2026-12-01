@@ -210,7 +210,9 @@ class RadiancePlanTest(unittest.TestCase):
     def test_explicit_speed_recipe_and_user_overrides(self):
         from launcher.config import ENGINE_DEFAULTS
         recipe = ENGINE_DEFAULTS['radiance']
-        self.assertEqual((recipe['HostMiB'], recipe['SinkTokens'], recipe['RecentTokens']), (12288,12288,1024))
+        self.assertEqual(recipe['HostMiB'], 12288)
+        self.assertNotIn('SinkTokens', recipe)
+        self.assertNotIn('RecentTokens', recipe)
         container(self.model, ['dflash.fc.weight'], [
             ('draft.architectures', 'DFlash2Model'), ('draft.dflash_config.block_size', 8)])
         with mock.patch('launcher.radiance.vision_geometry', return_value=(16,2)):

@@ -23,6 +23,7 @@
 // same selected block IDs); the per-layer dimension is reserved for later.
 
 #include <cstdint>
+#include "keep_bands.hpp"
 #include "lrfu.hpp"
 #include <string>
 #include <vector>
@@ -194,26 +195,10 @@ enum class KvMemSemanticExpansion : uint8_t {
 enum class KvMemUpdateMode : uint8_t { Interval = 0, Step = 1 };
 enum class KvMemDeltaNetLayerPolicy : uint8_t { Even = 0, Late = 1 };
 
-enum class KvMemKeepSource : uint8_t {
-    Auto = 0,
-    Tokens = 1,
-    Blocks = 2,
-};
-
-struct KvMemKeepAllocation {
-    uint32_t sink_target_tokens = 0;
-    uint32_t recent_target_tokens = 0;
-    uint32_t sink_blocks = 0;
-    uint32_t recent_blocks = 0;
-    uint32_t sink_effective_tokens = 0;
-    uint32_t recent_effective_tokens = 0;
-    KvMemKeepSource sink_source = KvMemKeepSource::Auto;
-    KvMemKeepSource recent_source = KvMemKeepSource::Auto;
-};
-
 // Resolve token-based always-kept bands after both the selection budget and
-// physical block size are known. A negative explicit value means "auto".
-// Explicit token and block values are mutually exclusive for each band.
+// physical block size are known. Any nonpositive explicit value (<= 0, i.e.
+// omitted, auto, or 0) selects the unified symmetric auto formula (minimum one
+// block per band). Explicit token and block values are mutually exclusive.
 KvMemKeepAllocation resolve_kvmem_keep_allocation(
     uint32_t block_tokens,
     uint32_t select_budget,

@@ -9,14 +9,21 @@ from console_memory import validate_budget_plan
 from launcher.plan import token_settings
 
 
-def budget_evidence(parameters):
+def budget_evidence(parameters, tokens=None):
     p=parameters
-    effective={k:p[k] for k in ('Budget','Reserve','Prefill','Context','SinkTokens','RecentTokens')}
-    report=dict(version=1,available=True,budget=49152,minimum_budget=13312,
-        maximum_budget=(p['Context']-p['Reserve'])//64*64,reserve=p['Reserve'],prefill=p['Prefill'],
-        context=p['Context'],concurrency=p.get('Concurrency',1),kv_storage=KV_STORAGE[p.get('KvType','int8')],
+    resolved = tokens if tokens is not None else token_settings('ninfer', p)
+    effective = resolved['effective']
+    sources = resolved.get('sources') or {}
+    requested = resolved.get('requested') or {}
+    from launcher.keep_bands import minimum_budget_for_keep_bands
+    req_sink = None if sources.get('SinkTokens') == 'auto' else requested.get('SinkTokens', effective.get('SinkTokens'))
+    req_recent = None if sources.get('RecentTokens') == 'auto' else requested.get('RecentTokens', effective.get('RecentTokens'))
+    min_b = minimum_budget_for_keep_bands(64, req_sink, req_recent, max(128, 256 - effective['Reserve']))
+    report=dict(version=1,available=True,budget=49152,minimum_budget=min_b,
+        maximum_budget=(effective['Context']-effective['Reserve'])//64*64,reserve=effective['Reserve'],prefill=effective['Prefill'],
+        context=effective['Context'],concurrency=p.get('Concurrency',1),kv_storage=KV_STORAGE[p.get('KvType','int8')],
         available_bytes=1800*MIB,runtime_bytes=1500*MIB,safety_bytes=128*MIB,planning_us=50000)
-    return {'effective':effective},report
+    return resolved,report
 
 
 class AutoBudget(unittest.TestCase):
@@ -37,11 +44,11 @@ class AutoBudget(unittest.TestCase):
         config = copy.deepcopy(self.config)
         p = config['parameters']
         p.update(RecallStrategy='layerwise', Budget=0, SinkTokens=0, Reserve=4097, Prefill=4096)
-        p.pop('RecentTokens')
+        p.pop('RecentTokens', None)
         seed = (p['Context'] - 4096) // 64 * 64
         tokens = token_settings('ninfer', dict(p, Budget=seed))
-        _, report = budget_evidence(tokens['effective'] | {'KvType': p['KvType']})
-        report.update(recall_strategy='layerwise', minimum_budget=4096)
+        _, report = budget_evidence(p, tokens)
+        report.update(recall_strategy='layerwise', minimum_budget=128)
         plan = dict(self.plan, token_settings=tokens, worker={
             'budget_planning_version': 1, 'recall_strategy_revision': 1,
             'recall_strategies': {'layerwise': profile}})
@@ -61,15 +68,26 @@ class AutoBudget(unittest.TestCase):
     def test_layerwise_report_binds_strategy_and_explicit_bands(self):
         p = dict(self.p, RecallStrategy='layerwise', SinkTokens=0, RecentTokens=65)
         tokens = token_settings('ninfer', p)
-        _, report = budget_evidence(tokens['effective'] | {'KvType': p['KvType']})
-        report.update(recall_strategy='layerwise', minimum_budget=128)
+        _, report = budget_evidence(p, tokens)
+        report.update(recall_strategy='layerwise', minimum_budget=192)
         def validate(value):
             return validate_budget_plan('KVMEM_BUDGET_PLAN ' + json.dumps(value), p, tokens)
-        self.assertEqual(validate(report)['minimum_budget'], 128)
-        for update in ({'recall_strategy': 'legacy'}, {'minimum_budget': 64}, {'minimum_budget': 192},
-                       {'minimum_budget': 129}, {'budget': 64}):
+        self.assertEqual(validate(report)['minimum_budget'], 192)
+        for update in ({'recall_strategy': 'legacy'}, {'minimum_budget': 64}, {'minimum_budget': 128},
+                       {'minimum_budget': 256}, {'minimum_budget': 193}, {'budget': 128}):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 validate(report | update)
+
+    def test_dflash2_legacy_auto_budget_accepts_draft_ring_minimum(self):
+        p = dict(self.p, SpeculativeMode='dflash2', DraftTokens=5)
+        tokens = token_settings('ninfer', p)
+        _, report = budget_evidence(p, tokens)
+        report.update(minimum_budget=2688, budget=49152)
+        result = validate_budget_plan('KVMEM_BUDGET_PLAN ' + json.dumps(report), p, tokens)
+        self.assertEqual(result['minimum_budget'], 2688)
+        for bad in (64, 2689):
+            with self.assertRaises(ValueError):
+                validate_budget_plan('KVMEM_BUDGET_PLAN ' + json.dumps(report | {'minimum_budget': bad}), p, tokens)
 
     def test_only_budget_changes_and_growth_is_allowed(self):
         before=self.c.status();original=copy.deepcopy(self.config)
@@ -118,7 +136,7 @@ class AutoBudget(unittest.TestCase):
             self.config['parameters']['Budget']=budget
             with patch.object(self.c,'inspect_model',return_value={'can_start':True}),patch.object(self.c,'plan',return_value=self.plan) as plan,patch.object(self.c,'_run_budget_plan',return_value=self.output()):
                 result=self.c.adjust_budget(self.config)
-            self.assertEqual(plan.call_args.args[0]['parameters']['Budget'],13312)
+            self.assertEqual(plan.call_args.args[0]['parameters']['Budget'],128)
             self.assertEqual(result['changes'],{'Budget':49152})
             self.assertEqual(self.config['parameters']['Budget'],budget)
 
@@ -168,7 +186,7 @@ class AutoBudget(unittest.TestCase):
                 self.p.update(Prefill=prefill, Reserve=4097)
                 original = copy.deepcopy(self.config)
                 tokens = token_settings('ninfer', self.p)
-                _, report = budget_evidence(tokens['effective'] | {'KvType': self.p['KvType']})
+                _, report = budget_evidence(self.p, tokens)
                 plan = dict(self.plan, token_settings=tokens)
                 output = 'KVMEM_BUDGET_PLAN ' + json.dumps(report)
                 with patch.object(self.c, 'inspect_model', return_value={'can_start': True}), \

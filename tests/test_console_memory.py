@@ -14,9 +14,11 @@ spec.loader.exec_module(console)
 
 
 def evidence(reserve=8192, available=1800*MIB, parameters=None):
+    from launcher.plan import token_settings
     p = parameters or dict(console.DEFAULTS, Budget=65536, Reserve=reserve, Prefill=min(reserve,8192),
                           KvType='int8', Concurrency=1, FastPrefill=True)
-    e = {k:p[k] for k in ('Budget','Reserve','Prefill','SinkTokens','RecentTokens','Context')}
+    tokens = token_settings('ninfer', p)
+    e = tokens['effective']
     r = min(e['Reserve'],4096); f = min(e['Prefill'],r)//128*128
     report = dict(version=1, required_bytes=3500*MIB, available_bytes=available,
         safety_bytes=128*MIB, planning_us=650,
@@ -28,7 +30,7 @@ def evidence(reserve=8192, available=1800*MIB, parameters=None):
             budget=budget if fits else 0,reserve=r,prefill=f,
             fast_prefill=p.get('FastPrefill',False) if dtype!='nvfp4' else False,runtime_bytes=cost if fits else 0))
     log = f"FATAL server failed during startup | requested Engine runtime reservation requires {3500*MIB} bytes, but only {available} bytes are available for runtime capacity | KVMEM_MEMORY_PLAN "+json.dumps(report)
-    return p, {'effective':e}, log
+    return p, tokens, log
 
 
 class Recommendations(unittest.TestCase):

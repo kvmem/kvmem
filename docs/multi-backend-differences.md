@@ -20,10 +20,10 @@ llama.cpp 与 ninfer 共用 KVMem 策略和内存契约，并共用 KVMem 公共
 | 检索块 block | `--kvmem-block-tokens N` 可配置，服务端与 CLI 默认 32 tokens | 当前固定 64 tokens，未开放对应启动参数 |
 | 原生物理页 page | 本项目的 KV 搬运按适配器 block 和原生布局处理，不要求与 ninfer 页大小相同 | 原生页池要求每页 64 tokens |
 | block 与 page 的关系 | 依据本后端的 block 与 KV 布局执行 | 当前一块对应一页；统计、选择、搬运和冷快照都按此关系实现 |
-| recent 保留量 | `--kvmem-recent-tokens N`，转换为 `N / block_tokens` 个完整块；公共输入默认 64，默认 block=32 时为两块；显式 block=128 时为 0 | `--kvmem-recent-tokens N`，按 64-token 页向下取整；N 必须至少 64。省略时为 64，即最新一页 |
-| sink 保留量 | `--kvmem-sink-tokens N`；默认 0 表示一块，正数向下取完整块且至少一块 | `--kvmem-sink-tokens N`，规则相同。默认 0 表示首个 64-token 页；正数向下取整且至少一页 |
+| recent 保留量 | `--kvmem-recent-tokens N\|auto`；省略、`auto` 或 `0` 使用统一对称 auto 公式（`clamp(ceil(1% * B), 1024, 2048)` 向上对齐到块，且不超过 `max(1, (B/block)/4)` 块，至少 1 块）；显式正数按 `block_tokens` 向上对齐 | 与 llama.cpp 完全一致（按 64-token 页粒度）；若启用 DFlash2，运行时另保底至少覆盖 draft ring 长度 |
+| sink 保留量 | `--kvmem-sink-tokens N\|auto`；规则与 recent 完全对称（省略、`auto` 或 `0` 走统一 auto，至少 1 块；显式正数向上对齐到整块） | 与 llama.cpp 完全一致（按 64-token 页粒度） |
 
-block 是检索统计和选中历史的单位，page 是原生 KV 分配和搬运的单位，两者概念不同。保留 ninfer 的 block=64。`--kvmem-recent-tokens 1024` 在这个粒度下保留最新 16 页；不足一页的余数被舍去。ninfer 必须保留至少一页 recent，以维护尚未写满的追加页；0–63 会被启动脚本、服务参数和 Engine 校验拒绝。
+block 是检索统计和选中历史的单位，page 是原生 KV 分配和搬运的单位，两者概念不同。保留 ninfer 的 block=64。两个后端（以及 PolyStrata、Radiance）对 sink/recent 采用同一契约：省略、`auto`、`0` 均表示 auto，且两端各自至少保留一个完整块（因此要求 `B >= 2 * block_tokens`、`sink + recent <= B`）；显式正数按本后端块大小向上取整，不再向下截断成 0。例如 `B=32768` 时，默认 auto 在 32/64/128 块上均为 `sink=1024, recent=1024`；在 64-token 页上 `--kvmem-recent-tokens 1024` 保留最新 16 页，`--kvmem-recent-tokens 65` 向上对齐为 128（2 页）。
 
 代码位置：[llama 参数](../tools/llama-kvmem-server.cpp)、[llama block 与保留量映射](../src/adapter/llama-memory-kvmem.cpp)、[ninfer 原生页约束](../backends/ninfer/src/core/paged_kv_cache.cpp)、[ninfer 检索配置](../backends/ninfer/src/models/qwen3_5/program/storage/memory_statistics.cpp)、[ninfer 快照恢复配置](../backends/ninfer/src/models/qwen3_5/program/storage/kvmem_window.cpp)。
 
@@ -41,7 +41,7 @@ block 是检索统计和选中历史的单位，page 是原生 KV 分配和搬�
 | 检索 query | 本轮真实用户内容末尾最多 512 tokens；无可靠边界时使用有界回退 | Frontend 确定真实用户内容，使用同一 512-token 上限；工具续接不产生新 Q |
 | query 重放和策略 | 默认完整后缀最多 2048 tokens，先检查容量再改变选择；可证明视图有效时跳过 | 相同的长度与容量准入规则；固定选择回放，禁止在 Query replay 中执行 Pressure |
 | 普通工具续接 | 追加＋Pressure，不使用旧 Q 冷召回 | 相同，包括冷启动和会话恢复后的工具返回 |
-| 必须保留的历史 | sink、配置的 recent 和本请求其他 mandatory 区域占用 B | 配置的 sink、recent 和完整图片区域占用 B；其余页参与选择。省略 recent 时仍保留最新一页 |
+| 必须保留的历史 | sink、配置的 recent 和本请求其他 mandatory 区域占用 B；省略/`0`/`auto` 按统一 auto 保留各至少一块 | 配置的 sink、recent 和完整图片区域占用 B；其余页参与选择。省略/`0`/`auto` 按统一 auto 保留各至少一页 |
 
 recent 是 B 内的保留份额，R 是追加空间。增大 recent 不会自动增大 B+R；它会减少可供其他历史参与检索的份额。配置必须给 sink、recent、图片等必选区域留下足够的 B。
 
@@ -51,7 +51,7 @@ recent 是 B 内的保留份额，R 是追加空间。增大 recent 不会自动
 
 1. 当前选中的历史 KV 和新追加 KV 逐渐占满 B+R。
 2. 下一次写入会超过容量时，先将尚未归档或有更新的已提交 KV 保存到 Host，包括已生成内容。
-3. 从旧输入与已生成历史中重新选择最多 B。保留配置的 sink 和 recent；省略时是首个页和最新一页。其余页按已有 query 的检索分数选择。
+3. 从旧输入与已生成历史中重新选择最多 B。保留配置的 sink 和 recent；省略/`0`/`auto` 时按统一 auto 公式计算（各至少一页）。其余页按已有 query 的检索分数选择。
 4. 按原始位置顺序回填选中页，形成紧凑 GPU 视图，再使用空出的容量追加。逻辑位置和累计输出计数继续增长，当前 GDN 状态不因 KV 换页而重置。
 
 未选中的 KV 仍可保存在 Host，但暂时不参与当前注意力。长输出可以超过 R，不代表整段输出的 KV 始终在 GPU，也不代表每次换页都会完整保留最近 R 个 tokens。
@@ -151,10 +151,10 @@ KV 格式名称代表不同字节布局和量化方法。例如 ninfer int8 与 
 | 入口配置 | 当前映射和限制 |
 |---|---|
 | 两边共用 | Backend、Model、Worker、Gpu、ListenHost、Port、Context、Budget、Reserve、Prefill、MaxTokens、KvType、HostMiB、DiskPath、DiskMiB、SinkTokens、RecentTokens、NoLrfu、LrfuLambda、LrfuTopFraction、ScoreAggregation，以及 WorkerArgs。ninfer 的 `-Gpu` 接受 1–8 个不重复 UUID，顺序即 layer stage 或 TP rank 顺序 |
-| 共用脚本默认值 | 端口 18200、Context=262144、B=32768、R=1024、Prefill=128、MaxTokens=1024、Concurrency=1；sink=12288、recent=1024 tokens（12K/1K，16页 recent），计入 B；默认 C：Mean-K page softmax + Query 图传播，pressure 累计 attention；KV 默认 llama q8_0 / ninfer int8；ninfer 视觉 token 默认 1024。相同 MaxTokens 仍受各后端的输出限制。直接运行 worker 时仍沿用前文的 sink/recent 默认值 |
+| 共用脚本默认值 | 端口 18200、Context=262144、B=32768、R=1024、Prefill=128、MaxTokens=1024、Concurrency=1；sink/recent 默认为统一 auto（省略或 `0`，B=32768 时为 1024/1024 tokens），计入 B；默认 C：Mean-K page softmax + Query 图传播，pressure 累计 attention；KV 默认 llama q8_0 / ninfer int8；ninfer 视觉 token 默认 1024。相同 MaxTokens 仍受各后端的输出限制。新版 worker（声明 `keep_allocation_revision >= 1`）由原生侧执行同一 auto 公式，旧 worker 由启动器按同一公式补发显式参数 |
 | 只为 ninfer 映射 | StageLayers、TensorParallel、TensorSplit、MtpDrafts、AdaptiveMtp、FastPrefill、NgramDrafts/MinMatch、Concurrency、RetainedSessions、Vision/Residency/Tokens、DeviceProfile、ThinkingBudget；显式传给 llama 会被脚本拒绝。省略 ThinkingBudget 不限制思考。DiskPath/MiB 映射到两后端的公共进程内 SSD 分层，必须通过顶层参数传入。ninfer 设备参数只能走 `-Gpu`、`-StageLayers`、`-TensorParallel`、`-TensorSplit`，思考预算只能走 `-ThinkingBudget`，sink/recent 只能走 `-SinkTokens` 和 `-RecentTokens`；不能从 WorkerArgs 传对应设备、TP、思考预算或 sink/recent 原生参数。TP 固定 heads，不开放 positions |
 | llama 的对应能力 | MTP、lane、会话、视觉和冷磁盘等已有能力仍可用，当前需要通过 WorkerArgs 传原生参数；脚本拒绝对应入口选项不表示后端没有该能力 |
-| 默认 ninfer 快捷脚本 | `start-ninfer.ps1` 调用统一启动器。Context=204800、B=36864、R=16384、Host=12288MiB、Prefill=256、输出上限16384、思考预算8192、sink=12288、recent=1024 tokens（12K/1K，16页 recent）、单路、INT8、自适应MTP上限4、ngram31、CPU视觉、每图1024 tokens、保留1个非活动 Host 会话。默认 C：Mean-K page softmax + Query 图传播，pressure 累计 attention。可用 `-Gpu`、`-StageLayers`、`-SinkTokens`、`-RecentTokens` 覆盖资源设置，`-DryRun` 查看完整参数。预算、MTP 等配方值与共用脚本默认值不同 |
+| 默认 ninfer 快捷脚本 | `start-ninfer.ps1` 调用统一启动器。Context=204800、B=36864、R=16384、Host=12288MiB、Prefill=256、输出上限16384、思考预算8192、sink/recent 默认统一 auto（B=36864 时为 1024/1024 tokens，已保存的显式旧配置原样保留）、单路、INT8、自适应MTP上限4、ngram31、CPU视觉、每图1024 tokens、保留1个非活动 Host 会话。默认 C：Mean-K page softmax + Query 图传播，pressure 累计 attention。可用 `-Gpu`、`-StageLayers`、`-SinkTokens`、`-RecentTokens` 覆盖资源设置，`-DryRun` 查看完整参数。预算、MTP 等配方值与共用脚本默认值不同 |
 
 代码位置：[共用启动脚本](../scripts/windows/start-backend.ps1)、[ninfer 快捷脚本](../scripts/windows/start-ninfer.ps1)。
 
@@ -163,7 +163,7 @@ KV 格式名称代表不同字节布局和量化方法。例如 ninfer int8 与 
 | 事项 | 当前约定或后续方向 |
 |---|---|
 | ninfer block 与物理页 | 已决定保留当前 64 tokens，作为实现差异展示；不为参数外观一致而修改原生页池 |
-| recent、sink | ninfer 已按整页向下取整规则开放 `--kvmem-sink-tokens` 和 `--kvmem-recent-tokens`。recent 至少 64 tokens，省略时仍是一页，与 llama 允许 0 的规则不同。query 长度仍未开放 |
+| recent、sink | 已跨全部四个后端（llama.cpp、NInfer、PolyStrata、Radiance）和 Legacy/Layerwise 策略统一：`0`/`auto`/省略均走对称 auto 公式（1% B 夹紧在 1024..2048、不超过 B/4、各至少 1 块），显式正数按各后端块大小向上对齐，不再允许字面 0 或后端分叉。query 长度仍未开放 |
 | 思考、输出预算、MTP、并发 | 优先统一用户入口和默认值说明；当前 C 已实现 accepted 驻留工作集上的 pressure 持续追加，仍分别遵守上下文与输出预算 |
 | 会话和内存预算 | 统一单位与展示，并明确预算范围、活动/非活动计数、硬预算与软上限 |
 | 原生 KV 格式和多卡实现 | ninfer 默认 layer pipeline，新 worker 可显式启用 heads TP；llama 保持自己的 layer/tensor 路径。两者不等价，也不迁移 KV。按包、模型和功能组合校验 |

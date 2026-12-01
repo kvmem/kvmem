@@ -842,8 +842,18 @@
 
     row('cache','KvmemEnabled',['KVMem','KVMem'],boolean(k.enabled),undefined,{optional:true});
     row('cache','BlockTokens',['KV 管理块','KV block size'],first(numeric(scoring.block_tokens),numeric(k.block_tokens)),numeric(config.BlockTokens),{format:tokens,planned:numeric(plan.block_tokens)});
-    token('cache','SinkTokens',['保留开头','Retained prefix'],k.sink_tokens);
-    token('cache','RecentTokens',['保留最近','Retained suffix'],k.recent_tokens);
+    function keepToken(group,key,labels,reported,reportedSource) {
+      const auto = reportedSource === 'auto' || (!present(reportedSource) && plan.sources?.[key] === 'auto');
+      const planned = numeric(plan.effective?.[key]);
+      row(group,key,labels,numeric(reported),auto && present(planned) ? undefined : numeric(config[key]),{
+        format:tokens,
+        planned,
+        original:auto ? undefined : numeric(plan.requested?.[key]),
+        note:auto ? tr('自动','Auto') : undefined,
+      });
+    }
+    keepToken('cache','SinkTokens',['保留开头','Retained prefix'],first(k.sink_tokens,scoring.sink_tokens),first(k.sink_source,scoring.sink_source));
+    keepToken('cache','RecentTokens',['保留最近','Retained suffix'],first(k.recent_tokens,scoring.recent_tokens),first(k.recent_source,scoring.recent_source));
     row('cache','HostMiB',['RAM 历史预算','RAM history budget'],first(k.host_payload_budget_bytes,number(k.host_mib)?k.host_mib*MiB:undefined),
       number(config.HostMiB)?config.HostMiB*MiB:undefined,{format:memory});
     const diskOff = k.ssd === false || caps.ssd_enabled === false;

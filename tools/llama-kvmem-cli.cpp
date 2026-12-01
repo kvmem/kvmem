@@ -43,8 +43,8 @@ static void print_usage(const char * argv0) {
             "  --kvmem-block-tokens N     block size (default 32)\n"
             "  --kvmem-budget N           GPU working-set tokens; 0 = n_ctx (identity)\n"
             "  --kvmem-gen-reserve N      extra GPU tokens for decode (default 256)\n"
-            "  --kvmem-sink-tokens N      always-kept prefix; 0 = one block\n"
-            "  --kvmem-recent-tokens N    always-kept suffix blocks (default 0)\n"
+            "  --kvmem-sink-tokens N      always-kept prefix; 0/auto = unified auto (1%% B in [1024,2048], <= B/4, >= 1 block)\n"
+            "  --kvmem-recent-tokens N    always-kept suffix; 0/auto = unified auto (symmetric with sink)\n"
             "  --kvmem-method NAME        recency | retrieval (default retrieval)\n"
             "  --kvmem-query-scorer NAME    page-softmax (default) | meanq-cosine\n"
             "  --kvmem-score-agg MODE       mean | max (default: page-softmax mean, cosine max)\n"
@@ -193,9 +193,11 @@ int main(int argc, char ** argv) {
         } else if (eq(arg, "--kvmem-gen-reserve")) {
             kparams.gen_reserve = static_cast<uint32_t>(std::atoi(need(arg)));
         } else if (eq(arg, "--kvmem-sink-tokens")) {
-            kparams.sink_tokens = static_cast<uint32_t>(std::atoi(need(arg)));
+            try { kparams.sink_tokens = kvmem::CliOptions::keep_tokens_arg(arg, need(arg)); }
+            catch (const std::invalid_argument & error) { fprintf(stderr, "%s\n", error.what()); return 1; }
         } else if (eq(arg, "--kvmem-recent-tokens")) {
-            kparams.recent_tokens = static_cast<uint32_t>(std::atoi(need(arg)));
+            try { kparams.recent_tokens = kvmem::CliOptions::keep_tokens_arg(arg, need(arg)); }
+            catch (const std::invalid_argument & error) { fprintf(stderr, "%s\n", error.what()); return 1; }
         } else if (eq(arg, "--kvmem-method")) {
             const char * m = need(arg);
             if (eq(m, "retrieval") || eq(m, "retrieve")) {
@@ -429,7 +431,20 @@ int main(int argc, char ** argv) {
 
     if (kparams.enabled && kparams.budget > 0) {
         const uint32_t bt = kparams.block_tokens ? kparams.block_tokens : 32u;
-        const uint32_t sink = kparams.sink_tokens == 0 ? bt : kparams.sink_tokens;
+        kvmem::KvMemKeepAllocation keep;
+        try {
+            keep = kvmem::resolve_unified_keep_allocation(
+                bt,
+                kparams.budget,
+                -1,
+                -1,
+                kparams.sink_tokens > 0 ? static_cast<int64_t>(kparams.sink_tokens) : -1,
+                kparams.recent_tokens > 0 ? static_cast<int64_t>(kparams.recent_tokens) : -1);
+        } catch (const std::exception & error) {
+            fprintf(stderr, "llama-kvmem-cli: %s\n", error.what());
+            return 1;
+        }
+        const uint32_t sink = keep.sink_effective_tokens;
         const uint32_t room = kparams.budget > sink ? kparams.budget - sink : bt;
         const uint32_t cap = std::min(kparams.gen_reserve ? kparams.gen_reserve : 256u, room);
         if (static_cast<uint32_t>(n_batch) > cap) {

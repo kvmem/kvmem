@@ -1,6 +1,7 @@
 """Validate the native planner's report for this terminal startup memory failure."""
 import json
 import re
+from launcher.keep_bands import minimum_budget_for_keep_bands
 
 MIB = 1024 * 1024
 KV_STORAGE = {'bf16': 0, 'int8': 1, 'fp8': 2, 'rk8v4': 3, 'nvfp4': 4,
@@ -54,8 +55,11 @@ def diagnose(log, parameters, token_settings):
             raise ValueError('different launch format')
         reserve = min(original['Reserve'], 4096)
         prefill = min(original['Prefill'], reserve) // 128 * 128
-        minimum = max(128, max(1, effective['SinkTokens']//64)*64 + effective['RecentTokens']//64*64,
-                      256-reserve)
+        sources = (token_settings or {}).get('sources') or {}
+        requested = (token_settings or {}).get('requested') or {}
+        req_sink = None if sources.get('SinkTokens') == 'auto' else requested.get('SinkTokens', effective.get('SinkTokens'))
+        req_recent = None if sources.get('RecentTokens') == 'auto' else requested.get('RecentTokens', effective.get('RecentTokens'))
+        minimum = minimum_budget_for_keep_bands(64, req_sink, req_recent, max(128, 256 - reserve))
         maximum = min(original['Budget'], original['Context']-reserve)
         options = report['options']
         if len(options) != 3 or [o['id'] for o in options] != ['int8', 'nvfp4', 'rk8v4']:
@@ -104,18 +108,17 @@ def validate_budget_plan(output, parameters, token_settings):
         if any(type(report[k]) is not int or not 0 <= report[k] < 2**63 for k in numeric):
             raise ValueError('invalid numeric field')
         effective = token_settings['effective']
+        sources = token_settings.get('sources') or {}
+        requested = token_settings.get('requested') or {}
         maximum = (effective['Context']-effective['Reserve'])//64*64
         strategy = parameters.get('RecallStrategy', 'legacy')
         minimum = report['minimum_budget']
-        if strategy == 'layerwise':
-            sink, recent = effective['SinkTokens'], effective['RecentTokens']
-            fixed_minimum = max(64, 256-effective['Reserve'], (sink or 0) + (recent or 0))
-            if (minimum % 64 or not fixed_minimum <= minimum <= maximum
-                    or (sink is not None and recent is not None and minimum != fixed_minimum)):
-                raise ValueError('invalid layerwise minimum')
-        elif minimum != max(128, max(1, effective['SinkTokens']//64)*64 + effective['RecentTokens']//64*64,
-                            256-effective['Reserve']):
-            raise ValueError('invalid legacy minimum')
+        req_sink = None if sources.get('SinkTokens') == 'auto' else requested.get('SinkTokens', effective.get('SinkTokens'))
+        req_recent = None if sources.get('RecentTokens') == 'auto' else requested.get('RecentTokens', effective.get('RecentTokens'))
+        expected_min = minimum_budget_for_keep_bands(64, req_sink, req_recent, max(128, 256 - effective['Reserve']))
+        dflash_legacy = strategy == 'legacy' and parameters.get('SpeculativeMode') == 'dflash2'
+        if minimum % 64 or (not expected_min <= minimum <= maximum if dflash_legacy else minimum != expected_min):
+            raise ValueError(f'invalid {strategy} minimum')
         if (report['version'] != 1 or type(report['available']) is not bool
                 or report.get('recall_strategy', 'legacy') != strategy
                 or any(report[k] != effective[v] for k,v in

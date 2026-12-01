@@ -81,9 +81,9 @@ def main():
     parser.add_argument("--selection-budget", type=int, default=0)
     parser.add_argument("--selection-block", type=int, default=128)
     parser.add_argument("--sink-tokens", type=int, default=None,
-                        help="explicit always-kept prefix; omitted uses the engine/common KVMem default")
+                        help="explicit always-kept prefix; omitted/0/-1 uses unified KVMem auto")
     parser.add_argument("--recent-tokens", type=int, default=None,
-                        help="explicit always-kept suffix; omitted uses the engine/common KVMem default")
+                        help="explicit always-kept suffix; omitted/0/-1 uses unified KVMem auto")
     parser.add_argument("--replay-tokens", type=int, default=1024)
     parser.add_argument("--host-archive-mib", type=int, default=256)
     parser.add_argument("--batch", type=int, default=256)

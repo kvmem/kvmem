@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kvmem/keep_bands.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -38,15 +39,25 @@ inline uint32_t normalize_prefill(uint32_t requested, uint32_t reserve, uint32_t
 
 inline void normalize_memory_tokens(uint32_t & budget, uint32_t & reserve,
                                     uint32_t & sink, uint32_t & recent,
-                                    uint32_t block, bool llama, bool polystrata) {
+                                    uint32_t block, bool llama, bool /*polystrata*/) {
     // Zero budget is the native disabled/automatic sentinel; callers resolve it first.
     if (!budget) return;
-    budget = align_token_option("Budget", budget, block, llama ? block : 128, llama);
+    const uint32_t min_budget = 2u * block;
+    budget = align_token_option("Budget", budget, block, min_budget, llama);
     reserve = align_token_option("Reserve", reserve, block, block, llama);
-    sink = align_token_option("SinkTokens", sink, block, polystrata ? 0 : block, !polystrata);
-    recent = align_token_option("RecentTokens", recent, block, llama ? 0 : block);
-    if (uint64_t(sink) + recent > budget)
-        throw std::invalid_argument("SinkTokens + RecentTokens must fit Budget after alignment");
+    KvMemKeepAllocation keep;
+    try {
+        keep = resolve_unified_keep_allocation(
+            block, budget, -1, -1,
+            sink > 0 ? int64_t(sink) : -1,
+            recent > 0 ? int64_t(recent) : -1);
+    } catch (const std::runtime_error & error) {
+        throw std::invalid_argument(error.what());
+    }
+    if (sink > 0) report_token_adjustment("SinkTokens", sink, keep.sink_effective_tokens, "block alignment");
+    if (recent > 0) report_token_adjustment("RecentTokens", recent, keep.recent_effective_tokens, "block alignment");
+    sink = keep.sink_effective_tokens;
+    recent = keep.recent_effective_tokens;
 }
 
 } // namespace kvmem

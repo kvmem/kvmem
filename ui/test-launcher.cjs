@@ -292,8 +292,9 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  assert.equal(await page.locator('[data-param=QueryScorer]').inputValue(),'page-softmax');
  assert.equal(await page.locator('[data-param=GraphAlpha]').inputValue(),'0.2');
  assert.equal(await page.locator('[data-param=Lrfu]').isChecked(),false);
- const expected={Context:262144,Budget:49152,Reserve:4096,HostMiB:12288,Prefill:256,MaxTokens:0,SinkTokens:12288,RecentTokens:1024,KvType:'int8',Concurrency:1,RetainedSessions:1,DraftTokens:3,SpeculativeMode:'mtp',DraftPolicy:'adaptive',NgramDrafts:0,NgramMinMatch:12,VisionResidency:'cpu',VisionTokens:1024,ThinkingBudget:0,DeviceProfile:'auto',ReasoningEffort:'xhigh'};
+ const expected={Context:262144,Budget:49152,Reserve:4096,HostMiB:12288,Prefill:256,MaxTokens:0,KvType:'int8',Concurrency:1,RetainedSessions:1,DraftTokens:3,SpeculativeMode:'mtp',DraftPolicy:'adaptive',NgramDrafts:0,NgramMinMatch:12,VisionResidency:'cpu',VisionTokens:1024,ThinkingBudget:0,DeviceProfile:'auto',ReasoningEffort:'xhigh'};
  for(const [key,value] of Object.entries(expected))assert.equal(await page.locator('[data-param='+key+']').inputValue(),String(value),key);
+ for(const key of ['SinkTokens','RecentTokens'])assert.equal(await page.locator('[data-param='+key+']').inputValue(),'',key+' auto');
  for(const key of ['Vision','FastPrefill'])assert.equal(await page.locator('[data-param='+key+']').isChecked(),true,key);
  assert.equal(await page.locator('[data-param=PreserveThinking]').inputValue(),'true');
  assert.equal(await page.locator('[data-output-mode]').inputValue(),'unlimited');
@@ -304,6 +305,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  await page.waitForFunction(()=>document.querySelector('[data-draft-state]').textContent.includes('已自动保存'));
  const releaseDraft=await page.evaluate(()=>JSON.parse(localStorage.getItem('kvmem-launch-draft-v2')).parameters);
  for(const [key,value] of Object.entries(expected))assert.equal(releaseDraft[key],value,'persisted '+key);
+ for(const key of ['SinkTokens','RecentTokens'])assert.equal(key in releaseDraft,false,'auto '+key+' omitted');
  await page.locator('[data-preset-undo]').click();
  assert.equal(await page.locator('[data-param=Model]').inputValue(),'C:/models/my-existing-model.ninfer');
  assert.ok(mutations.every(url=>['/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(new URL(url).pathname)),

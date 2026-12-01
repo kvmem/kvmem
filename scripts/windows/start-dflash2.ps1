@@ -40,7 +40,6 @@ $forward = @{
     Concurrency = 1; RetainedSessions = 1
     Vision = $true; VisionResidency = 'cpu'; VisionTokens = 1024
     DeviceProfile = 'off'; ThinkingBudget = 8192
-    SinkTokens = 12288; RecentTokens = 1024
     WorkerArgs = @('--gdn-state-fp16', '--cuda-graph-allowance-mib', '64')
 }
 foreach ($entry in $PSBoundParameters.GetEnumerator()) { $forward[$entry.Key] = $entry.Value }

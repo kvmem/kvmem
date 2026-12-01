@@ -163,7 +163,7 @@ class LayerwiseProductTest(unittest.TestCase):
                 self.assertIs(type(result['effective_parameters']['Vision']), bool)
                 self.assertIs(type(result['effective_parameters']['TensorParallel']), bool)
         for backend, block in (('llamacpp',32),('ninfer',64)):
-            data = self.config(backend, Budget=block, Reserve=block, SinkTokens=0, RecentTokens=0)
+            data = self.config(backend, Budget=2*block, Reserve=block, SinkTokens=0, RecentTokens=0)
             config = self.directory / 'input.json';config.write_text(json.dumps(data['parameters']),encoding='utf-8')
             run = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
                 '-File',str(ROOT/'scripts/windows/describe-launch-json.ps1'),'-BackendRoot',str(ROOT),
@@ -245,8 +245,11 @@ class LayerwiseProductTest(unittest.TestCase):
                                        '-Reserve', '256', '-HostMiB', '1024'], capture_output=True, timeout=20)
         self.assertEqual(run.returncode, 0, run.stderr.decode('utf-8', 'replace'))
         explicit = json.loads(run.stdout.decode('utf-8-sig'))
-        self.assertEqual(explicit['argv'][explicit['argv'].index('--kvmem-recent-tokens') + 1], '0')
+        self.assertNotIn('--kvmem-sink-tokens', explicit['argv'])
+        self.assertNotIn('--kvmem-recent-tokens', explicit['argv'])
         self.assertEqual(explicit['effective_parameters']['Budget'], 1024)
+        self.assertEqual(explicit['effective_parameters']['SinkTokens'], 256)
+        self.assertEqual(explicit['effective_parameters']['RecentTokens'], 256)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows Poly frontend preview')
     def test_windows_poly_guess_translation_preserves_native_auto_bands(self):
@@ -272,7 +275,8 @@ class LayerwiseProductTest(unittest.TestCase):
         legacy_run = self.poly()
         self.assertEqual(legacy_run.returncode, 0, legacy_run.stderr)
         old = json.loads(legacy_run.stdout)['args']
-        self.assertEqual(old[old.index('--kvmem-recent-tokens') + 1], '64')
+        self.assertNotIn('--kvmem-sink-tokens', old)
+        self.assertNotIn('--kvmem-recent-tokens', old)
         self.assertEqual(old[old.index('--kvmem-host-mib') + 1], '4096')
         self.assertNotIn('--kvmem-recall-strategy', old)
         run = self.poly('--recall-strategy', 'layerwise', '--reserve', '32')
@@ -285,8 +289,13 @@ class LayerwiseProductTest(unittest.TestCase):
         self.assertEqual(args[args.index('--prompt-batch') + 1], '512')
         run = self.poly('--recall-strategy', 'layerwise', '--sink', '0', '--recent', '0', '--host-mib', '8192')
         args = json.loads(run.stdout)['args']
-        self.assertEqual(args[args.index('--kvmem-recent-tokens') + 1], '0')
+        self.assertNotIn('--kvmem-sink-tokens', args)
+        self.assertNotIn('--kvmem-recent-tokens', args)
         self.assertEqual(args[args.index('--kvmem-host-mib') + 1], '8192')
+        explicit_run = self.poly('--recall-strategy', 'layerwise', '--sink', '64', '--recent', '96', '--host-mib', '8192')
+        explicit_args = json.loads(explicit_run.stdout)['args']
+        self.assertEqual(explicit_args[explicit_args.index('--kvmem-sink-tokens') + 1], '64')
+        self.assertEqual(explicit_args[explicit_args.index('--kvmem-recent-tokens') + 1], '96')
 
     def test_poly_frontend_own_policy_guess_and_raw_override_boundaries(self):
         missing = self.poly('--recall-strategy', 'layerwise', '--mtp-drafts', '2')

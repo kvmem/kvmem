@@ -1,4 +1,4 @@
-// Exact primary-source fixtures: kvmem-vllm 72a81cc, third_party/qw3/src/kvmem_store.cpp.
+// Independent reference oracle for the unified symmetric keep-band contract.
 #include "kvmem/kvmem_store.hpp"
 #include <algorithm>
 #include <limits>
@@ -33,9 +33,10 @@ KvMemKeepAllocation resolve_kvmem_keep_allocation(
         throw std::runtime_error(
             "KVMem keep allocation requires block_tokens > 0");
     }
-    if (select_budget < block_tokens) {
+    const uint32_t budget_blocks = select_budget / block_tokens;
+    if (budget_blocks < 2) {
         throw std::runtime_error(
-            "KVMem selection budget must contain at least one block");
+            "KVMem selection budget must contain at least two blocks");
     }
     if (sink_blocks >= 0 && sink_tokens >= 0) {
         throw std::runtime_error(
@@ -46,18 +47,23 @@ KvMemKeepAllocation resolve_kvmem_keep_allocation(
             "KVMem recent allocation cannot specify both blocks and tokens");
     }
 
-    KvMemKeepAllocation out;
-    const uint32_t budget_blocks = select_budget / block_tokens;
+    const uint32_t raw_auto_tokens = clamp_u32(ceil_percent(select_budget, 1), 1024, 2048);
+    const uint32_t raw_auto_blocks = ceil_div_u32(raw_auto_tokens, block_tokens);
+    const uint32_t cap_blocks = std::max<uint32_t>(1u, budget_blocks / 4u);
+    const uint32_t auto_blocks = std::min(raw_auto_blocks, cap_blocks);
+    const uint32_t auto_target_tokens =
+        raw_auto_blocks <= cap_blocks ? raw_auto_tokens : auto_blocks * block_tokens;
+    const uint32_t auto_effective_tokens = auto_blocks * block_tokens;
 
+    KvMemKeepAllocation out;
     auto resolve_band = [&](int64_t explicit_blocks,
                             int64_t explicit_tokens,
-                            uint32_t auto_tokens,
                             const char *name,
                             uint32_t &target_tokens,
                             uint32_t &blocks,
                             uint32_t &effective_tokens,
                             KvMemKeepSource &source) {
-        if (explicit_blocks >= 0) {
+        if (explicit_blocks > 0) {
             if (static_cast<uint64_t>(explicit_blocks) >
                 std::numeric_limits<uint32_t>::max()) {
                 throw std::runtime_error(
@@ -77,40 +83,38 @@ KvMemKeepAllocation resolve_kvmem_keep_allocation(
             source = KvMemKeepSource::Blocks;
             return;
         }
-
-        const uint64_t requested = explicit_tokens >= 0
-            ? static_cast<uint64_t>(explicit_tokens)
-            : static_cast<uint64_t>(auto_tokens);
-        if (requested > std::numeric_limits<uint32_t>::max()) {
-            throw std::runtime_error(
-                std::string("KVMem ") + name +
-                " token allocation is too large");
+        if (explicit_tokens > 0) {
+            if (static_cast<uint64_t>(explicit_tokens) >
+                std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error(
+                    std::string("KVMem ") + name +
+                    " token allocation is too large");
+            }
+            target_tokens = static_cast<uint32_t>(explicit_tokens);
+            blocks = ceil_div_u32(target_tokens, block_tokens);
+            const uint64_t rounded_tokens =
+                static_cast<uint64_t>(blocks) * block_tokens;
+            if (rounded_tokens > std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error(
+                    std::string("KVMem ") + name +
+                    " rounded token allocation overflows accounting");
+            }
+            effective_tokens = static_cast<uint32_t>(rounded_tokens);
+            source = KvMemKeepSource::Tokens;
+            return;
         }
-        target_tokens = static_cast<uint32_t>(requested);
-        blocks = ceil_div_u32(target_tokens, block_tokens);
-        const uint64_t rounded_tokens =
-            static_cast<uint64_t>(blocks) * block_tokens;
-        if (rounded_tokens > std::numeric_limits<uint32_t>::max()) {
-            throw std::runtime_error(
-                std::string("KVMem ") + name +
-                " rounded token allocation overflows accounting");
-        }
-        effective_tokens = static_cast<uint32_t>(rounded_tokens);
-        source = explicit_tokens >= 0
-            ? KvMemKeepSource::Tokens
-            : KvMemKeepSource::Auto;
+        target_tokens = auto_target_tokens;
+        blocks = auto_blocks;
+        effective_tokens = auto_effective_tokens;
+        source = KvMemKeepSource::Auto;
     };
 
-    const uint32_t auto_sink_tokens =
-        clamp_u32(ceil_percent(select_budget, 1), 1024, 2048);
-    const uint32_t auto_recent_tokens =
-        clamp_u32(ceil_percent(select_budget, 8), 4096, 16384);
     resolve_band(
-        sink_blocks, sink_tokens, auto_sink_tokens, "sink",
+        sink_blocks, sink_tokens, "sink",
         out.sink_target_tokens, out.sink_blocks,
         out.sink_effective_tokens, out.sink_source);
     resolve_band(
-        recent_blocks, recent_tokens, auto_recent_tokens, "recent",
+        recent_blocks, recent_tokens, "recent",
         out.recent_target_tokens, out.recent_blocks,
         out.recent_effective_tokens, out.recent_source);
 

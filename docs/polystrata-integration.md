@@ -303,9 +303,16 @@ the worker capability before launch. Native `KVMEM_BLOCKS` and `/props` report
 the effective value. Changing the value requires a service restart; all native
 slots, MTP state and retained histories in that process share it.
 
-B, R, sink and recent remain token counts. B must be at least 128; B/R/sink/recent
-round down to the selected block size with a configuration notice. R/recent must contain at least one block,
-sink + recent must fit B, B + R must fit context, and prefill is capped at the effective R with a configuration notice.
+B, R, sink and recent remain token counts. B must be at least two blocks
+(64 for 32-token blocks, 128 for 64-token blocks); B and R round down to the
+selected block size with a configuration notice, and R must contain at least one
+block. Sink and recent share the unified keep-band contract across all KVMem
+backends: omitted, `0`, or `auto` resolves symmetrically via
+`min(ceil_div(clamp(ceil(1% * B), 1024, 2048), block), max(1, (B/block)/4)) * block`
+(at least one block each), while positive explicit token counts round upward to
+whole blocks. `sink + recent` must fit B, `B + R` must fit context, and prefill
+is capped at the effective R with a configuration notice. Native `KVMEM_KEEP`,
+`INFO`, and `/props` report the effective sink/recent tokens and sources.
 For example, B=160, R=32, sink=32, recent=32, prefill=32 is valid with 32-token
 blocks. Native Q8 channel groups and the attention sampling cadence stay at 32;
 they are independent of KV management blocks.

@@ -132,8 +132,8 @@ The right sidebar has one built-in template: **NInfer · 0.18 resources + C**, r
 It uses context 204800, GPU history 36864, reserve 16384, RAM history 12288 MiB,
 prefill 256, output limit 16384, INT8 KV, one concurrent request and one retained session.
 It enables adaptive MTP with 4 drafts, N-gram with 31 drafts/minimum match 12,
-CPU-resident vision with 1024 tokens, and thinking budget 8192. Sink/recent are
-12288/1024. Current source builds use graph recall C (Mean-K page softmax plus query graph propagation, accumulated attention under pressure). Legacy LRFU/max controls are removed; old draft/template ranking values are omitted from launch requests. Published 0.18 binaries retain their original ranking.
+CPU-resident vision with 1024 tokens, and thinking budget 8192. Sink/recent default
+to unified `auto` (omitted/`0`: symmetric 1% of B clamped to 1024..2048, capped at B/4, at least 1 block each; existing saved drafts or templates with explicit numbers such as 12288/1024 are preserved untouched). Current source builds use graph recall C (Mean-K page softmax plus query graph propagation, accumulated attention under pressure). Legacy LRFU/max controls are removed; old draft/template ranking values are omitted from launch requests. Published 0.18 binaries retain their original ranking.
 The original `v0.18.0` Git tag predates the sink/recent release update.
 The recipe requires a model with Vision/MTP support. Other built-in recipes were removed;
 personal templates are unaffected. Model/worker paths are retained per backend;

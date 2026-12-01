@@ -95,7 +95,7 @@
   let saveTimer=null, dirty=false, saveError=false, templateTab='builtin';
   // Paths and physical GPU placement are local choices, never baked into recipes.
   const commonPreset={Context:262144,Budget:47104,Reserve:2048,HostMiB:12288,MaxTokens:0,
-    SinkTokens:12288,RecentTokens:1024,Concurrency:1,RetainedSessions:1,ThinkingBudget:16384,
+    SinkTokens:'',RecentTokens:'',Concurrency:1,RetainedSessions:1,ThinkingBudget:16384,
     ReasoningEffort:'xhigh',PreserveThinking:true,SpeculativeMode:'mtp',VisionResidency:'cpu',VisionTokens:1024,
     QueryScorer:'page-softmax',GraphAlpha:0.2,Lrfu:false,ScoreAggregation:'mean',QueryMaxTokens:512,QueryReplayMaxTokens:2048};
   const ninferDefaultPreset={...commonPreset,Backend:'ninfer',QueryMaxTokens:0,QueryReplayMaxTokens:0,ThinkingMode:'on',ThinkingBudget:0,KvType:'int8',Prefill:256,DraftTokens:4,DraftPolicy:'adaptive',NgramDrafts:31,NgramMinMatch:12,FastPrefill:true,DeviceProfile:'auto',Vision:true};
@@ -122,7 +122,7 @@
     {id:'polystrata-gemma4',title:['PolyStrata · Gemma 4 26B-A4B','PolyStrata · Gemma 4 26B-A4B'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:2048,KvType:'f16',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',ModelAlias:'kvmem-polystrata-gemma4',Vision:false,RetainedSessions:2,VramReserveMiB:512},note:['Gemma 4 26B-A4B；启用 MTP 时选择匹配的 assistant GGUF。','Gemma 4 26B-A4B; select its matching assistant GGUF to enable MTP.']},
     {id:'polystrata-inkling2',title:['PolyStrata · Inkling 2 Mini','PolyStrata · Inkling 2 Mini'],
       parameters:{...commonPreset,Backend:'polystrata',Context:16384,Budget:8192,Reserve:4096,HostMiB:2048,
-        KvType:'f16',Prefill:4096,SinkTokens:128,RecentTokens:256,ThinkingMode:'off',ThinkingBudget:0,
+        KvType:'f16',Prefill:4096,ThinkingMode:'off',ThinkingBudget:0,
         SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',ModelAlias:'kvmem-polystrata-inkling2',Vision:false,
         RetainedSessions:1,VramReserveMiB:256,WorkerArgs:['--attn-requant','q5_0','--loop-bf16','--expert-swaps','0']},
       note:['Windows CUDA · Mainline_Support 权重 · FP16 KV · 单会话文本','Windows CUDA · Mainline_Support weights · FP16 KV · single text session']},
@@ -138,7 +138,18 @@
   ].map(p=>({...p,note:p.note||['256K 上下文 · 46K 驻留 · 2K 生成预留','256K context · 46K resident · 2K reserve']}));
   const enginePreset=backend=>structuredClone(presets.find(p=>p.parameters.Backend===backend).parameters);
   const BACKENDS_KEY='kvmem-launch-backends-v1';
-  const defaults={Backend:'ninfer',Model:'',Worker:'',Gpu:'',Context:262144,Budget:32768,HostMiB:16384,Reserve:1024,Prefill:128,MaxTokens:1024,Port:18200,ListenHost:'127.0.0.1',SinkTokens:12288,RecentTokens:1024};
+  const defaults={Backend:'ninfer',Model:'',Worker:'',Gpu:'',Context:262144,Budget:32768,HostMiB:16384,Reserve:1024,Prefill:128,MaxTokens:1024,Port:18200,ListenHost:'127.0.0.1',SinkTokens:'',RecentTokens:''};
+  function computeAutoKeepTokens(budget, block) {
+    if (!Number.isInteger(block) || block <= 0 || !Number.isInteger(budget) || budget < 2 * block) return null;
+    const alignedBudget = Math.floor(budget / block) * block;
+    if (alignedBudget < 2 * block) return null;
+    const budgetBlocks = Math.floor(alignedBudget / block);
+    const onePct = Math.floor((alignedBudget + 99) / 100);
+    const rawTokens = Math.min(2048, Math.max(1024, onePct));
+    const rawBlocks = Math.floor((rawTokens + block - 1) / block);
+    const capBlocks = Math.max(1, Math.floor(budgetBlocks / 4));
+    return Math.min(rawBlocks, capBlocks) * block;
+  }
   // Resource and feature edits belong to each engine; placement and listener stay explicit.
   const sharedSettings=['Gpu','Port','ListenHost'];
   const names={llamacpp:'llama.cpp · Dense',ninfer:'NInfer · Dense',polystrata:'PolyStrata · MoE',radiance:'Radiance · AMD'};
@@ -457,7 +468,7 @@
     root.querySelectorAll('[data-param]').forEach(el=>{
       if((el.disabled&&el.dataset.keepDraft!=='true')||el.dataset.secret==='true')return;
       if(el.dataset.param==='CudaGraphAllowanceMiB')return;
-      if((el.dataset.param==='LayerwiseCheckpointTarget'||el.dataset.param==='LayerwiseSampleThinking')&&el.value==='')return;
+      if(['LayerwiseCheckpointTarget','LayerwiseSampleThinking','SinkTokens','RecentTokens'].includes(el.dataset.param)&&el.value==='')return;
       if(Object.hasOwn(layerwiseResources,el.dataset.param)&&(el.value===''||!resourceOverride(el)))return;
       const value=el.dataset.booleanSelect==='true'?el.value==='true':el.type==='checkbox'?(el.dataset.inverted==='true'?!el.checked:el.checked):el.multiple?Array.from(el.selectedOptions).map(x=>x.value).join(','):(el.type==='number'||el.dataset.valueType==='number')&&el.value!==''?Number(el.value):el.value;
       parameters[el.dataset.param]=el.dataset.idleSessions==='true'&&value!==''?Number(value)+1:value;
@@ -625,7 +636,11 @@
       if(result.token_settings){
         const plan=result.token_settings,labels={Budget:tr('历史 KV 预算','History KV budget'),Reserve:tr('生成预留空间','Generation reserve'),Prefill:tr('预填充块大小','Prefill chunk'),SinkTokens:tr('保留前缀','Retained prefix'),RecentTokens:tr('保留后缀','Retained suffix')};
         row(tr('实际 KV 块大小','Effective KV block size'),`${plan.block_tokens} tokens`,p.Backend==='polystrata'?'BlockTokens':null);
-        for(const [key,label] of Object.entries(labels)){const before=plan.requested[key],after=plan.effective[key];row(label,`${before===after?after:`${before} → ${after}`} tokens`+(before===after?'':tr(' · 已自动调整',' · Adjusted automatically')),key);}
+        for(const [key,label] of Object.entries(labels)){
+          const before=plan.requested[key],after=plan.effective[key];
+          if(plan.sources?.[key]==='auto'){row(label,tr(`自动（${after} tokens）`,`Auto (${after} tokens)`),key);}
+          else{row(label,`${before===after?after:`${before} → ${after}`} tokens`+(before===after?'':tr(' · 已自动调整',' · Adjusted automatically')),key);}
+        }
       }
       row(tr('对外模型名','Served model name'),result.effective_settings?.model_alias||p.ModelAlias||tr('未设置别名','No alias configured'),'ModelAlias');
       row(tr('API 访问密钥','API access key'),p.ApiKey?tr('已设置 · 预览隐藏密钥','Configured · Hidden in preview'):tr('未设置','Not configured'),'ApiKey');
@@ -840,7 +855,9 @@
     dependency('LayerwiseMtpHistory',layerwise&&mode==='mtp',tr('仅分层召回的 OWN MTP 使用此选择。','Applies only to layerwise OWN MTP.'));
     const draftSection=root.querySelector('[data-layerwise-drafts]');if(draftSection)draftSection.hidden=!layerwise||!['mtp','dflash2','guess'].includes(mode);
     if(get('LayerwiseMtpHistory'))get('LayerwiseMtpHistory').closest('label').hidden=mode!=='mtp';
-    for(const key of ['SinkTokens','RecentTokens']){const el=get(key);if(el){el.dataset.legacyRequired??=String(el.required);el.required=layerwise?false:el.dataset.legacyRequired==='true';el.placeholder=layerwise?tr('自动','Auto'):'';}}
+    const keepBlock=backend==='radiance'?128:backend==='ninfer'?64:backend==='polystrata'?Number(get('BlockTokens')?.value||32):32;
+    const autoKeep=computeAutoKeepTokens(Number(get('Budget')?.value),keepBlock);
+    for(const key of ['SinkTokens','RecentTokens']){const el=get(key);if(el){el.required=false;el.placeholder=autoKeep!==null?tr(`自动（${autoKeep}）`,`Auto (${autoKeep})`):tr('自动','Auto');}}
     const note=root.querySelector('[data-layerwise-draft-note]');if(note){note.hidden=!layerwise;note.textContent=mode==='dflash2'?tr('DFlash2 保留独立、完整的原生滑窗，不按目标层选页裁剪。','DFlash2 keeps its independent complete native sliding window; target selections do not trim it.'):mode==='guess'?tr('Gemma Guess 使用原生 SharedTarget/SWA 视图，不使用 OWN MTP 历史策略。','Gemma Guess uses its native SharedTarget/SWA view, without an OWN MTP history policy.'):tr('主模型逐层使用当前 Q。MTP 历史来源留空使用 worker 声明的默认值；未声明默认时必须选择。','The target uses current Q at each layer. Omit MTP history to use the worker-declared default; an explicit choice is required when none is declared.');}
     const profile=currentWorkerProfile();
     const retention=profile?.checkpoint_retention,target=get('LayerwiseCheckpointTarget');
@@ -1583,7 +1600,10 @@
     field(panels[0],p,'DiskPath','SSD 存储目录','SSD storage directory','text',null,['canonical 或前向暂存 SSD 任一启用时必填；两者配额分别计费。','Required when either canonical or forward storage SSD is enabled; their quotas remain separate.']);
     const diskBudget=field(panels[0],{DiskMiB:4096,...p},'DiskMiB','SSD 缓存预算 · MiB','SSD cache budget · MiB','number');
     diskBudget.min='1';
-    field(panels[0],p,'SinkTokens','保留开头 · tokens','Keep prefix · tokens','number');field(panels[0],p,'RecentTokens','保留最近 · tokens','Keep recent · tokens','number');
+    const keepNote=['留空或填 0 表示自动（按历史 KV 预算的 1%，限制在 1024–2048 tokens，并按 KV 块向上对齐；极小预算自动收缩至每端不超过 25% 且至少 1 块）。填写正整数则固定该端保留长度。','Leave blank or enter 0 for automatic sizing (1% of history KV budget clamped to 1024–2048 tokens, rounded up to KV blocks; capped at 25% per band and at least 1 block on small budgets). Enter a positive integer to fix this band.'];
+    const sinkInput=field(panels[0],p,'SinkTokens','保留开头 · tokens','Keep prefix · tokens','number',null,keepNote);
+    const recentInput=field(panels[0],p,'RecentTokens','保留最近 · tokens','Keep recent · tokens','number',null,keepNote);
+    sinkInput.required=false;recentInput.required=false;
     const retained=field(panels[0],{...p,RetainedSessions:poly?Math.max(0,p.RetainedSessions-1):p.RetainedSessions},'RetainedSessions','额外保留的空闲会话','Idle sessions to retain','number',null,['不含活动会话；PolyStrata 当前运行槽之外的历史保留目标，实际数量还受共享内存预算约束。','Excludes active sessions. Retention is also bounded by the shared memory budget.']);
     if(poly){retained.dataset.idleSessions='true';retained.max='15';}
     const recallSection=(zh,en,noteZh,noteEn)=>{

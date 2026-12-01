@@ -42,14 +42,17 @@ int main(int argc,char** argv) {
             }
         }
         const auto bands=kvmem::resolve_layerwise_keep_bands(32,131072);
-        check(bands.sink_blocks==41 && bands.recent_blocks==328,"reference auto percentages/clamps changed");
+        check(bands.sink_blocks==41 && bands.recent_blocks==41,"unified symmetric auto percentages/clamps changed");
         kvmem::validate_layerwise_selection_bands(bands,32,32768);
         check(rejects([&]{kvmem::validate_layerwise_selection_bands(bands,32,1024);}),"Query fixed bands silently shrank to B");
         kvmem::validate_layerwise_selection_bands(bands,32,1312,true);
         check(rejects([&]{kvmem::validate_layerwise_selection_bands(bands,32,1280,true);}),"Pressure lost its configured sink bound");
         const auto zero=kvmem::resolve_layerwise_keep_bands(32,128,0,0);
-        check(!zero.sink_blocks && !zero.recent_blocks,"explicit0 became auto");
-        check(rejects([]{kvmem::resolve_layerwise_keep_bands(32,128);}),"invalid tiny auto budget was clamped to legacy bands");
+        const auto omitted=kvmem::resolve_layerwise_keep_bands(32,128);
+        check(zero.sink_blocks==1 && zero.recent_blocks==1 &&
+              zero.sink_blocks==omitted.sink_blocks && zero.recent_blocks==omitted.recent_blocks,
+              "zero and omitted must resolve identically to minimum-one-block symmetric auto");
+        check(rejects([]{kvmem::resolve_layerwise_keep_bands(64,64);}),"single-block startup budget was accepted");
         // Hard pins consume recent room even when the configured S+R fits B.
         // Compare the actual native picker to the exact upstream method body.
         kvmem::KvMemStoreConfig fixed_cfg;fixed_cfg.block_tokens=32;fixed_cfg.select_budget=128;
@@ -72,13 +75,14 @@ int main(int argc,char** argv) {
             }
           }
         kvmem::CliOptions cli;
-        check(!cli.sink_tokens_set && !cli.recent_tokens_set,"absent CLI bands became explicit");
+        check(!cli.sink_tokens_set && !cli.recent_tokens_set && !cli.sink_tokens && !cli.recent_tokens,
+            "absent CLI bands did not default to auto (0)");
         cli.parse("--kvmem-sink-tokens",[](const char*){return "0";});
-        cli.parse("--kvmem-recent-tokens",[](const char*){return "0";});
+        cli.parse("--kvmem-recent-tokens",[](const char*){return "auto";});
         check(cli.sink_tokens_set && cli.recent_tokens_set && !cli.sink_tokens && !cli.recent_tokens,
-            "CLI explicit zero lost its provenance");
+            "CLI 0/auto did not map to auto keep bands");
         std::cout<<"PASS keep-band native oracle cases="<<compared<<", fixed priority cases="<<fixed_cases
-            <<", explicit0/None, finalB/Pressure preconditions, CLI provenance\n";
+            <<", unified 0=auto/min1, finalB/Pressure preconditions, CLI auto\n";
         return 0;
     } catch(const std::exception& error){std::cerr<<"FAIL "<<error.what()<<'\n';return 1;}
 }

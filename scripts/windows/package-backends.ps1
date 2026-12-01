@@ -143,7 +143,7 @@ if ($Backend -eq 'all') {
 }
 # The worker-only launcher uses these modules to validate recall and inspect the selected model.
 $recallFiles = @('scripts/check-recall-worker.py', 'scripts/model_health.py',
-                 'scripts/launcher/__init__.py', 'scripts/launcher/worker.py', 'scripts/launcher/recall.py')
+                 'scripts/launcher/__init__.py', 'scripts/launcher/keep_bands.py', 'scripts/launcher/worker.py', 'scripts/launcher/recall.py')
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
     $recallFiles += 'scripts/model_health_ninfer/' + $name
 }

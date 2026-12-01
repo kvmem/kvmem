@@ -82,7 +82,7 @@ def build_radiance_plan(supplied, root, platform, reveal_secrets, capability):
     for key,low,high in [('CpuThreads',1,256),('VisionCacheMiB',0,65536),('Context',256,2147483647),('Budget',256,2147483647),('Reserve',256,2147483647),
         ('HostMiB',1,1048576),('Prefill',1,2147483647),('Concurrency',1,8),('RetainedSessions',0,1024),
         ('VramReserveMiB',256,65536)]:
-        if strategy(p) == 'layerwise' and key in ('Budget','Reserve'):
+        if strategy(p) == 'layerwise' and key == 'Reserve':
             low = 128
         if not low<=p[key]<=high:raise ValueError(f'{key} must be in [{low},{high}]')
     if p.get('KvType') not in ('fp8','bf16','fp8_v4','k6_v4'):
@@ -115,8 +115,10 @@ def build_radiance_plan(supplied, root, platform, reveal_secrets, capability):
     for flag,key in [('--model','Model'),('--radiance-home','RadianceHome'),('--host','ListenHost'),('--port','Port'),
         ('--max-model-len','Context'),('--max-num-seqs','Concurrency'),('--max-num-batched-tokens','Prefill'),
         ('--kvmem-budget','Budget'),('--kvmem-gen-reserve','Reserve'),('--kvmem-host-mib','HostMiB'),
-        ('--kvmem-sink-tokens','SinkTokens'),('--kvmem-recent-tokens','RecentTokens'),('--kvmem-sessions','RetainedSessions'),
+        ('--kvmem-sessions','RetainedSessions'),
         ('--kv-cache-dtype','KvType'),('--state-cache-dtype','StateCacheType'),('--gpu-headroom-mib','VramReserveMiB'),('--num-speculative-tokens','MtpDrafts')]:pair(flag,p[key])
+    for flag,key in [('--kvmem-sink-tokens','SinkTokens'),('--kvmem-recent-tokens','RecentTokens')]:
+        if tokens['sources'][key]=='explicit':pair(flag,p[key])
     argv+=['--tp',str(len(gpu_ids)),'--tp-wire','exact','--no-prefix-cache','--host-pool-mib',str(p['WeightHostMiB']),'--prefix-cache-mib','0',
            '--placement',p['WeightPlacement'],'--embedding-placement',p['EmbeddingPlacement'],
            '--draft-window',p['DraftPolicy'],'--kvmem','--kvmem-block-tokens','128']

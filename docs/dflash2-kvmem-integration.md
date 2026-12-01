@@ -115,7 +115,7 @@ The artifact must contain the IQ3 target and imported DFlash2 companion. The pro
 logical context **262144**, history budget **36864**, generation reserve **10240**, five fixed
 DFlash2 drafts, no n-gram, INT8 KV, FP16 GDN, prefill 256, CPU Vision capped at 1024 merged tokens,
 one lane/session, 12 GiB host payload, LRFU lambda 0.5/top fraction 0.9/max aggregation,
-sink/recent 12288/1024, no SSD and a **64 MiB CUDA Graph planning allowance**. Startup output and
+unified `auto` sink/recent (with DFlash2 keeping effective recent at least its draft ring; the historical 2026-10-18 Task 2 runs below used explicit 12288/1024), no SSD and a **64 MiB CUDA Graph planning allowance**. Startup output and
 thinking defaults remain 16384/8192. `-Context` can override the logical context.
 
 On the RTX 5060 Ti the short text and CPU image probes pass; graph capture actually consumes

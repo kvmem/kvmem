@@ -23,8 +23,8 @@ struct llama_kvmem_params {
     uint32_t block_tokens;  // 0 → 32
     uint32_t budget;        // tokens; 0 → use n_ctx (identity / no sparse)
     uint32_t gen_reserve;   // tokens; 0 → 256
-    uint32_t sink_tokens;   // 0 → one block
-    uint32_t recent_tokens; // 0 → pressure uses newest tail only
+    uint32_t sink_tokens;   // 0 → unified auto (1% B clamped 1024..2048, min 1 block, <= B/4)
+    uint32_t recent_tokens; // 0 → unified auto (same symmetric rule; min 1 block)
     int32_t  method;        // 0 recency, 1 retrieval (CLI default 1)
     bool     lrfu = false;
     double   lrfu_lambda = 0.5;

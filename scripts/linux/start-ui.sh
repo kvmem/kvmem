@@ -13,7 +13,7 @@ for argument in "$@"; do
         *) args+=("$argument") ;;
     esac
 done
-for relative in scripts/local-console.py scripts/launcher/config.py scripts/launcher/plan.py \
+for relative in scripts/local-console.py scripts/launcher/config.py scripts/launcher/keep_bands.py scripts/launcher/plan.py \
     scripts/launcher/export.py scripts/launcher/systemd.py scripts/launcher/process_linux.py \
     scripts/launcher/services.py scripts/launcher/worker.py \
     scripts/launcher-capabilities.json scripts/console_chat.py scripts/model_health.py \
