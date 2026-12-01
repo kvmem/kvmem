@@ -185,11 +185,22 @@ class Worker {
     def test_old_worker_keeps_explicit_positive_query_limits(self):
         self.contract_file.write_text('{"backend":"ninfer"}')
         for shell in SHELLS:
+            # All capability-gated options explicit: no capability probe needed.
             result = self.plan(self.run_launcher(shell, 'start-backend.ps1',
-                ['-QueryMaxTokens', '512', '-QueryReplayMaxTokens', '2048'], dry=False))
+                ['-QueryMaxTokens', '512', '-QueryReplayMaxTokens', '2048',
+                 '-SinkTokens', '1024', '-RecentTokens', '1024'], dry=False))
             self.assertFalse(self.probe_file.exists())
-            for flag, value in (('--kvmem-query-max-tokens', '512'), ('--kvmem-query-replay-max-tokens', '2048')):
+            for flag, value in (('--kvmem-query-max-tokens', '512'), ('--kvmem-query-replay-max-tokens', '2048'),
+                                ('--kvmem-sink-tokens', '1024'), ('--kvmem-recent-tokens', '1024')):
                 self.assertEqual(result['received'][result['received'].index(flag) + 1], value)
+            # Omitted (auto) keep bands against an old worker lacking keep_allocation_revision
+            # must probe and inject the unified auto values (1024/1024 at B=32768).
+            bridged = self.plan(self.run_launcher(shell, 'start-backend.ps1',
+                ['-QueryMaxTokens', '512', '-QueryReplayMaxTokens', '2048'], dry=False))
+            self.assertTrue(self.probe_file.exists())
+            for flag, value in (('--kvmem-sink-tokens', '1024'), ('--kvmem-recent-tokens', '1024')):
+                self.assertEqual(bridged['received'][bridged['received'].index(flag) + 1], value)
+            self.probe_file.unlink()
 
     def test_worker_args_cannot_bypass_query_capability_check(self):
         self.contract_file.write_text('{"backend":"ninfer"}')

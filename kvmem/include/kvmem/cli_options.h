@@ -27,7 +27,8 @@ struct CliOptions {
     static constexpr uint64_t default_host_bytes = uint64_t(16384) << 20;
     bool enabled = false, lrfu = false;
     int enabled_override = -1;
-    uint32_t budget = 0, gen_reserve = 0, sink_tokens = 0, recent_tokens = 64, sessions = 4;
+    uint32_t budget = 0, gen_reserve = 0, sink_tokens = 0, recent_tokens = 0, sessions = 4;
+    uint32_t requested_sink_tokens = 0, requested_recent_tokens = 0;
     uint64_t payload_host_bytes = 0, payload_disk_bytes = 0;
     std::string payload_disk_dir;
     double lrfu_lambda = 0.5, lrfu_top_fraction = 0.9;
@@ -67,6 +68,12 @@ struct CliOptions {
         return uint32_t(number);
     }
 
+    static uint32_t keep_tokens_arg(const std::string & name, const char * value) {
+        const std::string text(value ? value : "");
+        if (text == "auto") return 0;
+        return integer(name, value, 0);
+    }
+
     template<class Need> bool parse(const std::string & arg, const Need & need) {
         reject_retired_storage_option(arg);
         if (arg == "--kvmem" || arg == "--no-kvmem") {
@@ -93,8 +100,8 @@ struct CliOptions {
             layerwise_limits_set=true;
         }
         else if (arg == "--kvmem-gen-reserve") gen_reserve = integer(arg, need(arg.c_str()), 1);
-        else if (arg == "--kvmem-sink-tokens") {sink_tokens = integer(arg, need(arg.c_str()), 0);sink_tokens_set=true;}
-        else if (arg == "--kvmem-recent-tokens") {recent_tokens = integer(arg, need(arg.c_str()), 0);recent_tokens_set=true;}
+        else if (arg == "--kvmem-sink-tokens") {sink_tokens = keep_tokens_arg(arg, need(arg.c_str()));requested_sink_tokens = sink_tokens;sink_tokens_set=true;}
+        else if (arg == "--kvmem-recent-tokens") {recent_tokens = keep_tokens_arg(arg, need(arg.c_str()));requested_recent_tokens = recent_tokens;recent_tokens_set=true;}
         else if (arg == "--kvmem-cache-min-tokens") {
             cache_min_tokens = integer(arg, need(arg.c_str()), 0);
             auxiliary_set |= cache_min_tokens != 0;

@@ -1,3 +1,4 @@
+#include "kvmem/keep_bands.hpp"
 #include "kvmem/query_policy.hpp"
 #include "llama-kvmem-driver.h"
 #include "llama-kvmem-snapshot-stats.h"
@@ -829,7 +830,13 @@ void llama_driver_validate_capacity(const LlamaEngineState & st, const kvmem_pro
         if (!groups.empty() && lo < groups.back().second) groups.back().second = hi;
         else groups.emplace_back(lo, hi);
     }
-    const uint32_t sink = std::max(1u, st.kparams.sink_tokens / block);
+    const uint32_t sink = kvmem::resolve_unified_keep_allocation(
+        block,
+        st.kparams.budget,
+        -1,
+        -1,
+        st.kparams.sink_tokens > 0 ? static_cast<int64_t>(st.kparams.sink_tokens) : -1,
+        st.kparams.recent_tokens > 0 ? static_cast<int64_t>(st.kparams.recent_tokens) : -1).sink_blocks;
     for (const auto & group : groups) {
         if (group.second - group.first + std::min(group.first, sink) > budget)
             throw std::invalid_argument("image group exceeds KV budget; reduce --image-max-tokens or increase --kvmem-budget");

@@ -101,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "4bdab11217bcd67dec26cfac903676107a9fa11c",
+    "patched_tree": "cbccf0b76c8cbd6b4452a271499086065d782aae",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -218,6 +218,16 @@
           "ninfer-layerwise-auto-staging"
         ],
         "after_tree": "4bdab11217bcd67dec26cfac903676107a9fa11c"
+      },
+      {
+        "id": "ninfer-unified-auto-keep",
+        "path": "backends/patches/ninfer-unified-auto-keep.patch",
+        "sha256": "20b3016de27fd943afa4030c3b038e42518e2a2826b380856c120a5de428f0ad",
+        "requires": [
+          "ninfer-host-kv-capacity-warning"
+        ],
+        "after_tree": "cbccf0b76c8cbd6b4452a271499086065d782aae",
+        "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and /props + KVMEM_KEEP reporting."
       }
     ]
   },
@@ -227,7 +237,7 @@
     "base_commit": "36e654b1b7eb4cb462202445be296ba012c75edf",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini, including Inkling FP8 KV on Windows CUDA, with the Terminal frontend, monitor and chat contracts. Inkling DSpark drafting is opt-in with FP16 or FP8 target KV and a draft cache bounded by the history budget. Inkling text requests support isolated active slots and retained histories with per-slot dSpark.",
-    "patched_tree": "e876d1d74d227067e386d76a52ee0b0af6f0dac7",
+    "patched_tree": "6199dea3d8123a3861049953a8b6b8d64a05c653",
     "patches": [
       {
         "id": "kvmem",
@@ -298,6 +308,16 @@
           "inkling-multisession"
         ],
         "after_tree": "e876d1d74d227067e386d76a52ee0b0af6f0dac7"
+      },
+      {
+        "id": "polystrata-unified-auto-keep",
+        "path": "backends/patches/polystrata-unified-auto-keep.patch",
+        "sha256": "1887eb14a421bec132d94a9b67e4ca2227b8ae7201628605a879ddddde3fc070",
+        "requires": [
+          "generated-history"
+        ],
+        "after_tree": "6199dea3d8123a3861049953a8b6b8d64a05c653",
+        "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and INFO + /props + KVMEM_KEEP reporting."
       }
     ]
   }

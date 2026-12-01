@@ -81,16 +81,17 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(configured.returncode,0,configured.stderr)
                 argv=json.loads(configured.stdout)['args']
                 self.assertEqual(argv[argv.index('--kvmem-block-tokens')+1],str(size))
-            for invalid in (['--kvmem-block-tokens','16'],['--kvmem-block-tokens','32','--budget','96'],
+            for invalid in (['--kvmem-block-tokens','16'],['--kvmem-block-tokens','32','--budget','32'],
+                            ['--kvmem-block-tokens','64','--budget','64'],
                             ['--kvmem-block-tokens','64','--reserve','32'],
-                            ['--kvmem-block-tokens','32','--recent','16'],
+                            ['--kvmem-block-tokens','32','--budget','128','--sink','96','--recent','64'],
                             ['--','--kvmem-block-tokens','32']):
                 self.assertEqual(run(invalid).returncode,2,invalid)
             rounded = run(['--budget','10001','--reserve','1001','--prefill','999','--sink','101','--recent','101'])
             self.assertEqual(rounded.returncode,0,rounded.stderr)
             plan = json.loads(rounded.stdout)
             expected = {'--kvmem-block-tokens':'32','--kvmem-budget':'9984','--kvmem-gen-reserve':'992',
-                        '--prompt-batch':'992','--kvmem-sink-tokens':'96','--kvmem-recent-tokens':'96'}
+                        '--prompt-batch':'992','--kvmem-sink-tokens':'128','--kvmem-recent-tokens':'128'}
             for flag, value in expected.items():
                 self.assertEqual(plan['args'][plan['args'].index(flag)+1],value)
             self.assertEqual(len(plan['token_adjustments']),5)
@@ -107,7 +108,7 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(launched.returncode,0,launched.stderr)
                 shared = json.loads(launched.stdout[launched.stdout.index('{'):])
                 self.assertEqual(shared['token_settings']['block_tokens'],32)
-                self.assertEqual(shared['token_settings']['effective'],dict(Budget=9984,Reserve=992,Prefill=992,SinkTokens=96,RecentTokens=96,Context=262144))
+                self.assertEqual(shared['token_settings']['effective'],dict(Budget=9984,Reserve=992,Prefill=992,SinkTokens=128,RecentTokens=128,Context=262144))
                 self.assertEqual(len(shared['token_settings']['adjustments']),5)
                 for flag,value in expected.items():
                     self.assertEqual(shared['native_argv'][shared['native_argv'].index(flag)+1],value)
@@ -179,8 +180,8 @@ class WrapperTest(unittest.TestCase):
             unlimited = run(["--max-tokens","0"])
             self.assertEqual(unlimited.returncode,0,unlimited.stderr)
             self.assertIsNone(json.loads(unlimited.stdout)["kvmem_default_max_tokens"])
-            for extra in (["--budget","0"], ["--budget","127"], ["--reserve","31"], ["--context","2147483648"],
-                          ["--prefill","0"], ["--max-tokens","-1"], ["--recent","0"], ["--sink","4096"],
+            for extra in (["--budget","0"], ["--budget","63"], ["--reserve","31"], ["--context","2147483648"],
+                          ["--prefill","0"], ["--max-tokens","-1"], ["--recent","-1"], ["--recent","4096"], ["--sink","4096"],
                           ["--host-mib","0"], ["--port","65536"], ["--lrfu-lambda","nan"], ["--lrfu-top-frac","0"],
                           ["--host","0.0.0.0"], ["--gpu","GPU-a,GPU-b"], ["--concurrency","9"],
                           ["--gpu","GPU-a,GPU-a","--concurrency","2"], ["--concurrency","9"],

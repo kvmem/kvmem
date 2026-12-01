@@ -33,7 +33,8 @@ module.exports = async function settingsChecks({browser,base,info}) {
   previews.push(route.request().postDataJSON().parameters);
   await route.fulfill({json:{argv:['fixture-worker','--kvmem-gen-reserve','1024'],environment:{},token_settings:{block_tokens:64,
     requested:{Budget:10001,Reserve:1001,Prefill:999,SinkTokens:101,RecentTokens:101},
-    effective:{Budget:9984,Reserve:960,Prefill:896,SinkTokens:64,RecentTokens:64}}}});
+    effective:{Budget:9984,Reserve:960,Prefill:896,SinkTokens:128,RecentTokens:128},
+    sources:{SinkTokens:'explicit',RecentTokens:'explicit'}}}});
  });
  const field=key=>page.locator(`[data-param=${key}]`);
  const group=index=>page.locator(`#launch-tab-${index>=2?index+1:index}`).click();

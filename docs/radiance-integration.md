@@ -112,7 +112,7 @@ CPU `encode_ms` 是视觉算子执行的 wall time，包含执行中的权重触
 | Block size | 128 tokens |
 | Host KV 上限 | 9216 MiB |
 | GPU 余量 | 256 MiB |
-| Sink / recent | auto (-1) |
+| Sink / recent | auto（省略 / `0` / `auto`，统一公式：1% B 夹紧在 1024..2048，不超过 B/4 且各至少 1 块） |
 | Embedding / 视觉 | CPU 内存 / 纯文本 |
 | 循环生成 | 启用 |
 | 并发 | 1 |

@@ -1,0 +1,146 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index b99ee02..e73c34e 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -34,6 +34,8 @@ void KvmemOptions::normalize(int & batch) {
+     require(block_tokens == 32 || block_tokens == 64, "KVMem block tokens must be 32 or 64");
+     if (!budget) return;
+     require(batch > 0, "Prefill must be positive");
++    sink_source = sink > 0 ? kvmem::KvMemKeepSource::Tokens : kvmem::KvMemKeepSource::Auto;
++    recent_source = recent > 0 ? kvmem::KvMemKeepSource::Tokens : kvmem::KvMemKeepSource::Auto;
+     kvmem::normalize_memory_tokens(budget, reserve, sink, recent, block_tokens, false, true);
+     batch = int(kvmem::normalize_prefill(uint32_t(batch), reserve, 1));
+ }
+@@ -50,12 +52,12 @@ void KvmemOptions::validate(int context, int batch, int window, bool draft) cons
+         require(!disk_mib && disk_path.empty(), "KVMem SSD requires a nonzero KVMem budget");
+         return;
+     }
+-    require(budget >= 128 && budget % block_tokens == 0 && reserve >= block_tokens && reserve % block_tokens == 0,
+-            "KVMem B/R must align to block tokens, B >= 128 and R >= one block");
++    require(budget >= 2u * block_tokens && budget % block_tokens == 0 && reserve >= block_tokens && reserve % block_tokens == 0,
++            "KVMem B/R must align to block tokens, B >= two blocks and R >= one block");
+     require(uint64_t(budget) + reserve <= uint64_t(context), "KVMem B+R exceeds the logical context");
+     require(batch > 0 && uint64_t(batch) <= reserve, "KVMem prompt batch must not exceed R");
+-    require(sink % block_tokens == 0 && recent >= block_tokens && recent % block_tokens == 0 && uint64_t(sink) + recent <= budget,
+-            "KVMem sink/recent must align to block tokens, recent >= one block, and fit B");
++    require(sink >= block_tokens && sink % block_tokens == 0 && recent >= block_tokens && recent % block_tokens == 0 && uint64_t(sink) + recent <= budget,
++            "KVMem sink/recent must align to block tokens, be at least one block each, and fit B");
+     require(host_mib > 0 && host_mib <= (uint64_t(1) << 24), "invalid KVMem Host MiB budget");
+     require(disk_mib <= (uint64_t(1) << 24) && (disk_mib > 0) == !disk_path.empty(),
+             "KVMem SSD requires both a directory and positive Disk MiB budget");
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 16c777e..d65822f 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include "kvmem/host_kv_storage.hpp"
++#include "kvmem/keep_bands.hpp"
+ #include "kvmem/kv_snapshot.hpp"
+ #include "kvmem/kvmem_store.hpp"
+ #include "kvmem/memory_contract.hpp"
+@@ -25,7 +26,9 @@ class Engine;
+ struct KvmemOptions {
+     uint32_t block_tokens = 32; // startup-fixed token management granularity
+     uint32_t budget = 0, reserve = 1024;
+-    uint32_t sink = 64, recent = 64;
++    uint32_t sink = 0, recent = 0; // 0 = unified auto
++    kvmem::KvMemKeepSource sink_source = kvmem::KvMemKeepSource::Auto;
++    kvmem::KvMemKeepSource recent_source = kvmem::KvMemKeepSource::Auto;
+     uint32_t sessions = 1; // total retained histories, including the GPU owner
+     uint32_t cache_min_tokens = 0; // complete restorable history; zero disables filtering
+     uint64_t host_mib = 4096;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 3217a11..5df7fa8 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1226,8 +1226,10 @@ int serve(Session& ss) {
+         const auto& m = engine.memory_options();
+         std::fprintf(stderr,"KVMEM_BLOCKS block_tokens=%u\n",m.block_tokens);
+         std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+-                    "kvmem_block_tokens=%u kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d vision=%d ssd=%d kvmem_disk_mib=%llu query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
+-                    m.budget, m.reserve, (unsigned long long)m.host_mib,m.block_tokens,
++                    "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
++                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d vision=%d ssd=%d kvmem_disk_mib=%llu query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
++                    m.budget, m.reserve, (unsigned long long)m.host_mib, m.block_tokens,
++                    m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+                     engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
+                     engine.memory().descriptor().layout.format.find("q8_0")!=std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+@@ -2184,7 +2186,7 @@ void usage() {
+     std::fprintf(stderr,
+         "KVMem (opt-in, qwen35moe, single CUDA GPU, F16/Q8 KV, native batch 1..8):\n"
+         "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
+-        "  --kvmem-sink-tokens N --kvmem-recent-tokens N (alignment to --kvmem-block-tokens)\n"
++        "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
+         "  --kvmem-block-tokens 32|64 (default 32; fixed at startup)\n"
+         "  --kvmem-query-begin N --kvmem-query-end N (raw token prompt span)\n"
+         "  --kvmem-query-max-tokens N --kvmem-query-replay-max-tokens N (bounded Query/replay)\n"
+@@ -2435,6 +2437,18 @@ int main(int argc, char** argv) {
+             }
+             return uint64_t(number);
+         };
++        const auto keep_tokens = [&](uint64_t limit) {
++            const char* text = val();
++            if (std::string(text) == "auto") return uint32_t(0);
++            char* end = nullptr;
++            errno = 0;
++            const auto number = std::strtoull(text, &end, 10);
++            if (*text == '-' || end == text || *end || errno == ERANGE || number > limit) {
++                std::fprintf(stderr, "strata-poly: invalid integer or 'auto' for %s\n", a.c_str());
++                std::exit(2);
++            }
++            return uint32_t(number);
++        };
+ #endif
+         if (a == "--model") o.model = val();
+         else if (a == "--serve") want_serve = true;
+@@ -2522,8 +2536,8 @@ int main(int argc, char** argv) {
+         else if (a == "--kvmem-sessions") o.memory.sessions = uint32_t(integer(16));
+         else if (a == "--kvmem-cache-min-tokens") o.memory.cache_min_tokens = uint32_t(integer(INT32_MAX));
+         else if (a == "--kvmem-host-mib") o.memory.host_mib = integer(uint64_t(1) << 24);
+-        else if (a == "--kvmem-sink-tokens") o.memory.sink = uint32_t(integer(INT32_MAX));
+-        else if (a == "--kvmem-recent-tokens") o.memory.recent = uint32_t(integer(INT32_MAX));
++        else if (a == "--kvmem-sink-tokens") o.memory.sink = keep_tokens(INT32_MAX);
++        else if (a == "--kvmem-recent-tokens") o.memory.recent = keep_tokens(INT32_MAX);
+         else if (a == "--kvmem-query-begin") o.memory.query_begin = int64_t(integer(INT32_MAX));
+         else if (a == "--kvmem-query-end") o.memory.query_end = int64_t(integer(INT32_MAX));
+         else if (a == "--kvmem-verify-transfers") o.memory.verify = true;
+@@ -2661,11 +2675,14 @@ int main(int argc, char** argv) {
+         Engine& engine = *loaded;
+ #ifdef STRATA_KVMEM
+         if (o.memory.budget) {
++            const auto& m = engine.memory_options();
+             std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g\n",
+-                o.memory.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
+-                o.memory.aggregation==kvmem::GqaScoreAggregation::Mean?"mean":"max",
+-                int(o.memory.lrfu),o.memory.lrfu_lambda,o.memory.lrfu_top_fraction,o.memory.graph_alpha);
+-            std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",o.memory.query_max_tokens,o.memory.replay_max_tokens);
++                m.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
++                m.aggregation==kvmem::GqaScoreAggregation::Mean?"mean":"max",
++                int(m.lrfu),m.lrfu_lambda,m.lrfu_top_fraction,m.graph_alpha);
++            std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",m.query_max_tokens,m.replay_max_tokens);
++            std::fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
++                m.sink,m.recent,kvmem::keep_source_name(m.sink_source),kvmem::keep_source_name(m.recent_source));
+         }
+ #endif
+         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index ebd7f2d..aed08a7 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8711,7 +8711,12 @@ def make_handler(svc: Service):
+                 from serve.kvmem_monitor import execution
+                 props['execution'] = execution(svc)
+                 props["kvmem"] = {"enabled": True, "budget_tokens": info.get("kvmem_budget"),
+-                                  "reserve_tokens": info.get("kvmem_reserve"), "host_mib": info.get("kvmem_host_mib"),
++                                  "reserve_tokens": info.get("kvmem_reserve"),
++                                  "sink_tokens": info.get("kvmem_sink_tokens"),
++                                  "recent_tokens": info.get("kvmem_recent_tokens"),
++                                  "sink_source": info.get("kvmem_sink_source"),
++                                  "recent_source": info.get("kvmem_recent_source"),
++                                  "host_mib": info.get("kvmem_host_mib"),
+                                   "block_tokens": info.get("kvmem_block_tokens"), "kv_type": info.get("kv_type", "f16"),
+                                   "query_ranges": ["last_user_unicode_characters", "last_user_rendered_tokens"],
+                                   "history_reuse": info.get("history_reuse") in (1, "1"),

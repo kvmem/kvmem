@@ -1,9 +1,10 @@
 # Graph recall C
 
 Current source builds default to C for KVMem retrieval in both llama.cpp and NInfer; the scoring options below also expose Mean-Q cosine and normalized GQA max.
-The resource recipe in `start-ninfer.ps1` still follows 0.18: context 204800,
-B=36864, R=16384, host KV=12288 MiB, prefill=256, sink/recent=12288/1024,
-adaptive MTP4 and ngram31/minimum12. Published 0.18 binaries retain their old
+The resource recipe in `start-ninfer.ps1` keeps context 204800,
+B=36864, R=16384, host KV=12288 MiB, prefill=256, adaptive MTP4 and
+ngram31/minimum12, while sink/recent now defaults to unified `auto` (1024/1024 at
+B=36864; historical 0.18 releases used explicit 12288/1024). Published 0.18 binaries retain their old
 LRFU/max ranking. Rebuild both backend patches when using this source.
 
 The implementation follows the C configuration of

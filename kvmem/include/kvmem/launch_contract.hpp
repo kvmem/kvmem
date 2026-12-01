@@ -24,7 +24,7 @@ inline std::string launch_capabilities(const char* backend, bool inkling2 = fals
         if (inkling2 && inkling2_dspark_batch) models += "\"inkling2_dspark_batch\":true,";
     }
     return std::string("{\"schema_version\":1,\"backend\":\"") + backend +
-        "\"," + blocks + models + "\"cache_admission_revision\":1,\"query_scoring_revision\":2,"
+        "\"," + blocks + models + "\"cache_admission_revision\":1,\"keep_allocation_revision\":1,\"query_scoring_revision\":2,"
         "\"query_scorers\":[\"page-softmax\",\"meanq-cosine\"],"
         "\"score_aggregations\":[\"mean\",\"max\"],"
         "\"independent_graph_lrfu\":true,\"signed_lrfu_hits\":true,"

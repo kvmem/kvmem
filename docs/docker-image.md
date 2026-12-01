@@ -99,7 +99,7 @@ docker run --rm --gpus all --name kvmem-ninfer \
   kvmem/ninfer:local /models/model.ninfer \
   --host 0.0.0.0 --port 18200 --max-context 204800 --max-concurrency 1 --prefill-chunk 256 \
   --kvmem --kvmem-budget 36864 --kvmem-gen-reserve 16384 --kvmem-host-mib 12288 \
-  --kvmem-sink-tokens 12288 --kvmem-recent-tokens 1024 --kvmem-sessions 1 \
+  --kvmem-sessions 1 \
   --kv-dtype int8 --device-profile off --device 0 --default-max-tokens 16384 \
   --spec mtp --draft-tokens 4 --ngram-draft-tokens 31 --ngram-min-match 12 --adaptive-mtp \
   --default-thinking-budget 8192 \

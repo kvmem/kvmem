@@ -1,0 +1,700 @@
+diff --git a/apps/cli/options.cpp b/apps/cli/options.cpp
+index 4b98bdd..1a99f8a 100644
+--- a/apps/cli/options.cpp
++++ b/apps/cli/options.cpp
+@@ -215,8 +215,8 @@ std::string usage_text(const char* argv0) {
+            "  --kvmem-cache-min-tokens N    minimum complete restorable history to retain (default 0, disabled)\n"
+            "  --kvmem-disk-path PATH        native KV/activation spill directory\n"
+            "  --kvmem-disk-mib N            canonical native KV SSD quota (default 0)\n"
+-           "  --kvmem-sink-tokens N         kept prefix; layerwise omitted=auto, explicit0=0\n"
+-           "  --kvmem-recent-tokens N       kept suffix; layerwise omitted=auto, explicit0=0\n"
++           "  --kvmem-sink-tokens N         kept prefix; omitted/0/auto = unified auto (1% B in [1024,2048], <= B/4, >= 1 page)\n"
++           "  --kvmem-recent-tokens N       kept suffix; omitted/0/auto = unified auto (symmetric with sink)\n"
+            "  --kvmem-query-max-tokens N    legacy Query tail cap (default 0: full Query)\n"
+            "  --kvmem-query-replay-max-tokens N legacy replay cap (default 0: unlimited)\n"
+            "  --kvmem-reselect MODE         per-request auto (default) | force | off; layerwise only\n"
+@@ -845,8 +845,20 @@ Options parse_arguments(const std::vector<std::string>& arguments,
+         if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
+             kvmem::normalize_memory_tokens(memory.budget,memory.gen_reserve,memory.sink_tokens,
+                                           memory.recent_tokens,64,false,false);
+-        } else if (!memory.budget || memory.budget%64 || !memory.gen_reserve || memory.gen_reserve%64) {
+-            throw std::invalid_argument("layerwise K/G must be positive and align to native 64-token pages");
++        } else {
++            if (memory.budget < 128u || memory.budget%64 || !memory.gen_reserve || memory.gen_reserve%64) {
++                throw std::invalid_argument("layerwise K/G must align to native 64-token pages with K>=128 and G>=64");
++            }
++            try {
++                const auto keep = kvmem::resolve_unified_keep_allocation(
++                    64u, memory.budget, -1, -1,
++                    memory.requested_sink_tokens > 0 ? static_cast<std::int64_t>(memory.requested_sink_tokens) : -1,
++                    memory.requested_recent_tokens > 0 ? static_cast<std::int64_t>(memory.requested_recent_tokens) : -1);
++                memory.sink_tokens = keep.sink_effective_tokens;
++                memory.recent_tokens = keep.recent_effective_tokens;
++            } catch (const std::runtime_error& error) {
++                throw std::invalid_argument(error.what());
++            }
+         }
+         const auto requested=options.prefill_chunk ? options.prefill_chunk:1024U;
+         options.prefill_chunk=kvmem::normalize_prefill(requested,memory.gen_reserve,
+diff --git a/bench/inference/ninfer_bench_support.cpp b/bench/inference/ninfer_bench_support.cpp
+index 8bba4d6..1129d69 100644
+--- a/bench/inference/ninfer_bench_support.cpp
++++ b/bench/inference/ninfer_bench_support.cpp
+@@ -3,6 +3,7 @@
+ #include "product/launch_config/launch_config.h"
+ #include "product/option_layers.h"
+ #include "kvmem/cli_options.h"
++#include "kvmem/keep_bands.hpp"
+ #include "product/rope_yarn_options.h"
+ #include "product/speculative_options.h"
+ 
+@@ -399,7 +400,13 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
+             }
+             return arguments[++i];
+         };
+-        if (memory.parse(std::string(arg), value)) { continue; }
++        auto cvalue = [&](const char* flag) -> const char* {
++            if (i + 1 >= arguments.size()) {
++                throw std::invalid_argument(std::string(flag) + " requires value");
++            }
++            return arguments[++i].c_str();
++        };
++        if (memory.parse(std::string(arg), cvalue)) { continue; }
+         if (arg == "--kvmem-verify-transfers") {
+             options.kvmem.verify_transfers = true;
+             continue;
+@@ -537,8 +544,21 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
+     options.kvmem.layerwise_mtp_history=memory.layerwise_mtp_history;
+     kvmem::validate_layerwise_mtp_history(memory.recall_strategy,
+         options.speculative.backend==SpeculativeBackend::Mtp,memory.layerwise_mtp_history);
+-    if (memory.sink_tokens_set) options.kvmem.layerwise_sink_tokens=memory.sink_tokens;
+-    if (memory.recent_tokens_set) options.kvmem.layerwise_recent_tokens=memory.recent_tokens;
++    if (memory.enabled) {
++        const auto keep = kvmem::resolve_unified_keep_allocation(
++            64u, memory.budget, -1, -1,
++            memory.requested_sink_tokens > 0 ? static_cast<std::int64_t>(memory.requested_sink_tokens) : -1,
++            memory.requested_recent_tokens > 0 ? static_cast<std::int64_t>(memory.requested_recent_tokens) : -1);
++        options.kvmem.sink_tokens = keep.sink_effective_tokens;
++        options.kvmem.recent_tokens = keep.recent_effective_tokens;
++        options.kvmem.layerwise_sink_tokens =
++            keep.sink_source == kvmem::KvMemKeepSource::Auto ? 0U : keep.sink_effective_tokens;
++        options.kvmem.layerwise_recent_tokens =
++            keep.recent_source == kvmem::KvMemKeepSource::Auto ? 0U : keep.recent_effective_tokens;
++    } else {
++        options.kvmem.sink_tokens = 0;
++        options.kvmem.recent_tokens = 0;
++    }
+     options.kvmem.graph_alpha = memory.graph_alpha;
+     if (!saw_artifact) { throw std::invalid_argument("--weights is required"); }
+     if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
+diff --git a/include/ninfer/engine_options.h b/include/ninfer/engine_options.h
+index 9331bfd..0c4407c 100644
+--- a/include/ninfer/engine_options.h
++++ b/include/ninfer/engine_options.h
+@@ -549,8 +549,9 @@ struct KvmemOptions {
+     // independent K/V for these original historical IDs; target selection is
+     // fresh and per layer under either explicit experimental alternative.
+     kvmem::LayerwiseMtpHistory layerwise_mtp_history = kvmem::LayerwiseMtpHistory::Unspecified;
+-    // Absence selects the pinned automatic bands at startup K; explicit zero
+-    // remains zero. Legacy sink_tokens/recent_tokens keep their old defaults.
++    // Optional requested override in tokens. std::nullopt or 0 selects the
++    // unified symmetric auto formula (1% B clamped to 1024..2048, <= B/4,
++    // >= 1 block); positive values round upward to 64-token pages.
+     std::optional<std::uint32_t> layerwise_sink_tokens,layerwise_recent_tokens;
+     // Gate lookup copies against request-local neural draft yield.
+     bool ngram_arbitration = true;
+@@ -565,16 +566,38 @@ struct KvmemOptions {
+     std::uint32_t selected_tokens = 0; // B; zero disables KVMem
+     std::uint32_t reserve_tokens = 0;  // R; also covers each prefill chunk
+     // Whole-page rounding uses this backend's fixed 64-token page.
+-    // Sink 0 keeps one page; a positive value rounds down and stays at least one page.
+-    // Recent rounds down and must retain at least one page for the partial append tail.
+-    // Values below 64 are rejected when KVMem is enabled; the default keeps one page.
++    // 0 selects unified symmetric auto for both sink and recent; positive values
++    // round upward to whole 64-token pages. After normalization both hold the
++    // resolved effective token counts (>= 64, multiples of 64).
+     std::uint32_t sink_tokens = 0;
+-    std::uint32_t recent_tokens = 64;
++    std::uint32_t recent_tokens = 0;
+     std::uint64_t host_bytes = 0;      // H; hard bound on archived native payload
++    [[nodiscard]] std::int64_t requested_sink_tokens() const noexcept {
++        if (layerwise_sink_tokens.has_value()) {
++            return *layerwise_sink_tokens > 0 ? static_cast<std::int64_t>(*layerwise_sink_tokens) : -1;
++        }
++        if (recall_strategy == kvmem::RecallStrategy::Legacy && sink_tokens > 0) {
++            return static_cast<std::int64_t>(sink_tokens);
++        }
++        return -1;
++    }
++    [[nodiscard]] std::int64_t requested_recent_tokens() const noexcept {
++        if (layerwise_recent_tokens.has_value()) {
++            return *layerwise_recent_tokens > 0 ? static_cast<std::int64_t>(*layerwise_recent_tokens) : -1;
++        }
++        if (recall_strategy == kvmem::RecallStrategy::Legacy && recent_tokens > 0) {
++            return static_cast<std::int64_t>(recent_tokens);
++        }
++        return -1;
++    }
++    [[nodiscard]] bool sink_is_auto() const noexcept { return requested_sink_tokens() <= 0; }
++    [[nodiscard]] bool recent_is_auto() const noexcept { return requested_recent_tokens() <= 0; }
+     [[nodiscard]] std::uint32_t sink_blocks() const noexcept {
+-        return sink_tokens < 64 ? 1U : sink_tokens / 64U;
++        return sink_tokens < 64 ? 1U : (sink_tokens + 63U) / 64U;
++    }
++    [[nodiscard]] std::uint32_t recent_blocks() const noexcept {
++        return recent_tokens == 0 ? 0U : (recent_tokens + 63U) / 64U;
+     }
+-    [[nodiscard]] std::uint32_t recent_blocks() const noexcept { return recent_tokens / 64U; }
+     std::uint32_t cache_min_tokens = 0; // complete accepted history, not newly evaluated tokens
+     std::uint32_t retained_sessions = 4; // bounded inactive Host histories, 1..16
+     bool verify_transfers = false;    // correctness diagnostics, off in product runs
+diff --git a/src/product/kvmem_cli_options.h b/src/product/kvmem_cli_options.h
+index 069251e..e0e88e9 100644
+--- a/src/product/kvmem_cli_options.h
++++ b/src/product/kvmem_cli_options.h
+@@ -84,8 +84,17 @@ inline void apply_kvmem_cli_options(const kvmem::CliOptions& source,KvmemOptions
+     target.recall_strategy=source.recall_strategy;
+     target.layerwise=source.layerwise;
+     target.layerwise_mtp_history=source.layerwise_mtp_history;
+-    if (source.sink_tokens_set) target.layerwise_sink_tokens=source.sink_tokens;
+-    if (source.recent_tokens_set) target.layerwise_recent_tokens=source.recent_tokens;
++    if (source.enabled) {
++        target.layerwise_sink_tokens = source.requested_sink_tokens > 0
++            ? std::optional<std::uint32_t>(source.sink_tokens)
++            : std::optional<std::uint32_t>(0U);
++        target.layerwise_recent_tokens = source.requested_recent_tokens > 0
++            ? std::optional<std::uint32_t>(source.recent_tokens)
++            : std::optional<std::uint32_t>(0U);
++    } else {
++        target.layerwise_sink_tokens.reset();
++        target.layerwise_recent_tokens.reset();
++    }
+ }
+ 
+ } // namespace ninfer::product
+diff --git a/src/runtime/contract/dflash_conditioning.h b/src/runtime/contract/dflash_conditioning.h
+index e14f80d..996714a 100644
+--- a/src/runtime/contract/dflash_conditioning.h
++++ b/src/runtime/contract/dflash_conditioning.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "ninfer/engine_options.h"
++#include "kvmem/keep_bands.hpp"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -25,12 +26,37 @@ inline std::uint32_t dflash2_kvmem_recent_tokens(const KvmemOptions& memory,
+     }
+     constexpr std::uint64_t page_tokens = 64;
+     const auto ring_pages = (static_cast<std::uint64_t>(ring_tokens) + page_tokens - 1) / page_tokens;
+-    const auto recent_pages = std::max<std::uint64_t>(memory.recent_blocks(), ring_pages);
++    const auto req_sink = memory.requested_sink_tokens();
++    const auto req_recent = memory.requested_recent_tokens();
++    std::uint64_t sink_pages = 1;
++    std::uint64_t base_recent_pages = 0;
++    std::uint32_t base_recent_tokens = 0;
++    if (require_selected_budget) {
++        kvmem::KvMemKeepAllocation keep;
++        try {
++            keep = kvmem::resolve_unified_keep_allocation(
++                static_cast<std::uint32_t>(page_tokens), memory.selected_tokens, -1, -1, req_sink, req_recent);
++        } catch (const std::runtime_error& error) {
++            throw std::invalid_argument(error.what());
++        }
++        sink_pages = keep.sink_blocks;
++        base_recent_pages = keep.recent_blocks;
++        base_recent_tokens = keep.recent_effective_tokens;
++    } else {
++        if (req_sink > 0) {
++            sink_pages = (static_cast<std::uint64_t>(req_sink) + page_tokens - 1) / page_tokens;
++        }
++        if (req_recent > 0) {
++            base_recent_pages = (static_cast<std::uint64_t>(req_recent) + page_tokens - 1) / page_tokens;
++            base_recent_tokens = static_cast<std::uint32_t>(base_recent_pages * page_tokens);
++        }
++    }
++    const auto recent_pages = std::max<std::uint64_t>(base_recent_pages, ring_pages);
+     const auto effective = recent_pages * page_tokens;
+     if (effective > std::numeric_limits<std::uint32_t>::max()) {
+         throw std::invalid_argument("DFlash2 draft recent span exceeds uint32 token capacity");
+     }
+-    const auto required_pages = static_cast<std::uint64_t>(memory.sink_blocks()) + recent_pages;
++    const auto required_pages = sink_pages + recent_pages;
+     if (required_pages > std::numeric_limits<std::uint32_t>::max() / page_tokens) {
+         throw std::invalid_argument("DFlash2 sink-plus-recent span exceeds uint32 token capacity");
+     }
+@@ -39,9 +65,8 @@ inline std::uint32_t dflash2_kvmem_recent_tokens(const KvmemOptions& memory,
+             "DFlash2 KVMem selected_tokens must hold sink plus the draft-ring recent span; "
+             "increase the KVMem budget");
+     }
+-    // Preserve the caller's existing downward page rounding when its span is already larger.
+-    return memory.recent_blocks() >= ring_pages ? memory.recent_tokens
+-                                               : static_cast<std::uint32_t>(effective);
++    return base_recent_pages >= ring_pages ? base_recent_tokens
++                                           : static_cast<std::uint32_t>(effective);
+ }
+ 
+ // Truncating reuse can restore an earlier frontier while retaining a later floor. Hiding all
+diff --git a/src/runtime/engine/memory_recovery.h b/src/runtime/engine/memory_recovery.h
+index b2c5cd1..80464ef 100644
+--- a/src/runtime/engine/memory_recovery.h
++++ b/src/runtime/engine/memory_recovery.h
+@@ -2,6 +2,7 @@
+ 
+ #include "ninfer/engine_options.h"
+ #include "ninfer/budget_plan.h"
++#include "kvmem/keep_bands.hpp"
+ #include "kvmem/layerwise_options.hpp"
+ #include <stdexcept>
+ #include <algorithm>
+@@ -25,35 +26,14 @@ KvmemBudgetPlan maximum_memory_budget(const EngineOptions& original, std::size_t
+     out.kv_cache = original.kv_cache;
+     out.available_bytes = available;
+     out.safety_bytes = std::max<std::size_t>(128ULL << 20, available / 20);
+-    out.minimum_budget = std::max({128U,
+-        (original.kvmem.sink_blocks() + original.kvmem.recent_blocks()) * 64,
+-        out.reserve < 256 ? 256 - out.reserve : 0U});
++    const auto min_floor = std::max(128U, out.reserve < 256 ? 256 - out.reserve : 0U);
++    out.minimum_budget = kvmem::minimum_budget_for_keep_bands(
++        64U,
++        original.kvmem.requested_sink_tokens(),
++        original.kvmem.requested_recent_tokens(),
++        min_floor);
+     out.maximum_budget = (out.context > out.reserve ?
+         std::min(maximum, out.context - out.reserve) : 0U) / 64 * 64;
+-    if (original.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise) {
+-        out.minimum_budget = std::max(64U, out.reserve < 256 ? 256 - out.reserve : 0U);
+-        const auto keep_bands_fit = [&](std::uint32_t pages) {
+-            try {
+-                (void)kvmem::resolve_layerwise_keep_bands(64, pages * 64,
+-                    original.kvmem.layerwise_sink_tokens, original.kvmem.layerwise_recent_tokens);
+-                return true;
+-            } catch (const std::runtime_error&) {
+-                return false;
+-            }
+-        };
+-        auto low = out.minimum_budget / 64;
+-        auto high = out.maximum_budget / 64;
+-        if (low > high || !keep_bands_fit(high)) {
+-            return out;
+-        }
+-        // Auto bands depend on B. Find the first legal B with the same resolver as startup.
+-        while (low < high) {
+-            const auto middle = low + (high - low) / 2;
+-            if (keep_bands_fit(middle)) high = middle;
+-            else low = middle + 1;
+-        }
+-        out.minimum_budget = low * 64;
+-    }
+     if (out.maximum_budget >= out.minimum_budget && available > out.safety_bytes) {
+         const auto limit = available - out.safety_bytes;
+         auto candidate = original;
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 47a99d0..b3e4201 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -391,8 +391,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+             publish_diagnostic(options.diagnostic_observer,DiagnosticLevel::Info,
+                 "layerwise Prefill maximum chunk normalized from %u to %u for reserve %u",
+                 requested_prefill,options.prefill_chunk,options.kvmem.reserve_tokens);
+-        (void)kvmem::resolve_layerwise_keep_bands(64,options.kvmem.selected_tokens,
+-            options.kvmem.layerwise_sink_tokens,options.kvmem.layerwise_recent_tokens);
+         if (options.kvmem.layerwise.activation_disk_bytes && options.kvmem.disk_path.empty())
+             throw std::invalid_argument("layerwise activation SSD requires an explicit KVMem disk directory");
+         // The native Program owns per-row feedback and stable Graph capture
+@@ -458,14 +456,31 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+             throw std::invalid_argument(
+                 "KVMem disables legacy --lookup-ngram; use --ngram-draft-tokens and --ngram-min-match");
+         }
+-        if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Legacy && options.kvmem.recent_blocks() == 0) {
+-            throw std::invalid_argument(
+-                "KVMem recent_tokens must be at least 64 to retain the partial append page");
++        if (options.kvmem.selected_tokens < 128u || options.kvmem.selected_tokens % 64 != 0) {
++            throw std::invalid_argument("KVMem selected_tokens must be a multiple of 64 and at least 128");
+         }
+-        if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Legacy &&
+-            static_cast<std::uint64_t>(options.kvmem.sink_blocks()) + options.kvmem.recent_blocks() >
+-            options.kvmem.selected_tokens / 64) {
+-            throw std::invalid_argument("KVMem sink and recent tokens exceed selected_tokens after rounding to 64-token pages");
++        {
++            kvmem::KvMemKeepAllocation keep;
++            try {
++                keep = kvmem::resolve_unified_keep_allocation(
++                    64u, options.kvmem.selected_tokens, -1, -1,
++                    options.kvmem.requested_sink_tokens(), options.kvmem.requested_recent_tokens());
++            } catch (const std::runtime_error& error) {
++                throw std::invalid_argument(error.what());
++            }
++            options.kvmem.sink_tokens = keep.sink_effective_tokens;
++            options.kvmem.recent_tokens = keep.recent_effective_tokens;
++            options.kvmem.layerwise_sink_tokens =
++                keep.sink_source == kvmem::KvMemKeepSource::Auto ? 0U : keep.sink_effective_tokens;
++            options.kvmem.layerwise_recent_tokens =
++                keep.recent_source == kvmem::KvMemKeepSource::Auto ? 0U : keep.recent_effective_tokens;
++            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
++                "KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_blocks=%u recent_blocks=%u sink_source=%s recent_source=%s budget=%u",
++                keep.sink_effective_tokens, keep.recent_effective_tokens,
++                keep.sink_blocks, keep.recent_blocks,
++                kvmem::keep_source_name(keep.sink_source),
++                kvmem::keep_source_name(keep.recent_source),
++                options.kvmem.selected_tokens);
+         }
+         const auto window = options.kvmem.device_tokens();
+         const bool ordinary = options.speculative.backend == SpeculativeBackend::None &&
+@@ -1158,6 +1173,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
+                 "KVMEM_DFLASH_RECENT requested=%u effective=%u ring=%u",
+                 options.kvmem.recent_tokens, recent, draft_ring);
+             options.kvmem.recent_tokens = recent;
++            options.kvmem.layerwise_recent_tokens = recent;
+         }
+         StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
+         instance = std::make_unique<ModelInstance>(std::move(model), options);
+diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
+index daea057..823c049 100644
+--- a/src/serve/http_server.cpp
++++ b/src/serve/http_server.cpp
+@@ -1269,12 +1269,14 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
+                 {"idle_timeout_seconds", vision->idle_timeout_seconds}};
+         }
+     }
+-    props["kvmem"] = {{"enabled", options.kvmem.selected_tokens != 0},
+-        {"selected_tokens", options.kvmem.selected_tokens},
+-        {"reserve_tokens", options.kvmem.reserve_tokens},
+-        {"sink_tokens", options.kvmem.sink_tokens},
+-        {"recent_tokens", options.kvmem.recent_tokens},
+-        {"host_payload_budget_bytes", options.kvmem.host_bytes}};
++    props["kvmem"] = {{"enabled", execution.kvmem.selected_tokens != 0},
++        {"selected_tokens", execution.kvmem.selected_tokens},
++        {"reserve_tokens", execution.kvmem.reserve_tokens},
++        {"sink_tokens", execution.kvmem.sink_tokens},
++        {"recent_tokens", execution.kvmem.recent_tokens},
++        {"sink_source", execution.kvmem.sink_is_auto() ? "auto" : "explicit"},
++        {"recent_source", execution.kvmem.recent_is_auto() ? "auto" : "explicit"},
++        {"host_payload_budget_bytes", execution.kvmem.host_bytes}};
+     if (options.kvmem.selected_tokens) {
+         props["kvmem"]["usage"] = kvmem_status_json(service.runtime_stats().kvmem);
+         props["kvmem"]["capabilities"] = {{"text_chat", true}, {"streaming", true},
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index fb01dea..c22bee1 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -245,10 +245,10 @@ std::string serve_usage_text(const char* argv0) {
+            "  --kvmem-query-max-tokens N  Query scoring tail cap (default 0: full Query)\n"
+             "  --kvmem-gen-reserve N         positive append workspace R (default 1024), rounded down to 64\n"
+            "  --kvmem-host-mib N            positive Host native KV payload budget H, MiB (default 16384)\n"
+-           "  --kvmem-sink-tokens N         always-kept prefix; default 0 = one 64-token\n"
+-           "                                page; positive values round down, minimum one page\n"
+-           "  --kvmem-recent-tokens N       always-kept newest suffix; default 64 (one page);\n"
+-           "                                minimum 64; values round down to whole pages\n"
++           "  --kvmem-sink-tokens N         always-kept prefix; omitted/0/auto = unified auto\n"
++           "                                (1% B in [1024,2048], <= B/4, >= 1 page); positive rounds up\n"
++           "  --kvmem-recent-tokens N       always-kept newest suffix; omitted/0/auto = unified auto\n"
++           "                                (symmetric with sink); positive values round up to 64-token pages\n"
+            "                                DFlash2 raises this to its draft ring (usually 2048);\n"
+            "                                B must hold sink plus the effective recent span\n"
+            "  --kvmem-sessions N            inactive histories, 1..16 (default 4); active requests excluded\n"
+@@ -1993,8 +1993,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+         if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
+             kvmem::normalize_memory_tokens(memory.budget, memory.gen_reserve, memory.sink_tokens,
+                                           memory.recent_tokens, 64, false, false);
+-        } else if (!memory.budget || memory.budget%64 || memory.gen_reserve<64u || memory.gen_reserve%64) {
+-            throw std::invalid_argument("layerwise K/G must align to 64 tokens and G must retain at least one block");
++        } else {
++            if (memory.budget < 128u || memory.budget%64 || memory.gen_reserve<64u || memory.gen_reserve%64) {
++                throw std::invalid_argument("layerwise K/G must align to 64 tokens with K>=128 and G>=64");
++            }
++            try {
++                const auto keep = kvmem::resolve_unified_keep_allocation(
++                    64u, memory.budget, -1, -1,
++                    memory.requested_sink_tokens > 0 ? static_cast<std::int64_t>(memory.requested_sink_tokens) : -1,
++                    memory.requested_recent_tokens > 0 ? static_cast<std::int64_t>(memory.requested_recent_tokens) : -1);
++                memory.sink_tokens = keep.sink_effective_tokens;
++                memory.recent_tokens = keep.recent_effective_tokens;
++            } catch (const std::runtime_error& error) {
++                throw std::invalid_argument(error.what());
++            }
+         }
+         // Zero selects the device-resident engine default. Resolve it before applying R.
+         const auto requested_prefill = options.prefill_chunk ? options.prefill_chunk : 1024U;
+@@ -2378,21 +2390,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+             throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+                 "and exclusive ownership of history caching");
+         }
+-        if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise)
+-            (void)kvmem::resolve_layerwise_keep_bands(64,options.kvmem.selected_tokens,
+-                options.kvmem.layerwise_sink_tokens,options.kvmem.layerwise_recent_tokens);
+-        if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Legacy && options.kvmem.recent_blocks() == 0) {
+-            throw std::invalid_argument(
+-                "KVMem --kvmem-recent-tokens must be at least 64 to retain the partial append page");
+-        }
+-        if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Legacy &&
+-            static_cast<std::uint64_t>(options.kvmem.sink_blocks()) + options.kvmem.recent_blocks() >
+-            options.kvmem.selected_tokens / 64) {
+-            throw std::invalid_argument(
+-                "KVMem sink and recent tokens exceed --kvmem-budget after rounding to 64-token pages");
++        try {
++            const auto keep = kvmem::resolve_unified_keep_allocation(
++                64u, options.kvmem.selected_tokens, -1, -1,
++                options.kvmem.requested_sink_tokens(), options.kvmem.requested_recent_tokens());
++            options.kvmem.sink_tokens = keep.sink_effective_tokens;
++            options.kvmem.recent_tokens = keep.recent_effective_tokens;
++        } catch (const std::runtime_error& error) {
++            throw std::invalid_argument(error.what());
+         }
+-        if (options.kvmem.selected_tokens <
+-                (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise?64u:128u) || options.kvmem.selected_tokens % 64 ||
++        if (options.kvmem.selected_tokens < 128u || options.kvmem.selected_tokens % 64 ||
+             options.kvmem.reserve_tokens < 64 || options.kvmem.reserve_tokens % 64 ||
+             window < 256 || window > options.max_context || !options.kvmem.host_bytes ||
+             options.kvmem.retained_sessions == 0 || options.kvmem.retained_sessions > 16 ||
+diff --git a/tests/experimental/p1_options.cpp b/tests/experimental/p1_options.cpp
+index 2414e89..1efc59c 100644
+--- a/tests/experimental/p1_options.cpp
++++ b/tests/experimental/p1_options.cpp
+@@ -30,28 +30,28 @@ int main() {
+             valid.kvmem.recent_blocks() != 1) {
+             throw std::runtime_error("normalization changed logical/physical limits");
+         }
+-        for (const auto recent : {0U, 1U, 63U}) {
++        for (const auto recent : {0U, 1U, 63U, 64U}) {
++            auto kept = base;
++            kept.kvmem.recent_tokens = recent;
++            const auto norm = ninfer::runtime::normalize_engine_options(kept);
++            if (norm.kvmem.recent_blocks() != 1 || norm.kvmem.sink_blocks() != 1)
++                throw std::runtime_error("Engine did not resolve 0 (auto) or 1..64 upward to one recent page");
++        }
++        for (const auto recent : {65U, 127U, 128U}) {
+             auto bad = base;
+             bad.kvmem.recent_tokens = recent;
+             bool rejected = false;
+             try { (void)ninfer::runtime::normalize_engine_options(bad); }
+             catch (const std::invalid_argument&) { rejected = true; }
+-            if (!rejected) throw std::runtime_error("Engine allowed an unprotected partial append page");
+-        }
+-        for (const auto recent : {64U, 65U, 127U}) {
+-            auto kept = base;
+-            kept.kvmem.recent_tokens = recent;
+-            if (ninfer::runtime::normalize_engine_options(kept).kvmem.recent_blocks() != 1)
+-                throw std::runtime_error("Engine changed the rounded recent page allocation");
++            if (!rejected) throw std::runtime_error("Engine allowed sink plus upward-rounded recent larger than B");
+         }
+-        for (const bool all_sink : {false, true}) {
++        {
+             auto bad = base;
+-            if (all_sink) bad.kvmem.sink_tokens = 128;
+-            else bad.kvmem.recent_tokens = 128;
++            bad.kvmem.sink_tokens = 128;
+             bool rejected = false;
+             try { (void)ninfer::runtime::normalize_engine_options(bad); }
+             catch (const std::invalid_argument&) { rejected = true; }
+-            if (!rejected) throw std::runtime_error("Engine allowed sink plus recent larger than B");
++            if (!rejected) throw std::runtime_error("Engine allowed sink plus auto recent larger than B");
+         }
+         for (const bool mtp_enabled : {false, true}) {
+             for (const bool image_enabled : {false, true}) {
+diff --git a/tests/models/qwen3_5/test_dflash_conditioning.cpp b/tests/models/qwen3_5/test_dflash_conditioning.cpp
+index ff06154..79adee8 100644
+--- a/tests/models/qwen3_5/test_dflash_conditioning.cpp
++++ b/tests/models/qwen3_5/test_dflash_conditioning.cpp
+@@ -35,8 +35,8 @@ void recent_respects_backend_and_page_budget() {
+     require(dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048) == 2048,
+             "downward page rounding must not shorten the ring");
+     memory.recent_tokens = 4095;
+-    require(dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048) == 4095,
+-            "larger caller settings retain their existing rounding semantics");
++    require(dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048) == 4096,
++            "larger caller settings round upward to whole 64-token pages");
+     memory.recent_tokens = 4096;
+     memory.selected_tokens = 4096;
+     rejects([&] { (void)dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048); },
+@@ -49,8 +49,16 @@ void recent_respects_backend_and_page_budget() {
+     rejects([&] { (void)dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048); },
+             "the ring must not consume the mandatory sink budget");
+     memory.selected_tokens = 2112;
++    memory.sink_tokens = 64;
+     require(dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048) == 2048,
+-            "the exact sink-plus-ring budget is admitted");
++            "the exact explicit sink-plus-ring budget is admitted");
++    memory.sink_tokens = 0;
++    rejects([&] { (void)dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048); },
++            "auto sink (512 at B=2112) plus 2048 ring exceeds 2112");
++    memory.selected_tokens = 2688;
++    require(dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048) == 2048,
++            "auto sink (640 at B=2688) plus 2048 ring fits 2688");
++    memory.selected_tokens = 2112;
+     memory.sink_tokens = 512;
+     rejects([&] { (void)dflash2_kvmem_recent_tokens(memory, SpeculativeBackend::DFlash2, 2048); },
+             "the actual sink size counts against the same selected budget");
+@@ -78,12 +86,19 @@ void budget_search_uses_the_resolved_recent_minimum() {
+     const auto plan = ninfer::runtime::maximum_memory_budget(options, 1ULL << 30, 16384,
+         [&](const ninfer::EngineOptions& candidate) {
+             ++quotes;
+-            require(candidate.kvmem.selected_tokens >= 2112,
+-                    "budget planning never quotes an inadmissible sink-plus-ring window");
++            require(candidate.kvmem.selected_tokens >= 2688,
++                    "budget planning never quotes an inadmissible auto-sink-plus-ring window");
++            return static_cast<std::size_t>(candidate.kvmem.selected_tokens) * 1024;
++        });
++    require(plan.available && quotes && plan.minimum_budget == 2688,
++            "a small planning seed discovers the unified auto-sink-plus-ring DFlash2 minimum");
++    options.kvmem.sink_tokens = 64;
++    const auto explicit_sink = ninfer::runtime::maximum_memory_budget(options, 1ULL << 30, 16384,
++        [&](const ninfer::EngineOptions& candidate) {
+             return static_cast<std::size_t>(candidate.kvmem.selected_tokens) * 1024;
+         });
+-    require(plan.available && quotes && plan.minimum_budget == 2112,
+-            "a small planning seed may discover a larger valid DFlash2 budget");
++    require(explicit_sink.available && explicit_sink.minimum_budget == 2112,
++            "explicit 64-token sink allows exact 2112 DFlash2 minimum");
+ }
+ void truncation_does_not_leave_a_future_floor() {
+     struct Case { std::uint32_t floor, frontier, expected; };
+diff --git a/tests/models/qwen3_5/test_layerwise_program_query.cpp b/tests/models/qwen3_5/test_layerwise_program_query.cpp
+index c565ec3..7fdae70 100644
+--- a/tests/models/qwen3_5/test_layerwise_program_query.cpp
++++ b/tests/models/qwen3_5/test_layerwise_program_query.cpp
+@@ -399,7 +399,7 @@ public:
+         const std::uint32_t capacity=minimal_budget?256:448;
+         EngineOptions options;options.max_context=512;options.prefill_chunk=128;options.max_concurrency=1;
+         options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
+-        options.kvmem.selected_tokens=minimal_budget?64:192;options.kvmem.reserve_tokens=minimal_budget?192:256;
++        options.kvmem.selected_tokens=minimal_budget?128:192;options.kvmem.reserve_tokens=minimal_budget?128:256;
+         options.kvmem.layerwise_score_tokens=score_tokens;
+         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
+         options.kvmem.layerwise_sink_tokens=minimal_budget?0:64;options.kvmem.layerwise_recent_tokens=minimal_budget?0:64;
+diff --git a/tests/test_cli_options.cpp b/tests/test_cli_options.cpp
+index 30a77cd..e202914 100644
+--- a/tests/test_cli_options.cpp
++++ b/tests/test_cli_options.cpp
+@@ -217,6 +217,8 @@ int run_tests() {
+             memory.selected_tokens==128 && memory.reserve_tokens==256 && memory.host_bytes==(512ULL<<20) &&
+             memory.disk_bytes==0 && memory.disk_path=="activation-only" &&
+             memory.layerwise_sink_tokens==0 && memory.layerwise_recent_tokens==0 &&
++            memory.sink_tokens==64 && memory.recent_tokens==64 &&
++            memory.sink_is_auto() && memory.recent_is_auto() &&
+             memory.layerwise.activation_ram_bytes==(64ULL<<20) && memory.layerwise.activation_disk_bytes==(32ULL<<20) &&
+             memory.layerwise.staging_bytes==(8ULL<<20) && memory.layerwise.metadata_bytes==(1024ULL<<20) &&
+             memory.layerwise.activation_metadata_bytes==(96ULL<<20) && memory.query_max_tokens==1 &&
+diff --git a/tests/test_memory_recovery.cpp b/tests/test_memory_recovery.cpp
+index e9ae685..f9518b7 100644
+--- a/tests/test_memory_recovery.cpp
++++ b/tests/test_memory_recovery.cpp
+@@ -103,16 +103,19 @@ int main() {
+                 });
+         };
+         const auto automatic = layerwise(2400 * MiB, options.max_context);
+-        require(automatic.available && automatic.minimum_budget == 5120);
++        require(automatic.available && automatic.minimum_budget == 128);
+         auto chosen = options;
+         chosen.kvmem.selected_tokens = automatic.budget;
+         require(cost(chosen) + automatic.safety_bytes <= automatic.available_bytes);
+         chosen.kvmem.selected_tokens += 64;
+         require(cost(chosen) + automatic.safety_bytes > automatic.available_bytes);
+         options.kvmem.layerwise_sink_tokens = 0;
+-        require(layerwise(2400 * MiB, options.max_context).minimum_budget == 4096);
++        require(layerwise(2400 * MiB, options.max_context).minimum_budget == 128);
+         options.kvmem.layerwise_recent_tokens = 0;
+-        require(layerwise(2400 * MiB, options.max_context).minimum_budget == 64);
++        require(layerwise(2400 * MiB, options.max_context).minimum_budget == 128);
++        options.kvmem.layerwise_sink_tokens = 12288;
++        options.kvmem.layerwise_recent_tokens = 0;
++        require(layerwise(2400 * MiB, options.max_context).minimum_budget == 13312);
+         options.kvmem.layerwise_sink_tokens = 12289;
+         options.kvmem.layerwise_recent_tokens = 1;
+         const auto explicit_bands = layerwise(2400 * MiB, options.max_context);
+diff --git a/tests/test_serve_options.cpp b/tests/test_serve_options.cpp
+index 655be24..894127f 100644
+--- a/tests/test_serve_options.cpp
++++ b/tests/test_serve_options.cpp
+@@ -292,22 +292,37 @@ static int kvmem_option_tests() {
+         const auto chosen=make_engine_options(parse(args)).kvmem;
+         failures+=check(chosen.recall_strategy==::kvmem::RecallStrategy::Layerwise &&
+             chosen.layerwise_sink_tokens==0 && chosen.layerwise_recent_tokens==0 &&
++            chosen.sink_is_auto() && chosen.recent_is_auto() &&
++            chosen.sink_tokens==64 && chosen.recent_tokens==64 &&
+             chosen.layerwise.activation_ram_bytes==(12u<<20) && chosen.layerwise.activation_disk_bytes==(20u<<20) &&
+             chosen.layerwise.staging_bytes==(8u<<20) && chosen.layerwise.metadata_bytes==(48u<<20) &&
+             chosen.layerwise.activation_metadata_bytes==(24u<<20) && chosen.query_meanq_cosine,
+-            "native independent strategy/resource/explicit-zero provenance was lost before Engine");
+-        args.insert(args.end(),{"--kvmem-budget","64","--kvmem-gen-reserve","192"});
++            "native independent strategy/resource/auto keep-band provenance was lost before Engine");
++        {
++            auto too_small = args;
++            too_small.insert(too_small.end(), {"--kvmem-budget", "64", "--kvmem-gen-reserve", "192"});
++            bool rejected = false;
++            try { (void)parse(too_small); } catch (const std::invalid_argument&) { rejected = true; }
++            failures += check(rejected, "layerwise accepted single-block budget below unified 2-block minimum");
++        }
++        args.insert(args.end(),{"--kvmem-budget","128","--kvmem-gen-reserve","128"});
+         const auto minimal=make_engine_options(parse(args));
+-        failures+=check(minimal.kvmem.selected_tokens==64 && minimal.kvmem.reserve_tokens==192 &&
++        failures+=check(minimal.kvmem.selected_tokens==128 && minimal.kvmem.reserve_tokens==128 &&
+             minimal.kvmem.layerwise_sink_tokens==0 && minimal.kvmem.layerwise_recent_tokens==0 &&
+-            minimal.kv_capacity.explicit_tokens==256,"layerwise retained the legacy two-block selection minimum");
++            minimal.kvmem.sink_tokens==64 && minimal.kvmem.recent_tokens==64 &&
++            minimal.kv_capacity.explicit_tokens==256,"layerwise minimum two-block budget did not resolve symmetric 1+1 auto bands");
+     }
+     {
+         auto args=memory_args;args.insert(args.end(),{"--kvmem-recall-strategy","layerwise","--kvmem-gen-reserve","256"});
++        const auto scaled=make_engine_options(parse(args)).kvmem;
++        failures+=check(scaled.sink_is_auto() && scaled.recent_is_auto() &&
++            scaled.sink_tokens==64 && scaled.recent_tokens==64,
++            "native tiny K did not scale unified auto bands smoothly to budget/4");
++        args.insert(args.end(),{"--kvmem-sink-tokens","256","--kvmem-recent-tokens","192"});
+         bool refused=false;try {(void)parse(args);} catch (const std::exception& error) {
+             refused=std::string(error.what()).find("sink + recent allocation exceeds")!=std::string::npos;
+         }
+-        failures+=check(refused,"native tiny K silently inherited legacy fixed bands instead of pinned startup auto bands");
++        failures+=check(refused,"layerwise accepted explicit sink + recent exceeding startup K");
+     }
+     {
+         const auto boundary = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--max-context", "256",
+@@ -392,22 +407,40 @@ static int kvmem_option_tests() {
+         std::replace(args.begin(), args.end(), std::string("384"), std::string("2048"));
+         args.insert(args.end(), {"--kvmem-sink-tokens", "100", "--kvmem-recent-tokens", "1024"});
+         const auto kept = make_engine_options(parse(args)).kvmem;
+-        failures += check(kept.sink_tokens == 64 && kept.sink_blocks() == 1 &&
+-            kept.recent_tokens == 1024 && kept.recent_blocks() == 16,
+-            "KVMem sink/recent did not round down to 64-token pages");
++        failures += check(kept.sink_tokens == 128 && kept.sink_blocks() == 2 && !kept.sink_is_auto() &&
++            kept.recent_tokens == 1024 && kept.recent_blocks() == 16 && !kept.recent_is_auto(),
++            "KVMem sink/recent did not round upward to 64-token pages");
+     }
+     {
+         auto args = memory_args;
+         args.insert(args.end(), {"--kvmem-sink-tokens", "128", "--kvmem-recent-tokens", "127"});
+         const auto kept = make_engine_options(parse(args)).kvmem;
+-        failures += check(kept.sink_blocks() == 2 && kept.recent_blocks() == 1,
+-            "KVMem did not keep a two-page sink and one recent page after rounding");
++        failures += check(kept.sink_blocks() == 2 && kept.recent_blocks() == 2,
++            "KVMem did not round 127 upward to two recent pages");
++    }
++    for (const auto& extra : std::vector<std::vector<std::string>>{
++             {"--kvmem-sink-tokens", "0", "--kvmem-recent-tokens", "0"},
++             {"--kvmem-sink-tokens", "auto", "--kvmem-recent-tokens", "auto"}}) {
++        auto args = memory_args;
++        std::replace(args.begin(), args.end(), std::string("384"), std::string("32768"));
++        args.insert(args.end(), {"--max-context", "65536"});
++        args.insert(args.end(), extra.begin(), extra.end());
++        const auto kept = make_engine_options(parse(args)).kvmem;
++        failures += check(kept.sink_tokens == 1024 && kept.recent_tokens == 1024 &&
++            kept.sink_is_auto() && kept.recent_is_auto(),
++            "0/auto did not resolve unified symmetric 1024/1024 auto keep bands at 32K");
++    }
++    for (const auto& extra : std::vector<std::vector<std::string>>{
++             {"--kvmem-recent-tokens", "1"}, {"--kvmem-recent-tokens", "63"}}) {
++        auto args = memory_args;
++        args.insert(args.end(), extra.begin(), extra.end());
++        const auto kept = make_engine_options(parse(args)).kvmem;
++        failures += check(kept.recent_tokens == 64 && kept.recent_blocks() == 1 && !kept.recent_is_auto(),
++            "small positive recent_tokens did not round upward to one 64-token page");
+     }
+     for (const auto& extra : std::vector<std::vector<std::string>>{
+              {"--kvmem-sink-tokens", "256", "--kvmem-recent-tokens", "192"},
+              {"--kvmem-recent-tokens", "4096"},
+-             {"--kvmem-recent-tokens", "0"}, {"--kvmem-recent-tokens", "1"},
+-             {"--kvmem-recent-tokens", "63"},
+              {"--kvmem-sink-tokens", "-1"}, {"--kvmem-recent-tokens", "1.5"}}) {
+         auto args = memory_args; args.insert(args.end(), extra.begin(), extra.end());
+         bool rejected = false;

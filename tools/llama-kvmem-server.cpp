@@ -141,9 +141,9 @@ static void print_usage(const char * argv0) {
             "  --kvmem / --no-kvmem       enable/disable KVMem (default off; positive B enables)\n"
             "  --kvmem-budget N           positive selected-history budget B (default 32768)\n"
             "  --kvmem-block-tokens N     block size (default 32)\n"
-            "  --kvmem-sink-tokens N      always-kept prefix; default 0 = one block; rounds down, minimum one block\n"
+            "  --kvmem-sink-tokens N      always-kept prefix; 0/auto/omitted = unified auto (1%% B in [1024,2048], <= B/4, >= 1 block); positive rounds up\n"
             "  --kvmem-gen-reserve N      positive append workspace R (default 1024; not an output limit)\n"
-            "  --kvmem-recent-tokens N    always-kept newest suffix in B (default 64; rounds down to blocks)\n"
+            "  --kvmem-recent-tokens N    always-kept newest suffix in B; 0/auto/omitted = unified auto (symmetric with sink); positive rounds up\n"
             "  --kvmem-method NAME        recency | retrieval (default retrieval)\n"
             "  --kvmem-query-last N       fallback query-last if last-user span missing (default 64)\n"
             "  --kvmem-query-scorer NAME    page-softmax (default) | meanq-cosine\n"
@@ -921,6 +921,8 @@ int main(int argc, char ** argv) {
     st.kparams.query_begin = -1;
     st.kparams.query_end = -1;
     st.kparams.force_pos = -1;
+    const char * sink_source = "auto";
+    const char * recent_source = "auto";
 
     json config_sources = json::object();
     std::vector<std::pair<std::string, std::string>> config_inputs;
@@ -1186,6 +1188,8 @@ int main(int argc, char ** argv) {
     options.resolve();
     if (!mcp_config.empty() && options.api_keys.empty() && host != "127.0.0.1" && host != "::1" && host != "localhost")
         throw std::invalid_argument("MCP on a non-loopback listener requires --api-key");
+    sink_source = options.sink_tokens > 0 ? "explicit" : "auto";
+    recent_source = options.recent_tokens > 0 ? "explicit" : "auto";
     if (options.enabled) kvmem::normalize_memory_tokens(options.budget, options.gen_reserve,
         options.sink_tokens, options.recent_tokens, st.kparams.block_tokens, true, false);
     st.kparams.enabled = options.enabled;
@@ -1203,6 +1207,8 @@ int main(int argc, char ** argv) {
         int(options.lrfu),options.lrfu_lambda,options.lrfu_top_fraction,options.graph_alpha);
     if (options.enabled) fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%d query_replay_max_tokens=%d\n",
         st.query_max_tokens,st.query_replay_max_tokens);
+    if (options.enabled) fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
+        options.sink_tokens, options.recent_tokens, sink_source, recent_source);
     if (options.sessions_set && options.legacy_conversations)
         throw std::invalid_argument("--kvmem-sessions counts internal retention groups; do not combine it with deprecated --kvmem-conversations");
     if (options.legacy_conversations)
@@ -1398,7 +1404,9 @@ int main(int argc, char ** argv) {
         {"n_predict", st.n_predict_default},
         {"kv", {{"k", ggml_type_name(st.cache_type_k)}, {"v", ggml_type_name(st.cache_type_v)}}},
         {"kvmem", {{"enabled", st.kparams.enabled}, {"budget", st.kparams.budget}, {"gen_reserve", st.kparams.gen_reserve},
-                   {"sink_tokens", st.kparams.sink_tokens}, {"block_tokens", st.kparams.block_tokens}}},
+                   {"sink_tokens", st.kparams.sink_tokens}, {"recent_tokens", st.kparams.recent_tokens},
+                   {"sink_source", sink_source}, {"recent_source", recent_source},
+                   {"block_tokens", st.kparams.block_tokens}}},
         {"spec_type", kvmem::speculative_name(st.spec_algorithm)},
         {"vision", {{"enabled", !mmproj_path.empty()}, {"projector", mmproj_path}, {"gpu", mmproj_gpu},
                     {"device", mmproj_gpu ? (mmproj_device_name.empty() ? "auto" : mmproj_device_name) : "CPU"},
@@ -1800,6 +1808,11 @@ int main(int argc, char ** argv) {
     props["kvmem"]["vision"] = startup["vision"];
     props["kvmem"]["parallel"] = options.parallel;
     props["kvmem"]["enabled"] = options.enabled;
+    props["kvmem"]["block_tokens"] = st.kparams.block_tokens;
+    props["kvmem"]["sink_tokens"] = st.kparams.sink_tokens;
+    props["kvmem"]["recent_tokens"] = st.kparams.recent_tokens;
+    props["kvmem"]["sink_source"] = sink_source;
+    props["kvmem"]["recent_source"] = recent_source;
     props["kvmem"]["retained_sessions_limit"] = options.enabled && !options.legacy_conversations ? json(options.sessions) : json(nullptr);
     if (options.legacy_conversations) {
         props["kvmem"]["conversations_requested"] = requested_conversations;

@@ -73,15 +73,56 @@ function Resolve-KVMemPrefill([long]$Prefill, [long]$Reserve, [int]$Alignment) {
     return $effective
 }
 
-function New-KVMemTokenPlan($Requested, $Effective, [int]$Block) {
+function Resolve-KVMemAutoKeepTokens([long]$Budget, [int]$Block) {
+    if ($Block -le 0) { throw 'BlockTokens must be positive' }
+    if ($Budget -lt (2L * $Block) -or ($Budget % $Block) -ne 0) {
+        throw "Budget must be block-aligned and at least $(2L * $Block) tokens"
+    }
+    $budgetBlocks = [long]($Budget / $Block)
+    $onePct = [long][Math]::Floor(($Budget + 99L) / 100L)
+    $rawTokens = [Math]::Min(2048L, [Math]::Max(1024L, $onePct))
+    $rawBlocks = [long][Math]::Floor(($rawTokens + $Block - 1L) / $Block)
+    $capBlocks = [Math]::Max(1L, [long][Math]::Floor($budgetBlocks / 4L))
+    return [long]([Math]::Min($rawBlocks, $capBlocks) * $Block)
+}
+
+function Resolve-KVMemKeepBands([long]$Budget, [int]$Block, $RequestedSink, $RequestedRecent) {
+    $autoTokens = Resolve-KVMemAutoKeepTokens $Budget $Block
+    $resolveOne = {
+        param([string]$name, $requested)
+        if ($null -eq $requested -or [long]$requested -eq 0L) {
+            return @{ tokens = $autoTokens; source = 'auto' }
+        }
+        $value = [long]$requested
+        if ($value -lt 0L) { throw "$name must be nonnegative" }
+        $aligned = [long][Math]::Floor(($value + $Block - 1L) / $Block) * $Block
+        return @{ tokens = $aligned; source = 'explicit' }
+    }
+    $sink = & $resolveOne 'SinkTokens' $RequestedSink
+    $recent = & $resolveOne 'RecentTokens' $RequestedRecent
+    if (($sink.tokens + $recent.tokens) -gt $Budget) {
+        throw "SinkTokens + RecentTokens need $($sink.tokens + $recent.tokens) tokens after alignment; effective Budget is $Budget"
+    }
+    return @{
+        sink_tokens = $sink.tokens
+        recent_tokens = $recent.tokens
+        sink_source = $sink.source
+        recent_source = $recent.source
+    }
+}
+
+function New-KVMemTokenPlan($Requested, $Effective, [int]$Block, $Sources=@{}) {
     $adjustments = [Collections.Generic.List[object]]::new()
     foreach ($key in $Effective.Keys) {
+        if ($key -in @('SinkTokens','RecentTokens') -and $Sources -and $Sources[$key] -eq 'auto') {
+            continue
+        }
         if ($Requested[$key] -ne $Effective[$key]) {
             $reason=if ($key -eq 'Prefill') { 'prefill alignment and Reserve limit' } else { "alignment to $Block tokens" }
             $adjustments.Add(@{parameter=$key; requested=$Requested[$key]; effective=$Effective[$key]; reason=$reason})
         }
     }
-    return @{requested=$Requested; effective=$Effective; block_tokens=$Block; adjustments=@($adjustments.ToArray())}
+    return @{requested=$Requested; effective=$Effective; sources=$Sources; block_tokens=$Block; adjustments=@($adjustments.ToArray())}
 }
 
 # Resolve the public launch plan before either preview or process creation.
@@ -89,61 +130,46 @@ function Resolve-KVMemTokenSettings([string]$Backend, [int]$BlockTokens,
     [long]$Budget, [long]$Reserve, [long]$Prefill, [long]$SinkTokens, [long]$RecentTokens, [long]$Context,
     [string]$RecallStrategy='legacy', $ExplicitParameters=@{}) {
     $block = if ($Backend -eq 'ninfer') { 64 } else { $BlockTokens }
-    $values = [ordered]@{Budget=$Budget; Reserve=$Reserve; SinkTokens=$SinkTokens; RecentTokens=$RecentTokens; Prefill=$Prefill; Context=$Context}
-    $requested = [ordered]@{}; foreach ($key in $values.Keys) { $requested[$key]=$values[$key] }
-    if($RecallStrategy -eq 'layerwise') {
+    $minBudget = 2L * $block
+    $reqSink = if ($ExplicitParameters.ContainsKey('SinkTokens')) { $SinkTokens } else { $null }
+    $reqRecent = if ($ExplicitParameters.ContainsKey('RecentTokens')) { $RecentTokens } else { $null }
+    $requested = [ordered]@{Budget=$Budget; Reserve=$Reserve; SinkTokens=$reqSink; RecentTokens=$reqRecent; Prefill=$Prefill; Context=$Context}
+    $values = [ordered]@{Budget=$Budget; Reserve=$Reserve; SinkTokens=$reqSink; RecentTokens=$reqRecent; Prefill=$Prefill; Context=$Context}
+    if ($RecallStrategy -eq 'layerwise') {
         if ($Backend -eq 'ninfer') {
             $values.Budget = [long][Math]::Floor($Budget/$block)*$block
             $values.Reserve = [long][Math]::Floor($Reserve/$block)*$block
-            if ($values.Budget -lt $block -or $values.Reserve -lt $block) {
-                throw "Layerwise Budget and Reserve must each allow at least $block tokens after alignment"
+            if ($values.Budget -lt $minBudget -or $values.Reserve -lt $block) {
+                throw "Layerwise Budget must allow at least $minBudget tokens and Reserve at least $block tokens after alignment"
             }
-        } elseif ($Budget -le 0 -or $Budget % $block -or $Reserve -lt $block -or $Reserve % $block) {
-            throw 'Layerwise Budget/Reserve require block alignment and Reserve >= one block'
+        } elseif ($Budget -lt $minBudget -or $Budget % $block -or $Reserve -lt $block -or $Reserve % $block) {
+            throw "Layerwise Budget (>= $minBudget) and Reserve (>= $block) require block alignment"
         }
-        foreach($key in @('SinkTokens','RecentTokens')) {
-            if (!$ExplicitParameters.ContainsKey($key)) {
-                $requested[$key]=$null; $values[$key]=$null
-            } elseif ($values[$key] -lt 0 -or ($Backend -ne 'ninfer' -and $values[$key] % $block)) {
-                throw "Layerwise $key must be nonnegative and aligned to $block tokens"
-            } elseif ($Backend -eq 'ninfer') {
-                $values[$key] = [long][Math]::Ceiling($values[$key]/$block)*$block
-            }
-        }
+    } else {
+        $values.Budget = [long][Math]::Floor($Budget / $block) * $block
+        $values.Reserve = [long][Math]::Floor($Reserve / $block) * $block
+        if ($values.Budget -lt $minBudget) { throw "Budget must retain at least $minBudget tokens after alignment" }
+        if ($values.Reserve -lt $block) { throw "Reserve must retain at least $block tokens after alignment" }
+    }
+    $bands = Resolve-KVMemKeepBands $values.Budget $block $reqSink $reqRecent
+    $values.SinkTokens = $bands.sink_tokens
+    $values.RecentTokens = $bands.recent_tokens
+    $sources = [ordered]@{SinkTokens=$bands.sink_source; RecentTokens=$bands.recent_source}
+    if ($values.Budget + $values.Reserve -gt $Context) { throw 'Budget + Reserve must fit Context after alignment' }
+    if ($RecallStrategy -eq 'layerwise') {
         if ($Backend -eq 'ninfer') {
-            $kept = [long]$values.SinkTokens + [long]$values.RecentTokens
-            if ($kept -gt $values.Budget) {
-                throw "Layerwise SinkTokens + RecentTokens need $kept tokens after alignment; effective Budget is $($values.Budget)"
-            }
             $requestedPrefill = if ($Prefill -eq 0) { 1024 } else { $Prefill }
             $values.Prefill = Resolve-KVMemPrefill $requestedPrefill $values.Reserve $block
-        } elseif ($null -ne $values.SinkTokens -and $null -ne $values.RecentTokens -and $values.SinkTokens+$values.RecentTokens -gt $Budget) {
-            throw 'SinkTokens + RecentTokens must fit layerwise startup Budget'
+        } elseif ($Prefill -le 0) {
+            throw 'Layerwise Prefill must be positive'
         }
-        if ($values.Budget+$values.Reserve -gt $Context) { throw 'Budget + Reserve must fit Context' }
-        if ($Prefill -le 0 -and $Backend -ne 'ninfer') { throw 'Layerwise Prefill must be positive' }
-        return New-KVMemTokenPlan $requested $values $block
-    }
-    foreach ($key in @('Budget','Reserve','SinkTokens','RecentTokens')) {
-        $minimum = switch ($key) {
-            Budget { if ($Backend -eq 'llamacpp') { $block } else { 128 } }
-            Reserve { $block }
-            SinkTokens { if ($Backend -eq 'polystrata') { 0 } else { $block } }
-            RecentTokens { if ($Backend -eq 'llamacpp') { 0 } else { $block } }
+    } else {
+        if ($Backend -in @('ninfer','polystrata')) {
+            # Native ninfer's zero sentinel selects 1024 before applying the KVMem R limit.
+            if ($Backend -eq 'ninfer' -and $Prefill -eq 0) { $Prefill=1024 }
+            $alignment=if ($Backend -eq 'ninfer') { 128 } else { 1 }
+            $values.Prefill = Resolve-KVMemPrefill $Prefill $values.Reserve $alignment
         }
-        $value = [long][Math]::Floor($values[$key] / $block) * $block
-        if (($Backend -eq 'llamacpp' -and $key -in @('Budget','Reserve')) -or
-            ($Backend -ne 'polystrata' -and $key -eq 'SinkTokens')) { $value=[Math]::Max($minimum,$value) }
-        if ($value -lt $minimum) { throw "$key must retain at least $minimum tokens after alignment" }
-        $values[$key]=$value
     }
-    if ($Backend -in @('ninfer','polystrata')) {
-        # Native ninfer's zero sentinel selects 1024 before applying the KVMem R limit.
-        if ($Backend -eq 'ninfer' -and $Prefill -eq 0) { $Prefill=1024 }
-        $alignment=if ($Backend -eq 'ninfer') { 128 } else { 1 }
-        $values.Prefill = Resolve-KVMemPrefill $Prefill $values.Reserve $alignment
-    }
-    if ($values.SinkTokens + $values.RecentTokens -gt $values.Budget) { throw 'SinkTokens + RecentTokens must fit Budget after alignment' }
-    if ($values.Budget + $values.Reserve -gt $Context) { throw 'Budget + Reserve must fit Context after alignment' }
-    return New-KVMemTokenPlan $requested $values $block
+    return New-KVMemTokenPlan $requested $values $block $sources
 }
