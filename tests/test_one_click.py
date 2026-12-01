@@ -25,7 +25,7 @@ class OneClickTests(unittest.TestCase):
         self.source = Path(self.source_tmp.name)
         for name in ('scripts', 'tools/polystrata', 'ui/monitor', 'backends/radiance/tools'):
             shutil.copytree(ROOT / name, self.source / name, ignore=shutil.ignore_patterns('__pycache__'))
-        for name in ('START-HERE-CN.bat', 'START-HERE-EN.bat'):
+        for name in ('START-HERE-CN.bat', 'START-HERE-EN.bat', 'VERSION'):
             shutil.copy2(ROOT / name, self.source / name)
         self.chat = self.source / 'ui/dist'
         self.chat.mkdir()
@@ -89,6 +89,8 @@ class OneClickTests(unittest.TestCase):
             self.assertEqual(manifest['console_chat_protocol'], 1)
             self.assertTrue((package / 'ui/dist/index.html').is_file())
             self.assertTrue((package / 'scripts/console_chat.py').is_file())
+            self.assertIn('scripts/launcher/update_check.py', manifest['controller_files'])
+            self.assertEqual((package / 'VERSION').read_bytes(), (self.source / 'VERSION').read_bytes())
             inspect = subprocess.run([str(package / 'runtime/python/python.exe'), '-I', '-S',
                                       str(package / 'scripts/model_health.py')],
                                      input=json.dumps({'schema_version': 1, 'parameters': {
@@ -120,7 +122,12 @@ class OneClickTests(unittest.TestCase):
                             'native file/folder/template picker must ship with the console')
             # Discovery must identify a colocated worker without executing it.
             colocated_worker = package / 'ninfer-serve.exe'; colocated_worker.touch()
-            env = dict(os.environ, PATH=str(POWERSHELL.parents[2]), PYTHONPATH='invalid-python-path')
+            isolated_localappdata = Path(folder) / 'localappdata'
+            env = dict(os.environ, PATH=str(POWERSHELL.parents[2]), PYTHONPATH='invalid-python-path',
+                       LOCALAPPDATA=str(isolated_localappdata), KVMEM_NO_UPDATE_CHECK='1')
+            env.pop('KVMEM_UPDATE_CHECK', None)
+            env.pop('KVMEM_UPDATE_CHECK_URL', None)
+            env.pop('DO_NOT_TRACK', None)
             cmd = Path(os.environ['SystemRoot']) / 'System32/cmd.exe'
             # Test the actual double-click entry with spaces and a clean runtime PATH.
             for entry in ('START-HERE-CN.bat', 'START-HERE-EN.bat'):
@@ -160,6 +167,21 @@ class OneClickTests(unittest.TestCase):
                     self.assertTrue(info['prefer_bundled_worker'])
                     self.assertEqual(info['workers']['ninfer'],
                                      {'path': str(colocated_worker), 'available': True})
+                    self.assertTrue(info['update_check']['supported'])
+                    self.assertFalse(info['update_check']['enabled'])
+                    self.assertEqual(info['update_check']['source'], 'env_disabled')
+                    self.assertEqual(info['update_check']['endpoint_host'], 'updates.kvmem.ai')
+                    self.assertFalse(isolated_localappdata.exists())
+                    update_off = urllib.request.Request(origin + '/api/launcher/update-check',
+                        data=json.dumps({'enabled': False}).encode(),
+                        headers={'Content-Type': 'application/json', 'Origin': origin, 'X-KVMem-Token': info['token']})
+                    with opener.open(update_off, timeout=3) as response:
+                        self.assertFalse(json.load(response)['preference'])
+                    update_on = urllib.request.Request(origin + '/api/launcher/update-check',
+                        data=json.dumps({'enabled': True}).encode(),
+                        headers={'Content-Type': 'application/json', 'Origin': origin, 'X-KVMem-Token': info['token']})
+                    with opener.open(update_on, timeout=3) as response:
+                        self.assertTrue(json.load(response)['preference'])
                     text = log.read_text(encoding='utf-8', errors='replace')
                     self.assertIn(f'端口 {busy_port} 不可用', text)
                     self.assertIn('端口必须是 1 到 65535 之间的整数', text)

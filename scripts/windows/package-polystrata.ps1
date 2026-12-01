@@ -73,7 +73,7 @@ $consoleInspection = @('scripts/model_health.py', 'scripts/console_hardware.py',
 $consoleInspection += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $consoleFiles = @('scripts/console_state.py', 'scripts/console_radiance.py', 'scripts/launcher-capabilities.json',
                   'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1')
-foreach ($name in '__init__.py', 'config.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py') {
+foreach ($name in '__init__.py', 'config.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'update_check.py') {
     $consoleFiles += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
@@ -103,11 +103,12 @@ if($CudaPath) { Copy-Item -LiteralPath (Join-Path $CudaPath 'EULA.txt') -Destina
 if($PythonRuntime) {
     New-Item -ItemType Directory -Path (Join-Path $out 'runtime') -Force | Out-Null
     Copy-Item -LiteralPath $PythonRuntime -Destination (Join-Path $out 'runtime/python') -Recurse
-    & (Join-Path $out 'runtime/python/python.exe') -I -c 'import numpy,jinja2,regex,yaml,PIL,psutil; from pathlib import Path; print("frontend dependencies available")'
+    & (Join-Path $out 'runtime/python/python.exe') -I -c 'import numpy,jinja2,regex,yaml,PIL,psutil,sqlite3; print("frontend dependencies available")'
     if($LASTEXITCODE) { throw 'Relocated Python runtime or frontend dependencies failed validation' }
 }
 if($ValidationReport) { Copy-Item -LiteralPath $ValidationReport -Destination (Join-Path $out $(if($ComponentOnly){'provenance/polystrata-validation.json'}else{'provenance/validation.json'})) }
 if($ComponentOnly) { Write-Output "Added PolyStrata component: $out";return }
+Copy-Item -LiteralPath (Join-Path $root 'VERSION') -Destination (Join-Path $out 'VERSION')
 Copy-Item -LiteralPath $ChatUiDir -Destination (Join-Path $out 'ui/dist') -Recurse
 $inklingConcurrency = 1
 $inklingRetained = 1

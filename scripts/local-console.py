@@ -160,6 +160,10 @@ class Controller:
         self.state_dir = Path(state_dir).resolve()
         prepare_state_directory(self.state_dir)
         self.prefer_bundled_worker = bool(prefer_bundled_worker)
+        from launcher.update_check import UpdateChecker
+        self._update_checker_cls = UpdateChecker
+        self._update_check_lock = threading.Lock()
+        self._update_checking = False
         if os.name == 'nt':
             source = (self.backend_root / 'scripts/windows/start-backend.ps1').read_text(encoding='utf-8-sig')
             match = re.search(r"\[ValidateSet\(([^\n]+)\)\]\[string\]\$Backend", source)
@@ -1238,6 +1242,53 @@ class Controller:
             self.instance = secrets.token_hex(12)
             return self.status()
 
+    def update_check_status(self):
+        return self._update_checker_cls.status(self.backend_root, checking=self._update_checking)
+
+    def set_update_check(self, data):
+        if not isinstance(data, dict) or not isinstance(data.get('enabled'), bool):
+            raise ValueError('enabled must be a boolean')
+        self._update_checker_cls.set_preference(self.backend_root, data['enabled'])
+        return self.update_check_status()
+
+    def run_update_check(self, data=None):
+        del data
+        checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=False)
+        if checker is None:
+            info = self.update_check_status()
+            if info['source'] == 'invalid_endpoint':
+                raise ValueError('KVMEM_UPDATE_CHECK_URL is invalid')
+            raise ValueError('Update checks are unavailable in this environment')
+        with self._update_check_lock:
+            self._update_checking = True
+            try:
+                checker.check(mode='manual')
+            finally:
+                self._update_checking = False
+        return self.update_check_status()
+
+    def start_auto_update_check(self):
+        checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=True)
+        if checker is None:
+            return False
+
+        def worker():
+            if not self._update_check_lock.acquire(blocking=False):
+                return
+            self._update_checking = True
+            try:
+                checker.check(mode='auto')
+            finally:
+                self._update_checking = False
+                self._update_check_lock.release()
+
+        from launcher.update_check import spawn_background_check
+        try:
+            spawn_background_check(worker)
+            return True
+        except RuntimeError:
+            return False
+
     def stop(self):
         with self.lock:
             self.chat.cancel_all()
@@ -1452,7 +1503,10 @@ class Handler(BaseHTTPRequestHandler):
                                 'backend_root': str(self.control.backend_root), 'gpus': self.server.gpus,
                                 'draft': self.control.draft(), 'status': self.runtime_status(),
                                 'workers': self.control.worker_defaults(),
+                                'update_check': self.control.update_check_status(),
                                 'native_options': {k: sorted(v | NATIVE_SWITCHES.get(k, set())) for k, v in NATIVE.items()}})
+            elif path == '/api/launcher/update-check':
+                self.reply(200, self.control.update_check_status())
             elif path == '/api/launcher/model-directories':
                 self.reply(200, self.control.model_directories())
             elif path == '/api/launcher/status':
@@ -1556,6 +1610,8 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/inspect-model': self.control.inspect_model,
                        '/api/launcher/worker-capabilities': self.control.selected_worker_capabilities,
                        '/api/launcher/model-directories': self.control.update_model_directories,
+                       '/api/launcher/update-check': self.control.set_update_check,
+                       '/api/launcher/update-check/run': self.control.run_update_check,
                        '/api/launcher/start': self.control.start, '/api/launcher/retry-memory': self.control.retry_memory,
                        '/api/launcher/stop': lambda _: self.control.stop()}
             action = actions.get(self.path)
@@ -1760,6 +1816,15 @@ def main():
               '  页面点击“停止服务”：只停止推理，控制台继续保留。\n'
               '  只关闭浏览器：服务继续运行。\n'
               '  另外单独启动的后端服务不受影响。\n', flush=True)
+    update_status = control.update_check_status()
+    if update_status['enabled']:
+        if args.language == 'en':
+            print('Automatic update checks are enabled (at most once per 24 h; version and package channel only, no device ID). '
+                  'Disable in the UI or set KVMEM_NO_UPDATE_CHECK=1 / DO_NOT_TRACK=1.\n', flush=True)
+        else:
+            print('自动检查更新已开启（每 24 小时最多 1 次，仅含版本与安装包类型，无设备标识）。'
+                  '可在界面关闭，或设置 KVMEM_NO_UPDATE_CHECK=1 / DO_NOT_TRACK=1。\n', flush=True)
+        control.start_auto_update_check()
     if args.open_browser:
         threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
     try:

@@ -15,10 +15,11 @@ import zipfile
 CUDA_DLLS = ('cublas64_13.dll', 'cublasLt64_13.dll')
 METADATA = {'BUILD-INFO.json', 'console-build.json', 'SHA256SUMS',
             'README.md', 'RELEASE-NOTES.md', 'START-HERE.txt', 'VERSION'}
+UPDATE_CHECK = 'scripts/launcher/update_check.py'
 OVERLAYS = ('scripts/local-console.py', 'scripts/windows/native-process.ps1',
             'scripts/windows/start-ui.ps1', 'START-HERE-CN.bat', 'START-HERE-EN.bat',
             'scripts/console_chat.py', 'scripts/console_radiance.py', 'scripts/launcher/config.py', 'scripts/launcher/plan.py',
-            'scripts/launcher/radiance.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json',
+            'scripts/launcher/radiance.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json', UPDATE_CHECK,
             'scripts/windows/start-backend.ps1', 'scripts/windows/start-ninfer.ps1',
             'ui/monitor/launcher.js',
             'ui/monitor/monitor.js', 'ui/monitor/i18n.js')
@@ -154,7 +155,7 @@ def prepare(args):
             launcher_overlays={name: sha(out / name) for name in OVERLAYS},
             validation='provenance/validation.json; component evidence is historical, not a full rerun')
         write_json(out / 'BUILD-INFO.json', info)
-        controllers = set(poly.console['controller_files']) | {'scripts/windows/start-ninfer.ps1'}
+        controllers = set(poly.console['controller_files']) | {'scripts/windows/start-ninfer.ps1', UPDATE_CHECK}
         console = dict(schema_version=1, version=args.version, supported_backends=['ninfer', 'polystrata'],
             components={k: v['version'] for k, v in components.items()},
             launch_contract_version=poly.console['launch_contract_version'],
