@@ -77,6 +77,7 @@ class ExportTest(unittest.TestCase):
     def test_layerwise_export_executes_each_explicit_policy_with_exact_limits(self):
         # Independent recording producer; this executable never loads model data.
         capability = dict(schema_version=1, backend='ninfer', query_scoring_revision=2,
+            keep_allocation_revision=1,
             independent_graph_lrfu=True, signed_lrfu_hits=True, recall_strategy_revision=1,
             recall_strategies={'layerwise': dict(available=True,current_layer_q=True,query_replay=False,
                 position_policy='original',minimum_reserve_blocks=1,max_devices=1,max_concurrency=1,
@@ -104,9 +105,14 @@ class ExportTest(unittest.TestCase):
             for flag,value in (('--kvmem-recall-strategy','layerwise'),('--kvmem-layerwise-mtp-history',policy),
                 ('--kvmem-layerwise-activation-ram-mib','0'),('--kvmem-layerwise-activation-disk-mib','128'),
                 ('--kvmem-layerwise-staging-mib','7'),('--kvmem-layerwise-metadata-mib','11'),
-                ('--kvmem-layerwise-activation-metadata-mib','13'),('--kvmem-recent-tokens','0')):
+                ('--kvmem-layerwise-activation-metadata-mib','13')):
                 self.assertEqual(argv.count(flag),1)
                 self.assertEqual(argv[argv.index(flag)+1],value)
+            self.assertNotIn('--kvmem-sink-tokens',argv)
+            self.assertNotIn('--kvmem-recent-tokens',argv)
+            self.assertEqual(plan['token_settings']['effective']['SinkTokens'],1024)
+            self.assertEqual(plan['token_settings']['effective']['RecentTokens'],1024)
+            self.assertEqual(plan['token_settings']['sources'],{'SinkTokens':'auto','RecentTokens':'auto'})
             self.assertNotIn('--kvmem-query-replay-max-tokens',argv)
 
     def test_no_ui_process_is_needed_and_lock_blocks_another_revision(self):
