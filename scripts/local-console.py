@@ -319,7 +319,7 @@ class Controller:
                         key = key.removeprefix('layerwise_')
                     if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind'}:
                         self.observed_scoring[key] = value
-                    elif key in {'lrfu', 'current_layer_q', 'query_replay'} and value in ('0', '1'):
+                    elif key in {'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
                         self.observed_scoring[key] = value == '1'
                     elif key in {'lambda', 'top_frac', 'graph_alpha'}:
                         self.observed_scoring[key] = float(value)

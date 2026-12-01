@@ -131,6 +131,7 @@ BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveT
 DECIMALS = {'LrfuLambda', 'LrfuTopFraction', 'GraphAlpha'}
 STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory'))
 INTEGERS.add("LayerwiseCheckpointTarget")
+BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}

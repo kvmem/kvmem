@@ -80,9 +80,11 @@ public:
     // Candidate identities come exclusively from each layer's accepted resident
     // map. Sink/mandatory IDs must also be resident: no cold recall is permitted.
     // Positive scores rank first, ties/remaining capacity use resident recency.
+    // Optional tail_blocks pins up to that many trailing resident blocks per
+    // layer within the remaining budget (clamped after sink/mandatory blocks).
     std::vector<LayerwisePressureChoice> select(const LayerwiseMemoryCatalog&,
         const std::vector<uint64_t>& mandatory, uint64_t budget_tokens,
-        uint32_t sink_blocks = 0) const;
+        uint32_t sink_blocks = 0, uint32_t tail_blocks = 0) const;
 private:
     SessionIdentity session_;
     std::vector<uint32_t> layers_;
@@ -90,7 +92,7 @@ private:
     LayerwisePrefillSnapshot state_;
 };
 
-enum class LayerwiseOutputScope { ToolCall, NonThinking };
+enum class LayerwiseOutputScope { ToolCall, NonThinking, All };
 struct LayerwiseOutputOptions {
     LayerwiseOutputScope scope = LayerwiseOutputScope::ToolCall;
     uint32_t interval = 16;
@@ -161,7 +163,7 @@ public:
     void restore(LayerwiseOutputSnapshot, uint64_t position);
     std::vector<LayerwisePressureChoice> select(const LayerwiseMemoryCatalog&,
         const LayerwisePrefillPressure&, const std::vector<uint64_t>& mandatory,
-        uint64_t budget_tokens, uint32_t sink_blocks = 0) const;
+        uint64_t budget_tokens, uint32_t sink_blocks = 0, uint32_t tail_blocks = 0) const;
 private:
     void owner(uint64_t) const;
     void begin_state(const MemoryStamp&, uint64_t request, LayerwiseOutputScopeState);
