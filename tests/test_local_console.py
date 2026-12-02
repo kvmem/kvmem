@@ -842,26 +842,28 @@ class ConsoleTests(unittest.TestCase):
         model = root / 'inkling.gguf'; model.write_bytes(b'fixture')
         fake_caps = {'path': str(worker), 'executable_sha256': 'a' * 64,
                      'inkling2_vision': True, 'model_kv_formats': {'inkling2_loop': ['f16', 'q8_0']}}
-        with patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
-            self.controller.selected_worker_capabilities({
-                'schema_version': 1,
-                'parameters': {'Backend': 'polystrata', 'Worker': str(worker),
-                               'RocmPath': str(rocm), 'RecallStrategy': 'legacy'},
-            })
-        probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
-        report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
-                  'model': {'architecture': 'inkling2_loop', 'kv_types': ['f16', 'fp8', 'q8_0']},
-                  'features': {'vision': 'external'}, 'checks': []}
-        with patch.object(console.subprocess, 'run',
-                          return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(report))), \
-             patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
-            result = self.controller.inspect_model({
-                'schema_version': 1,
-                'parameters': {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
-                               'RocmPath': str(rocm), 'KvType': 'q8_0'},
-            })
-        self.assertTrue(result['can_start'])
-        probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        backends = list(dict.fromkeys([*self.controller.backends, 'polystrata']))
+        with patch.object(self.controller, 'backends', backends):
+            with patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                self.controller.selected_worker_capabilities({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'RecallStrategy': 'legacy'},
+                })
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+            report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
+                      'model': {'architecture': 'inkling2_loop', 'kv_types': ['f16', 'fp8', 'q8_0']},
+                      'features': {'vision': 'external'}, 'checks': []}
+            with patch.object(console.subprocess, 'run',
+                              return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(report))), \
+                 patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                result = self.controller.inspect_model({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'KvType': 'q8_0'},
+                })
+            self.assertTrue(result['can_start'])
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
         # probe_worker prepends ROCM_PATH/bin to PATH for source-built HIP workers.
         from launcher import worker as worker_mod
         seen_env = {}
