@@ -89,6 +89,9 @@ class HealthTests(unittest.TestCase):
         mtp_with_draft=self.inspect(model,'polystrata',SpeculativeMode='mtp',DraftModel=str(assistant))
         self.assertFalse(mtp_with_draft['can_start'])
         self.assertIn('gemma_mtp_unsupported',[c['code'] for c in mtp_with_draft['checks'] if c['status']=='error'])
+        lw_guess=self.inspect(model,'polystrata',RecallStrategy='layerwise',SpeculativeMode='guess',DraftModel=str(assistant))
+        self.assertTrue(lw_guess['can_start'])
+        self.assertEqual(lw_guess['features']['mtp'],'external')
 
     def test_inkling_accepts_ordinary_fp16_and_fp8_multi_session(self):
         model = self.root / 'inkling.gguf'

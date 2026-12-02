@@ -412,15 +412,24 @@ class Inspection:
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
             if arch=='gemma4':
-                self.report['features']['mtp']='unsupported'
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
                 draft = self.p.get('DraftModel')
-                if mode in ('mtp', 'guess') or drafts > 0 or draft:
-                    self.check('gemma_mtp_unsupported', 'error',
-                               '当前 PolyStrata KVMem 暂未启用 Gemma 4 外部 assistant MTP，请关闭投机解码',
-                               'PolyStrata KVMem does not yet enable external Gemma 4 assistant MTP; disable speculative decoding',
-                               'SpeculativeMode', 'config')
+                if self.p.get('RecallStrategy', 'legacy') == 'layerwise' and mode == 'guess':
+                    self.report['features']['mtp'] = 'external'
+                    if not draft:
+                        self.check('gemma_assistant_missing', 'error', 'Gemma 4 Guess 需要匹配的 assistant GGUF', 'Gemma 4 Guess requires its matching assistant GGUF', 'DraftModel', 'config')
+                    elif self.required_file(self.path(draft), 'draft', '草稿模型', 'Draft model'):
+                        assistant = self.gguf(self.path(draft))['metadata']
+                        if assistant.get('general.architecture') != 'gemma4-assistant':
+                            self.check('gemma_assistant_arch', 'error', 'Gemma 草稿架构不匹配', 'Gemma assistant architecture does not match', str(assistant.get('general.architecture')), 'config')
+                else:
+                    self.report['features']['mtp'] = 'unsupported'
+                    if mode in ('mtp', 'guess') or drafts > 0 or draft:
+                        self.check('gemma_mtp_unsupported', 'error',
+                                   '当前 PolyStrata KVMem 暂未启用 Gemma 4 外部 assistant MTP，请关闭投机解码',
+                                   'PolyStrata KVMem does not yet enable external Gemma 4 assistant MTP; disable speculative decoding',
+                                   'SpeculativeMode', 'config')
             if arch in ('inkling2_loop', 'inkling2'):
                 self.report['features']['mtp'] = 'external'
                 if kv == 'q8_0' and self.p.get('Concurrency', 1) > 1:
