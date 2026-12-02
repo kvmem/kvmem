@@ -40,6 +40,7 @@ ALLOWED_CHANNELS = frozenset({
     'windows-x64-nvidia-polystrata',
     'windows-x64-nvidia-llamacpp',
     'windows-x64-amd-radiance',
+    'windows-x64-amd-polystrata',
     'windows-x64-amd-llamacpp',
     'windows-x64-source',
     'linux-x64-source',
@@ -193,17 +194,23 @@ def detect_channel(package_root):
     backends = [str(item).lower() for item in raw_backends if isinstance(item, str)]
     backend_set = set(backends)
 
+    gpu_backend = str(build_info.get('gpu_backend') or '').lower()
     is_amd = (
         'amd' in target
         or 'rocm' in target
         or 'gfx' in target
+        or gpu_backend == 'hip'
         or 'radiance' in backend_set
         or backend == 'radiance'
         or (root / 'bin' / 'amdhip64_7.dll').is_file()
+        or (root / 'workers' / 'polystrata' / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+        or (root / 'workers' / 'polystrata' / 'amdhip64_7.dll').is_file()
     )
     if is_amd:
         if 'radiance' in backend_set or backend == 'radiance' or (root / 'bin' / 'radiance-kvmem-server.exe').is_file():
             return 'windows-x64-amd-radiance'
+        if backend == 'polystrata' or backend_set == {'polystrata'} or (root / 'workers' / 'polystrata' / 'strata-poly.exe').is_file():
+            return 'windows-x64-amd-polystrata'
         return 'windows-x64-amd-llamacpp'
 
     if backend == 'multi' or ({'ninfer', 'polystrata'} <= backend_set):

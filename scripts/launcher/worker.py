@@ -61,9 +61,13 @@ def worker_digest(path):
 def probe_worker(worker, backend, environment=None):
     path = Path(worker).resolve()
     identity = _identity(path)
+    env = {**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
+           'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'}
+    rocm_bin = path.parent / 'rocm' / 'bin'
+    if backend == 'polystrata' and rocm_bin.is_dir():
+        env['PATH'] = str(rocm_bin) + os.pathsep + env.get('PATH', '')
     probe = dict(capture_output=True, encoding='utf-8', errors='replace', timeout=10, cwd=path.parent,
-                 env={**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
-                      'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'},
+                 env=env,
                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
         run = subprocess.run([str(path), '--kvmem-capabilities'], **probe)
