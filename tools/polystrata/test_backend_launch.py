@@ -133,6 +133,23 @@ class BackendLaunch(unittest.TestCase):
         self.assertEqual(cfg_cpu['vision']['exe'], str(cpu_reader.resolve()))
         self.assertNotIn('cpu_exe', cfg_cpu['vision'])
         self.assertFalse(cfg_cpu['vision']['gpu'])
+        # Passing strata-vision-hip.exe directly preserves cpu_exe on GPU and switches to strata-vision.exe on CPU.
+        cfg_hip_explicit = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                        '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg_hip_explicit['vision']['exe'], str(hip_reader.resolve()))
+        self.assertEqual(cfg_hip_explicit['vision']['cpu_exe'], str(cpu_reader.resolve()))
+        cfg_hip_to_cpu = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                      '--mmproj', str(mmproj), '--vision-device', 'cpu'])
+        self.assertEqual(cfg_hip_to_cpu['vision']['exe'], str(cpu_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_hip_to_cpu['vision'])
+        self.assertFalse(cfg_hip_to_cpu['vision']['gpu'])
+        # HIP-only layout (no sibling strata-vision.exe) works without cpu_exe.
+        cpu_reader.unlink()
+        cfg_hip_only = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                    '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg_hip_only['vision']['exe'], str(hip_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_hip_only['vision'])
+        self.assertTrue(cfg_hip_only['vision']['gpu'])
 
 
 if __name__ == "__main__":

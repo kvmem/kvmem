@@ -255,6 +255,13 @@ class Controller:
         self.worker_cache = {key: value}
         return copy.deepcopy(value)
 
+    @staticmethod
+    def _polystrata_probe_env(parameters):
+        if parameters.get('Backend') != 'polystrata':
+            return None
+        rocm = str(parameters.get('RocmPath') or '').strip()
+        return {'ROCM_PATH': rocm, 'HIP_PATH': rocm} if rocm else None
+
     def selected_worker_capabilities(self, data):
         parameters = request_parameters(data)
         backend = parameters['Backend']
@@ -266,7 +273,8 @@ class Controller:
         requested_worker = parameters.get('Worker', '')
         parameters = self.prefer_packaged_worker(parameters)
         worker = parameters.get('Worker') or self.worker_defaults()[backend]['path']
-        value = self.worker_capabilities(worker, backend)
+        probe_env = self._polystrata_probe_env(parameters)
+        value = self.worker_capabilities(worker, backend, probe_env) if probe_env else self.worker_capabilities(worker, backend)
         identity = dict(path=value['path'], executable_sha256=value['executable_sha256'])
         if backend == 'ninfer':
             identity['vision_overlay'] = supports_vision_overlay(value)
@@ -1042,7 +1050,9 @@ class Controller:
             model = report.get('model', {})
             if model.get('architecture') in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
                 try:
-                    worker = self.worker_capabilities(parameters['Worker'], 'polystrata')
+                    probe_env = self._polystrata_probe_env(parameters)
+                    worker = (self.worker_capabilities(parameters['Worker'], 'polystrata', probe_env)
+                              if probe_env else self.worker_capabilities(parameters['Worker'], 'polystrata'))
                 except (OSError, ValueError):
                     worker = {}
                 multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1

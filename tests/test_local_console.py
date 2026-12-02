@@ -807,6 +807,74 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(plan['environment']['HIP_PATH'], rocm_expected)
         self.assertTrue(plan['environment']['PATH'].startswith(str((hip_dir / 'rocm/bin').resolve())))
         self.assertNotIn('CUDA_DEVICE_ORDER', plan['environment'])
+        # Dual-vision HIP layout selects strata-vision-hip.exe on GPU and strata-vision.exe on CPU,
+        # and HIP-only vision layout succeeds without strata-vision.exe.
+        mmproj = root / 'mmproj.gguf'; mmproj.touch()
+        hip_vision = hip_dir / 'strata-vision-hip.exe'; hip_vision.touch()
+        cpu_vision = hip_dir / 'strata-vision.exe'
+        for create_cpu, residency, expected_vision in (
+            (False, 'resident', hip_vision),
+            (True, 'resident', hip_vision),
+            (True, 'cpu', cpu_vision),
+        ):
+            if create_cpu:
+                cpu_vision.touch()
+            vrun = subprocess.run([
+                ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+                '-Backend', 'polystrata', '-DryRun',
+                '-Worker', str(hip_dir / 'strata-poly.exe'), '-Model', str(root / 'model.gguf'),
+                '-Mmproj', str(mmproj), '-Vision', '-VisionResidency', residency,
+                '-Tokenizer', str(tokenizer), '-PolystrataSource', str(frontend.parent),
+                '-Python', sys.executable, '-Gpu', '0', '-KvType', 'q8_0',
+            ], capture_output=True, text=True, encoding='utf-8', timeout=45,
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(vrun.returncode, 0, vrun.stdout + vrun.stderr)
+            vplan = json.loads(vrun.stdout[vrun.stdout.find('{'):])
+            self.assertEqual(vplan['argv'][vplan['argv'].index('--vision-worker') + 1], str(expected_vision.resolve()))
+            self.assertEqual(vplan['argv'][vplan['argv'].index('--vision-device') + 1], 'cpu' if residency == 'cpu' else 'gpu')
+
+    def test_polystrata_rocm_path_reaches_capability_probe(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        worker = root / 'strata-poly.exe'; worker.write_bytes(b'fixture')
+        rocm = root / 'custom-rocm'; (rocm / 'bin').mkdir(parents=True)
+        model = root / 'inkling.gguf'; model.write_bytes(b'fixture')
+        fake_caps = {'path': str(worker), 'executable_sha256': 'a' * 64,
+                     'inkling2_vision': True, 'model_kv_formats': {'inkling2_loop': ['f16', 'q8_0']}}
+        backends = list(dict.fromkeys([*self.controller.backends, 'polystrata']))
+        with patch.object(self.controller, 'backends', backends):
+            with patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                self.controller.selected_worker_capabilities({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'RecallStrategy': 'legacy'},
+                })
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+            report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
+                      'model': {'architecture': 'inkling2_loop', 'kv_types': ['f16', 'fp8', 'q8_0']},
+                      'features': {'vision': 'external'}, 'checks': []}
+            with patch.object(console.subprocess, 'run',
+                              return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(report))), \
+                 patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                result = self.controller.inspect_model({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'KvType': 'q8_0'},
+                })
+            self.assertTrue(result['can_start'])
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        # probe_worker prepends ROCM_PATH/bin to PATH for source-built HIP workers.
+        from launcher import worker as worker_mod
+        seen_env = {}
+        def fake_run(cmd, **kwargs):
+            seen_env.update(kwargs['env'])
+            payload = {'schema_version': 1, 'backend': 'polystrata', 'query_scoring_revision': 2,
+                       'independent_graph_lrfu': True, 'signed_lrfu_hits': True}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+        with patch.object(worker_mod.subprocess, 'run', side_effect=fake_run):
+            worker_mod.probe_worker(worker, 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        self.assertTrue(seen_env['PATH'].startswith(str(rocm / 'bin')))
 
     def test_scan_filters_backend_auxiliary_and_split_files_without_loading(self):
         folder = Path(self.tmp.name)

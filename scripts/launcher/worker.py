@@ -63,9 +63,19 @@ def probe_worker(worker, backend, environment=None):
     identity = _identity(path)
     env = {**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
            'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'}
-    rocm_bin = path.parent / 'rocm' / 'bin'
-    if backend == 'polystrata' and rocm_bin.is_dir():
-        env['PATH'] = str(rocm_bin) + os.pathsep + env.get('PATH', '')
+    if backend == 'polystrata':
+        rocm_bins = []
+        for candidate in (
+            path.parent / 'rocm' / 'bin',
+            *(Path(env[key]) / 'bin' for key in ('ROCM_PATH', 'HIP_PATH') if env.get(key)),
+        ):
+            if candidate.is_dir():
+                text = str(candidate)
+                if text not in rocm_bins:
+                    rocm_bins.append(text)
+        if rocm_bins:
+            current_path = env.get('PATH', '')
+            env['PATH'] = os.pathsep.join(rocm_bins) + (os.pathsep + current_path if current_path else '')
     probe = dict(capture_output=True, encoding='utf-8', errors='replace', timeout=10, cwd=path.parent,
                  env=env,
                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

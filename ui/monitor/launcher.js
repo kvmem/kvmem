@@ -160,7 +160,7 @@
     const parameters={};
     const backend=root.querySelector('[data-param=Backend]')?.value;
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
-    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions');
+    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath');
     if(backend==='ninfer')keys.push('Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
@@ -176,9 +176,12 @@
     return parameters;
   }
   function healthBlocks(){return health?.can_start===false;}
-  function workerSelection(){return {Backend:root.querySelector('[data-param=Backend]')?.value,
-    Worker:root.querySelector('[data-param=Worker]')?.value||'',
-    RecallStrategy:root.querySelector('[data-param=RecallStrategy]')?.value||'legacy'};}
+  function workerSelection(){const backend=root.querySelector('[data-param=Backend]')?.value;
+    const rocm=backend==='polystrata'?root.querySelector('[data-param=RocmPath]')?.value||'':'';
+    return {Backend:backend,
+      Worker:root.querySelector('[data-param=Worker]')?.value||'',
+      ...(rocm?{RocmPath:rocm}:{}),
+      RecallStrategy:root.querySelector('[data-param=RecallStrategy]')?.value||'legacy'};}
   function workerProbeSelection(){return {...workerSelection(),RecallStrategy:'layerwise'};}
   function currentWorkerProfile(){return workerSelection().RecallStrategy==='layerwise'&&workerKey===JSON.stringify(workerProbeSelection())?workerContract?.profile:null;}
   function workerTokenConstraints(profile,cap,concurrency){
@@ -298,7 +301,7 @@
   }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
-    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker]);
+    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'']);
     if(modelKv?.key!==modelKey)modelKv=null;
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
@@ -1157,7 +1160,7 @@
       perBackend[before.Backend] = captureDraft();
       const assets = perBackend[preset.parameters.Backend]?.parameters || {};
       const next = {...defaults, ...structuredClone(preset.parameters)};
-      for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','Python','DraftModel','DiskPath']) {
+      for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DiskPath']) {
         if (assets[key]) next[key] = assets[key];
       }
       if (assets.Lora && Object.hasOwn(assets,'LoraScale')) next.LoraScale = assets.LoraScale;
@@ -1733,7 +1736,7 @@
       const assets=make('details',{class:'l-advanced l-wide','data-vision-assets':''});assets.append(make('summary',{},tr('图像配套文件','Vision assets')));
       const grid=make('div',{class:'l-fields l-vision-assets'});assets.append(grid);panels[4].append(assets);
       for(const [key,zh,en] of [...(poly?[['VisionWorker','图像编码程序','Vision encoder executable']]:[]),['Mmproj','图像投影 GGUF','Vision projection GGUF']]){
-        const input=field(grid,p,key,zh,en,'text',null,key==='Mmproj'?['选择与主模型配套的 GGUF，文件名不限。留空时优先查找同名配套文件，否则使用同目录唯一的 mmproj GGUF；多个候选时请手动选择。','Choose a GGUF matching the model; any filename is accepted. If empty, prefer a model-named projector, then the only adjacent mmproj GGUF. Select explicitly when ambiguous.']:null);input.placeholder=tr('自动检测','Auto-detect');input.closest('label').classList.remove('l-row');input.title=input.value;
+        const input=field(grid,p,key,zh,en,'text',null,key==='Mmproj'?['选择与主模型配套的 GGUF，文件名不限。留空时优先查找同名配套文件，否则使用同目录唯一的 mmproj GGUF；多个候选时请手动选择。','Choose a GGUF matching the model; any filename is accepted. If empty, prefer a model-named projector, then the only adjacent mmproj GGUF. Select explicitly when ambiguous.']:['留空时自动检测同目录视觉程序：CUDA 使用 strata-vision.exe；AMD HIP 的 GPU 模式优先使用 strata-vision-hip.exe 并以 strata-vision.exe 作为 CPU 回退，CPU 模式优先使用 strata-vision.exe。','Leave empty to auto-detect beside the worker: CUDA uses strata-vision.exe; AMD HIP GPU mode prefers strata-vision-hip.exe with strata-vision.exe CPU fallback, and CPU mode prefers strata-vision.exe.']);input.placeholder=tr('自动检测','Auto-detect');input.closest('label').classList.remove('l-row');input.title=input.value;
         if(key==='Mmproj'&&info.native_picker!==false&&!info.script_export_version){
           const row=inputActions(input),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-mmproj':''},tr('选择文件','Choose file'));row.append(choose);
           choose.onclick=async()=>{
@@ -1782,7 +1785,8 @@
       for(const [key,zh,en,placeholderZh,placeholderEn] of [
         ['Python','Python 程序','Python executable','使用内置环境','Use bundled runtime'],
         ['Tokenizer','Tokenizer 目录','Tokenizer directory','从模型自动准备','Prepare from model'],
-        ['PolystrataSource','Frontend 目录','Frontend directory','使用随附的 PolyStrata','Use bundled PolyStrata']
+        ['PolystrataSource','Frontend 目录','Frontend directory','使用随附的 PolyStrata','Use bundled PolyStrata'],
+        ['RocmPath','ROCm 运行库目录','ROCm runtime directory','自动检测（仅 AMD HIP）','Auto-detect (AMD HIP only)']
       ]){
         const input=field(ng,p,key,zh,en);input.placeholder=tr(placeholderZh,placeholderEn);
         if(key==='PolystrataSource')input.closest('label').classList.add('l-wide');

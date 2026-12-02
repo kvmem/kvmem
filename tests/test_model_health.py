@@ -134,6 +134,33 @@ class HealthTests(unittest.TestCase):
                 self.assertEqual('inkling_vision_worker' in {check['code'] for check in result['checks']},
                                  not supported)
 
+    def test_polystrata_hip_vision_auto_discovers_hip_and_cpu_readers(self):
+        model = self.root / 'inkling.gguf'
+        projector = self.root / 'mmproj-inkling.gguf'
+        hip_dir = self.root / 'hip_worker'
+        (hip_dir / 'rocm' / 'bin').mkdir(parents=True)
+        worker = hip_dir / 'strata-poly.exe'
+        hip_vision = hip_dir / 'strata-vision-hip.exe'
+        cpu_vision = hip_dir / 'strata-vision.exe'
+        gguf(model, meta={'general.architecture': 'inkling2_loop'})
+        gguf(projector, meta={'general.architecture': 'clip'})
+        (hip_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').write_bytes(b'fixture')
+        worker.write_bytes(b'fixture')
+        hip_vision.write_bytes(b'fixture')
+        for residency in ('resident', 'cpu'):
+            report = self.inspect(model, 'polystrata', Worker=str(worker), KvType='q8_0',
+                                  Vision=True, VisionResidency=residency, Mmproj=str(projector))
+            self.assertTrue(report['can_start'], report)
+            self.assertEqual(report['features']['vision'], 'present')
+        cpu_vision.write_bytes(b'fixture')
+        for residency, expected_name in (('resident', 'strata-vision-hip.exe'), ('cpu', 'strata-vision.exe')):
+            report = self.inspect(model, 'polystrata', Worker=str(worker), KvType='q8_0',
+                                  Vision=True, VisionResidency=residency, Mmproj=str(projector))
+            self.assertTrue(report['can_start'], report)
+            vision_checks = [c for c in report['checks'] if c['code'] == 'vision_worker']
+            self.assertEqual(len(vision_checks), 1)
+            self.assertEqual(vision_checks[0]['detail'], expected_name)
+
     def test_inkling_dspark_requires_a_matching_external_draft(self):
         model = self.root / 'inkling.gguf'
         draft = self.root / 'draft.gguf'

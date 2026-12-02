@@ -132,9 +132,22 @@ foreach($value in $scoring) {
     else { $arguments+=$value }
 }
 if(Setting 'Vision' $false) {
-    $visionWorker=Setting 'VisionWorker' (Join-Path (Split-Path $worker) 'strata-vision.exe')
+    $visionDevice=if((Setting 'VisionResidency' 'resident') -eq 'cpu'){'cpu'}else{'gpu'}
+    $visionWorker=Setting 'VisionWorker' ''
     $mmproj=Setting 'Mmproj' ''
-    if(!$visionWorker) { $visionWorker=Join-Path (Split-Path $worker) 'strata-vision.exe' }
+    if(!$visionWorker) {
+        $cpuVision=Join-Path $workerDir 'strata-vision.exe'
+        $hipVision=Join-Path $workerDir 'strata-vision-hip.exe'
+        if($useHip) {
+            if($visionDevice -eq 'cpu') {
+                $visionWorker=if(Test-Path -LiteralPath $cpuVision -PathType Leaf){$cpuVision}elseif(Test-Path -LiteralPath $hipVision -PathType Leaf){$hipVision}else{$cpuVision}
+            } else {
+                $visionWorker=if(Test-Path -LiteralPath $hipVision -PathType Leaf){$hipVision}else{$cpuVision}
+            }
+        } else {
+            $visionWorker=$cpuVision
+        }
+    }
     if(!$mmproj) {
         $folder=Split-Path $model
         $stem=[IO.Path]::GetFileNameWithoutExtension($model)
@@ -145,8 +158,9 @@ if(Setting 'Vision' $false) {
     }
     if([IO.Path]::GetExtension($mmproj) -ne '.gguf') { throw 'Mmproj must be an existing matching GGUF file' }
     foreach($asset in @($visionWorker,$mmproj)) { if(!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing PolyStrata vision asset: $asset" } }
+    $visionWorker=(Resolve-Path -LiteralPath $visionWorker).Path
     $mmproj=(Resolve-Path -LiteralPath $mmproj).Path
-    $arguments+=@('--vision-worker',$visionWorker,'--mmproj',$mmproj,'--vision-tokens',[string](Setting 'VisionTokens' 1024),'--vision-device',$(if((Setting 'VisionResidency' 'resident') -eq 'cpu'){'cpu'}else{'gpu'}))
+    $arguments+=@('--vision-worker',$visionWorker,'--mmproj',$mmproj,'--vision-tokens',[string](Setting 'VisionTokens' 1024),'--vision-device',$visionDevice)
 }
 if($WorkerArgs.Count) { $arguments+=@('--')+$WorkerArgs }
 $effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$effective[$key]=$Parameters[$key]}}
