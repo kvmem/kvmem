@@ -1,0 +1,13 @@
+diff --git a/terminal/serve/test_gemma.py b/terminal/serve/test_gemma.py
+index c137e805fa5a51bdba771893c60a98315399bbdc..31b232041699a38bf82eb72017880f5dfc867a76 100644
+--- a/terminal/serve/test_gemma.py
++++ b/terminal/serve/test_gemma.py
+@@ -21,7 +21,7 @@ class ManagedTurnBoundary(unittest.TestCase):
+         for span in ((2,3),(0,0)):
+             ids=Prompt([1,42,7,8,42,9,10],span)
+             fields=dict(part.split('=') for part in engine.turn_key(ids).split())
+-            self.assertEqual(fields,dict(query_begin=str(span[0]),query_end=str(span[1]),turn_at='4'))
++            self.assertEqual(fields,dict(query_begin=str(span[0]),query_end=str(span[1]),canonical_end='-1',turn_at='4'))
+ BYTES = ["<0x%02X>" % b for b in range(256)]
+ TOKENS = ["<pad>", "<eos>", "<bos>", "<|turn>", "<turn|>", "\n", "\n\n", SP, "a", "b", "c", "ab", SP + "ab",
+           SP + "c", "abc"] + BYTES

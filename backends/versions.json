@@ -264,7 +264,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "b1ebbc424407e4ce5fe90d2c77d7167d2d86ea58",
+    "patched_tree": "b58998da962c10487e6e29d6ed9bfea3a7c7aa21",
     "patches": [
       {
         "id": "kvmem",
@@ -303,6 +303,16 @@
         ],
         "after_tree": "b1ebbc424407e4ce5fe90d2c77d7167d2d86ea58",
         "source": "Use Engine::available_vram_bytes() in Gemma4::twin_cover() so --kv int8 / int8k FP16 twin growth respects Windows CUDA DXGI WDDM budget."
+      },
+      {
+        "id": "polystrata-test-gemma-canonical-end",
+        "path": "backends/patches/polystrata-test-gemma-canonical-end.patch",
+        "sha256": "ac8b32d2611bc9d50714fa067886e814f18e82ff0d735d3ece2b38241617c80c",
+        "requires": [
+          "polystrata-gemma4-wddm-twin-cover"
+        ],
+        "after_tree": "b58998da962c10487e6e29d6ed9bfea3a7c7aa21",
+        "source": "Update ManagedTurnBoundary assertion in serve/test_gemma.py to include canonical_end=-1 emitted by turn_key() since PR #375."
       }
     ]
   }
