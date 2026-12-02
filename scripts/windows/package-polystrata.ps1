@@ -10,6 +10,34 @@ param([Parameter(Mandatory)][string]$Worker,[string]$VisionWorker,[string]$Visio
       [switch]$ComponentOnly)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+function Get-LongPath([string]$Path) {
+    $full=[IO.Path]::GetFullPath($Path)
+    if($full.StartsWith('\\?\')) { return $full }
+    if($full.StartsWith('\\')) { return '\\?\UNC\'+$full.Substring(2) }
+    return '\\?\'+$full
+}
+function Copy-LongFile([string]$Source,[string]$Destination) {
+    $src=Get-LongPath $Source;$dst=Get-LongPath $Destination
+    $parent=[IO.Path]::GetDirectoryName($dst)
+    if($parent) { [IO.Directory]::CreateDirectory($parent) | Out-Null }
+    [IO.File]::Copy($src,$dst,$true)
+}
+function Copy-LongTree([string]$SourceDir,[string]$DestinationDir) {
+    $srcRoot=(Get-LongPath $SourceDir).TrimEnd('\');$dstRoot=(Get-LongPath $DestinationDir).TrimEnd('\')
+    [IO.Directory]::CreateDirectory($dstRoot) | Out-Null
+    foreach($file in [IO.Directory]::EnumerateFiles($srcRoot,'*',[IO.SearchOption]::AllDirectories)) {
+        $target=$dstRoot+'\'+$file.Substring($srcRoot.Length+1)
+        $parent=[IO.Path]::GetDirectoryName($target)
+        if($parent) { [IO.Directory]::CreateDirectory($parent) | Out-Null }
+        [IO.File]::Copy($file,$target,$true)
+    }
+}
+function Get-LongFileSha256([string]$Path) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $fs=[IO.File]::OpenRead((Get-LongPath $Path))
+    try { return ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-','').ToLowerInvariant() }
+    finally { $fs.Dispose();$sha.Dispose() }
+}
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $poly=Join-Path $root 'backends/polystrata'
 $terminal=Join-Path $poly 'terminal'
@@ -128,12 +156,12 @@ if($Backend -eq 'cuda') {
     $rocblasSrc=Join-Path $rocmBinSrc 'rocblas/library'
     if(!(Test-Path -LiteralPath $rocblasSrc -PathType Container)) { throw "Missing rocBLAS library directory: $rocblasSrc" }
     $rocblasDst=Join-Path $rocmBinDst 'rocblas/library'
-    New-Item -ItemType Directory -Path $rocblasDst -Force | Out-Null
+    [IO.Directory]::CreateDirectory((Get-LongPath $rocblasDst)) | Out-Null
     foreach($item in Get-ChildItem -LiteralPath $rocblasSrc) {
         $m=[regex]::Match($item.Name,'gfx[0-9a-f]+')
         if(!$m.Success -or ($archList -contains $m.Value)) {
-            if($item.PSIsContainer) { Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $rocblasDst $item.Name) -Recurse }
-            else { Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $rocblasDst $item.Name) }
+            if($item.PSIsContainer) { Copy-LongTree $item.FullName (Join-Path $rocblasDst $item.Name) }
+            else { Copy-LongFile $item.FullName (Join-Path $rocblasDst $item.Name) }
         }
     }
     $ltSrc=Join-Path $rocmBinSrc 'hipblaslt/library'
@@ -142,14 +170,12 @@ if($Backend -eq 'cuda') {
         foreach($item in Get-ChildItem -LiteralPath $ltSrc) {
             if($item.PSIsContainer) {
                 if($archList -contains $item.Name) {
-                    New-Item -ItemType Directory -Path $ltDst -Force | Out-Null
-                    Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $ltDst $item.Name) -Recurse
+                    Copy-LongTree $item.FullName (Join-Path $ltDst $item.Name)
                 }
             } else {
                 $m=[regex]::Match($item.Name,'gfx[0-9a-f]+')
                 if(!$m.Success -or ($archList -contains $m.Value)) {
-                    New-Item -ItemType Directory -Path $ltDst -Force | Out-Null
-                    Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $ltDst $item.Name)
+                    Copy-LongFile $item.FullName (Join-Path $ltDst $item.Name)
                 }
             }
         }
@@ -242,15 +268,14 @@ Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $ou
 if($GgmlSource) { Copy-Item -LiteralPath (Join-Path $GgmlSource 'LICENSE') -Destination (Join-Path $out 'licenses/llama.cpp-MIT.txt') }
 if($Backend -eq 'cuda' -and $CudaPath -and (Test-Path -LiteralPath (Join-Path $CudaPath 'EULA.txt') -PathType Leaf)) { Copy-Item -LiteralPath (Join-Path $CudaPath 'EULA.txt') -Destination (Join-Path $out 'licenses/CUDA-EULA.txt') }
 if($PythonRuntime) {
-    New-Item -ItemType Directory -Path (Join-Path $out 'runtime') -Force | Out-Null
-    Copy-Item -LiteralPath $PythonRuntime -Destination (Join-Path $out 'runtime/python') -Recurse
-    & (Join-Path $out 'runtime/python/python.exe') -I -c 'import numpy,jinja2,regex,yaml,PIL,psutil,sqlite3; print("frontend dependencies available")'
+    Copy-LongTree $PythonRuntime (Join-Path $out 'runtime/python')
+    & (Join-Path $out 'runtime/python/python.exe') -I -c "import numpy,jinja2,regex,yaml,PIL,psutil,sqlite3; print('frontend dependencies available')"
     if($LASTEXITCODE) { throw 'Relocated Python runtime or frontend dependencies failed validation' }
 }
 if($ValidationReport) { Copy-Item -LiteralPath $ValidationReport -Destination (Join-Path $out $(if($ComponentOnly){'provenance/polystrata-validation.json'}else{'provenance/validation.json'})) }
 if($ComponentOnly) { Write-Output "Added PolyStrata component: $out";return }
 Copy-Item -LiteralPath (Join-Path $root 'VERSION') -Destination (Join-Path $out 'VERSION')
-Copy-Item -LiteralPath $ChatUiDir -Destination (Join-Path $out 'ui/dist') -Recurse
+Copy-LongTree $ChatUiDir (Join-Path $out 'ui/dist')
 $inklingConcurrency = 1
 $inklingRetained = 1
 $inklingDraft = $false
@@ -278,7 +303,7 @@ try {
 $resolvedTarget=if($Target){$Target}elseif($Backend -eq 'hip'){'windows-x64-amd-polystrata'}else{'windows-x64-nvidia-polystrata'}
 $inklingPlatform=if($Backend -eq 'hip'){'windows-hip'}else{'windows-cuda'}
 $inklingKv=if($Backend -eq 'hip'){@('f16','q8_0')}else{@('f16','fp8','q8_0')}
-$manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop');models_included=$false;offline_python_included=[bool]$PythonRuntime;
+$manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
     capability_scope=@{gpu_count=1;kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=$false;
         inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
@@ -286,6 +311,7 @@ $manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;arc
 if($Backend -eq 'hip') { $manifest.hip_archs=$archList; if($RocmVersion) { $manifest.rocm_version=$RocmVersion } }
 elseif($CudaArchs) { $manifest.cuda_archs=@($CudaArchs -split '[;,\s]+' | Where-Object {$_}) }
 $manifest|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $out 'BUILD-INFO.json') -Encoding utf8
-$hashes=foreach($file in Get-ChildItem -LiteralPath $out -Recurse -File|Sort-Object FullName) { (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()+'  '+$file.FullName.Substring($out.Length+1).Replace('\','/') }
+$outLong=(Get-LongPath $out).TrimEnd('\')
+$hashes=foreach($file in ([IO.Directory]::EnumerateFiles($outLong,'*',[IO.SearchOption]::AllDirectories)|Sort-Object)) { (Get-LongFileSha256 $file)+'  '+$file.Substring($outLong.Length+1).Replace('\','/') }
 [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'),($hashes -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
 Write-Output "Prepared PolyStrata package: $out"
