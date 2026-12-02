@@ -1,4 +1,5 @@
 """Exercise PowerShell binding and the argv received by a real child process."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -316,6 +317,62 @@ class Worker {
                 override = self.plan(self.run_launcher(shell, 'start-dflash2.ps1', ['-Context', '131072', '-Port', '18201']))
                 self.assertEqual(override['argv'][override['argv'].index('--max-context') + 1], '131072')
                 self.assertEqual(override['argv'][override['argv'].index('--port') + 1], '18201')
+
+    def test_package_polystrata_ps51_quoting_long_paths_and_inkling2_metadata(self):
+        script = ROOT / 'scripts/windows/package-polystrata.ps1'
+        text = script.read_text(encoding='utf-8')
+        self.assertIn("architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2')", text)
+        self.assertIn(
+            '''-c "import numpy,jinja2,regex,yaml,PIL,psutil,sqlite3; print('frontend dependencies available')"''',
+            text,
+        )
+        self.assertNotIn('''-c 'import numpy,jinja2,regex,yaml,PIL,psutil,sqlite3; print("''', text)
+        helper_start = text.index('function Get-LongPath(')
+        helper_end = text.index('$root=[IO.Path]::GetFullPath(')
+        helpers = text[helper_start:helper_end]
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                harness = self.folder / 'check_pkg_helpers.ps1'
+                harness.write_text(
+                    "$ErrorActionPreference='Stop'\nSet-StrictMode -Version Latest\n"
+                    + helpers
+                    + f"""
+$errs=$null
+[void][System.Management.Automation.Language.Parser]::ParseFile('{str(script).replace("'", "''")}',[ref]$null,[ref]$errs)
+if($errs.Count) {{ throw ('Parse errors: ' + ($errs | Out-String)) }}
+$pyOut = & '{sys.executable.replace("'", "''")}' -I -c "import sys; print('frontend dependencies available')"
+if($LASTEXITCODE -ne 0 -or $pyOut.Trim() -ne 'frontend dependencies available') {{ throw "Unexpected python -c output: $pyOut" }}
+$base = Join-Path '{str(self.folder).replace("'", "''")}' ('lp-' + ('x' * 70))
+$deepRel = 'workers\\polystrata\\rocm\\bin\\hipblaslt\\library\\gfx1200\\TensileLibrary_B8B8_B8B8_HA_Bias_SAB_SCD_SAV_UA_Type_B8B8_HPA_Contraction_l_Ailk_Bjlk_Cijk_Dijk_gfx1200.co'
+$srcFile = Join-Path (Join-Path $base 'src') $deepRel
+$dstDir  = Join-Path $base 'dst'
+$dstFile = Join-Path $dstDir $deepRel
+if($dstFile.Length -le 260) {{ throw "Fixture path not > 260 chars: $($dstFile.Length)" }}
+$srcLong = Get-LongPath $srcFile
+[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($srcLong)) | Out-Null
+[IO.File]::WriteAllText($srcLong, 'long-path-fixture')
+Copy-LongTree (Join-Path $base 'src') $dstDir
+$outLong = (Get-LongPath $dstDir).TrimEnd('\\')
+$files = @([IO.Directory]::EnumerateFiles($outLong,'*',[IO.SearchOption]::AllDirectories))
+if($files.Count -ne 1) {{ throw "Expected 1 copied file, got $($files.Count)" }}
+$sha = Get-LongFileSha256 $files[0]
+[IO.Directory]::Delete((Get-LongPath $base), $true)
+Write-Output ("OK:" + $sha + ":" + $files[0].Substring($outLong.Length + 1).Replace('\\','/'))
+""",
+                    encoding='utf-8',
+                )
+                run = subprocess.run(
+                    [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(harness)],
+                    capture_output=True, encoding='utf-8', errors='replace', timeout=45,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                expected_sha = hashlib.sha256(b'long-path-fixture').hexdigest()
+                self.assertIn(
+                    f'OK:{expected_sha}:'
+                    'workers/polystrata/rocm/bin/hipblaslt/library/gfx1200/'
+                    'TensileLibrary_B8B8_B8B8_HA_Bias_SAB_SCD_SAV_UA_Type_B8B8_HPA_Contraction_l_Ailk_Bjlk_Cijk_Dijk_gfx1200.co',
+                    run.stdout,
+                )
 
 
 if __name__ == '__main__':
