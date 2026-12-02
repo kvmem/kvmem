@@ -387,11 +387,23 @@ def main():
     if args.chat_template_file:
         config["kvmem_chat_template"]=str(args.chat_template_file.resolve())
     if args.vision_worker:
+        vision_exe = args.vision_worker
+        vision_cpu_exe = None
+        if args.backend == "hip" and args.vision_device == "gpu":
+            sibling_hip = vision_exe.with_name("strata-vision-hip" + vision_exe.suffix)
+            sibling_cpu = vision_exe.with_name("strata-vision" + vision_exe.suffix)
+            if vision_exe.stem.lower() == "strata-vision" and sibling_hip.is_file():
+                vision_cpu_exe = vision_exe
+                vision_exe = sibling_hip
+            elif vision_exe.stem.lower() == "strata-vision-hip" and sibling_cpu.is_file():
+                vision_cpu_exe = sibling_cpu
         config["vision"] = {
-            "exe": str(args.vision_worker), "mmproj": str(args.mmproj), "model": str(args.model),
+            "exe": str(vision_exe), "mmproj": str(args.mmproj), "model": str(args.model),
             "gpu": args.vision_device == "gpu", "max_tokens": args.vision_tokens,
             "threads": args.vision_threads,
         }
+        if vision_cpu_exe is not None:
+            config["vision"]["cpu_exe"] = str(vision_cpu_exe)
         if args.vision_device == "gpu":
             config["vision"]["cuda_device"] = indices[0]
     if args.dry_run:
