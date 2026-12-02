@@ -74,16 +74,21 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(result['model']['tensors'], 1)
             self.assertEqual(result['checks'][-1]['status'], 'unknown')
 
-    def test_gemma_native_kv_and_required_assistant(self):
+    def test_gemma_native_kv_and_mtp_unsupported(self):
         model=self.root/'gemma.gguf';gguf(model,meta={'general.architecture':'gemma4'})
         for kv in ('f16','int8','int8k'):
-            self.assertTrue(self.inspect(model,'polystrata',KvType=kv)['can_start'])
+            ready=self.inspect(model,'polystrata',KvType=kv)
+            self.assertTrue(ready['can_start'])
+            self.assertEqual(ready['features']['mtp'],'unsupported')
         bad=self.inspect(model,'polystrata',KvType='q8_0')
         self.assertIn('poly_kv',[c['code'] for c in bad['checks'] if c['status']=='error'])
-        missing=self.inspect(model,'polystrata',SpeculativeMode='mtp')
-        self.assertIn('gemma_assistant_missing',[c['code'] for c in missing['checks']])
+        mtp_no_draft=self.inspect(model,'polystrata',SpeculativeMode='mtp')
+        self.assertFalse(mtp_no_draft['can_start'])
+        self.assertIn('gemma_mtp_unsupported',[c['code'] for c in mtp_no_draft['checks'] if c['status']=='error'])
         assistant=self.root/'assistant.gguf';gguf(assistant,meta={'general.architecture':'gemma4-assistant'})
-        self.assertTrue(self.inspect(model,'polystrata',SpeculativeMode='mtp',DraftModel=str(assistant))['can_start'])
+        mtp_with_draft=self.inspect(model,'polystrata',SpeculativeMode='mtp',DraftModel=str(assistant))
+        self.assertFalse(mtp_with_draft['can_start'])
+        self.assertIn('gemma_mtp_unsupported',[c['code'] for c in mtp_with_draft['checks'] if c['status']=='error'])
 
     def test_inkling_accepts_ordinary_fp16_and_fp8_multi_session(self):
         model = self.root / 'inkling.gguf'
@@ -95,8 +100,11 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(ready['features']['vision'], 'external')
         for kv_type in ('f16', 'fp8', 'q8_0'):
             for concurrency, retained in ((1, 2), (2, 1), (2, 2)):
-                self.assertTrue(self.inspect(model, 'polystrata', KvType=kv_type, Concurrency=concurrency,
-                                             RetainedSessions=retained)['can_start'])
+                report = self.inspect(model, 'polystrata', KvType=kv_type, Concurrency=concurrency,
+                                      RetainedSessions=retained)
+                self.assertTrue(report['can_start'])
+                warnings = {check['code'] for check in report['checks'] if check['status'] == 'warning'}
+                self.assertEqual('inkling_q8_single_sequence' in warnings, kv_type == 'q8_0' and concurrency > 1)
         rejected = self.inspect(model, 'polystrata', KvType='int8', RetainedSessions=2, Vision=True,
                                 SpeculativeMode='mtp')
         self.assertFalse(rejected['can_start'])

@@ -115,6 +115,29 @@ class BackendLaunch(unittest.TestCase):
                 self.assertEqual(worker_args[worker_args.index('--prompt-batch') + 1], '4096')
                 self.assertIn('--kvmem-budget', worker_args)
 
+    def test_inkling_q8_requires_the_worker_contract_when_gguf_is_inkling(self):
+        import struct
+        uuid = 'GPU-12345678'
+        devices = '0, ' + uuid + '\n'
+        model = Path(self.directory.name) / 'model.gguf'
+        key = b'general.architecture'
+        val = b'inkling2_loop'
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+               + struct.pack('<Q', len(key)) + key
+               + struct.pack('<IQ', 8, len(val)) + val)
+        model.write_bytes(raw)
+        args = ['--gpu', uuid, '--kv-type', 'q8_0']
+        for supported in (False, True):
+            formats = ['f16', 'q8_0'] if supported else ['f16']
+            capabilities = {'model_kv_formats': {'inkling2_loop': formats}}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=capabilities):
+                if not supported:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(args, dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(args, dry=False, devices=devices)
+                self.assertEqual(cfg['args'][cfg['args'].index('--kv') + 1], 'q8_0')
+
     def test_hip_gpu_vision_auto_selects_hip_reader_with_cpu_fallback(self):
         root = Path(self.directory.name)
         cpu_reader = root / 'strata-vision.exe'

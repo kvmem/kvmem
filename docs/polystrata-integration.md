@@ -3,35 +3,34 @@
 The integration pins upstream `v0.2.20-poly.8` at
 `6864a41cbb95146577f2d53c49c2542239256c46`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
-Gemma 4 and Inkling 2 Mini (including Tier-2 batched prefill with compact
-`page_starts`, Inkling 2 Mini vision and default sampling) and the
-corresponding Terminal frontend. Prepare the source with
+Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
+Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
+`Gemma4::twin_cover()`, spill-only chunked D2H with in-place GPU D2D compaction,
+Inkling 2 Mini vision and default sampling, and the corresponding Terminal
+frontend with multimodal `GeneratedHistory`). Prepare the source with
 `scripts/prepare-backends.py --backend polystrata` and configure
 `backends/polystrata/engine`. Source launches locate the frontend in
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
 Qwen35MoE uses F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
-Inkling 2 Mini supports FP16, Q8_0 and FP8 E4M3 KV for KVMem on Windows CUDA,
-and FP16 and Q8_0 KV on AMD HIP. KVMem owns those models' compact cache and
-state boundaries. Upstream `--kv-resident` uses its own host-backed cache.
-Windows AMD HIP console launching, ADLX telemetry and ROCm packaging are
-available for compatible RDNA 3 / RDNA 4 builds; hardware coverage still
-depends on the compiled `gfx` targets and local validation.
+Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
+and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
+KVMem owns those models' compact cache and state boundaries. Upstream
+`--kv-resident` uses its own host-backed cache. Windows AMD HIP console
+launching, ADLX telemetry and ROCm packaging are available for compatible
+RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
+targets and local validation.
 
-Windows CUDA qualification for the preceding `v0.2.19-poly.1` pin used an RTX 5050 Laptop and a
-4096-token prefill chunk. Qwen35MoE passed Q8_0 prefix reuse, bounded replay
-with SSD readback, two-slot ordinary decode, and solo embedded MTP. Gemma 4
-passed F16 bounded replay and int8k two-slot ordinary decode, CPU vision
-with a compatible vision worker, and recovery after a client disconnect.
-The inherited KVMem startup check still rejects the external Gemma 4
-assistant on this revision. The MTP results below refer to earlier
-qualification builds.
+Windows CUDA qualification on `v0.2.20-poly.8` covered Qwen35MoE, Gemma 4 26B-A4B
+and Inkling 2 Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M
+(HIP `gfx1101`, 12 GB). External Gemma 4 assistant MTP remains disabled by the
+KVMem startup check and health inspection on this revision.
 
-For dSpark on Windows CUDA, select **MTP** and a matching dSpark GGUF in the
+For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in the
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE
---window 4` and the managed launch flags. Use FP16 or FP8 target KV. The default
-preset keeps ordinary decoding.
+--window 4` and the managed launch flags. Use FP16, FP8 (CUDA) or Q8_0 target KV.
+The default preset keeps ordinary decoding.
 
 The draft's full-attention layer keeps at most `--kvmem-budget` history rows
 and 64 extra rows for temporary writes in each slot. Draft weights and
@@ -43,20 +42,22 @@ and throughput depend on the workload and expert residency.
 
 ## Inkling 2 Mini
 
-Select **PolyStrata · Inkling 2 Mini** with a Mainline_Support GGUF declaring
-`inkling2_loop` (or `inkling2`). On one Windows CUDA or AMD HIP GPU, decoding
-supports up to eight active requests and 16 retained conversations, subject to
-the configured GPU and host-memory budgets and worker capabilities. Each active
-slot advances on its own KV and recurrent state. Concurrent Inkling skips CUDA
-Graph replay and advances the slots in turn. Workers reporting
-`inkling2_dspark_batch` can draft and verify independently in each active slot.
-The Monitor reports draft offers and acceptances per request. FP16 is the
-default; Q8_0 KV is supported on CUDA and AMD HIP; FP8 requires an Ampere or
-newer NVIDIA GPU and Inkling Flash Attention. Use the model's own tokenizer and
-template. When the Inkling thinking-token budget expires, the server closes the
-thinking block and lets the model continue with an answer. The final answer
-omits the internal block delimiters. When a client omits sampling parameters,
-the server defaults to `temperature=0.7`, `top_p=1.0`, `top_k=0` for Inkling 2.
+Select **PolyStrata · Inkling 2 Mini** with a Mainline_Support (`inkling2_loop`)
+or Unsloth (`inkling2`) GGUF. On one Windows CUDA or AMD HIP GPU, FP16/FP8
+decoding supports up to eight active requests and 16 retained conversations,
+subject to the configured GPU and host-memory budgets and worker capabilities
+(`--kv q8_0` runs one active sequence at a time and serializes concurrent
+requests). Each active slot advances on its own KV and recurrent state.
+Concurrent Inkling skips CUDA Graph replay and advances the slots in turn.
+Workers reporting `inkling2_dspark_batch` can draft and verify independently in
+each active slot. The Monitor reports draft offers and acceptances per request.
+Q8_0 is the default cross-backend preset (supported on CUDA and AMD HIP); FP8
+requires an Ampere or newer NVIDIA GPU and Inkling Flash Attention. Use the
+model's own tokenizer and template. When the Inkling thinking-token budget
+expires, the server closes the thinking block and lets the model continue with
+an answer. The final answer omits the internal block delimiters. When a client
+omits sampling parameters, the server defaults to `temperature=0.7`,
+`top_p=1.0`, `top_k=0` for Inkling 2.
 
 Vision input for Inkling 2 Mini requires a worker reporting
 `"inkling2_vision": true` in `--kvmem-capabilities`, a matching Inkling 2 Mini
