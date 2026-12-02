@@ -1,0 +1,107 @@
+diff --git a/apps/serve/main.cpp b/apps/serve/main.cpp
+index 5b27b36..f5a4eec 100644
+--- a/apps/serve/main.cpp
++++ b/apps/serve/main.cpp
+@@ -10,6 +10,7 @@
+ #include "serve/generation_service.h"
+ #include "serve/http_server.h"
+ #include "serve/serve_options.h"
++#include "serve/startup_stats.h"
+ #include "serve/stop_control.h"
+ 
+ #include <spdlog/logger.h>
+@@ -382,6 +383,7 @@ int main(int argc, char** argv) {
+              }});
+     const StopEvents stop_events(stop_control);
+     bool serving = false;
++    const auto startup_started = std::chrono::steady_clock::now();
+ 
+     try {
+         ninfer::serve::HttpServer server(options, logger, logging.terminal_panel());
+@@ -518,6 +520,24 @@ int main(int argc, char** argv) {
+                                                       : server.public_model_id(),
+                                      !options.api_key.empty());
+         operational_log.server_urls(options.host, options.port, server.webui_enabled());
++        if (logger->should_log(spdlog::level::info)) {
++            try {
++                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
++                    std::chrono::steady_clock::now() - startup_started);
++                auto stats = ninfer::serve::startup_stats(options.build_version, elapsed, options.router());
++                if (!options.router()) {
++                    if (const auto model = registry.observe(server.public_model_id())) {
++                        const auto& service = model->service();
++                        ninfer::serve::add_startup_model_stats(stats, service.engine_options(),
++                                                              service.load_summary());
++                    }
++                }
++                logger->info("startup stats | {}", stats.dump(-1, ' ', false,
++                                                            nlohmann::json::error_handler_t::replace));
++            } catch (const std::exception&) {
++                // Optional diagnostics must not affect a ready server.
++            }
++        }
+ 
+         const bool ok = server.listen();
+         if (!ok) {
+diff --git a/docs/serving.md b/docs/serving.md
+index fd820e5..a62d8f3 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -2981,6 +2981,13 @@ request bodies, credentials, or arbitrary client error messages.
+ If a tool marker is returned to text because its structure or tool identity cannot be represented,
+ Serve emits one warning with only the failure classification, never the generated markup.
+ 
++At info log level, a ready server emits one `startup stats | {…}` line. Its JSON payload
++reports the backend build, serving mode, and milliseconds from HTTP startup to model readiness.
++For a single model, it also includes the loaded architecture and weight formats, device count
++and primary GPU class, effective context and prefill size, maximum concurrency, and KVMem,
++speculative decoding and vision settings. The data comes from the loaded engine. The record
++stays in the local service log and contains no model names, paths, arguments or device UUIDs.
++
+ ## Structured request log
+ 
+ `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
+diff --git a/src/serve/startup_stats.h b/src/serve/startup_stats.h
+new file mode 100644
+index 0000000..b0cf44e
+--- /dev/null
++++ b/src/serve/startup_stats.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include "ninfer/engine_options.h"
++#include "ninfer/observability/snapshot.h"
++#include "product/speculative_options.h"
++
++#include <nlohmann/json.hpp>
++
++#include <chrono>
++#include <string_view>
++
++namespace ninfer::serve {
++
++inline nlohmann::json startup_stats(std::string_view build,
++                                   std::chrono::milliseconds elapsed, bool router) {
++    return {{"event", "startup"}, {"schema_version", 1}, {"backend", "ninfer"},
++            {"build", build}, {"mode", router ? "router" : "single"},
++            {"startup_ms", elapsed.count()}};
++}
++
++inline void add_startup_model_stats(nlohmann::json& stats, const EngineOptions& engine,
++                                    const LoadSummary& load) {
++    // Use only known, already-resolved fields. Model names, paths, arguments,
++    // device identifiers and preset signatures are excluded from this record.
++    stats.update(nlohmann::json{
++        {"model_architecture", load.architecture}, {"weight_formats", load.weight_formats},
++        {"gpu_count", engine.devices.empty() ? 1 : engine.devices.size()},
++        {"hardware_class", load.context_cost.hardware_class},
++        {"context_tokens", engine.max_context}, {"prefill_tokens", engine.prefill_chunk},
++        {"max_concurrency", engine.max_concurrency}, {"vision", engine.enable_vision},
++        {"speculative", product::speculative_backend_name(engine.speculative.backend)},
++        {"recall_strategy", engine.kvmem.selected_tokens == 0
++                                ? "off" : kvmem::recall_strategy_name(engine.kvmem.recall_strategy)},
++        {"kvmem_budget_tokens", engine.kvmem.selected_tokens},
++    });
++}
++
++} // namespace ninfer::serve
