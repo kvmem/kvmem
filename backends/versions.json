@@ -264,7 +264,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "b58998da962c10487e6e29d6ed9bfea3a7c7aa21",
+    "patched_tree": "18adb283745ba8813acff8dbb4149b0929d2a829",
     "patches": [
       {
         "id": "kvmem",
@@ -313,6 +313,16 @@
         ],
         "after_tree": "b58998da962c10487e6e29d6ed9bfea3a7c7aa21",
         "source": "Update ManagedTurnBoundary assertion in serve/test_gemma.py to include canonical_end=-1 emitted by turn_key() since PR #375."
+      },
+      {
+        "id": "polystrata-inkling2-vision-and-sampling",
+        "path": "backends/patches/polystrata-inkling2-vision-and-sampling.patch",
+        "sha256": "3feab15408b7eb73a28133d00fb45ee9c0c0ba16aaefab5f036b904c4097929a",
+        "requires": [
+          "polystrata-test-gemma-canonical-end"
+        ],
+        "after_tree": "18adb283745ba8813acff8dbb4149b0929d2a829",
+        "source": "Enable Inkling 2 Mini vision under KVMem (causal pure-picture chunking, CUDA/HIP capability contract, inkling2 arch alias) and Inkling 2 default sampling (temperature=0.7, top_p=1.0, top_k=0)."
       }
     ]
   }

@@ -115,6 +115,25 @@ class BackendLaunch(unittest.TestCase):
                 self.assertEqual(worker_args[worker_args.index('--prompt-batch') + 1], '4096')
                 self.assertIn('--kvmem-budget', worker_args)
 
+    def test_hip_gpu_vision_auto_selects_hip_reader_with_cpu_fallback(self):
+        root = Path(self.directory.name)
+        cpu_reader = root / 'strata-vision.exe'
+        hip_reader = root / 'strata-vision-hip.exe'
+        mmproj = root / 'mmproj.gguf'
+        for path in (cpu_reader, hip_reader, mmproj):
+            path.write_bytes(b'fixture')
+        cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(cpu_reader),
+                           '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg['vision']['exe'], str(hip_reader.resolve()))
+        self.assertEqual(cfg['vision']['cpu_exe'], str(cpu_reader.resolve()))
+        self.assertTrue(cfg['vision']['gpu'])
+        self.assertEqual(cfg['vision']['cuda_device'], 0)
+        cfg_cpu = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(cpu_reader),
+                               '--mmproj', str(mmproj), '--vision-device', 'cpu'])
+        self.assertEqual(cfg_cpu['vision']['exe'], str(cpu_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_cpu['vision'])
+        self.assertFalse(cfg_cpu['vision']['gpu'])
+
 
 if __name__ == "__main__":
     unittest.main()

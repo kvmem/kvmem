@@ -1039,7 +1039,7 @@ class Controller:
             if not isinstance(report, dict) or report.get('schema_version') != 1 or type(report.get('can_start')) is not bool:
                 return unchecked('Unsupported inspector response')
             model = report.get('model', {})
-            if model.get('architecture') == 'inkling2_loop' and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+            if model.get('architecture') in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
                 try:
                     worker = self.worker_capabilities(parameters['Worker'], 'polystrata')
                 except (OSError, ValueError):
@@ -1048,6 +1048,16 @@ class Controller:
                 drafting = bool(parameters.get('DraftModel') or
                                 parameters.get('SpeculativeMode', 'none') != 'none' or
                                 parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
+                if worker.get('inkling2_vision') is not True:
+                    report['features']['vision'] = 'unsupported'
+                    if parameters.get('Vision'):
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'inkling_vision_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序不支持 KVMem Inkling 视觉，请更新后端程序',
+                            'en': 'This worker does not support KVMem Inkling vision. Update the worker.',
+                            'fix': 'disable_vision',
+                        })
                 if multi_session and worker.get('inkling2_multi_session') is not True:
                     report.update(status='blocked', can_start=False)
                     report['checks'].append({

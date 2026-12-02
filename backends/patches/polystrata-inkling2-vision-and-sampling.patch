@@ -1,0 +1,169 @@
+diff --git a/engine/src/poly/inkling2.hpp b/engine/src/poly/inkling2.hpp
+index b4220a7..3444579 100644
+--- a/engine/src/poly/inkling2.hpp
++++ b/engine/src/poly/inkling2.hpp
+@@ -26,14 +26,8 @@ public:
+     size_t card_row_bytes() const override;
+     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
+     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+-    // pictures (inkling2_pictures.cpp): a picture's rows go in a call of their own, and skip the token norm
+-    bool sees() const override {
+-#ifdef STRATA_KVMEM
+-        return !opt_.memory.budget;
+-#else
+-        return true;
+-#endif
+-    }
++    // pictures (inkling2_pictures.cpp): a picture's rows go in calls of their own, and skip the token norm
++    bool sees() const override { return true; }
+     int64_t whole(int64_t at, int64_t m) const override;
+     bool can_fuse_draft() const override;
+     int draft_block_cap() const override;
+diff --git a/engine/src/poly/inkling2_pictures.cpp b/engine/src/poly/inkling2_pictures.cpp
+index 5643a9e..22f050d 100644
+--- a/engine/src/poly/inkling2_pictures.cpp
++++ b/engine/src/poly/inkling2_pictures.cpp
+@@ -16,11 +16,10 @@ int64_t Inkling2::whole(int64_t at, int64_t m) const {
+     for (const Image& im : images_) {
+         if (at >= im.at + im.n) continue;
+         if (at < im.at) return std::min(m, im.at - at);
+-        if (at != im.at) throw std::logic_error("a sequence cannot go on from the middle of a picture");
+-        if (im.n > rows_)
+-            throw std::runtime_error("a picture of " + std::to_string(im.n) + " rows is more than a prompt batch (" +
+-                                     std::to_string(rows_) + "): raise --prompt-batch or lower the picture's tokens");
+-        return im.n;
++        // Attention over Inkling 2 picture rows stays causal, so a large image
++        // (or one larger than --prompt-batch / KVMem append_room) can safely run
++        // across consecutive pure-picture eval() chunks without mixing text rows.
++        return std::min<int64_t>({m, rows_, im.at + im.n - at});
+     }
+     return m;
+ }
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 64bd6f6..3371973 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -81,7 +81,7 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+       storage_(engine.shared_storage_ ? engine.shared_storage_ : (engine.shared_storage_=storage(options_))) {
+     require(!planes_.empty(), "KVMem requires at least one full-attention layer");
+     const auto& arch = engine.gg_->get("general.architecture")->s;
+-    const bool gemma = arch == "gemma4", inkling = arch == "inkling2_loop";
++    const bool gemma = arch == "gemma4", inkling = arch == "inkling2_loop" || arch == "inkling2";
+     const bool fp8 = inkling && engine.opt_.kv_format == KvFmt::kFp8;
+     const bool inkling_q8 = inkling && engine.opt_.kv_format == KvFmt::kQ8_0;
+     descriptor_.identity = {"polystrata", "974552f+kvmem-v2",
+@@ -281,7 +281,8 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+         const uint32_t count=uint32_t(query_frame_.starts.size());
+         std::vector<uint32_t> rows(planes_.size(),uint32_t(query_tokens_));
+         uint32_t target_slots = uint32_t(engine_.n_layer_);
+-        if (engine_.gg_->get("general.architecture")->s == "inkling2_loop") {
++        const auto& arch = engine_.gg_->get("general.architecture")->s;
++        if (arch == "inkling2_loop" || arch == "inkling2") {
+             // Only target runs have planes. Repeated runs extend the slot range.
+             target_slots += uint32_t(engine_.shape_i("loop.count") - 1) *
+                             uint32_t(engine_.shape_i("loop.end") - engine_.shape_i("loop.start"));
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index ba629a7..a80ea3b 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -2760,16 +2760,20 @@ int main(int argc, char** argv) {
+     if (argc == 2 && std::string(argv[1]) == "--kvmem-capabilities") {
+ #if defined(_WIN32) && !defined(STRATA_USE_HIP)
+         constexpr bool inkling2 = true, inkling2_fp8 = true, inkling2_dspark = true,
+-                       inkling2_multi_session = true, inkling2_dspark_batch = true, inkling2_q8 = true;
++                       inkling2_multi_session = true, inkling2_dspark_batch = true, inkling2_q8 = true,
++                       inkling2_vision = true;
+ #elif defined(_WIN32) && defined(STRATA_USE_HIP)
+         constexpr bool inkling2 = true, inkling2_fp8 = false, inkling2_dspark = true,
+-                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = true;
++                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = true,
++                       inkling2_vision = true;
+ #else
+         constexpr bool inkling2 = false, inkling2_fp8 = false, inkling2_dspark = false,
+-                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = false;
++                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = false,
++                       inkling2_vision = false;
+ #endif
+         std::puts(kvmem::launch_capabilities("polystrata", inkling2, inkling2_fp8, inkling2_dspark,
+-                                             inkling2_multi_session, inkling2_dspark_batch, inkling2_q8).c_str());
++                                             inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
++                                             inkling2_vision).c_str());
+         return 0;
+     }
+ #endif
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 470cbde..01b808d 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -5334,6 +5334,8 @@ class Service:
+                 self.set_aliases(value)
+             else:
+                 setattr(self, key, value)
++        if self.model_arch is None and self.call_format == "inkling" and not isinstance(self.engine, MockEngine):
++            self.model_arch = "inkling2_loop"
+ 
+     def read_shared(self, config_path) -> None:
+         """The settings shared with other apps (POST /settings), kept next to the model's run config as
+@@ -10277,9 +10279,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
+         "before_load_strict": cfg.get("before_load_strict") is True,
+         "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
+-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families; the models on
+-        # strata-poly have no "arch" and keep their own defaults
+-        "model_arch": None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
++        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families;
++        # strata-poly models use their declared arch (e.g. inkling2_loop) or keep their own defaults
++        "model_arch": cfg.get("arch") if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
+         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
+     }
+ 
+@@ -10862,8 +10864,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     # some of the same attributes from the config as the Strata project's server does
+     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
+     svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
+-    if a.engine != "strata" or poly_engine(cfg):        # the mock engine and strata-poly's models: no model card's sampling
++    if a.engine != "strata":                            # the mock engine: no model card's sampling
+         svc.model_arch = None
++    elif poly_engine(cfg):                              # strata-poly models: apply Inkling 2 Mini card defaults when detected
++        svc.model_arch = cfg.get("arch") or ("inkling2_loop" if svc.call_format == "inkling" else None)
+     svc.answer_room = cfg.get("answer_room") is not False
+     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index a767382..66854eb 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -640,6 +640,10 @@ MODEL_CARD_SAMPLING = {
+     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
+     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
+                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
++    # Inkling 2 Mini (Thinking Machines Lab): official model card top_p 1.0 and top_k 0 (off -> engine 64),
++    # with local KVMem default temperature 0.7
++    "inkling2_loop": {"thinking": {"temperature": 0.7, "top_p": 1.0, "top_k": 0},
++                      "instruct": {"temperature": 0.7, "top_p": 1.0, "top_k": 0}},
+ }
+ 
+ 
+@@ -666,6 +670,8 @@ def model_card_sampling(arch, thinking, greedy=False) -> dict:
+     `greedy` (temperature 0 asked for, see asks_greedy): without the card's penalties, so a greedy request stays greedy.
+     A penalty makes the engine sample from its logits: the answer is no longer the greedy one, and the MTP drafts
+     (greedy requests only) never run - with Qwen3.6's presence_penalty 1.5, 0 drafts on every temperature-0 request."""
++    if arch == "inkling2":
++        arch = "inkling2_loop"
+     sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
+     card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
+     if greedy:
+diff --git a/terminal/serve/test_model_card_sampling.py b/terminal/serve/test_model_card_sampling.py
+index 5474038..fc87a8e 100644
+--- a/terminal/serve/test_model_card_sampling.py
++++ b/terminal/serve/test_model_card_sampling.py
+@@ -75,6 +75,9 @@ class ModelCardSampling(unittest.TestCase):
+         self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
+         self.assertEqual(model_card_sampling("hy4flash", True), {"temperature": 0.9, "top_p": 1.0})
+         self.assertEqual(model_card_sampling("hy4flash", False), {"temperature": 0.9, "top_p": 1.0})
++        self.assertEqual(model_card_sampling("inkling2_loop", True), {"temperature": 0.7, "top_p": 1.0, "top_k": 0})
++        self.assertEqual(model_card_sampling("inkling2_loop", False), {"temperature": 0.7, "top_p": 1.0, "top_k": 0})
++        self.assertEqual(model_card_sampling("inkling2", True), {"temperature": 0.7, "top_p": 1.0, "top_k": 0})
+         self.assertEqual(model_card_sampling(None, True), {})
+         self.assertEqual(model_card_sampling("unknown", False), {})
+ 

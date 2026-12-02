@@ -92,6 +92,7 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(ready['can_start'])
         self.assertNotIn('poly_arch', {check['code'] for check in ready['checks']})
         self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0'])
+        self.assertEqual(ready['features']['vision'], 'external')
         for kv_type in ('f16', 'fp8', 'q8_0'):
             for concurrency, retained in ((1, 2), (2, 1), (2, 2)):
                 self.assertTrue(self.inspect(model, 'polystrata', KvType=kv_type, Concurrency=concurrency,
@@ -100,7 +101,38 @@ class HealthTests(unittest.TestCase):
                                 SpeculativeMode='mtp')
         self.assertFalse(rejected['can_start'])
         self.assertEqual({check['code'] for check in rejected['checks'] if check['status'] == 'error'},
-                         {'poly_kv', 'inkling_vision', 'inkling_draft'})
+                         {'poly_kv', 'projector_missing', 'vision_worker', 'inkling_draft'})
+
+    def test_inkling_vision_requires_assets_and_compatible_worker(self):
+        console, controller = self.polystrata_console()
+        for arch in ('inkling2_loop', 'inkling2'):
+            model = self.root / f'{arch}.gguf'
+            projector = self.root / f'mmproj-{arch}.gguf'
+            worker = self.root / 'strata-poly.exe'
+            vision_worker = self.root / 'strata-vision.exe'
+            gguf(model, meta={'general.architecture': arch})
+            gguf(projector, meta={'general.architecture': 'clip'})
+            worker.write_bytes(b'fixture')
+            vision_worker.write_bytes(b'fixture')
+            report = self.inspect(model, 'polystrata', KvType='f16', Vision=True,
+                                  Mmproj=str(projector), VisionWorker=str(vision_worker))
+            self.assertTrue(report['can_start'], report)
+            self.assertEqual(report['features']['vision'], 'present')
+            parameters = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                          'KvType': 'f16', 'Vision': True, 'Mmproj': str(projector),
+                          'VisionWorker': str(vision_worker)}
+            data = {'schema_version': 1, 'parameters': parameters}
+            for supported in (False, True):
+                caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'fp8', 'q8_0']},
+                        'inkling2_vision': supported}
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(
+                        controller, 'worker_capabilities', return_value=caps):
+                    result = controller.inspect_model(data)
+                self.assertEqual(result['can_start'], supported, result)
+                self.assertEqual(result['features']['vision'], 'present' if supported else 'unsupported')
+                self.assertEqual('inkling_vision_worker' in {check['code'] for check in result['checks']},
+                                 not supported)
 
     def test_inkling_dspark_requires_a_matching_external_draft(self):
         model = self.root / 'inkling.gguf'
