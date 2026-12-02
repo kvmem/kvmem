@@ -389,14 +389,17 @@ def main():
     if args.vision_worker:
         vision_exe = args.vision_worker
         vision_cpu_exe = None
-        if args.backend == "hip" and args.vision_device == "gpu":
+        if args.backend == "hip":
             sibling_hip = vision_exe.with_name("strata-vision-hip" + vision_exe.suffix)
             sibling_cpu = vision_exe.with_name("strata-vision" + vision_exe.suffix)
-            if vision_exe.stem.lower() == "strata-vision" and sibling_hip.is_file():
-                vision_cpu_exe = vision_exe
-                vision_exe = sibling_hip
+            if args.vision_device == "gpu":
+                if vision_exe.stem.lower() == "strata-vision" and sibling_hip.is_file():
+                    vision_cpu_exe = vision_exe
+                    vision_exe = sibling_hip
+                elif vision_exe.stem.lower() == "strata-vision-hip" and sibling_cpu.is_file():
+                    vision_cpu_exe = sibling_cpu
             elif vision_exe.stem.lower() == "strata-vision-hip" and sibling_cpu.is_file():
-                vision_cpu_exe = sibling_cpu
+                vision_exe = sibling_cpu
         config["vision"] = {
             "exe": str(vision_exe), "mmproj": str(args.mmproj), "model": str(args.model),
             "gpu": args.vision_device == "gpu", "max_tokens": args.vision_tokens,
@@ -411,6 +414,17 @@ def main():
         config["tokenizer_preparation"] = "automatic_from_model_on_start" if automatic_tokenizer else "explicit_export"
         print(json.dumps(config, ensure_ascii=False, indent=2))
         return 0
+    if args.backend == "hip":
+        rocm_root = args.worker.parent / "rocm"
+        rocm_bin = rocm_root / "bin"
+        if rocm_bin.is_dir():
+            rocm_bin_str = str(rocm_bin)
+            current_path = os.environ.get("PATH", "")
+            path_parts = [p for p in current_path.split(os.pathsep) if p]
+            if not any(os.path.normcase(p) == os.path.normcase(rocm_bin_str) for p in path_parts):
+                os.environ["PATH"] = rocm_bin_str + (os.pathsep + current_path if current_path else "")
+            os.environ.setdefault("ROCM_PATH", str(rocm_root))
+            os.environ.setdefault("HIP_PATH", str(rocm_root))
     sys.path.insert(0, str(args.source))
     from serve import server
     with tempfile.TemporaryDirectory(prefix="kvmem-polystrata-") as directory:

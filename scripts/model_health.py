@@ -17,7 +17,7 @@ MAX_DIRECTORY = 16 * 1024 * 1024
 MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
-FIELDS = {'Backend', 'Model', 'Worker', 'Vision', 'Mmproj', 'VisionWorker',
+FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel', 'KvType',
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
@@ -453,7 +453,25 @@ class Inspection:
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
                 worker = self.path(self.p.get('Worker', ''))
-                vision_worker = self.path(self.p['VisionWorker']) if self.p.get('VisionWorker') else worker.parent / 'strata-vision.exe'
+                if self.p.get('VisionWorker'):
+                    vision_worker = self.path(self.p['VisionWorker'])
+                else:
+                    cpu_vision = worker.parent / 'strata-vision.exe'
+                    hip_vision = worker.parent / 'strata-vision-hip.exe'
+                    gpu = self.p.get('Gpu', '')
+                    worker_is_hip = (
+                        (worker.parent / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                        or (worker.parent / 'amdhip64_7.dll').is_file()
+                        or bool(self.p.get('RocmPath'))
+                        or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
+                    )
+                    if worker_is_hip:
+                        if self.p.get('VisionResidency') == 'cpu':
+                            vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
+                        else:
+                            vision_worker = hip_vision if hip_vision.is_file() else cpu_vision
+                    else:
+                        vision_worker = cpu_vision
                 self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
                 self.check('projector_pair', 'unknown', '视觉投影与文本模型的配对兼容性未验证', 'Projector/model pairing is unverified', layer='worker')
             else:

@@ -6,12 +6,14 @@ param([Parameter(Mandatory)][string]$Worker,[string]$VisionWorker,[string]$Visio
       [string]$CudaPath=$env:CUDA_PATH,[string]$CudaArchs,
       [string]$RocmRoot,[string]$HipArchs,[string]$RocmVersion,[string]$Target,
       [string]$ValidationReport,[string]$GgmlSource,
+      [string]$PolystrataSource,
       [string]$ChatUiDir,
       [switch]$ComponentOnly)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'native-process.ps1')
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-$poly=Join-Path $root 'backends/polystrata'
+$poly=if($PolystrataSource){[IO.Path]::GetFullPath($PolystrataSource)}else{Join-Path $root 'backends/polystrata'}
 $terminal=Join-Path $poly 'terminal'
 if (!(Test-Path -LiteralPath (Join-Path $terminal 'serve/server.py'))) {$terminal=$poly}
 $out=[IO.Path]::GetFullPath($OutputDir)
@@ -27,6 +29,7 @@ if($ComponentOnly) {
     }
 }
 if(!(Get-Command dumpbin -ErrorAction SilentlyContinue)) { throw 'Run from the x64 Visual Studio developer shell' }
+if($VisionHipWorker -and $Backend -ne 'hip') { throw 'VisionHipWorker requires -Backend hip' }
 foreach($path in @($Worker)+@($VisionWorker,$VisionHipWorker | Where-Object {$_})) { if(!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing worker: $path" } }
 $archList=@()
 if($Backend -eq 'hip') {
@@ -197,6 +200,38 @@ foreach($dll in $crtNames) {
     Copy-Item -LiteralPath $found -Destination (Join-Path $out "workers/polystrata/$dll") -Force
     if($Backend -eq 'hip') { Copy-Item -LiteralPath $found -Destination (Join-Path $out "workers/polystrata/rocm/bin/$dll") -Force }
 }
+function Invoke-CleanPathPolyCheck([string]$Executable,[string[]]$Arguments) {
+    $info=New-KVMemProcessInfo $Executable $Arguments
+    $cleanPath="$env:SystemRoot\System32;$env:SystemRoot"
+    if($Backend -eq 'hip') {
+        $rocmDir=Join-Path $out 'workers/polystrata/rocm'
+        $cleanPath=(Join-Path $rocmDir 'bin')+[IO.Path]::PathSeparator+$cleanPath
+        $info.EnvironmentVariables['ROCM_PATH']=$rocmDir
+        $info.EnvironmentVariables['HIP_PATH']=$rocmDir
+    }
+    $info.EnvironmentVariables['PATH']=$cleanPath
+    $info.EnvironmentVariables['CUDA_VISIBLE_DEVICES']='-1'
+    $info.EnvironmentVariables['HIP_VISIBLE_DEVICES']='-1'
+    $info.EnvironmentVariables['ROCR_VISIBLE_DEVICES']='-1'
+    $info.WorkingDirectory=Split-Path $Executable
+    $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    $proc=[Diagnostics.Process]::Start($info)
+    $outTask=$proc.StandardOutput.ReadToEndAsync();$errTask=$proc.StandardError.ReadToEndAsync()
+    try {
+        if(!$proc.WaitForExit(30000)) { $proc.Kill(); throw "Clean-PATH check timed out: $Executable" }
+        return @{ExitCode=$proc.ExitCode;Stdout=$outTask.Result;Stderr=$errTask.Result}
+    } finally { $proc.Dispose() }
+}
+$polyClean=Invoke-CleanPathPolyCheck (Join-Path $out 'workers/polystrata/strata-poly.exe') @('--help')
+if($polyClean.ExitCode -notin @(0,2) -or ($polyClean.Stdout+$polyClean.Stderr) -notmatch 'usage: strata-poly') {
+    throw "Packaged strata-poly.exe failed clean-PATH check (exit $($polyClean.ExitCode))"
+}
+foreach($visionName in @(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWorker){'strata-vision-hip.exe'})) | Where-Object {$_})) {
+    $visionClean=Invoke-CleanPathPolyCheck (Join-Path $out "workers/polystrata/$visionName") @()
+    if($visionClean.ExitCode -notin @(0,2) -or ($visionClean.Stdout+$visionClean.Stderr) -notmatch 'usage: strata-vision') {
+        throw "Packaged $visionName failed clean-PATH check (exit $($visionClean.ExitCode))"
+    }
+}
 # The integration serves chat/monitor in the shared console; retain only the old-origin export helper.
 $modules=@('serve')
 if($terminal -ne $poly) {$modules+=@('strata_control','strata_cli')}
@@ -256,12 +291,10 @@ $inklingRetained = 1
 $inklingDraft = $false
 $inklingDraftBatch = $false
 $inklingVision = $false
-$oldPath=$env:PATH
 try {
-    if($Backend -eq 'hip') { $env:PATH=(Join-Path $out 'workers/polystrata/rocm/bin')+[IO.Path]::PathSeparator+$env:PATH }
-    $workerContract = & (Join-Path $out 'workers/polystrata/strata-poly.exe') --kvmem-capabilities 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $properties = ($workerContract | ConvertFrom-Json).PSObject.Properties
+    $capRun = Invoke-CleanPathPolyCheck (Join-Path $out 'workers/polystrata/strata-poly.exe') @('--kvmem-capabilities')
+    if ($capRun.ExitCode -eq 0) {
+        $properties = ($capRun.Stdout | ConvertFrom-Json).PSObject.Properties
         if ($properties['inkling2_multi_session'] -and $properties['inkling2_multi_session'].Value -eq $true) {
             $inklingConcurrency = 8
             $inklingRetained = 16
@@ -272,17 +305,17 @@ try {
     }
 } catch {
     # Older workers may not expose capabilities.
-} finally {
-    $env:PATH=$oldPath
 }
 $resolvedTarget=if($Target){$Target}elseif($Backend -eq 'hip'){'windows-x64-amd-polystrata'}else{'windows-x64-nvidia-polystrata'}
 $inklingPlatform=if($Backend -eq 'hip'){'windows-hip'}else{'windows-cuda'}
 $inklingKv=if($Backend -eq 'hip'){@('f16','q8_0')}else{@('f16','fp8','q8_0')}
+$visionWorkers=@(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWorker){'strata-vision-hip.exe'})) | Where-Object {$_})
 $manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
     capability_scope=@{gpu_count=1;kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=$false;
         inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
     validation='provenance/validation.json records configurations actually qualified; packaging alone is not runtime qualification'}
+if($visionWorkers.Count) { $manifest.vision_workers=@($visionWorkers) }
 if($Backend -eq 'hip') { $manifest.hip_archs=$archList; if($RocmVersion) { $manifest.rocm_version=$RocmVersion } }
 elseif($CudaArchs) { $manifest.cuda_archs=@($CudaArchs -split '[;,\s]+' | Where-Object {$_}) }
 $manifest|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $out 'BUILD-INFO.json') -Encoding utf8
