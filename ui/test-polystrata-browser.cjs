@@ -73,7 +73,7 @@ let browser;
  await page.locator('[data-action=preview]').click();await page.locator('[data-check-summary]').filter({hasText:'检查通过'}).waitFor();
  const inkling=previews.at(-1).parameters;
  assert.equal(inkling.ModelAlias,'kvmem-polystrata-inkling2');assert.equal(inkling.KvType,'q8_0');
- assert.equal(inkling.Context,131072);assert.equal(inkling.Budget,32768);assert.equal(inkling.Reserve,2048);
+ assert.equal(inkling.Context,262144);assert.equal(inkling.HostMiB,12288);assert.equal(inkling.Budget,32768);assert.equal(inkling.Reserve,2048);
  assert.equal(inkling.RetainedSessions,2);assert.equal(inkling.Prefill,512);assert.equal(inkling.SpeculativeMode,'none');
  assert.equal(inkling.ThinkingMode,'on');assert.equal(inkling.ThinkingBudget,0);
  assert.deepEqual(inkling.WorkerArgs,[]);

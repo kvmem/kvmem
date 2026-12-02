@@ -277,7 +277,7 @@ class LayerwiseProductTest(unittest.TestCase):
         old = json.loads(legacy_run.stdout)['args']
         self.assertNotIn('--kvmem-sink-tokens', old)
         self.assertNotIn('--kvmem-recent-tokens', old)
-        self.assertEqual(old[old.index('--kvmem-host-mib') + 1], '4096')
+        self.assertEqual(old[old.index('--kvmem-host-mib') + 1], '12288')
         self.assertNotIn('--kvmem-recall-strategy', old)
         run = self.poly('--recall-strategy', 'layerwise', '--reserve', '32')
         self.assertEqual(run.returncode, 0, run.stderr)

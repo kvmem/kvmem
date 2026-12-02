@@ -143,7 +143,7 @@ def main():
     parser.add_argument("worker_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.host_mib is None:
-        args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 4096
+        args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 12288
     draft_method = args.draft_method or ('mtp' if args.mtp_drafts else 'none')
     if (draft_method == 'none') != (args.mtp_drafts == 0):
         parser.error('draft method and physical draft count disagree')
