@@ -21,6 +21,11 @@ if (Test-Path -LiteralPath (Join-Path $root 'bin/amdhip64_7.dll') -PathType Leaf
     if (!$env:RADIANCE_LOAD_WORKERS) { $env:RADIANCE_LOAD_WORKERS = '1' }
     if (!$env:RADIANCE_LOAD_WINDOW_MIB) { $env:RADIANCE_LOAD_WINDOW_MIB = '16' }
     if (!$env:RADIANCE_LOAD_RELEASE_PAGES) { $env:RADIANCE_LOAD_RELEASE_PAGES = '1' }
+} elseif (Test-Path -LiteralPath (Join-Path $root 'workers/polystrata/rocm/bin/amdhip64_7.dll') -PathType Leaf) {
+    $polyRocm = Join-Path $root 'workers/polystrata/rocm'
+    $env:ROCM_PATH = $polyRocm
+    $env:HIP_PATH = $polyRocm
+    $env:PATH = (Join-Path $polyRocm 'bin') + [IO.Path]::PathSeparator + $env:PATH
 }
 try {
     foreach ($relative in 'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_state.py', 'scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py',
