@@ -264,7 +264,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "ec480d52b1beb2c5e1ccfc693b37048f2d6a27f9",
+    "patched_tree": "f1ae4c1e354330cfd0e18ea9cf01ce09223bd916",
     "patches": [
       {
         "id": "kvmem",
@@ -333,6 +333,16 @@
         ],
         "after_tree": "ec480d52b1beb2c5e1ccfc693b37048f2d6a27f9",
         "source": "Spill-only coalesced chunked D2H archiving (4096-row pinned staging cap) and in-place GPU D2D compaction (kvmem_compact_planes) for pure pressure eviction, with CUDA/HIP unit test."
+      },
+      {
+        "id": "polystrata-pre-release-fixes",
+        "path": "backends/patches/polystrata-pre-release-fixes.patch",
+        "sha256": "a6dbde335eecade94acbff3e0029b5a29c7bda0abb5b670aaa6de9f098f40f44",
+        "requires": [
+          "kvmem-inplace-d2d-compaction"
+        ],
+        "after_tree": "f1ae4c1e354330cfd0e18ea9cf01ce09223bd916",
+        "source": "Fix Inkling2::init_memory() multi-slot capture buffer reallocation/uninitialized memory_pages_ bug, restore elastic_enabled_ with v0.2.20-poly.8 default stage_read_mib=-1, align elastic_admit/workspace/tick with WDDM DXGI available_vram_bytes() and disable competing prompt_lends_ under elastic_enabled_, accept Unsloth inkling2 arch in Engine/KvmemMemory::rebind, and make poly_kvmem_mtp_test deterministic under RAM expert pool."
       }
     ]
   }

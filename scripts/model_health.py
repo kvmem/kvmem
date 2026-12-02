@@ -412,17 +412,31 @@ class Inspection:
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
             if arch=='gemma4':
-                self.report['features']['mtp']='external'
-                if self.p.get('SpeculativeMode') in ('mtp','guess') or self.p.get('MtpDrafts',0)>0:
-                    draft=self.p.get('DraftModel')
+                drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
+                mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
+                draft = self.p.get('DraftModel')
+                if self.p.get('RecallStrategy', 'legacy') == 'layerwise' and mode == 'guess':
+                    self.report['features']['mtp'] = 'external'
                     if not draft:
-                        self.check('gemma_assistant_missing','error','Gemma 4 MTP 需要匹配的 assistant GGUF','Gemma 4 MTP requires its matching assistant GGUF','DraftModel','config')
-                    elif self.required_file(self.path(draft),'draft','草稿模型','Draft model'):
-                        assistant=self.gguf(self.path(draft))['metadata']
-                        if assistant.get('general.architecture')!='gemma4-assistant':
-                            self.check('gemma_assistant_arch','error','Gemma 草稿架构不匹配','Gemma assistant architecture does not match',str(assistant.get('general.architecture')),'config')
+                        self.check('gemma_assistant_missing', 'error', 'Gemma 4 Guess 需要匹配的 assistant GGUF', 'Gemma 4 Guess requires its matching assistant GGUF', 'DraftModel', 'config')
+                    elif self.required_file(self.path(draft), 'draft', '草稿模型', 'Draft model'):
+                        assistant = self.gguf(self.path(draft))['metadata']
+                        if assistant.get('general.architecture') != 'gemma4-assistant':
+                            self.check('gemma_assistant_arch', 'error', 'Gemma 草稿架构不匹配', 'Gemma assistant architecture does not match', str(assistant.get('general.architecture')), 'config')
+                else:
+                    self.report['features']['mtp'] = 'unsupported'
+                    if mode in ('mtp', 'guess') or drafts > 0 or draft:
+                        self.check('gemma_mtp_unsupported', 'error',
+                                   '当前 PolyStrata KVMem 暂未启用 Gemma 4 外部 assistant MTP，请关闭投机解码',
+                                   'PolyStrata KVMem does not yet enable external Gemma 4 assistant MTP; disable speculative decoding',
+                                   'SpeculativeMode', 'config')
             if arch in ('inkling2_loop', 'inkling2'):
                 self.report['features']['mtp'] = 'external'
+                if kv == 'q8_0' and self.p.get('Concurrency', 1) > 1:
+                    self.check('inkling_q8_single_sequence', 'warning',
+                               'Inkling 2 的 Q8_0 KV 仅支持单活跃请求，并发请求将自动串行执行；多请求并发请切换 FP8 或 FP16 KV',
+                               'Inkling 2 Q8_0 KV runs one active sequence at a time and serializes concurrent requests; use FP8 or FP16 KV for concurrent batching',
+                               f'Concurrency={self.p.get("Concurrency")}', 'config')
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
                 draft = self.p.get('DraftModel')

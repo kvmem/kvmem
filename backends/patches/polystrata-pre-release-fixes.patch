@@ -1,0 +1,217 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index a8497bf28d807b2633229373e0025548c3e2244c..99929fbb84a18875ac35e43aabedc140c08b7ab2 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2126,9 +2126,10 @@ void Engine::elastic_admit(size_t need) {
+     // CUDA free saturates at zero above WDDM's budget. Repay the signed DXGI debt too.
+     // If telemetry disappears, repay every byte grown under the relaxed policy before retrying.
+     for(int attempt=0;attempt<4;++attempt){
+-        size_t free_b=0,total_b=0;ck(cudaMemGetInfo(&free_b,&total_b),"elastic admission budget");
++        int64_t dxgi_debt=0;
++        const size_t free_b=available_vram_bytes(nullptr,&dxgi_debt);
+         const auto b=windows_vram(device_);
+-        const size_t debt=b.valid?size_t(std::max<int64_t>(0,b.local-b.budget)):elastic_extra_;
++        const size_t debt=b.valid?size_t(std::max<int64_t>(dxgi_debt,b.local-b.budget)):elastic_extra_;
+         if(free_b>=need+guard && debt==0){elastic_extra_=0;held_is_budget();return;}
+         const size_t cut=need+guard+debt>free_b?need+guard+debt-free_b:0;
+         if(!cut)break;
+@@ -2136,7 +2137,7 @@ void Engine::elastic_admit(size_t need) {
+         if(arena_.mapped==before)break;
+         if(!b.valid)elastic_extra_=0;
+     }
+-    size_t free_b=0,total_b=0;ck(cudaMemGetInfo(&free_b,&total_b),"elastic admission result");
++    const size_t free_b=available_vram_bytes();
+     if(free_b<need+guard)throw std::runtime_error("insufficient VRAM after elastic headroom repayment");
+     elastic_extra_=0;
+ }
+@@ -2163,12 +2164,13 @@ void Engine::elastic_workspace(bool full) {
+     if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "elastic workspace reads");
+     ck(cudaStreamSynchronize(cs(st_)), "elastic workspace compute");
+     if (full) {
+-        size_t need = 0, free_b = 0, total_b = 0;
++        size_t need = 0;
+         for (const auto& w : elastic_workspaces_) need += w.full - w.mapped;
+         elastic_admit(need);
+-        ck(cudaMemGetInfo(&free_b, &total_b), "elastic workspace admission");
++        int64_t dxgi_debt = 0;
++        const size_t free_b = available_vram_bytes(nullptr, &dxgi_debt);
+         const size_t guard = size_t(std::max(reserve_mib_, 256)) << 20;
+-        if (need + guard > free_b) shrink_cache(need + guard - free_b);
++        if (need + guard + size_t(dxgi_debt) > free_b) shrink_cache(need + guard + size_t(dxgi_debt) - free_b);
+         held_is_budget();
+         try {
+             for (auto& w : elastic_workspaces_) {
+@@ -2202,8 +2204,8 @@ void Engine::elastic_tick() {
+     if (!elastic_enabled_ || elastic_full_ || freeze_experts_) return;
+     // A bounded upload every 16 decode calls. The idle gap amortizes both driver calls and expert reads.
+     if (elastic_ticks_++ % 16 != 0) return;
+-    size_t free_b = 0, total_b = 0;
+-    ck(cudaMemGetInfo(&free_b, &total_b), "elastic cache budget");
++    int64_t dxgi_debt = 0;
++    const size_t free_b = available_vram_bytes(nullptr, &dxgi_debt);
+     const size_t guard = size_t(std::max(reserve_mib_, 256)) << 20;
+     const auto started = Clock::now();
+     if(opt_.elastic_experts_headroom && !elastic_headroom_blocked_ && elastic_ticks_>128) {
+@@ -2254,8 +2256,8 @@ void Engine::elastic_tick() {
+         } else if(elastic_ticks_%128==1)elastic_report("headroom_steady");
+         return;
+     }
+-    if (free_b < guard / 2) {
+-        shrink_cache(guard - free_b);
++    if (free_b < guard / 2 || dxgi_debt > 0) {
++        shrink_cache((guard > free_b ? guard - free_b : 0) + size_t(dxgi_debt));
+         held_is_budget();
+         elastic_report("shrink", ms_since(started));
+     } else if (free_b >= guard + kArenaPiece && arena_.mapped < arena_.reserved) {
+@@ -2455,9 +2457,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+     const MetaValue* arch = file.get("general.architecture");
+     const std::string name = arch ? arch->s : std::string();
+ #ifdef STRATA_KVMEM
+-    if (o.memory.budget && name != "qwen35moe" && name != "gemma4" && name != "inkling2_loop")
+-        throw std::runtime_error("KVMem requires qwen35moe, gemma4 or inkling2_loop; this file declares '" + name + "'");
+-    if (o.memory.budget && name == "inkling2_loop") {
++    const bool kvmem_inkling = name == "inkling2_loop" || name == "inkling2";
++    if (o.memory.budget && name != "qwen35moe" && name != "gemma4" && !kvmem_inkling)
++        throw std::runtime_error("KVMem requires qwen35moe, gemma4, inkling2_loop or inkling2; this file declares '" + name + "'");
++    if (o.memory.budget && kvmem_inkling) {
+ #if !defined(_WIN32)
+         throw std::runtime_error("KVMem Inkling 2 requires Windows CUDA or HIP");
+ #endif
+@@ -2473,7 +2476,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+         if (o.memory.mtp != !o.draft_model.empty())
+             throw std::runtime_error("KVMem Inkling 2 requires --kvmem-mtp and a matching --draft-model together");
+     } else if (o.memory.budget && o.memory.mtp && !o.draft_model.empty()) {
+-        throw std::runtime_error("KVMem MTP currently requires the model's embedded draft block");
++        throw std::runtime_error("KVMem MTP currently requires the model's embedded draft block (external assistant draft models are not enabled for '" + name + "')");
+     }
+     if (o.memory.budget && !o.layer_split.empty())
+         throw std::runtime_error("KVMem layer splitting is not qualified; select one GPU");
+@@ -2577,7 +2580,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+     if (starts.empty()) {
+         std::unique_ptr<Engine> engine = make();
+ #ifdef STRATA_KVMEM
+-        if (o.memory.budget && name == "inkling2_loop" && o.batch && o.graphs) {
++        if (o.memory.budget && inkling && o.batch && o.graphs) {
+             // Recordings from the single-sequence decode layout are unsafe across managed slot switches.
+             Options concurrent = o;
+             concurrent.graphs = false;
+@@ -4527,7 +4530,7 @@ void Engine::alloc() {
+     elastic_decode |= opt_.memory.budget && opt_.memory.mtp && draft_ && opt_.window >= 2 && opt_.window <= 4;
+ #endif
+     elastic_enabled_ = opt_.elastic_experts && vmm_ && !split_ && opt_.batch == 0 && elastic_decode &&
+-                       !freeze_experts_ && opt_.gpu_experts && opt_.stage_read_mib == 0 &&
++                       !freeze_experts_ && opt_.gpu_experts && opt_.stage_read_mib <= 0 &&
+                        (gg_->get("general.architecture")->s == "qwen35moe"
+ #ifdef STRATA_KVMEM
+                         || (opt_.memory.budget && gg_->get("general.architecture")->s == "gemma4")
+@@ -4623,7 +4626,7 @@ void Engine::alloc() {
+ #ifdef STRATA_VMM_NO_PROMPT_LEND
+     const bool lends = false;
+ #else
+-    const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
++    const bool lends = vmm_ && !split_ && !elastic_enabled_ && std::max(opt_.window, most_step) < kStageRows;
+ #endif
+     two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
+                    std::max(opt_.window, most_step) < kStageRows && lends;
+@@ -4636,8 +4639,9 @@ void Engine::alloc() {
+         // keeps its existing layout, and draft verification keeps its batch scratch addresses.
+         const auto& arch = gg_->get("general.architecture")->s;
+         const bool qwen = arch == "qwen35moe" && !elastic_enabled_ && !draft_ && !block_guess_ && !opt_.memory.mtp;
++        const bool inkling_arch = arch == "inkling2_loop" || arch == "inkling2";
+         two_scratch_ = two_scratch_ && opt_.batch == 0 && opt_.memory.sessions == 1 &&
+-                       ((arch == "inkling2_loop" && !opt_.memory.mtp) || qwen);
++                       ((inkling_arch && !opt_.memory.mtp) || qwen);
+ #endif
+     }
+ #endif
+@@ -4841,8 +4845,9 @@ void Engine::alloc() {
+ #else
+         const bool lend = widens;
+ #endif
+-        const int stage_mib = opt_.stage_mib > 0 ? opt_.stage_mib : lend ? 128 : 2048;
+-        const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib : opt_.stage_mib > 0 || !lend ? 0 : 2048;
++        const int stage_mib = opt_.stage_mib > 0 ? opt_.stage_mib : lend && !elastic_enabled_ ? 128 : 2048;
++        const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib
++                             : opt_.stage_mib > 0 || !lend || elastic_enabled_ ? 0 : 2048;
+         stage_bytes_ = std::max(std::min((size_t) stage_mib << 20, (size_t) n_expert_ * one_expert), one_expert);
+         chunk_bytes_ = std::max(kChunkBytes, one_expert);
+         // With stage_read_mib the buffer's addresses are reserved for the larger size, and a read maps the rest.
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index 3f1f53b9093b102e4d333b654a07ba96e38bfb65..ad43fb1205a5f0bb675d06b5f72fc7cacbc6c3c2 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -2116,26 +2116,29 @@ void Inkling2::init_memory() {
+     }
+     memory_planes_ = int(planes.size());
+     memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_);
+-    const size_t block = opt_.memory.block_tokens;
+-    memory_groups_ = int((size_t(read_rows_) + block - 1) / block + 1);
+-    memory_page_stride_ = int((size_t(cache_capacity()) + block - 1) / block);
+-    const size_t samples = (size_t(cache_capacity()) + 31) / 32 + 8;
+-    const size_t sums = size_t(memory_planes_) * (size_t(memory_groups_) * n_kv_ + n_head_) * head_dim_;
+-    memory_pages_ = static_cast<int64_t*>(dmalloc(size_t(memory_page_stride_)*sizeof(int64_t), "Inkling logical page positions"));
+-    memory_config_ = static_cast<int64_t*>(dmalloc(7*sizeof(int64_t), "Inkling attention capture coordinates"));
+-    memory_samples_ = static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t), "Inkling attention sample rows"));
+-    memory_sums_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling attention statistics"));
+-    memory_packed_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling packed statistics"));
+-    h_memory_packed_ = static_cast<float*>(hmalloc(sums*sizeof(float), "Inkling attention statistics staging"));
+-    const size_t samples_size = samples * size_t(memory_page_stride_) * sizeof(float);
+-    memory_mass_ = static_cast<float*>(dmalloc(samples_size, "Inkling attention feedback"));
+-    h_memory_mass_ = static_cast<float*>(hmalloc(samples_size, "Inkling attention feedback staging"));
+-    if (has_draft()) {
+-        const size_t bytes = size_t(memory_planes_) * opt_.window * n_kv_ * head_dim_ * sizeof(float);
+-        memory_window_keys_ = static_cast<float*>(dmalloc(bytes, "Inkling speculative keys"));
+-        h_memory_window_keys_ = static_cast<float*>(hmalloc(bytes, "Inkling speculative keys staging"));
++    if (!memory_pages_) {
++        const size_t block = opt_.memory.block_tokens;
++        memory_groups_ = int((size_t(read_rows_) + block - 1) / block + 1);
++        memory_page_stride_ = int((size_t(cache_capacity()) + block - 1) / block);
++        const size_t samples = (size_t(cache_capacity()) + 31) / 32 + 8;
++        const size_t sums = size_t(memory_planes_) * (size_t(memory_groups_) * n_kv_ + n_head_) * head_dim_;
++        memory_pages_ = static_cast<int64_t*>(dmalloc(size_t(memory_page_stride_)*sizeof(int64_t), "Inkling logical page positions"));
++        memory_config_ = static_cast<int64_t*>(dmalloc(7*sizeof(int64_t), "Inkling attention capture coordinates"));
++        memory_samples_ = static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t), "Inkling attention sample rows"));
++        memory_sums_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling attention statistics"));
++        memory_packed_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling packed statistics"));
++        h_memory_packed_ = static_cast<float*>(hmalloc(sums*sizeof(float), "Inkling attention statistics staging"));
++        const size_t samples_size = samples * size_t(memory_page_stride_) * sizeof(float);
++        memory_mass_ = static_cast<float*>(dmalloc(samples_size, "Inkling attention feedback"));
++        h_memory_mass_ = static_cast<float*>(hmalloc(samples_size, "Inkling attention feedback staging"));
++        if (has_draft()) {
++            const size_t bytes = size_t(memory_planes_) * opt_.window * n_kv_ * head_dim_ * sizeof(float);
++            memory_window_keys_ = static_cast<float*>(dmalloc(bytes, "Inkling speculative keys"));
++            h_memory_window_keys_ = static_cast<float*>(hmalloc(bytes, "Inkling speculative keys staging"));
++        }
++        memory_uploaded_pages_.clear();
++        memory_uploaded_config_[6] = -1;
+     }
+-    memory_uploaded_config_[6] = -1;
+ }
+ 
+ void Inkling2::clear_memory_capture() {
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 26e4c25c2702da273655de8801bcf3f2c117025d..9223de405ec13ced9667c847365fff5eb329810f 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -197,7 +197,8 @@ void KvmemMemory::ensure_staging(uint64_t out_rows,uint64_t in_rows) {
+ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+     require(!transaction_ && planes.size()==planes_.size(),"cannot rebind incompatible or busy KVMem planes");
+     planes_=std::move(planes);payload_.clear();
+-    const bool inkling = engine_.gg_->get("general.architecture")->s == "inkling2_loop";
++    const auto& arch = engine_.gg_->get("general.architecture")->s;
++    const bool inkling = arch == "inkling2_loop" || arch == "inkling2";
+     const auto format = engine_.opt_.kv_format;
+     const bool q8 = !inkling && (format == KvFmt::kQ8_0 || format == KvFmt::kInt8 || format == KvFmt::kInt8K);
+     const bool mixed = !inkling && format == KvFmt::kInt8K;
+diff --git a/engine/tools/poly_kvmem_mtp_test.cpp b/engine/tools/poly_kvmem_mtp_test.cpp
+index e95787ede9a1a8abbdabbd54871bcf8a9a780aa8..8bcf5681b55af5a12baf3d455d55b4c89d90faca 100644
+--- a/engine/tools/poly_kvmem_mtp_test.cpp
++++ b/engine/tools/poly_kvmem_mtp_test.cpp
+@@ -107,6 +107,7 @@ int main(int argc,char** argv) {
+         bool one_case=false,archive_chunks=false;
+         Options opt;
+         opt.model=argv[1]; opt.max_context=1024; opt.threads=8; opt.stage_mib=512;
++        opt.stage_ahead=0; opt.cpu_share=0;
+         opt.prompt_batch=64; opt.window=4; opt.draft=true; opt.expert_swaps=0;
+         opt.graphs=true; opt.vram_reserve_mib=256;
+         opt.memory.budget=128; opt.memory.reserve=64; opt.memory.host_mib=1024;

@@ -319,8 +319,16 @@ def main():
         worker_args += ["--kvmem-sessions", str(args.retained_sessions)]
     if args.cache_min_tokens:
         worker_args += ["--kvmem-cache-min-tokens", str(args.cache_min_tokens)]
+    model_arch = None
+    if not args.dry_run and args.kv_type == "q8_0" and args.model.is_file():
+        try:
+            import model_health
+            model_arch = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, Path('.')).gguf(args.model)['metadata'].get('general.architecture')
+        except Exception:
+            model_arch = None
     needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
-    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or args.draft_model)
+    inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
+    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or args.draft_model)
     if not args.dry_run and (strict_probe or needs_auto_keep):
         from launcher.worker import require_launch_features
         try:
@@ -334,7 +342,10 @@ def main():
                 except ValueError:
                     capabilities = {}
             if strict_probe:
-                require_launch_features(capabilities, {**recall_parameters, 'CacheMinTokens': args.cache_min_tokens})
+                launch_params = {**recall_parameters, 'CacheMinTokens': args.cache_min_tokens}
+                if model_arch:
+                    launch_params['ModelArchitecture'] = model_arch
+                require_launch_features(capabilities, launch_params)
                 if args.draft_model and capabilities.get('inkling2_dspark') is not True:
                     raise ValueError('This worker does not support KVMem Inkling dSpark')
                 if (args.draft_model and max(args.concurrency, args.retained_sessions) > 1 and

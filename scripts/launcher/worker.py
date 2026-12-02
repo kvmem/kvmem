@@ -150,6 +150,10 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
+    if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'
+            and parameters.get('ModelArchitecture') in ('inkling2_loop', 'inkling2')
+            and not supports_inkling_q8(capabilities)):
+        raise ValueError('This worker does not support Inkling Q8_0 KV with KVMem')
     require_recall_features(capabilities, parameters)
     if (parameters.get('Backend') == 'ninfer' and parameters.get('RecallStrategy', 'legacy') == 'legacy'
             and any(parameters.get(key, 0) == 0 for key in ('QueryMaxTokens', 'QueryReplayMaxTokens'))):
