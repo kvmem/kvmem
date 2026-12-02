@@ -1300,8 +1300,8 @@
     const title = make('h2', {class:'s-title'}, tr('检查更新','Update check'));
     panel.append(title);
     const helpText = tr(
-      '默认开启。控制台每 24 小时最多自动向 updates.kvmem.ai 查询一次最新版本，请求仅包含当前版本号、安装包类型、操作系统和检查方式，不含设备 ID、硬件信息、模型路径或对话内容。服务端在边缘剥离客户端 IP，仅用于返回新版信息并聚合版本分布；不会自动下载或安装更新。',
-      'Enabled by default. At most once every 24 hours, the console queries updates.kvmem.ai for the latest version. Only the KVMem version, package channel, OS platform, and check mode are sent—never device IDs, hardware info, model paths, or prompts. The edge proxy strips client IPs and only returns release info and aggregates version distribution. Updates are never downloaded or installed automatically.');
+      '默认开启。控制台每 24 小时最多自动向 updates.kvmem.ai 查询一次最新版本，请求仅包含当前版本号、安装包类型、操作系统、检查方式以及用于首次去重的布尔标记（first_install / first_version），不含设备 ID、硬件信息、模型路径或对话内容。服务端在边缘剥离客户端 IP，仅用于返回新版信息并聚合版本分布；不会自动下载或安装更新。',
+      'Enabled by default. At most once every 24 hours, the console queries updates.kvmem.ai for the latest version. Only the KVMem version, package channel, OS platform, check mode, and boolean first-run flags (first_install / first_version) are sent—never device IDs, hardware info, model paths, or prompts. The edge proxy strips client IPs and only returns release info and aggregates version distribution. Updates are never downloaded or installed automatically.');
     if (isAbout) {
       panel.append(make('p', {class:'s-small s-muted', style:'margin:6px 0 8px;line-height:1.55'}, helpText));
     } else {
