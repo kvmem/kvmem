@@ -1,0 +1,486 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 64bd6f6591ce3b191ef75ce8b0349341d9583386..7c43581c48dc75725a5c4e7cd61f1ecec21818a7 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1,4 +1,5 @@
+ #include "kvmem.hpp"
++#include "kvmem_capture.hpp"
+ #include "engine.hpp"
+ #include "inkling2_kernels.hpp"
+ #include "runtime.hpp"
+@@ -175,6 +176,7 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+ }
+ KvmemMemory::~KvmemMemory() { io_queue_.reset(); } // drain before records and Engine-owned buffers disappear
+ void KvmemMemory::PinnedDelete::operator()(uint8_t* p) const noexcept { if(p) cudaFreeHost(p); }
++void KvmemMemory::DeviceDelete::operator()(void* p) const noexcept { if(p) (void)cudaFree(p); }
+ void KvmemMemory::ensure_staging(uint64_t out_rows,uint64_t in_rows) {
+     require(!transaction_ && out_rows<=uint64_t(capacity()) && in_rows<=uint64_t(capacity()),
+             "cannot resize active or oversized KVMem staging");
+@@ -214,6 +216,7 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+         }
+     }
+     for(auto* p:payload_) require(p!=nullptr,"rebound KVMem plane has no device allocation");
++    compact_planes_dirty_ = true;
+ }
+ int KvmemMemory::capacity() const { return int(options_.budget + options_.reserve); }
+ int KvmemMemory::append_room() const {
+@@ -410,6 +413,45 @@ void KvmemMemory::restore_view(const uint8_t* src, uint64_t first, uint64_t rows
+     view_upload_dma.fetch_add(rows*descriptor_.layout.record_bytes/block_tokens,std::memory_order_relaxed);
+     restored_bytes_ += rows * descriptor_.layout.record_bytes / block_tokens;
+ }
++void KvmemMemory::compact_view(const std::vector<KvmemRowMove>& moves) {
++    if (moves.empty() || payload_.empty()) return;
++    const size_t n_planes = payload_.size();
++    if (n_planes > compact_planes_cap_) {
++        void* pdev = nullptr;
++        void* sdev = nullptr;
++        ck(cudaMalloc(&pdev, n_planes * sizeof(uint8_t*)), "KVMem compact planes");
++        compact_planes_dev_.reset(pdev);
++        ck(cudaMalloc(&sdev, n_planes * sizeof(size_t)), "KVMem compact strides");
++        compact_strides_dev_.reset(sdev);
++        compact_planes_cap_ = n_planes;
++        compact_planes_dirty_ = true;
++    }
++    std::vector<size_t> strides;
++    if (compact_planes_dirty_) {
++        strides.resize(n_planes);
++        for (size_t p = 0; p < n_planes; ++p)
++            strides[p] = size_t(descriptor_.layout.planes[p].token_stride);
++        ck(cudaMemcpyAsync(compact_planes_dev_.get(), payload_.data(), n_planes * sizeof(uint8_t*),
++                           cudaMemcpyHostToDevice, cs(engine_.st_)), "KVMem compact planes");
++        ck(cudaMemcpyAsync(compact_strides_dev_.get(), strides.data(), n_planes * sizeof(size_t),
++                           cudaMemcpyHostToDevice, cs(engine_.st_)), "KVMem compact strides");
++        compact_planes_dirty_ = false;
++    }
++    if (moves.size() > compact_moves_cap_) {
++        const size_t cap = std::max<size_t>(moves.size(), compact_moves_cap_ ? compact_moves_cap_ * 2 : 64);
++        void* mdev = nullptr;
++        ck(cudaMalloc(&mdev, cap * sizeof(KvmemRowMove)), "KVMem compact moves");
++        compact_moves_dev_.reset(mdev);
++        compact_moves_cap_ = cap;
++    }
++    ck(cudaMemcpyAsync(compact_moves_dev_.get(), moves.data(), moves.size() * sizeof(KvmemRowMove),
++                       cudaMemcpyHostToDevice, cs(engine_.st_)), "KVMem compact moves");
++    kvmem_compact_planes(static_cast<uint8_t* const*>(compact_planes_dev_.get()),
++                         static_cast<const size_t*>(compact_strides_dev_.get()), int(n_planes),
++                         static_cast<const KvmemRowMove*>(compact_moves_dev_.get()), int(moves.size()), engine_.st_);
++    ck(cudaGetLastError(), "KVMem compact launch");
++    ck(cudaStreamSynchronize(cs(engine_.st_)), "KVMem compact");
++}
+ void KvmemMemory::copy_to_record(uint32_t id, kvmem::HostKvRecord& record, const uint8_t* src, uint64_t rows, uint64_t first) {
+     uint64_t at = 0;
+     for (const auto resident : resident_) { if (resident == id) break; at += block(uint32_t(resident)).valid_tokens; }
+@@ -518,12 +560,18 @@ uint64_t KvmemMemory::host_entitlement() const {
+ }
+ 
+ class KvmemTransfer final : public kvmem::MemoryTransfer {
++    static constexpr uint64_t kSpillChunkRows = 4096;
++    struct SpillItem {
++        size_t staged_index;
++        uint64_t gpu_row;
++        uint64_t out_row;
++        uint32_t rows;
++    };
+ public:
+     KvmemTransfer(KvmemMemory& owner, const kvmem::WorkingSetPlan& plan) : owner_(owner), plan_(plan) {
+         require(!owner.transaction_ && owner.stamp_ == plan.expected, "KVMem transfer has a stale owner");
+         const size_t row_bytes = owner.descriptor_.layout.record_bytes / owner.block_tokens;
+         max_rows_ = std::max<size_t>(1,owner.restore_slice_bytes_ / row_bytes);
+-        owner.ensure_staging(owner.visible_,std::min(max_rows_,plan.next.visible_tokens));
+         uint64_t at = 0;
+         for (auto id : owner.resident_) {
+             old_.emplace(id,at);
+@@ -538,6 +586,54 @@ public:
+                     "KVMem restore has no current Host source");
+             leases_.emplace(b.id, owner.archive_[size_t(b.id)].lease());
+         }
++        const char* d2d_env = std::getenv("KVMEM_POLY_INPLACE_D2D");
++        bool can_d2d = !owner.options_.verify && plan_.restore.empty() &&
++                       !(d2d_env && std::atoi(d2d_env) == 0);
++        if (can_d2d) {
++            uint64_t prev_src_end = 0;
++            uint64_t prev_dst_end = 0;
++            bool have_prev = false;
++            for (const auto& chosen : plan_.next.blocks) {
++                const auto it = old_.find(chosen.block.id);
++                if (it == old_.end() || chosen.compact_start > it->second ||
++                    (have_prev && (it->second < prev_src_end || chosen.compact_start < prev_dst_end))) {
++                    can_d2d = false;
++                    break;
++                }
++                prev_src_end = it->second + chosen.block.valid_tokens;
++                prev_dst_end = chosen.compact_start + chosen.block.valid_tokens;
++                have_prev = true;
++            }
++        }
++        if (can_d2d) {
++            in_place_d2d_ = true;
++            for (const auto& chosen : plan_.next.blocks) {
++                const uint64_t src = old_.at(chosen.block.id);
++                const uint64_t dst = chosen.compact_start;
++                const uint32_t rows = chosen.block.valid_tokens;
++                if (src == dst || !rows) continue;
++                if (!d2d_moves_.empty() &&
++                    uint64_t(d2d_moves_.back().src_row) + d2d_moves_.back().rows == src &&
++                    uint64_t(d2d_moves_.back().dst_row) + d2d_moves_.back().rows == dst) {
++                    d2d_moves_.back().rows += rows;
++                } else {
++                    d2d_moves_.push_back({uint32_t(src), uint32_t(dst), rows});
++                }
++            }
++            spill_items_.reserve(plan_.spill.size());
++            for (size_t i = 0; i < plan_.spill.size(); ++i) {
++                const auto& b = plan_.spill[i];
++                const auto it = old_.find(b.id);
++                require(it != old_.end(), "KVMem spill block is not resident");
++                spill_items_.push_back({i, it->second, 0, b.valid_tokens});
++                spill_rows_ += b.valid_tokens;
++            }
++            std::sort(spill_items_.begin(), spill_items_.end(),
++                      [](const SpillItem& a, const SpillItem& b) { return a.gpu_row < b.gpu_row; });
++            owner.ensure_staging(std::min<uint64_t>(spill_rows_, kSpillChunkRows), 0);
++        } else {
++            owner.ensure_staging(owner.visible_, std::min(max_rows_, plan.next.visible_tokens));
++        }
+         owner.check_fault("prepare");
+         // Stable VMM addresses remain engine-owned. Commit the physical
+         // entitlement before starting any transfer, including future R rows.
+@@ -547,8 +643,62 @@ public:
+     ~KvmemTransfer() override { if (!finished_) abort(); }
+     void start_spill() override {
+         require(phase_ == 0 && !finished_, "KVMem spill started outside the prepared phase");
+-        owner_.save_view(owner_.out_);
+-        for (auto& item : staged_) owner_.copy_to_record(item.first, item.second, owner_.out_, owner_.visible_);
++        if (in_place_d2d_) {
++            size_t idx = 0;
++            while (idx < spill_items_.size()) {
++                size_t end_idx = idx;
++                uint64_t chunk_rows = 0;
++                while (end_idx < spill_items_.size() &&
++                       (chunk_rows == 0 || chunk_rows + spill_items_[end_idx].rows <= kSpillChunkRows)) {
++                    spill_items_[end_idx].out_row = chunk_rows;
++                    chunk_rows += spill_items_[end_idx].rows;
++                    ++end_idx;
++                }
++                struct Span { uint64_t gpu_row, out_row, rows; };
++                std::vector<Span> spans;
++                for (size_t k = idx; k < end_idx; ++k) {
++                    const auto& it = spill_items_[k];
++                    if (!spans.empty() &&
++                        spans.back().gpu_row + spans.back().rows == it.gpu_row &&
++                        spans.back().out_row + spans.back().rows == it.out_row) {
++                        spans.back().rows += it.rows;
++                    } else {
++                        spans.push_back({it.gpu_row, it.out_row, it.rows});
++                    }
++                }
++                auto* dst = owner_.out_;
++                for (size_t p = 0; p < owner_.payload_.size(); ++p) {
++                    const size_t row = size_t(owner_.descriptor_.layout.planes[p].token_stride);
++                    for (const auto& sp : spans) {
++                        ck(cudaMemcpyAsync(dst + sp.out_row * row, owner_.payload_[p] + sp.gpu_row * row,
++                                           size_t(sp.rows) * row, cudaMemcpyDeviceToHost, cs(owner_.engine_.st_)),
++                           "KVMem spill");
++                    }
++                    dst += size_t(chunk_rows) * row;
++                }
++                ck(cudaStreamSynchronize(cs(owner_.engine_.st_)), "KVMem spill");
++                view_download_dma.fetch_add(chunk_rows * owner_.descriptor_.layout.record_bytes / owner_.block_tokens,
++                                            std::memory_order_relaxed);
++                for (size_t k = idx; k < end_idx; ++k) {
++                    const auto& it = spill_items_[k];
++                    auto& record = staged_[it.staged_index].second;
++                    uint8_t* rec_dst = record.writable_data();
++                    std::memset(rec_dst, 0, record.size());
++                    size_t offset = 0;
++                    for (const auto& plane : owner_.descriptor_.layout.planes) {
++                        const size_t row = size_t(plane.token_stride);
++                        std::memcpy(rec_dst + plane.offset, owner_.out_ + offset + it.out_row * row,
++                                    size_t(it.rows) * row);
++                        offset += size_t(chunk_rows) * row;
++                    }
++                    record.seal();
++                }
++                idx = end_idx;
++            }
++        } else {
++            owner_.save_view(owner_.out_);
++            for (auto& item : staged_) owner_.copy_to_record(item.first, item.second, owner_.out_, owner_.visible_);
++        }
+         owner_.check_fault("spill");
+         phase_ = 1;
+     }
+@@ -567,6 +717,20 @@ public:
+     }
+     void start_restore() override {
+         require(phase_ == 1 && !finished_, "KVMem restore started before spill completed");
++        if (in_place_d2d_) {
++            require(owner_.stamp_ == plan_.expected, "KVMem restore belongs to a stale session");
++            for (auto& item : staged_) {
++                owner_.archive_[item.first] = std::move(item.second);
++                if (item.first < owner_.origins_.size()) owner_.origins_[item.first].reset();
++                owner_.host_versions_[item.first] = owner_.versions_[item.first];
++            }
++            staged_.clear();
++            destructive_ = true;
++            owner_.compact_view(d2d_moves_);
++            owner_.check_fault("restore");
++            phase_ = 3;
++            return;
++        }
+         if (owner_.io_queue_) {
+             queue_slice();
+             phase_ = 2;
+@@ -682,6 +846,10 @@ private:
+     uint64_t max_rows_=0, first_=0;
+     kvmem::StorageTicket read_;
+     bool destructive_ = false, finished_ = false;
++    bool in_place_d2d_ = false;
++    uint64_t spill_rows_ = 0;
++    std::vector<SpillItem> spill_items_;
++    std::vector<KvmemRowMove> d2d_moves_;
+     int phase_ = 0;
+ };
+ 
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index d65822fd4cadc162b30a865123f991e8d1b910bf..94b8e2fb7df333151d463eaadc482a5b0c3969d3 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -22,6 +22,7 @@
+ 
+ namespace strata::poly {
+ class Engine;
++struct KvmemRowMove;
+ 
+ struct KvmemOptions {
+     uint32_t block_tokens = 32; // startup-fixed token management granularity
+@@ -188,6 +189,7 @@ private:
+     void exchange(const std::vector<uint64_t>&);
+     void save_view(uint8_t* dst);
+     void restore_view(const uint8_t* src, uint64_t first, uint64_t rows);
++    void compact_view(const std::vector<KvmemRowMove>& moves);
+     void copy_to_record(uint32_t id, kvmem::HostKvRecord&, const uint8_t* src, uint64_t rows, uint64_t first = 0);
+     void check_fault(const char* stage);
+     void rewind_state(const KvmemCheckpoint&);
+@@ -214,8 +216,12 @@ private:
+     uint64_t captured_bytes_ = 0, checkpoint_view_bytes_ = 0, state_capture_bytes_ = 0;
+     uint8_t *out_ = nullptr, *in_ = nullptr;
+     struct PinnedDelete { void operator()(uint8_t*) const noexcept; };
++    struct DeviceDelete { void operator()(void*) const noexcept; };
+     std::unique_ptr<uint8_t,PinnedDelete> out_owner_,in_owner_;
+     size_t out_bytes_=0,in_bytes_=0;
++    std::unique_ptr<void,DeviceDelete> compact_planes_dev_, compact_strides_dev_, compact_moves_dev_;
++    size_t compact_planes_cap_ = 0, compact_moves_cap_ = 0;
++    bool compact_planes_dirty_ = true;
+     bool tiered_state() const {
+         return disk_limit() && descriptor_.identity.state_schema == "qwen35-gdn-f32-v1";
+     }
+diff --git a/engine/src/poly/kvmem_capture.cu b/engine/src/poly/kvmem_capture.cu
+index 1b7999584858ee2aa139ce61704191295a0e8cf5..4f3c97ea11cc5eafa3aaff7cd2cc1bcb476ff878 100644
+--- a/engine/src/poly/kvmem_capture.cu
++++ b/engine/src/poly/kvmem_capture.cu
+@@ -414,4 +414,94 @@ void kvmem_inkling_page_mass(const float* query,const uint16_t* keys,const float
+     throw std::invalid_argument("unsupported Inkling KV mode for KVMem page mass");
+ }
+ 
++namespace {
++// Each block owns one (plane, byte-stripe) slice exclusively so no two blocks
++// ever touch overlapping bytes. Within each block, moves are processed in
++// ascending dst_row order with dst_row < src_row in disjoint chunks of at most
++// (src_row - dst_row) rows separated by __syncthreads().
++__global__ void compact_planes_kernel(uint8_t* const* planes, const size_t* strides,
++                                      const KvmemRowMove* moves, int n_moves) {
++    const int plane = int(blockIdx.x);
++    const int stripe = int(blockIdx.y);
++    const int stripes = int(gridDim.y);
++    uint8_t* const base = planes[plane];
++    const size_t stride = strides[plane];
++    const size_t stripe_w = ((stride + size_t(stripes) - 1) / size_t(stripes) + 15) & ~size_t(15);
++    const size_t col_begin = size_t(stripe) * stripe_w;
++    if (col_begin >= stride) return;
++    const size_t col_end = col_begin + stripe_w < stride ? col_begin + stripe_w : stride;
++    const size_t width = col_end - col_begin;
++    const uintptr_t addr = reinterpret_cast<uintptr_t>(base) + col_begin;
++    const bool vec16 = ((addr | stride | width) & 15u) == 0;
++    const bool vec4 = !vec16 && (((addr | stride | width) & 3u) == 0);
++    const bool vec2 = !vec16 && !vec4 && (((addr | stride | width) & 1u) == 0);
++
++    for (int m = 0; m < n_moves; ++m) {
++        const uint32_t src0 = moves[m].src_row;
++        const uint32_t dst0 = moves[m].dst_row;
++        const uint32_t total = moves[m].rows;
++        const uint32_t shift = src0 - dst0;
++        uint32_t done = 0;
++        while (done < total) {
++            const uint32_t take = (total - done) < shift ? (total - done) : shift;
++            if (vec16) {
++                const size_t n16 = width >> 4;
++                const size_t count = size_t(take) * n16;
++                for (size_t idx = threadIdx.x; idx < count; idx += blockDim.x) {
++                    const size_t r = idx / n16;
++                    const size_t c = idx - r * n16;
++                    const auto* sptr = reinterpret_cast<const uint4*>(
++                        base + size_t(src0 + done + r) * stride + col_begin);
++                    auto* dptr = reinterpret_cast<uint4*>(
++                        base + size_t(dst0 + done + r) * stride + col_begin);
++                    dptr[c] = sptr[c];
++                }
++            } else if (vec4) {
++                const size_t n4 = width >> 2;
++                const size_t count = size_t(take) * n4;
++                for (size_t idx = threadIdx.x; idx < count; idx += blockDim.x) {
++                    const size_t r = idx / n4;
++                    const size_t c = idx - r * n4;
++                    const auto* sptr = reinterpret_cast<const uint32_t*>(
++                        base + size_t(src0 + done + r) * stride + col_begin);
++                    auto* dptr = reinterpret_cast<uint32_t*>(
++                        base + size_t(dst0 + done + r) * stride + col_begin);
++                    dptr[c] = sptr[c];
++                }
++            } else if (vec2) {
++                const size_t n2 = width >> 1;
++                const size_t count = size_t(take) * n2;
++                for (size_t idx = threadIdx.x; idx < count; idx += blockDim.x) {
++                    const size_t r = idx / n2;
++                    const size_t c = idx - r * n2;
++                    const auto* sptr = reinterpret_cast<const uint16_t*>(
++                        base + size_t(src0 + done + r) * stride + col_begin);
++                    auto* dptr = reinterpret_cast<uint16_t*>(
++                        base + size_t(dst0 + done + r) * stride + col_begin);
++                    dptr[c] = sptr[c];
++                }
++            } else {
++                const size_t count = size_t(take) * width;
++                for (size_t idx = threadIdx.x; idx < count; idx += blockDim.x) {
++                    const size_t r = idx / width;
++                    const size_t c = idx - r * width;
++                    base[size_t(dst0 + done + r) * stride + col_begin + c] =
++                        base[size_t(src0 + done + r) * stride + col_begin + c];
++                }
++            }
++            __syncthreads();
++            done += take;
++        }
++    }
++}
++} // namespace
++
++void kvmem_compact_planes(uint8_t* const* device_planes, const size_t* device_strides, int n_planes,
++                          const KvmemRowMove* device_moves, int n_moves, void* stream) {
++    if (n_planes <= 0 || n_moves <= 0) return;
++    constexpr unsigned kStripes = 4u;
++    compact_planes_kernel<<<dim3(unsigned(n_planes), kStripes), 256, 0, static_cast<cudaStream_t>(stream)>>>(
++        device_planes, device_strides, device_moves, n_moves);
++}
++
+ }
+diff --git a/engine/src/poly/kvmem_capture.hpp b/engine/src/poly/kvmem_capture.hpp
+index e8ac157c668d6ee9b8819777c66b30e2d54f701b..74309ad296f2b37b78c581e201e6118a2fbe7c10 100644
+--- a/engine/src/poly/kvmem_capture.hpp
++++ b/engine/src/poly/kvmem_capture.hpp
+@@ -18,4 +18,15 @@ void kvmem_inkling_page_mass(const float* query,const uint16_t* keys,const float
+     int extent,const int64_t* logical_pages,int heads,int kv_heads,int rows,const int64_t* cfg,
+     const int32_t* samples,float* mass,int stride,int slots,int block_tokens,void* stream,
+     float* scratch,size_t scratch_floats,InklingKvMode kv_mode);
++
++struct KvmemRowMove {
++    uint32_t src_row;
++    uint32_t dst_row;
++    uint32_t rows;
++};
++
++// In-place left-shifting GPU compaction across all KV planes.
++// Precondition: moves are sorted by ascending dst_row and ascending non-overlapping src_row, with dst_row < src_row.
++void kvmem_compact_planes(uint8_t* const* device_planes,const size_t* device_strides,int n_planes,
++    const KvmemRowMove* device_moves,int n_moves,void* stream);
+ }
+diff --git a/engine/tools/poly_kvmem_kernel_test.cpp b/engine/tools/poly_kvmem_kernel_test.cpp
+index c114c655fd9b72fd9235e5bb9dd1be002e2e99dc..a3c61b935131ea38401d23c98049c78e17b13830 100644
+--- a/engine/tools/poly_kvmem_kernel_test.cpp
++++ b/engine/tools/poly_kvmem_kernel_test.cpp
+@@ -9,6 +9,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <stdexcept>
++#include <string>
+ #include <vector>
+ 
+ namespace {
+@@ -526,7 +527,76 @@ int main(int argc,char** argv) {
+             cudaFree(dp); cudaFree(dcfg); cudaFree(dsamp); cudaFree(dmass); cudaFree(dscratch);
+         }
+         attend_batch_page_starts_test();
+-        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, packed MeanK layout");
++        {
++            // Verify kvmem_compact_planes across 16-byte, 4-byte, 2-byte, and 1-byte aligned strides
++            // with both tiny overlapping shifts (shift=32, rows=320) and scattered evicted holes.
++            const std::vector<size_t> strides = {1088, 2048, 1056, 36, 34, 37};
++            const int total_rows = 1024;
++            const std::vector<bool> keep_block = {
++                true,  true,  false, true,  true,  true,  true,  true,
++                true,  true,  true,  true,  true,  false, false, true,
++                true,  true,  false, false, false, false, true,  true,
++                true,  true,  true,  false, true,  true,  true,  true,
++            };
++            const int blk = 32;
++            std::vector<strata::poly::KvmemRowMove> moves;
++            uint32_t dst_cursor = 0;
++            for (size_t blk_i = 0; blk_i < keep_block.size(); ++blk_i) {
++                if (!keep_block[blk_i]) continue;
++                const uint32_t src = uint32_t(blk_i * blk);
++                if (src != dst_cursor) {
++                    if (!moves.empty() &&
++                        moves.back().src_row + moves.back().rows == src &&
++                        moves.back().dst_row + moves.back().rows == dst_cursor) {
++                        moves.back().rows += blk;
++                    } else {
++                        moves.push_back({src, dst_cursor, uint32_t(blk)});
++                    }
++                }
++                dst_cursor += blk;
++            }
++            const int n_planes = int(strides.size());
++            std::vector<std::vector<uint8_t>> host_in(n_planes), host_ref(n_planes);
++            std::vector<uint8_t*> dev_ptrs(n_planes, nullptr);
++            for (int p = 0; p < n_planes; ++p) {
++                const size_t bytes = size_t(total_rows) * strides[p];
++                host_in[p].resize(bytes);
++                for (size_t i = 0; i < bytes; ++i)
++                    host_in[p][i] = uint8_t((i * 131 + size_t(p) * 37 + 17) & 0xffu);
++                host_ref[p] = host_in[p];
++                uint32_t d = 0;
++                for (size_t blk_i = 0; blk_i < keep_block.size(); ++blk_i) {
++                    if (!keep_block[blk_i]) continue;
++                    std::memmove(host_ref[p].data() + size_t(d) * strides[p],
++                                 host_in[p].data() + size_t(blk_i * blk) * strides[p],
++                                 size_t(blk) * strides[p]);
++                    d += blk;
++                }
++                check(cudaMalloc(&dev_ptrs[p], bytes));
++                check(cudaMemcpy(dev_ptrs[p], host_in[p].data(), bytes, cudaMemcpyHostToDevice));
++            }
++            uint8_t** d_planes = nullptr;
++            size_t* d_strides = nullptr;
++            strata::poly::KvmemRowMove* d_moves = nullptr;
++            check(cudaMalloc(&d_planes, size_t(n_planes) * sizeof(uint8_t*)));
++            check(cudaMalloc(&d_strides, size_t(n_planes) * sizeof(size_t)));
++            check(cudaMalloc(&d_moves, moves.size() * sizeof(strata::poly::KvmemRowMove)));
++            check(cudaMemcpy(d_planes, dev_ptrs.data(), size_t(n_planes) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(d_strides, strides.data(), size_t(n_planes) * sizeof(size_t), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(d_moves, moves.data(), moves.size() * sizeof(strata::poly::KvmemRowMove), cudaMemcpyHostToDevice));
++            strata::poly::kvmem_compact_planes(d_planes, d_strides, n_planes, d_moves, int(moves.size()), nullptr);
++            check(cudaGetLastError());
++            check(cudaDeviceSynchronize());
++            for (int p = 0; p < n_planes; ++p) {
++                std::vector<uint8_t> got(size_t(dst_cursor) * strides[p]);
++                check(cudaMemcpy(got.data(), dev_ptrs[p], got.size(), cudaMemcpyDeviceToHost));
++                if (std::memcmp(got.data(), host_ref[p].data(), got.size()) != 0)
++                    throw std::runtime_error("kvmem_compact_planes byte mismatch on plane " + std::to_string(p));
++                (void)cudaFree(dev_ptrs[p]);
++            }
++            (void)cudaFree(d_planes); (void)cudaFree(d_strides); (void)cudaFree(d_moves);
++        }
++        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
+         return 0;
+     } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+ }

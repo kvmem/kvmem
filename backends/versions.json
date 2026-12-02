@@ -264,7 +264,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "18adb283745ba8813acff8dbb4149b0929d2a829",
+    "patched_tree": "ec480d52b1beb2c5e1ccfc693b37048f2d6a27f9",
     "patches": [
       {
         "id": "kvmem",
@@ -323,6 +323,16 @@
         ],
         "after_tree": "18adb283745ba8813acff8dbb4149b0929d2a829",
         "source": "Enable Inkling 2 Mini vision under KVMem (causal pure-picture chunking, CUDA/HIP capability contract, inkling2 arch alias) and Inkling 2 default sampling (temperature=0.7, top_p=1.0, top_k=0)."
+      },
+      {
+        "id": "kvmem-inplace-d2d-compaction",
+        "path": "backends/patches/polystrata-kvmem-inplace-d2d-compaction.patch",
+        "sha256": "5a63a2b26a0a0873b55f95021bc1842d23eeb57a0ae047421418c048dc793db4",
+        "requires": [
+          "polystrata-inkling2-vision-and-sampling"
+        ],
+        "after_tree": "ec480d52b1beb2c5e1ccfc693b37048f2d6a27f9",
+        "source": "Spill-only coalesced chunked D2H archiving (4096-row pinned staging cap) and in-place GPU D2D compaction (kvmem_compact_planes) for pure pressure eviction, with CUDA/HIP unit test."
       }
     ]
   }
