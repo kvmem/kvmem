@@ -76,7 +76,6 @@ if($Backend -eq 'cuda') {
     $rocmKpackDst=Join-Path $rocmDst '.kpack'
     $rocmLicDst=Join-Path $rocmDst 'licenses'
     foreach($dir in @($rocmBinDst,$rocmKpackDst,$rocmLicDst)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $crtNames=@('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','vcruntime140.dll','vcruntime140_1.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll','vcruntime140_threads.dll','concrt140.dll')
     $rocmDllMap=@{}
     foreach($dllFile in Get-ChildItem -LiteralPath $rocmBinSrc -Filter '*.dll' -File) { $rocmDllMap[$dllFile.Name.ToLowerInvariant()]=$dllFile.FullName }
     $queue=[Collections.Generic.Queue[string]]::new()
@@ -86,7 +85,6 @@ if($Backend -eq 'cuda') {
         $queue.Enqueue($destination)
     }
     $neededRocm=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $neededCrt=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($dyn in Get-ChildItem -LiteralPath $rocmBinSrc -Filter 'amd_comgr*.dll' -File) {
         if($neededRocm.Add($dyn.Name.ToLowerInvariant())) { $queue.Enqueue($dyn.FullName) }
     }
@@ -99,25 +97,11 @@ if($Backend -eq 'cuda') {
         foreach($line in $imports) {
             if($line -notmatch '^\s+([\w.+-]+\.dll)\s*$') {continue}
             $low=$Matches[1].ToLowerInvariant()
-            if($crtNames -contains $low) { $null=$neededCrt.Add($low); continue }
             if($rocmDllMap.ContainsKey($low) -and $neededRocm.Add($low)) { $queue.Enqueue($rocmDllMap[$low]) }
         }
     }
     foreach($low in ($neededRocm | Sort-Object)) {
         Copy-Item -LiteralPath $rocmDllMap[$low] -Destination (Join-Path $rocmBinDst (Split-Path $rocmDllMap[$low] -Leaf))
-    }
-    $crtSearch=@()
-    if($env:VCToolsRedistDir) {
-        $crtDirs=@(Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Filter 'Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
-        if($crtDirs.Count) { $crtSearch+=$crtDirs[-1].FullName }
-    }
-    $crtSearch+=$env:PATH.Split(';')
-    $crtSearch+=(Join-Path $env:SystemRoot 'System32')
-    foreach($low in ($neededCrt | Sort-Object)) {
-        $found=$null;foreach($folder in $crtSearch) { if($folder -and (Test-Path -LiteralPath (Join-Path $folder $low) -PathType Leaf)) { $found=Join-Path $folder $low; break } }
-        if(!$found) { throw "Unresolved CRT dependency $low for HIP worker" }
-        Copy-Item -LiteralPath $found -Destination (Join-Path $rocmBinDst $low)
-        Copy-Item -LiteralPath $found -Destination (Join-Path $out "workers/polystrata/$low")
     }
     # Place amdhip64/amd_comgr + their rocm/bin closure beside strata-poly.exe so Windows loads them before System32 (#468/#461).
     # Keep rocBLAS/hipBLASLt in rocm/bin so they resolve ./rocblas/library, ./hipblaslt/library, and ../.kpack cleanly.
@@ -197,6 +181,21 @@ if($Backend -eq 'cuda') {
             }
         }
     }
+}
+# Bundle VC++ 2015-2022 redistributable CRT DLLs for both CUDA and HIP packages so fresh Windows hosts need no separate runtime install.
+$crtNames=@('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','concrt140.dll')
+$crtSearch=@()
+if($env:VCToolsRedistDir) {
+    $crtDirs=@(Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Filter 'Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
+    if($crtDirs.Count) { $crtSearch+=$crtDirs[-1].FullName }
+}
+$crtSearch+=(Join-Path $env:SystemRoot 'System32')
+$crtSearch+=$env:PATH.Split(';')
+foreach($dll in $crtNames) {
+    $found=$null;foreach($folder in $crtSearch) { if($folder -and (Test-Path -LiteralPath (Join-Path $folder $dll) -PathType Leaf)) { $found=Join-Path $folder $dll; break } }
+    if(!$found) { throw "Missing VC++ 2015-2022 runtime DLL: $dll" }
+    Copy-Item -LiteralPath $found -Destination (Join-Path $out "workers/polystrata/$dll") -Force
+    if($Backend -eq 'hip') { Copy-Item -LiteralPath $found -Destination (Join-Path $out "workers/polystrata/rocm/bin/$dll") -Force }
 }
 # The integration serves chat/monitor in the shared console; retain only the old-origin export helper.
 $modules=@('serve')

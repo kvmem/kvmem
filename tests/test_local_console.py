@@ -781,7 +781,7 @@ class ConsoleTests(unittest.TestCase):
         with patch.object(self.controller, 'worker_capabilities', return_value={'block_tokens': {'supported': [32, 64]}}):
             with self.assertRaisesRegex(ValueError, 'AMD HIP build'):
                 self.controller.plan({'schema_version': 1, 'parameters': dict(
-                    base, Worker=str(hip_dir / 'strata-poly.exe'), Gpu='GPU-12345678-1111-2222-3333-444455556666')})
+                    base, Worker=str(hip_dir / 'strata-poly.exe'), Gpu='GPU-12345678')})
             with self.assertRaisesRegex(ValueError, 'NVIDIA CUDA build'):
                 self.controller.plan({'schema_version': 1, 'parameters': dict(
                     base, Worker=str(cuda_dir / 'strata-poly.exe'), Gpu='GPU-0123456789abcdef0123456789abcdef')})
