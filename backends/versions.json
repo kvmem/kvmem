@@ -255,7 +255,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "425ed02087956923ae2d50a5f9efa60259af4671",
+    "patched_tree": "b1ebbc424407e4ce5fe90d2c77d7167d2d86ea58",
     "patches": [
       {
         "id": "kvmem",
@@ -284,6 +284,16 @@
         ],
         "after_tree": "425ed02087956923ae2d50a5f9efa60259af4671",
         "source": "Wire KVMem compact page_starts logical distance into Tier-2 attend_batch() / attn_softmax_block_kernel for Inkling 2 FP16/Q8_0 batched prefill (HIP gfx1101 + CUDA) with dual-GPU unit tests."
+      },
+      {
+        "id": "polystrata-gemma4-wddm-twin-cover",
+        "path": "backends/patches/polystrata-gemma4-wddm-twin-cover.patch",
+        "sha256": "52296c09f83e2b8839d9243b2c992940910f94e470bd2b7e4108029cd79b054a",
+        "requires": [
+          "inkling-attend-batch-kvmem"
+        ],
+        "after_tree": "b1ebbc424407e4ce5fe90d2c77d7167d2d86ea58",
+        "source": "Use Engine::available_vram_bytes() in Gemma4::twin_cover() so --kv int8 / int8k FP16 twin growth respects Windows CUDA DXGI WDDM budget."
       }
     ]
   }
