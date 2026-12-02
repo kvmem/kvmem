@@ -128,7 +128,7 @@ NInfer worker 也可以构建成容器镜像：`scripts/docker/build.sh` 先准�
 
 ## 自动检查更新与隐私
 
-本地控制台默认每 24 小时最多向 `updates.kvmem.ai` 检查一次新版本（仅发送当前版本号、安装包类型与操作系统，**不含设备标识、硬件信息、模型路径或对话内容**，边缘节点剥离 IP，服务端仅用于返回新版提示与聚合版本分布；不会自动下载或安装）。可在控制台界面关闭，或设置 `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`。详见 [自动检查更新说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) 与源码 [update_check.py](scripts/launcher/update_check.py)。
+本地控制台默认每 24 小时最多向 `updates.kvmem.ai` 检查一次新版本（仅发送当前版本号、安装包类型、操作系统、检查方式以及用于首次去重的布尔标记 `first_install` / `first_version`，**不含设备标识、硬件信息、模型路径或对话内容**，边缘节点剥离 IP，服务端仅用于返回新版提示与聚合版本分布；不会自动下载或安装）。可在控制台界面关闭，或设置 `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`。详见 [自动检查更新说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) 与源码 [update_check.py](scripts/launcher/update_check.py)。
 
 ## 致谢与许可证
 

@@ -227,14 +227,30 @@ class UpdateCheckTests(unittest.TestCase):
             parsed = urlsplit(req.full_url)
             self.assertEqual(f'{parsed.scheme}://{parsed.netloc}{parsed.path}', 'https://updates.kvmem.ai/v1/kvmem/latest')
             qs = parse_qs(parsed.query)
-            self.assertEqual(set(qs.keys()), {'v', 'channel', 'platform', 'mode'})
+            self.assertEqual(
+                set(qs.keys()),
+                {'v', 'channel', 'platform', 'mode', 'first_install', 'first_version'},
+            )
             self.assertNotIn('install_id', qs)
             self.assertNotIn('uuid', qs)
+
+        sent_flags = [
+            (parse_qs(urlsplit(call.args[0].full_url).query)['first_install'],
+             parse_qs(urlsplit(call.args[0].full_url).query)['first_version'])
+            for call in send.call_args_list
+        ]
+        self.assertEqual(sent_flags[0], (['1'], ['1']))
+        for flags in sent_flags[1:]:
+            self.assertEqual(flags, (['0'], ['0']))
 
         # Verify SQLite state stores NO device or install identifier.
         with closing(sqlite3.connect(checker_a.state_path)) as db:
             columns = [row[1] for row in db.execute('PRAGMA table_info(update_check_state)').fetchall()]
+            seen_cols = [row[1] for row in db.execute('PRAGMA table_info(update_check_seen_versions)').fetchall()]
+            seen_rows = [row[0] for row in db.execute('SELECT version FROM update_check_seen_versions').fetchall()]
         self.assertEqual(columns, ['id', 'last_auto_attempt_at'])
+        self.assertEqual(seen_cols, ['version'])
+        self.assertEqual(seen_rows, ['0.19.0'])
         self.assertTrue(checker_a.last_check_path.is_file())
         saved = json.loads(checker_a.last_check_path.read_text(encoding='utf-8'))
         self.assertEqual(saved['request']['params']['v'], '0.19.0')
@@ -377,6 +393,91 @@ class UpdateCheckTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(len(seen_queries), 2)
             self.assertEqual(seen_queries[1]['mode'], ['auto'])
+
+
+    def test_first_install_and_first_version_flags_across_upgrades_and_offline_retry(self):
+        pkg_v1 = self.make_package('0.19.poly2', build_info={'backend': 'polystrata'})
+        pkg_v2 = self.make_package('0.20.0', build_info={'backend': 'polystrata'})
+
+        ok_payload = json.dumps({
+            'schema_version': 1,
+            'latest_version': '0.21.0',
+            'release_url': 'https://github.com/kvmem/kvmem/releases/tag/v0.21.0',
+        }).encode('utf-8')
+
+        class OkResponse:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, _limit=-1): return ok_payload
+
+        calls = []
+
+        def fake_urlopen(req, timeout=2.0):
+            calls.append(parse_qs(urlsplit(req.full_url).query))
+            if len(calls) == 1:
+                raise OSError('offline on first auto attempt')
+            return OkResponse()
+
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            c1 = update_check.UpdateChecker.from_environment(pkg_v1)
+            # 1. Offline first attempt -> does NOT consume first_install/first_version.
+            c1.check(mode='auto')
+            # 2. Manual retry once back online -> still reports first_install=1, first_version=1.
+            c1.check(mode='manual')
+            # 3. Repeat manual check on same version -> reports 0, 0.
+            c1.check(mode='manual')
+            # 4. Upgrade to newer version in a separate directory -> reports 0, 1.
+            c2 = update_check.UpdateChecker.from_environment(pkg_v2)
+            c2.check(mode='manual')
+            # 5. Repeat check on newer version -> reports 0, 0.
+            c2.check(mode='manual')
+
+        self.assertEqual([(c['first_install'][0], c['first_version'][0], c['v'][0]) for c in calls], [
+            ('1', '1', '0.19.poly2'),
+            ('1', '1', '0.19.poly2'),
+            ('0', '0', '0.19.poly2'),
+            ('0', '1', '0.20.0'),
+            ('0', '0', '0.20.0'),
+        ])
+
+        # Legacy upgrade path: pre-existing last_check.json (ok=True) without update_check_seen_versions table.
+        legacy_env = {'LOCALAPPDATA' if os.name == 'nt' else 'XDG_CONFIG_HOME': str(self.temp / 'legacy-profile')}
+        legacy_pkg = self.make_package('0.19.poly2', build_info={'backend': 'polystrata'})
+        legacy_calls = []
+
+        def fake_legacy_urlopen(req, timeout=2.0):
+            legacy_calls.append(parse_qs(urlsplit(req.full_url).query))
+            if len(legacy_calls) == 1:
+                raise OSError('transient offline before first v2 ok')
+            return OkResponse()
+
+        with patch.dict(os.environ, legacy_env, clear=True), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_legacy_urlopen):
+            legacy_root = update_check._updates_root()
+            update_check._atomic_write_json(legacy_root / 'last_check.json', {
+                'schema_version': 1,
+                'checked_at': '2026-11-30T00:00:00Z',
+                'mode': 'auto',
+                'ok': True,
+                'error': None,
+                'request': {'method': 'GET', 'url': 'https://updates.kvmem.ai/v1/kvmem/latest?v=0.19.1'},
+                'result': {
+                    'latest_version': '0.19.1',
+                    'update_available': False,
+                    'release_url': 'https://github.com/kvmem/kvmem/releases',
+                },
+            })
+            cl = update_check.UpdateChecker.from_environment(legacy_pkg)
+            cl.check(mode='auto')
+            cl.check(mode='manual')
+            cl.check(mode='manual')
+
+        self.assertEqual([(c['first_install'][0], c['first_version'][0]) for c in legacy_calls], [
+            ('0', '1'),
+            ('0', '1'),
+            ('0', '0'),
+        ])
 
 
 if __name__ == '__main__':

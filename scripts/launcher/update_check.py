@@ -2,7 +2,7 @@
 
 Privacy invariants:
 - No persistent install ID, device ID, hardware metadata, model path, or prompt data.
-- Sends only current KVMem version, release package channel, OS platform, and check mode.
+- Sends only current KVMem version, release package channel, OS platform, check mode, and boolean first_install / first_version flags.
 - At most one automatic check attempt per 24 hours across release folders.
 - Never downloads or executes updates automatically; displays a release link only.
 """
@@ -539,6 +539,54 @@ class UpdateChecker:
                     pass
                 raise
 
+    def read_first_run_flags(self, version):
+        """Return (first_install, first_version) booleans from ID-free local state."""
+        previous = _read_last_check(self.state_root, version)
+        prior_from_last = bool(previous and (previous.get('ok') or previous.get('result') is not None))
+        total_seen = 0
+        version_seen = 0
+        if self.state_path.is_file():
+            try:
+                with closing(sqlite3.connect(self.state_path, timeout=0.5)) as db:
+                    try:
+                        total_seen = db.execute(
+                            'SELECT COUNT(*) FROM update_check_seen_versions'
+                        ).fetchone()[0]
+                        version_seen = db.execute(
+                            'SELECT COUNT(*) FROM update_check_seen_versions WHERE version = ?',
+                            (version,),
+                        ).fetchone()[0]
+                    except sqlite3.OperationalError:
+                        # Existing pre-upgrade DB created before update_check_seen_versions existed.
+                        pass
+            except sqlite3.Error:
+                pass
+        first_install = not (total_seen > 0 or prior_from_last)
+        first_version = version_seen == 0
+        return first_install, first_version
+
+    def mark_version_seen(self, version):
+        """Record only the KVMem version string once a check succeeds, storing no IDs."""
+        _ensure_updates_directory(self.state_root)
+        with closing(sqlite3.connect(self.state_path, timeout=0.5, isolation_level=None)) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                db.execute(
+                    'CREATE TABLE IF NOT EXISTS update_check_seen_versions ('
+                    'version TEXT PRIMARY KEY)'
+                )
+                db.execute(
+                    'INSERT OR IGNORE INTO update_check_seen_versions (version) VALUES (?)',
+                    (version,),
+                )
+                db.execute('COMMIT')
+            except Exception:
+                try:
+                    db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+
     def check(self, mode='auto'):
         if mode not in ALLOWED_MODES:
             raise ValueError('mode must be auto or manual')
@@ -561,11 +609,14 @@ class UpdateChecker:
             except (OSError, sqlite3.Error):
                 return current
 
+        first_install, first_version = self.read_first_run_flags(version)
         params = {
             'v': version,
             'channel': channel,
             'platform': platform_name,
             'mode': mode,
+            'first_install': '1' if first_install else '0',
+            'first_version': '1' if first_version else '0',
         }
         target_url = f'{self.endpoint}?{urlencode(params)}'
         request_summary = {
@@ -584,12 +635,23 @@ class UpdateChecker:
 
         result = None
         error_code = None
-        endpoint_host = (urlsplit(self.endpoint).hostname or '').lower()
-        opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if endpoint_host in LOOPBACK_HOSTS
-            else None
-        )
+        parsed_endpoint = urlsplit(self.endpoint)
+        endpoint_host = (parsed_endpoint.hostname or '').lower()
+        opener = None
+        if endpoint_host in LOOPBACK_HOSTS:
+            if parsed_endpoint.scheme == 'http':
+                # Avoid instantiating HTTPSHandler/OpenSSL when testing loopback HTTP with a cleared env.
+                opener = urllib.request.OpenerDirector()
+                for handler_cls in (
+                    urllib.request.ProxyHandler({}),
+                    urllib.request.UnknownHandler(),
+                    urllib.request.HTTPHandler(),
+                    urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPErrorProcessor(),
+                ):
+                    opener.add_handler(handler_cls)
+            else:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             cm = (
                 opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS)
@@ -606,6 +668,12 @@ class UpdateChecker:
             error_code = f'http_{error.code}'
         except (OSError, urllib.error.URLError, ValueError):
             error_code = 'network_error'
+
+        if result is not None:
+            try:
+                self.mark_version_seen(version)
+            except (OSError, sqlite3.Error):
+                pass
 
         previous = _read_last_check(self.state_root, version)
         # Preserve the last known valid release info on transient offline errors.
