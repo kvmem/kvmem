@@ -125,7 +125,7 @@
         KvType:'f16',Prefill:4096,ThinkingMode:'off',ThinkingBudget:0,
         SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',ModelAlias:'kvmem-polystrata-inkling2',Vision:false,
         RetainedSessions:1,VramReserveMiB:256,WorkerArgs:['--attn-requant','q5_0','--loop-bf16','--expert-swaps','0']},
-      note:['Windows CUDA · Mainline_Support 权重 · FP16 KV · 单会话文本','Windows CUDA · Mainline_Support weights · FP16 KV · single text session']},
+      note:['Windows CUDA / AMD HIP · Mainline_Support 权重 · FP16 / Q8_0 / FP8 KV','Windows CUDA / AMD HIP · Mainline_Support weights · FP16 / Q8_0 / FP8 KV']},
     ...['ninfer','llamacpp','polystrata'].map(backend=>({
       id:backend+'-layerwise',title:[backend+' · 分层召回',backend+' · Layerwise'],
       note:['文本、无草稿起点；仍需当前 worker 确认该组合。','Text without drafts; the selected worker must qualify this combination.'],

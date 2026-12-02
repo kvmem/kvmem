@@ -6,6 +6,7 @@ param(
     [string]$Worker,
     [string]$Tokenizer,
     [string]$PolystrataSource,
+    [string]$RocmPath,
     [string]$Python,
     [string]$VisionWorker,
     [string]$Mmproj,
@@ -126,13 +127,16 @@ if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
         text=@{architectures=@('qwen35moe','gemma4','inkling2_loop');kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;max_devices=1}
-        inkling2=@{platform='windows-cuda';kv=@('f16','fp8');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$false;speculative_decoding=$true;batch_mtp=$true}
+        inkling2=@{platform='windows-cuda-or-hip';kv=@('f16','fp8','q8_0');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$false;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$false;batch_fallback='ordinary_decode'}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}
         query=@{scorers=@('page-softmax','meanq-cosine');bounded_replay=$true;tool_continuation='resident_pressure'}
     }
 }
 if ($Describe) { $capabilities | ConvertTo-Json -Depth 4; return }
+if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('RocmPath')) {
+    throw 'RocmPath configures PolyStrata HIP in this launcher'
+}
 if ($Backend -ne 'ninfer' -and $PSBoundParameters.ContainsKey('EmbeddingPlacement')) {
     throw 'EmbeddingPlacement configures NInfer only in this launcher'
 }

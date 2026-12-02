@@ -472,7 +472,8 @@ class Controller:
             warnings = (run.stdout[:start].strip(), result.get('warnings', ''))
             result['warnings'] = self.redact('\n'.join(filter(None, warnings)))
             native_argv = result.get('native_argv', argv)
-            result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'])
+            probe_env = result.get('environment') if params['Backend'] == 'polystrata' else None
+            result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'], probe_env)
             require_launch_features(result['worker'], result.get('effective_parameters', params))
             apply_worker_keep_compat(result, result['worker'])
             native_argv = result.get('native_argv', result['argv'])
@@ -1557,6 +1558,23 @@ class Handler(BaseHTTPRequestHandler):
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body = enrich_hardware(json.loads(body), self.server.hardware.snapshot())
+                        elif path == '/props' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                            props = json.loads(body)
+                            execution = props.get('execution') or {}
+                            if not isinstance(execution.get('monitor_devices'), list) or not execution.get('monitor_devices'):
+                                props['execution'] = {**execution, 'mode': 'single', 'monitor_devices': copy.deepcopy(state['monitor_devices'])}
+                            body = props
+                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                            if state.get('instance') != self.control.status(probe_health=False).get('instance'):
+                                raise ValueError('Service changed while reading runtime data')
+                            snap = json.loads(body)
+                            hw = snap.get('hardware')
+                            if isinstance(hw, dict) and not hw.get('gpus'):
+                                console_hw = self.server.hardware.snapshot()
+                                for key in ('gpus', 'gpu_status', 'gpu_sampled_at_ms'):
+                                    if key in console_hw:
+                                        hw[key] = copy.deepcopy(console_hw[key])
+                            body = snap
                         self.reply(response.status, body)
                 except urllib.error.HTTPError as error:
                     self.reply(error.code, {'error': 'Inference endpoint unavailable'})

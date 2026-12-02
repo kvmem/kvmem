@@ -762,6 +762,52 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Mmproj must be'):
                 plan(Mmproj=str(wrong))
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows canonical launcher')
+    def test_polystrata_hip_worker_detection_vendor_guards_and_rocm_env(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        frontend = root / 'frontend/serve'; frontend.mkdir(parents=True)
+        tokenizer = root / 'tokenizer'; tokenizer.mkdir()
+        hip_dir = root / 'hip_worker'; (hip_dir / 'rocm/bin').mkdir(parents=True)
+        cuda_dir = root / 'cuda_worker'; cuda_dir.mkdir(parents=True)
+        for path in (hip_dir / 'strata-poly.exe', hip_dir / 'rocm/bin/amdhip64_7.dll',
+                     cuda_dir / 'strata-poly.exe', cuda_dir / 'cublas64_12.dll',
+                     root / 'model.gguf', frontend / 'server.py', frontend / 'kvmem.py',
+                     *(tokenizer / name for name in ('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja'))):
+            path.touch()
+        base = dict(Backend='polystrata', Model=str(root / 'model.gguf'),
+                    Tokenizer=str(tokenizer), PolystrataSource=str(frontend.parent), Python=sys.executable)
+        # HIP worker rejects NVIDIA GPU UUID; CUDA worker rejects AMD HIP UUID.
+        with patch.object(self.controller, 'worker_capabilities', return_value={'block_tokens': {'supported': [32, 64]}}):
+            with self.assertRaisesRegex(ValueError, 'AMD HIP build'):
+                self.controller.plan({'schema_version': 1, 'parameters': dict(
+                    base, Worker=str(hip_dir / 'strata-poly.exe'), Gpu='GPU-12345678-1111-2222-3333-444455556666')})
+            with self.assertRaisesRegex(ValueError, 'NVIDIA CUDA build'):
+                self.controller.plan({'schema_version': 1, 'parameters': dict(
+                    base, Worker=str(cuda_dir / 'strata-poly.exe'), Gpu='GPU-0123456789abcdef0123456789abcdef')})
+        # Direct Windows launcher dry-run with HIP ordinal emits --backend hip and bundles ROCm env.
+        ps = str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe')
+        run = subprocess.run([
+            ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+            '-Backend', 'polystrata', '-DryRun',
+            '-Worker', str(hip_dir / 'strata-poly.exe'), '-Model', str(root / 'model.gguf'),
+            '-Tokenizer', str(tokenizer), '-PolystrataSource', str(frontend.parent),
+            '-Python', sys.executable, '-Gpu', '0', '-KvType', 'q8_0',
+        ], capture_output=True, text=True, encoding='utf-8', timeout=45,
+           creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        plan = json.loads(run.stdout[run.stdout.find('{'):])
+        self.assertEqual(plan['gpu_backend'], 'hip')
+        self.assertIn('--backend', plan['argv'])
+        self.assertEqual(plan['argv'][plan['argv'].index('--backend') + 1], 'hip')
+        self.assertEqual(plan['argv'][plan['argv'].index('--gpu') + 1], '0')
+        rocm_expected = str((hip_dir / 'rocm').resolve())
+        self.assertEqual(plan['environment']['ROCM_PATH'], rocm_expected)
+        self.assertEqual(plan['environment']['HIP_PATH'], rocm_expected)
+        self.assertTrue(plan['environment']['PATH'].startswith(str((hip_dir / 'rocm/bin').resolve())))
+        self.assertNotIn('CUDA_DEVICE_ORDER', plan['environment'])
+
     def test_scan_filters_backend_auxiliary_and_split_files_without_loading(self):
         folder = Path(self.tmp.name)
         nested = folder / 'models'; nested.mkdir()
