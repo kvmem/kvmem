@@ -1931,12 +1931,6 @@ def main():
               '  另外单独启动的后端服务不受影响。\n', flush=True)
     update_status = control.update_check_status()
     if update_status['enabled']:
-        if args.language == 'en':
-            print('Automatic update checks are enabled (at most once per 24 h; version and package channel only, no device ID). '
-                  'Disable in the UI or set KVMEM_NO_UPDATE_CHECK=1 / DO_NOT_TRACK=1.\n', flush=True)
-        else:
-            print('自动检查更新已开启（每 24 小时最多 1 次，仅含版本与安装包类型，无设备标识）。'
-                  '可在界面关闭，或设置 KVMEM_NO_UPDATE_CHECK=1 / DO_NOT_TRACK=1。\n', flush=True)
         control.start_auto_update_check()
     if args.open_browser:
         threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
