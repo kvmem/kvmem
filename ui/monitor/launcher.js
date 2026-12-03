@@ -6,7 +6,7 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null;
+  let modelKv=null, polyAdaptedModel='';
   let workerContract=null, workerKey='', workerTimer=null, workerAbort=null, workerSequence=0, workerError='';
   // A running process owns the displayed configuration; browser drafts cannot replace it.
   let configLocked=false, configUncertain=false, runningParameters=null, pendingParameters=null, runningView='';
@@ -117,22 +117,21 @@
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
-    {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:36*1024,Reserve:4*1024,ThinkingBudget:0,ThinkingMode:'on',KvType:'q8_0',Prefill:512,DraftTokens:2,DraftPolicy:'adaptive',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
-      note:['256K 上下文 · 36K 驻留 · 4K 生成预留 · 思考不限额','256K context · 36K resident · 4K reserve · no fixed thinking cap']},
-    {id:'polystrata-gemma4',title:['PolyStrata · Gemma 4 26B-A4B','PolyStrata · Gemma 4 26B-A4B'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:2048,KvType:'f16',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',ModelAlias:'kvmem-polystrata-gemma4',Vision:false,RetainedSessions:2,VramReserveMiB:512},note:['Gemma 4 26B-A4B · 256K 上下文 · 支持 F16/int8k/int8 KV、多会话与视觉；外部 assistant MTP 暂未启用。','Gemma 4 26B-A4B · 256K context · supports F16/int8k/int8 KV, multi-session and vision; external assistant MTP not yet enabled.']},
-    {id:'polystrata-inkling2',title:['PolyStrata · Inkling 2 Mini','PolyStrata · Inkling 2 Mini'],
+    {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+      note:['Qwen / Gemma 4 / Inkling 2 通用 · 256K 上下文 · 32K 驻留 · 12 GiB 历史缓存 · 选模型后自动适配 KV 与内置 MTP','Shared for Qwen / Gemma 4 / Inkling 2 · 256K context · 32K resident · 12 GiB host cache · auto-adapts KV and built-in MTP on model selection']},
+    {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:32768,Reserve:2048,HostMiB:12288,
         KvType:'q8_0',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,
-        SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',ModelAlias:'kvmem-polystrata-inkling2',Vision:false,
+        SpeculativeMode:'mtp',DraftTokens:3,DraftPolicy:'adaptive',ModelAlias:'kvmem-polystrata-inkling2',Vision:false,
         RetainedSessions:2,VramReserveMiB:256,WorkerArgs:[]},
-      note:['Windows CUDA / AMD HIP · Inkling 2 Mini · 256K 上下文 · Q8_0 KV（多请求并发请切换 FP8/FP16）','Windows CUDA / AMD HIP · Inkling 2 Mini · 256K context · Q8_0 KV (use FP8/FP16 for concurrent batching)']},
-    ...['ninfer','llamacpp','polystrata'].map(backend=>({
+      note:['16GB 显卡 · 256K 上下文 · Q8_0 KV · dSpark MTP 加速（需在硬件与加速中选择配套 dSpark GGUF）','16GB GPU · 256K context · Q8_0 KV · dSpark MTP acceleration (select matching dSpark GGUF in Hardware & acceleration)']},
+    ...['ninfer','llamacpp'].map(backend=>({
       id:backend+'-layerwise',title:[backend+' · 分层召回',backend+' · Layerwise'],
       note:['文本、无草稿起点；仍需当前 worker 确认该组合。','Text without drafts; the selected worker must qualify this combination.'],
       parameters:{Backend:backend,RecallStrategy:'layerwise',Context:262144,Budget:32768,Reserve:1024,HostMiB:16384,
-        Prefill:backend==='polystrata'?512:256,MaxTokens:1024,Concurrency:1,RetainedSessions:1,
+        Prefill:256,MaxTokens:1024,Concurrency:1,RetainedSessions:1,
         SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,ThinkingMode:backend==='llamacpp'?'off':'on',
-        SinkTokens:'',RecentTokens:'',KvType:backend==='llamacpp'?'q8_0':backend==='polystrata'?'f16':'bf16',
+        SinkTokens:'',RecentTokens:'',KvType:backend==='llamacpp'?'q8_0':'bf16',
         ...(backend==='llamacpp'?{KvTypeK:'q8_0',KvTypeV:'q8_0'}:{}),...(explicitLayerwiseRecipeResources[backend]||{})}
     })),
   ].map(p=>({...p,note:p.note||['256K 上下文 · 46K 驻留 · 2K 生成预留','256K context · 46K resident · 2K reserve']}));
@@ -287,6 +286,11 @@
     if(backend==='radiance')return ['fp8','bf16','fp8_v4','k6_v4'];
     return ['int8','bf16','fp8','nvfp4','k8v4','rk8v4','rk4v4','rk4v4-e8','rk2v4-e8'];
   }
+  function preferredKvType(backend,arch,types,previous){
+    if(types.includes(previous))return previous;
+    if(backend==='polystrata'&&(arch==='qwen35moe'||arch==='inkling2_loop'||arch==='inkling2')&&types.includes('q8_0'))return 'q8_0';
+    return types[0];
+  }
   function syncKvTypes(backend,modelKey){
     const select=root.querySelector('[data-param=KvType]');
     if(!select)return null;
@@ -296,13 +300,49 @@
     const types=Array.isArray(detected)&&detected.length?detected:kvTypes(backend,checked?null:previous);
     if([...select.options].map(option=>option.value).join(',')===types.join(','))return null;
     select.replaceChildren(...types.map(value=>make('option',{value},value)));
-    select.value=types.includes(previous)?previous:types[0];
+    select.value=preferredKvType(backend,checked?(modelKv.arch||''):'',types,previous);
     return select.value!==previous?select.value:null;
+  }
+  function adaptPolyModelDefaults(parameters,modelKey,result){
+    if(parameters.Backend!=='polystrata'||parameters.RecallStrategy==='layerwise'||!result.model?.architecture||polyAdaptedModel===modelKey)return false;
+    polyAdaptedModel=modelKey;
+    const spec=root.querySelector('[data-param=SpeculativeMode]');
+    if(!spec)return false;
+    const draftTokens=root.querySelector('[data-param=DraftTokens]');
+    const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
+    const draftModel=root.querySelector('[data-param=DraftModel]');
+    const arch=result.model.architecture,hasDraftModel=Boolean(draftModel?.value?.trim());
+    let changed=false;
+    if(arch==='qwen35moe'){
+      if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
+        spec.value='mtp';
+        if(draftTokens)draftTokens.value='2';
+        if(draftPolicy)draftPolicy.value='adaptive';
+        changed=true;
+      }
+    }else if(arch==='gemma4'){
+      if(result.features?.mtp==='unsupported'&&spec.value!=='none'){
+        spec.value='none';
+        if(draftTokens)draftTokens.value='0';
+        if(draftPolicy)draftPolicy.value='fixed';
+        changed=true;
+      }
+    }else if(arch==='inkling2_loop'||arch==='inkling2'){
+      if(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel){
+        spec.value='none';
+        if(draftTokens)draftTokens.value='0';
+        if(draftPolicy)draftPolicy.value='fixed';
+        changed=true;
+      }
+    }
+    if(changed)syncDependencies();
+    return changed;
   }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
     const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'']);
     if(modelKv?.key!==modelKey)modelKv=null;
+    if(!parameters.Model?.trim())polyAdaptedModel='';
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
@@ -325,8 +365,10 @@
         if(sequence!==healthSequence)return;
         health=result;healthState=result.status;
         if(result.model?.architecture){
-          modelKv={key:modelKey,types:result.model.kv_types};
-          if(syncKvTypes(parameters.Backend,modelKey)!==null){
+          modelKv={key:modelKey,arch:result.model.architecture,types:result.model.kv_types};
+          const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
+          const specChanged=adaptPolyModelDefaults(parameters,modelKey,result);
+          if(kvChanged||specChanged){
             scheduleSave();
             scheduleHealth(true);
           }
@@ -1169,6 +1211,7 @@
       next.Gpu = before.Gpu || '';
       next.StageLayers=before.Backend===next.Backend?before.StageLayers||[]:[];next.TensorParallel=before.Backend===next.Backend?!!before.TensorParallel:false;next.TensorSplit=before.Backend===next.Backend?before.TensorSplit||[]:[];
       selectedPreset = preset.id;
+      polyAdaptedModel = '';
       activeTab = 0;
       render(next);
       scheduleSave();

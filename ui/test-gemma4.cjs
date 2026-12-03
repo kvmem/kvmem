@@ -1,4 +1,4 @@
-/* Gemma launch preset and KV inspection; no inference worker is started. */
+/* Unified PolyStrata preset auto-adapts across Gemma 4, Qwen3.5/3.6 and Inkling 2; no worker is started. */
 const assert=require('node:assert/strict');
 module.exports=async({browser,base,info})=>{
  const context=await browser.newContext({viewport:{width:1440,height:1100}});
@@ -10,27 +10,36 @@ module.exports=async({browser,base,info})=>{
   await page.route('**/api/launcher/status',r=>r.fulfill({json:{state:'stopped'}}));
   await page.route('**/api/launcher/inspect-model',r=>{
    const p=r.request().postDataJSON().parameters;inspections.push(p);
-   return r.fulfill({json:{schema_version:1,can_start:p.KvType!=='q8_0',status:p.KvType==='q8_0'?'blocked':'ready'}});
+   const m=String(p.Model||'').toLowerCase();
+   if(m.includes('qwen'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen35moe',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
+   if(m.includes('inkling'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'inkling2_loop',kv_types:['f16','fp8','q8_0']},features:{mtp:'external'}}});
+   return r.fulfill({json:{schema_version:1,can_start:p.KvType!=='q8_0',status:p.KvType==='q8_0'?'blocked':'ready',model:{architecture:'gemma4',kv_types:['f16','int8','int8k']},features:{mtp:'unsupported'}}});
   });
   await page.goto(base+'/monitor/#config');
   await page.locator('[data-param=Backend]').waitFor();
-  await page.locator('[data-preset=polystrata-gemma4]').click();
+  await page.locator('[data-preset=polystrata-default]').click();
   const f=name=>page.locator(`[data-param=${name}]`);
-  assert.equal(await f('KvType').inputValue(),'f16');
+  assert.equal(await f('KvType').inputValue(),'q8_0');
   assert.equal(await f('ThinkingMode').inputValue(),'on');
   assert.equal(await f('SpeculativeMode').inputValue(),'none');
   assert.equal(await f('DraftTokens').inputValue(),'0');
   await f('Model').fill('C:/fixture/gemma.gguf');
   const health=state=>page.waitForFunction(expected=>document.querySelector('[data-model-health]')?.dataset.state===expected,state);
-  await health('ready');assert.equal(inspections.at(-1).KvType,'f16');
-  await f('KvType').selectOption('q8_0');
-  await health('blocked');assert.equal(inspections.at(-1).KvType,'q8_0');
+  await health('ready');assert.equal(await f('KvType').inputValue(),'f16');assert.equal(inspections.at(-1).KvType,'f16');
   await f('KvType').selectOption('int8k');
   await health('ready');assert.equal(inspections.at(-1).KvType,'int8k');
+  await f('Model').fill('C:/fixture/qwen.gguf');
+  await health('ready');
+  await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp');
+  assert.equal(await f('DraftTokens').inputValue(),'2');
+  await f('Model').fill('C:/fixture/inkling.gguf');
+  await health('ready');
+  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none');
+  assert.equal(await f('KvType').inputValue(),'q8_0');assert.equal(await f('DraftTokens').inputValue(),'0');
   await page.locator('#launch-tab-1').click();
   await f('SpeculativeMode').selectOption('mtp');
   assert.equal(await f('DraftModel').isEnabled(),true);
   assert.deepEqual(errors,[]);
-  console.log('PASS: Gemma preset, KV inspection invalidation and external assistant input');
+  console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP across Gemma 4, Qwen and Inkling 2');
  }finally{await context.close();}
 };
