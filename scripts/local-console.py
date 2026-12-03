@@ -1077,8 +1077,9 @@ class Controller:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
                             'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 Inkling 多会话，请更新后端程序',
-                            'en': 'This worker does not support Inkling multi-session. Update the worker.',
+                            'zh': '当前后端程序不支持 Inkling 多会话，可切换为单会话或更新后端程序',
+                            'en': 'This worker does not support Inkling multi-session. Switch to single session or update the worker.',
+                            'fix': 'single_session',
                         })
                     if worker.get('inkling2_dspark') is not True:
                         report['features']['mtp'] = 'unsupported'

@@ -334,6 +334,11 @@
         if(draftPolicy)draftPolicy.value='fixed';
         changed=true;
       }
+      if(result.checks?.some(c=>c.code==='inkling_multi_session_worker')){
+        const conc=root.querySelector('[data-param=Concurrency]'),ret=root.querySelector('[data-param=RetainedSessions]');
+        if(conc&&conc.value!=='1'){conc.value='1';changed=true;}
+        if(ret&&ret.value!=='0'){ret.value='0';changed=true;}
+      }
     }
     if(changed)syncDependencies();
     return changed;
@@ -447,6 +452,17 @@
       const label=fix==='disable_vision'?tr('关闭图像，重新检查','Disable vision and recheck'):fix==='disable_speculative'?tr('关闭推测解码，重新检查','Disable speculation and recheck'):tr('改用模型自带分词器，重新检查','Use model built-in tokenizer and recheck');
       const action=make('button',{type:'button',class:'s-button','data-health-fix':fix},label);
       action.onclick=()=>{const key=fix==='disable_vision'?'Vision':fix==='disable_speculative'?'SpeculativeMode':'Tokenizer',el=root.querySelector(`[data-param=${key}]`);if(!el)return;if(el.type==='checkbox')el.checked=false;else if(fix==='clear_tokenizer'){el.value='';el.dispatchEvent(new Event('input',{bubbles:true}));}else el.value='none';el.dispatchEvent(new Event('change',{bubbles:true}));};box.append(action);
+    }
+    if(fixes.has('single_session')){
+      const action=make('button',{type:'button',class:'s-button','data-health-fix':'single_session'},
+        tr('切换为单会话，重新检查','Switch to single session and recheck'));
+      action.onclick=()=>{
+        const conc=root.querySelector('[data-param=Concurrency]'),ret=root.querySelector('[data-param=RetainedSessions]');
+        if(conc){conc.value='1';conc.dispatchEvent(new Event('change',{bubbles:true}));}
+        if(ret){ret.value='0';ret.dispatchEvent(new Event('change',{bubbles:true}));}
+        scheduleHealth(true);
+      };
+      box.append(action);
     }
     const hostCap=health?.model?.host_kv_capacity;
     if(fixes.has('raise_host_mib')&&Number.isInteger(hostCap?.recommended_host_mib)&&hostCap.recommended_host_mib>0){

@@ -216,8 +216,10 @@ class HealthTests(unittest.TestCase):
                     controller, 'worker_capabilities', return_value={'inkling2_multi_session': supported}):
                 result = controller.inspect_model(data)
             self.assertEqual(result['can_start'], supported, result)
-            self.assertEqual('inkling_multi_session_worker' in {check['code'] for check in result['checks']},
-                             not supported)
+            multi_checks = [c for c in result['checks'] if c['code'] == 'inkling_multi_session_worker']
+            self.assertEqual(bool(multi_checks), not supported)
+            if not supported:
+                self.assertEqual(multi_checks[0].get('fix'), 'single_session')
 
     def test_inkling_q8_requires_a_compatible_worker(self):
         console, controller = self.polystrata_console()
