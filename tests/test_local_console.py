@@ -699,6 +699,65 @@ class ConsoleTests(unittest.TestCase):
             self.controller.browse_model({'backend':'ninfer'},projector=True)
         self.assertFalse(self.controller.picker_lock.locked())
 
+    def test_browse_fs_filters_modes_paths_and_errors(self):
+        root = Path(self.tmp.name).resolve()
+        sub = root / 'sub_dir'
+        sub.mkdir()
+        gguf = root / 'alpha.gguf'
+        gguf.write_bytes(b'gguf-data')
+        rad = root / 'beta.rad'
+        rad.write_bytes(b'rad-data')
+        tpl = root / 'chat.jinja'
+        tpl.write_text('{{ messages }}', encoding='utf-8')
+        other = root / 'readme.bin'
+        other.write_bytes(b'bin')
+
+        res_model = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'model', 'current_path': str(gguf)})
+        self.assertEqual(Path(res_model['path']), root)
+        self.assertTrue(res_model['can_select_folder'])
+        self.assertTrue(res_model['roots'])
+        self.assertEqual([e['name'] for e in res_model['entries']], ['sub_dir', 'alpha.gguf'])
+
+        res_draft = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'draft', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_draft['entries']], ['sub_dir', 'alpha.gguf'])
+
+        res_mmproj = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'mmproj', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_mmproj['entries']], ['sub_dir', 'alpha.gguf'])
+
+        res_rad = self.controller.browse_fs({'backend': 'radiance', 'mode': 'model', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_rad['entries']], ['sub_dir', 'beta.rad'])
+
+        res_tpl = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'template', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_tpl['entries']], ['sub_dir', 'chat.jinja'])
+
+        res_folder = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'folder', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_folder['entries']], ['sub_dir'])
+
+        res_all = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'model', 'path': str(root), 'show_all': True})
+        names = [e['name'] for e in res_all['entries']]
+        self.assertEqual(names[0], 'sub_dir')
+        self.assertEqual(names[1], 'alpha.gguf')
+        self.assertIn('readme.bin', names)
+        alpha_entry = next(e for e in res_all['entries'] if e['name'] == 'alpha.gguf')
+        bin_entry = next(e for e in res_all['entries'] if e['name'] == 'readme.bin')
+        self.assertTrue(alpha_entry['matches'])
+        self.assertFalse(bin_entry['matches'])
+
+        anchor_res = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'folder', 'path': root.anchor})
+        self.assertIsNone(anchor_res['parent'])
+        self.assertFalse(anchor_res['can_select_folder'])
+
+        for bad in (
+            {'backend': 'unknown', 'mode': 'model'},
+            {'backend': 'polystrata', 'mode': 'badmode'},
+            {'backend': 'polystrata', 'mode': 'model', 'show_all': 'yes'},
+            {'backend': 'polystrata', 'mode': 'model', 'path': 'bad\x00path'},
+            {'backend': 'polystrata', 'mode': 'model', 'path': r'\\server\share\dir'},
+            {'backend': 'polystrata', 'mode': 'model', 'path': str(root / 'does_not_exist')},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.controller.browse_fs(bad)
+
     @unittest.skipUnless(os.name == 'nt', 'Windows canonical launcher')
     def test_polystrata_projector_plan_matches_discovery_and_explicit_choice(self):
         import ctypes
@@ -1144,9 +1203,12 @@ class ConsoleTests(unittest.TestCase):
         try:
             code, body = request('/api/launcher/info')
             self.assertEqual(code, 200)
-            token = json.loads(body)['token']
+            info_json = json.loads(body)
+            self.assertEqual(info_json['file_browser_version'], 1)
+            token = info_json['token']
             headers = {'Content-Type': 'application/json', 'X-KVMem-Token': token, 'Origin': origin}
             self.assertEqual(request('/api/launcher/save', headers, self.config)[0], 200)
+            self.assertEqual(request('/api/launcher/browse-fs', headers, {'backend': 'polystrata', 'mode': 'model', 'path': str(Path(self.tmp.name))})[0], 200)
             for bad in [dict(headers, Origin='https://attacker.invalid'), dict(headers, Host='attacker.invalid'),
                         dict(headers, **{'X-KVMem-Token': 'wrong'}),
                         dict(headers, **{'Sec-Fetch-Site': 'cross-site'})]:

@@ -1030,6 +1030,239 @@
     const row=make('div',{class:'l-input-actions'});input.replaceWith(row);row.append(input);return row;
   }
 
+  function formatFsBytes(bytes){
+    if(!Number.isFinite(bytes)||bytes<0)return '';
+    const [label,div]=bytes>=1024**3?['GiB',1024**3]:bytes>=1024**2?['MiB',1024**2]:bytes>=1024?['KiB',1024]:['B',1];
+    return `${(bytes/div).toLocaleString(window.monitorI18n.language,{maximumFractionDigits:div===1?0:2})} ${label}`;
+  }
+
+  function openFileBrowser({mode,backend,currentPath,titleZh,titleEn,onSelect}){
+    return new Promise(resolve=>{
+      root.querySelectorAll('[data-fs-dialog]').forEach(el=>{try{el.close();}catch{}el.remove();});
+      const el=make('dialog',{class:'l-model-dialog l-fs-dialog','data-fs-dialog':'','aria-labelledby':'kvmem-fs-title'});
+      const head=make('div',{class:'l-heading'});
+      const closeBtn=make('button',{type:'button',class:'s-button'},tr('关闭','Close'));
+      head.append(make('h2',{id:'kvmem-fs-title',class:'s-title'},tr(titleZh,titleEn)),closeBtn);
+
+      const rootsRow=make('div',{class:'l-fs-roots','data-fs-roots':''});
+      const pathRow=make('form',{class:'l-fs-pathbar'});
+      const upBtn=make('button',{type:'button',class:'s-button','data-fs-up':''},tr('上级','Up'));
+      const pathInput=make('input',{type:'text','data-fs-path':'','aria-label':tr('当前目录','Current folder'),
+        placeholder:tr('输入目录路径后回车前往','Enter a folder path and press Enter')});
+      const goBtn=make('button',{type:'submit',class:'s-button'},tr('前往','Go'));
+      pathRow.append(upBtn,pathInput,goBtn);
+
+      const toolbar=make('div',{class:'l-fs-toolbar'});
+      const filterInput=make('input',{type:'search','data-fs-filter':'','aria-label':tr('筛选当前目录','Filter current folder'),
+        placeholder:tr('按名称筛选当前目录…','Filter current folder…')});
+      toolbar.append(filterInput);
+      let showAll=false;
+      let showAllBox=null;
+      if(mode!=='folder'){
+        const showAllLabel=make('label',{class:'l-fs-toggle'});
+        showAllBox=make('input',{type:'checkbox','data-fs-show-all':''});
+        showAllLabel.append(showAllBox,make('span',{},tr('显示全部文件','Show all files')));
+        toolbar.append(showAllLabel);
+      }
+
+      const statusLine=make('p',{class:'l-muted l-fs-status','data-fs-status':''});
+      const listBox=make('div',{class:'l-fs-list','data-fs-list':''});
+
+      const footer=make('div',{class:'l-fs-footer'});
+      const selectedHint=make('p',{class:'l-muted l-fs-selected','data-fs-selected':''});
+      const footerActions=make('div',{class:'l-actions'});
+      const cancelBtn=make('button',{type:'button',class:'s-button'},tr('取消','Cancel'));
+      const confirmBtn=make('button',{type:'button',class:'s-button l-primary','data-fs-confirm':''},
+        mode==='folder'?tr('选择当前文件夹','Select this folder'):tr('选择此文件','Select file'));
+      confirmBtn.disabled=true;
+      footerActions.append(cancelBtn,confirmBtn);
+      footer.append(selectedHint,footerActions);
+
+      el.append(head,rootsRow,pathRow,toolbar,statusLine,listBox,footer);
+      root.append(el);
+
+      let latest=null, selectedPath='', seq=0, activeCtrl=null, settled=false;
+      const rememberKey=`kvmem-fs-last-${mode}`;
+      function rememberDir(dir){try{localStorage.setItem(rememberKey,dir);}catch{}}
+      function lastDir(){try{return localStorage.getItem(rememberKey)||'';}catch{return '';}}
+
+      function finish(result){
+        if(settled)return;
+        settled=true;
+        activeCtrl?.abort();
+        try{if(el.open)el.close();}catch{}
+        el.remove();
+        resolve(result||null);
+      }
+
+      function setStatus(text,isError=false){
+        statusLine.textContent=text||'';
+        statusLine.classList.toggle('l-error',isError);
+        statusLine.classList.toggle('l-muted',!isError);
+        statusLine.setAttribute('role',isError?'alert':'status');
+      }
+
+      function updateFooter(){
+        if(mode==='folder'){
+          const canSelect=!!latest?.can_select_folder;
+          confirmBtn.disabled=!canSelect;
+          selectedHint.textContent=latest
+            ?(canSelect
+              ?tr('将选用文件夹：','Folder: ')+latest.path
+              :tr('盘符根目录不可作为模型目录，请进入具体子文件夹。','Drive roots cannot be used; open a subfolder.'))
+            :'';
+        }else{
+          confirmBtn.disabled=!selectedPath;
+          selectedHint.textContent=selectedPath
+            ?tr('已选中：','Selected: ')+selectedPath
+            :tr('单击文件选中，双击可直接确认。','Click a file to select, or double-click to confirm.');
+        }
+      }
+
+      function renderQuickPills(data){
+        rootsRow.replaceChildren();
+        const curLower=(data.path||'').toLowerCase();
+        const items=[...(data.roots||[]).map(r=>({...r,kind:'root'})),...(data.shortcuts||[])];
+        const seen=new Set();
+        for(const item of items){
+          const key=(item.path||'').toLowerCase();
+          if(!key||seen.has(key))continue;
+          seen.add(key);
+          const pill=make('button',{type:'button',class:'s-button l-fs-pill'+(key===curLower?' is-active':''),title:item.path},item.label||item.path);
+          pill.onclick=()=>loadDir(item.path);
+          rootsRow.append(pill);
+        }
+      }
+
+      function renderEntries(){
+        if(!latest)return;
+        const query=filterInput.value.trim().toLocaleLowerCase();
+        const entries=(latest.entries||[]).filter(item=>!query||item.name.toLocaleLowerCase().includes(query));
+        listBox.replaceChildren();
+        if(!entries.length){
+          listBox.append(make('p',{class:'l-scan-empty'},query
+            ?tr('当前目录中没有匹配筛选条件的项目。','No entries in this folder match your filter.')
+            :(mode==='folder'
+              ?tr('此目录下没有子文件夹；可直接点击右下角“选择当前文件夹”。','No subfolders here; you can click Select this folder below.')
+              :tr('当前目录中没有匹配格式的文件；可进入子文件夹，或勾选“显示全部文件”。','No matching files in this folder; open a subfolder or enable Show all files.'))));
+          updateFooter();
+          return;
+        }
+        for(const item of entries){
+          const isDir=item.kind==='dir';
+          const isSel=!isDir&&selectedPath===item.path;
+          const rowBtn=make('button',{
+            type:'button',
+            class:'l-fs-row'+(isDir?' is-dir':' is-file')+(isSel?' is-selected':'')+(item.matches===false?' is-muted':''),
+            'data-fs-entry-kind':item.kind,
+            'data-fs-entry-path':item.path,
+            'aria-selected':isSel?'true':'false',
+          });
+          rowBtn.append(
+            make('span',{class:'l-fs-badge'},isDir?tr('目录','DIR'):tr('文件','FILE')),
+            make('span',{class:'l-fs-name'},item.name),
+            make('span',{class:'l-fs-size'},isDir?'›':formatFsBytes(item.bytes))
+          );
+          if(isDir){
+            rowBtn.onclick=()=>loadDir(item.path);
+          }else{
+            rowBtn.onclick=()=>{
+              selectedPath=item.path;
+              listBox.querySelectorAll('.l-fs-row.is-file').forEach(btn=>{
+                const active=btn===rowBtn;
+                btn.classList.toggle('is-selected',active);
+                btn.setAttribute('aria-selected',active?'true':'false');
+              });
+              updateFooter();
+            };
+            rowBtn.ondblclick=()=>{
+              selectedPath=item.path;
+              confirmSelection();
+            };
+          }
+          listBox.append(rowBtn);
+        }
+        updateFooter();
+      }
+
+      async function loadDir(requestedPath=''){
+        const mySeq=++seq;
+        activeCtrl?.abort();
+        activeCtrl=new AbortController();
+        setStatus(tr('正在读取目录…','Loading folder…'));
+        upBtn.disabled=true;
+        try{
+          const payload={backend,mode,path:requestedPath,current_path:currentPath||lastDir(),show_all:showAll};
+          const response=await fetch('/api/launcher/browse-fs',{
+            method:'POST',
+            headers:{'Content-Type':'application/json','X-KVMem-Token':info.token},
+            body:JSON.stringify(payload),
+            signal:AbortSignal.any([activeCtrl.signal,AbortSignal.timeout(15000)]),
+          });
+          const data=await response.json();
+          if(!response.ok)throw Error(data.error||'HTTP '+response.status);
+          if(mySeq!==seq||!el.isConnected)return;
+          latest=data;
+          selectedPath='';
+          pathInput.value=data.path||'';
+          upBtn.disabled=!data.parent;
+          renderQuickPills(data);
+          const countText=tr(`共 ${data.entries.length} 项`,`${data.entries.length} items`);
+          const extText=data.extensions?.length?` · ${data.extensions.join(' / ')}`:'';
+          const truncText=data.truncated?tr('（目录项过多，仅显示前 1500 项）',' (showing first 1500 items)'):'';
+          setStatus(countText+extText+truncText,false);
+          renderEntries();
+        }catch(err){
+          if(err?.name==='AbortError'&&mySeq!==seq)return;
+          if(mySeq!==seq||!el.isConnected)return;
+          upBtn.disabled=!latest?.parent;
+          setStatus(err?.message||String(err),true);
+          updateFooter();
+        }
+      }
+
+      async function confirmSelection(){
+        const chosen=mode==='folder'?(latest?.can_select_folder?latest.path:''):selectedPath;
+        if(!chosen)return;
+        if(mode==='folder')rememberDir(chosen);
+        else if(latest?.path)rememberDir(latest.path);
+        finish(chosen);
+        if(onSelect)await onSelect(chosen);
+      }
+
+      closeBtn.onclick=()=>finish(null);
+      cancelBtn.onclick=()=>finish(null);
+      el.addEventListener('cancel',e=>{e.preventDefault();finish(null);});
+      upBtn.onclick=()=>{if(latest?.parent)loadDir(latest.parent);};
+      pathRow.onsubmit=e=>{e.preventDefault();const v=pathInput.value.trim();if(v)loadDir(v);};
+      filterInput.oninput=()=>renderEntries();
+      if(showAllBox){
+        showAllBox.onchange=()=>{showAll=showAllBox.checked;loadDir(latest?.path||'');};
+      }
+      confirmBtn.onclick=()=>confirmSelection();
+
+      el.showModal();
+      loadDir('');
+    });
+  }
+
+  function hasFileBrowser(){
+    return Number(info.file_browser_version||0)>=1;
+  }
+
+  function hasPickerButton(){
+    return hasFileBrowser()||info.native_picker!==false;
+  }
+
+  async function pickLocalPath({mode,backend,currentPath,legacyEndpoint,legacyBackend,titleZh,titleEn,onSelect}){
+    if(hasFileBrowser()){
+      return openFileBrowser({mode,backend,currentPath,titleZh,titleEn,onSelect});
+    }
+    const result=await api(legacyEndpoint,{backend:legacyBackend||backend,current_path:currentPath||''},315000);
+    if(result.path&&onSelect)await onSelect(result.path);
+    return result.path||null;
+  }
+
   function credentialField(parent,p){
     const input=field(parent,{ApiKey:launchKeys[p.Backend]||''},'ApiKey','API 访问密钥（可选）','API access key (optional)','password',null,['仅在当前页面保留，不写入草稿或模板；刷新后如需重启服务，请重新填写。监控自动连接当前服务；外部聊天客户端需填写此密钥。','Kept only on this page, excluded from drafts and templates. Re-enter after refreshing to restart. Monitoring connects automatically; external chat clients need this key.']);
     input.closest('label').classList.add('l-wide');input.dataset.secret='true';input.autocomplete='off';input.spellcheck=false;input.maxLength=512;input.pattern='[A-Za-z0-9._~+\\x2f\\x2d]+=*';
@@ -1045,9 +1278,28 @@
     const input=field(grid,p,'ChatTemplateFile','模板文件（可选）','Template file (optional)','text',null,['可选择 Jinja 文件覆盖内置聊天模板。','Select a Jinja file to override the built-in chat template.']);input.closest('label').classList.add('l-wide');
     input.placeholder=tr('使用内置聊天模板','Use built-in chat template');
     const row=inputActions(input),browse=make('button',{type:'button',class:'s-button','data-browse-template':''},tr('选择…','Choose…')),reset=make('button',{type:'button',class:'s-button','data-reset-template':''},tr('使用内置模板','Use built-in template'));
-    browse.onclick=async()=>{if(pickingModel)return;pickingModel=true;browse.disabled=true;try{const result=await api('browse-template',{backend:p.Backend,current_path:input.value||p.Model||''},315000);if(result.path&&input.isConnected){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));}}catch(error){showError(error);}finally{pickingModel=false;browse.disabled=false;}};
+    browse.onclick=async()=>{
+      if(pickingModel||busy||configurationLocked())return;
+      pickingModel=true;browse.disabled=true;
+      const original=input.value;
+      try{
+        await pickLocalPath({
+          mode:'template',backend:p.Backend,currentPath:original||p.Model||'',
+          legacyEndpoint:'browse-template',
+          titleZh:'选择聊天模板文件',titleEn:'Select chat template file',
+          onSelect:chosen=>{
+            if(!configurationLocked()&&input.isConnected&&input.value===original){
+              input.value=chosen;input.title=chosen;
+              input.dispatchEvent(new Event('input',{bubbles:true}));
+              input.dispatchEvent(new Event('change',{bubbles:true}));
+            }else message(tr('选择期间配置已改变，保留当前路径。','Configuration changed while choosing; the current path was kept.'));
+          },
+        });
+      }catch(error){showError(error);}
+      finally{pickingModel=false;browse.disabled=configurationLocked();}
+    };
     reset.onclick=()=>{input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));};row.append(browse,reset);
-    if(info.native_picker===false)browse.hidden=true;
+    if(!hasPickerButton())browse.hidden=true;
   }
 
   function modelPicker(parent, p) {
@@ -1061,7 +1313,7 @@
     input.addEventListener('input',()=>{input.title=input.value;});
     const browse = make('button', {type:'button', class:'s-button', 'data-browse-model':''}, tr('选择模型…','Choose model…'));
     browse.disabled = pickingModel;
-    if(info.native_picker===false){browse.hidden=true;input.placeholder=tr('输入此 Linux 主机上的模型完整路径','Enter the full model path on this Linux host');}
+    if(!hasPickerButton()){browse.hidden=true;input.placeholder=tr('输入此 Linux 主机上的模型完整路径','Enter the full model path on this Linux host');}
     row.append(input, browse);box.append(label, row);
     const recent = make('select', {'aria-label':tr('最近选择的模型','Recently selected models'),'data-recent-model':''});
     function refreshRecent() {
@@ -1088,7 +1340,7 @@
     const submit=make('button',{type:'button',class:'s-button l-primary','data-scan-submit':''},tr('扫描此目录并记住','Scan and remember folder'));
     const rescan=make('button',{type:'button',class:'s-button','data-scan-all':'','aria-describedby':'model-scan-locations-help'},tr('扫描常用位置','Scan known locations'));
     folderActions.append(other,submit,rescan);
-    if(info.native_picker===false){other.hidden=true;directory.placeholder=tr('输入此 Linux 主机上的文件夹路径','Enter a folder path on this Linux host');}
+    if(!hasPickerButton()){other.hidden=true;directory.placeholder=tr('输入此 Linux 主机上的文件夹路径','Enter a folder path on this Linux host');}
     const locationHelp=make('p',{id:'model-scan-locations-help',class:'l-muted l-scan-help'},tr('常用位置：已记住的模型目录、当前模型所在文件夹、程序所在文件夹，以及附近名为 models 或 model 的文件夹。不会扫描整个硬盘；其他位置请在上方选择或粘贴目录。本次具体位置见“扫描范围”。','Known locations include remembered model folders, the current model’s folder, the program folders, and nearby folders named models or model. This does not scan entire drives. For other locations, choose or paste a folder above. Expand Search locations to see the actual folders searched.'));
     const savedRow=make('div',{class:'l-scan-saved-row'});
     const saved=make('select',{'data-scan-saved':'','aria-label':tr('已记住的模型目录','Remembered model folders')});
@@ -1176,10 +1428,15 @@
       if(pickingModel||scanning)return;
       pickingModel=true;other.disabled=true;
       try {
-        folderMessage(tr('请在系统窗口中选择模型文件夹；也可取消后直接粘贴路径。','Choose the model folder in the system dialog, or cancel and paste its path.'),false);
-        const result=await api('browse-model-folder',{backend:p.Backend,current_path:directory.value||input.value},315000);
+        if(!hasFileBrowser())folderMessage(tr('请在系统窗口中选择模型文件夹；也可取消后直接粘贴路径。','Choose the model folder in the system dialog, or cancel and paste its path.'),false);
+        const chosen=await pickLocalPath({
+          mode:'folder',backend:p.Backend,currentPath:directory.value||input.value,
+          legacyEndpoint:'browse-model-folder',
+          titleZh:'选择模型文件夹',titleEn:'Select model folder',
+        });
         if(!dialog.open||!input.isConnected)return;
-        if(result.path){directory.value=result.path;filter.value='';await runScan(result.path);}else folderMessage(tr('已取消选择，当前扫描结果保持不变。','Folder selection cancelled; current results are unchanged.'),false);
+        if(chosen){directory.value=chosen;filter.value='';await runScan(chosen);}
+        else folderMessage(tr('已取消选择，当前扫描结果保持不变。','Folder selection cancelled; current results are unchanged.'),false);
       }catch(error){if(dialog.open)folderMessage(error.message);}
       finally{pickingModel=false;other.disabled=false;}
     };
@@ -1187,18 +1444,26 @@
       if(pickingModel || busy || configurationLocked()) return;
       pickingModel = true; browse.disabled = true;
       const original = input.value;
-      browse.textContent = tr('等待选择…','Waiting…');
-      message(tr('请在系统文件选择窗口中选择模型。','Choose a model in the system file picker.'));
+      if(!hasFileBrowser()){
+        browse.textContent = tr('等待选择…','Waiting…');
+        message(tr('请在系统文件选择窗口中选择模型。','Choose a model in the system file picker.'));
+      }
       try {
-        const response = await fetch('/api/launcher/browse-model',{method:'POST',headers:{'Content-Type':'application/json','X-KVMem-Token':info.token},
-          body:JSON.stringify({backend:p.Backend,current_path:original}),signal:AbortSignal.timeout(315000)});
-        const result = await response.json();
-        if(!response.ok) throw Error(result.error || 'HTTP '+response.status);
-        if(result.path) {
-          rememberModel(p.Backend,result.path);
-          if(!configurationLocked() && input.isConnected && input.value === original){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));refreshRecent();message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));}
-          else message(tr('已加入该引擎的最近选择列表。','Added to the recent models for that backend.'));
-        } else message(tr('已取消，原模型保持不变。','Cancelled; the original model is unchanged.'));
+        const chosen=await pickLocalPath({
+          mode:'model',backend:p.Backend,currentPath:original,
+          legacyEndpoint:'browse-model',
+          titleZh:'选择模型文件',titleEn:'Select model file',
+          onSelect:path=>{
+            rememberModel(p.Backend,path);
+            if(!configurationLocked() && input.isConnected && input.value === original){
+              input.value=path;input.title=path;
+              input.dispatchEvent(new Event('input',{bubbles:true}));
+              refreshRecent();
+              message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));
+            }else message(tr('已加入该引擎的最近选择列表。','Added to the recent models for that backend.'));
+          },
+        });
+        if(!chosen)message(tr('已取消，原模型保持不变。','Cancelled; the original model is unchanged.'));
       } catch(error) {message(error.message,true);}
       finally {
         pickingModel=false;
@@ -1754,7 +2019,29 @@
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
     const draftModel=field(panels[1],p,'DraftModel','草稿模型 GGUF','Draft model GGUF','text',null,
       ['Inkling 2 Mini dSpark、Gemma 4 MTP 和 llama.cpp DFlash2 需要配套草稿 GGUF。Qwen MTP 和 NInfer 使用内置草稿。','Inkling 2 Mini dSpark, Gemma 4 MTP and llama.cpp DFlash2 require matching draft GGUFs. Qwen MTP and NInfer use embedded drafts.'],n||rad);
-    if(!n&&!rad&&info.native_picker!==false){const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary'},tr('选择文件','Choose file'));row.append(choose);choose.onclick=async()=>{try{const result=await api('browse-model',{backend:'llamacpp',current_path:draftModel.value});if(result.path){draftModel.value=result.path;draftModel.dispatchEvent(new Event('change',{bubbles:true}));}}catch(e){message(e.message,true);}};}
+    if(!n&&!rad&&hasPickerButton()){
+      const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-draft':''},tr('选择文件','Choose file'));row.append(choose);
+      choose.onclick=async()=>{
+        if(pickingModel||busy||configurationLocked())return;
+        const original=draftModel.value,modelInput=root.querySelector('[data-param=Model]'),originalModel=modelInput?.value||'';
+        pickingModel=true;choose.disabled=true;
+        try{
+          await pickLocalPath({
+            mode:'draft',backend:b,currentPath:original||originalModel,
+            legacyEndpoint:'browse-model',legacyBackend:'llamacpp',
+            titleZh:'选择草稿模型 GGUF',titleEn:'Select draft model GGUF',
+            onSelect:chosen=>{
+              if(draftModel.isConnected&&!configurationLocked()&&draftModel.value===original&&(modelInput?.value||'')===originalModel){
+                draftModel.value=chosen;draftModel.title=chosen;
+                draftModel.dispatchEvent(new Event('input',{bubbles:true}));
+                draftModel.dispatchEvent(new Event('change',{bubbles:true}));
+              }else message(tr('选择期间配置已改变，保留当前路径。','Configuration changed while choosing; the current path was kept.'));
+            },
+          });
+        }catch(e){message(e.message,true);}
+        finally{pickingModel=false;choose.disabled=configurationLocked();}
+      };
+    }
     if(n)field(panels[1],p,'FastPrefill','启用快速预填充','Enable fast prefill','checkbox',null,['支持 int8、rk8v4、rk4v4、rk4v4-e8、rk2v4-e8；还需模型支持。与 MTP、普通预填充块大小分别设置。','Supports int8, rk8v4, rk4v4, rk4v4-e8 and rk2v4-e8; model support is also required. Independent of MTP and the standard prefill chunk size.'],!n);
     const thinkingOptions=[['on',tr('开启','On')],['off',tr('关闭','Off')]];
     if(p.ThinkingMode==='default')thinkingOptions.unshift(['default',tr('请选择开启或关闭','Choose On or Off')]);
@@ -1797,19 +2084,27 @@
       const grid=make('div',{class:'l-fields l-vision-assets'});assets.append(grid);panels[4].append(assets);
       for(const [key,zh,en] of [...(poly?[['VisionWorker','图像编码程序','Vision encoder executable']]:[]),['Mmproj','图像投影 GGUF','Vision projection GGUF']]){
         const input=field(grid,p,key,zh,en,'text',null,key==='Mmproj'?['选择与主模型配套的 GGUF，文件名不限。留空时优先查找同名配套文件，否则使用同目录唯一的 mmproj GGUF；多个候选时请手动选择。','Choose a GGUF matching the model; any filename is accepted. If empty, prefer a model-named projector, then the only adjacent mmproj GGUF. Select explicitly when ambiguous.']:['留空时自动检测同目录视觉程序：CUDA 使用 strata-vision.exe；AMD HIP 的 GPU 模式优先使用 strata-vision-hip.exe 并以 strata-vision.exe 作为 CPU 回退，CPU 模式优先使用 strata-vision.exe。','Leave empty to auto-detect beside the worker: CUDA uses strata-vision.exe; AMD HIP GPU mode prefers strata-vision-hip.exe with strata-vision.exe CPU fallback, and CPU mode prefers strata-vision.exe.']);input.placeholder=tr('自动检测','Auto-detect');input.closest('label').classList.remove('l-row');input.title=input.value;
-        if(key==='Mmproj'&&info.native_picker!==false&&!info.script_export_version){
+        if(key==='Mmproj'&&hasPickerButton()&&!info.script_export_version){
           const row=inputActions(input),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-mmproj':''},tr('选择文件','Choose file'));row.append(choose);
           choose.onclick=async()=>{
-            const original=input.value,modelInput=root.querySelector('[data-param=Model]'),originalModel=modelInput.value;
-            choose.disabled=true;
+            if(pickingModel||busy||configurationLocked())return;
+            const original=input.value,modelInput=root.querySelector('[data-param=Model]'),originalModel=modelInput?.value||'';
+            pickingModel=true;choose.disabled=true;
             try{
-              const result=await api('browse-mmproj',{backend:b,current_path:original||originalModel},315000);
-              if(result.path){
-                if(input.isConnected&&!configurationLocked()&&input.value===original&&modelInput.value===originalModel){
-                  input.value=result.path;input.title=result.path;input.dispatchEvent(new Event('change',{bubbles:true}));
-                }else message(tr('选择期间配置已改变，保留当前路径。','Configuration changed while choosing; the current path was kept.'));
-              }
-            }catch(e){message(e.message,true);}finally{choose.disabled=configurationLocked();}
+              await pickLocalPath({
+                mode:'mmproj',backend:b,currentPath:original||originalModel,
+                legacyEndpoint:'browse-mmproj',
+                titleZh:'选择图像投影 GGUF',titleEn:'Select vision projection GGUF',
+                onSelect:chosen=>{
+                  if(input.isConnected&&!configurationLocked()&&input.value===original&&(modelInput?.value||'')===originalModel){
+                    input.value=chosen;input.title=chosen;
+                    input.dispatchEvent(new Event('input',{bubbles:true}));
+                    input.dispatchEvent(new Event('change',{bubbles:true}));
+                  }else message(tr('选择期间配置已改变，保留当前路径。','Configuration changed while choosing; the current path was kept.'));
+                },
+              });
+            }catch(e){message(e.message,true);}
+            finally{pickingModel=false;choose.disabled=configurationLocked();}
           };
         }
       }
