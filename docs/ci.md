@@ -17,13 +17,14 @@ branch-protection check names (`host-and-server-units-linux`,
     `ubuntu-24.04` and `windows-latest` on PRs (plus `ubuntu-22.04` on
     `master`, manual dispatch, and daily scheduled runs), plus
     `scripts/windows/test-launcher.ps1` on Windows.
+  - `console-browser-linux`: runs the single Linux Playwright sweep (`npm test`
+    with concurrent test execution) in parallel with `console-python` and
+    `ui-linux`.
   - `console-browser-windows`: runs the Windows-specific launcher browser suite
     (`ui/test-launcher.cjs`) and pure-Node unit tests in parallel with
     `console-python`.
-  - `ui-linux (lightweight)`: runs the single Linux Playwright sweep (`npm test`
-    with concurrent test execution) whenever console or UI files change, and
-    runs the SvelteKit lightweight build + `npm run test:chat` only when UI or
-    `llamacpp` frontend sources change.
+  - `ui-linux (lightweight)`: runs the SvelteKit lightweight build and
+    `npm run test:chat` only when UI or `llamacpp` frontend sources change.
   - `ui-linux (full)`: builds the upstream full UI only when UI or `llamacpp`
     frontend sources change; otherwise fast-passes.
 - **Per-backend isolation**:

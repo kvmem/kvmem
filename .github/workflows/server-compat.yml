@@ -125,6 +125,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+      - name: Use a canonical Windows test directory
+        shell: pwsh
+        run: |
+          $testTemp = Join-Path $env:RUNNER_TEMP 'kvmem-console-browser-tests'
+          New-Item -ItemType Directory -Path $testTemp -Force | Out-Null
+          "TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -362,10 +369,7 @@ jobs:
           "TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Test host Python scripts
-        run: |
-          python .github/scripts/run_python_tests.py --jobs 2 \
-            scripts/test_build_rocm.py \
-            tests/test_prepare_backends.py
+        run: python .github/scripts/run_python_tests.py --jobs 2 scripts/test_build_rocm.py tests/test_prepare_backends.py
       - name: Prepare pinned llama.cpp integration
         if: needs.changes.outputs.run_host_server_tests == 'true'
         run: |
@@ -763,12 +767,57 @@ jobs:
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           python tests/test_ninfer_dflash_conditioning.py --build "$env:RUNNER_TEMP/ninfer-dflash-policy"
 
+  console-browser-linux:
+    needs: changes
+    if: needs.changes.outputs.run_console == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+      - run: python -m pip install -r scripts/requirements-console.txt
+      - name: Prepare reliable Ubuntu package downloads
+        shell: bash
+        run: *prepare-ubuntu-apt
+      - name: Restore Playwright Chromium cache
+        id: pw_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
+      - name: Install console browser tests
+        working-directory: ui
+        run: |
+          npm ci
+          if [ "${{ steps.pw_cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - name: Test console and monitor in Chromium (Linux)
+        working-directory: ui
+        run: npm test
+      - name: Save Playwright Chromium cache on master
+        if: github.ref == 'refs/heads/master' && steps.pw_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
+
   # Keep required status name on master; enforce exact alignment with change domains.
   host-and-server-units-linux:
     if: ${{ always() }}
     needs:
       - changes
       - console-python
+      - console-browser-linux
       - console-browser-windows
       - polystrata-python
       - host-linux
@@ -793,6 +842,7 @@ jobs:
           RUN_RADIANCE: ${{ needs.changes.outputs.run_radiance }}
           RUN_NINFER: ${{ needs.changes.outputs.run_ninfer }}
           CONSOLE_PY_RESULT: ${{ needs.console-python.result }}
+          CONSOLE_LINUX_BROWSER_RESULT: ${{ needs.console-browser-linux.result }}
           CONSOLE_WIN_BROWSER_RESULT: ${{ needs.console-browser-windows.result }}
           POLYSTRATA_PY_RESULT: ${{ needs.polystrata-python.result }}
           HOST_LINUX_RESULT: ${{ needs.host-linux.result }}
@@ -826,6 +876,7 @@ jobs:
           fi
           test "$RUN_CI" = true
           check_job "$RUN_CONSOLE" "$CONSOLE_PY_RESULT" console-python
+          check_job "$RUN_CONSOLE" "$CONSOLE_LINUX_BROWSER_RESULT" console-browser-linux
           check_job "$RUN_CONSOLE" "$CONSOLE_WIN_BROWSER_RESULT" console-browser-windows
           check_job "$RUN_POLYSTRATA_PY" "$POLYSTRATA_PY_RESULT" polystrata-python
           check_job "$RUN_HOST_CORE" "$HOST_LINUX_RESULT" host-linux
@@ -852,21 +903,13 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
         run: test "$CHANGES_RESULT" = success
       - name: Checkout repository
-        if: needs.changes.outputs.run_ui_build == 'true' || (matrix.mode == 'lightweight' && needs.changes.outputs.run_console == 'true')
+        if: needs.changes.outputs.run_ui_build == 'true'
         uses: actions/checkout@v4
       - name: Set up Node.js
-        if: needs.changes.outputs.run_ui_build == 'true' || (matrix.mode == 'lightweight' && needs.changes.outputs.run_console == 'true')
+        if: needs.changes.outputs.run_ui_build == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Set up Python for Linux browser tests
-        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-      - name: Install Python console dependencies for Linux browser tests
-        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
-        run: python -m pip install -r scripts/requirements-console.txt
       - name: Compute UI npm cache key
         if: needs.changes.outputs.run_ui_build == 'true'
         id: ui_cache_key
@@ -884,18 +927,18 @@ jobs:
         if: needs.changes.outputs.run_ui_build == 'true'
         run: python3 tests/test_webui_builder.py
       - name: Prepare reliable Ubuntu package downloads
-        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
+        if: needs.changes.outputs.run_ui_build == 'true' && matrix.mode == 'lightweight'
         shell: bash
         run: *prepare-ubuntu-apt
       - name: Restore Playwright Chromium cache
-        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
+        if: needs.changes.outputs.run_ui_build == 'true' && matrix.mode == 'lightweight'
         id: pw_cache
         uses: actions/cache/restore@v5
         with:
           path: ~/.cache/ms-playwright
           key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
-      - name: Install console browser tests
-        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
+      - name: Install chat browser dependencies
+        if: needs.changes.outputs.run_ui_build == 'true' && matrix.mode == 'lightweight'
         working-directory: ui
         run: |
           npm ci
@@ -904,10 +947,6 @@ jobs:
           else
             npx playwright install --with-deps chromium
           fi
-      - name: Test console and monitor in Chromium (Linux)
-        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
-        working-directory: ui
-        run: npm test
       - name: Build UI
         if: needs.changes.outputs.run_ui_build == 'true'
         env:
@@ -922,12 +961,6 @@ jobs:
         if: needs.changes.outputs.run_ui_build == 'true' && matrix.mode == 'lightweight'
         working-directory: ui
         run: npm run test:chat
-      - name: Save Playwright Chromium cache on master
-        if: github.ref == 'refs/heads/master' && matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true') && steps.pw_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
       - name: Save npm cache on master
         if: github.ref == 'refs/heads/master' && matrix.mode == 'lightweight' && needs.changes.outputs.run_ui_build == 'true' && steps.npm_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
@@ -935,5 +968,5 @@ jobs:
           path: ~/.npm
           key: ui-npm-v1-${{ steps.ui_cache_key.outputs.key }}
       - name: Fast-pass result when UI checks are not affected
-        if: needs.changes.outputs.run_ui_build == 'false' && (matrix.mode == 'full' || needs.changes.outputs.run_console == 'false')
-        run: echo 'No UI or console changes; skipped UI build/tests while preserving required status.'
+        if: needs.changes.outputs.run_ui_build == 'false'
+        run: echo 'No UI build changes; skipped UI build while preserving required status.'

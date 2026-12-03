@@ -137,8 +137,9 @@ LLAMACPP_CUDA_TESTS = {
 
 WORKFLOW_JOB_DOMAINS = {
     'console-python': ('run_console',),
+    'console-browser-linux': ('run_console',),
     'console-browser-windows': ('run_console',),
-    'ui-linux': ('run_console', 'run_ui_build'),
+    'ui-linux': ('run_ui_build',),
     'host-linux': ('run_host_core', 'run_host_server_tests'),
     'host-windows': ('run_host_core', 'run_host_server_tests'),
     'cuda-build-linux': ('run_llamacpp_cuda',),
