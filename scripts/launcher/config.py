@@ -77,7 +77,7 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'Reserve': 2048,
                 'MaxTokens': 0,
                 'ThinkingBudget': 0,
-                'ReasoningEffort': 'xhigh',
+                'ReasoningEffort': 'medium',
                 'PreserveThinking': True,
                 'HostMiB': 12288,
                 'Concurrency': 1,
@@ -283,7 +283,7 @@ def normalize(data, backends, *, path_root=None):
         if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8'}:
             raise ValueError('PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0')
         if ',' in p.get('Gpu',''): raise ValueError('PolyStrata currently supports one GPU')
-        if p.get('ReasoningEffort') not in (None,'none','low','medium','high','xhigh'): raise ValueError('PolyStrata reasoning effort must be none, low, medium or high')
+        if p.get('ReasoningEffort') not in (None,'none','minimal','low','medium','high','xhigh','max'): raise ValueError('PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max')
     gpu = p.get('Gpu', '')
     if gpu and not all(re.fullmatch(r'GPU-[0-9a-fA-F-]{8,64}', x) for x in gpu.split(',')):
         raise ValueError('Select GPUs by UUID, separated by commas')

@@ -96,7 +96,7 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--thinking-mode", choices=("default", "on", "off"), default="default")
     parser.add_argument("--thinking-budget", type=int)
-    parser.add_argument("--reasoning-effort", choices=("none", "low", "medium", "high"))
+    parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--vram-reserve-mib", type=int, default=256)
     def keep_tokens_arg(raw):
@@ -387,6 +387,15 @@ def main():
     effort = args.reasoning_effort
     if args.thinking_mode == "off": effort = "none"
     elif args.thinking_mode == "on" and effort is None: effort = "medium"
+    if effort in ("xhigh", "minimal", "max"):
+        arch = ""
+        try:
+            from model_health import Inspection
+            arch = str(Inspection({"Backend": "polystrata"}, args.model.parent).gguf(args.model)["metadata"].get("general.architecture", "")).lower()
+        except Exception:
+            arch = ""
+        if arch not in ("inkling2_loop", "inkling2"):
+            effort = "high" if effort in ("xhigh", "max") else "low"
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
     config["preserve_thinking"] = args.preserve_thinking

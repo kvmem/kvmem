@@ -6,7 +6,7 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, polyAdaptedModel='';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='';
   let workerContract=null, workerKey='', workerTimer=null, workerAbort=null, workerSequence=0, workerError='';
   // A running process owns the displayed configuration; browser drafts cannot replace it.
   let configLocked=false, configUncertain=false, runningParameters=null, pendingParameters=null, runningView='';
@@ -117,11 +117,11 @@
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
-    {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+    {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
       note:['Qwen / Gemma 4 / Inkling 2 通用 · 256K 上下文 · 32K 驻留 · 12 GiB 历史缓存 · 选模型后自动适配 KV 与内置 MTP','Shared for Qwen / Gemma 4 / Inkling 2 · 256K context · 32K resident · 12 GiB host cache · auto-adapts KV and built-in MTP on model selection']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:32768,Reserve:2048,HostMiB:12288,
-        KvType:'q8_0',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,
+        KvType:'q8_0',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
         SpeculativeMode:'mtp',DraftTokens:3,DraftPolicy:'adaptive',ModelAlias:'kvmem-polystrata-inkling2',Vision:false,
         RetainedSessions:2,VramReserveMiB:256,WorkerArgs:[]},
       note:['16GB 显卡 · 256K 上下文 · Q8_0 KV · dSpark MTP 加速（需在硬件与加速中选择配套 dSpark GGUF）','16GB GPU · 256K context · Q8_0 KV · dSpark MTP acceleration (select matching dSpark GGUF in Hardware & acceleration)']},
@@ -303,6 +303,48 @@
     select.value=preferredKvType(backend,checked?(modelKv.arch||''):'',types,previous);
     return select.value!==previous?select.value:null;
   }
+  function defaultBackendEfforts(backend){
+    if(backend==='polystrata')return ['low','medium','xhigh'];
+    if(backend==='radiance')return ['low','medium','high','xhigh','max'];
+    return ['minimal','low','medium','high','xhigh','max'];
+  }
+  function syncReasoningEfforts(backend,modelKey){
+    const select=root.querySelector('[data-param=ReasoningEffort]');
+    if(!select)return null;
+    const previous=select.value;
+    const matched=Boolean(modelKey)&&modelEffort?.key===modelKey&&Array.isArray(modelEffort.efforts);
+    const poly=backend==='polystrata';
+    if(matched&&modelEffort.efforts.length===0){
+      const label=tr('当前模型仅支持思考开/关（无强度分档）','Binary thinking on/off only (no effort levels)');
+      const curVals=[...select.options].map(o=>o.value).join(',');
+      if(curVals!==''||select.dataset.effortUnsupported!=='true'){
+        select.replaceChildren(make('option',{value:''},label));
+      }
+      select.value='';
+      select.dataset.effortUnsupported='true';
+      select.disabled=true;
+      return previous!==''?'':null;
+    }
+    delete select.dataset.effortUnsupported;
+    const list=(matched&&modelEffort.efforts.length>0)?modelEffort.efforts:defaultBackendEfforts(backend);
+    const coeffs=matched?(modelEffort.coeffs||{}):{};
+    const opts=[...(!poly?[['',tr('不设置强度','No effort override')]]:[]),
+      ...list.map(lv=>[lv,coeffs[lv]!==undefined?`${lv} (${coeffs[lv]})`:lv])];
+    const sig=opts.map(([v,t])=>`${v}=${t}`).join('|');
+    if(select.dataset.effortSignature!==sig){
+      select.replaceChildren(...opts.map(([value,label])=>make('option',{value},label)));
+      select.dataset.effortSignature=sig;
+    }
+    const valid=new Set(opts.map(([v])=>v));
+    let nextVal=valid.has(previous)?previous:(matched&&valid.has(modelEffort.defaultEffort)?modelEffort.defaultEffort:(poly?(valid.has('medium')?'medium':list[0]||''):''));
+    if(!nextVal&&poly&&list.length)nextVal=list[0];
+    select.value=nextVal;
+    if(!configurationLocked()){
+      const thinking=root.querySelector('[data-param=ThinkingMode]')?.value==='on';
+      select.disabled=!thinking;
+    }
+    return select.value!==previous?select.value:null;
+  }
   function adaptPolyModelDefaults(parameters,modelKey,result){
     if(parameters.Backend!=='polystrata'||parameters.RecallStrategy==='layerwise'||!result.model?.architecture||polyAdaptedModel===modelKey)return false;
     polyAdaptedModel=modelKey;
@@ -345,12 +387,19 @@
   }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
-    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'']);
+    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']);
     if(modelKv?.key!==modelKey)modelKv=null;
+    if(modelEffort?.key!==modelKey)modelEffort=null;
     if(!parameters.Model?.trim())polyAdaptedModel='';
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
+      scheduleSave();
+    }
+    const effort=syncReasoningEfforts(parameters.Backend,modelKey);
+    if(effort!==null){
+      if(effort)parameters.ReasoningEffort=effort;
+      else delete parameters.ReasoningEffort;
       scheduleSave();
     }
     const key=JSON.stringify(parameters);
@@ -369,14 +418,29 @@
         if(!response.ok||result.schema_version!==1||typeof result.can_start!=='boolean')throw Error('Inspection unavailable');
         if(sequence!==healthSequence)return;
         health=result;healthState=result.status;
+        let effortChanged=false;
+        if(Array.isArray(result.model?.reasoning_efforts)){
+          modelEffort={
+            key:modelKey,
+            arch:result.model.architecture||'',
+            efforts:result.model.reasoning_efforts,
+            source:result.model.reasoning_effort_source||'',
+            defaultEffort:result.model.default_reasoning_effort||'',
+            coeffs:result.model.reasoning_effort_coeffs||{},
+          };
+          effortChanged=syncReasoningEfforts(parameters.Backend,modelKey)!==null;
+        }
         if(result.model?.architecture){
           modelKv={key:modelKey,arch:result.model.architecture,types:result.model.kv_types};
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
           const specChanged=adaptPolyModelDefaults(parameters,modelKey,result);
-          if(kvChanged||specChanged){
+          if(kvChanged||specChanged||effortChanged){
             scheduleSave();
             scheduleHealth(true);
           }
+        }else if(effortChanged){
+          scheduleSave();
+          scheduleHealth(true);
         }
       }catch(error){if(sequence!==healthSequence)return;healthState='unavailable';}
       finally{clearTimeout(timeout);if(sequence===healthSequence){renderHealth();updateStatus(runtime);}}
@@ -883,7 +947,9 @@
     if(get('DiskPath'))get('DiskPath').required=disk||activationDisk;
     for(const key of ['VisionTokens','VisionResidency'])dependency(key,vision,tr('先开启图像输入。','Enable vision input first.'));
     const thinking=get('ThinkingMode')?.value==='on';
-    for(const key of ['ThinkingBudget','ReasoningEffort'])dependency(key,thinking,tr('先开启思考。','Enable thinking first.'));
+    dependency('ThinkingBudget',thinking,tr('先开启思考。','Enable thinking first.'));
+    const effortUnsupported=get('ReasoningEffort')?.dataset.effortUnsupported==='true';
+    dependency('ReasoningEffort',thinking&&!effortUnsupported,effortUnsupported?tr('当前模型仅支持思考开/关（无强度分档）。','This model supports binary thinking on/off only.'):tr('先开启思考。','Enable thinking first.'));
     const thinkingWarning=root.querySelector('[data-thinking-worker-warning]');
     if(thinkingWarning){
       const oldWorker=workerContract?.worker?.explicit_thinking_switches===false;
@@ -1777,7 +1843,6 @@
       p.ThinkingMode='off';delete p.ReasoningEffort;
     }else if(!p.ThinkingMode||(p.ThinkingMode==='default'&&(l||poly)))p.ThinkingMode=l?'off':'on';
     if(poly&&!p.ReasoningEffort)p.ReasoningEffort='medium';
-    if(poly&&p.ReasoningEffort==='high')p.ReasoningEffort='xhigh';
     if(poly&&['mtp','guess'].includes(p.SpeculativeMode))p.DraftPolicy='adaptive';
     if(poly&&p.PreserveThinking===undefined)p.PreserveThinking=true;
     if(poly&&p.BlockTokens===undefined)p.BlockTokens=32;
