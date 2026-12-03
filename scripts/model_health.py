@@ -22,6 +22,85 @@ FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResi
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
+ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+_EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
+_EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
+_EFFORT_COND_RE = re.compile(r'\breasoning_effort\s*(?:==|in)\s*([^\n%}]+)')
+
+
+def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
+    """Extract supported active reasoning effort levels from a Jinja chat template,
+    falling back cleanly to PolyStrata model-family defaults when templates use binary thinking only."""
+    arch = str(architecture or '').strip().lower()
+    if isinstance(template_text, str) and template_text:
+        m = _EFFORT_MAP_RE.search(template_text)
+        if m:
+            raw_pairs = dict(_EFFORT_PAIR_RE.findall(m.group(1)))
+            efforts = [name for name in ACTIVE_EFFORTS if name in raw_pairs]
+            if efforts:
+                coeffs = {name: round(float(raw_pairs[name]), 4) for name in efforts}
+                if backend == 'polystrata' and arch in ('inkling2_loop', 'inkling2') and 'medium' in coeffs:
+                    # PolyStrata's Inkling frontend maps "medium" to 0.4 instead of template's 0.7.
+                    coeffs['medium'] = 0.4
+                return {
+                    'efforts': efforts,
+                    'source': 'template',
+                    'default': 'medium' if 'medium' in efforts else efforts[0],
+                    'coeffs': coeffs,
+                }
+        if 'reasoning_effort' in template_text:
+            found = set()
+            for expr in _EFFORT_COND_RE.findall(template_text):
+                for tok in re.findall(r'''["']([a-zA-Z0-9_-]+)["']''', expr):
+                    if tok in ACTIVE_EFFORTS:
+                        found.add(tok)
+            ordered = [name for name in ACTIVE_EFFORTS if name in found]
+            if len(ordered) >= 2:
+                return {
+                    'efforts': ordered,
+                    'source': 'template',
+                    'default': 'medium' if 'medium' in ordered else ordered[0],
+                    'coeffs': {},
+                }
+    if backend == 'polystrata':
+        if arch in ('inkling2_loop', 'inkling2'):
+            return {
+                'efforts': list(ACTIVE_EFFORTS),
+                'source': 'architecture',
+                'default': 'medium',
+                'coeffs': {'minimal': 0.1, 'low': 0.2, 'medium': 0.4, 'high': 0.9, 'xhigh': 0.99, 'max': 0.99},
+            }
+        if arch == 'gemma4':
+            return {'efforts': [], 'source': 'template', 'default': '', 'coeffs': {}}
+        return {'efforts': ['low', 'medium', 'xhigh'], 'source': 'backend', 'default': 'medium', 'coeffs': {}}
+    return None
+
+
+def inspect_gguf_efforts(model_path, backend='polystrata', template_file=''):
+    """Safely read GGUF header + optional override template to determine reasoning effort options."""
+    tpl_text = ''
+    if template_file:
+        try:
+            tpath = Path(template_file)
+            if tpath.is_file() and tpath.stat().st_size <= MAX_RESOURCE:
+                tpl_text = tpath.read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            tpl_text = ''
+    arch = ''
+    if model_path:
+        try:
+            mpath = Path(model_path)
+            if mpath.is_file() and mpath.suffix.lower() == '.gguf':
+                meta = Inspection({'Backend': backend}, mpath.parent).gguf(mpath)['metadata']
+                arch = meta.get('general.architecture', '')
+                if not tpl_text:
+                    raw_tpl = meta.get('tokenizer.chat_template')
+                    if isinstance(raw_tpl, str):
+                        tpl_text = raw_tpl
+        except Exception:
+            pass
+    return extract_template_efforts(tpl_text, arch, backend)
+
 # Mirrors NInfer's plan_host_kv_page_layout (src/core/host_kv_arena.cpp) and
 # d256_kv_cache_profile (src/ops/kv_cache/d256_profile.h) for 64-token pages.
 NINFER_PAGE_TOKENS = 64
@@ -454,6 +533,21 @@ class Inspection:
         self.check('gguf_directory', 'pass', 'GGUF 目录与分片检查通过', 'GGUF directory and shards checked', f'{len(names)} tensors / {count} files')
         if unknown:
             self.check('gguf_types', 'unknown', '部分量化格式尚未验证尺寸', 'Some quantization sizes are unverified', ', '.join(map(str, sorted(unknown))))
+        tpl_text = meta.get('tokenizer.chat_template') if isinstance(meta.get('tokenizer.chat_template'), str) else ''
+        if self.p.get('ChatTemplateFile'):
+            try:
+                tpath = Path(self.p['ChatTemplateFile'])
+                if tpath.is_file() and tpath.stat().st_size <= MAX_RESOURCE:
+                    tpl_text = tpath.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                pass
+        effort_info = extract_template_efforts(tpl_text, arch, self.p['Backend'])
+        if effort_info is not None:
+            self.report['model']['reasoning_efforts'] = effort_info['efforts']
+            self.report['model']['reasoning_effort_source'] = effort_info['source']
+            self.report['model']['default_reasoning_effort'] = effort_info['default']
+            if effort_info.get('coeffs'):
+                self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
         poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')

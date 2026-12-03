@@ -19,11 +19,13 @@ module.exports=async({page,api,state})=>{
  await page.locator('[data-dialog=error] [data-dialog-close]').click();
  await page.unroute('**/api/launcher/info');await page.reload();await page.locator('[data-param=Model]').waitFor();
  const original=await page.locator('[data-param=Model]').inputValue();
- await page.route('**/api/launcher/browse-model-folder',route=>route.fulfill({status:400,json:{error:'无法打开系统选择窗口。请重试，或直接粘贴模型文件或目录的完整路径。'}}));
+ await page.route('**/api/launcher/browse-fs',route=>route.fulfill({status:400,json:{error:'无法读取该目录内容。请重试，或直接粘贴模型文件或目录的完整路径。'}}));
  await open();await ready();
  await page.locator('[data-scan-folder]').click();
- await page.waitForFunction(()=>document.querySelector('[data-scan-folder-error]').textContent.includes('无法打开系统选择窗口'));
- assert.ok(!(await page.locator('[data-scan-folder-error]').textContent()).includes('\ufffd'));
+ await page.waitForFunction(()=>document.querySelector('[data-fs-dialog] [data-fs-status]')?.textContent.includes('无法读取该目录内容'));
+ assert.ok(!(await page.locator('[data-fs-dialog] [data-fs-status]').textContent()).includes('\ufffd'));
+ await page.locator('[data-fs-dialog] .l-heading button').click();
+ await page.locator('[data-fs-dialog]').waitFor({state:'detached'});
  assert.equal(await page.locator('[data-param=Model]').inputValue(),original);
  // Pasting a quoted Windows path is a complete fallback when native dialogs fail.
  await page.locator('[data-scan-directory]').fill('"'+library+'"');
@@ -58,7 +60,7 @@ module.exports=async({page,api,state})=>{
  await page.waitForFunction(p=>!Array.from(document.querySelector('[data-scan-saved]').options).some(item=>item.value===p),library);await ready();
  assert.ok(!(await api('model-directories')).body.directories.some(item=>item.path===library));
  assert.ok(fs.existsSync(model),'forgetting a library must keep model files');
- await close();await page.unroute('**/api/launcher/browse-model-folder');
+ await close();await page.unroute('**/api/launcher/browse-fs');
  // A late scan response from a closed dialog must never replace the next scan's results.
  let calls=0;
  await page.route('**/api/launcher/scan-models',async route=>{

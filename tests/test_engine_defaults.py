@@ -95,6 +95,19 @@ class ChatDefaultsTests(unittest.TestCase):
         self.assertEqual(result['effective']['reasoning_effort'],'xhigh')
         self.assertEqual(result['sampling_by_effort']['xhigh'],{'temperature':.6})
 
+    def test_poly_dynamic_model_efforts_and_numeric_normalization(self):
+        ink_efforts={'efforts':['minimal','low','medium','high','xhigh','max']}
+        res_num=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':0.4}},model_efforts=ink_efforts)
+        self.assertEqual(res_num['capabilities']['efforts'],['minimal','low','medium','high','xhigh','max'])
+        self.assertEqual(res_num['effective']['reasoning_effort'],'medium')
+        self.assertTrue(res_num['effective']['enable_thinking'])
+        res_high=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'high'}},model_efforts=ink_efforts)
+        self.assertEqual(res_high['effective']['reasoning_effort'],'high')
+
+        res_gemma=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'high'}},model_efforts={'efforts':[]})
+        self.assertEqual(res_gemma['capabilities']['efforts'],[])
+        self.assertNotIn('reasoning_effort',res_gemma['effective'])
+
 
 if __name__ == '__main__':
     unittest.main()

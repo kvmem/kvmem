@@ -1009,6 +1009,37 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertIn('poly_worker_kv', {c['code'] for c in kv_blocked['checks'] if c['status'] == 'error'})
         self.assertEqual(kv_blocked['model']['kv_types'], ['f16'])
 
+    def test_polystrata_extracts_template_and_arch_reasoning_efforts(self):
+        ink_tpl = '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}{{ reasoning_effort }}'
+        ink_model = self.root / 'inkling.gguf'
+        gguf(ink_model, meta={'general.architecture': 'inkling2_loop', 'tokenizer.chat_template': ink_tpl})
+        ink_report = self.inspect(ink_model, 'polystrata', KvType='fp8')
+        self.assertEqual(ink_report['model']['reasoning_efforts'], ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+        self.assertEqual(ink_report['model']['reasoning_effort_source'], 'template')
+        self.assertEqual(ink_report['model']['default_reasoning_effort'], 'medium')
+        self.assertEqual(ink_report['model']['reasoning_effort_coeffs']['medium'], 0.4)
+        self.assertEqual(ink_report['model']['reasoning_effort_coeffs']['xhigh'], 0.99)
+
+        qwen_tpl = '{%- if enable_thinking is defined and enable_thinking is false -%}off{%- endif -%}'
+        qwen_model = self.root / 'qwen.gguf'
+        gguf(qwen_model, meta={'general.architecture': 'qwen35moe', 'tokenizer.chat_template': qwen_tpl})
+        qwen_report = self.inspect(qwen_model, 'polystrata', KvType='q8_0')
+        self.assertEqual(qwen_report['model']['reasoning_efforts'], ['low', 'medium', 'xhigh'])
+        self.assertEqual(qwen_report['model']['reasoning_effort_source'], 'backend')
+        self.assertEqual(qwen_report['model']['default_reasoning_effort'], 'medium')
+
+        gemma_model = self.root / 'gemma_tpl.gguf'
+        gguf(gemma_model, meta={'general.architecture': 'gemma4', 'tokenizer.chat_template': qwen_tpl})
+        gemma_report = self.inspect(gemma_model, 'polystrata', KvType='int8')
+        self.assertEqual(gemma_report['model']['reasoning_efforts'], [])
+        self.assertEqual(gemma_report['model']['default_reasoning_effort'], '')
+
+        override = self.root / 'custom.jinja'
+        override.write_text('{% if reasoning_effort == "low" %}A{% elif reasoning_effort == "medium" %}B{% endif %}', encoding='utf-8')
+        override_report = self.inspect(qwen_model, 'polystrata', KvType='q8_0', ChatTemplateFile=str(override))
+        self.assertEqual(override_report['model']['reasoning_efforts'], ['low', 'medium'])
+        self.assertEqual(override_report['model']['reasoning_effort_source'], 'template')
+
 
 if __name__ == '__main__':
     unittest.main()

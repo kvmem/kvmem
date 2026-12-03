@@ -14,6 +14,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 from console_radiance import effective_settings, speculative_event
+from model_health import inspect_gguf_efforts
 
 MAX_BODY = 64 * 1024 * 1024
 PARAMS = ('temperature', 'top_p', 'top_k', 'min_p', 'seed', 'max_tokens',
@@ -58,7 +59,17 @@ def request_metrics(record, snapshot, row, backend):
     return metrics
 
 
-def context_payload(state, props, settings=None):
+def _normalize_numeric_poly_effort(value, allowed):
+    num = float(value)
+    if num <= 0.0:
+        return 'none'
+    for threshold, name in ((0.15, 'minimal'), (0.3, 'low'), (0.75, 'medium'), (0.94, 'high')):
+        if num <= threshold:
+            return name if name in allowed else ('low' if threshold <= 0.3 and 'low' in allowed else 'medium')
+    return 'xhigh' if 'xhigh' in allowed else ('high' if 'high' in allowed else allowed[-1])
+
+
+def context_payload(state, props, settings=None, model_efforts=None):
     launch = (state.get('active_config') or {}).get('parameters', {})
     backend = launch.get('Backend')
     native = props.get('kvmem', {})
@@ -106,12 +117,24 @@ def context_payload(state, props, settings=None):
         for key, value in settings['effective'].items():
             if key in PARAMS: put(key, value)
         effort = effective.get('reasoning_effort')
-        if effort is not None: put('enable_thinking', effort != 'none')
-    if backend == 'polystrata' and effective.get('reasoning_effort') == 'high':
-        effective['reasoning_effort'] = 'xhigh'
+        if effort is not None: put('enable_thinking', effort != 'none' and effort != 0)
+    poly_efforts = (list(model_efforts['efforts'])
+                    if backend == 'polystrata' and isinstance(model_efforts, dict) and 'efforts' in model_efforts
+                    else ['low', 'medium', 'xhigh'])
+    if backend == 'polystrata':
+        eff_val = effective.get('reasoning_effort')
+        if isinstance(eff_val, (int, float)) and not isinstance(eff_val, bool):
+            normalized = _normalize_numeric_poly_effort(eff_val, poly_efforts) if poly_efforts else 'none'
+            effective['reasoning_effort'] = normalized
+            effective['enable_thinking'] = normalized != 'none'
+        elif eff_val == 'high' and 'high' not in poly_efforts:
+            effective['reasoning_effort'] = 'xhigh'
+        if poly_efforts == []:
+            effective.pop('reasoning_effort', None)
+            sources.pop('reasoning_effort', None)
     capabilities = {'thinking': True, 'budget': True,
                     'preserve': backend in ('ninfer','polystrata','llamacpp'),
-                    'efforts': ['low','medium','xhigh'] if backend == 'polystrata' else
+                    'efforts': poly_efforts if backend == 'polystrata' else
                                ['minimal','low','medium','high','xhigh','max'],
                     'vision': bool(props.get('modalities', {}).get('vision', native.get('vision', False))),
                     'tools': False}
@@ -120,6 +143,15 @@ def context_payload(state, props, settings=None):
         capabilities.update(thinking=bool(caps.get('reasoning')),budget=bool(caps.get('reasoning')),
             preserve=bool(props.get('chat_template_caps',{}).get('supports_preserve_reasoning')),
             efforts=caps.get('reasoning_efforts') or [],vision=bool(caps.get('image')))
+    sampling_by_effort = {}
+    for k, v in (settings or {}).get('sampling_by_effort', {}).items():
+        if backend == 'polystrata' and k == 'high':
+            if 'high' in poly_efforts:
+                sampling_by_effort['high'] = v
+            if 'xhigh' in poly_efforts or 'high' not in poly_efforts:
+                sampling_by_effort['xhigh'] = v
+        else:
+            sampling_by_effort[k] = v
     return {'schema_version':1, 'state':state['state'], 'instance':state.get('instance'),
             'backend':backend, 'model':props.get('model_name') or props.get('model_alias') or props.get('model'),
             'context':generation.get('n_ctx', launch.get('Context')),
@@ -128,8 +160,7 @@ def context_payload(state, props, settings=None):
             'uses_template_effort': backend == 'radiance' and bool(settings) and 'reasoning_effort' in settings.get('request_defaults', {}) and settings['request_defaults']['reasoning_effort'] is None and 'reasoning_effort' not in settings['request_defaults'].get('chat_template_kwargs', {}),
             'budget_min':1 if backend=='ninfer' else -1 if backend=='radiance' else 0,
             'sampling_by_mode':native.get('sampling', {}),
-            'sampling_by_effort':{('xhigh' if backend == 'polystrata' and k == 'high' else k): v
-                                  for k, v in (settings or {}).get('sampling_by_effort', {}).items()},
+            'sampling_by_effort':sampling_by_effort,
             'history_export_url':None if backend=='radiance' else state.get('url','') + ('/kvmem-history-export' if backend=='polystrata' else '/history-export.html')}
 
 
@@ -139,6 +170,7 @@ class ChatBridge:
         self.lock = threading.RLock()
         self.active = {}
         self.records = {}
+        self._effort_cache = (None, None)
 
     def target(self, expected=None):
         state = self.control.status()
@@ -169,11 +201,23 @@ class ChatBridge:
             return {'schema_version':1,'state':state['state'],'instance':state.get('instance'),
                     'effective':{},'capabilities':{},'backend':None,'model':None}
         props = self.get_json(state, '/props')
-        backend=state['active_config']['parameters']['Backend']
+        params = (state.get('active_config') or {}).get('parameters', {})
+        backend = params.get('Backend')
         settings = self.get_json(state, '/settings' if backend=='polystrata' else '/server_info') if backend in ('polystrata','radiance') else None
+        model_efforts = None
+        if backend == 'polystrata':
+            cache_key = (state.get('instance'), params.get('Model'), params.get('ChatTemplateFile', ''))
+            with self.lock:
+                cached_key, cached_val = self._effort_cache
+            if cached_key == cache_key:
+                model_efforts = cached_val
+            else:
+                model_efforts = inspect_gguf_efforts(params.get('Model', ''), 'polystrata', params.get('ChatTemplateFile', ''))
+                with self.lock:
+                    self._effort_cache = (cache_key, model_efforts)
         if state.get('instance') != self.control.status().get('instance'):
             raise ValueError('Service changed while reading settings')
-        return context_payload(state, props, settings)
+        return context_payload(state, props, settings, model_efforts=model_efforts)
 
     def cancel(self, request_id):
         with self.lock:

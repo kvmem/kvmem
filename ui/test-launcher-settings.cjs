@@ -28,7 +28,14 @@ module.exports = async function settingsChecks({browser,base,info}) {
    requested_worker:Worker,worker:{executable_sha256:'fixture',host_embedding:hostEmbedding,vision_overlay:true},
    profile:{available:true}}});
  });
- await page.route('**/api/launcher/browse-template',route=>route.fulfill({json:{path:'C:/templates/ui fixture.jinja'}}));
+ const fsListing=(dir,name,fullPath,ext)=>({path:dir,parent:'C:/',can_select_folder:true,roots:[{path:'C:/',label:'C:\\'}],shortcuts:[],extensions:[ext],show_all:false,truncated:false,entries:[{name,path:fullPath,kind:'file',bytes:1024,matches:true}]});
+ const chooseFsFile=async name=>{
+  const row=page.locator('[data-fs-dialog] .l-fs-row.is-file').filter({hasText:name});
+  await row.waitFor();await row.click();
+  await page.locator('[data-fs-dialog] [data-fs-confirm]').click();
+  await page.locator('[data-fs-dialog]').waitFor({state:'detached'});
+ };
+ await page.route('**/api/launcher/browse-fs',route=>route.fulfill({json:fsListing('C:/templates','ui fixture.jinja','C:/templates/ui fixture.jinja','.jinja')}));
  await page.route('**/api/launcher/preview',async route=>{
   previews.push(route.request().postDataJSON().parameters);
   await route.fulfill({json:{argv:['fixture-worker','--kvmem-gen-reserve','1024'],environment:{},token_settings:{block_tokens:64,
@@ -105,9 +112,9 @@ module.exports = async function settingsChecks({browser,base,info}) {
   await field('ThinkingMode').selectOption('off');await disabled(['ThinkingBudget']);
   await group(3);await field('Vision').uncheck();await disabled(['VisionTokens','VisionResidency']);
   await page.locator('.l-template-fields').locator('..').locator('summary').click();
-  await page.locator('[data-browse-template]').click();await page.waitForFunction(()=>document.querySelector('[data-param=ChatTemplateFile]').value.endsWith('.jinja'));
+  await page.locator('[data-browse-template]').click();await chooseFsFile('ui fixture.jinja');await page.waitForFunction(()=>document.querySelector('[data-param=ChatTemplateFile]').value.endsWith('.jinja'));
   await page.locator('[data-reset-template]').click();assert.equal(await field('ChatTemplateFile').inputValue(),'');
-  await page.locator('[data-browse-template]').click();await page.waitForFunction(()=>document.querySelector('[data-param=ChatTemplateFile]').value.endsWith('.jinja'));
+  await page.locator('[data-browse-template]').click();await chooseFsFile('ui fixture.jinja');await page.waitForFunction(()=>document.querySelector('[data-param=ChatTemplateFile]').value.endsWith('.jinja'));
   await group(4);await page.locator('[data-generate-key]').click();
   assert.match(await field('ApiKey').inputValue(),/^[a-f0-9]{64}$/);
   const secret='test-only-browser-credential';await field('ApiKey').fill(secret);
@@ -229,37 +236,45 @@ module.exports = async function settingsChecks({browser,base,info}) {
   assert.equal((await preview()).BlockTokens,32,'block size reaches active launch payload');
   await group(3);await page.locator('[data-vision-assets] summary').click();
   const projector="C:/models/视觉 & ' $custom.GGUF",pickerRequests=[];
-  let selection=projector;
-  await page.route('**/api/launcher/browse-mmproj',async route=>{pickerRequests.push(route.request().postDataJSON());await route.fulfill({json:{path:selection}});});
+  await page.unroute('**/api/launcher/browse-fs');
+  await page.route('**/api/launcher/browse-fs',async route=>{pickerRequests.push(route.request().postDataJSON());await route.fulfill({json:fsListing('C:/models',"视觉 & ' $custom.GGUF",projector,'.gguf')});});
   await field('Mmproj').fill('');
   await page.locator('[data-browse-mmproj]').click();
+  await chooseFsFile("视觉 & ' $custom.GGUF");
   await page.waitForFunction(value=>document.querySelector('[data-param=Mmproj]').value===value,projector);
-  assert.deepEqual(pickerRequests.at(-1),{backend:'polystrata',current_path:'C:/models/ui fixture.gguf'});
-  selection=null;await page.locator('[data-browse-mmproj]').click();
+  assert.equal(pickerRequests.at(-1).backend,'polystrata');
+  assert.equal(pickerRequests.at(-1).mode,'mmproj');
+  assert.equal(pickerRequests.at(-1).current_path,'C:/models/ui fixture.gguf');
+  await page.locator('[data-browse-mmproj]').click();
+  await page.locator('[data-fs-dialog] .l-fs-footer button:not([data-fs-confirm])').click();
+  await page.locator('[data-fs-dialog]').waitFor({state:'detached'});
   await page.waitForFunction(()=>!document.querySelector('[data-browse-mmproj]').disabled);
   assert.equal(await field('Mmproj').inputValue(),projector,'cancelling preserves the chosen projector');
   await saved();await page.reload();await field('Mmproj').waitFor({state:'attached'});
   assert.equal(await field('Mmproj').inputValue(),projector,'projector survives reload');
   assert.equal((await preview()).Mmproj,projector,'chosen projector reaches active launch payload');
   await group(3);await page.locator('[data-vision-assets] summary').click();
-  await page.unroute('**/api/launcher/browse-mmproj');
-  // Hold the dialog response while the user makes a newer edit on the page.
+  await page.unroute('**/api/launcher/browse-fs');
+  // Edit background draft while the file browser modal is open and verify late confirmation does not overwrite newer paths.
+  async function setFieldInert(key,value){
+    await field(key).evaluate((el,v)=>{el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));},value);
+  }
   async function delayedProjector(edit){
-    let release,received;
-    const arrived=new Promise(resolve=>received=resolve),pending=new Promise(resolve=>release=resolve);
-    await page.route('**/api/launcher/browse-mmproj',async route=>{
-      received();await pending;await route.fulfill({json:{path:'C:/models/stale-dialog-choice.gguf'}});
+    await page.route('**/api/launcher/browse-fs',async route=>{
+      await route.fulfill({json:fsListing('C:/models','stale-dialog-choice.gguf','C:/models/stale-dialog-choice.gguf','.gguf')});
     });
-    await page.locator('[data-browse-mmproj]').click();await arrived;
-    try{await edit();}finally{release();}
+    await page.locator('[data-browse-mmproj]').click();
+    await page.locator('[data-fs-dialog] .l-fs-row.is-file').waitFor();
+    await edit();
+    await chooseFsFile('stale-dialog-choice.gguf');
     await page.waitForFunction(()=>!document.querySelector('[data-browse-mmproj]').disabled);
-    await page.unroute('**/api/launcher/browse-mmproj');
+    await page.unroute('**/api/launcher/browse-fs');
   }
   const manual='C:/models/new-manual-choice.gguf';
-  await delayedProjector(()=>field('Mmproj').fill(manual));
+  await delayedProjector(()=>setFieldInert('Mmproj',manual));
   assert.equal(await field('Mmproj').inputValue(),manual,'late picker cannot overwrite a newer manual path');
   assert.equal((await preview()).Mmproj,manual,'newer path reaches launch preview');
-  await delayedProjector(()=>field('Model').fill('C:/models/new-model.gguf'));
+  await delayedProjector(()=>setFieldInert('Model','C:/models/new-model.gguf'));
   assert.equal(await field('Mmproj').inputValue(),manual,'a projector chosen for an old model cannot replace the current path');
   await saved();await page.reload();await field('Mmproj').waitFor({state:'attached'});
   assert.equal(await field('Mmproj').inputValue(),manual,'newer manual path survives reload after the late response');
@@ -267,7 +282,7 @@ module.exports = async function settingsChecks({browser,base,info}) {
   assert.equal(await field('BlockTokens').count(),0,'block switch is PolyStrata only');
   await field('Model').fill('C:/models/ui fixture.ninfer');
   assert.equal(Object.hasOwn(await preview(),'BlockTokens'),false);
-  assert.ok(mutations.every(url=>['/api/launcher/preview','/api/launcher/browse-template','/api/launcher/browse-mmproj','/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(url)),'settings checks never start/save/stop inference');
+  assert.ok(mutations.every(url=>['/api/launcher/preview','/api/launcher/browse-fs','/api/launcher/browse-template','/api/launcher/browse-mmproj','/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(url)),'settings checks never start/save/stop inference');
   assert.deepEqual(errors,[]);
   console.log('PASS: help, resource placement, feature dependencies, draft/template retention, credentials, native settings and active preview payloads (no inference)');
  } finally { await context.close(); }
