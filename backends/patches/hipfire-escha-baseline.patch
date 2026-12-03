@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 6093b8498..90b2f90fc 100644
+index b265343cba1cef30b5cb41bb801d80f16eddc44c..def7a444e2533b8a650d0e1ea2acd7e2c8f53c77 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1465,6 +1465,7 @@ dependencies = [
@@ -12,7 +12,7 @@ index 6093b8498..90b2f90fc 100644
   "railgun",
 @@ -1665,6 +1666,7 @@ dependencies = [
  name = "hipfire-dispatch"
- version = "0.4.7"
+ version = "0.4.8"
  dependencies = [
 + "half",
   "hip-bridge",
@@ -27,7 +27,7 @@ index 6093b8498..90b2f90fc 100644
   "peacemaker-ir",
   "peacemaker-isa",
 diff --git a/crates/hipfire-arch-qwen35/Cargo.toml b/crates/hipfire-arch-qwen35/Cargo.toml
-index f396326b7..c2d2a47df 100644
+index f396326b7cfe4a46433b7fcdce09dbe9999fad5d..c2d2a47dfe488b7a420e4f2617c68f0d0f0f6c0d 100644
 --- a/crates/hipfire-arch-qwen35/Cargo.toml
 +++ b/crates/hipfire-arch-qwen35/Cargo.toml
 @@ -38,6 +38,14 @@ sha2.workspace = true
@@ -47,7 +47,7 @@ index f396326b7..c2d2a47df 100644
  name = "test_qwen35_load_multi"
 diff --git a/crates/hipfire-arch-qwen35/examples/escha_config_smoke.rs b/crates/hipfire-arch-qwen35/examples/escha_config_smoke.rs
 new file mode 100644
-index 000000000..0c2a5a850
+index 0000000000000000000000000000000000000000..0c2a5a850eca45a46f37c9928f8b350af74529f5
 --- /dev/null
 +++ b/crates/hipfire-arch-qwen35/examples/escha_config_smoke.rs
 @@ -0,0 +1,16 @@
@@ -69,7 +69,7 @@ index 000000000..0c2a5a850
 +}
 diff --git a/crates/hipfire-arch-qwen35/examples/escha_router_contract.rs b/crates/hipfire-arch-qwen35/examples/escha_router_contract.rs
 new file mode 100644
-index 000000000..9b64f38d7
+index 0000000000000000000000000000000000000000..9b64f38d7196212769659ddb60491b6cb6b4682f
 --- /dev/null
 +++ b/crates/hipfire-arch-qwen35/examples/escha_router_contract.rs
 @@ -0,0 +1,66 @@
@@ -141,7 +141,7 @@ index 000000000..9b64f38d7
 +}
 diff --git a/crates/hipfire-arch-qwen35/examples/test_escha_dense_linear_gpu_vs_cpu.rs b/crates/hipfire-arch-qwen35/examples/test_escha_dense_linear_gpu_vs_cpu.rs
 new file mode 100644
-index 000000000..054b0347d
+index 0000000000000000000000000000000000000000..054b0347d1931da9e6e30b6aa76bf0f23f9d9d2e
 --- /dev/null
 +++ b/crates/hipfire-arch-qwen35/examples/test_escha_dense_linear_gpu_vs_cpu.rs
 @@ -0,0 +1,325 @@
@@ -471,7 +471,7 @@ index 000000000..054b0347d
 +    Ok(())
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/forward_slots.rs b/crates/hipfire-arch-qwen35/src/forward_slots.rs
-index e917692f1..72f0cc565 100644
+index e917692f1dc7424a0498922df9d8a91c1d7ca31e..72f0cc5658a86d1a544b02877edc2d93b89b939f 100644
 --- a/crates/hipfire-arch-qwen35/src/forward_slots.rs
 +++ b/crates/hipfire-arch-qwen35/src/forward_slots.rs
 @@ -475,10 +475,26 @@ fn slots_proj_admissible(dt: DType, arch: &str) -> bool {
@@ -614,7 +614,7 @@ index e917692f1..72f0cc565 100644
  
      #[test]
 diff --git a/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs b/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs
-index 8077a95b5..70e956368 100644
+index 8077a95b5ce8cc3c3e8957d0adbed4bdf7783838..70e9563682df5c40d30d4537d9133027394b2a74 100644
 --- a/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs
 +++ b/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs
 @@ -1015,6 +1015,10 @@ pub(super) fn decode(
@@ -640,7 +640,7 @@ index 8077a95b5..70e956368 100644
                          fa_output_prerotated: false,
                          defer_routed_combine: false,
 diff --git a/crates/hipfire-arch-qwen35/src/gguf_source.rs b/crates/hipfire-arch-qwen35/src/gguf_source.rs
-index fee87bec8..998f31ec3 100644
+index fee87bec8a0640543f0b1db4d817bfea5d8b0370..998f31ec31d37101f3e3d60e1dcc72bf2b178daf 100644
 --- a/crates/hipfire-arch-qwen35/src/gguf_source.rs
 +++ b/crates/hipfire-arch-qwen35/src/gguf_source.rs
 @@ -464,6 +464,30 @@ impl WeightBackend for GgufBackend<'_, '_> {
@@ -675,7 +675,7 @@ index fee87bec8..998f31ec3 100644
          let _ = self.gpu.free_tensor(tensor);
      }
 diff --git a/crates/hipfire-arch-qwen35/src/layer_driver.rs b/crates/hipfire-arch-qwen35/src/layer_driver.rs
-index e7712412f..0dbffb184 100644
+index e7712412f3942ed2af72b8472795cdcbe636df25..0dbffb184f9365b86f7754fe8506d0a8fc357fe0 100644
 --- a/crates/hipfire-arch-qwen35/src/layer_driver.rs
 +++ b/crates/hipfire-arch-qwen35/src/layer_driver.rs
 @@ -6,7 +6,10 @@
@@ -1011,7 +1011,7 @@ index e7712412f..0dbffb184 100644
                  for tensor in [attn_norm, q_norm, k_norm, ffn_norm] {
                      backend.free_tensor(tensor);
 diff --git a/crates/hipfire-arch-qwen35/src/lib.rs b/crates/hipfire-arch-qwen35/src/lib.rs
-index 32e931a06..8be53fa4e 100644
+index 32e931a066be3231663ede32471d999f05104662..8be53fa4e0e9eeaa925126fa8ded4fef0d223f09 100644
 --- a/crates/hipfire-arch-qwen35/src/lib.rs
 +++ b/crates/hipfire-arch-qwen35/src/lib.rs
 @@ -166,3 +166,140 @@ pub use carrier::{free_qwen35_bundle, load_bundle as load_qwen35_bundle, Qwen35B
@@ -1156,7 +1156,7 @@ index 32e931a06..8be53fa4e 100644
 +    Ok(out)
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 38c18a793..1485fcb61 100644
+index e8d0778607d01d230dac9545f74ded76d3ce2ee4..82bcc8311156bd4dd7b5bdfc00825359936213e0 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
 @@ -1056,11 +1056,192 @@ pub fn load_mtp_head(path: &Path, gpu: &mut Gpu, max_seq: usize) -> HipResult<Qw
@@ -1443,7 +1443,7 @@ index 38c18a793..1485fcb61 100644
              .tensor_data_vec("lm_head_draft.vocab_map")
              .expect("compressed sidecar missing vocab_map tensor");
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_spec.rs b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
-index 4db430502..14d9a12ed 100644
+index 8190eaea5d7c0c8e4e2b7b44ff75b01b0a1014a2..2d7cdcd881b05238712d67d874d9b70d5cfa276f 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 @@ -3178,44 +3178,80 @@ pub fn mtp_batched_verify_accept_from_batch(
@@ -1570,7 +1570,7 @@ index 4db430502..14d9a12ed 100644
      debug_assert!(advance >= 1 && advance <= drafts_generated + 1);
      if mtp_trace_enabled() {
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35.rs b/crates/hipfire-arch-qwen35/src/qwen35.rs
-index c5276d5f7..3e9a8be8e 100644
+index c5276d5f72f49dea9816740df9584cb50f850993..3e9a8be8ed45ca9607029ada973da4245c95ca65 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35.rs
 @@ -11,6 +11,9 @@
@@ -1592,7 +1592,7 @@ index c5276d5f7..3e9a8be8e 100644
      dump_expert_stats, forward, forward_gpu, forward_prefill_dense_tp,
      forward_prefill_dense_tp_with_hidden, forward_scratch, forward_scratch_dense_tp,
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/batch.rs b/crates/hipfire-arch-qwen35/src/qwen35/batch.rs
-index ad5783717..afff74fd6 100644
+index ad5783717409b78b91bb17c6e5638574224a1af0..afff74fd6ce8a08e5bc7a03c55fbc4bc190c5f33 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/batch.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/batch.rs
 @@ -71,6 +71,18 @@ pub struct PrefillBatchScratch {
@@ -1644,7 +1644,7 @@ index ad5783717..afff74fd6 100644
              self.positions,
              self.pos3,
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/config.rs b/crates/hipfire-arch-qwen35/src/qwen35/config.rs
-index ddf7642f4..75a9014ed 100644
+index ddf7642f48cbc2e51e95a72d4305fac44e60e741..75a9014ed7931348be3f3adea6575eef03d5ca44 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/config.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/config.rs
 @@ -984,6 +984,20 @@ pub fn config_from_safetensors(source: &dyn ModelSource) -> Result<Qwen35Config,
@@ -1669,7 +1669,7 @@ index ddf7642f4..75a9014ed 100644
  mod tests {
      use super::*;
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs b/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs
-index 6743376d3..d5aac3695 100644
+index 6743376d3d958d47e5041dbde2663b3180bfb41f..d5aac3695e0665156336f9fe792baba231d3372a 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs
 @@ -2887,6 +2887,10 @@ pub fn forward_ep(
@@ -1685,7 +1685,7 @@ index 6743376d3..d5aac3695 100644
                  defer_routed_combine: false,
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/escha.rs b/crates/hipfire-arch-qwen35/src/qwen35/escha.rs
 new file mode 100644
-index 000000000..51960b2b8
+index 0000000000000000000000000000000000000000..51960b2b87e6f2b0d2479a224f398a9e6920c033
 --- /dev/null
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/escha.rs
 @@ -0,0 +1,1166 @@
@@ -2856,7 +2856,7 @@ index 000000000..51960b2b8
 +    }
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 94a19d679..4ade2fa13 100644
+index 57f9f02cae155c24b7418d6b8a2201275a47021d..385a2595061543e345f6d15809e0258a6c5e874d 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 @@ -50,6 +50,7 @@ use hipfire_runtime::device_mesh::DeviceMesh;
@@ -3016,7 +3016,7 @@ index 94a19d679..4ade2fa13 100644
          kv_cache.quant_int8 || kv_cache.quant_hfq4,
      );
      // Redline's plain-AR capture/replay has the same eligibility contract as
-@@ -2083,7 +2185,16 @@ pub fn forward_scratch(
+@@ -2082,7 +2184,16 @@ pub fn forward_scratch(
          gpu.hip
              .memcpy_htod(&scratch.pos_buf, &pos_i32.to_ne_bytes())?;
          forward_scratch_layers(
@@ -3034,7 +3034,7 @@ index 94a19d679..4ade2fa13 100644
          )?;
          gpu.graphs.ar_forward_kernel_dirty = false;
      } else if use_graph {
-@@ -2105,7 +2216,16 @@ pub fn forward_scratch(
+@@ -2104,7 +2215,16 @@ pub fn forward_scratch(
              gpu.active_stream.as_ref().unwrap(),
          )?;
          forward_scratch_layers(
@@ -3052,7 +3052,7 @@ index 94a19d679..4ade2fa13 100644
          )?;
          gpu.graphs.end_graph_capture(
              &gpu.hip,
-@@ -2129,7 +2249,16 @@ pub fn forward_scratch(
+@@ -2128,7 +2248,16 @@ pub fn forward_scratch(
          gpu.hip
              .memcpy_htod(&scratch.pos_buf, &pos_i32.to_ne_bytes())?;
          forward_scratch_layers(
@@ -3070,7 +3070,7 @@ index 94a19d679..4ade2fa13 100644
          )?;
      }
      if gpu.replay.should_auto_finalize_capture() {
-@@ -2253,6 +2382,7 @@ pub fn forward_scratch_with_hidden(
+@@ -2252,6 +2381,7 @@ pub fn forward_scratch_with_hidden(
          scratch,
          Some(hidden_rb),
          None,
@@ -3078,7 +3078,7 @@ index 94a19d679..4ade2fa13 100644
      )?;
      hidden_rb.advance_head();
      Ok(())
-@@ -2290,7 +2420,7 @@ pub fn forward_scratch_embed(
+@@ -2289,7 +2419,7 @@ pub fn forward_scratch_embed(
      };
      gpu.hip.memcpy_htod(&scratch.x.buf, bytes)?;
      forward_scratch_layers(
@@ -3087,7 +3087,7 @@ index 94a19d679..4ade2fa13 100644
      )
  }
  
-@@ -2390,6 +2520,7 @@ pub fn forward_scratch_mrope(
+@@ -2389,6 +2519,7 @@ pub fn forward_scratch_mrope(
          scratch,
          None,
          Some(mc),
@@ -3095,7 +3095,7 @@ index 94a19d679..4ade2fa13 100644
      )
  }
  
-@@ -2450,16 +2581,29 @@ pub fn forward_scratch_embed_mrope(
+@@ -2449,16 +2580,29 @@ pub fn forward_scratch_embed_mrope(
          scratch,
          None,
          Some(mc),
@@ -3130,7 +3130,7 @@ index 94a19d679..4ade2fa13 100644
  #[allow(clippy::too_many_arguments)]
  fn forward_scratch_layers(
      gpu: &mut Gpu,
-@@ -2471,7 +2615,34 @@ fn forward_scratch_layers(
+@@ -2470,7 +2614,34 @@ fn forward_scratch_layers(
      s: &Qwen35Scratch,
      hidden_rb: Option<&mut HiddenStateRingBuffer>,
      mrope: Option<&MropeCtx>,
@@ -3165,7 +3165,7 @@ index 94a19d679..4ade2fa13 100644
      let ctx = DispatchCtx::new(gpu);
      if let Some(mc) = mrope {
          debug_assert_eq!(
-@@ -2570,15 +2741,21 @@ fn forward_scratch_layers(
+@@ -2569,15 +2740,21 @@ fn forward_scratch_layers(
          }
      }
  
@@ -3195,7 +3195,7 @@ index 94a19d679..4ade2fa13 100644
  }
  
  /// One dense layer's decode steps on `s.x` at `pos` (position already in
-@@ -5111,7 +5288,87 @@ pub(crate) fn lower_variant(v: Q35Variant) -> LayerProgram {
+@@ -5110,7 +5287,87 @@ pub(crate) fn lower_variant(v: Q35Variant) -> LayerProgram {
      }
  }
  
@@ -3284,7 +3284,7 @@ index 94a19d679..4ade2fa13 100644
  /// layer's weights + shared scratch/state by reference; rebuilt each layer
  /// iteration so the borrows stay scoped. `kv_cache` is the only `&mut` (DeltaNet
  /// state is mutated through interior-mutable GpuTensor buffers via shared refs).
-@@ -5124,6 +5381,10 @@ pub(crate) struct Qwen35Bindings<'a> {
+@@ -5123,6 +5380,10 @@ pub(crate) struct Qwen35Bindings<'a> {
      pub(crate) pos: usize,
      pub(crate) layer_idx: usize,
      pub(crate) delta_layer_idx: usize,
@@ -3295,7 +3295,7 @@ index 94a19d679..4ade2fa13 100644
      pub(crate) precomputed_attn_x_rot: bool,
      pub(crate) fa_output_prerotated: bool,
      pub(crate) defer_routed_combine: bool,
-@@ -5186,39 +5447,555 @@ fn moe_ffn_host_mapped(gpu: &Gpu, ffn: &MoeFfnWeights) -> bool {
+@@ -5185,39 +5446,555 @@ fn moe_ffn_host_mapped(gpu: &Gpu, ffn: &MoeFfnWeights) -> bool {
          || gpu.host_located(&ffn.shared_expert.down.buf)
  }
  
@@ -3867,7 +3867,7 @@ index 94a19d679..4ade2fa13 100644
      }
  
      fn run_norm(
-@@ -5577,6 +6354,108 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -5576,6 +6353,108 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
      }
  }
  
@@ -3976,7 +3976,7 @@ index 94a19d679..4ade2fa13 100644
  /// Certified gfx1100 Radiowave schedule: retain each non-final routed-MoE
  /// result in expanded scratch and let the next layer combine it while producing
  /// that layer's normalized MQ activation. The whole-model admission check is
-@@ -5660,6 +6539,103 @@ fn moe_combine_next_rms_enabled(gpu: &Gpu, weights: &Qwen35Weights, config: &Qwe
+@@ -5659,6 +6538,103 @@ fn moe_combine_next_rms_enabled(gpu: &Gpu, weights: &Qwen35Weights, config: &Qwe
      })
  }
  
@@ -4080,7 +4080,7 @@ index 94a19d679..4ade2fa13 100644
  /// Forward pass returning logits ON GPU (no download). Caller must free the tensor.
  /// Use with gpu.sample_top_p() after applying CPU-side n-gram blocking via download/modify/upload.
  pub fn forward_gpu(
-@@ -5888,6 +6864,24 @@ mod tests {
+@@ -5887,6 +6863,24 @@ mod tests {
          assert_eq!(lower_variant(Q35Variant::FullAttnMoe).len(), 4);
      }
  
@@ -4106,7 +4106,7 @@ index 94a19d679..4ade2fa13 100644
      fn ar_graph_is_ineligible_after_kv_compaction() {
          assert!(ar_graph_eligible_for_kv(true, 0, false));
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/load.rs b/crates/hipfire-arch-qwen35/src/qwen35/load.rs
-index 845f1b678..3ea73d930 100644
+index 845f1b6782c34d6f0fcd974137a755eecea032d6..3ea73d93082eba34800b9da643d553bc2ff2b350 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/load.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/load.rs
 @@ -8,6 +8,8 @@
@@ -4583,7 +4583,7 @@ index 845f1b678..3ea73d930 100644
 +    Ok(out)
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/weights.rs b/crates/hipfire-arch-qwen35/src/qwen35/weights.rs
-index 20746354b..dd17541e7 100644
+index 20746354b06224b61600a3bee6e2e27963d5d722..dd17541e7c992ec99f863df3161db1ac7b6b1640 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/weights.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/weights.rs
 @@ -128,6 +128,47 @@ pub struct DeltaNetLayerWeights {
@@ -4822,7 +4822,7 @@ index 20746354b..dd17541e7 100644
          Qwen35Weights {
              token_embd,
 diff --git a/crates/hipfire-arch-qwen35/src/serve_engine.rs b/crates/hipfire-arch-qwen35/src/serve_engine.rs
-index 4cab5143c..82fbdd9cd 100644
+index 4cab5143cf5a4b93a84bb1afcd6d57f6a79e654e..82fbdd9cd0498a8a1608d35ff97586c5bb8a32cb 100644
 --- a/crates/hipfire-arch-qwen35/src/serve_engine.rs
 +++ b/crates/hipfire-arch-qwen35/src/serve_engine.rs
 @@ -366,7 +366,68 @@ impl hipfire_runtime::serve::SlotEngineHandle for SlotEngine {
@@ -5124,7 +5124,7 @@ index 4cab5143c..82fbdd9cd 100644
      rig.sample_params[slot.0] = sample_params;
      // A prefix-cache hit's shared pages are already radix-owned up to
 diff --git a/crates/hipfire-arch-qwen35/src/shared_weights.rs b/crates/hipfire-arch-qwen35/src/shared_weights.rs
-index c30e699d8..e74e7904a 100644
+index c30e699d870424704e1b52bd663882c6c0c144df..e74e7904a60b73232735fa5c09666bf6d4dd40ca 100644
 --- a/crates/hipfire-arch-qwen35/src/shared_weights.rs
 +++ b/crates/hipfire-arch-qwen35/src/shared_weights.rs
 @@ -195,6 +195,9 @@ dtype_table! {
@@ -5138,7 +5138,7 @@ index c30e699d8..e74e7904a 100644
  
  fn embd_tag(f: EmbeddingFormat) -> SwResult<u8> {
 diff --git a/crates/hipfire-dispatch-tests/src/dtype.rs b/crates/hipfire-dispatch-tests/src/dtype.rs
-index 415c94cfd..a5c45ac2f 100644
+index 415c94cfd9a8a2f29587cdd7b39cd43a9c552a98..a5c45ac2f509b5f91facfb1e79d7d1b581fc37ed 100644
 --- a/crates/hipfire-dispatch-tests/src/dtype.rs
 +++ b/crates/hipfire-dispatch-tests/src/dtype.rs
 @@ -27,6 +27,13 @@ const QUANTIZED_DTYPES: &[DType] = &[
@@ -5205,7 +5205,7 @@ index 415c94cfd..a5c45ac2f 100644
 +    }
 +}
 diff --git a/crates/hipfire-dispatch/Cargo.toml b/crates/hipfire-dispatch/Cargo.toml
-index 812d34ea6..6e9e4bc69 100644
+index 812d34ea6f1f9ec4b91ae76b75db280379f6e997..6e9e4bc691dc9eb761ea0aa234dd6e080e490580 100644
 --- a/crates/hipfire-dispatch/Cargo.toml
 +++ b/crates/hipfire-dispatch/Cargo.toml
 @@ -10,6 +10,10 @@ hipfire-cpu = { path = "../hipfire-cpu" }
@@ -5220,7 +5220,7 @@ index 812d34ea6..6e9e4bc69 100644
  [dev-dependencies]
  # Worker-count determinism tests build their own pools.
 diff --git a/crates/hipfire-dispatch/src/coverage_tests.rs b/crates/hipfire-dispatch/src/coverage_tests.rs
-index 8699e14a2..105ba1cf8 100644
+index 8699e14a2bca2b3143a8148f78d40d4504c3b594..105ba1cf80ebc349a3800d9034d53b675fd39ea7 100644
 --- a/crates/hipfire-dispatch/src/coverage_tests.rs
 +++ b/crates/hipfire-dispatch/src/coverage_tests.rs
 @@ -561,7 +561,13 @@ fn moe_decode_pre_guard_admits_fallback_and_rejects_invalid() {
@@ -5259,7 +5259,7 @@ index 8699e14a2..105ba1cf8 100644
  /// then the FFN/qkv used Prerotated (the second panic domino). Lock every variant
  /// these dtypes are actually dispatched through.
 diff --git a/crates/hipfire-dispatch/src/families/gemv.rs b/crates/hipfire-dispatch/src/families/gemv.rs
-index ddee96c14..1f835642f 100644
+index ddee96c143895647553e7424285e5165fced03fb..1f835642f4524a35df8abbfd07eeac6872f0e4f6 100644
 --- a/crates/hipfire-dispatch/src/families/gemv.rs
 +++ b/crates/hipfire-dispatch/src/families/gemv.rs
 @@ -172,6 +172,14 @@ pub fn select_rotation_variant(
@@ -5309,7 +5309,7 @@ index ddee96c14..1f835642f 100644
          for dtype in all {
 diff --git a/crates/hipfire-dispatch/src/pipeline/escha.rs b/crates/hipfire-dispatch/src/pipeline/escha.rs
 new file mode 100644
-index 000000000..a6aa4e40a
+index 0000000000000000000000000000000000000000..a6aa4e40a3128da0799f3053e56ad5c7da408f82
 --- /dev/null
 +++ b/crates/hipfire-dispatch/src/pipeline/escha.rs
 @@ -0,0 +1,61 @@
@@ -5376,7 +5376,7 @@ index 000000000..a6aa4e40a
 +}
 \ No newline at end of file
 diff --git a/crates/hipfire-dispatch/src/pipeline/mod.rs b/crates/hipfire-dispatch/src/pipeline/mod.rs
-index 85f54cdd2..9402514df 100644
+index 85f54cdd290f204b14097614b866e06bfa739902..9402514dfd0b227d00f994533b39f93c970e4b43 100644
 --- a/crates/hipfire-dispatch/src/pipeline/mod.rs
 +++ b/crates/hipfire-dispatch/src/pipeline/mod.rs
 @@ -126,6 +126,12 @@ impl RowsRoute {
@@ -5394,7 +5394,7 @@ index 85f54cdd2..9402514df 100644
  fn reject_mq4g128v2(dtype: DType, family: &'static str) -> Result<(), DispatchError> {
 diff --git a/crates/hipfire-dispatch/src/pipeline/route_trace.rs b/crates/hipfire-dispatch/src/pipeline/route_trace.rs
 new file mode 100644
-index 000000000..36524b91d
+index 0000000000000000000000000000000000000000..36524b91d13046ecfa9d6af33d33730103da6c71
 --- /dev/null
 +++ b/crates/hipfire-dispatch/src/pipeline/route_trace.rs
 @@ -0,0 +1,144 @@
@@ -5543,7 +5543,7 @@ index 000000000..36524b91d
 +    let _ = f.write_all(&bytes);
 +}
 diff --git a/crates/hipfire-dispatch/src/tables/gemv_table.rs b/crates/hipfire-dispatch/src/tables/gemv_table.rs
-index 8e5bdc399..20b0babcd 100644
+index 8e5bdc399082d4dfeb12ac03b8c3761726c2d63e..20b0babcd8819844ece1cd40f05be7bd67e5d835 100644
 --- a/crates/hipfire-dispatch/src/tables/gemv_table.rs
 +++ b/crates/hipfire-dispatch/src/tables/gemv_table.rs
 @@ -64,11 +64,14 @@ fn register_plain(registry: &mut KernelRegistry) {
@@ -5611,7 +5611,7 @@ index 8e5bdc399..20b0babcd 100644
              tile: TileImpl::None,
          });
 diff --git a/crates/hipfire-dispatch/src/tables/mod.rs b/crates/hipfire-dispatch/src/tables/mod.rs
-index 56161099c..f04fddf47 100644
+index 56161099cc5779b237492e88825d78cd0d015f2f..f04fddf473f2a044194e978046ce9e36409c4ed9 100644
 --- a/crates/hipfire-dispatch/src/tables/mod.rs
 +++ b/crates/hipfire-dispatch/src/tables/mod.rs
 @@ -121,6 +121,11 @@ impl ArchPredicate {
@@ -5627,7 +5627,7 @@ index 56161099c..f04fddf47 100644
      }
  }
 diff --git a/crates/hipfire-dispatch/src/tests.rs b/crates/hipfire-dispatch/src/tests.rs
-index cb05a2e76..9a95dcc2a 100644
+index cb05a2e764c811fc8dc2fe4565f8358706f1b329..9a95dcc2ac4b20206246b0ca36228269cf2769e5 100644
 --- a/crates/hipfire-dispatch/src/tests.rs
 +++ b/crates/hipfire-dispatch/src/tests.rs
 @@ -80,6 +80,17 @@ fn dp4a_variant(key: KernelKey) -> KernelVariant {
@@ -5770,7 +5770,7 @@ index cb05a2e76..9a95dcc2a 100644
  
  #[test]
 diff --git a/crates/hipfire-dispatch/src/types.rs b/crates/hipfire-dispatch/src/types.rs
-index 335d3b4a4..ec8af04e0 100644
+index 335d3b4a4c8801c4b498a8dbdd09a6330a5c9fd3..ec8af04e0f290b31b18ccae7ca9a5730a38f25a1 100644
 --- a/crates/hipfire-dispatch/src/types.rs
 +++ b/crates/hipfire-dispatch/src/types.rs
 @@ -112,6 +112,9 @@ pub enum RotationPlan {
@@ -5938,7 +5938,7 @@ index 335d3b4a4..ec8af04e0 100644
          );
      }
 diff --git a/crates/hipfire-loader/src/lib.rs b/crates/hipfire-loader/src/lib.rs
-index 1ebed8560..b16a0b35f 100644
+index 1ebed85609e04a954a50bac8fc11be963e5b672b..b16a0b35f2bde9203d6b02afa3a3d504b50e8830 100644
 --- a/crates/hipfire-loader/src/lib.rs
 +++ b/crates/hipfire-loader/src/lib.rs
 @@ -3032,7 +3032,7 @@ fn finish_qwen35_load(
@@ -5981,7 +5981,7 @@ index 1ebed8560..b16a0b35f 100644
                  if ctx.spec.mtp == Some(true) {
                      let reason = if errors.is_empty() {
 diff --git a/crates/hipfire-quantize/Cargo.toml b/crates/hipfire-quantize/Cargo.toml
-index 747b33e46..bed4b1588 100644
+index 747b33e4651822dcf85f20083dae71f80696fbf2..bed4b15882677f5afdd6068e6c5aecc0d6ac1304 100644
 --- a/crates/hipfire-quantize/Cargo.toml
 +++ b/crates/hipfire-quantize/Cargo.toml
 @@ -35,6 +35,7 @@ sha2.workspace = true
@@ -5994,7 +5994,7 @@ index 747b33e46..bed4b1588 100644
  # hipfire-quantize is a binary crate (no lib target), so the overlay
 diff --git a/crates/hipfire-quantize/src/escha_fold.rs b/crates/hipfire-quantize/src/escha_fold.rs
 new file mode 100644
-index 000000000..8c11ba123
+index 0000000000000000000000000000000000000000..8c11ba1239970dac5a11360b134880af5fe9d44a
 --- /dev/null
 +++ b/crates/hipfire-quantize/src/escha_fold.rs
 @@ -0,0 +1,237 @@
@@ -6237,7 +6237,7 @@ index 000000000..8c11ba123
 +}
 diff --git a/crates/hipfire-quantize/src/escha_ref.rs b/crates/hipfire-quantize/src/escha_ref.rs
 new file mode 100644
-index 000000000..598e96710
+index 0000000000000000000000000000000000000000..598e96710231f2943633bb64aec4ee2b37cdd30a
 --- /dev/null
 +++ b/crates/hipfire-quantize/src/escha_ref.rs
 @@ -0,0 +1,729 @@
@@ -6971,7 +6971,7 @@ index 000000000..598e96710
 +    }
 +}
 diff --git a/crates/hipfire-quantize/src/hfq.rs b/crates/hipfire-quantize/src/hfq.rs
-index 615be2732..3f6548f47 100644
+index 615be27328d464599e5b40de4865f50406f49d1e..3f6548f47ccf289649f5c3f967c897500b270a87 100644
 --- a/crates/hipfire-quantize/src/hfq.rs
 +++ b/crates/hipfire-quantize/src/hfq.rs
 @@ -58,7 +58,10 @@ impl QuantType {
@@ -7036,7 +7036,7 @@ index 615be2732..3f6548f47 100644
 +    }
  }
 diff --git a/crates/hipfire-quantize/src/lib.rs b/crates/hipfire-quantize/src/lib.rs
-index 3fc769f4a..7e4ecf41c 100644
+index 3fc769f4adf2a5790ce4d5c340dad5175a76545e..7e4ecf41cb6c3f1d9525c38e477ad87213e067e8 100644
 --- a/crates/hipfire-quantize/src/lib.rs
 +++ b/crates/hipfire-quantize/src/lib.rs
 @@ -1,5 +1,7 @@
@@ -7048,7 +7048,7 @@ index 3fc769f4a..7e4ecf41c 100644
  pub mod gptq;
  pub mod hessian_io;
 diff --git a/crates/hipfire-quantize/src/main.rs b/crates/hipfire-quantize/src/main.rs
-index cd5cc75c9..f270f7e1e 100644
+index cd5cc75c9cb387f4353da219d47ee80936fbc4cf..f270f7e1e7da837e2a3d284b7c2d8c7a046a2a37 100644
 --- a/crates/hipfire-quantize/src/main.rs
 +++ b/crates/hipfire-quantize/src/main.rs
 @@ -25,6 +25,7 @@ mod maple;
@@ -7060,7 +7060,7 @@ index cd5cc75c9..f270f7e1e 100644
  mod pipeline_gguf;
  mod pipeline_maple;
 diff --git a/crates/hipfire-quantize/src/pipeline.rs b/crates/hipfire-quantize/src/pipeline.rs
-index 8a0e80d81..9cafbef4c 100644
+index 8a0e80d812e5073f68d2c44b7f580596bf8190b3..9cafbef4cf0d2e9de71a5fcdc4f7aa75c57b62b7 100644
 --- a/crates/hipfire-quantize/src/pipeline.rs
 +++ b/crates/hipfire-quantize/src/pipeline.rs
 @@ -4818,6 +4818,20 @@ fn handle_early_special_formats(args: &QuantizeArgs) -> bool {
@@ -7086,7 +7086,7 @@ index 8a0e80d81..9cafbef4c 100644
  
 diff --git a/crates/hipfire-quantize/src/pipeline_escha.rs b/crates/hipfire-quantize/src/pipeline_escha.rs
 new file mode 100644
-index 000000000..7bd1ccd36
+index 0000000000000000000000000000000000000000..7bd1ccd36ad9bb9f585a8617e63f5a118115409d
 --- /dev/null
 +++ b/crates/hipfire-quantize/src/pipeline_escha.rs
 @@ -0,0 +1,1113 @@
@@ -119522,7 +119522,7 @@ HcmV?d00001
 
 diff --git a/crates/hipfire-quantize/tests/data/escha/fetch-goldens.sh b/crates/hipfire-quantize/tests/data/escha/fetch-goldens.sh
 new file mode 100755
-index 000000000..4440ca2c8
+index 0000000000000000000000000000000000000000..4440ca2c802d20c217c282a70a0b333a6a530b57
 --- /dev/null
 +++ b/crates/hipfire-quantize/tests/data/escha/fetch-goldens.sh
 @@ -0,0 +1,40 @@
@@ -120172,7 +120172,7 @@ HcmV?d00001
 
 diff --git a/crates/hipfire-quantize/tests/data/escha/moeblk_scores.f32 b/crates/hipfire-quantize/tests/data/escha/moeblk_scores.f32
 new file mode 100644
-index 000000000..78baa39d9
+index 0000000000000000000000000000000000000000..78baa39d912c25c95877827a5892d6f3a53a2355
 --- /dev/null
 +++ b/crates/hipfire-quantize/tests/data/escha/moeblk_scores.f32
 @@ -0,0 +1,3 @@
@@ -138442,7 +138442,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/crates/hipfire-registry/src/lib.rs b/crates/hipfire-registry/src/lib.rs
-index f6290fb51..df1458f0b 100644
+index f6290fb512893b7080898e797bb23dae9b1a97d7..df1458f0bcc8dd672ccc99d4d919c437790a92ee 100644
 --- a/crates/hipfire-registry/src/lib.rs
 +++ b/crates/hipfire-registry/src/lib.rs
 @@ -1937,6 +1937,15 @@ fn epoch_millis() -> u64 {
@@ -138499,7 +138499,7 @@ index f6290fb51..df1458f0b 100644
              }
              let sidecar = entry
 diff --git a/crates/hipfire-runtime/src/scheduler.rs b/crates/hipfire-runtime/src/scheduler.rs
-index d2dd3f89e..d6575b8ad 100644
+index d2dd3f89e61df9c5daccd2962b83d9f68bfefceb..d6575b8adb27eae76ecc32154604ec5ce6baf1b0 100644
 --- a/crates/hipfire-runtime/src/scheduler.rs
 +++ b/crates/hipfire-runtime/src/scheduler.rs
 @@ -291,6 +291,23 @@ impl Scheduler {
@@ -138579,7 +138579,7 @@ index d2dd3f89e..d6575b8ad 100644
                          if take == 0 {
                              continue;
 diff --git a/crates/hipfire-runtime/src/spec.rs b/crates/hipfire-runtime/src/spec.rs
-index eb4f27b56..ba509fc55 100644
+index eb4f27b567f5e108aa564eba2b2a5948a724d709..ba509fc55f10482bb98d2a6c6f282428bff8b32d 100644
 --- a/crates/hipfire-runtime/src/spec.rs
 +++ b/crates/hipfire-runtime/src/spec.rs
 @@ -1556,6 +1556,17 @@ impl<A: MtpDrafter> MtpSpeculator<A> {
@@ -138630,7 +138630,7 @@ index eb4f27b56..ba509fc55 100644
          w.committed.iter().copied(),
          next_seed,
 diff --git a/crates/hipfire-runtime/src/weight_backend.rs b/crates/hipfire-runtime/src/weight_backend.rs
-index 4318ac995..1464c8351 100644
+index 4318ac99593823395af7e0665dd15c1d30a9db99..1464c8351ffd785aca52360941460381c467ad0f 100644
 --- a/crates/hipfire-runtime/src/weight_backend.rs
 +++ b/crates/hipfire-runtime/src/weight_backend.rs
 @@ -1532,6 +1532,33 @@ pub trait WeightBackend {
@@ -138761,7 +138761,7 @@ index 4318ac995..1464c8351 100644
  
  #[cfg(test)]
 diff --git a/crates/rdna-compute/Cargo.toml b/crates/rdna-compute/Cargo.toml
-index 5036ca458..db1096a6b 100644
+index 5036ca458f6c5a137d41040ba4a411fe8ead95db..db1096a6b87a827634a247fe7ff21b7e45a54c1d 100644
 --- a/crates/rdna-compute/Cargo.toml
 +++ b/crates/rdna-compute/Cargo.toml
 @@ -31,6 +31,12 @@ sha2.workspace = true
@@ -138779,7 +138779,7 @@ index 5036ca458..db1096a6b 100644
  peacemaker-ir = { path = "../peacemaker-ir" }
 diff --git a/crates/rdna-compute/examples/bench_escha_decode_tiles.rs b/crates/rdna-compute/examples/bench_escha_decode_tiles.rs
 new file mode 100644
-index 000000000..56072b1b8
+index 0000000000000000000000000000000000000000..56072b1b8baf73a9307cda9b62fe5d03f34c1e06
 --- /dev/null
 +++ b/crates/rdna-compute/examples/bench_escha_decode_tiles.rs
 @@ -0,0 +1,64 @@
@@ -138849,7 +138849,7 @@ index 000000000..56072b1b8
 +}
 diff --git a/crates/rdna-compute/examples/bench_escha_dense_decode.rs b/crates/rdna-compute/examples/bench_escha_dense_decode.rs
 new file mode 100644
-index 000000000..e053c41f9
+index 0000000000000000000000000000000000000000..e053c41f982cd024d9f8d878435a1ab3fb1bd773
 --- /dev/null
 +++ b/crates/rdna-compute/examples/bench_escha_dense_decode.rs
 @@ -0,0 +1,169 @@
@@ -139024,7 +139024,7 @@ index 000000000..e053c41f9
 +}
 diff --git a/crates/rdna-compute/examples/bench_escha_grouped_gemm.rs b/crates/rdna-compute/examples/bench_escha_grouped_gemm.rs
 new file mode 100644
-index 000000000..82723d2d1
+index 0000000000000000000000000000000000000000..82723d2d1f7db5b1181b56da89232064089597fc
 --- /dev/null
 +++ b/crates/rdna-compute/examples/bench_escha_grouped_gemm.rs
 @@ -0,0 +1,403 @@
@@ -139433,7 +139433,7 @@ index 000000000..82723d2d1
 +}
 diff --git a/crates/rdna-compute/examples/bench_escha_h128.rs b/crates/rdna-compute/examples/bench_escha_h128.rs
 new file mode 100644
-index 000000000..e783b7898
+index 0000000000000000000000000000000000000000..e783b789814b8842028e08594dffa7f730d4a5c5
 --- /dev/null
 +++ b/crates/rdna-compute/examples/bench_escha_h128.rs
 @@ -0,0 +1,273 @@
@@ -139712,7 +139712,7 @@ index 000000000..e783b7898
 +}
 diff --git a/crates/rdna-compute/examples/test_escha_decode_gpu_vs_cpu.rs b/crates/rdna-compute/examples/test_escha_decode_gpu_vs_cpu.rs
 new file mode 100644
-index 000000000..a5e8e8d78
+index 0000000000000000000000000000000000000000..a5e8e8d7875c632ef6e1f554a8dbfbbf7df0d620
 --- /dev/null
 +++ b/crates/rdna-compute/examples/test_escha_decode_gpu_vs_cpu.rs
 @@ -0,0 +1,93 @@
@@ -139811,7 +139811,7 @@ index 000000000..a5e8e8d78
 +}
 diff --git a/crates/rdna-compute/examples/test_escha_h128_gpu_vs_cpu.rs b/crates/rdna-compute/examples/test_escha_h128_gpu_vs_cpu.rs
 new file mode 100644
-index 000000000..68ab806ad
+index 0000000000000000000000000000000000000000..68ab806ad1e89eda0f691d6d439767be1852530a
 --- /dev/null
 +++ b/crates/rdna-compute/examples/test_escha_h128_gpu_vs_cpu.rs
 @@ -0,0 +1,351 @@
@@ -140168,7 +140168,7 @@ index 000000000..68ab806ad
 +}
 diff --git a/crates/rdna-compute/examples/test_escha_native_gemv_gpu_vs_cpu.rs b/crates/rdna-compute/examples/test_escha_native_gemv_gpu_vs_cpu.rs
 new file mode 100644
-index 000000000..9bb56035b
+index 0000000000000000000000000000000000000000..9bb56035b2ab99420395baa1c014eb27e8dec5b0
 --- /dev/null
 +++ b/crates/rdna-compute/examples/test_escha_native_gemv_gpu_vs_cpu.rs
 @@ -0,0 +1,415 @@
@@ -140589,7 +140589,7 @@ index 000000000..9bb56035b
 +}
 diff --git a/crates/rdna-compute/examples/test_escha_router_f16_boundary.rs b/crates/rdna-compute/examples/test_escha_router_f16_boundary.rs
 new file mode 100644
-index 000000000..87cae0d86
+index 0000000000000000000000000000000000000000..87cae0d860ae8932afce5a714be7635a5cd92888
 --- /dev/null
 +++ b/crates/rdna-compute/examples/test_escha_router_f16_boundary.rs
 @@ -0,0 +1,212 @@
@@ -140806,7 +140806,7 @@ index 000000000..87cae0d86
 +    set
 +}
 diff --git a/crates/rdna-compute/src/dispatch.rs b/crates/rdna-compute/src/dispatch.rs
-index aa4ceeafe..b50fc014b 100644
+index f48bbdafd7f37dee268211af34b18287e05de2ed..db8860bba51f1c3d673c4a0a45d956513e2585ef 100644
 --- a/crates/rdna-compute/src/dispatch.rs
 +++ b/crates/rdna-compute/src/dispatch.rs
 @@ -879,6 +879,16 @@ pub enum DType {
@@ -140870,7 +140870,7 @@ index aa4ceeafe..b50fc014b 100644
          self.bind_thread()?;
          let numel: usize = shape.iter().product();
 diff --git a/crates/rdna-compute/src/gemm.rs b/crates/rdna-compute/src/gemm.rs
-index d2e44a5a1..3e16db2f8 100644
+index d2e44a5a180a55cd798d8027e8f6af23708960e6..3e16db2f8f505701327e3af29b237b8df8bd4b35 100644
 --- a/crates/rdna-compute/src/gemm.rs
 +++ b/crates/rdna-compute/src/gemm.rs
 @@ -28556,7 +28556,29 @@ impl Gpu {
@@ -140936,7 +140936,7 @@ index d2e44a5a1..3e16db2f8 100644
          let mut a_p = a.buf.as_ptr();
          let mut xp = x_f16_ptr;
 diff --git a/crates/rdna-compute/src/gemv.rs b/crates/rdna-compute/src/gemv.rs
-index 94f6acfd9..61db84bec 100644
+index 94f6acfd991428e78e953697c7f579d34a53066f..61db84becd63eb5ca2457940b5b498c41594f743 100644
 --- a/crates/rdna-compute/src/gemv.rs
 +++ b/crates/rdna-compute/src/gemv.rs
 @@ -1331,6 +1331,78 @@ mod mq6_rows_split_tests {
@@ -142735,7 +142735,7 @@ index 94f6acfd9..61db84bec 100644
 +    }
 +}
 diff --git a/crates/rdna-compute/src/kernel_registry.rs b/crates/rdna-compute/src/kernel_registry.rs
-index 264bac163..3f82eefd5 100644
+index c925bf3c5b85cec67d156025700f460b538f63bb..8b5bf661a495e95410ed3da42ab6172a2d253a46 100644
 --- a/crates/rdna-compute/src/kernel_registry.rs
 +++ b/crates/rdna-compute/src/kernel_registry.rs
 @@ -6410,6 +6410,81 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
@@ -142820,7 +142820,7 @@ index 264bac163..3f82eefd5 100644
      Ok(entries)
  }
  
-@@ -12278,6 +12353,31 @@ mod tests {
+@@ -12288,6 +12363,31 @@ mod tests {
                  "{module} must not be a P0 module"
              );
          }
@@ -142852,7 +142852,7 @@ index 264bac163..3f82eefd5 100644
          assert_eq!(
              registry.len(),
              count
-@@ -12325,7 +12425,8 @@ mod tests {
+@@ -12335,7 +12435,8 @@ mod tests {
                  + ARGMAX_PAIR_MERGE_ADDED_MODULES.len()
                  + TRUNK_REDUCTION_PARTITION_ADDED_MODULES.len()
                  + TOPK8_ROWS_ADDED_MODULES.len()
@@ -142863,7 +142863,7 @@ index 264bac163..3f82eefd5 100644
          );
          let default_prefill = by_name
 diff --git a/crates/rdna-compute/src/kernels.rs b/crates/rdna-compute/src/kernels.rs
-index 12c12f2f3..eb852e5dd 100644
+index 12c12f2f3e2f9bf5ab3fd38b9dfaae9cf9de3c4a..eb852e5dd06500cd93c5ae56d83e889b5f210385 100644
 --- a/crates/rdna-compute/src/kernels.rs
 +++ b/crates/rdna-compute/src/kernels.rs
 @@ -8248,6 +8248,64 @@ pub const TOPK8_ROWS_MQ6G256V2_SRC: &str = concat!(
@@ -142949,7 +142949,7 @@ index 12c12f2f3..eb852e5dd 100644
  /// positions[] array. Used by the batched prefill FA path.
  #[cfg(feature = "deltanet")]
 diff --git a/crates/rdna-compute/src/lib.rs b/crates/rdna-compute/src/lib.rs
-index b354bdfac..02fcd414a 100644
+index b354bdfac97722d89af825ef707152b319d2bb6a..02fcd414a37d60c3dea8b3d559c5ad423c02fec7 100644
 --- a/crates/rdna-compute/src/lib.rs
 +++ b/crates/rdna-compute/src/lib.rs
 @@ -211,6 +211,8 @@ pub use dispatch::{
@@ -142986,7 +142986,7 @@ index b354bdfac..02fcd414a 100644
 +    ESCHA_H128_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
 +}
 diff --git a/crates/rdna-compute/src/norm.rs b/crates/rdna-compute/src/norm.rs
-index c3f2f5bbd..ba2134893 100644
+index c3f2f5bbd3150960037f20ac811af6031cdb1a47..ba2134893f485acfaa193c3e77eccecec52e53e5 100644
 --- a/crates/rdna-compute/src/norm.rs
 +++ b/crates/rdna-compute/src/norm.rs
 @@ -2744,6 +2744,62 @@ impl Gpu {
@@ -143053,7 +143053,7 @@ index c3f2f5bbd..ba2134893 100644
      #[cfg(feature = "deltanet")]
      /// Repeat-interleave Q and K key heads up to value heads count.
 diff --git a/crates/rdna-compute/src/scratch.rs b/crates/rdna-compute/src/scratch.rs
-index 7d052d062..3ebfb3277 100644
+index ffbfbf129ccc0ae41ea68aa05386a0254d688e30..db32b0dd82d5ecd2f5027142f672008f61896e9a 100644
 --- a/crates/rdna-compute/src/scratch.rs
 +++ b/crates/rdna-compute/src/scratch.rs
 @@ -553,6 +553,17 @@ pub struct ScratchState {
@@ -143342,7 +143342,7 @@ index 7d052d062..3ebfb3277 100644
 +    }
 +}
 diff --git a/crates/rdna-compute/tests/fixtures/all-launcher-abi/inventory.json b/crates/rdna-compute/tests/fixtures/all-launcher-abi/inventory.json
-index bb1c993dd..f7f275b45 100644
+index bb1c993dd60ac514bab5229a202580e8e3cb33e6..f7f275b45dcd704d5435f894d88f72d743161b86 100644
 --- a/crates/rdna-compute/tests/fixtures/all-launcher-abi/inventory.json
 +++ b/crates/rdna-compute/tests/fixtures/all-launcher-abi/inventory.json
 @@ -330,6 +330,11 @@
@@ -143358,7 +143358,7 @@ index bb1c993dd..f7f275b45 100644
        "ffn_grouped_activation_rotate_i8.gfx1201.hip": "new Raon fused W4A8 down producer (pfx G5); launchers ffn_activation_grouped_rotate_i8_f32 / ffn_activation_rows_rotate_i8_f32 in rdna-compute ffn_activation.rs reviewed against FFN_GROUPED_ROTATE_I8_ENTRY / FFN_ROWS_ROTATE_I8_ENTRY: 8 / 7 pointers then 8 / 7 i32 then 2 f32, order, count and types match in both the params array and the KernargBlob; no existing ABI changed, so it stays outside the changed catalogue",
        "ffn_moe_combine_policy.hip": "new Raon FFN/MoE kernel (a672a16763), absent from the ABI-change receipt of 38ce67a44; launcher in rdna-compute ffn_activation.rs reviewed: params order, count and types match the kernarg order in the source header; no existing ABI changed, so it stays outside the changed catalogue",
 diff --git a/crates/saddle-lab/examples/infer.rs b/crates/saddle-lab/examples/infer.rs
-index cc9ee43e4..10bbf1ea9 100644
+index cc9ee43e41e5dfd1303180de3fe59d27ec1cdec3..10bbf1ea9a607b0b752a2d87c685316b702206b6 100644
 --- a/crates/saddle-lab/examples/infer.rs
 +++ b/crates/saddle-lab/examples/infer.rs
 @@ -37,7 +37,7 @@ fn main() {
@@ -143669,7 +143669,7 @@ index cc9ee43e4..10bbf1ea9 100644
          }
          llama::apply_repeat_penalty(
 diff --git a/crates/saddle-lab/examples/run.rs b/crates/saddle-lab/examples/run.rs
-index 39a1b5ce1..ce73a0c20 100644
+index 39a1b5ce1dd1b9f6c339a9a55dcfd95833a3e3c5..ce73a0c20c1dfd8de717e6154651598b955a02ef 100644
 --- a/crates/saddle-lab/examples/run.rs
 +++ b/crates/saddle-lab/examples/run.rs
 @@ -482,10 +482,18 @@ fn main() {
@@ -143695,7 +143695,7 @@ index 39a1b5ce1..ce73a0c20 100644
                      );
 diff --git a/crates/saddle-lab/examples/tokenizer_roundtrip.rs b/crates/saddle-lab/examples/tokenizer_roundtrip.rs
 new file mode 100644
-index 000000000..4ea7c3016
+index 0000000000000000000000000000000000000000..4ea7c30160fd64dc02097d636b6434a2c8a5aab9
 --- /dev/null
 +++ b/crates/saddle-lab/examples/tokenizer_roundtrip.rs
 @@ -0,0 +1,69 @@
@@ -143769,7 +143769,7 @@ index 000000000..4ea7c3016
 +    std::process::exit(if bad > 0 { 1 } else { 0 });
 +}
 diff --git a/docs/MODELS.md b/docs/MODELS.md
-index e2afaa256..9fe481cce 100644
+index e2afaa256607a3c4622669cffdd1b3365a8abb53..9fe481ccecd65016088f0b75e2d5fafa43a3fa58 100644
 --- a/docs/MODELS.md
 +++ b/docs/MODELS.md
 @@ -71,6 +71,12 @@ Sizes below are **registry declarations**, not a substitute for runtime MoE layo
@@ -143786,7 +143786,7 @@ index e2afaa256..9fe481cce 100644
  | `qwen3.6:35b-a3b-mq4p` | `qwen3.6-35b-a3b.mq4p` | 19.8 | 22 | | MQ4+P graded |
  | `qwen3.6:35b-a3b-mfp4` | `qwen3.6-35b-a3b.mfp4` | 20.2 | 22 | | MFP4-E8 |
 diff --git a/docs/VALIDATION.md b/docs/VALIDATION.md
-index 4403817c5..3e4a4433f 100644
+index 4403817c5b44dbd0cbd411d8eacd0c7bec0af4a2..3e4a4433f6b66fe41e2e003acd1481914ece2d41 100644
 --- a/docs/VALIDATION.md
 +++ b/docs/VALIDATION.md
 @@ -336,7 +336,7 @@ Narrow roles. Do not widen a harness into a universal gate.
@@ -143847,7 +143847,7 @@ index 4403817c5..3e4a4433f 100644
  ## Retired gates (historical only)
 diff --git a/docs/investigations/2026-09-04-infer-ngram-block-prompt-history.md b/docs/investigations/2026-09-04-infer-ngram-block-prompt-history.md
 new file mode 100644
-index 000000000..3afa4298f
+index 0000000000000000000000000000000000000000..3afa4298fbf037ea987a4d7c1e8e781eb57f2c1b
 --- /dev/null
 +++ b/docs/investigations/2026-09-04-infer-ngram-block-prompt-history.md
 @@ -0,0 +1,170 @@
@@ -144023,7 +144023,7 @@ index 000000000..3afa4298f
 +  are noise; `--temp 0` was added so comparisons mean something.
 diff --git a/docs/plans/escha-w2-phase1.md b/docs/plans/escha-w2-phase1.md
 new file mode 100644
-index 000000000..6c6cf9861
+index 0000000000000000000000000000000000000000..6c6cf98610adff26335a84c0351e9bf1ed088653
 --- /dev/null
 +++ b/docs/plans/escha-w2-phase1.md
 @@ -0,0 +1,2369 @@
@@ -146398,7 +146398,7 @@ index 000000000..6c6cf9861
 +- **Qwen3.8-27B**: 400 escha tensors over 10 projections, the 3-way `FusedQkvQ8_0` path, and arch-5 bias slots.
 diff --git a/docs/plans/escha-w2-port-design.md b/docs/plans/escha-w2-port-design.md
 new file mode 100644
-index 000000000..32db42e97
+index 0000000000000000000000000000000000000000..32db42e97e70c2ed0492be9d48e4b1cd78b40310
 --- /dev/null
 +++ b/docs/plans/escha-w2-port-design.md
 @@ -0,0 +1,880 @@
@@ -147283,7 +147283,7 @@ index 000000000..32db42e97
 +- `docs/architecture-ids.md` — arch 5 and 6 are `hipfire-arch-qwen35`.
 +- `kernels/src/gemv_mq4g128.hip` — existing 128-point FWHT butterfly.
 diff --git a/docs/quant-formats/qt-register.txt b/docs/quant-formats/qt-register.txt
-index a6afad31b..0f4df195d 100644
+index a6afad31b0d5e234017ad16beb9b5dba13a04325..0f4df195db5a2f83c7e937c35007db331f558061 100644
 --- a/docs/quant-formats/qt-register.txt
 +++ b/docs/quant-formats/qt-register.txt
 @@ -76,6 +76,8 @@
@@ -147297,7 +147297,7 @@ index a6afad31b..0f4df195d 100644
  47  MQ6G256V2     passthrough
 diff --git a/kernels/src/escha_bare_to_outmajor.hip b/kernels/src/escha_bare_to_outmajor.hip
 new file mode 100644
-index 000000000..6ff41fc22
+index 0000000000000000000000000000000000000000..6ff41fc22bdfd5cc1d92e0fcfe1130d65199928a
 --- /dev/null
 +++ b/kernels/src/escha_bare_to_outmajor.hip
 @@ -0,0 +1,117 @@
@@ -147420,7 +147420,7 @@ index 000000000..6ff41fc22
 +}
 diff --git a/kernels/src/escha_decode_tiles.hip b/kernels/src/escha_decode_tiles.hip
 new file mode 100644
-index 000000000..0b811356d
+index 0000000000000000000000000000000000000000..0b811356d539c67c2acdb398fc1088f1874a7ec7
 --- /dev/null
 +++ b/kernels/src/escha_decode_tiles.hip
 @@ -0,0 +1,105 @@
@@ -147531,7 +147531,7 @@ index 000000000..0b811356d
 +}
 diff --git a/kernels/src/escha_h128.hip b/kernels/src/escha_h128.hip
 new file mode 100644
-index 000000000..2cf8240a5
+index 0000000000000000000000000000000000000000..2cf8240a5345c9faf0f583ebf2a8c97e8ebf8c3c
 --- /dev/null
 +++ b/kernels/src/escha_h128.hip
 @@ -0,0 +1,272 @@
@@ -147809,7 +147809,7 @@ index 000000000..2cf8240a5
 +}
 diff --git a/kernels/src/escha_moe_gemm_grouped.hip b/kernels/src/escha_moe_gemm_grouped.hip
 new file mode 100644
-index 000000000..27e760bfe
+index 0000000000000000000000000000000000000000..27e760bfe40d4992ad120845f5a42c4627cab041
 --- /dev/null
 +++ b/kernels/src/escha_moe_gemm_grouped.hip
 @@ -0,0 +1,358 @@
@@ -148173,7 +148173,7 @@ index 000000000..27e760bfe
 +ESCHA_GROUPED_GEMM(escha_gemm_grouped_k3_r8_c8, 3, 8, 8)
 diff --git a/kernels/src/escha_moe_gemm_grouped_wmma.hip b/kernels/src/escha_moe_gemm_grouped_wmma.hip
 new file mode 100644
-index 000000000..70d1e9464
+index 0000000000000000000000000000000000000000..70d1e94647e5c2810483608c72f06396c4dc5092
 --- /dev/null
 +++ b/kernels/src/escha_moe_gemm_grouped_wmma.hip
 @@ -0,0 +1,232 @@
@@ -148411,7 +148411,7 @@ index 000000000..70d1e9464
 +ESCHA_WMMA_GEMM(escha_gemm_grouped_wmma_k3, 3, 8)
 diff --git a/kernels/src/escha_moe_gemv_k8_indexed.hip b/kernels/src/escha_moe_gemv_k8_indexed.hip
 new file mode 100644
-index 000000000..4590b1558
+index 0000000000000000000000000000000000000000..4590b15584bc78cfa26633426b27e668568760fb
 --- /dev/null
 +++ b/kernels/src/escha_moe_gemv_k8_indexed.hip
 @@ -0,0 +1,212 @@
@@ -148629,7 +148629,7 @@ index 000000000..4590b1558
 +}
 diff --git a/kernels/src/escha_moe_gemv_native.hip b/kernels/src/escha_moe_gemv_native.hip
 new file mode 100644
-index 000000000..b199f0653
+index 0000000000000000000000000000000000000000..b199f0653a3ba99b5842860333565795e0f57640
 --- /dev/null
 +++ b/kernels/src/escha_moe_gemv_native.hip
 @@ -0,0 +1,545 @@
@@ -149179,7 +149179,7 @@ index 000000000..b199f0653
 +    escha_gemv_f16_body<true>(expert_ptrs, topk_indices, x_batch, y_batch, M, K);
 +}
 diff --git a/kernels/src/gemm_gate_up_hfq6g256_wmma.hip b/kernels/src/gemm_gate_up_hfq6g256_wmma.hip
-index b75b01646..72dbeebbd 100644
+index b75b01646cea6904fa59674d2a7a73a9669c1ae7..72dbeebbd2df3d2609bc5e5e8dab5fa43ae1063d 100644
 --- a/kernels/src/gemm_gate_up_hfq6g256_wmma.hip
 +++ b/kernels/src/gemm_gate_up_hfq6g256_wmma.hip
 @@ -87,7 +87,14 @@ extern "C" __global__ void gemm_gate_up_hfq6g256_wmma(
@@ -149208,7 +149208,7 @@ index b75b01646..72dbeebbd 100644
              // Load both X tiles early (consecutive addresses — prefetcher-friendly)
              half16_t b_a = *(const half16_t*)(x_base + kt * 16);
 diff --git a/kernels/src/gemm_gate_up_mq6g256v2_wmma.hip b/kernels/src/gemm_gate_up_mq6g256v2_wmma.hip
-index dac4e9f29..5847b03a5 100644
+index dac4e9f2973a0a58e222f2408d32530b6cd983f4..5847b03a52ca7dd84d9703016ce35f0142f2a22a 100644
 --- a/kernels/src/gemm_gate_up_mq6g256v2_wmma.hip
 +++ b/kernels/src/gemm_gate_up_mq6g256v2_wmma.hip
 @@ -94,14 +94,21 @@ extern "C" __global__ void gemm_gate_up_mq6g256v2_wmma(
@@ -149236,7 +149236,7 @@ index dac4e9f29..5847b03a5 100644
              half16_t b_a = *(const half16_t*)(x_base + kt * 16);
              half16_t b_b = *(const half16_t*)(x_base + (kt + 1) * 16);
 diff --git a/kernels/src/gemm_hfq6g256_moe_grouped_wmma.gfx1151.hip b/kernels/src/gemm_hfq6g256_moe_grouped_wmma.gfx1151.hip
-index 1a7dcf8bc..dfa50a922 100644
+index 1a7dcf8bc86ac3b5907e549da165999a12ce9e65..dfa50a922a2cfa2f557da74585cdf34fef38bb64 100644
 --- a/kernels/src/gemm_hfq6g256_moe_grouped_wmma.gfx1151.hip
 +++ b/kernels/src/gemm_hfq6g256_moe_grouped_wmma.gfx1151.hip
 @@ -79,11 +79,18 @@ extern "C" __global__ void gemm_hfq6g256_moe_grouped_wmma_gfx1151(
@@ -149261,7 +149261,7 @@ index 1a7dcf8bc..dfa50a922 100644
              half16_t b_a, b_b;
              if (xg != nullptr) {
 diff --git a/kernels/src/gemm_hfq6g256_residual_wmma_k2.hip b/kernels/src/gemm_hfq6g256_residual_wmma_k2.hip
-index da4e64d48..637aa40c0 100644
+index da4e64d4865e1266e76636393e5b9f82cf39e893..637aa40c08e4d3dcf0304b174707d0c1e529e5dd 100644
 --- a/kernels/src/gemm_hfq6g256_residual_wmma_k2.hip
 +++ b/kernels/src/gemm_hfq6g256_residual_wmma_k2.hip
 @@ -78,7 +78,14 @@ extern "C" __global__ void gemm_hfq6g256_residual_wmma_k2(
@@ -149290,7 +149290,7 @@ index da4e64d48..637aa40c0 100644
              // Load both X tiles early (consecutive addresses -- prefetcher-friendly)
              half16_t b_a = *(const half16_t*)(xg + kt * 16);
 diff --git a/kernels/src/gemm_mq6g256v2_residual_wmma.hip b/kernels/src/gemm_mq6g256v2_residual_wmma.hip
-index b11cc3c9d..89e1cfcae 100644
+index b11cc3c9dab19d417d376200e3d942e184d4c66e..89e1cfcaebe3a826aaf72eb73fd08900bd8fed10 100644
 --- a/kernels/src/gemm_mq6g256v2_residual_wmma.hip
 +++ b/kernels/src/gemm_mq6g256v2_residual_wmma.hip
 @@ -90,7 +90,14 @@ extern "C" __global__ void gemm_mq6g256v2_residual_wmma(
@@ -149319,7 +149319,7 @@ index b11cc3c9d..89e1cfcae 100644
              half16_t b_a = *(const half16_t*)(xg + kt * 16);
              half16_t b_b = *(const half16_t*)(xg + (kt + 1) * 16);
 diff --git a/kernels/src/gemm_qkv_hfq6g256_wmma.hip b/kernels/src/gemm_qkv_hfq6g256_wmma.hip
-index 15d191294..1068e5c8b 100644
+index 15d1912940037489b0d51c98ce2ef762165942fa..1068e5c8b16e0c6544a719f182c39f541fbc4636 100644
 --- a/kernels/src/gemm_qkv_hfq6g256_wmma.hip
 +++ b/kernels/src/gemm_qkv_hfq6g256_wmma.hip
 @@ -89,7 +89,14 @@ extern "C" __global__ void gemm_qkv_hfq6g256_wmma(
@@ -149348,7 +149348,7 @@ index 15d191294..1068e5c8b 100644
              // Load both X tiles early (consecutive addresses — prefetcher-friendly)
              half16_t b_a = *(const half16_t*)(x_base + kt * 16);
 diff --git a/kernels/src/gemm_qkv_mq6g256v2_wmma.hip b/kernels/src/gemm_qkv_mq6g256v2_wmma.hip
-index 0212065df..347c26fb6 100644
+index 0212065dfb3c3225ea781cc4980d8b3c519555f9..347c26fb661fa8f5d68e33baeca0a93e35c84d3a 100644
 --- a/kernels/src/gemm_qkv_mq6g256v2_wmma.hip
 +++ b/kernels/src/gemm_qkv_mq6g256v2_wmma.hip
 @@ -97,14 +97,25 @@ extern "C" __global__ void gemm_qkv_mq6g256v2_wmma(
@@ -149380,7 +149380,7 @@ index 0212065df..347c26fb6 100644
              half16_t b_a = *(const half16_t*)(x_base + kt * 16);
              half16_t b_b = *(const half16_t*)(x_base + (kt + 1) * 16);
 diff --git a/kernels/src/gemm_qkvza_hfq6g256_wmma.hip b/kernels/src/gemm_qkvza_hfq6g256_wmma.hip
-index c9ededa8c..2ebd815c6 100644
+index c9ededa8c2709f21c99790a378f9ef1836ccdb3e..2ebd815c6933b9fdabb2d00dc6e6f8345fd04a18 100644
 --- a/kernels/src/gemm_qkvza_hfq6g256_wmma.hip
 +++ b/kernels/src/gemm_qkvza_hfq6g256_wmma.hip
 @@ -93,7 +93,14 @@ extern "C" __global__ void gemm_qkvza_hfq6g256_wmma(
@@ -149409,7 +149409,7 @@ index c9ededa8c..2ebd815c6 100644
              // Load both X tiles early (consecutive addresses — prefetcher-friendly)
              half16_t b_a = *(const half16_t*)(x_base + kt * 16);
 diff --git a/kernels/src/gemm_qkvza_mq6g256v2_wmma.hip b/kernels/src/gemm_qkvza_mq6g256v2_wmma.hip
-index 09a8d2417..73647d898 100644
+index 09a8d2417300742d50a4ad2237e8ef6859d6a5c7..73647d89890775ea5be192075828344c77fbf269 100644
 --- a/kernels/src/gemm_qkvza_mq6g256v2_wmma.hip
 +++ b/kernels/src/gemm_qkvza_mq6g256v2_wmma.hip
 @@ -101,14 +101,21 @@ extern "C" __global__ void gemm_qkvza_mq6g256v2_wmma(
@@ -149437,7 +149437,7 @@ index 09a8d2417..73647d898 100644
              half16_t b_a = *(const half16_t*)(x_base + kt * 16);
              half16_t b_b = *(const half16_t*)(x_base + (kt + 1) * 16);
 diff --git a/kernels/src/gemv_mq6g256v2_multirow.hip b/kernels/src/gemv_mq6g256v2_multirow.hip
-index 83dcbf7df..a00068531 100644
+index 83dcbf7df857bc019d358cd66f11cc1d45ef1be3..a0006853169e4849712d270204b3ed59b2a6cbca 100644
 --- a/kernels/src/gemv_mq6g256v2_multirow.hip
 +++ b/kernels/src/gemv_mq6g256v2_multirow.hip
 @@ -258,6 +258,20 @@ __device__ __forceinline__ void gemv_mq6g256v2_multirow_body(
@@ -149635,7 +149635,7 @@ index 83dcbf7df..a00068531 100644
  __launch_bounds__(32, 18)
 diff --git a/kernels/src/router_logits_round_f16_rne.hip b/kernels/src/router_logits_round_f16_rne.hip
 new file mode 100644
-index 000000000..2e99ef2e2
+index 0000000000000000000000000000000000000000..2e99ef2e262824d43eb196b3f1e0834aefd5f5a2
 --- /dev/null
 +++ b/kernels/src/router_logits_round_f16_rne.hip
 @@ -0,0 +1,59 @@
@@ -149699,7 +149699,7 @@ index 000000000..2e99ef2e2
 +    logits[i] = __half2float(h);
 +}
 diff --git a/registry/models.json b/registry/models.json
-index ae5fbea6e..4340576fa 100644
+index ae5fbea6e88c2201d94c6357449be1c593d68e2b..4340576fa162f30cac7de3d0b10bb2826118680c 100644
 --- a/registry/models.json
 +++ b/registry/models.json
 @@ -1,5 +1,5 @@
@@ -150072,7 +150072,7 @@ index ae5fbea6e..4340576fa 100644
      "bonsai:27b-bq1": {
        "repo": "hipfire-models/bonsai-27b",
 diff --git a/registry/v1.json b/registry/v1.json
-index 1ce6f9dc7..7e01d0f95 100644
+index 1ce6f9dc76c3ffb79457155f5567484bfdbd4c5a..7e01d0f95d1098597ae1475ecc25cb9c24af8cf3 100644
 --- a/registry/v1.json
 +++ b/registry/v1.json
 @@ -1,6 +1,6 @@
@@ -150362,7 +150362,7 @@ index 1ce6f9dc7..7e01d0f95 100644
          "temperature": 1.0,
 diff --git a/scripts/escha-gtt-probe.sh b/scripts/escha-gtt-probe.sh
 new file mode 100755
-index 000000000..0705fb208
+index 0000000000000000000000000000000000000000..0705fb20871048a24110078d4071f106b48f8e1d
 --- /dev/null
 +++ b/scripts/escha-gtt-probe.sh
 @@ -0,0 +1,35 @@
@@ -150403,7 +150403,7 @@ index 000000000..0705fb208
 +exit $status
 diff --git a/scripts/escha-kld.sh b/scripts/escha-kld.sh
 new file mode 100755
-index 000000000..c3b1ca828
+index 0000000000000000000000000000000000000000..c3b1ca8285d72b39e20b773a1734996276c1fdff
 --- /dev/null
 +++ b/scripts/escha-kld.sh
 @@ -0,0 +1,259 @@
@@ -150668,7 +150668,7 @@ index 000000000..c3b1ca828
 +PYEOF
 diff --git a/scripts/escha-verify-roundtrip.py b/scripts/escha-verify-roundtrip.py
 new file mode 100755
-index 000000000..d057942ee
+index 0000000000000000000000000000000000000000..d057942eeb77625ae814c778f5bd60f6600ef913
 --- /dev/null
 +++ b/scripts/escha-verify-roundtrip.py
 @@ -0,0 +1,220 @@
@@ -150894,7 +150894,7 @@ index 000000000..d057942ee
 +    sys.exit(main(sys.argv[1], sys.argv[2]))
 \ No newline at end of file
 diff --git a/scripts/gates.sh b/scripts/gates.sh
-index 75e4b0fe1..9735c828a 100755
+index 75e4b0fe1278aea85b29926bdb3fd258abb36e68..9735c828a0d78a3905b41e5c08b47e615392b428 100755
 --- a/scripts/gates.sh
 +++ b/scripts/gates.sh
 @@ -21,6 +21,11 @@ WORK_DIR="${HIPFIRE_GATE_WORK_DIR:-$ROOT/.redline-work/gates}"
@@ -150983,7 +150983,7 @@ index 75e4b0fe1..9735c828a 100755
 +
  echo "runtime validation artifacts: $WORK_DIR"
 diff --git a/scripts/registry_gen.py b/scripts/registry_gen.py
-index 4f4dece10..af1248908 100644
+index 4f4dece100bbe938721b485787de967f0f64197c..af1248908bd3745cc4b73ef4ab20e251bded114f 100644
 --- a/scripts/registry_gen.py
 +++ b/scripts/registry_gen.py
 @@ -119,6 +119,12 @@ KNOWN_QUANTS = {
@@ -151011,7 +151011,7 @@ index 4f4dece10..af1248908 100644
      if ext in KNOWN_QUANTS:
          return ext
 diff --git a/scripts/test-fmt-sweep-rebase.sh b/scripts/test-fmt-sweep-rebase.sh
-index efd4b0651..c67a245a3 100755
+index efd4b06519353b1d0202ff28b0c22eeafc4b0b0a..c67a245a35a3828b58e85ab0eb7c010bdb117d47 100755
 --- a/scripts/test-fmt-sweep-rebase.sh
 +++ b/scripts/test-fmt-sweep-rebase.sh
 @@ -20,6 +20,9 @@
@@ -151025,7 +151025,7 @@ index efd4b0651..c67a245a3 100755
  REAL=$PWD
  SCRIPT=$REAL/scripts/fmt-sweep-rebase.sh
 diff --git a/scripts/test_registry_gen_vision.py b/scripts/test_registry_gen_vision.py
-index 588000583..2de2f07f0 100755
+index 5880005832d1af820d440552320337ea8ec48f3c..2de2f07f0147abe6536ed50aa41056bd29c0f2a8 100755
 --- a/scripts/test_registry_gen_vision.py
 +++ b/scripts/test_registry_gen_vision.py
 @@ -16,6 +16,11 @@ names it — so there is no "pairs with an entry file" invariant to pin here.

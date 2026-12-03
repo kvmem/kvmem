@@ -179,10 +179,10 @@ index cb24a04b44318c74bcce1558cb2af3913b1d7aac..f44a93f75aeedc6e5490cd3ee2c809a2
      fn think_bytes_suppressed_from_token_channel() {
          let (stream, finish, raw) = drive_text("<think>secret</think>answer");
 diff --git a/crates/hipfire-daemon/src/slots.rs b/crates/hipfire-daemon/src/slots.rs
-index 2cb9a2a97b7af822307df974bec4a65792dba89d..77924b15f07aa065dacfc33605e4c164d3143c32 100644
+index fcc890bf0873e80f9be5102c88e79f49d7c3b33c..9f9c48628e583736d3ce2b68d908171dfa826d7c 100644
 --- a/crates/hipfire-daemon/src/slots.rs
 +++ b/crates/hipfire-daemon/src/slots.rs
-@@ -1666,7 +1666,10 @@ impl SlotBackend {
+@@ -1638,7 +1638,10 @@ impl SlotBackend {
          } else {
              ThinkMode::NonThink
          };
@@ -195,7 +195,7 @@ index 2cb9a2a97b7af822307df974bec4a65792dba89d..77924b15f07aa065dacfc33605e4c164
              eos: self.tokenizer.eos_id,
              im_end: self.tokenizer.special_token_id("<|im_end|>"),
 diff --git a/crates/hipfire-generate/src/ar.rs b/crates/hipfire-generate/src/ar.rs
-index f23bbc1d02873954ec4d49101c045eba21696099..2394f1e5cfcd2d4b8055ef6d6ce9ef22c7677437 100644
+index c7e90295fc4ceb12372050d6197f29a90c16bb37..a3cd51e843fc426ff3fdfc88e8fdc1d9bb434476 100644
 --- a/crates/hipfire-generate/src/ar.rs
 +++ b/crates/hipfire-generate/src/ar.rs
 @@ -524,6 +524,14 @@ impl QwenArSemanticProducer {
@@ -214,7 +214,7 @@ index f23bbc1d02873954ec4d49101c045eba21696099..2394f1e5cfcd2d4b8055ef6d6ce9ef22
          id: impl Into<String>,
          started_in_think: bool,
 diff --git a/crates/hipfire-generate/src/qwen.rs b/crates/hipfire-generate/src/qwen.rs
-index 547f654f8bbe2f90737a6ce716acc5694e91b126..853c5275b931cddb0dcbc36b7002942212adb809 100644
+index c246380516a5bb2016fc2203f5932a9fb347da84..69e5d71dc5322d8cf88fc3051fb37a0fd5b06c84 100644
 --- a/crates/hipfire-generate/src/qwen.rs
 +++ b/crates/hipfire-generate/src/qwen.rs
 @@ -949,7 +949,8 @@ pub fn ep_serve_qwen35_dense_tp(

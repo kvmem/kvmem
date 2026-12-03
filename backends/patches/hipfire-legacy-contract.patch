@@ -4154,7 +4154,7 @@ index 7008d7f775182d680de3963b1d22611cca663e1d..6a52ea7d6fbc49b848c60658ff4bec52
  /// geometry to the core generic `PayloadLayout` manifest + the crate-agnostic
  /// packed arena. Clean sibling to `kvmem_ctl`; not wired into live serve in ①.
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_spec.rs b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
-index b6a85b790579023fbb1e027d81f5517fef50ac6b..bea9bded3d5241ce976884059f32b4caf23709f8 100644
+index c84fc48719bdc33cc62da55da26c86faec8e8ad3..1cba06a36614a71f2fd59c411cd0c41ee3fb2abd 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 @@ -1230,6 +1230,28 @@ impl MtpSpecState {
@@ -7627,7 +7627,7 @@ index 1a67d1a8387227f617197d5ed94a0d97e0e61406..fd2ed609a77537276b50b4cb1d1870dd
                  // capacity by source admission. Explicit zero still refuses
                  // before teardown (the fixed slot owner retains its 4096 default).
 diff --git a/crates/hipfire-daemon/src/slots.rs b/crates/hipfire-daemon/src/slots.rs
-index ff85e98890516661dcc1d02ca62b09c3af5d9c39..2cb9a2a97b7af822307df974bec4a65792dba89d 100644
+index 235e98c5b900211c211798c55b3608d7f2b84e62..77924b15f07aa065dacfc33605e4c164d3143c32 100644
 --- a/crates/hipfire-daemon/src/slots.rs
 +++ b/crates/hipfire-daemon/src/slots.rs
 @@ -681,6 +681,9 @@ impl SlotBackend {
@@ -7640,7 +7640,7 @@ index ff85e98890516661dcc1d02ca62b09c3af5d9c39..2cb9a2a97b7af822307df974bec4a657
                  model_path: PathBuf::from(model_path),
                  n_slots,
                  cap_tokens,
-@@ -3003,8 +3006,12 @@ fn rendered_query_span(
+@@ -3006,8 +3009,12 @@ fn rendered_query_span(
      // nInfer `bounded_query`: the Query is the recent question window, not a
      // whole pasted document — clamp the proven span to the last
      // `default_query_tokens` (512) tokens.

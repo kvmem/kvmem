@@ -566,7 +566,7 @@ index 88acab190..095471c15 100644
                          &target.weights[0],
                          Some(rot),
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 71b5bb285..1337ef898 100644
+index 3ba277687..3d6ca82ed 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
 @@ -65,7 +65,7 @@ use hipfire_dispatch::pipeline::gated_mlp::{
@@ -782,7 +782,7 @@ index 71b5bb285..1337ef898 100644
              rms_norm_eps: tc
                  .get("rms_norm_eps")
                  .and_then(|v| v.as_f64())
-@@ -2734,6 +2805,7 @@ pub fn mtp_head_forward_block_only(
+@@ -2733,6 +2804,7 @@ pub fn mtp_head_forward_block_only(
          &scratch.pos_buf,
          pos,
          pos + 1,
@@ -790,7 +790,7 @@ index 71b5bb285..1337ef898 100644
          trunk_weights,
          None,
      )
-@@ -2759,6 +2831,9 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2758,6 +2830,9 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
      pos_buf: &DeviceBuffer,
      pos: usize,
      seq_len_hint: usize,
@@ -800,7 +800,7 @@ index 71b5bb285..1337ef898 100644
      trunk_weights: &Qwen35Weights,
      paged: Option<&HeadPagedKv<'_>>,
  ) -> HipResult<()> {
-@@ -2861,6 +2936,11 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2860,6 +2935,11 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
          ),
          None => (&kv.inner.k_gpu[0], &kv.inner.v_gpu[0], None, pos_buf),
      };
@@ -812,7 +812,7 @@ index 71b5bb285..1337ef898 100644
      let attention = GatedAttentionOp {
          dims: cfg.hybrid_dims(),
          x: &scratch.cur,
-@@ -2899,7 +2979,10 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2898,7 +2978,10 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
          x_rot: &scratch.residual,
          q_gate: &scratch.q_full,
          tap: None,
@@ -824,7 +824,7 @@ index 71b5bb285..1337ef898 100644
          output: hipfire_dispatch::pipeline::hybrid::MixerOutput::Residual,
      };
      execute_steps(gpu, &ctx, &[Step::GatedAttention(attention)]).map_err(HipError::from)?;
-@@ -3221,6 +3304,9 @@ pub struct Qwen35MtpHeadBatchedScratch {
+@@ -3220,6 +3303,9 @@ pub struct Qwen35MtpHeadBatchedScratch {
      pub t_mtp_outs: GpuTensor,
      /// Per-slot positions device buffer. [max_n] i32, uploaded fresh each call.
      pub positions: GpuTensor,
@@ -834,7 +834,7 @@ index 71b5bb285..1337ef898 100644
      /// True only for scratch from [`Self::new_for_prompt_fill`]: the eleven
      /// inactive fields are borrowed views and `free_gpu` releases nine owners.
      prompt_fill_only: bool,
-@@ -3261,6 +3347,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3260,6 +3346,7 @@ impl Qwen35MtpHeadBatchedScratch {
              ffn_out: gpu.alloc_tensor(&[max_n * dim], DType::F32)?,
              t_mtp_outs: gpu.alloc_tensor(&[max_n * dim], DType::F32)?,
              positions: gpu.alloc_tensor(&[max_n], DType::F32)?, // F32 alias for i32 storage
@@ -842,7 +842,7 @@ index 71b5bb285..1337ef898 100644
              prompt_fill_only: false,
          })
      }
-@@ -3297,8 +3384,9 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3296,8 +3383,9 @@ impl Qwen35MtpHeadBatchedScratch {
              max_n * kv_dim,  // k
              max_n * kv_dim,  // v
              max_n,           // positions
@@ -853,7 +853,7 @@ index 71b5bb285..1337ef898 100644
          for (i, numel) in numels.into_iter().enumerate() {
              match gpu.alloc_tensor(&[numel], DType::F32) {
                  Ok(t) => owned[i] = Some(t),
-@@ -3322,6 +3410,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3321,6 +3409,7 @@ impl Qwen35MtpHeadBatchedScratch {
          let k = take(6);
          let v = take(7);
          let positions = take(8);
@@ -861,7 +861,7 @@ index 71b5bb285..1337ef898 100644
          // One-element non-owning views of the owned positions buffer; never
          // freed, never dereferenced beyond one element.
          let sentinel = || positions.sub_offset(0, 1);
-@@ -3351,6 +3440,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3350,6 +3439,7 @@ impl Qwen35MtpHeadBatchedScratch {
              ffn_out: sentinel(),
              t_mtp_outs: sentinel(),
              positions,
@@ -869,7 +869,7 @@ index 71b5bb285..1337ef898 100644
              prompt_fill_only: true,
          })
      }
-@@ -3375,6 +3465,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3374,6 +3464,7 @@ impl Qwen35MtpHeadBatchedScratch {
              + r(rows * kv_dim) * 2
              + r(rows * config.n_ff) * 3
              + r(rows)
@@ -877,7 +877,7 @@ index 71b5bb285..1337ef898 100644
      }
  
      /// Requested device bytes of the lean [`Self::new_for_prompt_fill`] layout
-@@ -3384,7 +3475,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3383,7 +3474,7 @@ impl Qwen35MtpHeadBatchedScratch {
          let kv_dim = config.head_dim * config.n_head_kv;
          let r = Self::requested_bytes;
          // tok_embd, e_norm, h_norm, cur, tmp
@@ -886,7 +886,7 @@ index 71b5bb285..1337ef898 100644
      }
  
      /// Requested bytes of one rotated-input scratch of `k` columns by `rows`.
-@@ -3478,6 +3569,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3477,6 +3568,7 @@ impl Qwen35MtpHeadBatchedScratch {
              let _ = gpu.free_tensor(self.t_mtp_outs);
          }
          let _ = gpu.free_tensor(self.positions);
@@ -894,7 +894,7 @@ index 71b5bb285..1337ef898 100644
      }
  }
  
-@@ -3650,6 +3742,13 @@ pub fn mtp_head_forward_block_batched(
+@@ -3649,6 +3741,13 @@ pub fn mtp_head_forward_block_batched(
      next_tokens: &[u32],
      prev_hiddens_stacked: &GpuTensor,
      positions: &[i32],
@@ -908,7 +908,7 @@ index 71b5bb285..1337ef898 100644
      n: usize,
      trunk_weights: &Qwen35Weights,
      rotated_x_scratch: Option<&GpuTensor>,
-@@ -3744,6 +3843,53 @@ pub fn mtp_head_forward_block_batched(
+@@ -3743,6 +3842,53 @@ pub fn mtp_head_forward_block_batched(
          }
      }
  
@@ -962,7 +962,7 @@ index 71b5bb285..1337ef898 100644
      let position_bytes =
          unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, n * 4) };
      gpu.hip
-@@ -3952,29 +4098,78 @@ pub fn mtp_head_forward_block_batched(
+@@ -3951,29 +4097,78 @@ pub fn mtp_head_forward_block_batched(
      // the RoPE kernel, then restoring the compact slots for the K/V writes
      // below. `rope_shift == 0` keeps the single-coordinate path byte-identical
      // (no extra copies, same kernel arguments).
@@ -1063,7 +1063,7 @@ index 71b5bb285..1337ef898 100644
      }
  
      // ── 6. v1 simplification: per-slot K/V writes + attention = V
-@@ -4213,6 +4408,9 @@ mod prompt_fill_budget_tests {
+@@ -4212,6 +4407,9 @@ mod prompt_fill_budget_tests {
              vocab_size: 248320,
              rope_theta: 10_000_000.0,
              n_rot: 64,
@@ -1073,7 +1073,7 @@ index 71b5bb285..1337ef898 100644
              rms_norm_eps: 1e-6,
              max_seq: 16384,
              tie_word_embeddings: false,
-@@ -4247,15 +4445,15 @@ mod prompt_fill_budget_tests {
+@@ -4246,15 +4444,15 @@ mod prompt_fill_budget_tests {
          let elems = 7 * 5120 + 2 * 5120 + 2 * 6144 + 3 * 6144 + 2 * 1024 + 3 * 17408 + 248320;
          assert_eq!(
              Qwen35MtpHeadScratch::requested_bytes("gfx1201", &c, None),
@@ -1092,7 +1092,7 @@ index 71b5bb285..1337ef898 100644
          );
      }
  
-@@ -4264,12 +4462,12 @@ mod prompt_fill_budget_tests {
+@@ -4263,12 +4461,12 @@ mod prompt_fill_budget_tests {
          let c = cfg_27b();
          assert_eq!(
              Qwen35MtpHeadBatchedScratch::full_requested_bytes(&c, 512),
@@ -1108,7 +1108,7 @@ index 71b5bb285..1337ef898 100644
      }
  
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_spec.rs b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
-index a15e58102..b7f192147 100644
+index 6e67c05b6..7cdaf213a 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 @@ -1366,10 +1366,9 @@ impl MtpSpecState {
@@ -1232,7 +1232,7 @@ index a15e58102..b7f192147 100644
  ) -> HipResult<MtpDraftOutput> {
      // Per-call k is authoritative (remaining max_emit from MtpSpeculator). Never
      // draft more than state.max_n, and k==0 means verify [seed] only + bonus.
-@@ -5606,6 +5628,7 @@ pub fn mtp_draft_phase_inner(
+@@ -5605,6 +5627,7 @@ pub fn mtp_draft_phase_inner(
                      head_lw.as_deref_mut(),
                      legacy_plane.as_deref_mut(),
                      head_shift,
@@ -1240,7 +1240,7 @@ index a15e58102..b7f192147 100644
                  )?;
                  // rmsnorm(t_mtp_out, shared_head_norm) → tmp, then trunk lm_head
                  // GEMV → full_vocab_logits_view. weight_gemv dispatches the right
-@@ -5647,6 +5670,7 @@ pub fn mtp_draft_phase_inner(
+@@ -5646,6 +5669,7 @@ pub fn mtp_draft_phase_inner(
                      head_lw.as_deref_mut(),
                      legacy_plane.as_deref_mut(),
                      head_shift,
@@ -1248,7 +1248,7 @@ index a15e58102..b7f192147 100644
                  )?;
                  mtp_head::mtp_head_apply_lm_head_draft(gpu, head, &state.mtp_scratch)?;
              } else {
-@@ -5674,6 +5698,7 @@ pub fn mtp_draft_phase_inner(
+@@ -5673,6 +5697,7 @@ pub fn mtp_draft_phase_inner(
                      head_lw.as_deref_mut(),
                      legacy_plane.as_deref_mut(),
                      head_shift,
@@ -1256,7 +1256,7 @@ index a15e58102..b7f192147 100644
                  )?;
                  mtp_head::mtp_head_apply_lm_head_draft(gpu, head, &state.mtp_scratch)?;
              }
-@@ -6015,6 +6040,7 @@ pub fn spec_step_mtp_compressed_serial_inner(
+@@ -6014,6 +6039,7 @@ pub fn spec_step_mtp_compressed_serial_inner(
          None,
          None,
          0,
@@ -1264,7 +1264,7 @@ index a15e58102..b7f192147 100644
      )?;
  
      mtp_shared_verify_accept_rollback_inner(
-@@ -6334,6 +6360,9 @@ pub(crate) fn mtp_takeover_fill_head_kv(
+@@ -6333,6 +6359,9 @@ pub(crate) fn mtp_takeover_fill_head_kv(
              tokens,
              &hidden,
              &positions,
@@ -4969,3 +4969,159 @@ index 5d0390cc1..c0f448844 100644
      fn paged_release_frees_pages() {
          let mut p = SlotPool::new_paged(2, 512, PPB, 16).unwrap();
          let slot = p.acquire().unwrap();
+diff --git a/docs/env-vars.md b/docs/env-vars.md
+index b15263d21..6904772c8 100644
+--- a/docs/env-vars.md
++++ b/docs/env-vars.md
+@@ -1269,7 +1269,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ 
+ **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
+ **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
+-**Count:** 2159
++**Count:** 2173
+ 
+ | Variable | Example source path(s) | Lifecycle |
+ |---|---|---|
+@@ -2263,59 +2263,64 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_KLD_NGL` | crates/hipfire-runtime/examples/build_kld_ref.rs, crates/hipfire-runtime/examples/eval_gguf.rs | harness |
+ | `HIPFIRE_KLD_TEACHER` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
+ | `HIPFIRE_KV` | crates/saddle-lab/examples/oracle_xcheck.rs | harness |
+-| `HIPFIRE_KVMEM` | crates/hipfire-arch-qwen35/src/serve_engine.rs, crates/hipfire-arch-qwen35/src/lib.rs | developer |
+-| `HIPFIRE_KVMEM_BATCH_XFER` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_BUDGET_TOKENS` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_CACHE_BYTES` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_CACHE_DIR` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_prefix.rs | developer |
++| `HIPFIRE_KVMEM` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/lib.rs | developer |
++| `HIPFIRE_KVMEM_BATCH_XFER` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_BUDGET_TOKENS` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_CACHE_BYTES` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
++| `HIPFIRE_KVMEM_CACHE_DIR` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
+ | `HIPFIRE_KVMEM_CHECKPOINT_COUNT` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_CHECKPOINT_INTERVAL` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
++| `HIPFIRE_KVMEM_CHECKPOINT_INTERVAL` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+ | `HIPFIRE_KVMEM_CHECKPOINT_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_CHECKPOINT_MIN_GAP` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
++| `HIPFIRE_KVMEM_CHECKPOINT_MIN_GAP` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+ | `HIPFIRE_KVMEM_CHECKPOINT_POLICY` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
+-| `HIPFIRE_KVMEM_CONTENT_GROUPS` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_DN_DISK_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_DN_GPU` | crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_DN_HOST_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_DN_IDLE` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_DN_RING_DIR` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_GEN_RESERVE` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_GPU_HIGH` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_GPU_HIGH_WATERMARK` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_GPU_LOW_WATERMARK` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_GQA_DECODE` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
+-| `HIPFIRE_KVMEM_HEAD_LIVE` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+ | `HIPFIRE_KVMEM_COLD_RETRY` | crates/hipfire-daemon/src/slots.rs | developer |
+-| `HIPFIRE_KVMEM_HOST_BYTES` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_LAYERWISE_ACTIVATION_DISK_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
+-| `HIPFIRE_KVMEM_LAYERWISE_ACTIVATION_METADATA_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
+-| `HIPFIRE_KVMEM_LAYERWISE_ACTIVATION_RAM_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_LAYERWISE_METADATA_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
+-| `HIPFIRE_KVMEM_LAYERWISE_MTP_HISTORY` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_LAYERWISE_STAGING_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
+-| `HIPFIRE_KVMEM_LRFU` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
++| `HIPFIRE_KVMEM_CONTENT_GROUPS` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_DN_DISK_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
++| `HIPFIRE_KVMEM_DN_GPU` | crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
++| `HIPFIRE_KVMEM_DN_HOST_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
++| `HIPFIRE_KVMEM_DN_IDLE` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_DN_RING_DIR` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-cli/src/fit/mod.rs | developer |
++| `HIPFIRE_KVMEM_DYNAMIC_PIN` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
++| `HIPFIRE_KVMEM_GEN_RESERVE` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_GPU_HIGH` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs | developer |
++| `HIPFIRE_KVMEM_GPU_HIGH_WATERMARK` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_GPU_LOW_WATERMARK` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_GQA_DECODE` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
++| `HIPFIRE_KVMEM_HEAD_LIVE` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
++| `HIPFIRE_KVMEM_HOST_BYTES` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LAYERWISE_ACTIVATION_DISK_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LAYERWISE_ACTIVATION_METADATA_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LAYERWISE_ACTIVATION_RAM_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LAYERWISE_METADATA_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LAYERWISE_MTP_HISTORY` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LAYERWISE_STAGING_MIB` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_LRFU` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KVMEM_LRFU_LAMBDA` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KVMEM_LRFU_TOP` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_PREFIX_COVERAGE` | crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
++| `HIPFIRE_KVMEM_PREFIX_COVERAGE` | crates/hipfire-arch-qwen35/src/serve_engine.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+ | `HIPFIRE_KVMEM_PREFIX_COVERAGE_INTERVAL` | crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_PREFIX_PIN` | crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs, crates/hipfire-arch-qwen35/src/kvmem_prefix.rs | developer |
++| `HIPFIRE_KVMEM_PREFIX_PIN` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_prefix.rs | developer |
+ | `HIPFIRE_KVMEM_PREFIX_PIN_BYTES` | crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
+-| `HIPFIRE_KVMEM_QUERY_SPAN` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_SCORE_AGG` | crates/hipfire-config/src/kvmem.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/legacy.rs | developer |
+-| `HIPFIRE_KVMEM_RECALL_STRATEGY` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_RECENT_BLOCKS` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
++| `HIPFIRE_KVMEM_PREFIX_REUSE_MIN_TOKENS` | crates/hipfire-daemon/src/slots.rs | developer |
++| `HIPFIRE_KVMEM_PROTOCOL_PINS` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
++| `HIPFIRE_KVMEM_QUERY_DIAG` | crates/hipfire-arch-qwen35/src/kvmem_ctl/legacy.rs | developer |
++| `HIPFIRE_KVMEM_QUERY_SPAN` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_RECALL_STRATEGY` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_KVMEM_RECENT_BLOCKS` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
+ | `HIPFIRE_KVMEM_SELECT_INTERVAL` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_SELECT_METHOD` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-config/src/kvmem.rs | developer |
++| `HIPFIRE_KVMEM_SELECT_METHOD` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KVMEM_SESSIONS` | crates/hipfire-config/src/kvmem.rs | developer |
+-| `HIPFIRE_KVMEM_SINK_BLOCKS` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
++| `HIPFIRE_KVMEM_SHORT_COLD_MODELS` | crates/hipfire-daemon/src/slots.rs | developer |
++| `HIPFIRE_KVMEM_SINK_BLOCKS` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs | developer |
+ | `HIPFIRE_KVMEM_SPILL_BYTES` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_SPILL_DIR` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/layerwise_driver.rs | developer |
++| `HIPFIRE_KVMEM_SPILL_DIR` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KVMEM_TAP_COPY` | crates/hipfire-arch-qwen35/src/kvmem_taps.rs | developer |
+-| `HIPFIRE_KVMEM_TIME` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine.rs, crates/hipfire-arch-qwen35/src/kvmem_taps.rs | developer |
+-| `HIPFIRE_KVMEM_TRACE` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs | developer |
++| `HIPFIRE_KVMEM_TIME` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_taps.rs | developer |
++| `HIPFIRE_KVMEM_TOOL_RESULT_QUERY` | crates/hipfire-daemon/src/slots.rs | developer |
++| `HIPFIRE_KVMEM_TRACE` | crates/hipfire-arch-qwen35/src/kvmem_ctl/legacy_head.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KVMEM_TRACE_KEEP` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KVMEM_TRACE_PAGES` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+-| `HIPFIRE_KVMEM_VERIFY` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/transfer.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/legacy.rs | developer |
++| `HIPFIRE_KVMEM_VERIFY` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
+ | `HIPFIRE_KV_ADAPTIVE` | crates/hipfire-arch-qwen35/src/carrier.rs, crates/hipfire-config/src/lib.rs | stable |
+ | `HIPFIRE_KV_BACKEND` | crates/hipfire-loader/src/admission.rs, scripts/guard_gfx1201_baseline.py | developer |
+ | `HIPFIRE_KV_BF16` | crates/hipfire-dispatch/src/families/attention.rs, crates/hipfire-dispatch/src/families/kv_tier.rs | developer |
+@@ -2596,7 +2601,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_MTP_TAKEOVER_FILL_ARM` | crates/hipfire-arch-qwen4/tests/mtp_takeover_fill_hw.rs | harness |
+ | `HIPFIRE_MTP_TAPE_REPLAY` | crates/hipfire-arch-qwen35/src/mtp_spec.rs | developer |
+ | `HIPFIRE_MTP_TRACE` | crates/hipfire-arch-qwen35/src/mtp_spec.rs, crates/hipfire-arch-qwen4/src/mtp_spec.rs | developer |
+-| `HIPFIRE_MTP_VERIFY_DECOUPLE` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs | developer |
++| `HIPFIRE_MTP_VERIFY_DECOUPLE` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-arch-qwen35/tests/mtp_takeover_fill.rs | developer |
+ | `HIPFIRE_MTP_VERIFY_GRAPH_ORACLE_ARM` | crates/hipfire-arch-qwen35/tests/mtp_verify_graph_oracle.rs | harness |
+ | `HIPFIRE_MTP_VERIFY_GRAPH_ORACLE_OUT` | crates/hipfire-arch-qwen35/tests/mtp_verify_graph_oracle.rs | harness |
+ | `HIPFIRE_MTP_VERIFY_GRAPH_ORACLE_OUT_ROOT` | crates/hipfire-arch-qwen35/tests/mtp_verify_graph_oracle.rs | harness |
+@@ -2675,8 +2680,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_PP_PARITY_MODEL` | crates/hipfire-arch-qwen35/tests/pp_parity.rs | harness |
+ | `HIPFIRE_PP_PFLASH` | crates/hipfire-cli/src/fit/mod.rs, crates/hipfire-daemon/src/main.rs | deprecated |
+ | `HIPFIRE_PP_RESET_MODEL` | crates/hipfire-generate/tests/qwen35_reset_hw.rs | harness |
+-| `HIPFIRE_PREFILL_BATCHED` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-config/src/lib.rs | stable |
+-| `HIPFIRE_PREFILL_CHUNK` | crates/hipfire-runtime/examples/ep_decode_parity.rs | harness |
++| `HIPFIRE_PREFILL_BATCHED` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-arch-qwen35/tests/mtp_takeover_fill.rs | stable |
++| `HIPFIRE_PREFILL_CHUNK` | crates/hipfire-arch-qwen35/src/kvmem_ctl/legacy_head.rs, crates/hipfire-runtime/examples/ep_decode_parity.rs | developer |
+ | `HIPFIRE_PREFILL_CHUNK_OVERRIDE` | crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
+ | `HIPFIRE_PREFILL_CHUNK_ROWS` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/examples/prefill_ragged_oracle.rs | stable |
+ | `HIPFIRE_PREFILL_IU4_C8_PM` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
+@@ -3290,8 +3295,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_SLOTS_ATTN_CROSSOVER` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/rdna-compute/src/feature_flags.rs | developer |
+ | `HIPFIRE_SLOTS_DECODE_GRAPH` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/rdna-compute/src/feature_flags.rs | developer |
+ | `HIPFIRE_SLOTS_PAGED` | crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
+-| `HIPFIRE_SLOTS_PAGED_PAGES` | crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs, crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
+-| `HIPFIRE_SLOT_TRACE` | crates/hipfire-arch-qwen35/src/serve_engine.rs, crates/hipfire-arch-qwen35/src/spec_emit.rs | developer |
++| `HIPFIRE_SLOTS_PAGED_PAGES` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl/options.rs | developer |
++| `HIPFIRE_SLOT_TRACE` | crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs, crates/hipfire-arch-qwen35/src/spec_emit.rs | developer |
+ | `HIPFIRE_SLOWLINK_HW_MODEL` | crates/hipfire-arch-qwen4/tests/slowlink_prefill_hw.rs | harness |
+ | `HIPFIRE_SLOWLINK_HW_ROWS` | crates/hipfire-arch-qwen4/tests/slowlink_prefill_hw.rs | harness |
+ | `HIPFIRE_SLOW_TOKEN_LOG` | crates/hipfire-runtime/examples/bench_qwen35_mq4.rs | harness |
+@@ -3304,6 +3309,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_SPEC_LOOKUP_TAIL` | crates/hipfire-arch-qwen35/src/dflash_spec.rs, crates/hipfire-config/src/lib.rs | developer |
+ | `HIPFIRE_SPEC_PHASES` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/src/speculative.rs | developer |
+ | `HIPFIRE_SPEC_RETIRE` | crates/hipfire-arch-qwen35/src/serve_engine.rs, crates/hipfire-arch-raon/examples/raon_dflash_oracle.rs | developer |
++| `HIPFIRE_SPEC_VISION` | crates/hipfire-arch-qwen35/src/serve_engine_admit.rs | developer |
+ | `HIPFIRE_SPEC_WINDOW_ROLLBACK` | crates/hipfire-config/src/lib.rs | developer |
+ | `HIPFIRE_SPE_OUT_ROOT` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
+ | `HIPFIRE_SPILL_DIR` | crates/hipfire-config/src/lib.rs, crates/hipfire-quantize/src/pipeline.rs | stable |

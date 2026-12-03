@@ -2976,10 +2976,10 @@ index f8b30ebf5b86008ca23671397f29382d234588ad..8bd67bf0bd8416bf9e060f4dfe288c26
  }
 \ No newline at end of file
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 63c32527d9f24cd0ff98789141f6ced434c6899e..0fc84813fae4af2657eeb45ecede72cec1c17ab1 100644
+index 1370c4849160e9e42443aa9baad0f4fcea30829c..1bcc5b98ce0b0ffb0aea4f86bbf3731ed92061e8 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-@@ -5948,6 +5948,32 @@ fn layerwise_fa_attend(
+@@ -5947,6 +5947,32 @@ fn layerwise_fa_attend(
      // the attended evaluation span. On the error paths above the carrier is
      // dropped with the cell (its GPU buffers are freed by the owner's `free`).
      let lq = cell.into_inner();

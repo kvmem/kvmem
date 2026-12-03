@@ -10,10 +10,10 @@ restores it.
 
 ## Grouped patch series
 
-`upstream.json` lists three group patches rather than the original 65
+`upstream.json` lists a small set of group patches rather than the original 72
 underlying changes. Each group is a binary diff between two verified tree
 snapshots, so its `after_tree` is still checked by `prepare-backends.py`. The
-individual series remains in `upstream-75.json`; `upstream-74.json` and older
+individual series remains in `upstream-77.json`; `upstream-76.json` and older
 archives are kept for history and bisection. The original
 `../patches/hipfire-*.patch` files remain available as source material.
 
@@ -123,8 +123,8 @@ only the CLI leaves a stale engine:
 HIPFIRE_ROCM_PATH=/opt/rocm cargo build -p hipfire-cli -p hipfire-daemon --features kvmem --release
 ```
 
-The patch series applies to hipfire `d435a753d8787c12feacdc78b93e6abea9d3af58`
-(v0.4.7, fork `smashdog/hipfire`); see `upstream.json` for hashes and the
+The patch series applies to hipfire `c1061ff001f24d0fd42f575525bee5adc14256c9`
+(v0.4.8, fork `smashdog/hipfire`); see `upstream.json` for hashes and the
 verified tree. That release still predates the escha-dense merge, so the
 `kvmem` patch also carries the escha-dense baseline (escha trellis
 projections, quantize/dispatch support) it builds on, plus the Bonsai
@@ -148,8 +148,14 @@ and `crates/hipfire-registry` tests) until the repo carries those sidecars;
 English conflict text) and routes the loop-recovery trace read through
 `hipfire_config::developer_var_os`.
 
+The 0.4.7 -> 0.4.8 rebase (R9700 decode-speed and null-stream fixes, explicit
+`--spec mtp` on gfx1201, the single-GPU `vmm_batch` lane fix) replayed with one
+conflict, the generated env-vars inventory count; it was regenerated with
+`scripts/check-lifecycle.py --write`. v0.4.8 does not move the DType tag
+boundary either, so 68/69 stand.
+
 The per-patch qualification notes below describe the underlying changes before
-the grouped repack; their boundaries and hashes remain in `upstream-75.json`.
+the grouped repack; their boundaries and hashes remain in `upstream-77.json`.
 
 The third `rdna3-opt` patch is a gfx1100 (RDNA3) operator pass on top of that
 integration, verified byte-exact (`89e32856d` + the first three patches reproduce

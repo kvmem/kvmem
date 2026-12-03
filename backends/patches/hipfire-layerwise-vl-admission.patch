@@ -349,10 +349,10 @@ index d57e306d98761e1074b68814838125ab30dd19e7..f66a6091441fd9e97640ae6eb02cd8e6
          .expect("engine_carrier_rows")
          .expect("admitted carrier");
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe7734ceef 100644
+index 1bcc5b98ce0b0ffb0aea4f86bbf3731ed92061e8..6d0a29032cb2c8899809dbd490f439ce98f9097b 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-@@ -2776,6 +2776,17 @@ fn forward_scratch_layers(
+@@ -2775,6 +2775,17 @@ fn forward_scratch_layers(
  /// Dense-FFN models only: the MoE layers keep the slots engine's own MoE
  /// kernels, and the caller gates on `config.num_experts == 0`.
  #[allow(clippy::too_many_arguments)]
@@ -370,7 +370,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
  pub(crate) fn forward_scratch_layers_paged(
      gpu: &mut Gpu,
      weights: &Qwen35Weights,
-@@ -2788,6 +2799,7 @@ pub(crate) fn forward_scratch_layers_paged(
+@@ -2787,6 +2798,7 @@ pub(crate) fn forward_scratch_layers_paged(
      kvmem_taps: Option<&crate::kvmem_taps::KvMemTaps>,
      row_slot: &GpuTensor,
      mut layerwise: crate::LayerwiseFwd<'_, '_>,
@@ -378,7 +378,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
      layer_end: usize,
  ) -> HipResult<()> {
      // Escha-trellis dense layers cannot run their projections through the
-@@ -2797,13 +2809,16 @@ pub(crate) fn forward_scratch_layers_paged(
+@@ -2796,13 +2808,16 @@ pub(crate) fn forward_scratch_layers_paged(
      // escha_run_proj/escha_run_resid. The attention core is projection-agnostic
      // and threads `paged`, so the paged KVMem Q8_0 write + GQA tile are
      // identical either way. Non-escha dense models (MQ/Bonsai) keep the
@@ -402,7 +402,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
          return forward_scratch_layers_paged_lowered(
              gpu, weights, config, pos, kv_cache, dn_state, s, paged, kvmem_taps, row_slot,
              layerwise, layer_end,
-@@ -2820,7 +2835,7 @@ pub(crate) fn forward_scratch_layers_paged(
+@@ -2819,7 +2834,7 @@ pub(crate) fn forward_scratch_layers_paged(
      if let Some(lq) = layerwise.as_deref_mut() {
          return forward_scratch_layers_paged_layerwise(
              gpu, weights, config, pos, kv_cache, dn_state, s, paged, kvmem_taps, row_slot, lq,
@@ -411,7 +411,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
          );
      }
      #[cfg(not(all(feature = "deltanet", feature = "kvmem")))]
-@@ -3015,6 +3030,10 @@ fn forward_scratch_layers_paged_layerwise(
+@@ -3014,6 +3029,10 @@ fn forward_scratch_layers_paged_layerwise(
      kvmem_taps: Option<&crate::kvmem_taps::KvMemTaps>,
      row_slot: &GpuTensor,
      lq: &mut crate::layerwise_driver::LayerwiseQuery<'_>,
@@ -422,7 +422,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
      layer_end: usize,
  ) -> HipResult<()> {
      let ctx = DispatchCtx::new(gpu);
-@@ -3051,6 +3070,7 @@ fn forward_scratch_layers_paged_layerwise(
+@@ -3050,6 +3069,7 @@ fn forward_scratch_layers_paged_layerwise(
                  kvmem_taps,
                  Some(row_slot),
                  lq,
@@ -430,7 +430,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
                  |gpu, ctx, binding, tap| {
                      let mixer = binding.mixer(
                          layer,
-@@ -5831,6 +5851,7 @@ impl<'a, 'b> Qwen35Bindings<'a, 'b> {
+@@ -5830,6 +5850,7 @@ impl<'a, 'b> Qwen35Bindings<'a, 'b> {
          // fa_q_full; the returned prerotated flag feeds the later RESID_WO op).
          let prerotated = layerwise_fa_attend(
              gpu, ctx, s, config, kv_cache, dn_state, pos, fa, kvmem_taps, row_slot, &mut *lq,
@@ -438,7 +438,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
              |gpu, ctx, binding, tap| {
                  let step = binding.mixer(
                      layer,
-@@ -5881,6 +5902,9 @@ fn layerwise_fa_attend(
+@@ -5880,6 +5901,9 @@ fn layerwise_fa_attend(
      kvmem_taps: Option<&crate::kvmem_taps::KvMemTaps>,
      row_slot: Option<&GpuTensor>,
      lq: &mut crate::layerwise_driver::LayerwiseQuery<'_>,
@@ -448,7 +448,7 @@ index 0fc84813fae4af2657eeb45ecede72cec1c17ab1..99fe1bd4fc4ff85f2ad5e7bfea6ae7fe
      attend: impl FnOnce(
          &mut Gpu,
          &DispatchCtx,
-@@ -5933,7 +5957,7 @@ fn layerwise_fa_attend(
+@@ -5932,7 +5956,7 @@ fn layerwise_fa_attend(
              kv_cache,
              dn_state,
              position: pos,

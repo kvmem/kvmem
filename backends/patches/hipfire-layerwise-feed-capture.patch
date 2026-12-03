@@ -1,5 +1,5 @@
 diff --git a/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs b/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs
-index b87ee3cb8..b7c04de16 100644
+index b87ee3cb8b530cff76366b8653d00140837fa7e3..b7c04de16c519938a9f56f070a74b75912e3da85 100644
 --- a/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs
 +++ b/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs
 @@ -818,6 +818,16 @@ pub struct KvMemGeometry {
@@ -31,7 +31,7 @@ index b87ee3cb8..b7c04de16 100644
      /// Constructed lazily on the first admitted Layerwise MTP verify
      /// ([`KvMemCtl::ensure_head_plane`]); `None` under Legacy / AR-only (never
 diff --git a/crates/hipfire-arch-qwen35/src/kvmem_ctl/layerwise.rs b/crates/hipfire-arch-qwen35/src/kvmem_ctl/layerwise.rs
-index b42ee6b9e..92177507b 100644
+index b42ee6b9e92510be26a0df75b83a4a9cab845ea8..92177507b01f6c47d57ca2050bcf261f8a186a97 100644
 --- a/crates/hipfire-arch-qwen35/src/kvmem_ctl/layerwise.rs
 +++ b/crates/hipfire-arch-qwen35/src/kvmem_ctl/layerwise.rs
 @@ -271,6 +271,21 @@ impl KvMemCtl {
@@ -135,7 +135,7 @@ index b42ee6b9e..92177507b 100644
      /// rows out of the GPU arenas into the contiguous staging buffers and seal
      /// them into the slot's host archive (`write_layer_k_gpu`/`v_gpu`), so EVERY
 diff --git a/crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs b/crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs
-index e85cb8403..527843837 100644
+index e85cb8403ae3c979e66a1a6767bc7a53c249746e..52784383758ffb914e8d2cfca651d35cc243fb99 100644
 --- a/crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs
 +++ b/crates/hipfire-arch-qwen35/src/kvmem_ctl/plan.rs
 @@ -441,6 +441,7 @@ impl KvMemCtl {
@@ -147,7 +147,7 @@ index e85cb8403..527843837 100644
                  lw_aux_selection: None,
              });
 diff --git a/crates/hipfire-arch-qwen35/src/kvmem_ctl/slot.rs b/crates/hipfire-arch-qwen35/src/kvmem_ctl/slot.rs
-index 8f730122b..17f01a128 100644
+index 8f730122b642322ce84a96600da12b7f2349c14c..17f01a128002ce66cc583af81e25044abdc65822 100644
 --- a/crates/hipfire-arch-qwen35/src/kvmem_ctl/slot.rs
 +++ b/crates/hipfire-arch-qwen35/src/kvmem_ctl/slot.rs
 @@ -121,6 +121,7 @@ impl KvMemCtl {
@@ -168,7 +168,7 @@ index 8f730122b..17f01a128 100644
          st.q_ring_len = 0;
          st.q_ring_cursor = 0;
 diff --git a/crates/hipfire-arch-qwen35/src/layerwise_driver.rs b/crates/hipfire-arch-qwen35/src/layerwise_driver.rs
-index c163e30ea..a18d76f46 100644
+index c163e30ea51d7ff0bdbd63ef21809941eaa93a24..a18d76f460dd06bd6cf447dfc9ce73af6926b524 100644
 --- a/crates/hipfire-arch-qwen35/src/layerwise_driver.rs
 +++ b/crates/hipfire-arch-qwen35/src/layerwise_driver.rs
 @@ -1617,6 +1617,116 @@ impl<'a> LayerwiseQuery<'a> {
@@ -289,7 +289,7 @@ index c163e30ea..a18d76f46 100644
      /// and close its attending phase. Reads the span from the active query's
      /// identity (the same `rows` [`Self::restore_layer`] added to the compacted
 diff --git a/crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs b/crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs
-index 2fa07b1b0..a3990df49 100644
+index 2fa07b1b05809021a63206a7cf5e3ed62e691ba1..a3990df49191f62c7529879215a2578deffbfc32 100644
 --- a/crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs
 +++ b/crates/hipfire-arch-qwen35/src/serve_engine_kvmem.rs
 @@ -2248,6 +2248,11 @@ pub(super) fn layerwise_forward(

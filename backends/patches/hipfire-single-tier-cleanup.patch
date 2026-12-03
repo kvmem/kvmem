@@ -322,7 +322,7 @@ index abfc24d4d78a9e32873366048a9c129fdbe8dc97..f430d8173bb8568ec6fc468b872bfe26
  fn prefix_pack_roundtrips_packed_bytes_mean_and_metadata() {
      let dir = std::env::temp_dir().join(format!("kvmem-pack-{}", std::process::id()));
 diff --git a/docs/env-vars.md b/docs/env-vars.md
-index 4ddcb52ee1ee206aa7833db105f8b97bc49d41ce..5e12fdc5ade32fe89d5bdf71a8b47d4565df79a7 100644
+index 46a90a9ca1195a7dbff7bbf28461e2663dcdb68d..e0bbe4787b7f5e998593c9e1247bacafe59f8602 100644
 --- a/docs/env-vars.md
 +++ b/docs/env-vars.md
 @@ -1120,7 +1120,6 @@ KVMem keeps a small per-slot paged KV pool and spills the rest to a host store;
@@ -333,7 +333,7 @@ index 4ddcb52ee1ee206aa7833db105f8b97bc49d41ce..5e12fdc5ade32fe89d5bdf71a8b47d45
  | `HIPFIRE_KVMEM_TRACE` / `_TRACE_PAGES` / `_TRACE_KEEP` | off | Per-step residency / picked-page / keep-set traces (diagnostics, zero effect on bytes). |
  | `HIPFIRE_KVMEM_VERIFY` / `HIPFIRE_KVMEM_TIME` / `HIPFIRE_KVMEM_TAP_COPY` | off / off / `1` | Page checksums + block-table readback, per-step timing lines, and the tap-copy kill switch (timing only). |
  
-@@ -2251,7 +2250,6 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2252,7 +2251,6 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_KVMEM_BUDGET_TOKENS` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs | stable |
  | `HIPFIRE_KVMEM_CACHE_BYTES` | crates/hipfire-arch-qwen35/src/kvmem_ctl.rs | stable |
  | `HIPFIRE_KVMEM_CACHE_DIR` | crates/hipfire-arch-qwen35/src/kvmem_prefix.rs, crates/hipfire-arch-qwen35/src/kvmem_ctl.rs | stable |

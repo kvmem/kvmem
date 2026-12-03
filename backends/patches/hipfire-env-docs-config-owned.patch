@@ -113,7 +113,7 @@ index 61db84becd63eb5ca2457940b5b498c41594f743..c7cde1868bdc786461c2ee191c72d6b6
              .and_then(|s| {
                  let (r, c) = s.split_once('x')?;
 diff --git a/docs/env-vars.md b/docs/env-vars.md
-index b0ba838045864d9ae5ff7933b5795f831cd59ea0..4ddcb52ee1ee206aa7833db105f8b97bc49d41ce 100644
+index b828bc59198e6efd156c1948b564b0ee7609d021..46a90a9ca1195a7dbff7bbf28461e2663dcdb68d 100644
 --- a/docs/env-vars.md
 +++ b/docs/env-vars.md
 @@ -3,7 +3,7 @@
@@ -162,7 +162,7 @@ index b0ba838045864d9ae5ff7933b5795f831cd59ea0..4ddcb52ee1ee206aa7833db105f8b97b
  ## Manual — tokenizer differential test (dev-only, not runtime)
  
  Read only by `crates/hipfire-runtime/tests/hf_tokenizer_differential.rs` (see [`CONTRIBUTING.md`](../CONTRIBUTING.md#tokenizer-differential-test-hf-oracle)); the pure-Rust HF `tokenizers` oracle is a `[dev-dependencies]` entry and never ships.
-@@ -2217,6 +2247,49 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2218,6 +2248,49 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_KLD_NGL` | crates/hipfire-runtime/examples/build_kld_ref.rs, crates/hipfire-runtime/examples/eval_gguf.rs | harness |
  | `HIPFIRE_KLD_TEACHER` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
  | `HIPFIRE_KV` | crates/saddle-lab/examples/oracle_xcheck.rs | harness |

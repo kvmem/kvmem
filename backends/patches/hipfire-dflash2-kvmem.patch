@@ -771,7 +771,7 @@ index 88f25e195f8f5c7d03ccb6ffcc356efecef15809..c8524f6f43d3e2cd3fea2a6eefccfb50
              assert!(out.contains(sample), "{sample}: {out}");
          }
 diff --git a/crates/hipfire-runtime/src/dflash.rs b/crates/hipfire-runtime/src/dflash.rs
-index 2e28df3c60f670f3a3ca2adb0c1071b5ab3e77a9..e20ffaab4f6c2e7489a40bbdb5ee054804c06c89 100644
+index 4fce9d2736b85ec898c77fab9d26a730b3801ce4..5eb1534fd4b9f1c535fd7a1201ff86bbc5d78e43 100644
 --- a/crates/hipfire-runtime/src/dflash.rs
 +++ b/crates/hipfire-runtime/src/dflash.rs
 @@ -1561,6 +1561,22 @@ mod target_hidden_log {
@@ -818,7 +818,7 @@ index 2e28df3c60f670f3a3ca2adb0c1071b5ab3e77a9..e20ffaab4f6c2e7489a40bbdb5ee0548
  
              x: take!(i_x),
              x_norm: take!(i_x_norm),
-@@ -4238,7 +4261,15 @@ fn draft_forward_based_inner(
+@@ -4240,7 +4263,15 @@ fn draft_forward_based_inner(
          } else {
              (&scratch.k_cat, &scratch.v_cat)
          };
@@ -835,7 +835,7 @@ index 2e28df3c60f670f3a3ca2adb0c1071b5ab3e77a9..e20ffaab4f6c2e7489a40bbdb5ee0548
          let span = l - span_start;
          let wm = if is_full_layer {
              scratch.thlog.full_cached_rows()
-@@ -4247,7 +4278,7 @@ fn draft_forward_based_inner(
+@@ -4249,7 +4280,7 @@ fn draft_forward_based_inner(
          };
          // Rows older than the proj ring's live window cannot be (re)filled
          // here — the post-seed backfill owns that band for the last layer.

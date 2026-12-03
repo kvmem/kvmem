@@ -870,7 +870,7 @@ index e5d3d8ebe827bbed20e2ba340def8f72c5518c80..5217d6a6da5e0c1034f0efdc0971e075
  
  /// Run one `FullAttention` + MoE layer across the whole step. Same shape as
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs b/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs
-index 7b214022a8905a7542590bdad2562c5bfb47924d..750587146e7d9ff88e1bf917a645d8907426ba2e 100644
+index e4d3347b6b8ce41aa02c135f8088de215205213c..450df6337c44fe7c372c7756c8edb14c8970516c 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs
 @@ -4542,6 +4542,14 @@ pub fn qwen35_layer_batch_admissible(
@@ -1564,7 +1564,7 @@ index 762224853c8bc6ec6eb06b40055f7f58ed71c368..361ee6895c98a49d8dfb22b99e21651b
  
  #[cfg(test)]
 diff --git a/crates/rdna-compute/src/kernel_registry.rs b/crates/rdna-compute/src/kernel_registry.rs
-index cbfc6b5b0e5740fbdf703a6630dd49cd69c6ba40..8f492e07bd19eb988d91c3162df9d43b7e9a29fc 100644
+index 13c6b5f3c4ab7f37b2d79184982242f66a558a9d..78f0b18f0424e3947b9d8304e356f2481fe188eb 100644
 --- a/crates/rdna-compute/src/kernel_registry.rs
 +++ b/crates/rdna-compute/src/kernel_registry.rs
 @@ -524,6 +524,77 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist

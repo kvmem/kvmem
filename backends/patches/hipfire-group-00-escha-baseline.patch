@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 6093b8498..90b2f90fc 100644
+index b265343cb..def7a444e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1465,6 +1465,7 @@ dependencies = [
@@ -12,7 +12,7 @@ index 6093b8498..90b2f90fc 100644
   "railgun",
 @@ -1665,6 +1666,7 @@ dependencies = [
  name = "hipfire-dispatch"
- version = "0.4.7"
+ version = "0.4.8"
  dependencies = [
 + "half",
   "hip-bridge",
@@ -1156,7 +1156,7 @@ index 32e931a06..8be53fa4e 100644
 +    Ok(out)
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 38c18a793..1485fcb61 100644
+index e8d077860..82bcc8311 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
 @@ -1056,11 +1056,192 @@ pub fn load_mtp_head(path: &Path, gpu: &mut Gpu, max_seq: usize) -> HipResult<Qw
@@ -1443,7 +1443,7 @@ index 38c18a793..1485fcb61 100644
              .tensor_data_vec("lm_head_draft.vocab_map")
              .expect("compressed sidecar missing vocab_map tensor");
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_spec.rs b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
-index 4db430502..14d9a12ed 100644
+index 8190eaea5..2d7cdcd88 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 @@ -3178,44 +3178,80 @@ pub fn mtp_batched_verify_accept_from_batch(
@@ -2856,7 +2856,7 @@ index 000000000..51960b2b8
 +    }
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 94a19d679..4ade2fa13 100644
+index 57f9f02ca..385a25950 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 @@ -50,6 +50,7 @@ use hipfire_runtime::device_mesh::DeviceMesh;
@@ -3016,7 +3016,7 @@ index 94a19d679..4ade2fa13 100644
          kv_cache.quant_int8 || kv_cache.quant_hfq4,
      );
      // Redline's plain-AR capture/replay has the same eligibility contract as
-@@ -2083,7 +2185,16 @@ pub fn forward_scratch(
+@@ -2082,7 +2184,16 @@ pub fn forward_scratch(
          gpu.hip
              .memcpy_htod(&scratch.pos_buf, &pos_i32.to_ne_bytes())?;
          forward_scratch_layers(
@@ -3034,7 +3034,7 @@ index 94a19d679..4ade2fa13 100644
          )?;
          gpu.graphs.ar_forward_kernel_dirty = false;
      } else if use_graph {
-@@ -2105,7 +2216,16 @@ pub fn forward_scratch(
+@@ -2104,7 +2215,16 @@ pub fn forward_scratch(
              gpu.active_stream.as_ref().unwrap(),
          )?;
          forward_scratch_layers(
@@ -3052,7 +3052,7 @@ index 94a19d679..4ade2fa13 100644
          )?;
          gpu.graphs.end_graph_capture(
              &gpu.hip,
-@@ -2129,7 +2249,16 @@ pub fn forward_scratch(
+@@ -2128,7 +2248,16 @@ pub fn forward_scratch(
          gpu.hip
              .memcpy_htod(&scratch.pos_buf, &pos_i32.to_ne_bytes())?;
          forward_scratch_layers(
@@ -3070,7 +3070,7 @@ index 94a19d679..4ade2fa13 100644
          )?;
      }
      if gpu.replay.should_auto_finalize_capture() {
-@@ -2253,6 +2382,7 @@ pub fn forward_scratch_with_hidden(
+@@ -2252,6 +2381,7 @@ pub fn forward_scratch_with_hidden(
          scratch,
          Some(hidden_rb),
          None,
@@ -3078,7 +3078,7 @@ index 94a19d679..4ade2fa13 100644
      )?;
      hidden_rb.advance_head();
      Ok(())
-@@ -2290,7 +2420,7 @@ pub fn forward_scratch_embed(
+@@ -2289,7 +2419,7 @@ pub fn forward_scratch_embed(
      };
      gpu.hip.memcpy_htod(&scratch.x.buf, bytes)?;
      forward_scratch_layers(
@@ -3087,7 +3087,7 @@ index 94a19d679..4ade2fa13 100644
      )
  }
  
-@@ -2390,6 +2520,7 @@ pub fn forward_scratch_mrope(
+@@ -2389,6 +2519,7 @@ pub fn forward_scratch_mrope(
          scratch,
          None,
          Some(mc),
@@ -3095,7 +3095,7 @@ index 94a19d679..4ade2fa13 100644
      )
  }
  
-@@ -2450,16 +2581,29 @@ pub fn forward_scratch_embed_mrope(
+@@ -2449,16 +2580,29 @@ pub fn forward_scratch_embed_mrope(
          scratch,
          None,
          Some(mc),
@@ -3130,7 +3130,7 @@ index 94a19d679..4ade2fa13 100644
  #[allow(clippy::too_many_arguments)]
  fn forward_scratch_layers(
      gpu: &mut Gpu,
-@@ -2471,7 +2615,34 @@ fn forward_scratch_layers(
+@@ -2470,7 +2614,34 @@ fn forward_scratch_layers(
      s: &Qwen35Scratch,
      hidden_rb: Option<&mut HiddenStateRingBuffer>,
      mrope: Option<&MropeCtx>,
@@ -3165,7 +3165,7 @@ index 94a19d679..4ade2fa13 100644
      let ctx = DispatchCtx::new(gpu);
      if let Some(mc) = mrope {
          debug_assert_eq!(
-@@ -2570,15 +2741,21 @@ fn forward_scratch_layers(
+@@ -2569,15 +2740,21 @@ fn forward_scratch_layers(
          }
      }
  
@@ -3195,7 +3195,7 @@ index 94a19d679..4ade2fa13 100644
  }
  
  /// One dense layer's decode steps on `s.x` at `pos` (position already in
-@@ -5111,7 +5288,87 @@ pub(crate) fn lower_variant(v: Q35Variant) -> LayerProgram {
+@@ -5110,7 +5287,87 @@ pub(crate) fn lower_variant(v: Q35Variant) -> LayerProgram {
      }
  }
  
@@ -3284,7 +3284,7 @@ index 94a19d679..4ade2fa13 100644
  /// layer's weights + shared scratch/state by reference; rebuilt each layer
  /// iteration so the borrows stay scoped. `kv_cache` is the only `&mut` (DeltaNet
  /// state is mutated through interior-mutable GpuTensor buffers via shared refs).
-@@ -5124,6 +5381,10 @@ pub(crate) struct Qwen35Bindings<'a> {
+@@ -5123,6 +5380,10 @@ pub(crate) struct Qwen35Bindings<'a> {
      pub(crate) pos: usize,
      pub(crate) layer_idx: usize,
      pub(crate) delta_layer_idx: usize,
@@ -3295,7 +3295,7 @@ index 94a19d679..4ade2fa13 100644
      pub(crate) precomputed_attn_x_rot: bool,
      pub(crate) fa_output_prerotated: bool,
      pub(crate) defer_routed_combine: bool,
-@@ -5186,39 +5447,555 @@ fn moe_ffn_host_mapped(gpu: &Gpu, ffn: &MoeFfnWeights) -> bool {
+@@ -5185,39 +5446,555 @@ fn moe_ffn_host_mapped(gpu: &Gpu, ffn: &MoeFfnWeights) -> bool {
          || gpu.host_located(&ffn.shared_expert.down.buf)
  }
  
@@ -3867,7 +3867,7 @@ index 94a19d679..4ade2fa13 100644
      }
  
      fn run_norm(
-@@ -5577,6 +6354,108 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -5576,6 +6353,108 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
      }
  }
  
@@ -3976,7 +3976,7 @@ index 94a19d679..4ade2fa13 100644
  /// Certified gfx1100 Radiowave schedule: retain each non-final routed-MoE
  /// result in expanded scratch and let the next layer combine it while producing
  /// that layer's normalized MQ activation. The whole-model admission check is
-@@ -5660,6 +6539,103 @@ fn moe_combine_next_rms_enabled(gpu: &Gpu, weights: &Qwen35Weights, config: &Qwe
+@@ -5659,6 +6538,103 @@ fn moe_combine_next_rms_enabled(gpu: &Gpu, weights: &Qwen35Weights, config: &Qwe
      })
  }
  
@@ -4080,7 +4080,7 @@ index 94a19d679..4ade2fa13 100644
  /// Forward pass returning logits ON GPU (no download). Caller must free the tensor.
  /// Use with gpu.sample_top_p() after applying CPU-side n-gram blocking via download/modify/upload.
  pub fn forward_gpu(
-@@ -5888,6 +6864,24 @@ mod tests {
+@@ -5887,6 +6863,24 @@ mod tests {
          assert_eq!(lower_variant(Q35Variant::FullAttnMoe).len(), 4);
      }
  
@@ -140806,7 +140806,7 @@ index 000000000..87cae0d86
 +    set
 +}
 diff --git a/crates/rdna-compute/src/dispatch.rs b/crates/rdna-compute/src/dispatch.rs
-index aa4ceeafe..b50fc014b 100644
+index f48bbdafd..db8860bba 100644
 --- a/crates/rdna-compute/src/dispatch.rs
 +++ b/crates/rdna-compute/src/dispatch.rs
 @@ -879,6 +879,16 @@ pub enum DType {
@@ -142735,7 +142735,7 @@ index 94f6acfd9..61db84bec 100644
 +    }
 +}
 diff --git a/crates/rdna-compute/src/kernel_registry.rs b/crates/rdna-compute/src/kernel_registry.rs
-index 264bac163..3f82eefd5 100644
+index c925bf3c5..8b5bf661a 100644
 --- a/crates/rdna-compute/src/kernel_registry.rs
 +++ b/crates/rdna-compute/src/kernel_registry.rs
 @@ -6410,6 +6410,81 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
@@ -142820,7 +142820,7 @@ index 264bac163..3f82eefd5 100644
      Ok(entries)
  }
  
-@@ -12278,6 +12353,31 @@ mod tests {
+@@ -12288,6 +12363,31 @@ mod tests {
                  "{module} must not be a P0 module"
              );
          }
@@ -142852,7 +142852,7 @@ index 264bac163..3f82eefd5 100644
          assert_eq!(
              registry.len(),
              count
-@@ -12325,7 +12425,8 @@ mod tests {
+@@ -12335,7 +12435,8 @@ mod tests {
                  + ARGMAX_PAIR_MERGE_ADDED_MODULES.len()
                  + TRUNK_REDUCTION_PARTITION_ADDED_MODULES.len()
                  + TOPK8_ROWS_ADDED_MODULES.len()
@@ -143053,7 +143053,7 @@ index c3f2f5bbd..ba2134893 100644
      #[cfg(feature = "deltanet")]
      /// Repeat-interleave Q and K key heads up to value heads count.
 diff --git a/crates/rdna-compute/src/scratch.rs b/crates/rdna-compute/src/scratch.rs
-index 7d052d062..3ebfb3277 100644
+index ffbfbf129..db32b0dd8 100644
 --- a/crates/rdna-compute/src/scratch.rs
 +++ b/crates/rdna-compute/src/scratch.rs
 @@ -553,6 +553,17 @@ pub struct ScratchState {

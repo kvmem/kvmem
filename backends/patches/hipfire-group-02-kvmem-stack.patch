@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 90b2f90fc..f41bfcb00 100644
+index def7a444e..7b18f1922 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1465,6 +1465,7 @@ dependencies = [
@@ -24,9 +24,9 @@ index 90b2f90fc..f41bfcb00 100644
 +
  [[package]]
  name = "hipfire-loader"
- version = "0.4.7"
+ version = "0.4.8"
 diff --git a/Cargo.toml b/Cargo.toml
-index 1f46e1a4e..7084721af 100644
+index 3dec311ec..66c5ef566 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -66,6 +66,7 @@ members = [
@@ -36,7 +36,7 @@ index 1f46e1a4e..7084721af 100644
 +exclude = ["crates/hipfire-kvmem"]
  
  [workspace.package]
- version = "0.4.7"
+ version = "0.4.8"
 diff --git a/crates/hip-bridge/src/ffi.rs b/crates/hip-bridge/src/ffi.rs
 index 376d73802..d9544ff35 100644
 --- a/crates/hip-bridge/src/ffi.rs
@@ -33627,7 +33627,7 @@ index 8d6ec27ff..88acab190 100644
                      .map_err(|e| format!("dense TP MTP batched head fill: {e}"))?;
                  }
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 1485fcb61..71b5bb285 100644
+index 82bcc8311..3ba277687 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
 @@ -64,7 +64,9 @@ use hip_bridge::{DeviceBuffer, HipError, HipResult};
@@ -33893,7 +33893,7 @@ index 1485fcb61..71b5bb285 100644
  
      // Upload position scalar for the RoPE / attention kernels.
      let pos_i32 = pos as i32;
-@@ -2567,6 +2735,7 @@ pub fn mtp_head_forward_block_only(
+@@ -2566,6 +2734,7 @@ pub fn mtp_head_forward_block_only(
          pos,
          pos + 1,
          trunk_weights,
@@ -33901,7 +33901,7 @@ index 1485fcb61..71b5bb285 100644
      )
  }
  
-@@ -2591,6 +2760,7 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2590,6 +2759,7 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
      pos: usize,
      seq_len_hint: usize,
      trunk_weights: &Qwen35Weights,
@@ -33909,7 +33909,7 @@ index 1485fcb61..71b5bb285 100644
  ) -> HipResult<()> {
      let cfg = &head.config;
      let w = &head.weights;
-@@ -2603,11 +2773,28 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2602,11 +2772,28 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
          "mtp_head_forward_block_only_with_pos_buf: prev_hidden has {} elems but expected n_embd={n_embd}",
          prev_hidden.numel(),
      );
@@ -33943,7 +33943,7 @@ index 1485fcb61..71b5bb285 100644
  
      // ── 1. Token embedding (table lookup OR caller-supplied override) ────
      let dim_bytes = n_embd * 4;
-@@ -2654,6 +2841,26 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2653,6 +2840,26 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
      // flash_partials is sized with the same tile the launch picks (see
      // `Qwen35MtpHeadScratch::new`).
      let ctx = hipfire_dispatch::context::DispatchCtx::new(gpu);
@@ -33970,7 +33970,7 @@ index 1485fcb61..71b5bb285 100644
      let attention = GatedAttentionOp {
          dims: cfg.hybrid_dims(),
          x: &scratch.cur,
-@@ -2670,16 +2877,17 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2669,16 +2876,17 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
                  flash_mode: llama::attention_flash_mode(&gpu.arch),
                  ..kv.inner.tier_inputs()
              },
@@ -33991,7 +33991,7 @@ index 1485fcb61..71b5bb285 100644
              q: &scratch.q,
              k: &scratch.k,
              v: &scratch.v,
-@@ -3446,6 +3654,18 @@ pub fn mtp_head_forward_block_batched(
+@@ -3445,6 +3653,18 @@ pub fn mtp_head_forward_block_batched(
      trunk_weights: &Qwen35Weights,
      rotated_x_scratch: Option<&GpuTensor>,
      kv_only: bool,
@@ -34010,7 +34010,7 @@ index 1485fcb61..71b5bb285 100644
  ) -> HipResult<()> {
      // qt53 has only the serial decode route: typed refusal before ANY launch
      // (attention included), never the generic batched-MoE panic below.
-@@ -3471,6 +3691,21 @@ pub fn mtp_head_forward_block_batched(
+@@ -3470,6 +3690,21 @@ pub fn mtp_head_forward_block_batched(
          prev_hiddens_stacked.numel(),
          n * dim
      );
@@ -34032,7 +34032,7 @@ index 1485fcb61..71b5bb285 100644
      for &p in positions {
          assert!(
              (p as usize) < kv.max_seq,
-@@ -3709,6 +3944,20 @@ pub fn mtp_head_forward_block_batched(
+@@ -3708,6 +3943,20 @@ pub fn mtp_head_forward_block_batched(
      // ── 5. Batched RoPE on Q + K ─────────────────────────────────────────
      // fast_fill (kv_only): Q is never consumed (return follows the K/V cache
      // writes), so rope runs with zero Q heads over the same valid q_view.
@@ -34053,7 +34053,7 @@ index 1485fcb61..71b5bb285 100644
      gpu.rope_partial_interleaved_f32_batched(
          &q_view,
          &k_view,
-@@ -3722,6 +3971,11 @@ pub fn mtp_head_forward_block_batched(
+@@ -3721,6 +3970,11 @@ pub fn mtp_head_forward_block_batched(
          // pos_offset=0: MTP head has its own non-compacted KV. Unchanged behavior.
          0,
      )?;
@@ -34065,7 +34065,7 @@ index 1485fcb61..71b5bb285 100644
  
      // ── 6. v1 simplification: per-slot K/V writes + attention = V
      // ─────────────────────────────────────────────────────────────────────
-@@ -3730,22 +3984,51 @@ pub fn mtp_head_forward_block_batched(
+@@ -3729,22 +3983,51 @@ pub fn mtp_head_forward_block_batched(
      // (single-token softmax = 1). We still write K/V to make the KV cache
      // available for future cycles that wire historical reads.
      //
@@ -34134,7 +34134,7 @@ index 1485fcb61..71b5bb285 100644
          return Ok(());
      }
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_spec.rs b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
-index 14d9a12ed..a15e58102 100644
+index 2d7cdcd88..6e67c05b6 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 @@ -33,6 +33,25 @@
@@ -34680,7 +34680,7 @@ index 14d9a12ed..a15e58102 100644
          && max_n > 0
          && !state.mtp_proposal_graph_disabled
          && mtp_proposal_graph_eligible_for(
-@@ -5287,32 +5579,34 @@ pub fn mtp_draft_phase_inner(
+@@ -5286,32 +5578,34 @@ pub fn mtp_draft_phase_inner(
              // call. In full-vocab mode we run block_only here and do the
              // rmsnorm + trunk-lm_head GEMV manually below.
              if use_full_vocab {
@@ -34740,7 +34740,7 @@ index 14d9a12ed..a15e58102 100644
                  // rmsnorm(t_mtp_out, shared_head_norm) → tmp, then trunk lm_head
                  // GEMV → full_vocab_logits_view. weight_gemv dispatches the right
                  // kernel (gemv_mq4g256_with_rotate / gemv_q8_0 / etc.) on the
-@@ -5330,58 +5624,58 @@ pub fn mtp_draft_phase_inner(
+@@ -5329,58 +5623,58 @@ pub fn mtp_draft_phase_inner(
                      &full_vocab_logits_view,
                  )?;
              } else if use_device_token_chain {
@@ -34847,7 +34847,7 @@ index 14d9a12ed..a15e58102 100644
              }
  
              // Pick the logits buffer to argmax over (mode-dependent).
-@@ -5718,6 +6012,9 @@ pub fn spec_step_mtp_compressed_serial_inner(
+@@ -5717,6 +6011,9 @@ pub fn spec_step_mtp_compressed_serial_inner(
          last_committed,
          k,
          skip_proposal_graph,
@@ -34857,7 +34857,7 @@ index 14d9a12ed..a15e58102 100644
      )?;
  
      mtp_shared_verify_accept_rollback_inner(
-@@ -5892,6 +6189,8 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
+@@ -5891,6 +6188,8 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
          &target.weights,
          cur_pos,
          &mtp_takeover_fill_tokens(last_committed, candidates, result.advance),
@@ -34866,7 +34866,7 @@ index 14d9a12ed..a15e58102 100644
      )?;
  
      // External windows are never truncated; ensure result fields cohere even
-@@ -5909,15 +6208,29 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
+@@ -5908,15 +6207,29 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
  /// KV-only head pass (same gate and kernels as the batched prompt fill) and
  /// falls back to per-row decode forwards otherwise. Rows are independent:
  /// each slot's K/V depends only on its own token and hidden.
@@ -34897,7 +34897,7 @@ index 14d9a12ed..a15e58102 100644
      let dim = head.config.n_embd;
      let dim_bytes = dim * 4;
      if n > 1 {
-@@ -5939,6 +6252,12 @@ fn mtp_takeover_fill_head_kv(
+@@ -5938,6 +6251,12 @@ fn mtp_takeover_fill_head_kv(
          ],
      );
      if use_batched {
@@ -34910,7 +34910,7 @@ index 14d9a12ed..a15e58102 100644
          if state.takeover_fill_batched.is_none() {
              let rows = state.verify_capacity + 1;
              let scratch = Qwen35MtpHeadBatchedScratch::new(gpu, &head.config, rows)?;
-@@ -5957,9 +6276,57 @@ fn mtp_takeover_fill_head_kv(
+@@ -5956,9 +6275,57 @@ fn mtp_takeover_fill_head_kv(
              .takeover_fill_batched
              .as_mut()
              .expect("takeover fill scratch allocated above");
@@ -34970,7 +34970,7 @@ index 14d9a12ed..a15e58102 100644
              gpu,
              head,
              scratch,
-@@ -5971,8 +6338,34 @@ fn mtp_takeover_fill_head_kv(
+@@ -5970,8 +6337,34 @@ fn mtp_takeover_fill_head_kv(
              trunk_weights,
              Some(rot),
              true,
@@ -35144,7 +35144,7 @@ index d5aac3695..a540fe97b 100644
          }
          hipfire_runtime::ep::run_layer_program_ep(
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 4ade2fa13..6d88da0e6 100644
+index 385a25950..f28d6595b 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 @@ -13,6 +13,7 @@ use super::config::MropeCtx;
@@ -35175,7 +35175,7 @@ index 4ade2fa13..6d88da0e6 100644
  use hipfire_runtime::multi_gpu::Gpus;
  use hipfire_runtime::multi_gpu::TpGraphStep;
  use hipfire_runtime::sealed_moe::repartition_expert_execution_plan;
-@@ -2657,6 +2658,7 @@ fn forward_scratch_layers(
+@@ -2656,6 +2657,7 @@ fn forward_scratch_layers(
          dn_state: &*dn_state,
          position: pos,
          mrope_section: mrope.map(|mc| mc.section),
@@ -35183,7 +35183,7 @@ index 4ade2fa13..6d88da0e6 100644
      };
      // A layer's hidden state is final once its MoE combine has run, which the
      // fused transition defers into the start of the next layer.
-@@ -2758,6 +2760,238 @@ fn forward_scratch_layers(
+@@ -2757,6 +2759,238 @@ fn forward_scratch_layers(
      Ok(())
  }
  
@@ -35422,7 +35422,7 @@ index 4ade2fa13..6d88da0e6 100644
  /// One dense layer's decode steps on `s.x` at `pos` (position already in
  /// `s.pos_buf`): the batched prefill's per-row fallback for full-attention
  /// layers the batched attention does not admit.
-@@ -2780,6 +3014,7 @@ pub(crate) fn forward_scratch_dense_layer(
+@@ -2779,6 +3013,7 @@ pub(crate) fn forward_scratch_dense_layer(
          dn_state,
          position: pos,
          mrope_section: None,
@@ -35430,7 +35430,7 @@ index 4ade2fa13..6d88da0e6 100644
      };
      let layer = &weights.layers[layer_idx];
      let tap_fn = |gpu: &mut Gpu| {
-@@ -3960,6 +4195,7 @@ fn dense_tp_local_attention(
+@@ -3959,6 +4194,7 @@ fn dense_tp_local_attention(
              dn_state: &dn_states[rank],
              position: pos,
              mrope_section: None,
@@ -35438,7 +35438,7 @@ index 4ade2fa13..6d88da0e6 100644
          };
          let output = MixerOutput::Write(&s.o);
          let mixer = binding.mixer(layer, layer_idx, delta_layer_idx, false, None, output);
-@@ -5372,11 +5608,11 @@ fn qkvza_from_prerotated_mq(
+@@ -5371,11 +5607,11 @@ fn qkvza_from_prerotated_mq(
  /// layer's weights + shared scratch/state by reference; rebuilt each layer
  /// iteration so the borrows stay scoped. `kv_cache` is the only `&mut` (DeltaNet
  /// state is mutated through interior-mutable GpuTensor buffers via shared refs).
@@ -35452,7 +35452,7 @@ index 4ade2fa13..6d88da0e6 100644
      pub(crate) dn_state: &'a DeltaNetState,
      pub(crate) pos: usize,
      pub(crate) layer_idx: usize,
-@@ -5388,25 +5624,47 @@ pub(crate) struct Qwen35Bindings<'a> {
+@@ -5387,25 +5623,47 @@ pub(crate) struct Qwen35Bindings<'a> {
      pub(crate) precomputed_attn_x_rot: bool,
      pub(crate) fa_output_prerotated: bool,
      pub(crate) defer_routed_combine: bool,
@@ -35504,7 +35504,7 @@ index 4ade2fa13..6d88da0e6 100644
          self.program().mixer(
              self.layer,
              self.layer_idx,
-@@ -5416,16 +5674,6 @@ impl Qwen35Bindings<'_> {
+@@ -5415,16 +5673,6 @@ impl Qwen35Bindings<'_> {
              MixerOutput::Residual,
          )
      }
@@ -35521,7 +35521,7 @@ index 4ade2fa13..6d88da0e6 100644
  }
  
  fn wrong_layer(stage: &str) -> DispatchError {
-@@ -5471,51 +5719,152 @@ fn escha_run_proj(
+@@ -5470,51 +5718,152 @@ fn escha_run_proj(
      let hip = |e: hip_bridge::HipError| DispatchError::Hip(e.to_string());
      match (op_code(op), layer) {
          (q35_op::PROJ_QKVZA, LayerWeights::DeltaNet(l)) => {
@@ -35693,7 +35693,7 @@ index 4ade2fa13..6d88da0e6 100644
              Ok(true)
          }
          _ => Ok(false),
-@@ -5539,12 +5888,7 @@ fn escha_run_resid(
+@@ -5538,12 +5887,7 @@ fn escha_run_resid(
      let (esch, wo, w_down, dn_in) = match layer {
          LayerWeights::DeltaNet(l) => match l.escha.as_ref() {
              None => return Ok(false),
@@ -35707,7 +35707,7 @@ index 4ade2fa13..6d88da0e6 100644
          },
          LayerWeights::FullAttn(l) => match l.escha.as_ref() {
              None => return Ok(false),
-@@ -5555,7 +5899,17 @@ fn escha_run_resid(
+@@ -5554,7 +5898,17 @@ fn escha_run_resid(
      match op_code(op) {
          q35_op::RESID_WO => {
              esch.0
@@ -35726,7 +35726,7 @@ index 4ade2fa13..6d88da0e6 100644
                  .map_err(hip)?;
              gpu.add_inplace_f32(&s.x, &s.o).map_err(hip)?;
              Ok(true)
-@@ -5607,10 +5961,10 @@ fn escha_ids(layer: &LayerWeights) -> &GpuTensor {
+@@ -5606,10 +5960,10 @@ fn escha_ids(layer: &LayerWeights) -> &GpuTensor {
  /// No-op for every model without escha biases, which is all of them but
  /// the 27B.
  fn apply_proj_biases(
@@ -35741,7 +35741,7 @@ index 4ade2fa13..6d88da0e6 100644
  ) -> Result<(), DispatchError> {
      // `bias_add_f32` and not `add_inplace_f32`: the same helper serves decode
      // (batch = 1) and the batched prefill path, so both use one primitive and
-@@ -5651,9 +6005,7 @@ s: &Qwen35Scratch,
+@@ -5650,9 +6004,7 @@ s: &Qwen35Scratch,
      Ok(())
  }
  
@@ -35752,7 +35752,7 @@ index 4ade2fa13..6d88da0e6 100644
      fn run_proj(
          &mut self,
          gpu: &mut Gpu,
-@@ -5755,9 +6107,7 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -5754,9 +6106,7 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
                          ));
                      }
                  };
@@ -35763,7 +35763,7 @@ index 4ade2fa13..6d88da0e6 100644
                      qkvza_from_prerotated_mq(
                          gpu,
                          wqkv,
-@@ -5868,8 +6218,6 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -5867,8 +6217,6 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
          apply_proj_biases(gpu, op, self.layer, self.s)
      }
  
@@ -35772,7 +35772,7 @@ index 4ade2fa13..6d88da0e6 100644
      fn run_residual_gemv(
          &mut self,
          gpu: &mut Gpu,
-@@ -6017,11 +6365,49 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -6016,11 +6364,49 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
          op: &OpBinding,
      ) -> Result<(), DispatchError> {
          let (s, config, layer_idx) = (self.s, self.config, self.layer_idx);
@@ -35825,7 +35825,7 @@ index 4ade2fa13..6d88da0e6 100644
              (q35_op::ATTEND_FULL, Step::GatedAttention(op)) => op.attend(gpu, ctx)?,
              (q35_op::ATTEND_DN_PREP, Step::DeltaNetMixer(op)) => return op.prepare(gpu),
              (code, _) => {
-@@ -6606,6 +6992,10 @@ fn forward_scratch_layers_lowered(
+@@ -6605,6 +6991,10 @@ fn forward_scratch_layers_lowered(
                  precomputed_attn_x_rot: fused_transition && reuse_fused_rotation,
                  fa_output_prerotated: false,
                  defer_routed_combine: combine_next_rms && layer_idx + 1 < config.n_layers,
@@ -36505,7 +36505,7 @@ index 000000000..884c25425
 +    Ok(())
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs b/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs
-index 7b214022a..750587146 100644
+index e4d3347b6..450df6337 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/prefill.rs
 @@ -4542,6 +4542,14 @@ pub fn qwen35_layer_batch_admissible(
@@ -49996,7 +49996,7 @@ index f44a93f75..4b2cc1d73 100644
 +    }
  }
 diff --git a/crates/hipfire-arch-qwen35/src/speculative.rs b/crates/hipfire-arch-qwen35/src/speculative.rs
-index 5ea38cf4f..ba48d9644 100644
+index dcd53b58d..39fb727a7 100644
 --- a/crates/hipfire-arch-qwen35/src/speculative.rs
 +++ b/crates/hipfire-arch-qwen35/src/speculative.rs
 @@ -2025,6 +2025,147 @@ impl DeltaNetSnapshot {
@@ -56814,7 +56814,7 @@ index 3e6500fa3..211234411 100644
  fn abort_helper_emits_exactly_one_correlated_aborted_terminal() {
      let _lock = begin_test();
 diff --git a/crates/hipfire-generate/src/ar.rs b/crates/hipfire-generate/src/ar.rs
-index 2394f1e5c..5e7e8ae6b 100644
+index a3cd51e84..997d368de 100644
 --- a/crates/hipfire-generate/src/ar.rs
 +++ b/crates/hipfire-generate/src/ar.rs
 @@ -34,6 +34,7 @@ use hipfire_runtime::emit_text::{ThinkRouteEvent, ToolRouteEvent};
@@ -57118,7 +57118,7 @@ index 2394f1e5c..5e7e8ae6b 100644
          // `while` instead of `for 0..max_tokens` so budget-alert injection
          // (which increments `generated` beyond the iteration count) can't
          // push generated past max_tokens: each loop start rechecks the cap.
-@@ -5734,6 +5880,70 @@ pub fn generate(
+@@ -5740,6 +5886,70 @@ pub fn generate(
                      return;
                  }
              }
@@ -57189,7 +57189,7 @@ index 2394f1e5c..5e7e8ae6b 100644
              // Checkpoint during decode too, so a long generated turn (e.g. a
              // big code emission) can be resumed mid-region if the NEXT turn's
              // render diverges within it — without replaying the whole
-@@ -6323,6 +6533,20 @@ pub fn generate(
+@@ -6329,6 +6539,20 @@ pub fn generate(
              }
          }
  
@@ -57210,7 +57210,7 @@ index 2394f1e5c..5e7e8ae6b 100644
          // ── semantic finish: tool_calls + cache + done ─────────────
          //
          // QwenArSemanticProducer is the sole wire authority for this AR path.
-@@ -6334,13 +6558,20 @@ pub fn generate(
+@@ -6340,13 +6564,20 @@ pub fn generate(
          // Open think → reasoning-only stop (no calls) via finish().
          // finish() shares the same drain + classify path as unit tests.
          let hit_length_cap = generated >= max_tokens;
@@ -57232,7 +57232,7 @@ index 2394f1e5c..5e7e8ae6b 100644
          //
          // Timing + pending done are fixed before handshake so commit_ready
          // carries the exact eventual done payload. Abort rolls back + emits
-@@ -6369,7 +6600,9 @@ pub fn generate(
+@@ -6375,7 +6606,9 @@ pub fn generate(
          let mut pending_done = qwen_ar_done_value(
              id,
              finish.finish_reason,
@@ -69081,7 +69081,7 @@ index 5176d6f97..231095ca7 100644
      }];
      let mut sched = Scheduler {
 diff --git a/crates/hipfire-runtime/src/dflash.rs b/crates/hipfire-runtime/src/dflash.rs
-index 2e28df3c6..e20ffaab4 100644
+index 4fce9d273..5eb1534fd 100644
 --- a/crates/hipfire-runtime/src/dflash.rs
 +++ b/crates/hipfire-runtime/src/dflash.rs
 @@ -1561,6 +1561,22 @@ mod target_hidden_log {
@@ -69128,7 +69128,7 @@ index 2e28df3c6..e20ffaab4 100644
  
              x: take!(i_x),
              x_norm: take!(i_x_norm),
-@@ -4238,7 +4261,15 @@ fn draft_forward_based_inner(
+@@ -4240,7 +4263,15 @@ fn draft_forward_based_inner(
          } else {
              (&scratch.k_cat, &scratch.v_cat)
          };
@@ -69145,7 +69145,7 @@ index 2e28df3c6..e20ffaab4 100644
          let span = l - span_start;
          let wm = if is_full_layer {
              scratch.thlog.full_cached_rows()
-@@ -4247,7 +4278,7 @@ fn draft_forward_based_inner(
+@@ -4249,7 +4280,7 @@ fn draft_forward_based_inner(
          };
          // Rows older than the proj ring's live window cannot be (re)filled
          // here — the post-seed backfill owns that band for the last layer.
@@ -72526,7 +72526,7 @@ index 9de5d07ef..35f885e43 100644
      }
  }
 diff --git a/crates/rdna-compute/src/dispatch.rs b/crates/rdna-compute/src/dispatch.rs
-index b50fc014b..372437d03 100644
+index db8860bba..639bb76d1 100644
 --- a/crates/rdna-compute/src/dispatch.rs
 +++ b/crates/rdna-compute/src/dispatch.rs
 @@ -2553,6 +2553,22 @@ impl Gpu {
@@ -73301,7 +73301,7 @@ index 762224853..6b36ccb87 100644
  
  #[cfg(test)]
 diff --git a/crates/rdna-compute/src/kernel_registry.rs b/crates/rdna-compute/src/kernel_registry.rs
-index 3f82eefd5..17bc63c7d 100644
+index 8b5bf661a..93d79d6f1 100644
 --- a/crates/rdna-compute/src/kernel_registry.rs
 +++ b/crates/rdna-compute/src/kernel_registry.rs
 @@ -524,6 +524,77 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
@@ -77606,7 +77606,7 @@ index d28c4816b..85007d80a 100644
  | `topology.pp` | `pp` | `HIPFIRE_TOPOLOGY_PP` | experimental |
  | `vision.mode` | `vision_mode` | `HIPFIRE_VISION_MODE` | stable |
 diff --git a/docs/SERVE.md b/docs/SERVE.md
-index 4ed485e49..57d9def22 100644
+index 18dd76a5e..1bbc8df47 100644
 --- a/docs/SERVE.md
 +++ b/docs/SERVE.md
 @@ -852,6 +852,13 @@ and JSON-Schema AR all reuse ≥256 tokens; `reset` forces a cold miss.
@@ -77624,7 +77624,7 @@ index 4ed485e49..57d9def22 100644
  
  `/health` carries a `capabilities` object built once at startup from the
 diff --git a/docs/env-vars.md b/docs/env-vars.md
-index b0ba83804..0a1f9cb4a 100644
+index b828bc591..b15263d21 100644
 --- a/docs/env-vars.md
 +++ b/docs/env-vars.md
 @@ -3,7 +3,7 @@
@@ -77684,8 +77684,8 @@ index b0ba83804..0a1f9cb4a 100644
  
  **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
  **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
--**Count:** 2095
-+**Count:** 2158
+-**Count:** 2096
++**Count:** 2159
  
  | Variable | Example source path(s) | Lifecycle |
  |---|---|---|
@@ -77707,7 +77707,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_F1LITE` | crates/hipfire-dispatch/src/pipeline/batched.rs, crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_F1_REAL_MODEL` | crates/hipfire-runtime/tests/mq4_planar_real.rs | harness |
  | `HIPFIRE_FA2_A4_EPILOGUE` | crates/rdna-compute/src/kernels.rs | developer |
-@@ -1827,7 +1872,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1828,7 +1873,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_FORCE_ANSWER_SECS` | scripts/test-qwen35-think-cap.sh | harness |
  | `HIPFIRE_FORCE_REBUILD` | crates/hipfire-cli/src/main.rs | developer |
  | `HIPFIRE_FORCE_UNFUSED` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
@@ -77716,7 +77716,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_FORWARD_ORACLE` | crates/hipfire-dispatch/src/pipeline/superop.rs | developer |
  | `HIPFIRE_FP16` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/src/qwen35/prefill_multi.rs | stable |
  | `HIPFIRE_FP16_LAYER_MAX` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
-@@ -1886,7 +1931,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1887,7 +1932,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_GATED_DELTA_VECTOR_PM` | crates/rdna-compute/src/gated_delta_vector_pm.rs, crates/rdna-compute/src/kernel_registry.rs | developer |
  | `HIPFIRE_GATED_NORM_FP8_AWQ` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GATED_NORM_FP8_KERNEL` | crates/rdna-compute/src/kernels.rs | developer |
@@ -77725,7 +77725,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_GATED_NORM_MQ_ROTATE_AWQ` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GATED_NORM_MQ_ROTATE_KERNEL` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GATED_NORM_WAVE_GROUP` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |
-@@ -1905,7 +1950,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1906,7 +1951,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_GDN_CHUNK_PM` | crates/rdna-compute/src/gated_delta_chunk_pm.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GDN_CHUNK_PREP_PM` | crates/hipfire-config/src/lib.rs, crates/hipfire-dispatch/src/pipeline/batched_deltanet.rs | developer |
  | `HIPFIRE_GDN_CHUNK_SIZE` | crates/rdna-compute/src/norm.rs | developer |
@@ -77734,7 +77734,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_GDN_COMPACT2_SHAPE` | crates/rdna-compute/src/norm.rs, crates/rdna-compute/src/rows_batched.rs | developer |
  | `HIPFIRE_GDN_COMPACT3` | crates/hipfire-dispatch/src/pipeline/hybrid.rs | developer |
  | `HIPFIRE_GDN_DPP_REDUCE` | crates/rdna-compute/src/dflash_gdn_replay.rs, crates/rdna-compute/src/kernels.rs | developer |
-@@ -1975,7 +2020,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1976,7 +2021,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_GFX1100_PM_BUNDLE` | crates/rdna-compute/src/gemm.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GFX1100_PM_GEMM` | crates/rdna-compute/src/gemm.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GFX1100_Q8X_VERIFY` | crates/rdna-compute/src/feature_flags.rs, crates/rdna-compute/src/gemv_q8x.rs | developer |
@@ -77743,7 +77743,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_GFX1100_WMMA_VERIFY_ATTN` | crates/hipfire-dispatch/src/pipeline/batched_attention.rs, crates/rdna-compute/src/attention_wmma_verify.rs | developer |
  | `HIPFIRE_GFX1101_GFX1100_CAMPAIGN` | crates/hipfire-dispatch/src/pipeline/hybrid.rs, crates/rdna-compute/src/norm.rs | developer |
  | `HIPFIRE_GFX1151_ATTENTION_TILE_DPP` | crates/rdna-compute/src/attention.rs | developer |
-@@ -2217,6 +2262,59 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2218,6 +2263,59 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_KLD_NGL` | crates/hipfire-runtime/examples/build_kld_ref.rs, crates/hipfire-runtime/examples/eval_gguf.rs | harness |
  | `HIPFIRE_KLD_TEACHER` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
  | `HIPFIRE_KV` | crates/saddle-lab/examples/oracle_xcheck.rs | harness |
@@ -77803,7 +77803,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_KV_ADAPTIVE` | crates/hipfire-arch-qwen35/src/carrier.rs, crates/hipfire-config/src/lib.rs | stable |
  | `HIPFIRE_KV_BACKEND` | crates/hipfire-loader/src/admission.rs, scripts/guard_gfx1201_baseline.py | developer |
  | `HIPFIRE_KV_BF16` | crates/hipfire-dispatch/src/families/attention.rs, crates/hipfire-dispatch/src/families/kv_tier.rs | developer |
-@@ -2270,6 +2368,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2271,6 +2369,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_LOCAL` | benchmarks/scripts/mq4v2_k5120_abba.sh, crates/hipfire-cli/src/main.rs | stable |
  | `HIPFIRE_LOCK_DIR` | crates/hipfire-cli/src/doctor/probe.rs, crates/hipfire-cli/src/main.rs | developer |
  | `HIPFIRE_LOG` | crates/hipfire-daemon/src/process_init.rs | developer |
@@ -77811,7 +77811,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_LOG_FORMAT` | crates/hipfire-daemon/src/process_init.rs, scripts/check-env-docs.py | developer |
  | `HIPFIRE_LOWBIT_WMMA_WAVES` | crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_M7_TEST_CASE` | crates/peacemaker-isa/src/pm_check.rs, scripts/check-env-docs.py | developer |
-@@ -2382,7 +2481,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2383,7 +2482,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_MOE_PROJECTION_KERNEL` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_MOE_ROTATE_I4_PM` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/moe_rotate_i4_pm_oracle.rs | developer |
  | `HIPFIRE_MOE_ROUTER_FUSED_PREFILL` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
@@ -77820,7 +77820,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_MOE_ROUTER_TOPK_MULTIROW` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_MOE_ROUTE_DUMP` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-arch-qwen4/src/gpu_forward.rs | developer |
  | `HIPFIRE_MOE_SHARED_DOWN_SIGMOID_EPI` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
-@@ -2437,12 +2536,15 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2438,12 +2537,15 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_MQ6_RESID_PM_GFX1100` | crates/rdna-compute/src/feature_flags.rs, crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_MQ6_RESID_PORT_GFX1100` | crates/rdna-compute/src/feature_flags.rs, crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_MQ6_ROWS_SPLIT` | crates/rdna-compute/examples/mq6_rows_split_oracle.rs, crates/rdna-compute/src/feature_flags.rs | developer |
@@ -77837,7 +77837,16 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_MTP_AR_FLOOR` | crates/hipfire-arch-qwen4/src/mesh_lane_protocol.rs, crates/hipfire-arch-qwen4/src/mtp_lanes.rs | developer |
  | `HIPFIRE_MTP_BYTE_IDENTITY_HEAD` | crates/hipfire-arch-qwen35/tests/mtp_cache_byte_identity.rs, crates/hipfire-arch-qwen35/tests/mtp_step_oracle.rs | harness |
  | `HIPFIRE_MTP_BYTE_IDENTITY_MODEL` | crates/hipfire-arch-qwen35/tests/mtp_cache_byte_identity.rs, crates/hipfire-arch-qwen35/tests/mtp_step_oracle.rs | harness |
-@@ -2574,6 +2676,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2517,7 +2619,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_NPU_SPILLOVER` | crates/hipfire-config/src/lib.rs, crates/hipfire-runtime/src/config.rs | experimental |
+ | `HIPFIRE_NPU_TRUNK_PACK_A_PM` | crates/rdna-compute/examples/npu_trunk_glue_check.rs, crates/rdna-compute/src/kernels.rs | developer |
+ | `HIPFIRE_NPU_TRUNK_TEST_MODEL` | crates/hipfire-arch-qwen4/tests/npu_trunk_model_sanity.rs | harness |
+-| `HIPFIRE_NULL_STREAM_LEDGER` | crates/hip-bridge/src/null_stream.rs | developer |
++| `HIPFIRE_NULL_STREAM_LEDGER` | crates/hip-bridge/src/null_stream.rs, crates/hipfire-arch-deepseek4/src/forward.rs | developer |
+ | `HIPFIRE_OFFLOAD_DEBUG` | crates/rdna-compute/src/dispatch.rs | developer |
+ | `HIPFIRE_OFFLOAD_EXEC` | crates/hipfire-arch-qwen35-embed/src/vision.rs, crates/hipfire-arch-qwen35/tests/gpu_gemv_parity.rs | stable |
+ | `HIPFIRE_OFFLOAD_PASSBACK_SHARE` | crates/hipfire-config/src/lib.rs | stable |
+@@ -2575,6 +2677,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_PP_RESET_MODEL` | crates/hipfire-generate/tests/qwen35_reset_hw.rs | harness |
  | `HIPFIRE_PREFILL_BATCHED` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-config/src/lib.rs | stable |
  | `HIPFIRE_PREFILL_CHUNK` | crates/hipfire-runtime/examples/ep_decode_parity.rs | harness |
@@ -77845,7 +77854,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_PREFILL_CHUNK_ROWS` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/examples/prefill_ragged_oracle.rs | stable |
  | `HIPFIRE_PREFILL_IU4_C8_PM` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_PREFILL_IU4_PRODUCER_FUSED` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
-@@ -3001,6 +3104,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3002,6 +3105,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_RDNA3_SIGMOID_M2048` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_RDNA3_SIGMOID_ROWS4` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_REAP_PLAN` | crates/hipfire-arch-deepseek4/src/deepseek4.rs, crates/hipfire-arch-lfm2moe/src/config.rs | developer |
@@ -77854,7 +77863,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_REDLINE_DISPATCH_PROFILE` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/pm4_ledger.rs | experimental |
  | `HIPFIRE_REDLINE_GAP_TIMING` | crates/rdna-compute/src/gap_timing.rs | developer |
  | `HIPFIRE_REDLINE_IB_POOL` | crates/rdna-compute/src/replay.rs | developer |
-@@ -3013,6 +3118,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3014,6 +3119,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_REGISTRY_URL` | crates/hipfire-cli/src/main.rs, crates/hipfire-config/src/lib.rs | stable |
  | `HIPFIRE_RELEASES_LATEST_API` | scripts/install.sh, scripts/test_install_revision.py | harness |
  | `HIPFIRE_REMOTE` | scripts/mi300x_bootstrap.sh | harness |
@@ -77862,7 +77871,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_REPLAY_BACKEND` | crates/hipfire-arch-qwen35/examples/mq4_prefill_state_oracle.rs, crates/hipfire-arch-qwen35/tests/pm4_staging_hold_hw.rs | stable |
  | `HIPFIRE_REPLAY_BINDINGS_VERIFY` | crates/rdna-compute/src/replay.rs | developer |
  | `HIPFIRE_REPLAY_DIAGNOSTIC_SPECIALIZED_MOE_CAPTURE` | crates/hipfire-dispatch/src/pipeline/sealed_moe.rs | developer |
-@@ -3183,8 +3289,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3184,8 +3290,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_SLOTS_ATTN_CROSSOVER` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/rdna-compute/src/feature_flags.rs | developer |
  | `HIPFIRE_SLOTS_DECODE_GRAPH` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/rdna-compute/src/feature_flags.rs | developer |
  | `HIPFIRE_SLOTS_PAGED` | crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
@@ -77873,7 +77882,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_SLOWLINK_HW_MODEL` | crates/hipfire-arch-qwen4/tests/slowlink_prefill_hw.rs | harness |
  | `HIPFIRE_SLOWLINK_HW_ROWS` | crates/hipfire-arch-qwen4/tests/slowlink_prefill_hw.rs | harness |
  | `HIPFIRE_SLOW_TOKEN_LOG` | crates/hipfire-runtime/examples/bench_qwen35_mq4.rs | harness |
-@@ -3196,7 +3302,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3197,7 +3303,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_SPECULATION` | crates/hipfire-config/src/lib.rs, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | stable |
  | `HIPFIRE_SPEC_LOOKUP_TAIL` | crates/hipfire-arch-qwen35/src/dflash_spec.rs, crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_SPEC_PHASES` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/src/speculative.rs | developer |
@@ -77882,7 +77891,7 @@ index b0ba83804..0a1f9cb4a 100644
  | `HIPFIRE_SPEC_WINDOW_ROLLBACK` | crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_SPE_OUT_ROOT` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
  | `HIPFIRE_SPILL_DIR` | crates/hipfire-config/src/lib.rs, crates/hipfire-quantize/src/pipeline.rs | stable |
-@@ -3219,7 +3325,9 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3220,7 +3326,9 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_TEST_REQUIRE_ROCM` | crates/peacemaker-cdna/src/oracle.rs, crates/peacemaker-cdna/tests/enc_sop.rs | developer |
  | `HIPFIRE_TEST_TARGET` | crates/hipfire-arch-qwen35/examples/dflash_draft_emit_oracle.rs, crates/hipfire-arch-qwen35/tests/dflash_lookup_state_oracle.rs | harness |
  | `HIPFIRE_TEXT_OUT` | docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-profile-feed.py, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | harness |

@@ -6122,10 +6122,10 @@ index 28703215a453bf05f165afc1b4bce17bb0169980..ecb42b0ed11f962cea2776b18e15c364
          }
          hipfire_runtime::ep::run_layer_program_ep(
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced434c6899e 100644
+index a6e6c9249afe51d60820fd94abe74f5e3f5da801..1370c4849160e9e42443aa9baad0f4fcea30829c 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-@@ -2787,6 +2787,7 @@ pub(crate) fn forward_scratch_layers_paged(
+@@ -2786,6 +2786,7 @@ pub(crate) fn forward_scratch_layers_paged(
      paged: hybrid::PagedAttentionKv<'_>,
      kvmem_taps: Option<&crate::kvmem_taps::KvMemTaps>,
      row_slot: &GpuTensor,
@@ -6133,7 +6133,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
      layer_end: usize,
  ) -> HipResult<()> {
      // Escha-trellis dense layers cannot run their projections through the
-@@ -2805,9 +2806,30 @@ pub(crate) fn forward_scratch_layers_paged(
+@@ -2804,9 +2805,30 @@ pub(crate) fn forward_scratch_layers_paged(
      if is_escha {
          return forward_scratch_layers_paged_lowered(
              gpu, weights, config, pos, kv_cache, dn_state, s, paged, kvmem_taps, row_slot,
@@ -6164,7 +6164,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
      let ctx = DispatchCtx::new(gpu);
      let binding = super::program::DecodeBinding {
          dims: super::program::hybrid_dims(config),
-@@ -2898,6 +2920,7 @@ pub(crate) fn forward_scratch_layers_paged_lowered(
+@@ -2897,6 +2919,7 @@ pub(crate) fn forward_scratch_layers_paged_lowered(
      paged: hybrid::PagedAttentionKv<'_>,
      kvmem_taps: Option<&crate::kvmem_taps::KvMemTaps>,
      row_slot: &GpuTensor,
@@ -6172,7 +6172,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
      layer_end: usize,
  ) -> HipResult<()> {
      let k_dim = config.linear_num_key_heads * config.linear_key_head_dim;
-@@ -2943,6 +2966,7 @@ pub(crate) fn forward_scratch_layers_paged_lowered(
+@@ -2942,6 +2965,7 @@ pub(crate) fn forward_scratch_layers_paged_lowered(
                  kvmem_taps,
                  row_slot: Some(row_slot),
                  fa_layer_idx,
@@ -6180,7 +6180,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
              };
              superop::run_layer_program(gpu, &ctx, &program, &mut bind)
                  .map_err(|e| HipError::new(0, &e.to_string()))?;
-@@ -2957,6 +2981,126 @@ pub(crate) fn forward_scratch_layers_paged_lowered(
+@@ -2956,6 +2980,126 @@ pub(crate) fn forward_scratch_layers_paged_lowered(
      Ok(())
  }
  
@@ -6307,7 +6307,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
  /// One dense layer's decode steps on `s.x` at `pos` (position already in
  /// `s.pos_buf`): the batched prefill's per-row fallback for full-attention
  /// layers the batched attention does not admit.
-@@ -5573,7 +5717,7 @@ fn qkvza_from_prerotated_mq(
+@@ -5572,7 +5716,7 @@ fn qkvza_from_prerotated_mq(
  /// layer's weights + shared scratch/state by reference; rebuilt each layer
  /// iteration so the borrows stay scoped. `kv_cache` is the only `&mut` (DeltaNet
  /// state is mutated through interior-mutable GpuTensor buffers via shared refs).
@@ -6316,7 +6316,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
      pub(crate) layer: &'a LayerWeights,
      pub(crate) s: &'a Qwen35Scratch,
      pub(crate) config: &'a Qwen35Config,
-@@ -5599,13 +5743,19 @@ pub(crate) struct Qwen35Bindings<'a> {
+@@ -5598,13 +5742,19 @@ pub(crate) struct Qwen35Bindings<'a> {
      pub(crate) row_slot: Option<&'a GpuTensor>,
      /// Full-attention layer index (0..n_fa_layers) for the KVMem tap.
      pub(crate) fa_layer_idx: usize,
@@ -6337,7 +6337,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
      fn program(&self) -> super::program::DecodeBinding<'_> {
          super::program::DecodeBinding {
              dims: super::program::hybrid_dims(self.config),
-@@ -5640,6 +5790,168 @@ impl Qwen35Bindings<'_> {
+@@ -5639,6 +5789,168 @@ impl Qwen35Bindings<'_> {
      }
  }
  
@@ -6506,7 +6506,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
  fn wrong_layer(stage: &str) -> DispatchError {
      DispatchError::Hip(format!("{stage} does not apply to this layer kind"))
  }
-@@ -5863,7 +6175,7 @@ s: &Qwen35Scratch,
+@@ -5862,7 +6174,7 @@ s: &Qwen35Scratch,
      Ok(())
  }
  
@@ -6515,7 +6515,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
  
  
      fn run_proj(
-@@ -6229,6 +6541,26 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -6228,6 +6540,26 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
          op: &OpBinding,
      ) -> Result<(), DispatchError> {
          let (s, config, layer_idx) = (self.s, self.config, self.layer_idx);
@@ -6542,7 +6542,7 @@ index 8e5807b4098c5944dc0da43ea11c71bec500c99b..63c32527d9f24cd0ff98789141f6ced4
          let triattn_tap_fn = |gpu: &mut Gpu| {
              triattn_tap(gpu, layer_idx, s, config).map_err(|e| DispatchError::Hip(e.to_string()))
          };
-@@ -6848,6 +7180,7 @@ fn forward_scratch_layers_lowered(
+@@ -6847,6 +7179,7 @@ fn forward_scratch_layers_lowered(
                  kvmem_taps: None,
                  row_slot: None,
                  fa_layer_idx: 0,

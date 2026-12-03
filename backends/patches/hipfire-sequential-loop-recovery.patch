@@ -171,7 +171,7 @@ index 4af9f441da2a91633157505611c55c6d6816b2cf..49897ee3a1601d7018699db4f8788686
                          batch_scheduler.as_mut(),
                          &mut gpu,
 diff --git a/crates/hipfire-generate/src/ar.rs b/crates/hipfire-generate/src/ar.rs
-index 2394f1e5cfcd2d4b8055ef6d6ce9ef22c7677437..62bd3eb33f68e4e606b4ccb96695628ee89c9654 100644
+index a3cd51e843fc426ff3fdfc88e8fdc1d9bb434476..ab2ee465e8da0d548c699bdf88047dbdcab20c3b 100644
 --- a/crates/hipfire-generate/src/ar.rs
 +++ b/crates/hipfire-generate/src/ar.rs
 @@ -34,6 +34,7 @@ use hipfire_runtime::emit_text::{ThinkRouteEvent, ToolRouteEvent};
@@ -442,7 +442,7 @@ index 2394f1e5cfcd2d4b8055ef6d6ce9ef22c7677437..62bd3eb33f68e4e606b4ccb96695628e
          // `while` instead of `for 0..max_tokens` so budget-alert injection
          // (which increments `generated` beyond the iteration count) can't
          // push generated past max_tokens: each loop start rechecks the cap.
-@@ -5734,6 +5847,72 @@ pub fn generate(
+@@ -5740,6 +5853,72 @@ pub fn generate(
                      return;
                  }
              }
@@ -515,7 +515,7 @@ index 2394f1e5cfcd2d4b8055ef6d6ce9ef22c7677437..62bd3eb33f68e4e606b4ccb96695628e
              // Checkpoint during decode too, so a long generated turn (e.g. a
              // big code emission) can be resumed mid-region if the NEXT turn's
              // render diverges within it — without replaying the whole
-@@ -6323,6 +6502,20 @@ pub fn generate(
+@@ -6329,6 +6508,20 @@ pub fn generate(
              }
          }
  
@@ -536,7 +536,7 @@ index 2394f1e5cfcd2d4b8055ef6d6ce9ef22c7677437..62bd3eb33f68e4e606b4ccb96695628e
          // ── semantic finish: tool_calls + cache + done ─────────────
          //
          // QwenArSemanticProducer is the sole wire authority for this AR path.
-@@ -6334,13 +6527,20 @@ pub fn generate(
+@@ -6340,13 +6533,20 @@ pub fn generate(
          // Open think → reasoning-only stop (no calls) via finish().
          // finish() shares the same drain + classify path as unit tests.
          let hit_length_cap = generated >= max_tokens;
@@ -558,7 +558,7 @@ index 2394f1e5cfcd2d4b8055ef6d6ce9ef22c7677437..62bd3eb33f68e4e606b4ccb96695628e
          //
          // Timing + pending done are fixed before handshake so commit_ready
          // carries the exact eventual done payload. Abort rolls back + emits
-@@ -6369,7 +6569,9 @@ pub fn generate(
+@@ -6375,7 +6575,9 @@ pub fn generate(
          let mut pending_done = qwen_ar_done_value(
              id,
              finish.finish_reason,
@@ -640,7 +640,7 @@ index 65f43d5d966412a3535088526c975cc095382336..cc4ffe20491e0edf82d0c324444d5213
   │How the model reads your prompt before it starts to answer.                 │
   │Accurate: 43% closer to the full model, prompts 1.6× slower.                │
 diff --git a/docs/env-vars.md b/docs/env-vars.md
-index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb84280303 100644
+index 3962d17ea57817d41eff8d383f70d84a4ddf806c..31886a052b571098cb57d26e8527a4acd1865309 100644
 --- a/docs/env-vars.md
 +++ b/docs/env-vars.md
 @@ -1100,7 +1100,7 @@ KVMem keeps a small per-slot paged KV pool and spills the rest to a host store;
@@ -656,8 +656,8 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  
  **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
  **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
--**Count:** 2095
-+**Count:** 2158
+-**Count:** 2096
++**Count:** 2159
  
  | Variable | Example source path(s) | Lifecycle |
  |---|---|---|
@@ -679,7 +679,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_F1LITE` | crates/hipfire-dispatch/src/pipeline/batched.rs, crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_F1_REAL_MODEL` | crates/hipfire-runtime/tests/mq4_planar_real.rs | harness |
  | `HIPFIRE_FA2_A4_EPILOGUE` | crates/rdna-compute/src/kernels.rs | developer |
-@@ -1856,7 +1864,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1857,7 +1865,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_FORCE_ANSWER_SECS` | scripts/test-qwen35-think-cap.sh | harness |
  | `HIPFIRE_FORCE_REBUILD` | crates/hipfire-cli/src/main.rs | developer |
  | `HIPFIRE_FORCE_UNFUSED` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
@@ -688,7 +688,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_FORWARD_ORACLE` | crates/hipfire-dispatch/src/pipeline/superop.rs | developer |
  | `HIPFIRE_FP16` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/src/qwen35/prefill_multi.rs | stable |
  | `HIPFIRE_FP16_LAYER_MAX` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
-@@ -1915,7 +1923,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1916,7 +1924,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_GATED_DELTA_VECTOR_PM` | crates/rdna-compute/src/gated_delta_vector_pm.rs, crates/rdna-compute/src/kernel_registry.rs | developer |
  | `HIPFIRE_GATED_NORM_FP8_AWQ` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GATED_NORM_FP8_KERNEL` | crates/rdna-compute/src/kernels.rs | developer |
@@ -697,7 +697,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_GATED_NORM_MQ_ROTATE_AWQ` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GATED_NORM_MQ_ROTATE_KERNEL` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GATED_NORM_WAVE_GROUP` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |
-@@ -1934,7 +1942,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -1935,7 +1943,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_GDN_CHUNK_PM` | crates/rdna-compute/src/gated_delta_chunk_pm.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GDN_CHUNK_PREP_PM` | crates/hipfire-config/src/lib.rs, crates/hipfire-dispatch/src/pipeline/batched_deltanet.rs | developer |
  | `HIPFIRE_GDN_CHUNK_SIZE` | crates/rdna-compute/src/norm.rs | developer |
@@ -706,7 +706,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_GDN_COMPACT2_SHAPE` | crates/rdna-compute/src/norm.rs, crates/rdna-compute/src/rows_batched.rs | developer |
  | `HIPFIRE_GDN_COMPACT3` | crates/hipfire-dispatch/src/pipeline/hybrid.rs | developer |
  | `HIPFIRE_GDN_DPP_REDUCE` | crates/rdna-compute/src/dflash_gdn_replay.rs, crates/rdna-compute/src/kernels.rs | developer |
-@@ -2004,7 +2012,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2005,7 +2013,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_GFX1100_PM_BUNDLE` | crates/rdna-compute/src/gemm.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GFX1100_PM_GEMM` | crates/rdna-compute/src/gemm.rs, crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_GFX1100_Q8X_VERIFY` | crates/rdna-compute/src/feature_flags.rs, crates/rdna-compute/src/gemv_q8x.rs | developer |
@@ -715,7 +715,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_GFX1100_WMMA_VERIFY_ATTN` | crates/hipfire-dispatch/src/pipeline/batched_attention.rs, crates/rdna-compute/src/attention_wmma_verify.rs | developer |
  | `HIPFIRE_GFX1101_GFX1100_CAMPAIGN` | crates/hipfire-dispatch/src/pipeline/hybrid.rs, crates/rdna-compute/src/norm.rs | developer |
  | `HIPFIRE_GFX1151_ATTENTION_TILE_DPP` | crates/rdna-compute/src/attention.rs | developer |
-@@ -2246,48 +2254,51 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2247,48 +2255,51 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_KLD_NGL` | crates/hipfire-runtime/examples/build_kld_ref.rs, crates/hipfire-runtime/examples/eval_gguf.rs | harness |
  | `HIPFIRE_KLD_TEACHER` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
  | `HIPFIRE_KV` | crates/saddle-lab/examples/oracle_xcheck.rs | harness |
@@ -805,7 +805,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_KV_ADAPTIVE` | crates/hipfire-arch-qwen35/src/carrier.rs, crates/hipfire-config/src/lib.rs | stable |
  | `HIPFIRE_KV_BACKEND` | crates/hipfire-loader/src/admission.rs, scripts/guard_gfx1201_baseline.py | developer |
  | `HIPFIRE_KV_BF16` | crates/hipfire-dispatch/src/families/attention.rs, crates/hipfire-dispatch/src/families/kv_tier.rs | developer |
-@@ -2341,6 +2352,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2342,6 +2353,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_LOCAL` | benchmarks/scripts/mq4v2_k5120_abba.sh, crates/hipfire-cli/src/main.rs | stable |
  | `HIPFIRE_LOCK_DIR` | crates/hipfire-cli/src/doctor/probe.rs, crates/hipfire-cli/src/main.rs | developer |
  | `HIPFIRE_LOG` | crates/hipfire-daemon/src/process_init.rs | developer |
@@ -813,7 +813,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_LOG_FORMAT` | crates/hipfire-daemon/src/process_init.rs, scripts/check-env-docs.py | developer |
  | `HIPFIRE_LOWBIT_WMMA_WAVES` | crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_M7_TEST_CASE` | crates/peacemaker-isa/src/pm_check.rs, scripts/check-env-docs.py | developer |
-@@ -2453,7 +2465,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2454,7 +2466,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_MOE_PROJECTION_KERNEL` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_MOE_ROTATE_I4_PM` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/moe_rotate_i4_pm_oracle.rs | developer |
  | `HIPFIRE_MOE_ROUTER_FUSED_PREFILL` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
@@ -822,7 +822,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_MOE_ROUTER_TOPK_MULTIROW` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_MOE_ROUTE_DUMP` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-arch-qwen4/src/gpu_forward.rs | developer |
  | `HIPFIRE_MOE_SHARED_DOWN_SIGMOID_EPI` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
-@@ -2508,12 +2520,15 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2509,12 +2521,15 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_MQ6_RESID_PM_GFX1100` | crates/rdna-compute/src/feature_flags.rs, crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_MQ6_RESID_PORT_GFX1100` | crates/rdna-compute/src/feature_flags.rs, crates/rdna-compute/src/gemm.rs | developer |
  | `HIPFIRE_MQ6_ROWS_SPLIT` | crates/rdna-compute/examples/mq6_rows_split_oracle.rs, crates/rdna-compute/src/feature_flags.rs | developer |
@@ -839,7 +839,16 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_MTP_AR_FLOOR` | crates/hipfire-arch-qwen4/src/mesh_lane_protocol.rs, crates/hipfire-arch-qwen4/src/mtp_lanes.rs | developer |
  | `HIPFIRE_MTP_BYTE_IDENTITY_HEAD` | crates/hipfire-arch-qwen35/tests/mtp_cache_byte_identity.rs, crates/hipfire-arch-qwen35/tests/mtp_step_oracle.rs | harness |
  | `HIPFIRE_MTP_BYTE_IDENTITY_MODEL` | crates/hipfire-arch-qwen35/tests/mtp_cache_byte_identity.rs, crates/hipfire-arch-qwen35/tests/mtp_step_oracle.rs | harness |
-@@ -2645,6 +2660,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -2588,7 +2603,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+ | `HIPFIRE_NPU_SPILLOVER` | crates/hipfire-config/src/lib.rs, crates/hipfire-runtime/src/config.rs | experimental |
+ | `HIPFIRE_NPU_TRUNK_PACK_A_PM` | crates/rdna-compute/examples/npu_trunk_glue_check.rs, crates/rdna-compute/src/kernels.rs | developer |
+ | `HIPFIRE_NPU_TRUNK_TEST_MODEL` | crates/hipfire-arch-qwen4/tests/npu_trunk_model_sanity.rs | harness |
+-| `HIPFIRE_NULL_STREAM_LEDGER` | crates/hip-bridge/src/null_stream.rs | developer |
++| `HIPFIRE_NULL_STREAM_LEDGER` | crates/hip-bridge/src/null_stream.rs, crates/hipfire-arch-deepseek4/src/forward.rs | developer |
+ | `HIPFIRE_OFFLOAD_DEBUG` | crates/rdna-compute/src/dispatch.rs | developer |
+ | `HIPFIRE_OFFLOAD_EXEC` | crates/hipfire-arch-qwen35-embed/src/vision.rs, crates/hipfire-arch-qwen35/tests/gpu_gemv_parity.rs | stable |
+ | `HIPFIRE_OFFLOAD_PASSBACK_SHARE` | crates/hipfire-config/src/lib.rs | stable |
+@@ -2646,6 +2661,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_PP_RESET_MODEL` | crates/hipfire-generate/tests/qwen35_reset_hw.rs | harness |
  | `HIPFIRE_PREFILL_BATCHED` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs, crates/hipfire-config/src/lib.rs | stable |
  | `HIPFIRE_PREFILL_CHUNK` | crates/hipfire-runtime/examples/ep_decode_parity.rs | harness |
@@ -847,7 +856,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_PREFILL_CHUNK_ROWS` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/examples/prefill_ragged_oracle.rs | stable |
  | `HIPFIRE_PREFILL_IU4_C8_PM` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_PREFILL_IU4_PRODUCER_FUSED` | crates/hipfire-config/src/intent.rs, crates/hipfire-config/src/lib.rs | developer |
-@@ -3072,6 +3088,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3073,6 +3089,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_RDNA3_SIGMOID_M2048` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_RDNA3_SIGMOID_ROWS4` | crates/rdna-compute/src/kernels.rs | developer |
  | `HIPFIRE_REAP_PLAN` | crates/hipfire-arch-deepseek4/src/deepseek4.rs, crates/hipfire-arch-lfm2moe/src/config.rs | developer |
@@ -856,7 +865,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_REDLINE_DISPATCH_PROFILE` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/pm4_ledger.rs | experimental |
  | `HIPFIRE_REDLINE_GAP_TIMING` | crates/rdna-compute/src/gap_timing.rs | developer |
  | `HIPFIRE_REDLINE_IB_POOL` | crates/rdna-compute/src/replay.rs | developer |
-@@ -3081,12 +3099,10 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3082,12 +3100,10 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_REDLINE_POOL_DEBUG` | crates/hipfire-config/src/lib.rs, crates/redline-rocr/src/runtime.rs | experimental |
  | `HIPFIRE_REDLINE_PROBE_VMEMAP` | crates/redline-rocr/src/runtime.rs | developer |
  | `HIPFIRE_REDLINE_QUEUE_TIMEOUT` | crates/redline-rocr/src/runtime.rs | developer |
@@ -870,7 +879,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_REPLAY_BACKEND` | crates/hipfire-arch-qwen35/examples/mq4_prefill_state_oracle.rs, crates/hipfire-arch-qwen35/tests/pm4_staging_hold_hw.rs | stable |
  | `HIPFIRE_REPLAY_BINDINGS_VERIFY` | crates/rdna-compute/src/replay.rs | developer |
  | `HIPFIRE_REPLAY_DIAGNOSTIC_SPECIALIZED_MOE_CAPTURE` | crates/hipfire-dispatch/src/pipeline/sealed_moe.rs | developer |
-@@ -3257,8 +3273,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3258,8 +3274,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_SLOTS_ATTN_CROSSOVER` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/rdna-compute/src/feature_flags.rs | developer |
  | `HIPFIRE_SLOTS_DECODE_GRAPH` | crates/hipfire-arch-qwen35/src/forward_slots.rs, crates/rdna-compute/src/feature_flags.rs | developer |
  | `HIPFIRE_SLOTS_PAGED` | crates/hipfire-arch-qwen35/src/serve_engine.rs | developer |
@@ -881,7 +890,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_SLOWLINK_HW_MODEL` | crates/hipfire-arch-qwen4/tests/slowlink_prefill_hw.rs | harness |
  | `HIPFIRE_SLOWLINK_HW_ROWS` | crates/hipfire-arch-qwen4/tests/slowlink_prefill_hw.rs | harness |
  | `HIPFIRE_SLOW_TOKEN_LOG` | crates/hipfire-runtime/examples/bench_qwen35_mq4.rs | harness |
-@@ -3270,7 +3286,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3271,7 +3287,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_SPECULATION` | crates/hipfire-config/src/lib.rs, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | stable |
  | `HIPFIRE_SPEC_LOOKUP_TAIL` | crates/hipfire-arch-qwen35/src/dflash_spec.rs, crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_SPEC_PHASES` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/src/speculative.rs | developer |
@@ -890,7 +899,7 @@ index b3eed4bea8be8870d7388f0099afb5702d9ffdd2..c89a3fecd0fc46513ee1734e97507dcb
  | `HIPFIRE_SPEC_WINDOW_ROLLBACK` | crates/hipfire-config/src/lib.rs | developer |
  | `HIPFIRE_SPE_OUT_ROOT` | benchmarks/quality-baselines/harness/spe_ablation.sh | harness |
  | `HIPFIRE_SPILL_DIR` | crates/hipfire-config/src/lib.rs, crates/hipfire-quantize/src/pipeline.rs | stable |
-@@ -3293,7 +3309,9 @@ Presence in the inventory means the token appears in source; it does **not** mea
+@@ -3294,7 +3310,9 @@ Presence in the inventory means the token appears in source; it does **not** mea
  | `HIPFIRE_TEST_REQUIRE_ROCM` | crates/peacemaker-cdna/src/oracle.rs, crates/peacemaker-cdna/tests/enc_sop.rs | developer |
  | `HIPFIRE_TEST_TARGET` | crates/hipfire-arch-qwen35/examples/dflash_draft_emit_oracle.rs, crates/hipfire-arch-qwen35/tests/dflash_lookup_state_oracle.rs | harness |
  | `HIPFIRE_TEXT_OUT` | docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-profile-feed.py, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | harness |

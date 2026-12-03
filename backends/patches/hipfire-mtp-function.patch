@@ -4725,7 +4725,7 @@ index 8d6ec27ff507b790da431ab5449a7561aa1a549c..2d42898dc29b838351785e148b21dd46
                      .map_err(|e| format!("dense TP MTP batched head fill: {e}"))?;
                  }
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae7948e1fffe 100644
+index 82e564db172cee127d99f5bcffc3fffba9f2a15c..e33bc10d48361ed6247af8ee78dfdee0506ff1c0 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
 @@ -64,7 +64,9 @@ use hip_bridge::{DeviceBuffer, HipError, HipResult};
@@ -4838,7 +4838,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
  // ─── Top-level handle ────────────────────────────────────────────────────
  
  /// Loaded MTP head: config + weights, ready for `mtp_head_forward`.
-@@ -2567,6 +2623,7 @@ pub fn mtp_head_forward_block_only(
+@@ -2566,6 +2622,7 @@ pub fn mtp_head_forward_block_only(
          pos,
          pos + 1,
          trunk_weights,
@@ -4846,7 +4846,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
      )
  }
  
-@@ -2591,6 +2648,7 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2590,6 +2647,7 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
      pos: usize,
      seq_len_hint: usize,
      trunk_weights: &Qwen35Weights,
@@ -4854,7 +4854,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
  ) -> HipResult<()> {
      let cfg = &head.config;
      let w = &head.weights;
-@@ -2603,11 +2661,17 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2602,11 +2660,17 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
          "mtp_head_forward_block_only_with_pos_buf: prev_hidden has {} elems but expected n_embd={n_embd}",
          prev_hidden.numel(),
      );
@@ -4877,7 +4877,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
  
      // ── 1. Token embedding (table lookup OR caller-supplied override) ────
      let dim_bytes = n_embd * 4;
-@@ -2654,6 +2718,26 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2653,6 +2717,26 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
      // flash_partials is sized with the same tile the launch picks (see
      // `Qwen35MtpHeadScratch::new`).
      let ctx = hipfire_dispatch::context::DispatchCtx::new(gpu);
@@ -4904,7 +4904,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
      let attention = GatedAttentionOp {
          dims: cfg.hybrid_dims(),
          x: &scratch.cur,
-@@ -2670,17 +2754,17 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2669,17 +2753,17 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
                  flash_mode: llama::attention_flash_mode(&gpu.arch),
                  ..kv.inner.tier_inputs()
              },
@@ -4926,7 +4926,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
              q: &scratch.q,
              k: &scratch.k,
              v: &scratch.v,
-@@ -3447,6 +3531,13 @@ pub fn mtp_head_forward_block_batched(
+@@ -3446,6 +3530,13 @@ pub fn mtp_head_forward_block_batched(
      trunk_weights: &Qwen35Weights,
      rotated_x_scratch: Option<&GpuTensor>,
      kv_only: bool,
@@ -4940,7 +4940,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
  ) -> HipResult<()> {
      // qt53 has only the serial decode route: typed refusal before ANY launch
      // (attention included), never the generic batched-MoE panic below.
-@@ -3710,6 +3801,20 @@ pub fn mtp_head_forward_block_batched(
+@@ -3709,6 +3800,20 @@ pub fn mtp_head_forward_block_batched(
      // ── 5. Batched RoPE on Q + K ─────────────────────────────────────────
      // fast_fill (kv_only): Q is never consumed (return follows the K/V cache
      // writes), so rope runs with zero Q heads over the same valid q_view.
@@ -4961,7 +4961,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
      gpu.rope_partial_interleaved_f32_batched(
          &q_view,
          &k_view,
-@@ -3723,6 +3828,11 @@ pub fn mtp_head_forward_block_batched(
+@@ -3722,6 +3827,11 @@ pub fn mtp_head_forward_block_batched(
          // pos_offset=0: MTP head has its own non-compacted KV. Unchanged behavior.
          0,
      )?;
@@ -4974,7 +4974,7 @@ index 84bdcc5c3535237ea14df0b3fc8fb620bbb00333..08e2508e4141260c8f57a01206d1ae79
      // ── 6. v1 simplification: per-slot K/V writes + attention = V
      // ─────────────────────────────────────────────────────────────────────
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_spec.rs b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
-index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517fef50ac6b 100644
+index ed26186dc0e0c47413b744942e28f3567871474a..c84fc48719bdc33cc62da55da26c86faec8e8ad3 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_spec.rs
 @@ -33,6 +33,16 @@
@@ -5181,7 +5181,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
          && max_n > 0
          && !state.mtp_proposal_graph_disabled
          && mtp_proposal_graph_eligible_for(
-@@ -5311,32 +5425,32 @@ pub fn mtp_draft_phase_inner(
+@@ -5310,32 +5424,32 @@ pub fn mtp_draft_phase_inner(
              // call. In full-vocab mode we run block_only here and do the
              // rmsnorm + trunk-lm_head GEMV manually below.
              if use_full_vocab {
@@ -5239,7 +5239,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
                  // rmsnorm(t_mtp_out, shared_head_norm) → tmp, then trunk lm_head
                  // GEMV → full_vocab_logits_view. weight_gemv dispatches the right
                  // kernel (gemv_mq4g256_with_rotate / gemv_q8_0 / etc.) on the
-@@ -5354,58 +5468,54 @@ pub fn mtp_draft_phase_inner(
+@@ -5353,58 +5467,54 @@ pub fn mtp_draft_phase_inner(
                      &full_vocab_logits_view,
                  )?;
              } else if use_device_token_chain {
@@ -5342,7 +5342,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
              }
  
              // Pick the logits buffer to argmax over (mode-dependent).
-@@ -5742,6 +5852,7 @@ pub fn spec_step_mtp_compressed_serial_inner(
+@@ -5741,6 +5851,7 @@ pub fn spec_step_mtp_compressed_serial_inner(
          last_committed,
          k,
          skip_proposal_graph,
@@ -5350,7 +5350,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
      )?;
  
      mtp_shared_verify_accept_rollback_inner(
-@@ -5916,6 +6027,7 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
+@@ -5915,6 +6026,7 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
          &target.weights,
          cur_pos,
          &mtp_takeover_fill_tokens(last_committed, candidates, result.advance),
@@ -5358,7 +5358,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
      )?;
  
      // External windows are never truncated; ensure result fields cohere even
-@@ -5933,13 +6045,16 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
+@@ -5932,13 +6044,16 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
  /// KV-only head pass (same gate and kernels as the batched prompt fill) and
  /// falls back to per-row decode forwards otherwise. Rows are independent:
  /// each slot's K/V depends only on its own token and hidden.
@@ -5376,7 +5376,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
  ) -> HipResult<()> {
      let n = tokens.len();
      let dim = head.config.n_embd;
-@@ -5981,7 +6096,21 @@ fn mtp_takeover_fill_head_kv(
+@@ -5980,7 +6095,21 @@ fn mtp_takeover_fill_head_kv(
              .takeover_fill_batched
              .as_mut()
              .expect("takeover fill scratch allocated above");
@@ -5399,7 +5399,7 @@ index c16505d5106aa5bccba48c79eb5988975dd661d6..b6a85b790579023fbb1e027d81f5517f
          let hidden = state.takeover_fill_hidden.sub_offset(0, n * dim);
          mtp_head::mtp_head_forward_block_batched(
              gpu,
-@@ -5995,8 +6124,19 @@ fn mtp_takeover_fill_head_kv(
+@@ -5994,8 +6123,19 @@ fn mtp_takeover_fill_head_kv(
              trunk_weights,
              Some(rot),
              true,

@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 90b2f90fc..37d68474f 100644
+index def7a444e2533b8a650d0e1ea2acd7e2c8f53c77..6d938d6d06de73c3914348276a8fa26566cc41e6 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1465,6 +1465,7 @@ dependencies = [
@@ -23,9 +23,9 @@ index 90b2f90fc..37d68474f 100644
 +
  [[package]]
  name = "hipfire-loader"
- version = "0.4.7"
+ version = "0.4.8"
 diff --git a/Cargo.toml b/Cargo.toml
-index 1f46e1a4e..56804d3c6 100644
+index 3dec311ec94fc55c625e918fe01a478978107fcd..2af64ee59496c9f717bcb0505978851be6e22b59 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -23,6 +23,7 @@ members = [
@@ -37,7 +37,7 @@ index 1f46e1a4e..56804d3c6 100644
      "crates/hipfire-pflash",
      "crates/hipfire-arch-qwen35-vl",
 diff --git a/crates/hipfire-arch-qwen35/Cargo.toml b/crates/hipfire-arch-qwen35/Cargo.toml
-index c2d2a47df..a1c304a2e 100644
+index c2d2a47dfe488b7a420e4f2617c68f0d0f0f6c0d..a1c304a2e7fe0c502f7b093e5d21e4e4655ce0cd 100644
 --- a/crates/hipfire-arch-qwen35/Cargo.toml
 +++ b/crates/hipfire-arch-qwen35/Cargo.toml
 @@ -10,6 +10,10 @@ description = "Qwen3.5 architecture (dense + MoE) for hipfire"
@@ -60,7 +60,7 @@ index c2d2a47df..a1c304a2e 100644
  sha2.workspace = true
  serde = { workspace = true, features = ["derive"] }
 diff --git a/crates/hipfire-arch-qwen35/src/forward_slots.rs b/crates/hipfire-arch-qwen35/src/forward_slots.rs
-index 72f0cc565..e5d3d8ebe 100644
+index 72f0cc5658a86d1a544b02877edc2d93b89b939f..e5d3d8ebe827bbed20e2ba340def8f72c5518c80 100644
 --- a/crates/hipfire-arch-qwen35/src/forward_slots.rs
 +++ b/crates/hipfire-arch-qwen35/src/forward_slots.rs
 @@ -110,6 +110,7 @@ use hipfire_dispatch::families::gemm::residual_gemm_key_for;
@@ -649,7 +649,7 @@ index 72f0cc565..e5d3d8ebe 100644
                  )?;
                  kv_layer_idx += 1;
 diff --git a/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs b/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs
-index 70e956368..ddf3610f8 100644
+index 70e9563682df5c40d30d4537d9133027394b2a74..ddf3610f85d1f203929df4e0ebe25a0bedaf9581 100644
 --- a/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs
 +++ b/crates/hipfire-arch-qwen35/src/forward_slots/vmm/exact.rs
 @@ -1022,6 +1022,10 @@ pub(super) fn decode(
@@ -676,7 +676,7 @@ index 70e956368..ddf3610f8 100644
                          gpu.conv1d_silu_split_qknorm(
 diff --git a/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs b/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs
 new file mode 100644
-index 000000000..a4aa1eb36
+index 0000000000000000000000000000000000000000..a4aa1eb3601ec5b807ca9289773588a623eb6743
 --- /dev/null
 +++ b/crates/hipfire-arch-qwen35/src/kvmem_ctl.rs
 @@ -0,0 +1,893 @@
@@ -1575,7 +1575,7 @@ index 000000000..a4aa1eb36
 +const _: u32 = SPILLED_PAGE;
 diff --git a/crates/hipfire-arch-qwen35/src/kvmem_taps.rs b/crates/hipfire-arch-qwen35/src/kvmem_taps.rs
 new file mode 100644
-index 000000000..4d5e70fbb
+index 0000000000000000000000000000000000000000..4d5e70fbb374cbd9cf0ef95697885a17adda2f53
 --- /dev/null
 +++ b/crates/hipfire-arch-qwen35/src/kvmem_taps.rs
 @@ -0,0 +1,249 @@
@@ -1829,7 +1829,7 @@ index 000000000..4d5e70fbb
 +        .memcpy_dtoh_at(bytes, &buf.buf, elem_offset * std::mem::size_of::<f32>())
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/lib.rs b/crates/hipfire-arch-qwen35/src/lib.rs
-index 8be53fa4e..e84d256b4 100644
+index 8be53fa4e0e9eeaa925126fa8ded4fef0d223f09..e84d256b49a096952484de7d96f4036241c4f4b8 100644
 --- a/crates/hipfire-arch-qwen35/src/lib.rs
 +++ b/crates/hipfire-arch-qwen35/src/lib.rs
 @@ -104,6 +104,17 @@ pub mod gguf_map;
@@ -1851,10 +1851,10 @@ index 8be53fa4e..e84d256b4 100644
  pub(crate) mod layer_driver;
  #[cfg(feature = "deltanet")]
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 1485fcb61..84bdcc5c3 100644
+index 82bcc8311156bd4dd7b5bdfc00825359936213e0..82e564db172cee127d99f5bcffc3fffba9f2a15c 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-@@ -2676,6 +2676,7 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2675,6 +2675,7 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
              givens_cos: kv.inner.givens_cos.as_ref(),
              givens_sin: kv.inner.givens_sin.as_ref(),
              compact_offset: 0,
@@ -1863,7 +1863,7 @@ index 1485fcb61..84bdcc5c3 100644
          row: AttentionRow {
              position: seq_len_hint - 1,
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/batch.rs b/crates/hipfire-arch-qwen35/src/qwen35/batch.rs
-index afff74fd6..c21341ac6 100644
+index afff74fd6ce8a08e5bc7a03c55fbc4bc190c5f33..c21341ac6d49f820dd8d5d1fc496ecaf203b74a2 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/batch.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/batch.rs
 @@ -17,6 +17,7 @@ use super::prefill::MOE_GROUPED_BLOCK_M;
@@ -1946,7 +1946,7 @@ index afff74fd6..c21341ac6 100644
  /// Persistent fixed-slot state for independent-sequence Qwen3.5 decode.
  ///
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs b/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs
-index d5aac3695..28703215a 100644
+index d5aac3695e0665156336f9fe792baba231d3372a..28703215a453bf05f165afc1b4bce17bb0169980 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/ep_batch.rs
 @@ -2894,6 +2894,10 @@ pub fn forward_ep(
@@ -1961,10 +1961,10 @@ index d5aac3695..28703215a 100644
          }
          hipfire_runtime::ep::run_layer_program_ep(
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-index 4ade2fa13..8e5807b40 100644
+index 385a2595061543e345f6d15809e0258a6c5e874d..a6e6c9249afe51d60820fd94abe74f5e3f5da801 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/forward.rs
-@@ -2657,6 +2657,7 @@ fn forward_scratch_layers(
+@@ -2656,6 +2656,7 @@ fn forward_scratch_layers(
          dn_state: &*dn_state,
          position: pos,
          mrope_section: mrope.map(|mc| mc.section),
@@ -1972,7 +1972,7 @@ index 4ade2fa13..8e5807b40 100644
      };
      // A layer's hidden state is final once its MoE combine has run, which the
      // fused transition defers into the start of the next layer.
-@@ -2758,6 +2759,204 @@ fn forward_scratch_layers(
+@@ -2757,6 +2758,204 @@ fn forward_scratch_layers(
      Ok(())
  }
  
@@ -2177,7 +2177,7 @@ index 4ade2fa13..8e5807b40 100644
  /// One dense layer's decode steps on `s.x` at `pos` (position already in
  /// `s.pos_buf`): the batched prefill's per-row fallback for full-attention
  /// layers the batched attention does not admit.
-@@ -2780,6 +2979,7 @@ pub(crate) fn forward_scratch_dense_layer(
+@@ -2779,6 +2978,7 @@ pub(crate) fn forward_scratch_dense_layer(
          dn_state,
          position: pos,
          mrope_section: None,
@@ -2185,7 +2185,7 @@ index 4ade2fa13..8e5807b40 100644
      };
      let layer = &weights.layers[layer_idx];
      let tap_fn = |gpu: &mut Gpu| {
-@@ -3960,6 +4160,7 @@ fn dense_tp_local_attention(
+@@ -3959,6 +4159,7 @@ fn dense_tp_local_attention(
              dn_state: &dn_states[rank],
              position: pos,
              mrope_section: None,
@@ -2193,7 +2193,7 @@ index 4ade2fa13..8e5807b40 100644
          };
          let output = MixerOutput::Write(&s.o);
          let mixer = binding.mixer(layer, layer_idx, delta_layer_idx, false, None, output);
-@@ -5376,7 +5577,7 @@ pub(crate) struct Qwen35Bindings<'a> {
+@@ -5375,7 +5576,7 @@ pub(crate) struct Qwen35Bindings<'a> {
      pub(crate) layer: &'a LayerWeights,
      pub(crate) s: &'a Qwen35Scratch,
      pub(crate) config: &'a Qwen35Config,
@@ -2202,7 +2202,7 @@ index 4ade2fa13..8e5807b40 100644
      pub(crate) dn_state: &'a DeltaNetState,
      pub(crate) pos: usize,
      pub(crate) layer_idx: usize,
-@@ -5388,6 +5589,16 @@ pub(crate) struct Qwen35Bindings<'a> {
+@@ -5387,6 +5588,16 @@ pub(crate) struct Qwen35Bindings<'a> {
      pub(crate) precomputed_attn_x_rot: bool,
      pub(crate) fa_output_prerotated: bool,
      pub(crate) defer_routed_combine: bool,
@@ -2219,7 +2219,7 @@ index 4ade2fa13..8e5807b40 100644
  }
  
  fn op_code(op: &OpBinding) -> u32 {
-@@ -5399,10 +5610,11 @@ impl Qwen35Bindings<'_> {
+@@ -5398,10 +5609,11 @@ impl Qwen35Bindings<'_> {
          super::program::DecodeBinding {
              dims: super::program::hybrid_dims(self.config),
              s: self.s,
@@ -2232,7 +2232,7 @@ index 4ade2fa13..8e5807b40 100644
          }
      }
  
-@@ -6017,10 +6229,36 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
+@@ -6016,10 +6228,36 @@ impl<'a> ForwardBindings for Qwen35Bindings<'a> {
          op: &OpBinding,
      ) -> Result<(), DispatchError> {
          let (s, config, layer_idx) = (self.s, self.config, self.layer_idx);
@@ -2271,7 +2271,7 @@ index 4ade2fa13..8e5807b40 100644
          let prerotated = match (op_code(op), self.mixer(tap)) {
              (q35_op::ATTEND_FULL, Step::GatedAttention(op)) => op.attend(gpu, ctx)?,
              (q35_op::ATTEND_DN_PREP, Step::DeltaNetMixer(op)) => return op.prepare(gpu),
-@@ -6606,6 +6844,10 @@ fn forward_scratch_layers_lowered(
+@@ -6605,6 +6843,10 @@ fn forward_scratch_layers_lowered(
                  precomputed_attn_x_rot: fused_transition && reuse_fused_rotation,
                  fa_output_prerotated: false,
                  defer_routed_combine: combine_next_rms && layer_idx + 1 < config.n_layers,
@@ -2283,7 +2283,7 @@ index 4ade2fa13..8e5807b40 100644
              superop::run_layer_program(gpu, &ctx, &program, &mut bind)
                  .map_err(|e| HipError::new(0, &e.to_string()))?;
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/mesh_tp.rs b/crates/hipfire-arch-qwen35/src/qwen35/mesh_tp.rs
-index 2a932a025..33c20c9a5 100644
+index 2a932a025221fb69a659c17f331c8a89e4f25c93..33c20c9a52c54fd4d9ad3cb4cf5d6e57c84f011a 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/mesh_tp.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/mesh_tp.rs
 @@ -1050,6 +1050,7 @@ impl<'a> Qwen35TpBindings<'a> {
@@ -2295,7 +2295,7 @@ index 2a932a025..33c20c9a5 100644
                  let output = MixerOutput::Write(&s.o);
                  let layer_weights = &rank.weights.layers[layer];
 diff --git a/crates/hipfire-arch-qwen35/src/qwen35/program.rs b/crates/hipfire-arch-qwen35/src/qwen35/program.rs
-index a04eb9d44..1618744c7 100644
+index a04eb9d4463894d9adb855f9521ccf2d0c1d26d1..1618744c7227bc9f925fa05c24d9e7a474b59489 100644
 --- a/crates/hipfire-arch-qwen35/src/qwen35/program.rs
 +++ b/crates/hipfire-arch-qwen35/src/qwen35/program.rs
 @@ -35,7 +35,7 @@ use hipfire_dispatch::pipeline::gated_mlp::{
@@ -2343,7 +2343,7 @@ index a04eb9d44..1618744c7 100644
                      plain: &s.tmp,
                      x_rot: &s.x_rot,
 diff --git a/crates/hipfire-arch-qwen35/src/serve_engine.rs b/crates/hipfire-arch-qwen35/src/serve_engine.rs
-index 82fbdd9cd..e92566443 100644
+index 82fbdd9cd0498a8a1608d35ff97586c5bb8a32cb..e925664437a3b82bbf3b8e85e11f629ba52e09c7 100644
 --- a/crates/hipfire-arch-qwen35/src/serve_engine.rs
 +++ b/crates/hipfire-arch-qwen35/src/serve_engine.rs
 @@ -53,6 +53,48 @@ use hipfire_runtime::serve_wait::WaitQueue;
@@ -3048,7 +3048,7 @@ index 82fbdd9cd..e92566443 100644
          let needed_pages = suffix_tokens
              .saturating_add(req.max_tokens.max(1))
 diff --git a/crates/hipfire-cli/Cargo.toml b/crates/hipfire-cli/Cargo.toml
-index 31be486bb..187bbb0fb 100644
+index 31be486bb286246485cf8063e5b065615307757a..187bbb0fbcf84ac5b89374779c8d35f11c3cc5a9 100644
 --- a/crates/hipfire-cli/Cargo.toml
 +++ b/crates/hipfire-cli/Cargo.toml
 @@ -9,6 +9,12 @@ build = "build.rs"
@@ -3065,7 +3065,7 @@ index 31be486bb..187bbb0fb 100644
  [dependencies]
  anyhow.workspace = true
 diff --git a/crates/hipfire-daemon/Cargo.toml b/crates/hipfire-daemon/Cargo.toml
-index 8f7b5c8a9..1cc73cedd 100644
+index 8f7b5c8a9a8d78a2dafb6b80471552ebf65b1336..1cc73cedd96673b80c66725d1ebc8578ca81bf8d 100644
 --- a/crates/hipfire-daemon/Cargo.toml
 +++ b/crates/hipfire-daemon/Cargo.toml
 @@ -25,6 +25,9 @@ flash-attn-ck = [
@@ -3079,7 +3079,7 @@ index 8f7b5c8a9..1cc73cedd 100644
  ep-fault-inject = ["hipfire-loader/ep-fault-inject", "hipfire-runtime/ep-fault-inject"]
  qwen4-dev-profiles = [
 diff --git a/crates/hipfire-dispatch/src/pipeline/hybrid.rs b/crates/hipfire-dispatch/src/pipeline/hybrid.rs
-index 36313f521..5a31bd625 100644
+index 36313f521b82dd0209b09309cd3a93a7294bef9b..5a31bd6251f118aa0db54ca08a8a91b510d8d42c 100644
 --- a/crates/hipfire-dispatch/src/pipeline/hybrid.rs
 +++ b/crates/hipfire-dispatch/src/pipeline/hybrid.rs
 @@ -1050,6 +1050,24 @@ pub struct AttentionKv<'a> {
@@ -3254,7 +3254,7 @@ index 36313f521..5a31bd625 100644
                  .map_err(hip)?;
 diff --git a/crates/hipfire-kvmem/Cargo.toml b/crates/hipfire-kvmem/Cargo.toml
 new file mode 100644
-index 000000000..d49a5e6d5
+index 0000000000000000000000000000000000000000..d49a5e6d5f8398f2e837de7958d7c8320473e41e
 --- /dev/null
 +++ b/crates/hipfire-kvmem/Cargo.toml
 @@ -0,0 +1,16 @@
@@ -3276,7 +3276,7 @@ index 000000000..d49a5e6d5
 +cc = "1"
 diff --git a/crates/hipfire-kvmem/build.rs b/crates/hipfire-kvmem/build.rs
 new file mode 100644
-index 000000000..2f4aa6ce1
+index 0000000000000000000000000000000000000000..2f4aa6ce18e2c8e6629f223c168caf73c75483ca
 --- /dev/null
 +++ b/crates/hipfire-kvmem/build.rs
 @@ -0,0 +1,120 @@
@@ -3402,7 +3402,7 @@ index 000000000..2f4aa6ce1
 +}
 diff --git a/crates/hipfire-kvmem/src/lib.rs b/crates/hipfire-kvmem/src/lib.rs
 new file mode 100644
-index 000000000..b421a28e2
+index 0000000000000000000000000000000000000000..b421a28e24d60d21799adad745d7c192ddbf9cc1
 --- /dev/null
 +++ b/crates/hipfire-kvmem/src/lib.rs
 @@ -0,0 +1,687 @@
@@ -4095,7 +4095,7 @@ index 000000000..b421a28e2
 +}
 diff --git a/crates/hipfire-kvmem/tests/shim_smoke.rs b/crates/hipfire-kvmem/tests/shim_smoke.rs
 new file mode 100644
-index 000000000..efe2e147b
+index 0000000000000000000000000000000000000000..efe2e147bb74dcaac5df48eafd55858894d33b61
 --- /dev/null
 +++ b/crates/hipfire-kvmem/tests/shim_smoke.rs
 @@ -0,0 +1,180 @@
@@ -4280,7 +4280,7 @@ index 000000000..efe2e147b
 +    assert!(restored.iter().all(|v| (*v - 0.5).abs() < 1e-6));
 +}
 diff --git a/crates/hipfire-loader/Cargo.toml b/crates/hipfire-loader/Cargo.toml
-index b68566177..28fe1cd96 100644
+index b68566177d8ddd3da75bcaa82c2a6229a3d4183f..28fe1cd968488df1b60e66faaa6db38af73e28c5 100644
 --- a/crates/hipfire-loader/Cargo.toml
 +++ b/crates/hipfire-loader/Cargo.toml
 @@ -13,6 +13,10 @@ default = [
@@ -4295,7 +4295,7 @@ index b68566177..28fe1cd96 100644
  arch-llama = ["dep:hipfire-arch-llama"]
  arch-qwen2 = ["dep:hipfire-arch-qwen2"]
 diff --git a/crates/hipfire-runtime/src/scheduler.rs b/crates/hipfire-runtime/src/scheduler.rs
-index d6575b8ad..ff9f2b510 100644
+index d6575b8adb27eae76ecc32154604ec5ce6baf1b0..ff9f2b5101941cb1f017aa4352996cb1cb86eedf 100644
 --- a/crates/hipfire-runtime/src/scheduler.rs
 +++ b/crates/hipfire-runtime/src/scheduler.rs
 @@ -212,9 +212,41 @@ impl Scheduler {
@@ -4342,7 +4342,7 @@ index d6575b8ad..ff9f2b510 100644
              self.prefill_cursor = c;
          }
 diff --git a/crates/rdna-compute/examples/bench_verify_attn_wmma.rs b/crates/rdna-compute/examples/bench_verify_attn_wmma.rs
-index 6bad309ed..887c06f16 100644
+index 6bad309ed04a8bf9c93aab47ec3171f460a2ce43..887c06f16ebdf5c33e895fce0042e8c8bf6d13f8 100644
 --- a/crates/rdna-compute/examples/bench_verify_attn_wmma.rs
 +++ b/crates/rdna-compute/examples/bench_verify_attn_wmma.rs
 @@ -352,6 +352,92 @@ fn main() {
@@ -4439,7 +4439,7 @@ index 6bad309ed..887c06f16 100644
          eprintln!("FAIL");
          std::process::exit(1);
 diff --git a/crates/rdna-compute/src/attention.rs b/crates/rdna-compute/src/attention.rs
-index bbfd2bb5e..973d7d53a 100644
+index bbfd2bb5e79f028bc040599197d359fd6605e7c7..973d7d53afaa7bd7fd1748491a6595c5cdd13370 100644
 --- a/crates/rdna-compute/src/attention.rs
 +++ b/crates/rdna-compute/src/attention.rs
 @@ -6221,6 +6221,43 @@ impl Gpu {
@@ -5141,7 +5141,7 @@ index bbfd2bb5e..973d7d53a 100644
              kernels::ATTENTION_FLASH_Q8_0_TILE_GQA_GFX1100_SRC,
              TILE,
 diff --git a/crates/rdna-compute/src/attention_wmma_verify.rs b/crates/rdna-compute/src/attention_wmma_verify.rs
-index 9de5d07ef..52ba2ef7f 100644
+index 9de5d07ef8f990e5e490fc5f54a482e3ea3861e7..52ba2ef7fafc0ac30a67d3ed22acd023af13223b 100644
 --- a/crates/rdna-compute/src/attention_wmma_verify.rs
 +++ b/crates/rdna-compute/src/attention_wmma_verify.rs
 @@ -38,6 +38,16 @@
@@ -5349,7 +5349,7 @@ index 9de5d07ef..52ba2ef7f 100644
      }
  }
 diff --git a/crates/rdna-compute/src/kernel_registry.rs b/crates/rdna-compute/src/kernel_registry.rs
-index 3f82eefd5..32b351b4c 100644
+index 8b5bf661a495e95410ed3da42ab6172a2d253a46..13c6b5f3c4ab7f37b2d79184982242f66a558a9d 100644
 --- a/crates/rdna-compute/src/kernel_registry.rs
 +++ b/crates/rdna-compute/src/kernel_registry.rs
 @@ -1831,6 +1831,19 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
@@ -5397,7 +5397,7 @@ index 3f82eefd5..32b351b4c 100644
              "attention_q8_0_fa2_gqa_gfx1100",
              q8_fa2_gqa_gfx1100_source(),
 diff --git a/crates/rdna-compute/src/kernels.rs b/crates/rdna-compute/src/kernels.rs
-index eb852e5dd..0b0e68100 100644
+index eb852e5dd06500cd93c5ae56d83e889b5f210385..0b0e681009653e25042cdce1e796b1de1676854d 100644
 --- a/crates/rdna-compute/src/kernels.rs
 +++ b/crates/rdna-compute/src/kernels.rs
 @@ -9440,6 +9440,20 @@ pub const ATTENTION_FLASH_REDUCE_DSPLIT_GFX1201_SRC: &str =
@@ -5460,7 +5460,7 @@ index eb852e5dd..0b0e68100 100644
  /// `kernels/src/deinterleave_q_rmsnorm_f32_batched.hip`.
 diff --git a/crates/rdna-compute/src/kvmem_tap.rs b/crates/rdna-compute/src/kvmem_tap.rs
 new file mode 100644
-index 000000000..cfb8f42e0
+index 0000000000000000000000000000000000000000..cfb8f42e0fb408d3ca53dacc28cac7fedc9f2ad0
 --- /dev/null
 +++ b/crates/rdna-compute/src/kvmem_tap.rs
 @@ -0,0 +1,133 @@
@@ -5598,7 +5598,7 @@ index 000000000..cfb8f42e0
 +    }
 +}
 diff --git a/crates/rdna-compute/src/lib.rs b/crates/rdna-compute/src/lib.rs
-index 02fcd414a..927cba27a 100644
+index 02fcd414a37d60c3dea8b3d559c5ad423c02fec7..927cba27af17be47ae562dc754d1036becf28599 100644
 --- a/crates/rdna-compute/src/lib.rs
 +++ b/crates/rdna-compute/src/lib.rs
 @@ -83,6 +83,7 @@ pub mod kernel_pack;
@@ -5610,7 +5610,7 @@ index 02fcd414a..927cba27a 100644
  pub mod lane_gdn;
  pub mod lane_leviathan;
 diff --git a/crates/rdna-compute/src/page_pool.rs b/crates/rdna-compute/src/page_pool.rs
-index 559902297..263f0ecc1 100644
+index 559902297543ead8d64ad6a7e2bdfab85fb86923..263f0ecc17848a9e64a780a4495f87960108cd4e 100644
 --- a/crates/rdna-compute/src/page_pool.rs
 +++ b/crates/rdna-compute/src/page_pool.rs
 @@ -44,6 +44,14 @@ use crate::kv_slots::{preflight_alloc, KvSlotDesc, R9700_VRAM_BYTES};
@@ -5807,7 +5807,7 @@ index 559902297..263f0ecc1 100644
          }
          Ok(())
 diff --git a/crates/rdna-compute/src/slot_pool.rs b/crates/rdna-compute/src/slot_pool.rs
-index eb03bde19..80ffb6183 100644
+index eb03bde190a4d13f8dda4f8d9435a277022b6d49..80ffb618340e468eead4900334b3d31550d5be78 100644
 --- a/crates/rdna-compute/src/slot_pool.rs
 +++ b/crates/rdna-compute/src/slot_pool.rs
 @@ -14,7 +14,7 @@
@@ -5924,7 +5924,7 @@ index eb03bde19..80ffb6183 100644
      pub fn block_table_dirty(&self, slot: SlotId) -> bool {
          self.block_tables_dirty
 diff --git a/crates/rdna-compute/tests/fixtures/undeclared-kernel-census.tsv b/crates/rdna-compute/tests/fixtures/undeclared-kernel-census.tsv
-index 8bb2d4900..3ec6aae3a 100644
+index 8bb2d4900bb20c1d9c591e501c055b5a36971aec..3ec6aae3a2df349e0dbe9a9ab1bb37ae89ca8cb1 100644
 --- a/crates/rdna-compute/tests/fixtures/undeclared-kernel-census.tsv
 +++ b/crates/rdna-compute/tests/fixtures/undeclared-kernel-census.tsv
 @@ -16,6 +16,7 @@ gfx1100	gemv_mq2g256_lloyd_moe_gate_up_indexed	gemv_mq2g256_lloyd_moe_gate_up_k8
@@ -5937,7 +5937,7 @@ index 8bb2d4900..3ec6aae3a 100644
  gfx1151	gemv_mq2g256_lloyd_moe_down_indexed	gemv_mq2g256_lloyd_moe_down_residual_scaled_rowtile2_indexed	grep rankpair|rowtile2|wavecb in crates/*/src found only replay argument/access metadata (crates/rdna-compute/src/replay.rs:1203-1208,1571-1577), not launch requests. Actual portable down selector crates/rdna-compute/src/gemv.rs:21118-21154 selects k8all or k8/r2/r4; gate-up crates/rdna-compute/src/gemv.rs:21445-21450 requests only gemv_mq2g256_lloyd_moe_gate_up_k8_indexed.
 diff --git a/crates/rdna-compute/tests/kvmem_tap.rs b/crates/rdna-compute/tests/kvmem_tap.rs
 new file mode 100644
-index 000000000..1ed1ed24f
+index 0000000000000000000000000000000000000000..1ed1ed24f44154bea22ad468b8e10f9cb31132af
 --- /dev/null
 +++ b/crates/rdna-compute/tests/kvmem_tap.rs
 @@ -0,0 +1,141 @@
@@ -6083,7 +6083,7 @@ index 000000000..1ed1ed24f
 +    assert_eq!(k_back, k, "tap modified K");
 +}
 diff --git a/kernels/src/attention_flash_q8_0_tile_batched.hip b/kernels/src/attention_flash_q8_0_tile_batched.hip
-index 7a55f0722..2329576f7 100644
+index 7a55f0722043d1bf939b6fde66a2be53083290ff..2329576f7c085f4806d34337aec053cfc7132fa6 100644
 --- a/kernels/src/attention_flash_q8_0_tile_batched.hip
 +++ b/kernels/src/attention_flash_q8_0_tile_batched.hip
 @@ -151,6 +151,42 @@ __global__ void attention_flash_q8_0_tile_batched(
@@ -6258,7 +6258,7 @@ index 7a55f0722..2329576f7 100644
                  const int d = d0 + i;
                  const int bi = d / 32;
 diff --git a/kernels/src/attention_flash_q8_0_tile_gqa.gfx1100.hip b/kernels/src/attention_flash_q8_0_tile_gqa.gfx1100.hip
-index 3e0f8886b..cafc2dd56 100644
+index 3e0f8886b73dfd7cbb231c9d587dfa0cfa20fc59..cafc2dd5641eba2814bbc57913c42d0da56c232e 100644
 --- a/kernels/src/attention_flash_q8_0_tile_gqa.gfx1100.hip
 +++ b/kernels/src/attention_flash_q8_0_tile_gqa.gfx1100.hip
 @@ -31,6 +31,7 @@
@@ -6384,7 +6384,7 @@ index 3e0f8886b..cafc2dd56 100644
 +}
 +#endif
 diff --git a/kernels/src/attention_q8_0_fa2_gqa.gfx11.hip b/kernels/src/attention_q8_0_fa2_gqa.gfx11.hip
-index 7511459db..7fe6dbdaf 100644
+index 7511459db2c96fa52f266a2a5a6138c44b0f79fa..7fe6dbdaf56f3b46d149dbb45b336628ea435220 100644
 --- a/kernels/src/attention_q8_0_fa2_gqa.gfx11.hip
 +++ b/kernels/src/attention_q8_0_fa2_gqa.gfx11.hip
 @@ -62,6 +62,34 @@
@@ -6977,7 +6977,7 @@ index 7511459db..7fe6dbdaf 100644
      const _Float16* __restrict__ q16,
      const unsigned char* __restrict__ k_cache,
 diff --git a/kernels/src/attention_q8_0_flash_prefill_wmma.hip b/kernels/src/attention_q8_0_flash_prefill_wmma.hip
-index 71287974c..33a8a3561 100644
+index 71287974cfad0f3e0b3ab82bfcda8569b970ed54..33a8a3561f8d4933bcc1ed84fa953884cd881ba9 100644
 --- a/kernels/src/attention_q8_0_flash_prefill_wmma.hip
 +++ b/kernels/src/attention_q8_0_flash_prefill_wmma.hip
 @@ -183,6 +183,26 @@ extern "C" __global__ __launch_bounds__(32) void attention_q8_0_flash_prefill_wm
@@ -7042,7 +7042,7 @@ index 71287974c..33a8a3561 100644
                                          + kv_blk * 34 + v_blk * 34;
                  const float vs = (float)*((const _Float16*)vb);
 diff --git a/kernels/src/attention_q8_0_kv_batched.hip b/kernels/src/attention_q8_0_kv_batched.hip
-index ecc9d1c8d..316ef4224 100644
+index ecc9d1c8d47d08b9263373da15a621b72ffba33c..316ef422430e2d8610068f8d0541f2a62bad85ee 100644
 --- a/kernels/src/attention_q8_0_kv_batched.hip
 +++ b/kernels/src/attention_q8_0_kv_batched.hip
 @@ -143,6 +143,16 @@ extern "C" __global__ void attention_q8_0_kv_batched(
@@ -7076,7 +7076,7 @@ index ecc9d1c8d..316ef4224 100644
                                        + kv_offset_for_v(desc, t, per_pos_bytes)
                                        + (kv_head_block_start + bi) * 34;
 diff --git a/kernels/src/attention_verify_wmma.gfx1100.hip b/kernels/src/attention_verify_wmma.gfx1100.hip
-index e822adf32..d17fef7f0 100644
+index e822adf3216615d53ce0f4e4fb82e09e46b67272..d17fef7f042a619bd155a00ca88b692ba64fa140 100644
 --- a/kernels/src/attention_verify_wmma.gfx1100.hip
 +++ b/kernels/src/attention_verify_wmma.gfx1100.hip
 @@ -30,9 +30,30 @@
@@ -7214,7 +7214,7 @@ index e822adf32..d17fef7f0 100644
  // QT = 16-query tiles: rows 1..=2 (qt1), 3..=5 (qt2), 6..=8 (qt3).
  VW_KERNEL(attention_verify_wmma_q8_qt1_gfx1100, 1)
 diff --git a/kernels/src/kv_slot_desc.h b/kernels/src/kv_slot_desc.h
-index 8157bb3cb..0baee44b3 100644
+index 8157bb3cbb2112994826b40360ee96140c4b7ac3..0baee44b3d56bc6b801ccdc523bc092f185ffc04 100644
 --- a/kernels/src/kv_slot_desc.h
 +++ b/kernels/src/kv_slot_desc.h
 @@ -25,6 +25,16 @@ struct KvSlotDesc {
@@ -7235,7 +7235,7 @@ index 8157bb3cb..0baee44b3 100644
  // `per_pos_bytes` is the per-position stride in bytes, uniform across slots
  // (n_kv_heads * (head_dim/32) * 34 for Q8_0).
 diff --git a/kernels/src/kv_slot_desc_paged.h b/kernels/src/kv_slot_desc_paged.h
-index 15c9ae97f..cb82d05e2 100644
+index 15c9ae97f20c14051a222b10d6e0dbb3ed6b53e4..cb82d05e28d7b55e22d875df19fe2127b3f72598 100644
 --- a/kernels/src/kv_slot_desc_paged.h
 +++ b/kernels/src/kv_slot_desc_paged.h
 @@ -89,6 +89,22 @@ __device__ __forceinline__ unsigned long long kv_offset_for_k(
@@ -7263,7 +7263,7 @@ index 15c9ae97f..cb82d05e2 100644
  {
 diff --git a/kernels/src/kvmem_tap.hip b/kernels/src/kvmem_tap.hip
 new file mode 100644
-index 000000000..87f426d5b
+index 0000000000000000000000000000000000000000..87f426d5b5dae01d3bbe80d261df54aae52f146d
 --- /dev/null
 +++ b/kernels/src/kvmem_tap.hip
 @@ -0,0 +1,56 @@
