@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Add the offline, one-click console to a worker package (or a new console-only folder).
 [CmdletBinding()]
 param(
@@ -18,6 +18,7 @@ Set-StrictMode -Version Latest
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -Force
 if (!$SourceDir) { $SourceDir = Join-Path $PSScriptRoot '../..' }
 $source = (Resolve-Path -LiteralPath $SourceDir).Path
+$sourceVersion = (Resolve-Path -LiteralPath (Join-Path $source 'VERSION')).Path
 $archive = (Resolve-Path -LiteralPath $PythonArchive).Path
 $output = [IO.Path]::GetFullPath($OutputDir)
 $installedUi = Join-Path $output 'workers/share/kvmem/ui'
@@ -44,7 +45,7 @@ $files += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $files += 'scripts/launcher-capabilities.json'
 $files += 'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1'
 $files += 'backends/radiance/tools/inspect_rad.py', 'backends/radiance/tools/draft_control.py'
-foreach ($name in '__init__.py', 'config.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py') {
+foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'update_check.py') {
     $files += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
@@ -91,7 +92,7 @@ $runtime = Join-Path $output 'runtime/python'
 $null = New-Item -ItemType Directory -Path (Split-Path $runtime) -Force
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $runtime)
 $python = Join-Path $runtime 'python.exe'
-$version = @(& $python -I -S -c 'import sys,ctypes,json,http.server,urllib.request,webbrowser; assert sys.version_info >= (3,10); assert sys.maxsize > 2**32; print(sys.version.split()[0])')
+$version = @(& $python -I -S -c 'import sys,ctypes,json,http.server,sqlite3,urllib.request,webbrowser; assert sys.version_info >= (3,10); assert sys.maxsize > 2**32; print(sys.version.split()[0])')
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Python failed its x64 standard-library check' }
 & $python -I -S (Join-Path $source 'scripts/install-console-dependency.py') --wheel $PsutilWheel --sha256 $PsutilSha256 --runtime $runtime
 if ($LASTEXITCODE -ne 0) { throw 'Cannot install the verified psutil wheel' }
@@ -102,6 +103,8 @@ foreach ($relative in $files) {
     $null = New-Item -ItemType Directory -Path (Split-Path $destination) -Force
     if (!(Test-Path -LiteralPath $destination)) { Copy-Item -LiteralPath (Join-Path $source $relative) -Destination $destination }
 }
+$destinationVersion = Join-Path $output 'VERSION'
+if (!(Test-Path -LiteralPath $destinationVersion)) { Copy-Item -LiteralPath $sourceVersion -Destination $destinationVersion }
 $null = New-Item -ItemType Directory -Path (Join-Path $output 'licenses') -Force
 if ($copyChat) {
     $null = New-Item -ItemType Directory -Path (Join-Path $output 'ui') -Force
@@ -165,6 +168,9 @@ To skip opening a browser: START-HERE-CN.bat -NoBrowser
 
 The console controls only services it starts. It never replaces a running worker.
 API keys are not stored in drafts or templates. Browser settings remain browser-local.
+By default the console checks updates.kvmem.ai at most once every 24 hours for new releases
+(sending only KVMem version, package channel, and OS platform; no device ID, model, or prompt).
+Updates are never installed automatically. Disable in the UI or set KVMEM_NO_UPDATE_CHECK=1 / DO_NOT_TRACK=1.
 '@
 if ($Backend -eq 'ninfer') {
 $readme = @'

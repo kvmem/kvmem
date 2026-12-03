@@ -74,16 +74,24 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(result['model']['tensors'], 1)
             self.assertEqual(result['checks'][-1]['status'], 'unknown')
 
-    def test_gemma_native_kv_and_required_assistant(self):
+    def test_gemma_native_kv_and_mtp_unsupported(self):
         model=self.root/'gemma.gguf';gguf(model,meta={'general.architecture':'gemma4'})
         for kv in ('f16','int8','int8k'):
-            self.assertTrue(self.inspect(model,'polystrata',KvType=kv)['can_start'])
+            ready=self.inspect(model,'polystrata',KvType=kv)
+            self.assertTrue(ready['can_start'])
+            self.assertEqual(ready['features']['mtp'],'unsupported')
         bad=self.inspect(model,'polystrata',KvType='q8_0')
         self.assertIn('poly_kv',[c['code'] for c in bad['checks'] if c['status']=='error'])
-        missing=self.inspect(model,'polystrata',SpeculativeMode='mtp')
-        self.assertIn('gemma_assistant_missing',[c['code'] for c in missing['checks']])
+        mtp_no_draft=self.inspect(model,'polystrata',SpeculativeMode='mtp')
+        self.assertFalse(mtp_no_draft['can_start'])
+        self.assertIn('gemma_mtp_unsupported',[c['code'] for c in mtp_no_draft['checks'] if c['status']=='error'])
         assistant=self.root/'assistant.gguf';gguf(assistant,meta={'general.architecture':'gemma4-assistant'})
-        self.assertTrue(self.inspect(model,'polystrata',SpeculativeMode='mtp',DraftModel=str(assistant))['can_start'])
+        mtp_with_draft=self.inspect(model,'polystrata',SpeculativeMode='mtp',DraftModel=str(assistant))
+        self.assertFalse(mtp_with_draft['can_start'])
+        self.assertIn('gemma_mtp_unsupported',[c['code'] for c in mtp_with_draft['checks'] if c['status']=='error'])
+        lw_guess=self.inspect(model,'polystrata',RecallStrategy='layerwise',SpeculativeMode='guess',DraftModel=str(assistant))
+        self.assertTrue(lw_guess['can_start'])
+        self.assertEqual(lw_guess['features']['mtp'],'external')
 
     def test_inkling_accepts_ordinary_fp16_and_fp8_multi_session(self):
         model = self.root / 'inkling.gguf'
@@ -91,23 +99,85 @@ class HealthTests(unittest.TestCase):
         ready = self.inspect(model, 'polystrata', KvType='f16', RetainedSessions=1)
         self.assertTrue(ready['can_start'])
         self.assertNotIn('poly_arch', {check['code'] for check in ready['checks']})
-        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8'])
-        for kv_type in ('f16', 'fp8'):
+        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0'])
+        self.assertEqual(ready['features']['vision'], 'external')
+        for kv_type in ('f16', 'fp8', 'q8_0'):
             for concurrency, retained in ((1, 2), (2, 1), (2, 2)):
-                self.assertTrue(self.inspect(model, 'polystrata', KvType=kv_type, Concurrency=concurrency,
-                                             RetainedSessions=retained)['can_start'])
-        rejected = self.inspect(model, 'polystrata', KvType='q8_0', RetainedSessions=2, Vision=True,
+                report = self.inspect(model, 'polystrata', KvType=kv_type, Concurrency=concurrency,
+                                      RetainedSessions=retained)
+                self.assertTrue(report['can_start'])
+                warnings = {check['code'] for check in report['checks'] if check['status'] == 'warning'}
+                self.assertEqual('inkling_q8_single_sequence' in warnings, kv_type == 'q8_0' and concurrency > 1)
+        rejected = self.inspect(model, 'polystrata', KvType='int8', RetainedSessions=2, Vision=True,
                                 SpeculativeMode='mtp')
         self.assertFalse(rejected['can_start'])
         self.assertEqual({check['code'] for check in rejected['checks'] if check['status'] == 'error'},
-                         {'poly_kv', 'inkling_vision', 'inkling_draft'})
+                         {'poly_kv', 'projector_missing', 'vision_worker', 'inkling_draft'})
+
+    def test_inkling_vision_requires_assets_and_compatible_worker(self):
+        console, controller = self.polystrata_console()
+        for arch in ('inkling2_loop', 'inkling2'):
+            model = self.root / f'{arch}.gguf'
+            projector = self.root / f'mmproj-{arch}.gguf'
+            worker = self.root / 'strata-poly.exe'
+            vision_worker = self.root / 'strata-vision.exe'
+            gguf(model, meta={'general.architecture': arch})
+            gguf(projector, meta={'general.architecture': 'clip'})
+            worker.write_bytes(b'fixture')
+            vision_worker.write_bytes(b'fixture')
+            report = self.inspect(model, 'polystrata', KvType='f16', Vision=True,
+                                  Mmproj=str(projector), VisionWorker=str(vision_worker))
+            self.assertTrue(report['can_start'], report)
+            self.assertEqual(report['features']['vision'], 'present')
+            parameters = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                          'KvType': 'f16', 'Vision': True, 'Mmproj': str(projector),
+                          'VisionWorker': str(vision_worker)}
+            data = {'schema_version': 1, 'parameters': parameters}
+            for supported in (False, True):
+                caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'fp8', 'q8_0']},
+                        'inkling2_vision': supported}
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(
+                        controller, 'worker_capabilities', return_value=caps):
+                    result = controller.inspect_model(data)
+                self.assertEqual(result['can_start'], supported, result)
+                self.assertEqual(result['features']['vision'], 'present' if supported else 'unsupported')
+                self.assertEqual('inkling_vision_worker' in {check['code'] for check in result['checks']},
+                                 not supported)
+
+    def test_polystrata_hip_vision_auto_discovers_hip_and_cpu_readers(self):
+        model = self.root / 'inkling.gguf'
+        projector = self.root / 'mmproj-inkling.gguf'
+        hip_dir = self.root / 'hip_worker'
+        (hip_dir / 'rocm' / 'bin').mkdir(parents=True)
+        worker = hip_dir / 'strata-poly.exe'
+        hip_vision = hip_dir / 'strata-vision-hip.exe'
+        cpu_vision = hip_dir / 'strata-vision.exe'
+        gguf(model, meta={'general.architecture': 'inkling2_loop'})
+        gguf(projector, meta={'general.architecture': 'clip'})
+        (hip_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').write_bytes(b'fixture')
+        worker.write_bytes(b'fixture')
+        hip_vision.write_bytes(b'fixture')
+        for residency in ('resident', 'cpu'):
+            report = self.inspect(model, 'polystrata', Worker=str(worker), KvType='q8_0',
+                                  Vision=True, VisionResidency=residency, Mmproj=str(projector))
+            self.assertTrue(report['can_start'], report)
+            self.assertEqual(report['features']['vision'], 'present')
+        cpu_vision.write_bytes(b'fixture')
+        for residency, expected_name in (('resident', 'strata-vision-hip.exe'), ('cpu', 'strata-vision.exe')):
+            report = self.inspect(model, 'polystrata', Worker=str(worker), KvType='q8_0',
+                                  Vision=True, VisionResidency=residency, Mmproj=str(projector))
+            self.assertTrue(report['can_start'], report)
+            vision_checks = [c for c in report['checks'] if c['code'] == 'vision_worker']
+            self.assertEqual(len(vision_checks), 1)
+            self.assertEqual(vision_checks[0]['detail'], expected_name)
 
     def test_inkling_dspark_requires_a_matching_external_draft(self):
         model = self.root / 'inkling.gguf'
         draft = self.root / 'draft.gguf'
         gguf(model, meta={'general.architecture': 'inkling2_loop'})
         gguf(draft, meta={'general.architecture': 'dflash'}, tensor='markov_w1.weight')
-        for kv_type in ('f16', 'fp8'):
+        for kv_type in ('f16', 'fp8', 'q8_0'):
             result = self.inspect(model, 'polystrata', SpeculativeMode='mtp', DraftTokens=3,
                                   DraftModel=str(draft), KvType=kv_type)
             self.assertTrue(result['can_start'])
@@ -146,8 +216,30 @@ class HealthTests(unittest.TestCase):
                     controller, 'worker_capabilities', return_value={'inkling2_multi_session': supported}):
                 result = controller.inspect_model(data)
             self.assertEqual(result['can_start'], supported, result)
-            self.assertEqual('inkling_multi_session_worker' in {check['code'] for check in result['checks']},
-                             not supported)
+            multi_checks = [c for c in result['checks'] if c['code'] == 'inkling_multi_session_worker']
+            self.assertEqual(bool(multi_checks), not supported)
+            if not supported:
+                self.assertEqual(multi_checks[0].get('fix'), 'single_session')
+
+    def test_inkling_q8_requires_a_compatible_worker(self):
+        console, controller = self.polystrata_console()
+        model = self.root / 'inkling.gguf'
+        gguf(model, meta={'general.architecture': 'inkling2_loop'})
+        worker = self.root / 'worker.exe'
+        worker.write_bytes(b'fixture')
+        parameters = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                      'Concurrency': 1, 'RetainedSessions': 1, 'KvType': 'q8_0'}
+        data = {'schema_version': 1, 'parameters': parameters}
+        for supported in (False, True):
+            report = self.inspect(model, 'polystrata', KvType='q8_0')
+            caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'q8_0'] if supported else ['f16']}}
+            with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(report))), patch.object(
+                    controller, 'worker_capabilities', return_value=caps):
+                result = controller.inspect_model(data)
+            self.assertEqual(result['can_start'], supported, result)
+            self.assertEqual('inkling_q8_worker' in {check['code'] for check in result['checks']}, not supported)
+            self.assertEqual('q8_0' in result['model']['kv_types'], supported)
 
     def test_inkling_dspark_batch_requires_a_compatible_worker(self):
         console, controller = self.polystrata_console()
@@ -248,9 +340,9 @@ class HealthTests(unittest.TestCase):
     def test_llama_projector_selection_and_corruption(self):
         model=self.root/'model.gguf';gguf(model)
         self.assertFalse(self.inspect(model,Vision=True)['can_start'])
-        projector=self.root/'mmproj.gguf';gguf(projector)
+        projector=self.root/'mmproj.gguf';gguf(projector,meta={'general.architecture':'clip'})
         self.assertTrue(self.inspect(model,Vision=True)['can_start'])
-        second=self.root/'other-mmproj.gguf';gguf(second)
+        second=self.root/'other-mmproj.gguf';gguf(second,meta={'general.architecture':'clip'})
         self.assertFalse(self.inspect(model,Vision=True)['can_start'])
         self.assertTrue(self.inspect(model,Vision=True,Mmproj=str(projector))['can_start'])
         projector.write_bytes(b'corrupt')
@@ -262,19 +354,19 @@ class HealthTests(unittest.TestCase):
         def inspect(**kwargs):
             return self.inspect(model,'polystrata',Vision=True,VisionWorker=str(worker),**kwargs)
         self.assertFalse(inspect()['can_start'])
-        projector=self.root/'MMPROJ-Q8_0.GGUF';gguf(projector)
+        projector=self.root/'MMPROJ-Q8_0.GGUF';gguf(projector,meta={'general.architecture':'clip'})
         self.assertTrue(inspect()['can_start'])
-        default=self.root/'mmproj-BF16.gguf';gguf(default)
+        default=self.root/'mmproj-BF16.gguf';gguf(default,meta={'general.architecture':'clip'})
         self.assertFalse(inspect()['can_start'],'multiple projectors require a choice, even with BF16 present')
         self.assertTrue(inspect(Mmproj=str(projector))['can_start'])
-        exact=self.root/'model-mmproj.gguf';gguf(exact)
+        exact=self.root/'model-mmproj.gguf';gguf(exact,meta={'general.architecture':'clip'})
         self.assertTrue(inspect()['can_start'],'model-named projector takes priority')
-        gguf(self.root/'mmproj-model.gguf')
+        gguf(self.root/'mmproj-model.gguf',meta={'general.architecture':'clip'})
         self.assertFalse(inspect()['can_start'],'two model-named projectors are ambiguous')
-        custom=self.root/"视觉 & ' $custom.gguf";gguf(custom)
+        custom=self.root/"视觉 & ' $custom.gguf";gguf(custom,meta={'general.architecture':'clip'})
         self.assertTrue(inspect(Mmproj=str(custom))['can_start'])
         self.assertFalse(inspect(Mmproj=str(self.root/'missing.gguf'))['can_start'])
-        wrong=self.root/'projector.txt';gguf(wrong)
+        wrong=self.root/'projector.txt';gguf(wrong,meta={'general.architecture':'clip'})
         self.assertFalse(inspect(Mmproj=str(wrong))['can_start'])
         custom.write_bytes(b'corrupt')
         self.assertFalse(inspect(Mmproj=str(custom))['can_start'])
@@ -447,10 +539,120 @@ class HealthTests(unittest.TestCase):
         self.assertNotIn('resource/tokenizer.json',read_ids)
 
     def test_inspector_ignores_credentials_and_rejects_bad_parameters(self):
-        p=health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer','ApiKey':'secret','Vision':True}})
+        p=health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer','ApiKey':'secret','Vision':True,
+            'Context':262144,'HostMiB':8193,'DiskEnabled':False,'DiskMiB':4096,'Budget':24576,'Reserve':4096}})
         self.assertNotIn('ApiKey',p)
-        with self.assertRaises(ValueError):
-            health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer','Vision':'true'}})
+        self.assertEqual(p['HostMiB'], 8193)
+        self.assertIs(p['DiskEnabled'], False)
+        for bad in ({'Vision':'true'}, {'HostMiB':-1}, {'Context':262144.5}, {'DiskEnabled':'false'}):
+            with self.assertRaises(ValueError):
+                health.request_parameters({'schema_version':1,'parameters':{'Backend':'ninfer',**bad}})
+
+    def test_ninfer_host_kv_capacity_warning_and_exact_strides(self):
+        path = self.root / 'bonsai27b.ninfer'
+        layer_types = ['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'] * 16
+        def make_bonsai(d):
+            d['components']['text']['config'].update(
+                num_hidden_layers=64, num_key_value_heads=4, head_dim=256,
+                layer_types=layer_types, max_position_embeddings=262144)
+            d['components']['mtp'] = {'config': {'num_hidden_layers': 1}, 'resources': {}}
+            d['components']['dflash2'] = {
+                'config': {'num_hidden_layers': 5, 'num_key_value_heads': 4, 'head_dim': 256,
+                           'layer_types': ['sliding_attention'] * 5},
+                'resources': {},
+            }
+        ninfer(path, mutate=make_bonsai)
+
+        # Live 18590 scenario: int8 + MTP with HostMiB=8193 MiB under 256K context.
+        warn = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                            RecallStrategy='layerwise', Context=262144, HostMiB=8193)
+        self.assertEqual(warn['status'], 'warning')
+        self.assertTrue(warn['can_start'])
+        cap = warn['model']['host_kv_capacity']
+        self.assertEqual(cap['page_bytes'], 2297856)
+        self.assertEqual(cap['max_retained_tokens'], 239232)
+        self.assertEqual(cap['required_mib'], 8981)
+        self.assertEqual(cap['recommended_host_mib'], 8981)
+        self.assertFalse(cap['covers_full_context'])
+        cap_check = next(c for c in warn['checks'] if c['code'] == 'host_kv_capacity')
+        self.assertEqual(cap_check['status'], 'warning')
+        self.assertEqual(cap_check['fix'], 'raise_host_mib')
+
+        # 8980 MiB fits 4096 pages (262,144 tokens) but misses 2-page layerwise MTP prefill headroom.
+        edge = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                            RecallStrategy='layerwise', Context=262144, HostMiB=8980)
+        self.assertEqual(edge['status'], 'warning')
+        self.assertTrue(edge['can_start'])
+        self.assertFalse(edge['model']['host_kv_capacity']['covers_full_context'])
+        self.assertEqual(edge['model']['host_kv_capacity']['recommended_host_mib'], 8981)
+
+        # Raising to recommended 8981 MiB clears the warning cleanly.
+        ok = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                          RecallStrategy='layerwise', Context=262144, HostMiB=8981)
+        self.assertEqual(ok['status'], 'ready')
+        self.assertTrue(ok['can_start'])
+        self.assertTrue(ok['model']['host_kv_capacity']['covers_full_context'])
+        ok_check = next(c for c in ok['checks'] if c['code'] == 'host_kv_capacity')
+        self.assertEqual(ok_check['status'], 'pass')
+        self.assertNotIn('fix', ok_check)
+
+        # rk4v4 + MTP under 8193 MiB easily covers 256K (exact 1,218,560 B/page, 451,200 tokens).
+        rk4 = self.inspect(path, 'ninfer', KvType='rk4v4', SpeculativeMode='mtp',
+                           RecallStrategy='layerwise', Context=262144, HostMiB=8193)
+        self.assertEqual(rk4['status'], 'ready')
+        self.assertEqual(rk4['model']['host_kv_capacity']['page_bytes'], 1218560)
+        self.assertEqual(rk4['model']['host_kv_capacity']['max_retained_tokens'], 451200)
+        self.assertEqual(rk4['model']['host_kv_capacity']['required_mib'], 4763)
+
+        # No MTP: 16 text layers only -> 2,162,688 B/page, exact 8448 MiB for 256K.
+        no_mtp = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='none',
+                              RecallStrategy='layerwise', Context=262144, HostMiB=8448)
+        self.assertEqual(no_mtp['status'], 'ready')
+        self.assertEqual(no_mtp['model']['host_kv_capacity']['page_bytes'], 2162688)
+        self.assertEqual(no_mtp['model']['host_kv_capacity']['required_mib'], 8448)
+
+        # Sliding-window DFlash2 adds no paged host KV layers.
+        df = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='dflash2',
+                          RecallStrategy='layerwise', Context=262144, HostMiB=8448)
+        self.assertEqual(df['status'], 'ready')
+        self.assertEqual(df['model']['host_kv_capacity']['page_bytes'], 2162688)
+
+        # Canonical SSD covers full context when HostMiB holds the B+R transfer window.
+        ssd_ok = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                              RecallStrategy='layerwise', Context=262144, HostMiB=6144,
+                              DiskEnabled=True, DiskMiB=4096, Budget=24576, Reserve=4096, Concurrency=1)
+        self.assertEqual(ssd_ok['status'], 'ready')
+        self.assertTrue(ssd_ok['model']['host_kv_capacity']['covers_full_context'])
+
+        # DiskEnabled=False ignores DiskMiB.
+        ssd_off = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                               RecallStrategy='layerwise', Context=262144, HostMiB=6144,
+                               DiskEnabled=False, DiskMiB=16384, Budget=24576, Reserve=4096)
+        self.assertEqual(ssd_off['status'], 'warning')
+        self.assertFalse(ssd_off['model']['host_kv_capacity']['disk_enabled'])
+
+        # SSD headroom shortfall warns when HostMiB cannot hold one B+R transfer window.
+        ssd_short = self.inspect(path, 'ninfer', KvType='int8', SpeculativeMode='mtp',
+                                 RecallStrategy='layerwise', Context=262144, HostMiB=512,
+                                 DiskEnabled=True, DiskMiB=16384, Budget=24576, Reserve=4096, Concurrency=1)
+        self.assertEqual(ssd_short['status'], 'warning')
+        self.assertTrue(ssd_short['can_start'])
+        self.assertTrue(ssd_short['model']['host_kv_capacity']['ssd_headroom_shortfall'])
+        self.assertGreaterEqual(ssd_short['model']['host_kv_capacity']['recommended_host_mib'], 982)
+
+        # Isolated CLI round-trip preserves host_kv_capacity warning.
+        proc = subprocess.run(
+            [sys.executable, '-I', str(ROOT / 'scripts' / 'model_health.py')],
+            input=json.dumps({'schema_version': 1, 'parameters': {
+                'Backend': 'ninfer', 'Model': str(path), 'KvType': 'int8',
+                'SpeculativeMode': 'mtp', 'RecallStrategy': 'layerwise',
+                'Context': 262144, 'HostMiB': 8193}}),
+            cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_report = json.loads(proc.stdout)
+        self.assertEqual(cli_report['status'], 'warning')
+        self.assertTrue(cli_report['can_start'])
+        self.assertEqual(cli_report['model']['host_kv_capacity']['recommended_host_mib'], 8981)
 
     def test_controller_timeout_and_fresh_start_gate(self):
         spec=importlib.util.spec_from_file_location('health_console',ROOT/'scripts/local-console.py')
@@ -645,6 +847,233 @@ class RadianceHealthTest(unittest.TestCase):
             report = self.inspect(SpeculativeMode='dflash2', DraftTokens=7)
         self.assertTrue(report['can_start'])
         self.assertEqual(len(reads), 1)
+
+
+class PolyStrataInspectionExtensionsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def inspect(self, path, backend='llamacpp', **kwargs):
+        return health.Inspection(dict(Backend=backend, Model=str(path), **kwargs), self.root).run()
+
+    def test_new_ggml_quant_block_extents_and_fast_string_array_skip(self):
+        path = self.root / 'quants.gguf'
+        for kind, block, size in [
+            (34, 256, 54), (35, 256, 66), (39, 32, 17), (40, 64, 36), (41, 128, 18),
+            (44, 16, 2), (45, 16, 4), (46, 16, 6), (47, 16, 8), (48, 16, 10), (49, 16, 12),
+            (144, 128, 34), (145, 128, 26), (146, 128, 30), (147, 128, 42), (148, 128, 50), (149, 128, 58),
+        ]:
+            with self.subTest(kind=kind):
+                gguf(path, kind=kind, columns=block, payload=b'\0' * size)
+                report = self.inspect(path)
+                self.assertTrue(report['can_start'])
+                self.assertNotIn('gguf_types', [c['code'] for c in report['checks']])
+                gguf(path, kind=kind, columns=block, payload=b'\0' * (size - 1))
+                self.assertFalse(self.inspect(path)['can_start'])
+
+        def write_str_array_gguf(target, *, truncate=False):
+            def s(text):
+                raw = text.encode('utf-8')
+                return struct.pack('<Q', len(raw)) + raw
+            items = ['tok_' + str(i) for i in range(6000)]
+            meta = [
+                s('general.architecture') + struct.pack('<I', 8) + s('qwen35moe'),
+                s('tokenizer.ggml.tokens') + struct.pack('<IIQ', 9, 8, len(items)) + b''.join(s(x) for x in items),
+                s('tokenizer.ggml.merges') + struct.pack('<IIQ', 9, 8, len(items)) + b''.join(s(x + ' ' + x) for x in items),
+            ]
+            raw = bytearray(struct.pack('<4sIQQ', b'GGUF', 3, 1, len(meta)))
+            for entry in meta:
+                raw.extend(entry)
+            raw.extend(s('weight') + struct.pack('<IQIQ', 1, 1, 0, 0))
+            raw.extend(b'\0' * (-len(raw) % 32) + b'\0' * 4)
+            target.write_bytes(bytes(raw[:-10] if truncate else raw))
+
+        write_str_array_gguf(path, truncate=False)
+        ok = self.inspect(path, 'polystrata')
+        self.assertEqual(ok['status'], 'ready')
+        self.assertEqual(ok['features']['tokenizer'], 'present')
+        write_str_array_gguf(path, truncate=True)
+        self.assertFalse(self.inspect(path, 'polystrata')['can_start'])
+
+    def test_polystrata_projector_pair_and_speculative_fixes(self):
+        vision_worker = self.root / 'strata-vision.exe'
+        vision_worker.write_bytes(b'fixture')
+        for arch, proj_type, embd in (
+            ('gemma4', 'gemma4v', 2816),
+            ('inkling2_loop', 'inkling2v', 2304),
+            ('qwen35moe', 'qwen3vl_merger', 2048),
+        ):
+            model = self.root / f'{arch}.gguf'
+            proj = self.root / f'mmproj-{arch}.gguf'
+            gguf(model, meta={'general.architecture': arch, f'{arch}.embedding_length': embd})
+            gguf(proj, meta={
+                'general.architecture': 'clip',
+                'clip.has_vision_encoder': 1,
+                'clip.vision.projector_type': proj_type,
+                'clip.vision.projection_dim': embd,
+            })
+            ok = self.inspect(model, 'polystrata', Vision=True, Mmproj=str(proj), VisionWorker=str(vision_worker))
+            self.assertEqual(ok['status'], 'ready', ok)
+            pair = next(c for c in ok['checks'] if c['code'] == 'projector_pair')
+            self.assertEqual(pair['status'], 'pass')
+
+        gemma = self.root / 'gemma4.gguf'
+        wrong_dim = self.root / 'mmproj-wrong-dim.gguf'
+        gguf(wrong_dim, meta={
+            'general.architecture': 'clip',
+            'clip.has_vision_encoder': 1,
+            'clip.vision.projector_type': 'gemma4v',
+            'clip.vision.projection_dim': 2304,
+        })
+        bad_dim = self.inspect(gemma, 'polystrata', Vision=True, Mmproj=str(wrong_dim), VisionWorker=str(vision_worker))
+        self.assertFalse(bad_dim['can_start'])
+        pair = next(c for c in bad_dim['checks'] if c['code'] == 'projector_pair')
+        self.assertEqual(pair['status'], 'error')
+        self.assertEqual(pair['fix'], 'disable_vision')
+
+        wrong_type = self.root / 'mmproj-wrong-type.gguf'
+        gguf(wrong_type, meta={
+            'general.architecture': 'clip',
+            'clip.has_vision_encoder': 1,
+            'clip.vision.projector_type': 'inkling2v',
+            'clip.vision.projection_dim': 2816,
+        })
+        bad_type = self.inspect(gemma, 'polystrata', Vision=True, Mmproj=str(wrong_type), VisionWorker=str(vision_worker))
+        self.assertFalse(bad_type['can_start'])
+        self.assertEqual(next(c for c in bad_type['checks'] if c['code'] == 'projector_pair')['status'], 'error')
+
+        non_clip = self.root / 'not-clip.gguf'
+        gguf(non_clip, meta={'general.architecture': 'gemma4'})
+        bad_arch = self.inspect(gemma, 'polystrata', Vision=True, Mmproj=str(non_clip), VisionWorker=str(vision_worker))
+        self.assertFalse(bad_arch['can_start'])
+        self.assertEqual(next(c for c in bad_arch['checks'] if c['code'] == 'projector_pair')['status'], 'error')
+
+        no_enc = self.root / 'no-enc.gguf'
+        gguf(no_enc, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 0})
+        bad_enc = self.inspect(gemma, 'polystrata', Vision=True, Mmproj=str(no_enc), VisionWorker=str(vision_worker))
+        self.assertFalse(bad_enc['can_start'])
+        self.assertEqual(next(c for c in bad_enc['checks'] if c['code'] == 'projector_pair')['status'], 'error')
+
+        minimal = self.root / 'minimal-clip.gguf'
+        gguf(minimal, meta={'general.architecture': 'clip'})
+        unk = self.inspect(gemma, 'polystrata', Vision=True, Mmproj=str(minimal), VisionWorker=str(vision_worker))
+        self.assertTrue(unk['can_start'])
+        self.assertEqual(unk['status'], 'warning')
+        self.assertEqual(next(c for c in unk['checks'] if c['code'] == 'projector_pair')['status'], 'unknown')
+
+        gemma_mtp = self.inspect(gemma, 'polystrata', SpeculativeMode='mtp')
+        self.assertEqual(next(c for c in gemma_mtp['checks'] if c['code'] == 'gemma_mtp_unsupported')['fix'], 'disable_speculative')
+        inkling_draft = self.inspect(self.root / 'inkling2_loop.gguf', 'polystrata', SpeculativeMode='mtp')
+        self.assertEqual(next(c for c in inkling_draft['checks'] if c['code'] == 'inkling_draft')['fix'], 'disable_speculative')
+
+    def test_polystrata_external_tokenizer_pairing(self):
+        model = self.root / 'gemma.gguf'
+        def write_tok_gguf(target):
+            def s(text):
+                raw = text.encode('utf-8')
+                return struct.pack('<Q', len(raw)) + raw
+            meta = [
+                s('general.architecture') + struct.pack('<I', 8) + s('gemma4'),
+                s('tokenizer.ggml.model') + struct.pack('<I', 8) + s('gemma4'),
+                s('tokenizer.ggml.bos_token_id') + struct.pack('<II', 4, 2),
+                s('tokenizer.ggml.tokens') + struct.pack('<IIQ', 9, 8, 3) + s('a') + s('b') + s('c'),
+                s('tokenizer.ggml.merges') + struct.pack('<IIQ', 9, 8, 2) + s('a b') + s('b c'),
+            ]
+            raw = bytearray(struct.pack('<4sIQQ', b'GGUF', 3, 1, len(meta)))
+            for entry in meta:
+                raw.extend(entry)
+            raw.extend(s('weight') + struct.pack('<IQIQ', 1, 1, 0, 0))
+            raw.extend(b'\0' * (-len(raw) % 32) + b'\0' * 4)
+            target.write_bytes(bytes(raw))
+
+        write_tok_gguf(model)
+        tok_dir = self.root / 'tok'
+        tok_dir.mkdir()
+        for name in ('vocab.json', 'merges.json', 'token_type.json', 'chat_template.jinja'):
+            (tok_dir / name).write_text('{}', encoding='utf-8')
+        cfg = {'model': 'gemma4', 'pre': 'gemma4', 'vocab_size': 3, 'n_merges': 2,
+               'special_ids': {'tokenizer.ggml.bos_token_id': 2}}
+        (tok_dir / 'tokenizer.json').write_text(json.dumps(cfg), encoding='utf-8')
+        ok = self.inspect(model, 'polystrata', Tokenizer=str(tok_dir))
+        self.assertEqual(ok['status'], 'ready', ok)
+        self.assertEqual(next(c for c in ok['checks'] if c['code'] == 'tokenizer_pair')['status'], 'pass')
+
+        for bad_patch in (
+            {'vocab_size': 999},
+            {'n_merges': 999},
+            {'model': 'gpt2'},
+            {'pre': 'qwen35'},
+            {'special_ids': {'tokenizer.ggml.bos_token_id': 9}},
+        ):
+            bad_cfg = {**cfg, **bad_patch}
+            (tok_dir / 'tokenizer.json').write_text(json.dumps(bad_cfg), encoding='utf-8')
+            res = self.inspect(model, 'polystrata', Tokenizer=str(tok_dir))
+            self.assertFalse(res['can_start'], bad_patch)
+            check = next(c for c in res['checks'] if c['code'] == 'tokenizer_pair')
+            self.assertEqual(check['status'], 'error')
+            self.assertEqual(check['fix'], 'clear_tokenizer')
+
+        (tok_dir / 'tokenizer.json').write_text('{broken', encoding='utf-8')
+        corrupt = self.inspect(model, 'polystrata', Tokenizer=str(tok_dir))
+        self.assertFalse(corrupt['can_start'])
+        self.assertEqual(next(c for c in corrupt['checks'] if c['code'] == 'tokenizer_pair')['fix'], 'clear_tokenizer')
+
+    def test_polystrata_worker_capabilities_checked_for_all_architectures(self):
+        spec = importlib.util.spec_from_file_location('health_console', ROOT / 'scripts/local-console.py')
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        controller = console.Controller(ROOT, self.root / 'state', 18299)
+        controller.backends = ['polystrata']
+        worker = self.root / 'strata-poly.exe'
+        worker.write_bytes(b'fixture')
+        caps = {
+            'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop'],
+            'model_kv_formats': {
+                'qwen35moe': ['f16', 'q8_0'],
+                'gemma4': ['f16', 'int8', 'int8k'],
+                'inkling2_loop': ['f16', 'fp8', 'q8_0'],
+            },
+            'inkling2_vision': True,
+            'inkling2_multi_session': True,
+            'inkling2_dspark': True,
+            'inkling2_dspark_batch': True,
+        }
+        for arch, kv in (('qwen35moe', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
+            model = self.root / f'{arch}.gguf'
+            gguf(model, meta={'general.architecture': arch})
+            report = self.inspect(model, 'polystrata', KvType=kv)
+            params = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker), 'KvType': kv}
+            with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(report))), patch.object(
+                    controller, 'worker_capabilities', return_value=caps):
+                result = controller.inspect_model({'schema_version': 1, 'parameters': params})
+            self.assertTrue(result['can_start'], result)
+            self.assertEqual(next(c for c in result['checks'] if c['code'] == 'worker_capabilities')['status'], 'pass')
+
+        gemma = self.root / 'gemma4.gguf'
+        report = self.inspect(gemma, 'polystrata', KvType='int8k')
+        old_caps = {'model_architectures': ['qwen35moe'], 'model_kv_formats': {'qwen35moe': ['f16', 'q8_0']}}
+        with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(report))), patch.object(
+                controller, 'worker_capabilities', return_value=old_caps):
+            blocked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                'Backend': 'polystrata', 'Model': str(gemma), 'Worker': str(worker), 'KvType': 'int8k'}})
+        self.assertFalse(blocked['can_start'])
+        self.assertIn('poly_worker_arch', {c['code'] for c in blocked['checks'] if c['status'] == 'error'})
+
+        narrow_caps = {'model_architectures': ['gemma4'], 'model_kv_formats': {'gemma4': ['f16']}}
+        with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(report))), patch.object(
+                controller, 'worker_capabilities', return_value=narrow_caps):
+            kv_blocked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                'Backend': 'polystrata', 'Model': str(gemma), 'Worker': str(worker), 'KvType': 'int8k'}})
+        self.assertFalse(kv_blocked['can_start'])
+        self.assertIn('poly_worker_kv', {c['code'] for c in kv_blocked['checks'] if c['status'] == 'error'})
+        self.assertEqual(kv_blocked['model']['kv_types'], ['f16'])
 
 
 if __name__ == '__main__':

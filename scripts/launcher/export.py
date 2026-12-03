@@ -12,6 +12,7 @@ import tempfile
 import uuid
 
 from .config import without_secrets
+from .keep_bands import apply_worker_keep_compat
 from .plan import build_plan
 from .worker import probe_worker, require_launch_features
 from .systemd import profile_id as validate_id, render_unit, unit_name
@@ -122,6 +123,7 @@ def export_profile(data, backend_root, profiles_root, profile_id, *,
     if _validated_plan is None:
         plan['worker'] = probe_worker(plan['argv'][0], plan['backend'], plan['environment'])
         require_launch_features(plan['worker'], plan['effective_parameters'])
+        apply_worker_keep_compat(plan, plan['worker'])
     revision = uuid.uuid4().hex
     target = revisions / revision
     secret_ref = None

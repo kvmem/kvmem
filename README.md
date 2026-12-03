@@ -21,9 +21,9 @@ These are the main model families supported with **KVMem history management enab
 |---|---|---|
 | **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5 Dense** (0.8B / 2B / 4B / 9B / 27B), **Qwen3.6 / Qwen3.8 27B**, and compatible fine-tunes, including **Ternary Bonsai 2 27B** | `.ninfer` — use a compatible artifact or convert the weights first |
 | **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5 Dense**, **Qwen3.6 / Qwen3.8 27B**, **Ternary Bonsai 2 27B**, and other compatible full-attention GGUF models | `.gguf` |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen3.6-35B-A3B**, **Ornith 1.5**, **Tiel Coder / Cyber-Tiel 35B-A3B**, compatible `qwen35moe` models, and **Gemma 4 26B-A4B** | `.gguf`; image input also needs a matching `mmproj` |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen3.6-35B-A3B**, **Ornith 1.5**, **Tiel Coder / Cyber-Tiel 35B-A3B**, compatible `qwen35moe` models, **Gemma 4 26B-A4B**, and **Inkling 2 Mini** | `.gguf`; image input also needs a matching `mmproj` |
 
-NInfer's KVMem integration currently covers **Dense** models; PolyStrata's covers the **`qwen35moe` MoE** architecture. Other models supported by those upstream engines are outside this KVMem scope. llama.cpp's KVMem adapter skips sliding-window-attention (SWA) and purely recurrent models.
+NInfer's KVMem integration currently covers **Dense** models; PolyStrata's covers **`qwen35moe` MoE**, **Gemma 4 26B-A4B** and **Inkling 2 Mini**. Other models supported by those upstream engines are outside this KVMem scope. llama.cpp's KVMem adapter skips sliding-window-attention (SWA) and purely recurrent models.
 
 Architecture support does not mean every size, quantization or feature combination has been tested. See the [Qwen3.5 Dense family coverage](docs/qwen35-dense-family.md), [Bonsai integration](docs/bonsai-integration.md) and [PolyStrata integration](docs/polystrata-integration.md). Availability, vision and MTP support depend on the model components and the [release package](https://github.com/kvmem/kvmem/releases).
 
@@ -35,7 +35,7 @@ The table covers the main GPU families for **KVMem**, with package and source-bu
 |---|---|---|
 | **NInfer** | **NVIDIA RTX 20 / 30 / 40 / 50**, **TITAN RTX**, **Tesla V100** | CUDA only. V100 needs an `sm_70` / CUDA 12 build or a matching older package. A100-class `sm_80` is a source compatibility target without KVMem hardware qualification. |
 | **llama.cpp** | **NVIDIA RTX 20 / 30 / 40 / 50** (CUDA); **AMD Radeon RX 6800 / 6900**, **RX 7700 XT / 7800 XT / 7900 XT / XTX**, **RX 9060 XT / 9070 / 9070 XT** (HIP/ROCm) | AMD availability depends on the SDK, OS and compiled GPU targets; see the [ROCm guide](docs/rocm.md). RX 9060 XT has recorded KVMem long-context tests. |
-| **PolyStrata** | **NVIDIA RTX 20 / 30 / 40 / 50** | KVMem uses one CUDA GPU. The opt-in AMD HIP source integration is **experimental**, pending AMD inference qualification; see [integration status](docs/polystrata-integration.md). |
+| **PolyStrata** | **NVIDIA RTX 20 / 30 / 40 / 50** (CUDA); **AMD Radeon RX 7000 / 9000** (HIP/ROCm) | KVMem uses one CUDA or AMD HIP GPU. Windows HIP console launch, ADLX telemetry and ROCm packaging depend on the compiled `gfx` targets; see [integration status](docs/polystrata-integration.md). |
 
 RTX examples include **2060 / 2080 Ti**, **3060 / 3090**, **4060 Ti / 4090**, and **5050 Laptop / 5060 Ti / 5090**. The series name alone does not guarantee enough VRAM for a chosen model and configuration.
 
@@ -125,6 +125,10 @@ Reports retain their original versions, hardware and settings; their results do 
 **QQ group: 1040777853** · [GitHub Issues](https://github.com/kvmem/kvmem/issues)
 
 Include the version, GPU, driver, model, launch settings and error logs when reporting an issue. Remove private conversation content from logs.
+
+## Update checks and privacy
+
+By default, the local console checks `updates.kvmem.ai` at most once every 24 hours for new KVMem releases (sending only the KVMem version, release package channel, OS platform, check mode, and boolean `first_install` / `first_version` flags—**no device/install ID, hardware details, model paths, or prompts**; client IPs are stripped at the edge and the server only returns release metadata and aggregates version distribution; updates are never downloaded or installed automatically). Disable automatic checks in the console UI or set `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`. See [Automatic update checks](scripts/windows/README.md#automatic-update-checks--自动检查更新) and [update_check.py](scripts/launcher/update_check.py).
 
 ## Credits and licenses
 

@@ -62,11 +62,14 @@ int main(int argc, char** argv) {
         }
         if (flag == "--kvmem-sink-tokens" || flag == "--kvmem-recent-tokens") {
             if (++i >= argc) { std::cerr << "missing " << flag << " value\n"; return 2; }
-            int64_t value = 0;
+            int64_t value = -1;
             const std::string_view text(argv[i]);
-            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value < -1 || value > INT32_MAX) {
-                std::cerr << "invalid " << flag << " value\n"; return 2;
+            if (text != "auto") {
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+                if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value < -1 || value > INT32_MAX) {
+                    std::cerr << "invalid " << flag << " value\n"; return 2;
+                }
+                if (value == 0) value = -1;
             }
             if (flag == "--kvmem-sink-tokens") options.sink_tokens = value;
             else options.recent_tokens = value;
@@ -123,7 +126,7 @@ int main(int argc, char** argv) {
     if (status == 1) {
         rad::config_usage(argv[0]);
         std::cout << "KVMem qualification: --kvmem-budget TOKENS --kvmem-block-tokens TOKENS --kvmem-host-mib MiB --kvmem-replay-tokens TOKENS\n";
-        std::cout << "Always-kept bands: --kvmem-sink-tokens N --kvmem-recent-tokens N (-1: common KVMem auto allocation)\n";
+        std::cout << "Always-kept bands: --kvmem-sink-tokens N --kvmem-recent-tokens N (0/auto/-1: unified KVMem auto allocation)\n";
         std::cout << "Query: --kvmem-query-scorer page-softmax|meanq-cosine --kvmem-score-agg mean|max --kvmem-graph-alpha [0,1]\n";
         std::cout << "Bounds: --kvmem-query-tokens 512 --kvmem-query-replay-tokens 2048; generation reserve: --kvmem-replay-tokens\n";
         std::cout << "History: --kvmem-lrfu|--no-kvmem-lrfu --kvmem-lrfu-lambda [0,1] --kvmem-lrfu-top-fraction (0,1]\n";

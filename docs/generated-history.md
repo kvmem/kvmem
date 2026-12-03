@@ -14,20 +14,21 @@
 
 1. 沿用各协议的标准解析和聊天模板。记录绑定服务端的模型和词表，在已通过鉴权的访问域内，根据完整父消息及回传的 assistant 消息查找候选。后端已有的 owner、会话或适配器约束继续生效。
 2. 本轮追加 user 或 tool，并能识别之前完整的 assistant 回合。逐字节比对上轮渲染的 prompt 加原始生成输出。接缝需要一个可识别、由模板产生的独立结束标记。后端如已将该标记作为生成 ID 接受，需要验证其位置并避免重复添加。单独编码新后缀，再检查其 IDs 能逐字节还原后缀。模板证明失败时走普通分词路径。
-3. 在选择 lane、匹配 KV 和采样之前构造有效 IDs。Query、消息边界、usage、位置和输出预算使用有效行号。媒体、无法映射的外部 token 坐标以及超过本轮容量限制的候选沿用原路径。
-4. 生成结束后，用后端实际接受的输出 IDs 和对外返回的 assistant 构造记录。停止字符串裁剪、解析丢弃了部分输出等不完整情形需阻止误命中。若模板移除了思考、改写了工具调用或改动了前缀空白，下一轮的字节证明会失败。
-5. 对相同身份遇到不同的实际 IDs，记录歧义并退回普通路径。限制总保留字节数和记录数，并发查找获取不可变引用。该窗口内的记录独立于原生 KV 的淘汰；不承诺进程重启后的历史恢复。
+3. 在选择 lane、匹配 KV 和采样之前构造有效 IDs。Query、消息边界、usage、位置和输出预算使用有效行号。多模态请求同样走共性层目录，覆盖“纯文本历史后追加图片/视频”以及“含媒体历史后的文本或多模态续聊”；无法映射的外部 token 坐标、媒体标记计数不一致或超过本轮容量限制的候选沿用原路径。
+4. 多模态身份与接缝约束由共性层统一定义：`kvmem::media_fingerprint` 对原始媒体字节做 SHA-256，并拼入模态类型与影响扩展 token 布局的处理选项（如 NInfer 的 resize/detail、llama.cpp 的 min/max/fps、Radiance 的 mode/base/size/`several_pictures`、PolyStrata 的 `image_marks`）。`GeneratedHistory::Prefix::media`（`MediaSpan`）记录前缀内每个媒体的字节区间、token 区间与身份指纹。续接时必须通过 `verify_prefix_bytes` 与 `match_prefix_media`：前缀内所有媒体的字节区间与身份必须逐一相等，且接缝不能切分任何媒体区间，新增媒体只能出现在接缝之后；否则拒绝该候选并退回普通路径。
+5. 生成结束后，用后端实际接受的输出 IDs、对外返回的 assistant 以及已验证的前缀媒体区间构造记录。停止字符串裁剪、解析丢弃了部分输出、多 chunk 媒体无法一对一映射等不完整情形需阻止误命中。若模板移除了思考、改写了工具调用或改动了前缀空白，下一轮的字节证明会失败。
+6. 对相同身份遇到不同的实际 IDs 或不同的媒体元数据，记录歧义并退回普通路径。限制总保留字节数（含媒体元数据开销）和记录数，并发查找获取不可变引用。该窗口内的记录独立于原生 KV 的淘汰；不承诺进程重启后的历史恢复。
 
 ## 各后端接入契约
 
-llama.cpp、NInfer 和 Radiance 使用同一份 C++ `kvmem::GeneratedHistory` 目录实现。PolyStrata 的目录位于持有模板、tokenizer 和 HTTP 输出的 Python 前端，记录打包后的 32 位 IDs。四个适配器共用同一种续接语义，各服务实例管理自己的 KV 张量、模型状态和恢复能力。切换引擎、模型或词表时需重新建立历史。
+llama.cpp、NInfer 和 Radiance 使用同一份 C++ `kvmem::GeneratedHistory` 目录与多模态校验实现（含内置 FIPS 180-4 SHA-256、`media_fingerprint`、`find_marker_media`、`match_prefix_media` 与 `map_prefix_token_ends`）。PolyStrata 的目录位于持有模板、tokenizer 和 HTTP 输出的 Python 前端，提供对等的 `media_fingerprint`、`find_marker_media` 与 `match_prefix_media`，记录扩展前的 32 位 IDs 并在扩展后同步映射复用长度与上下文容量回退。四个适配器共用同一种续接语义，各服务实例管理自己的 KV 张量、模型状态和恢复能力。切换引擎、模型或词表时需重新建立历史。
 
 | 后端 | 输入处 | 发布处与恢复验证 |
 | --- | --- | --- |
-| llama.cpp | 模板渲染后、构造 kvmem_prompt 前 | 两种 HTTP 输出路径的最终 assistant、生成 IDs 和成功 commit。保持 lane 与 recurrent checkpoint 验证。 |
-| NInfer | 在原生 frontend 编码渲染结果时拼接历史，沿有效 IDs 映射 Query、消息和缓存边界 | 从 outcome 的真实生成 IDs 建立记录，由 Engine 验证设备或主机 checkpoint。Chat、Responses、Anthropic 以及相应的计数入口共用准备逻辑。 |
-| PolyStrata | Python Service 在 serve.kvmem.encode 拼接已保存的 IDs，重算 Query 和 canonical_end | Python 目录使用与 C++ 相同的有界保留和歧义规则，从原生 worker 的接受事件记录 IDs。GPU worker 卸载重启时，仍在运行的前端可保留目录。 |
-| Radiance | 聊天模板完成后，核对结束标记的 Jinja 来源，并在交给 scheduler 前重建有效文本 IDs 和行号 | 从原生 sink 收到的终态发布，实际 KV 恢复由原有 snapshot、recurrent 与 draft 状态验证决定。 |
+| llama.cpp | 模板渲染后、构造 kvmem_prompt 前；含媒体时经 `kvmem_vision::splice_generated_prefix` 重建前缀媒体 chunk 并单独分词后缀 | 两种 HTTP 输出路径的最终 assistant、生成 IDs、媒体区间和成功 commit。保持 lane 与 recurrent checkpoint 验证。 |
+| NInfer | 在原生 frontend 编码渲染结果时拼接历史，按 `media_identities` + `frame_index` 校验前缀媒体，沿 `map_prefix_token_ends` 映射 Query、消息和缓存边界 | 从 outcome 的真实生成 IDs 与已验证媒体 span 建立记录，由 Engine 验证设备或主机 checkpoint。Chat、Responses、Anthropic 以及相应的计数入口共用准备逻辑。 |
+| PolyStrata | Python Service 在 `serve.kvmem.encode` 拼接扩展前 IDs，在图片扩展阶段同步换算展开后的 `reused`、Query 和 `canonical_end`（展开后若超窗则自动退回规范分词） | Python 目录使用与 C++ 相同的有界保留、内容哈希媒体身份和歧义规则，从原生 worker 的接受事件记录扩展前 IDs。GPU worker 卸载重启时，仍在运行的前端可保留目录。 |
+| Radiance | 聊天模板完成后，在 `tokenize_with_media` 消耗字节前计算含 `several_pictures` 的指纹，核对结束标记的 Jinja 来源，复用前缀并按 `map_prefix_token_ends` 映射边界 | 从原生 sink 收到的终态发布（记录 BOS 偏移后的媒体 token 区间），实际 KV 恢复由原有 snapshot、recurrent 与 draft 状态验证决定（多模态路径已完成补丁与宿主编译验证，AMD GPU 实机验收待补）。 |
 
 ## 验证与判定
 

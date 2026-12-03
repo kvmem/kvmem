@@ -1,0 +1,229 @@
+diff --git a/include/ninfer/observability/resources.h b/include/ninfer/observability/resources.h
+index 687bfb9aa4b13e5ff38a8bb65482637713447129..28515e53cad231014a0ab52ff898d648fb844786 100644
+--- a/include/ninfer/observability/resources.h
++++ b/include/ninfer/observability/resources.h
+@@ -108,6 +108,9 @@ struct KvmemMemorySummary {
+     std::uint64_t host_payload_budget_bytes = 0, host_payload_bytes = 0;
+     std::uint64_t disk_payload_budget_bytes = 0, disk_payload_bytes = 0;
+     std::uint64_t retained_payload_budget_bytes = 0;
++    std::uint64_t payload_page_bytes = 0;
++    std::uint64_t full_context_payload_bytes = 0;
++    std::uint32_t max_retained_tokens = 0;
+     std::uint64_t disk_read_bytes = 0, disk_written_bytes = 0;
+     std::uint64_t statistics_bytes = 0, checkpoint_bytes = 0;
+     std::uint64_t transfer_staging_bytes = 0;
+diff --git a/src/models/qwen3_5/program/program_impl.cpp b/src/models/qwen3_5/program/program_impl.cpp
+index de78f00ee814e31337b595205fa74c6127d6856e..b8fe3a2d67bd181bf0f519db98b01c0d8ea4d7fe 100644
+--- a/src/models/qwen3_5/program/program_impl.cpp
++++ b/src/models/qwen3_5/program/program_impl.cpp
+@@ -2,6 +2,7 @@
+ #include <unordered_set>
+ #include "models/qwen3_5/program/native_feedback_workspace.h"
+ #include "models/qwen3_5/program/native_layerwise_staging.h"
++#include "models/qwen3_5/program/storage/kvmem_payload_budget.h"
+ #include "models/qwen3_5/program/storage/layerwise_statistics_admission.h"
+ #include "kvmem/spill_io.hpp"
+ #include "models/qwen3_5/program/structured_round.h"
+@@ -1482,6 +1483,14 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
+         memory.disk_payload_bytes = memory_payload_storage.disk_bytes();
+         memory.disk_payload_budget_bytes = kvmem_options.disk_bytes;
+         memory.retained_payload_budget_bytes = memory_retained_budget;
++        const auto host_cap = compute_kvmem_host_capacity(
++            memory_retained_budget, text_host_kv_page_stride + backend_host_kv_page_stride,
++            capacity, static_cast<std::uint32_t>(kPagedKVPageSize),
++            (kvmem_options.recall_strategy == kvmem::RecallStrategy::Layerwise &&
++             speculative_backend == SpeculativeBackend::Mtp) ? 2U : 0U);
++        memory.payload_page_bytes = host_cap.page_bytes;
++        memory.full_context_payload_bytes = host_cap.full_context_bytes;
++        memory.max_retained_tokens = host_cap.max_retained_tokens;
+         for (const auto& request : requests) memory.active_payload_reservation_bytes += request.memory_payload_envelope;
+         memory.snapshot_capture_bytes=memory_snapshot_capture_bytes;
+         memory.snapshot_view_bytes=memory_snapshot_view_bytes;
+diff --git a/src/models/qwen3_5/program/storage/kvmem_payload_budget.h b/src/models/qwen3_5/program/storage/kvmem_payload_budget.h
+index e07817aa8963824e734d22567ce84cf36028bc03..15781f3975dbb6d736f51ebf842215e5c8e68e36 100644
+--- a/src/models/qwen3_5/program/storage/kvmem_payload_budget.h
++++ b/src/models/qwen3_5/program/storage/kvmem_payload_budget.h
+@@ -15,6 +15,38 @@ inline std::uint64_t kvmem_payload_envelope(std::uint64_t history,
+         throw std::overflow_error("KVMem payload phase overflow");
+     return std::max(history, prefill + execution_private);
+ }
++
++struct KvmemHostCapacitySummary {
++    std::uint64_t page_bytes = 0;
++    std::uint64_t full_context_bytes = 0;
++    std::uint32_t max_retained_tokens = 0;
++    bool covers_full_context = true;
++};
++
++// Mirrors request_plan.cpp's single-session history reservation and MTP prefill
++// execution-private envelope so startup warnings and /props match admission.
++inline KvmemHostCapacitySummary compute_kvmem_host_capacity(
++    std::uint64_t retained_budget_bytes, std::uint64_t page_bytes,
++    std::uint32_t max_context, std::uint32_t page_tokens,
++    std::uint32_t execution_private_pages) noexcept {
++    KvmemHostCapacitySummary out;
++    out.page_bytes = page_bytes;
++    if (!page_bytes || !page_tokens || !max_context) return out;
++    const auto full_pages = (std::uint64_t(max_context) + page_tokens - 1U) / page_tokens;
++    const auto needed_pages = full_pages + execution_private_pages;
++    out.full_context_bytes = needed_pages <= std::numeric_limits<std::uint64_t>::max() / page_bytes
++        ? needed_pages * page_bytes
++        : std::numeric_limits<std::uint64_t>::max();
++    const auto budget_pages = retained_budget_bytes / page_bytes;
++    const auto max_tokens_u64 = budget_pages <= std::numeric_limits<std::uint64_t>::max() / page_tokens
++        ? budget_pages * page_tokens
++        : std::numeric_limits<std::uint64_t>::max();
++    out.max_retained_tokens = static_cast<std::uint32_t>(
++        std::min<std::uint64_t>(max_tokens_u64, std::numeric_limits<std::uint32_t>::max()));
++    out.covers_full_context =
++        out.max_retained_tokens >= max_context && retained_budget_bytes >= out.full_context_bytes;
++    return out;
++}
+ // A reservation pays for its archive once. Immutable snapshots and in-flight
+ // readers can share those records, but private versions retain their own charge.
+ // Establish every covered identity before adding the remaining owners.
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 3592fe3bdb300b58368058d9fcac0bdb44eed72b..47a99d04f48d25d2b5180b72cf0043eb31a38776 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -1613,6 +1613,38 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
+     instance->kv_capacity_resolution = resolution;
+     instance->kv_capacity_resolution.available_after_startup_bytes = current_free_device_bytes();
+     const auto& stats = instance->model->storage_stats();
++    if (const auto kvmem_mem = instance->program->memory_summary().kvmem;
++        kvmem_mem.enabled && kvmem_mem.payload_page_bytes != 0) {
++        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
++                           "KVMEM_HOST_CAPACITY budget_bytes=%llu page_bytes=%llu max_tokens=%u "
++                           "max_context=%u full_context_bytes=%llu",
++                           static_cast<unsigned long long>(kvmem_mem.retained_payload_budget_bytes),
++                           static_cast<unsigned long long>(kvmem_mem.payload_page_bytes),
++                           kvmem_mem.max_retained_tokens, resolved.max_context,
++                           static_cast<unsigned long long>(kvmem_mem.full_context_payload_bytes));
++        if (kvmem_mem.max_retained_tokens < resolved.max_context ||
++            kvmem_mem.retained_payload_budget_bytes < kvmem_mem.full_context_payload_bytes) {
++            constexpr std::uint64_t kMiB = 1ULL << 20;
++            const auto budget_mib = kvmem_mem.retained_payload_budget_bytes / kMiB;
++            const auto required_mib =
++                (kvmem_mem.full_context_payload_bytes + kMiB - 1ULL) / kMiB;
++            const bool token_shortfall = kvmem_mem.max_retained_tokens < resolved.max_context;
++            publish_diagnostic(
++                options.diagnostic_observer, DiagnosticLevel::Warning,
++                token_shortfall
++                    ? "KVMem retained payload budget (%llu MiB) holds at most %u tokens "
++                      "(%llu B/64-token page), below max_context=%u (1 full session needs at least "
++                      "%llu MiB); raise --kvmem-host-mib, enable --kvmem-disk-mib, or use a more "
++                      "compact --kv-dtype"
++                    : "KVMem retained payload budget (%llu MiB) holds %u tokens "
++                      "(%llu B/64-token page), insufficient for full max_context=%u prefill "
++                      "headroom (1 full session needs at least %llu MiB); raise --kvmem-host-mib, "
++                      "enable --kvmem-disk-mib, or use a more compact --kv-dtype",
++                static_cast<unsigned long long>(budget_mib), kvmem_mem.max_retained_tokens,
++                static_cast<unsigned long long>(kvmem_mem.payload_page_bytes),
++                resolved.max_context, static_cast<unsigned long long>(required_mib));
++        }
++    }
+     if (stats.files_bytes > 0) {
+         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                            "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
+diff --git a/src/serve/kvmem_status_json.h b/src/serve/kvmem_status_json.h
+index 8811d7c1b5db1b8204ec7885c78dde9b6811f001..c7fa13fab89dd391a5e5d8ebd21d7336708fb8b5 100644
+--- a/src/serve/kvmem_status_json.h
++++ b/src/serve/kvmem_status_json.h
+@@ -17,6 +17,9 @@ inline nlohmann::json kvmem_status_json(const KvmemMemorySummary& m) {
+         {"host_payload_bytes", m.host_payload_bytes}, {"statistics_bytes", m.statistics_bytes},
+         {"disk_payload_budget_bytes", m.disk_payload_budget_bytes}, {"disk_payload_bytes", m.disk_payload_bytes},
+         {"retained_payload_budget_bytes", m.retained_payload_budget_bytes},
++        {"payload_page_bytes", m.payload_page_bytes},
++        {"full_context_payload_bytes", m.full_context_payload_bytes},
++        {"max_retained_tokens", m.max_retained_tokens},
+         {"disk_read_bytes", m.disk_read_bytes}, {"disk_written_bytes", m.disk_written_bytes},
+         {"checkpoint_bytes", m.checkpoint_bytes}, {"evaluated_tokens", m.evaluated_tokens},
+         {"transfer_staging_bytes", m.transfer_staging_bytes},
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 18c3fa1f9603612862a2989233eb659eadbfeb66..5f0e845a1cdbe2ed74d799e7d4779fc849373ce7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -135,6 +135,9 @@ ninfer_stage_runtime_dlls(ninfer_layerwise_output_physical_test)
+ ninfer_add_test(ninfer_layerwise_staging_test STANDALONE
+   SOURCES models/qwen3_5/test_layerwise_staging.cpp LIBRARIES ninfer_model_runtime)
+ ninfer_stage_runtime_dlls(ninfer_layerwise_staging_test)
++ninfer_add_test(ninfer_kvmem_host_capacity_test STANDALONE
++  SOURCES models/qwen3_5/test_kvmem_host_capacity.cpp)
++target_compile_features(ninfer_kvmem_host_capacity_test PRIVATE cxx_std_20)
+ ninfer_add_test(ninfer_layerwise_physical_native_test STANDALONE
+   SOURCES models/qwen3_5/test_layerwise_physical_native.cpp LIBRARIES ninfer_engine ninfer::json
+   TEST_ARGS --cpu)
+diff --git a/tests/models/qwen3_5/test_kvmem_host_capacity.cpp b/tests/models/qwen3_5/test_kvmem_host_capacity.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..209ce3a03c0d378ae38e46ce2cc0256888024423
+--- /dev/null
++++ b/tests/models/qwen3_5/test_kvmem_host_capacity.cpp
+@@ -0,0 +1,68 @@
++#include "models/qwen3_5/program/storage/kvmem_payload_budget.h"
++
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++
++using namespace ninfer::models::qwen3_5::detail;
++
++namespace {
++
++void check(bool condition, const char* message) {
++    if (!condition) throw std::runtime_error(message);
++}
++
++void test_bonsai_27b_256k_capacity() {
++    constexpr std::uint64_t kMiB = 1ULL << 20;
++    constexpr std::uint32_t kCtx = 262144;
++    constexpr std::uint32_t kPage = 64;
++    constexpr std::uint64_t kInt8MtpPage = 2297856;
++    constexpr std::uint64_t kRk4v4MtpPage = 1218560;
++
++    // Exact live 18590 scenario: int8 + MTP with HostMiB = 8193 MiB.
++    const auto int8_8g = compute_kvmem_host_capacity(8193ULL * kMiB, kInt8MtpPage, kCtx, kPage, 2U);
++    check(int8_8g.page_bytes == kInt8MtpPage, "page_bytes mismatch");
++    check(int8_8g.max_retained_tokens == 239232U, "8193 MiB int8+MTP must hold 239,232 tokens");
++    check(int8_8g.full_context_bytes == 4098ULL * kInt8MtpPage, "256K int8+MTP full_context_bytes mismatch");
++    check(((int8_8g.full_context_bytes + kMiB - 1ULL) / kMiB) == 8981ULL,
++          "256K int8+MTP minimum MiB must be 8981");
++    check(!int8_8g.covers_full_context, "8193 MiB int8+MTP must report insufficient for 256K");
++
++    // Boundary: 8980 MiB fits 4096 pages (262,144 tokens) but misses the 2-page MTP prefill headroom.
++    const auto int8_8980 = compute_kvmem_host_capacity(8980ULL * kMiB, kInt8MtpPage, kCtx, kPage, 2U);
++    check(int8_8980.max_retained_tokens >= kCtx, "8980 MiB holds 4096 pages");
++    check(!int8_8980.covers_full_context, "8980 MiB lacks 2-page MTP execution_private headroom");
++
++    // 8981 MiB covers full 256K + 2 MTP pages cleanly.
++    const auto int8_8981 = compute_kvmem_host_capacity(8981ULL * kMiB, kInt8MtpPage, kCtx, kPage, 2U);
++    check(int8_8981.covers_full_context, "8981 MiB must cover 256K int8+MTP");
++
++    // Without MTP (execution_private_pages=0), 8976 MiB covers exact 4096 pages.
++    const auto no_mtp = compute_kvmem_host_capacity(8976ULL * kMiB, kInt8MtpPage, kCtx, kPage, 0U);
++    check(no_mtp.full_context_bytes == 4096ULL * kInt8MtpPage, "no-MTP full_context_bytes mismatch");
++    check(no_mtp.covers_full_context, "8976 MiB must cover exact 4096 pages without MTP private overhead");
++
++    // rk4v4 + MTP with 8193 MiB easily covers 256K (holds 451,200 tokens, needs 4763 MiB).
++    const auto rk4_8g = compute_kvmem_host_capacity(8193ULL * kMiB, kRk4v4MtpPage, kCtx, kPage, 2U);
++    check(rk4_8g.max_retained_tokens == 451200U, "8193 MiB rk4v4+MTP must hold 451,200 tokens");
++    check(((rk4_8g.full_context_bytes + kMiB - 1ULL) / kMiB) == 4763ULL,
++          "256K rk4v4+MTP minimum MiB must be 4763");
++    check(rk4_8g.covers_full_context, "8193 MiB rk4v4+MTP must cover 256K");
++
++    // Degenerate zero inputs stay safe.
++    const auto zero = compute_kvmem_host_capacity(0, 0, kCtx, kPage, 2U);
++    check(zero.max_retained_tokens == 0 && zero.covers_full_context, "zero page_bytes must not divide by zero");
++}
++
++} // namespace
++
++int main() {
++    try {
++        test_bonsai_27b_256k_capacity();
++        std::cout << "ninfer_kvmem_host_capacity_test: PASS\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << "ninfer_kvmem_host_capacity_test: FAIL: " << error.what() << '\n';
++        return 1;
++    }
++}

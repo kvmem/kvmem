@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
+    "patched_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
     "patches": [
       {
         "id": "kvmem",
@@ -82,6 +82,16 @@
         ],
         "after_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
         "source": "Preserve KVMem logical rows for multimodal MTP with device-backed hidden states."
+      },
+      {
+        "id": "nariq-mtp-shared-output",
+        "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
+        "sha256": "5e71e37b918d90777d8fa97e314a58662b79f2e63c4f9d3c5ffa4ad3e96d6f95",
+        "requires": [
+          "mtp-logical-position"
+        ],
+        "after_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
+        "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path."
       }
     ]
   },
@@ -91,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "b8fd493715e22be66b3f2072b05c3a6e3f39a73e",
+    "patched_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -145,86 +155,214 @@
           "generated-history"
         ],
         "after_tree": "b8fd493715e22be66b3f2072b05c3a6e3f39a73e"
+      },
+      {
+        "id": "ninfer-layerwise-output-budget",
+        "path": "backends/patches/ninfer-layerwise-output-budget.patch",
+        "sha256": "36652038d009321108e02a66c6e103f78b027a21e1da3e0c5174d54750895497",
+        "requires": [
+          "ninfer-kvmem-vision-overlay"
+        ],
+        "after_tree": "c56b0a27087e32ab26215110bd2732f95eb1f251"
+      },
+      {
+        "id": "ninfer-layerwise-rolling-gen",
+        "path": "backends/patches/ninfer-layerwise-rolling-gen.patch",
+        "sha256": "4497a572468ba29387c0bc13eb008cef74ab6ef9c95a1a557584edd90f9a1140",
+        "requires": [
+          "ninfer-layerwise-output-budget"
+        ],
+        "after_tree": "64d954cc8c7376be64a8ef7153a946c78c3e9994"
+      },
+      {
+        "id": "ninfer-workbuddy-agent-adapter",
+        "path": "backends/patches/ninfer-workbuddy-agent-adapter.patch",
+        "sha256": "93ed1a0a744df5e7b5c7d9a76ccf1f1ab616c8e66a2510d8d34a9bd2912206d4",
+        "requires": [
+          "ninfer-layerwise-rolling-gen"
+        ],
+        "after_tree": "5f6560ff0629cd92ee9da9997b03a08d820248a7"
+      },
+      {
+        "id": "ninfer-layerwise-auto-budget",
+        "path": "backends/patches/ninfer-layerwise-auto-budget.patch",
+        "sha256": "373bda718a604dcc6ac2ea306efdac5cab0f0595ce2d59091edea91406f72651",
+        "requires": [
+          "ninfer-workbuddy-agent-adapter"
+        ],
+        "after_tree": "82ecebce3685c3556c6f26417548c5818a73b1f8"
+      },
+      {
+        "id": "ninfer-layerwise-budget-graph",
+        "path": "backends/patches/ninfer-layerwise-budget-graph.patch",
+        "sha256": "806c46756226c8bc1c60e8f3d301b2b15260595d6fac062dfa43e6e09d081df0",
+        "requires": [
+          "ninfer-layerwise-auto-budget"
+        ],
+        "after_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a"
+      },
+      {
+        "id": "ninfer-layerwise-auto-staging",
+        "path": "backends/patches/ninfer-layerwise-auto-staging.patch",
+        "sha256": "9d92a104f3d6649bb2d7facc72090019327bc48c6c3577863d57efc8c94fbada",
+        "requires": [
+          "ninfer-layerwise-budget-graph"
+        ],
+        "after_tree": "7a63c2fe8042b3003b714c271e253f31e169be62"
+      },
+      {
+        "id": "ninfer-host-kv-capacity-warning",
+        "path": "backends/patches/ninfer-host-kv-capacity-warning.patch",
+        "sha256": "a95a2a2eb7fcfeccb21938a2747b0342da3c0967165574f87c7fa1a25bcc59b2",
+        "requires": [
+          "ninfer-layerwise-auto-staging"
+        ],
+        "after_tree": "4bdab11217bcd67dec26cfac903676107a9fa11c"
+      },
+      {
+        "id": "ninfer-layerwise-pressure-tail-thinking",
+        "path": "backends/patches/ninfer-layerwise-pressure-tail-thinking.patch",
+        "sha256": "fabc333173121baccf4f1172dcbf8d10f93b4a52fba606a93c66aae472acd174",
+        "requires": [
+          "ninfer-host-kv-capacity-warning"
+        ],
+        "after_tree": "fe289faa99ec92c37e82dab9c612079fc33bfbe5"
+      },
+      {
+        "id": "ninfer-unified-auto-keep",
+        "path": "backends/patches/ninfer-unified-auto-keep.patch",
+        "sha256": "7d7460c4d16b77a750379e278828cf065f937a3946ec3fbfd8fec08b11c5e6fa",
+        "requires": [
+          "ninfer-host-kv-capacity-warning"
+        ],
+        "after_tree": "f7e713042944fe83532d4a3f8b444ff69a87b74c",
+        "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and /props + KVMEM_KEEP reporting."
+      },
+      {
+        "id": "ninfer-generated-history-multimodal",
+        "path": "backends/patches/ninfer-generated-history-multimodal.patch",
+        "sha256": "ee342a608d204bd3a38fed90a2aba87419079cc29ee26710d86e70843a272658",
+        "requires": [
+          "ninfer-unified-auto-keep"
+        ],
+        "after_tree": "a69be17ee190c258bf63bee3f857506216ed5b60"
+      },
+      {
+        "id": "ninfer-startup-stats",
+        "path": "backends/patches/ninfer-startup-stats.patch",
+        "sha256": "c3c9f6b5ae10d5cb36cb8144b668e5f6f2a1056fb179accce58c8562e24513a3",
+        "requires": [
+          "ninfer-generated-history-multimodal"
+        ],
+        "after_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218"
       }
     ]
   },
   "polystrata": {
     "path": "backends/polystrata",
     "upstream": "https://github.com/simplexai-labs/PolyStrata.git",
-    "base_commit": "36e654b1b7eb4cb462202445be296ba012c75edf",
+    "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini, including Inkling FP8 KV on Windows CUDA, with the Terminal frontend, monitor and chat contracts. Inkling DSpark drafting is opt-in with FP16 or FP8 target KV and a draft cache bounded by the history budget. Inkling text requests support isolated active slots and retained histories with per-slot dSpark.",
-    "patched_tree": "e876d1d74d227067e386d76a52ee0b0af6f0dac7",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
+    "patched_tree": "cb3a26b7f77bb17a48edd3469432d09a22bf34ef",
     "patches": [
       {
         "id": "kvmem",
-        "path": "backends/patches/polystrata-v0220-main-kvmem-engine.patch",
-        "sha256": "77273835cec6b2c22846f988d7d619c1fe3d4dcca37bf5e9c4100cc5a79655ad",
+        "path": "backends/patches/polystrata-v0220-poly8-kvmem-engine.patch",
+        "sha256": "2e35a915da80d48c29c607dd44c24eef30539886ff64bfc0f381233cbf0ebbe2",
         "requires": [],
-        "after_tree": "79c5e970d0d2c01872aa5ae499e1d5f8142796e9"
+        "after_tree": "d447010ccefc3bf5f00d23cc3a7f2aeae7e40e97",
+        "source": "KVMem engine integration rebased onto PolyStrata v0.2.20-poly.8 with Inkling 2 Q8_0 KVMem, unified auto keep bands (PR #374), and MSVC /Z7 support."
       },
       {
         "id": "kvmem-frontend",
-        "path": "backends/patches/polystrata-v0220-main-kvmem-frontend.patch",
-        "sha256": "bf252a5d3f5d8b1aa21c1d82dc111c92e7d33e25f32907c5a4ba2e275785c58e",
+        "path": "backends/patches/polystrata-v0220-poly8-kvmem-frontend.patch",
+        "sha256": "29cb63fa2c8d9bdd15f0b93608d32d435569e00a7a3efa17b3e194a235997daf",
         "requires": [
           "kvmem"
         ],
-        "after_tree": "7dd7e43ba2a9c7a3ab74d5138b7d5b95abd434c3"
+        "after_tree": "7fb7d4d52f746f459902005250cbf9d9bb0458a5",
+        "source": "KVMem Terminal frontend, monitor, unified auto keep /props (PR #374), multimodal GeneratedHistory (PR #375), and Windows non-elevated private_files CreatePipe fix."
       },
       {
-        "id": "inkling-fp8-kvmem",
-        "path": "backends/patches/polystrata-inkling-fp8-kvmem.patch",
-        "sha256": "aaba37a69f87ab62a121ae2ae7ab2315d1350e89e301dc93dfd5d0bd5c289d24",
+        "id": "inkling-attend-batch-kvmem",
+        "path": "backends/patches/polystrata-inkling-attend-batch-kvmem.patch",
+        "sha256": "1d529f80132a36424f736b6a11cc61a49281e0aa9eb9965acd0017761ba312c1",
         "requires": [
           "kvmem-frontend"
         ],
-        "after_tree": "8475e0efb9945b5b4518c6b282a1f847e2035069"
+        "after_tree": "425ed02087956923ae2d50a5f9efa60259af4671",
+        "source": "Wire KVMem compact page_starts logical distance into Tier-2 attend_batch() / attn_softmax_block_kernel for Inkling 2 FP16/Q8_0 batched prefill (HIP gfx1101 + CUDA) with dual-GPU unit tests."
       },
       {
-        "id": "inkling-kvmem-scratch",
-        "path": "backends/patches/polystrata-inkling-kvmem-scratch.patch",
-        "sha256": "9a1f3e40ad60885c58f56dc4734fdf9e4edc05b5d4dcb9a7cf49e9b587701007",
+        "id": "polystrata-gemma4-wddm-twin-cover",
+        "path": "backends/patches/polystrata-gemma4-wddm-twin-cover.patch",
+        "sha256": "52296c09f83e2b8839d9243b2c992940910f94e470bd2b7e4108029cd79b054a",
         "requires": [
-          "inkling-fp8-kvmem"
+          "inkling-attend-batch-kvmem"
         ],
-        "after_tree": "46b908315ae888d1c99fbd5bd977a65f405167bc"
+        "after_tree": "b1ebbc424407e4ce5fe90d2c77d7167d2d86ea58",
+        "source": "Use Engine::available_vram_bytes() in Gemma4::twin_cover() so --kv int8 / int8k FP16 twin growth respects Windows CUDA DXGI WDDM budget."
       },
       {
-        "id": "qwen-kvmem-scratch",
-        "path": "backends/patches/polystrata-qwen-kvmem-scratch.patch",
-        "sha256": "6dc98f11671a42971613e60893dc52268e46c11899b7db813144ba0cc1056401",
+        "id": "polystrata-test-gemma-canonical-end",
+        "path": "backends/patches/polystrata-test-gemma-canonical-end.patch",
+        "sha256": "ac8b32d2611bc9d50714fa067886e814f18e82ff0d735d3ece2b38241617c80c",
         "requires": [
-          "inkling-kvmem-scratch"
+          "polystrata-gemma4-wddm-twin-cover"
         ],
-        "after_tree": "6301807c1bce60cd95f4f37339ed1b9ed2424648"
+        "after_tree": "b58998da962c10487e6e29d6ed9bfea3a7c7aa21",
+        "source": "Update ManagedTurnBoundary assertion in serve/test_gemma.py to include canonical_end=-1 emitted by turn_key() since PR #375."
       },
       {
-        "id": "inkling-dspark",
-        "path": "backends/patches/polystrata-inkling-dspark.patch",
-        "sha256": "8ae830a9d7ba27eec1061041b638032b346ad3a944b32e5b7e297dddf24f5418",
+        "id": "polystrata-inkling2-vision-and-sampling",
+        "path": "backends/patches/polystrata-inkling2-vision-and-sampling.patch",
+        "sha256": "3feab15408b7eb73a28133d00fb45ee9c0c0ba16aaefab5f036b904c4097929a",
         "requires": [
-          "qwen-kvmem-scratch"
+          "polystrata-test-gemma-canonical-end"
         ],
-        "after_tree": "0863842084c4ca5bc94cf6209e4b9792229b6500"
+        "after_tree": "18adb283745ba8813acff8dbb4149b0929d2a829",
+        "source": "Enable Inkling 2 Mini vision under KVMem (causal pure-picture chunking, CUDA/HIP capability contract, inkling2 arch alias) and Inkling 2 default sampling (temperature=0.7, top_p=1.0, top_k=0)."
       },
       {
-        "id": "inkling-multisession",
-        "path": "backends/patches/polystrata-inkling-multisession.patch",
-        "sha256": "7ad56a06da395c3f5c88133deda76f768fbce253a7b6b28c6e2b77fde0d69e30",
+        "id": "kvmem-inplace-d2d-compaction",
+        "path": "backends/patches/polystrata-kvmem-inplace-d2d-compaction.patch",
+        "sha256": "5a63a2b26a0a0873b55f95021bc1842d23eeb57a0ae047421418c048dc793db4",
         "requires": [
-          "inkling-dspark"
+          "polystrata-inkling2-vision-and-sampling"
         ],
-        "after_tree": "a704bf779cc091c68af1f8ef4b20be754936f4c5"
+        "after_tree": "ec480d52b1beb2c5e1ccfc693b37048f2d6a27f9",
+        "source": "Spill-only coalesced chunked D2H archiving (4096-row pinned staging cap) and in-place GPU D2D compaction (kvmem_compact_planes) for pure pressure eviction, with CUDA/HIP unit test."
       },
       {
-        "id": "generated-history",
-        "path": "backends/patches/polystrata-generated-history.patch",
-        "sha256": "de3570b00dfa3bcade933c74cec4684eb9c8073cb978044bb2b436f0737f2dbc",
+        "id": "polystrata-pre-release-fixes",
+        "path": "backends/patches/polystrata-pre-release-fixes.patch",
+        "sha256": "a6dbde335eecade94acbff3e0029b5a29c7bda0abb5b670aaa6de9f098f40f44",
         "requires": [
-          "inkling-multisession"
+          "kvmem-inplace-d2d-compaction"
         ],
-        "after_tree": "e876d1d74d227067e386d76a52ee0b0af6f0dac7"
+        "after_tree": "f1ae4c1e354330cfd0e18ea9cf01ce09223bd916",
+        "source": "Fix Inkling2::init_memory() multi-slot capture buffer reallocation/uninitialized memory_pages_ bug, restore elastic_enabled_ with v0.2.20-poly.8 default stage_read_mib=-1, align elastic_admit/workspace/tick with WDDM DXGI available_vram_bytes() and disable competing prompt_lends_ under elastic_enabled_, accept Unsloth inkling2 arch in Engine/KvmemMemory::rebind, and make poly_kvmem_mtp_test deterministic under RAM expert pool."
+      },
+      {
+        "id": "polystrata-live-prefill-progress",
+        "path": "backends/patches/polystrata-live-prefill-progress.patch",
+        "sha256": "5c81f49f34c78ec31bd8e5226e092a5b09ef2b7b7a9782c689e6bb1551a479ef",
+        "requires": [
+          "polystrata-pre-release-fixes"
+        ],
+        "after_tree": "1ec11716ff78a02655e1e65a3cb6d71443dd3462",
+        "source": "Report per-request live prefill progress (prompt_processed_tokens, prefill_elapsed_ms, prefill_reused_tokens) from PolyStrata PP/RESUME protocol lines into kvmem_monitor snapshots for solo and batch execution."
+      },
+      {
+        "id": "polystrata-inkling-dspark-graph-replay",
+        "path": "backends/patches/polystrata-inkling-dspark-graph-replay.patch",
+        "sha256": "e8d350b98623fba6bf89212d60a6d4954f61050a1cc8e5a19984d18a24421d56",
+        "requires": [
+          "polystrata-live-prefill-progress"
+        ],
+        "after_tree": "cb3a26b7f77bb17a48edd3469432d09a22bf34ef",
+        "source": "Enable CUDA/HIP graph replay for KVMem + Inkling 2 dSpark speculative verification windows (windowed_ && !memory_reaccept_ && n >= 2 && pos_ == memory_batch_start_), read logical position at_ + 1 in Inkling2::ds_commit/ds_commit2 under KVMem graph replay so post-eviction draft ring/KV tags remain aligned, and pass n recorded sample rows to kvmem_inkling_page_mass."
       }
     ]
   },

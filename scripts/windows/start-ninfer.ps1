@@ -23,7 +23,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$Budget = 36864,
     [ValidateRange(64, 2147483647)][int]$Reserve = 16384,
     [ValidateRange(1, 1048576)][int]$HostMiB = 12288,
-    [ValidateRange(128, 2147483647)][int]$Prefill = 256,
+    [ValidateRange(0, 2147483647)][int]$Prefill = 256,
     [ValidateRange(1, 2147483647)][int]$MaxTokens = 16384,
     [string]$KvType = 'int8',
     [ValidateRange(0, 15)][int]$MtpDrafts = 4,
@@ -39,13 +39,14 @@ param(
     [ValidateRange(1, 16)][int]$RetainedSessions = 1,
     [switch]$Vision = $true,
     [switch]$NoVision,
-    [ValidateSet('resident', 'cpu')][string]$VisionResidency = 'cpu',
+    [ValidateSet('resident', 'cpu', 'overlay')][string]$VisionResidency = 'cpu',
+    [ValidateSet('vram', 'ram')][string]$EmbeddingPlacement = 'vram',
     [ValidateRange(0, 2147483647)][int]$CpuVisionIdleSeconds = 300,
     [ValidateRange(1, 16384)][int]$VisionTokens = 1024,
     [ValidateSet('off', 'auto')][string]$DeviceProfile = 'off',
     [ValidateRange(0, 2147483647)][int]$ThinkingBudget = 8192,
-    [ValidateRange(0, 2147483647)][int]$SinkTokens = 12288,
-    [ValidateRange(0, 2147483647)][int]$RecentTokens = 1024,
+    [ValidateRange(0, 2147483647)][int]$SinkTokens = 0,
+    [ValidateRange(0, 2147483647)][int]$RecentTokens = 0,
     [ValidateSet('legacy', 'layerwise')][string]$RecallStrategy = 'legacy',
     [ValidateSet('upstream-global', 'first-layer')][string]$LayerwiseMtpHistory,
     [ValidateRange(0, 2147483647)][int]$LayerwiseActivationRamMiB,
@@ -53,6 +54,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseMetadataMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseCheckpointTarget,
+    [switch]$LayerwiseSampleThinking,
     [ValidateRange(1, 2147483647)][int]$LayerwiseActivationMetadataMiB,
     [ValidateSet('page-softmax', 'meanq-cosine')][string]$QueryScorer = 'page-softmax',
     [ValidateRange(0.0, 1.0)][double]$GraphAlpha,
@@ -95,9 +97,9 @@ foreach ($entry in $PSBoundParameters.GetEnumerator()) { $forward[$entry.Key] = 
 foreach ($name in @('WorkerArgs', 'WorkerArgsFile', 'WorkerArgsTail')) { $null = $forward.Remove($name) }
 $forward['WorkerArgs'] = $resolvedArgs
 $forward['Backend'] = 'ninfer'
-foreach ($parameterName in @('Gpu', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'KvType', 'MtpDrafts', 'AdaptiveMtp', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions', 'Vision', 'VisionResidency', 'CpuVisionIdleSeconds', 'VisionTokens', 'DeviceProfile', 'ThinkingBudget', 'SinkTokens', 'RecentTokens')) {
+foreach ($parameterName in @('Gpu', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'KvType', 'MtpDrafts', 'AdaptiveMtp', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions', 'Vision', 'VisionResidency', 'CpuVisionIdleSeconds', 'VisionTokens', 'DeviceProfile', 'ThinkingBudget')) {
     if ($RecallStrategy -eq 'layerwise' -and !$PSBoundParameters.ContainsKey($parameterName) -and
-        $parameterName -in @('Budget','Reserve','HostMiB','SinkTokens','RecentTokens')) { continue }
+        $parameterName -in @('Budget','Reserve','HostMiB')) { continue }
     if (!$forward.ContainsKey($parameterName)) { $forward[$parameterName] = Get-Variable -Name $parameterName -ValueOnly }
 }
 $null = $forward.Remove('NoVision')

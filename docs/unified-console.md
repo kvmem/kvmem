@@ -77,6 +77,13 @@ weight, while changing the selected GPUs clears the weights. TP disables layer
 counts, and budget auto-adjustment currently remains single-GPU only. Per-backend
 drafts retain the TP choice and weights across reloads and backend switches.
 
+On Windows, the NInfer **Auto adjust** control measures the GPU history KV
+budget for single-GPU legacy and layerwise recall. Layerwise requires a worker
+that advertises budget planning in its layerwise profile. The worker loads the
+model once and quotes page-aligned native layouts using the current KV format,
+concurrency, effective Gen and prefill. The control fills in the history budget.
+Starting the service validates the resulting configuration.
+
 The launcher always emits `--tensor-attention heads`; positions mode is not
 exposed. Starting or exporting a TP configuration requires a matching worker
 reporting integer `heads_tensor_parallel_revision >= 1`. Static capability

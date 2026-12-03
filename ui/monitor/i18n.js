@@ -12,7 +12,18 @@
 "否":"No",
 "引擎统计":"Engine statistics",
 "引擎区间吞吐":"Engine throughput",
-"{0}s 统计窗口":"{0}s reporting window",
+"引擎总吞吐":"Engine throughput",
+"本实例所有请求合计":"All requests on this instance",
+"最近 {0} 秒":"Last {0} s",
+"近 {0} 秒趋势":"Last {0} s trend",
+"预填充吞吐趋势":"Prefill throughput trend",
+"生成吞吐趋势":"Decode throughput trend",
+"输入处理 · 预填充":"Input processing · Prefill",
+"输出生成 · 解码":"Output generation · Decode",
+"新处理 {0} tokens":"{0} new input tokens",
+"生成 {0} tokens":"{0} generated tokens",
+"本窗口无预填充":"No prefill in this window",
+"本窗口无生成":"No decode in this window",
 "请求状态":"Request state",
 "等待队列":"Waiting queue",
 "引擎容量":"Engine capacity",
@@ -49,7 +60,6 @@
     "实时 · Δ/s": "Live · Δ/s",
     "与 hipfire 原生 UI 同口径：SSE delta 事件/秒；事后均值才是 token/s。": "Same basis as hipfire's native UI: SSE delta events/s; the completed request mean uses tokens/s.",
     "预填充中 · 累计平均 · {0}s": "Prefilling · Cumulative mean · {0}s",
-    "引擎区间吞吐，包含同期所有请求；本轮平均仅统计所选请求。": "Engine throughput over the reporting interval, including concurrent requests; request mean covers only the selected request.",
     "平均生成 tok/s": "Mean decode tok/s",
     "平均速度不含预填充，包含思考 token": "Mean excludes prefill and includes reasoning tokens",
     "生成速度，尚无采样": "Decode speed, no samples yet", "预填充速度": "Prefill speed",
@@ -120,6 +130,18 @@
   Object.assign(en, {"运行参数": "Runtime settings", "关闭说明": "Close notes", "生成速度说明": "Decode speed notes", "预填充说明": "Prefill notes", "上下文说明": "Context notes", "输入复用说明": "Input reuse notes", "显卡指标说明": "GPU metric notes", "请求记录说明": "Request history notes", "系统与缓存说明": "System and cache notes", "输入 token 复用不等于历史缓存命中。": "Input token reuse differs from history cache hits.", "已用 {0}%": "{0}% used"});
   Object.assign(en, {"MTP 设置未提供": "MTP settings unavailable", "MTP 未开启": "MTP disabled", "MTP 已开启": "MTP enabled", "草稿上限 {0} token": "Draft limit: {0} token(s)", "自适应": "Adaptive", "固定长度": "Fixed length", "所选请求：提议 {0} / 接受 {1}": "Selected request: proposed {0} / accepted {1}"});
   Object.assign(en, {"本次运行配置":"Current runtime configuration","详情 ▾":"Details ▾","收起 ▴":"Collapse ▴"});
+  Object.assign(en, {
+    "约剩 {0}s": "~{0}s left",
+    "约剩 {0}m {1}s": "~{0}m {1}s left",
+    "进度 {0}% · {1} / {2} 新算 · {3}": "Progress {0}% · {1} / {2} new · {3}",
+    "进度 {0}% · {1} / {2} 新算": "Progress {0}% · {1} / {2} new",
+    "预填充进度 {0}% · {1} / {2} 新算 tokens · {3}": "Prefill {0}% · {1} / {2} new tokens · {3}",
+    "预填充进度 {0}% · {1} / {2} 新算 tokens": "Prefill {0}% · {1} / {2} new tokens",
+    "预填充进度百分比": "Prefill completion progress",
+    "预填充 {0}%": "Prefilling {0}%",
+    "{0} · {1}%": "{0} · {1}%",
+    "新算 {0} / {1} tokens": "New {0} / {1} tokens"
+  });
   let language = "zh-CN";
   try { if (localStorage.getItem("kvmem-monitor-language") === "en") language = "en"; } catch {}
   // A language-specific launcher overrides a saved preference for this opening.

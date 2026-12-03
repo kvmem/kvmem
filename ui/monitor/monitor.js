@@ -59,11 +59,12 @@
   }
   function meanSpeed(row) { return row?.decode_tps_mean ?? row?.decode_tps; }
   function prefillMetrics(snapshot, row, active) {
-    const live = ['ninfer','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
+    const live = ['llamacpp','ninfer','polystrata','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
     if (!live) return {live: false, rate: row?.prefill_tps, ms: row?.prefill_ms,
       tokens: row?.prompt_new_tokens ?? (number(row?.prompt_tokens) && number(row?.cached_tokens)
-        ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null)};
-    // NInfer's completed prompt frontier includes the reused prefix. Only newly
+        ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null),
+      progress: null};
+    // The completed prompt frontier includes the reused prefix. Only newly
     // computed tokens belong in the rate, using the same native progress clock.
     const processed = row.prompt_processed_tokens, cached = row.cached_tokens;
     const valid = number(processed) && number(cached) && cached >= 0 && processed >= cached &&
@@ -71,49 +72,115 @@
     const tokens = valid ? processed - cached : null;
     const ms = number(row.prefill_elapsed_ms) && row.prefill_elapsed_ms >= 0 ? row.prefill_elapsed_ms : null;
     const rate = number(tokens) && ms > 0 ? tokens / ms * 1000 : null;
-    return {live: true, rate: number(rate) ? rate : null, ms, tokens};
+    const totalNew = valid && number(row.prompt_tokens) && row.prompt_tokens >= cached
+      ? row.prompt_tokens - cached : null;
+    const progress = number(tokens) && number(totalNew) && totalNew > 0
+      ? {
+          done: tokens,
+          total: totalNew,
+          percent: Math.min(100, Math.max(0, (tokens / totalNew) * 100)),
+          etaSec: number(rate) && rate > 0 && tokens < totalNew ? (totalNew - tokens) / rate : null,
+        }
+      : null;
+    return {live: true, rate: number(rate) ? rate : null, ms, tokens, progress};
+  }
+  function formatEta(seconds) {
+    if (!number(seconds) || seconds < 0) return null;
+    if (seconds < 60) return t("约剩 {0}s", fmt(seconds, seconds < 10 ? 1 : 0));
+    let mins = Math.floor(seconds / 60), secs = Math.round(seconds % 60);
+    if (secs === 60) { mins += 1; secs = 0; }
+    return t("约剩 {0}m {1}s", mins, secs);
+  }
+  function prefillCardProgress(progress) {
+    if (!progress) return "";
+    const eta = formatEta(progress.etaSec);
+    return eta
+      ? t("进度 {0}% · {1} / {2} 新算 · {3}", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total), eta)
+      : t("进度 {0}% · {1} / {2} 新算", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total));
+  }
+  function prefillHeaderProgress(progress) {
+    if (!progress) return "";
+    const eta = formatEta(progress.etaSec);
+    return eta
+      ? t("预填充进度 {0}% · {1} / {2} 新算 tokens · {3}", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total), eta)
+      : t("预填充进度 {0}% · {1} / {2} 新算 tokens", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total));
   }
   function prefillTimes(metrics, row) {
     return metrics.live ? t("预填充中 · 累计平均 · {0}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2))
       : t("预填充 {0}s · 首 token {1}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2),
         fmt(number(row?.ttft_ms) ? row.ttft_ms / 1000 : null, 2));
   }
-  // NInfer's operational log reports engine throughput for the preceding interval.
-  // The request's decode_tps is cumulative and must remain the request mean.
-  function intervalRate(fields, phase) {
+  // NInfer reports the engine's token counts and rates for the preceding interval.
+  const throughputTrendMs = 60000;
+  function intervalPhase(fields, phase) {
     const field = fields.find((value) => value.startsWith(`${phase} `));
-    if (field === undefined) return 0; // The worker omits phases with no tokens.
-    const match = field.match(/^\w+ ([\d.]+)([kMGT]?) tok\/s \([\d,]+ tok\)$/);
+    if (field === undefined) return {rate:0, tokens:0}; // The worker omits phases with no tokens.
+    const match = field.match(/^\w+ ([\d.]+)([kMGT]?) tok\/s \(([\d,]+) tok\)$/);
     if (!match) return null;
     const rate = Number(match[1]) * 1000 ** ['', 'k', 'M', 'G', 'T'].indexOf(match[2]);
-    return Number.isFinite(rate) ? rate : null;
+    const tokens = Number(match[3].replaceAll(',', ''));
+    return Number.isFinite(rate) && Number.isFinite(tokens) ? {rate, tokens} : null;
   }
   function parseNinferThroughput(log) {
-    if (!log?.running || log.backend !== 'ninfer' || typeof log.text !== 'string') return null;
-    let sample = null;
-    const clean = log.text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-    for (const line of clean.split('\n')) {
+    const samples = [];
+    if (!log?.running || log.backend !== 'ninfer' || typeof log.text !== 'string') return samples;
+    const lines = log.text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trimEnd().split(/\r?\n/);
+    // Native timestamps are in the worker's wall time. Use the last complete
+    // line and the controller's epoch file timestamp to recover its UTC offset.
+    const last = lines.at(-1).match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s/);
+    const zoneStep = 15 * 60 * 1000;
+    const delta = last && number(log.updated_at) && !log.pending
+      ? log.updated_at - Date.parse(last[1].replace(' ', 'T') + 'Z') : NaN;
+    const offset = Math.round(delta / zoneStep) * zoneStep;
+    const workerTime = Math.abs(offset) <= 14 * 60 * 60 * 1000 && Math.abs(delta - offset) <= 5000;
+    for (const line of lines) {
       const match = line.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+INFO\s+throughput \| ([\d.]+)\s*(ms|s) \| (.*)$/);
       if (!match) continue;
-      const at = new Date(match[1].replace(' ', 'T')).getTime();
+      const stamp = match[1].replace(' ', 'T');
+      const at = workerTime ? Date.parse(stamp + 'Z') + offset : Date.parse(stamp);
       const seconds = Number(match[2]) / (match[3] === 'ms' ? 1000 : 1);
       const fields = match[4].split(' | ');
       if (!fields.some((field) => /^running \d+/.test(field))) continue;
       if (at >= log.started_at && Number.isFinite(seconds) && seconds > 0) {
-        const prefillRate = intervalRate(fields, 'prefill');
-        const rate = intervalRate(fields, 'decode');
-        sample = prefillRate === null && rate === null ? null : {at, seconds, rate, prefillRate};
+        const prefill = intervalPhase(fields, 'prefill');
+        const decode = intervalPhase(fields, 'decode');
+        samples.push({at, seconds, prefill, decode});
       }
     }
-    return sample;
+    return samples;
   }
   function freshNinferThroughput(snapshot, sample) {
-    if (!sample) return null;
+    if (!sample?.prefill && !sample?.decode) return null;
     const age = snapshot.sampled_at_ms - sample.at;
     return age >= -1000 && age <= sample.seconds * 2000 + 2000 ? sample : null;
   }
-  function ninferLiveSpeed(row, active, sample) {
-    return active && row?.status === 'generating' && sample && sample.at >= row.started_at_ms ? sample.rate : null;
+  function throughputPaths(samples, phase, end, latest) {
+    const start = end - throughputTrendMs;
+    const points = samples.filter(sample => sample.at > start && sample.at <= end && sample[phase]);
+    const scale = Math.max(1, ...points.map(sample => sample[phase].rate)) * 1.1;
+    const x = time => (2 + 236 * (time - start) / throughputTrendMs).toFixed(1);
+    const segments = [];
+    let previousEnd = -Infinity, marker = "";
+    for (const sample of points) {
+      const from = Math.max(start, sample.at - sample.seconds * 1000);
+      const y = (43 - 36 * sample[phase].rate / scale).toFixed(1);
+      // A small tolerance accounts for the interval duration being rounded in the log.
+      if (Math.abs(from - previousEnd) > 250) {
+        const left = x(from);
+        segments.push({left, path:`M${left},${y}`});
+      } else {
+        segments.at(-1).path += `V${y}`;
+      }
+      const right = x(sample.at);
+      segments.at(-1).path += `H${right}`;
+      previousEnd = sample.at;
+      if (sample === latest) marker = `M${right},${y}h0.01`;
+    }
+    return {
+      line: segments.map(({path}) => path).join(" "),
+      area: segments.map(({left, path}) => `${path}V43H${left}Z`).join(" "),
+      marker,
+    };
   }
   let throughputLog = null;
   function requestLiveSpeed(snapshot, row, active) {
@@ -278,7 +345,20 @@
       const badge = document.createElement("span");
       badge.className = "s-badge";
       badge.dataset.kind = displayState(row);
-      badge.textContent = requestStatus(row);
+      const rowActive = state.active.some((x) => x.id === row.id);
+      const rowPrefill = prefillMetrics(state, row, rowActive);
+      if (rowPrefill.live && rowPrefill.progress) {
+        if (processingMedia(row)) {
+          badge.textContent = rowPrefill.progress.done > 0
+            ? t("{0} · {1}%", requestStatus(row), fmt(rowPrefill.progress.percent, 0))
+            : requestStatus(row);
+        } else {
+          badge.textContent = t("预填充 {0}%", fmt(rowPrefill.progress.percent, 0));
+        }
+        badge.title = t("新算 {0} / {1} tokens", fmt(rowPrefill.progress.done), fmt(rowPrefill.progress.total));
+      } else {
+        badge.textContent = requestStatus(row);
+      }
       td.append(badge);
       tr.append(td);
       const values = [
@@ -317,6 +397,9 @@
       t("入口：{0}\n输入 {1} tokens · 复用 {2} · 输出 {3}\n预填充 {4} tok/s · 输入复用率 {5}%\n输出上限 {6} · 耗时 {7} 秒", row.endpoint, fmt(row.prompt_tokens), fmt(row.cached_tokens), fmt(row.generated_tokens), fmt(prefill.rate, 1), fmt(ratio(row.cached_tokens, row.prompt_tokens), 1), fmt(row.limit), fmt(row.elapsed_ms / 1000, 2)) + "\n" +
       prefillTimes(prefill, row);
     const lines = [];
+    if (prefill.live && prefill.progress) {
+      lines.push(prefillHeaderProgress(prefill.progress));
+    }
     if(row.image) {
       const v=row.image;
       lines.push((i18n.language==='en'?'Image decode / preprocess / queue / encode ms: ':'图片解码 / 预处理 / 排队 / 编码 ms：')+
@@ -532,6 +615,9 @@
     statistics_bytes:['统计数据占用','Statistics memory'], statistics_staging_bytes:['统计暂存占用','Statistics staging'],
     transfer_staging_bytes:['传输暂存占用','Transfer staging'], active_payload_reservation_bytes:['活动数据预留','Active payload reservation'],
     retained_payload_budget_bytes:['保留数据预算','Retained payload budget'], evaluated_tokens:['已计算 tokens','Evaluated tokens'],
+    payload_page_bytes:['单页 KV 大小 (64 tokens)','KV page size (64 tokens)'],
+    full_context_payload_bytes:['满上下文历史需求','Full-context history need'],
+    max_retained_tokens:['历史池容量上限','History pool token capacity'],
     selected_tokens:['驻留 token 预算','Resident token budget'], reserve_tokens:['生成预留 tokens','Generation reserve tokens'],
     host_payload_bytes:['RAM 数据占用','RAM payload'], host_payload_budget_bytes:['RAM 数据预算','RAM payload budget'],
     retained_logical_bytes:['保留缓存逻辑大小','Retained logical bytes'],
@@ -681,6 +767,7 @@
       'payload_references','unique_payload_records',
       'history_misses','history_swaps','history_restored_bytes','history_spilled_bytes',
       'active_sessions','retained_sessions_limit','active_payload_reservation_bytes','retained_payload_budget_bytes',
+      'max_retained_tokens','payload_page_bytes','full_context_payload_bytes',
       'retained_records','retained_records_limit','retained_recovery_points',
       'checkpoint_kv_capture_bytes','checkpoint_kv_logical_bytes',
       'checkpoint_bytes','checkpoint_tokens','resident_pages','mtp_resident_pages','evaluated_tokens',
@@ -688,7 +775,12 @@
     ]) if (Object.hasOwn(cache,name)) {
       const dt=document.createElement('dt'),dd=document.createElement('dd');
       dt.textContent=metricName(name);dt.title=name;dd.textContent=metricValue([name],cache[name]);
-      if (name==='disk_errors' && cache[name]>0) dd.className='s-metric-warning';
+      const ctx=props.default_generation_settings?.n_ctx;
+      const underCap=name==='max_retained_tokens' && number(cache[name]) && cache[name]>0 && (
+        (number(ctx) && cache[name]<ctx) ||
+        (number(cache.retained_payload_budget_bytes) && number(cache.full_context_payload_bytes) &&
+          cache.retained_payload_budget_bytes<cache.full_context_payload_bytes));
+      if ((name==='disk_errors' && cache[name]>0) || underCap) dd.className='s-metric-warning';
       fragment.append(dt,dd);
     }
     root.replaceChildren(fragment);
@@ -740,7 +832,7 @@
       if (differs) notes.push(tr('启动值','Launch value') + ` ${display(expected)} · ` + tr('服务报告不同','Service differs'));
       if (options.note) notes.push(options.note);
       rows.push({group,id,label:tr(...labels),source,value:present(value)?display(value):tr('未报告','Not reported'),
-        note:notes.join(' · '),differs});
+        note:notes.join(' · '),differs,warning:!!options.warning});
     }
     function token(group,key,labels,reported) {
       row(group,key,labels,numeric(reported),numeric(config[key]),{format:tokens,
@@ -761,13 +853,43 @@
 
     row('cache','KvmemEnabled',['KVMem','KVMem'],boolean(k.enabled),undefined,{optional:true});
     row('cache','BlockTokens',['KV 管理块','KV block size'],first(numeric(scoring.block_tokens),numeric(k.block_tokens)),numeric(config.BlockTokens),{format:tokens,planned:numeric(plan.block_tokens)});
-    token('cache','SinkTokens',['保留开头','Retained prefix'],k.sink_tokens);
-    token('cache','RecentTokens',['保留最近','Retained suffix'],k.recent_tokens);
+    function keepToken(group,key,labels,reported,reportedSource) {
+      const auto = reportedSource === 'auto' || (!present(reportedSource) && plan.sources?.[key] === 'auto');
+      const planned = numeric(plan.effective?.[key]);
+      row(group,key,labels,numeric(reported),auto && present(planned) ? undefined : numeric(config[key]),{
+        format:tokens,
+        planned,
+        original:auto ? undefined : numeric(plan.requested?.[key]),
+        note:auto ? tr('自动','Auto') : undefined,
+      });
+    }
+    keepToken('cache','SinkTokens',['保留开头','Retained prefix'],first(k.sink_tokens,scoring.sink_tokens),first(k.sink_source,scoring.sink_source));
+    keepToken('cache','RecentTokens',['保留最近','Retained suffix'],first(k.recent_tokens,scoring.recent_tokens),first(k.recent_source,scoring.recent_source));
     row('cache','HostMiB',['RAM 历史预算','RAM history budget'],first(k.host_payload_budget_bytes,number(k.host_mib)?k.host_mib*MiB:undefined),
       number(config.HostMiB)?config.HostMiB*MiB:undefined,{format:memory});
     const diskOff = k.ssd === false || caps.ssd_enabled === false;
     row('cache','DiskMiB',['SSD 历史预算','SSD history budget'],diskOff?0:first(caps.disk_budget_bytes,number(k.disk_mib)?k.disk_mib*MiB:undefined),
       config.DiskEnabled===false?0:number(config.DiskMiB)?config.DiskMiB*MiB:undefined,{format:memory});
+    const capTokens = numeric(k.usage?.max_retained_tokens);
+    if (capTokens > 0) {
+      const capCtx = numeric(generation.n_ctx);
+      const fullNeed = numeric(k.usage?.full_context_payload_bytes);
+      const retainedBudget = numeric(k.usage?.retained_payload_budget_bytes);
+      const pageBytes = numeric(k.usage?.payload_page_bytes);
+      const underCap = Boolean((capCtx && capTokens < capCtx) || (fullNeed && retainedBudget && retainedBudget < fullNeed));
+      const reqMiB = fullNeed ? Math.ceil(fullNeed / MiB) : null;
+      const pageMiB = pageBytes ? fmt(pageBytes / MiB, 2) : null;
+      const capNote = underCap
+        ? (capCtx && capTokens < capCtx
+          ? tr(`低于上下文上限 ${fmt(capCtx)}；单会话满上下文至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高预算'}${pageMiB ? '（单页 ' + pageMiB + ' MiB）' : ''}`,
+               `Below context limit ${fmt(capCtx)}; 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger budget'}${pageMiB ? ' (' + pageMiB + ' MiB/page)' : ''}`)
+          : tr(`缺少满上下文预填充余量；单会话至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高预算'}${pageMiB ? '（单页 ' + pageMiB + ' MiB）' : ''}`,
+               `Lacks full-context prefill headroom; 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger budget'}${pageMiB ? ' (' + pageMiB + ' MiB/page)' : ''}`))
+        : pageMiB ? tr(`单页 ${pageMiB} MiB${reqMiB ? ' · 单会话满上下文需 ' + fmt(reqMiB) + ' MiB' : ''}`,
+                       `${pageMiB} MiB/page${reqMiB ? ' · 1 full session needs ' + fmt(reqMiB) + ' MiB' : ''}`) : undefined;
+      row('cache','HostKvCapacity',['历史池容量上限','History pool capacity'],capTokens,undefined,
+          {format:tokens,note:capNote,warning:underCap});
+    }
     if (config.DiskEnabled !== false) row('cache','DiskPath',['SSD 目录','SSD directory'],undefined,config.DiskPath,{optional:true});
     const retained = backend === 'polystrata' ? number(k.retained_sessions)?Math.max(0,k.retained_sessions-1):undefined
       : first(k.retained_sessions_limit,caps.retained_sessions_limit);
@@ -788,6 +910,7 @@
         row('cache','metadata_evictions',['元数据额度淘汰次数','Metadata evictions'],retention.metadata_evictions);
       }
       row('cache','LayerwiseMtpHistory',['MTP 历史来源','MTP history'],scoring.mtp_history,config.LayerwiseMtpHistory,{optional:true});
+      row('cache','LayerwiseSampleThinking',['思考期注意力采样','Sample thinking attention'],boolean(scoring.sample_thinking),boolean(config.LayerwiseSampleThinking),{optional:true});
       for(const [key,name,label] of [
         ['LayerwiseActivationRamMiB','activation_ram_bytes',['前向暂存 RAM','Forward storage RAM']],
         ['LayerwiseActivationDiskMiB','activation_disk_bytes',['前向暂存 SSD','Forward storage SSD']],
@@ -832,16 +955,19 @@
     row('engine','Vision',['图像输入','Image input'],first(boolean(service.modalities?.vision),boolean(k.vision?.enabled),boolean(k.vision)),boolean(config.Vision),{optional:true});
     if (first(service.modalities?.vision,k.vision?.enabled,boolean(k.vision),config.Vision) === true) {
       row('engine','VisionTokens',['图像 token 上限','Image token limit'],undefined,config.VisionTokens,{optional:true,format:tokens});
-      row('engine','VisionResidency',['图像编码器位置','Vision encoder placement'],typeof k.vision?.gpu==='boolean'?k.vision.gpu?'resident':'cpu':undefined,
-        config.VisionResidency,{optional:true,format:value=>({resident:'GPU',cpu:'CPU'})[value]||String(value)});
+      const residency=first(k.vision?.residency,k.vision?.gpu===false?'cpu':k.vision?.gpu===true?
+        (config.VisionResidency==='overlay'?'overlay':'resident'):undefined);
+      row('engine','VisionResidency',['图像编码器位置','Vision encoder placement'],residency,
+        config.VisionResidency,{optional:true,format:value=>({resident:'GPU',overlay:'GPU Overlay',cpu:'CPU'})[value]||String(value)});
     }
     row('engine','ListenHost',['监听地址','Listen address'],undefined,config.ListenHost,{optional:true});
     row('engine','Port',['服务端口','Service port'],undefined,config.Port,{optional:true,format:String});
     row('engine','Worker',['后端程序','Backend executable'],undefined,config.Worker,{optional:true});
 
-    const thinkingMode = first(boolean(k.defaults?.enable_thinking),present(defaults.reasoning_effort)?defaults.reasoning_effort!=='none':undefined);
+    const thinkingMode = first(boolean(defaults.enable_thinking),boolean(k.defaults?.enable_thinking),
+      present(defaults.reasoning_effort)?!(defaults.reasoning_effort==='none'||(backend==='radiance'&&defaults.reasoning_effort==='minimal')):undefined);
     row('generation','ThinkingMode',['默认思考模式','Default thinking mode'],thinkingMode,
-      config.ThinkingMode==='on'?true:config.ThinkingMode==='off'?false:backend==='radiance'&&typeof thinkingMode==='boolean'?undefined:config.ThinkingMode,{format:value=>value==='default'?tr('跟随模型','Model default'):format(value)});
+      config.ThinkingMode==='on'?true:config.ThinkingMode==='off'?false:undefined);
     row('generation','ReasoningEffort',['默认思考强度','Default reasoning effort'],defaults.reasoning_effort,config.ReasoningEffort,{optional:true});
     // Launcher 0 means no separate cap (llama.cpp translates it to -1); PolyStrata uses automatic answer reserve.
     const thinkingBudget = value => value < 0 || (value===0 && backend!=='polystrata') ? -1 : value;
@@ -849,9 +975,10 @@
       first(defaults.reasoning_budget_tokens,k.defaults?.reasoning_budget_tokens),
       number(config.ThinkingBudget)?thinkingBudget(config.ThinkingBudget):undefined,
       {format:value=>value<0?tr('不单设上限','No separate cap'):value===0?backend==='polystrata'?tr('自动预留答案空间','Automatic answer reserve'):tr('立即结束思考','End reasoning immediately'):tokens(value)});
-    row('generation','PreserveThinking',['保留历史思考','Preserve previous reasoning'],boolean(defaults.preserve_thinking),
-      backend==='ninfer'&&config.PreserveThinking===false?'default':boolean(config.PreserveThinking),
-      {optional:true,format:value=>value==='default'?tr('跟随模型','Model default'):format(value)});
+    const preserve = backend==='ninfer'&&config.PreserveThinking===false&&consoleRuntime?.worker?.explicit_thinking_switches!==true
+      ? undefined : boolean(config.PreserveThinking);
+    row('generation','PreserveThinking',['保留历史思考','Preserve previous reasoning'],
+      first(boolean(defaults.preserve_thinking),boolean(k.defaults?.preserve_thinking)),preserve,{optional:true});
     for (const [key,labels] of [['temperature',['温度','Temperature']],['top_p',['Top-p','Top-p']],['top_k',['Top-k','Top-k']],['min_p',['Min-p','Min-p']]])
       row('generation',key,labels,first(defaults[key],generation.params?.[key]),undefined,{optional:true});
 
@@ -875,6 +1002,7 @@
       for (const item of items) {
         const cell = document.createElement('div');cell.className='s-runtime-item';cell.dataset.runtimeKey=item.id;cell.dataset.source=item.source;
         if (item.differs) cell.dataset.differs='true';
+        if (item.warning) cell.dataset.warning='true';
         const dt = document.createElement('dt');
         dt.textContent=compact && compactLabels[item.id] ? tr(...compactLabels[item.id]) : item.label;
         const dd = document.createElement('dd'), value = document.createElement('span');
@@ -955,37 +1083,67 @@
     text("media-hint", t("正在处理含图片的输入，请稍候。") +
       (state.active.length > 1 ? t(" · {0} 个请求", mediaRequests.length) : ""));
     const liveRequest = state.active.some((x) => x.id === r?.id);
+    const prefill = prefillMetrics(state, r, liveRequest);
     const requestScope = !r ? t("暂无请求") : liveRequest ? t("当前请求") : followLatest ? t("上次请求") : t("历史请求");
     text("request-scope", r ? `${requestScope} #${r.id} · ${requestStatus(r)}` : requestScope);
     $$("[data-request-scope]").forEach((e) => e.textContent = requestScope);
     const outputBudget = number(r?.limit) && r.limit > 0 ? fmt(r.limit) : t("未设上限");
-    text(
-      "output",
-      r
-        ? number(r.generated_tokens)
-          ? t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), outputBudget)
-          : liveRequest && state.backend === "hipfire"
-            ? t("已接收 {0} 段 · {1} 字符 · 输出预算 {2}", fmt(r.stream_deltas), fmt(r.stream_chars), outputBudget)
-            : t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), outputBudget)
-        : t("等待请求"),
-    );
-    bar("output", ratio(r?.generated_tokens, r?.limit));
+const outputBar = $('[data-bar="output"]');
     const meter = $('[role="meter"]');
-    if (number(ratio(r?.generated_tokens, r?.limit)))
-      meter.setAttribute(
-        "aria-valuenow",
-        String(Math.min(100, ratio(r.generated_tokens, r.limit))),
+    if (prefill.live && prefill.progress) {
+      text("output", prefillHeaderProgress(prefill.progress));
+      bar("output", prefill.progress.percent);
+      if (outputBar) outputBar.dataset.phase = "prefill";
+      meter.setAttribute("aria-label", t("预填充进度百分比"));
+      meter.setAttribute("aria-valuenow", String(Math.min(100, Math.round(prefill.progress.percent))));
+    } else {
+      text(
+        "output",
+        r
+          ? number(r.generated_tokens)
+            ? t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), outputBudget)
+            : liveRequest && state.backend === "hipfire"
+              ? t("已接收 {0} 段 · {1} 字符 · 输出预算 {2}", fmt(r.stream_deltas), fmt(r.stream_chars), outputBudget)
+              : t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), outputBudget)
+          : t("等待请求"),
       );
-    else meter.removeAttribute("aria-valuenow");
-    const nativeThroughput = freshNinferThroughput(state, throughputLog?.sample);
+      bar("output", ratio(r?.generated_tokens, r?.limit));
+      if (outputBar) delete outputBar.dataset.phase;
+      meter.setAttribute("aria-label", t("输出 token 预算使用，非完成百分比"));
+      if (number(ratio(r?.generated_tokens, r?.limit)))
+        meter.setAttribute(
+          "aria-valuenow",
+          String(Math.min(100, ratio(r.generated_tokens, r.limit))),
+        );
+      else meter.removeAttribute("aria-valuenow");
+    }
     const engineThroughput = $("[data-engine-throughput]");
     if (engineThroughput) {
       engineThroughput.hidden = state.backend !== "ninfer";
+      const samples = throughputLog?.samples || [];
+      const nativeThroughput = freshNinferThroughput(state, samples.at(-1));
+      const end = Math.max(state.sampled_at_ms, nativeThroughput?.at ?? 0);
       text("engine-throughput-window", nativeThroughput
-        ? t("{0}s 统计窗口", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 1))
-        : t(state.active.length ? "未采集" : "空闲"));
-      text("engine-prefill-speed", fmt(nativeThroughput?.prefillRate, 1));
-      text("engine-decode-speed", fmt(nativeThroughput?.rate, 1));
+        ? t("最近 {0} 秒", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 1))
+        : t("未采集"));
+      text("engine-throughput-trend", t("近 {0} 秒趋势", fmt(throughputTrendMs / 1000)));
+      for (const [phase, counted, idle] of [
+        ["prefill", "新处理 {0} tokens", "本窗口无预填充"],
+        ["decode", "生成 {0} tokens", "本窗口无生成"],
+      ]) {
+        const metrics = nativeThroughput?.[phase];
+        text(`engine-${phase}-speed`, fmt(metrics?.rate, 1));
+        text(`engine-${phase}-summary`, metrics ? (metrics.tokens ? t(counted, fmt(metrics.tokens)) : t(idle)) : "");
+        const tile = engineThroughput.querySelector(`[data-engine-phase="${phase}"]`);
+        if (!tile) continue;
+        tile.toggleAttribute("data-active", Boolean(metrics?.tokens));
+        const waveform = tile.querySelector(".s-throughput-wave");
+        if (!waveform) continue;
+        const paths = throughputPaths(samples, phase, end, nativeThroughput);
+        for (const path of waveform.querySelectorAll("[data-wave-path]")) {
+          path.setAttribute("d", paths[path.dataset.wavePath]);
+        }
+      }
     }
     const requestSpeed = requestLiveSpeed(state, r, liveRequest);
     const engineDecode = state.backend === "ninfer" ? ninferLiveSpeed(r, liveRequest, nativeThroughput) : null;
@@ -1016,10 +1174,17 @@
         ? t("与 hipfire 原生 UI 同口径：SSE delta 事件/秒；事后均值才是 token/s。") : "";
     $("[data-live-speed]").hidden = !liveRequest;
     text("decode-mean", fmt(meanSpeed(speedRow), 1));
-    const prefill = prefillMetrics(state, speedRow, liveRequest);
-    text("prefill", fmt(prefill.rate, 0));
-    text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefill.tokens), fmt(r?.cached_tokens)));
-    text("prefill-times", prefillTimes(prefill, speedRow));
+    const prefillSpeed = prefillMetrics(state, speedRow, liveRequest);
+    text("prefill", fmt(prefillSpeed.rate, 0));
+    text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefillSpeed.tokens), fmt(r?.cached_tokens)));
+    text("prefill-times", prefillTimes(prefillSpeed, speedRow));
+    const prefillProgressBox = $("[data-prefill-progress]");
+    if (prefillProgressBox) {
+      const showProgress = Boolean(prefillSpeed.live && prefillSpeed.progress);
+      prefillProgressBox.hidden = !showProgress;
+      text("prefill-progress", showProgress ? prefillCardProgress(prefillSpeed.progress) : "");
+      bar("prefill", showProgress ? prefillSpeed.progress.percent : 0);
+    }
     const queued = state.queued_count ?? (state.backend === "ninfer" ? stats?.queue?.depth
       : ["llamacpp", "radiance"].includes(state.backend) && !state.dropped_records ? state.active.filter(x => x.status === "queued").length : null);
     const pending=number(queued)?fmt(queued):"—";
@@ -1071,6 +1236,28 @@
     text("cache-age", state.backend === "polystrata" ? number(cache.sampled_at_ms)?t("请求结束时更新 · 读取于 {0}",new Date(cache.sampled_at_ms).toLocaleTimeString(i18n.language)):t("等待首个请求完成后的缓存统计") : "");
     capacity("host", cache.host_payload_bytes, cache.host_payload_budget_bytes);
     capacity("ssd", cache.disk_payload_bytes, cache.disk_payload_budget_bytes);
+    const capWarn = $('[data-value="host-capacity-warning"]');
+    if (capWarn) {
+      const capTokens = number(cache.max_retained_tokens) && cache.max_retained_tokens > 0 ? cache.max_retained_tokens : null;
+      const fullNeed = number(cache.full_context_payload_bytes) && cache.full_context_payload_bytes > 0 ? cache.full_context_payload_bytes : null;
+      const retainedBudget = number(cache.retained_payload_budget_bytes) ? cache.retained_payload_budget_bytes : null;
+      const under = Boolean(capTokens && ((number(context) && capTokens < context) || (fullNeed && retainedBudget && retainedBudget < fullNeed)));
+      capWarn.hidden = !under;
+      if (under) {
+        const reqMiB = fullNeed ? Math.ceil(fullNeed / MiB) : null;
+        const pageMiB = number(cache.payload_page_bytes) && cache.payload_page_bytes > 0 ? fmt(cache.payload_page_bytes / MiB, 2) : null;
+        const tokenShort = number(context) && capTokens < context;
+        capWarn.textContent = i18n.language === 'en'
+          ? (tokenShort
+            ? `History KV budget holds at most ${fmt(capTokens)} tokens (below ${fmt(context)} context); 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger RAM/SSD budget'}${pageMiB ? ` (${pageMiB} MiB/64-token page)` : ''}.`
+            : `History KV budget fits ${fmt(capTokens)} tokens but lacks full-context prefill headroom; 1 full session needs at least ${reqMiB ? fmt(reqMiB) + ' MiB' : 'a larger RAM/SSD budget'}${pageMiB ? ` (${pageMiB} MiB/64-token page)` : ''}.`)
+          : (tokenShort
+            ? `历史 KV 预算最多容纳 ${fmt(capTokens)} tokens（低于 ${fmt(context)} 上下文）；单会话满上下文至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高 RAM/SSD 预算'}${pageMiB ? `（单页 ${pageMiB} MiB）` : ''}。`
+            : `历史 KV 预算可容纳 ${fmt(capTokens)} tokens，但缺少满上下文预填充余量；单会话至少需 ${reqMiB ? fmt(reqMiB) + ' MiB' : '更高 RAM/SSD 预算'}${pageMiB ? `（单页 ${pageMiB} MiB）` : ''}。`);
+      } else {
+        capWarn.textContent = '';
+      }
+    }
     text(
       "sessions",
       number(cache.retained_sessions) ? fmt(cache.retained_sessions) : t("未采集"),
@@ -1207,10 +1394,10 @@
       // Read complete native log lines from this worker's current log session.
       const previous = throughputLog;
       pending.push(load("../api/launcher/logs?revision=" + encodeURIComponent(previous?.revision || ""), log => {
-        const sample = log?.running && log.backend === "ninfer"
-          ? log.text === null && log.session === previous?.session ? previous?.sample : parseNinferThroughput(log)
-          : null;
-        throughputLog = log ? {session: log.session, revision: log.revision, sample} : null;
+        const unchanged = previous && log?.running && log.backend === "ninfer" &&
+          log.text === null && log.session === previous.session;
+        const samples = unchanged ? previous.samples : parseNinferThroughput(log);
+        throughputLog = log ? {session: log.session, revision: log.revision, samples} : null;
       }, () => null));
     }
     void Promise.allSettled(pending).finally(() => {
@@ -1280,7 +1467,7 @@
       lastError = error;
       renderConnection();
       renderRuntimeConfiguration();
-      $$(".s-state,.s-metrics,.s-cpu,.s-gpus,.s-bottom,.s-cache")
+      $$(".s-state,.s-engine-throughput,.s-metrics,.s-cpu,.s-gpus,.s-bottom,.s-cache")
         .filter((e) => e.closest('[data-view="monitor"]'))
         .forEach((e) => (e.dataset.stale = "true"));
       previousDisk = null;

@@ -137,6 +137,13 @@ static void drafter_refill_limits_and_early_input_anchors() {
     check(refused,"sink plus a full window including partial tail must fit the existing budget");
     check(draft_keep_allocation(128,2304,128,512,2048).recent_blocks==17,
         "minimum valid selected budget preserves sink and every conditioning position");
+    const auto auto_plain=draft_keep_allocation(128,36864,0,0,0);
+    check(auto_plain.sink_effective_tokens==1024 && auto_plain.recent_effective_tokens==1024 &&
+          auto_plain.sink_source==KvMemKeepSource::Auto && auto_plain.recent_source==KvMemKeepSource::Auto,
+          "0 selects unified symmetric auto keep bands on Radiance");
+    const auto auto_dflash=draft_keep_allocation(128,36864,0,0,2048);
+    check(auto_dflash.sink_effective_tokens==1024 && auto_dflash.recent_effective_tokens==2176,
+          "DFlash2 conditioning floor still raises auto recent without altering auto sink");
     std::vector<int32_t> prompt(4192);std::iota(prompt.begin(),prompt.end(),1000);
     const std::vector<int32_t> input(prompt.begin(),prompt.begin()+2048);
     const std::vector<int32_t> terminal(prompt.begin(),prompt.begin()+4160);

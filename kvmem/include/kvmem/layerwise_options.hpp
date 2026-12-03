@@ -43,9 +43,10 @@ inline void validate_layerwise_options(const LayerwiseOptions & options) {
         throw std::invalid_argument("layerwise recall requires finite activation, staging and metadata limits");
 }
 
-// Resolve once at the startup historical budget K=C-G. None uses the pinned
-// native percentage/clamp allocation; explicit zero is literal. Request-final
-// B changes do not resolve the percentages again.
+// Resolve once at the startup historical budget K=C-G. None or zero selects
+// the unified symmetric auto allocation (minimum one block per band); positive
+// explicit token values round upward to whole blocks. Request-final B changes
+// do not resolve the percentages again.
 struct LayerwiseKeepBands {
     uint32_t sink_blocks = 0;
     uint32_t recent_blocks = 0;

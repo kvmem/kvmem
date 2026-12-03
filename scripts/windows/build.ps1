@@ -78,7 +78,7 @@ if (!$HostOnly) {
     $options += @('-DCMAKE_C_COMPILER=cl', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_NATIVE=OFF', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON',
     '-DGGML_F16C=ON', '-DGGML_BMI2=ON', '-DGGML_AVX512=OFF',
-    '-DGGML_CUDA_FA_QUANTS=all')
+    '-DGGML_OPENMP=OFF', '-DGGML_CUDA_FA_QUANTS=all')
 }
 if ($HostOnly) {
     $options += '-DKVMEM_BUILD_LLAMA=OFF'
@@ -98,6 +98,7 @@ if ($HostOnly) {
     $env:PATH = "$CudaPath\bin;$CudaPath\bin\x64;$env:PATH"
     $options += @('-DKVMEM_BUILD_LLAMA=ON', '-DGGML_CUDA=ON',
         "-DCMAKE_CUDA_COMPILER=$CudaPath/bin/nvcc.exe", "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures",
+        '-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared',
         "-DCUDAToolkit_ROOT=$CudaPath")
     if ($Vulkan) {
         $vulkanSdk = $env:VULKAN_SDK
@@ -124,7 +125,7 @@ if ($resetCppDependencies) {
 }
 $targets = @('backend_rebind_test', 'kvmem-lane-pool-test', 'kvmem_store_test', 'pinned_kv_tier_test',
     'kvmem-conversation-store-test', 'kvmem-session-snapshot-test',
-    'kvmem-session-transfer-test', 'kvmem-session-cache-lifecycle-worker')
+    'kvmem-session-transfer-test', 'kvmem-spill-lifecycle-worker')
 if (!$HostOnly) {
     $targets += @('llama-kvmem-server', 'llama-kvmem-cli', 'llama-quantize',
         'kvmem-chat-id-test', 'kvmem-reasoning-budget-test', 'kvmem-chat-template-test', 'kvmem-server-options-test',
@@ -133,6 +134,6 @@ if (!$HostOnly) {
 Invoke-Checked cmake (@('--build', $BuildDir, '--parallel', "$Jobs", '--target') + $targets)
 if (!$BuildOnly) {
     Invoke-Checked ctest @('--test-dir', $BuildDir, '--output-on-failure', '-R',
-        '^(backend_rebind_test|kvmem-lane-pool-test|kvmem_store_test|pinned_kv_tier_test|kvmem-conversation-store-test|kvmem-session-snapshot-test|kvmem-session-transfer-test|kvmem-session-cache-lifecycle-test|kvmem-chat-id-test|kvmem-reasoning-budget-test|kvmem-chat-template-test|kvmem-server-options-test|kvmem-server-progress-test|kvmem-output-limit-test|kvmem-responses-test|kvmem-gdn-output-fusion-test)$')
+        '^(backend_rebind_test|kvmem-lane-pool-test|kvmem_store_test|pinned_kv_tier_test|kvmem-conversation-store-test|kvmem-session-snapshot-test|kvmem-session-transfer-test|kvmem-spill-lifecycle-test|kvmem-chat-id-test|kvmem-reasoning-budget-test|kvmem-chat-template-test|kvmem-server-options-test|kvmem-server-progress-test|kvmem-output-limit-test|kvmem-responses-test|kvmem-gdn-output-fusion-test)$')
     Write-Host "Built and tested: $BuildDir"
 } else { Write-Host "Built only; runtime tests NOT run: $BuildDir" }

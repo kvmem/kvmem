@@ -108,15 +108,19 @@ class LayerwiseProductTest(unittest.TestCase):
         controller.parse_scoring([report])
         self.assertEqual(controller.observed_scoring, plan['resolved_scoring'])
 
-    def test_layerwise_never_uses_legacy_auto_budget_recommendations(self):
+    def test_layerwise_never_uses_legacy_budget_recommendations_or_quotes(self):
         p = self.config()['parameters']
         result = diagnose('FATAL CUDA out of memory', p, {'effective': {}})
         self.assertEqual(result['reason'], 'layerwise_planning_unavailable')
         self.assertEqual(result['options'], [])
         controller = console.Controller(ROOT, self.directory / 'state', 18199)
+        caps = contract()
+        caps['budget_planning_version'] = 1
         with patch.object(console, 'AUTO_BUDGET_SUPPORTED', True), \
+             patch.object(controller, 'inspect_model', return_value={'can_start': True}), \
+             patch.object(controller, 'plan', return_value={'worker': caps}), \
              patch.object(controller, '_run_budget_plan') as run:
-            with self.assertRaisesRegex(ValueError, 'Layerwise auto budget'):
+            with self.assertRaisesRegex(ValueError, 'support layerwise automatic budget planning'):
                 controller.adjust_budget(self.config())
             run.assert_not_called()
 
@@ -159,13 +163,18 @@ class LayerwiseProductTest(unittest.TestCase):
                 self.assertIs(type(result['effective_parameters']['Vision']), bool)
                 self.assertIs(type(result['effective_parameters']['TensorParallel']), bool)
         for backend, block in (('llamacpp',32),('ninfer',64)):
-            data = self.config(backend, Budget=block, Reserve=block, SinkTokens=0, RecentTokens=0)
+            data = self.config(backend, Budget=2*block, Reserve=block, SinkTokens=0, RecentTokens=0)
             config = self.directory / 'input.json';config.write_text(json.dumps(data['parameters']),encoding='utf-8')
             run = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
                 '-File',str(ROOT/'scripts/windows/describe-launch-json.ps1'),'-BackendRoot',str(ROOT),
                 '-ConfigFile',str(config)],capture_output=True,timeout=20)
             self.assertEqual(run.returncode,0,run.stderr.decode('utf-8','replace'))
-            self.assertEqual(json.loads(run.stdout.decode('utf-8-sig'))['argv'],build_plan(data)['argv'])
+            result = json.loads(run.stdout.decode('utf-8-sig'))
+            portable = build_plan(data)
+            self.assertEqual(result['argv'], portable['argv'])
+            self.assertEqual(result['token_settings'], portable['token_settings'])
+            if backend == 'ninfer':
+                self.assertIn('KVMEM_CONFIG Prefill: 128 -> 64 tokens', result['warnings'])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows activation-only SSD preview')
     def test_windows_activation_only_ssd_uses_shared_directory_with_zero_canonical_quota(self):
@@ -236,8 +245,11 @@ class LayerwiseProductTest(unittest.TestCase):
                                        '-Reserve', '256', '-HostMiB', '1024'], capture_output=True, timeout=20)
         self.assertEqual(run.returncode, 0, run.stderr.decode('utf-8', 'replace'))
         explicit = json.loads(run.stdout.decode('utf-8-sig'))
-        self.assertEqual(explicit['argv'][explicit['argv'].index('--kvmem-recent-tokens') + 1], '0')
+        self.assertNotIn('--kvmem-sink-tokens', explicit['argv'])
+        self.assertNotIn('--kvmem-recent-tokens', explicit['argv'])
         self.assertEqual(explicit['effective_parameters']['Budget'], 1024)
+        self.assertEqual(explicit['effective_parameters']['SinkTokens'], 256)
+        self.assertEqual(explicit['effective_parameters']['RecentTokens'], 256)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows Poly frontend preview')
     def test_windows_poly_guess_translation_preserves_native_auto_bands(self):
@@ -263,8 +275,9 @@ class LayerwiseProductTest(unittest.TestCase):
         legacy_run = self.poly()
         self.assertEqual(legacy_run.returncode, 0, legacy_run.stderr)
         old = json.loads(legacy_run.stdout)['args']
-        self.assertEqual(old[old.index('--kvmem-recent-tokens') + 1], '64')
-        self.assertEqual(old[old.index('--kvmem-host-mib') + 1], '4096')
+        self.assertNotIn('--kvmem-sink-tokens', old)
+        self.assertNotIn('--kvmem-recent-tokens', old)
+        self.assertEqual(old[old.index('--kvmem-host-mib') + 1], '12288')
         self.assertNotIn('--kvmem-recall-strategy', old)
         run = self.poly('--recall-strategy', 'layerwise', '--reserve', '32')
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -276,8 +289,13 @@ class LayerwiseProductTest(unittest.TestCase):
         self.assertEqual(args[args.index('--prompt-batch') + 1], '512')
         run = self.poly('--recall-strategy', 'layerwise', '--sink', '0', '--recent', '0', '--host-mib', '8192')
         args = json.loads(run.stdout)['args']
-        self.assertEqual(args[args.index('--kvmem-recent-tokens') + 1], '0')
+        self.assertNotIn('--kvmem-sink-tokens', args)
+        self.assertNotIn('--kvmem-recent-tokens', args)
         self.assertEqual(args[args.index('--kvmem-host-mib') + 1], '8192')
+        explicit_run = self.poly('--recall-strategy', 'layerwise', '--sink', '64', '--recent', '96', '--host-mib', '8192')
+        explicit_args = json.loads(explicit_run.stdout)['args']
+        self.assertEqual(explicit_args[explicit_args.index('--kvmem-sink-tokens') + 1], '64')
+        self.assertEqual(explicit_args[explicit_args.index('--kvmem-recent-tokens') + 1], '96')
 
     def test_poly_frontend_own_policy_guess_and_raw_override_boundaries(self):
         missing = self.poly('--recall-strategy', 'layerwise', '--mtp-drafts', '2')

@@ -107,9 +107,11 @@ if($child.ExitCode){throw $errors};$output;$child.Dispose()
     def test_legacy_recipe_keeps_its_existing_literal_options(self):
         plan=self.plan();argv=self.record(plan)
         expected={'--kvmem-budget':'36864','--kvmem-gen-reserve':'16384','--kvmem-host-mib':'12288',
-            '--draft-tokens':'4','--ngram-draft-tokens':'31','--vision-residency':'cpu',
-            '--kvmem-sink-tokens':'12288','--kvmem-recent-tokens':'1024'}
+            '--draft-tokens':'4','--ngram-draft-tokens':'31','--vision-residency':'cpu'}
         for flag,value in expected.items():self.assertEqual(argv[argv.index(flag)+1],value)
+        self.assertNotIn('--kvmem-sink-tokens',argv);self.assertNotIn('--kvmem-recent-tokens',argv)
+        self.assertEqual(plan['effective_parameters']['SinkTokens'],1024)
+        self.assertEqual(plan['effective_parameters']['RecentTokens'],1024)
         self.assertIn('--adaptive-mtp',argv);self.assertIn('--vision',argv)
         self.assertNotIn('--kvmem-recall-strategy',argv)
 

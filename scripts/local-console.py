@@ -94,9 +94,11 @@ def hipfire_monitor_snapshot(state, records, health, stats, metrics_text, hardwa
 from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     STRINGS, INTEGERS, BOOLEANS, DECIMALS, NATIVE, NATIVE_SWITCHES,
     without_secrets, normalize)
+from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
-from launcher.worker import require_launch_features, strategy_profile, supports_inkling_fp8
+from launcher.worker import (require_launch_features, strategy_profile,
+    supports_inkling_fp8, supports_inkling_q8, supports_vision_overlay)
 
 
 def private_log(path, *, truncate=False):
@@ -194,6 +196,10 @@ class Controller:
         self.state_dir = Path(state_dir).resolve()
         prepare_state_directory(self.state_dir)
         self.prefer_bundled_worker = bool(prefer_bundled_worker)
+        from launcher.update_check import UpdateChecker
+        self._update_checker_cls = UpdateChecker
+        self._update_check_lock = threading.Lock()
+        self._update_checking = False
         if os.name == 'nt':
             source = (self.backend_root / 'scripts/windows/start-backend.ps1').read_text(encoding='utf-8-sig')
             match = re.search(r"\[ValidateSet\(([^\n]+)\)\]\[string\]\$Backend", source)
@@ -283,6 +289,13 @@ class Controller:
         self.worker_cache = {key: value}
         return copy.deepcopy(value)
 
+    @staticmethod
+    def _polystrata_probe_env(parameters):
+        if parameters.get('Backend') != 'polystrata':
+            return None
+        rocm = str(parameters.get('RocmPath') or '').strip()
+        return {'ROCM_PATH': rocm, 'HIP_PATH': rocm} if rocm else None
+
     def selected_worker_capabilities(self, data):
         parameters = request_parameters(data)
         backend = parameters['Backend']
@@ -294,10 +307,17 @@ class Controller:
         requested_worker = parameters.get('Worker', '')
         parameters = self.prefer_packaged_worker(parameters)
         worker = parameters.get('Worker') or self.worker_defaults()[backend]['path']
-        value = self.worker_capabilities(worker, backend)
+        probe_env = self._polystrata_probe_env(parameters)
+        value = self.worker_capabilities(worker, backend, probe_env) if probe_env else self.worker_capabilities(worker, backend)
+        identity = dict(path=value['path'], executable_sha256=value['executable_sha256'])
+        if backend == 'ninfer':
+            identity['vision_overlay'] = supports_vision_overlay(value)
+            identity['host_embedding'] = value.get('host_embedding') is True
+        if 'explicit_thinking_switches' in value:
+            identity['explicit_thinking_switches'] = value['explicit_thinking_switches']
         return dict(schema_version=1, backend=backend, strategy=selected,
                     requested_worker=requested_worker,
-                    worker=dict(path=value['path'], executable_sha256=value['executable_sha256']),
+                    worker=identity,
                     profile=strategy_profile(value, selected))
 
     @staticmethod
@@ -330,7 +350,7 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'INFO '):
+            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:
@@ -341,14 +361,14 @@ class Controller:
                         key = 'checkpoint_target'
                     if key.startswith('layerwise_'):
                         key = key.removeprefix('layerwise_')
-                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind'}:
+                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
                         self.observed_scoring[key] = value
-                    elif key in {'lrfu', 'current_layer_q', 'query_replay'} and value in ('0', '1'):
+                    elif key in {'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
                         self.observed_scoring[key] = value == '1'
                     elif key in {'lambda', 'top_frac', 'graph_alpha'}:
                         self.observed_scoring[key] = float(value)
                     elif key in {'query_max_tokens', 'query_replay_max_tokens', 'block_tokens', 'checkpoint_target', 'activation_ram_bytes',
-                                 'activation_disk_bytes', 'staging_bytes', 'metadata_bytes', 'activation_metadata_bytes'}:
+                                 'activation_disk_bytes', 'staging_bytes', 'metadata_bytes', 'activation_metadata_bytes', 'sink_tokens', 'recent_tokens'}:
                         self.observed_scoring[key] = int(value)
 
     def worker_defaults(self):
@@ -447,6 +467,7 @@ class Controller:
             if params['Backend']=='radiance' and params.get('Vision') and not result['worker'].get('multimodal'):
                 raise ValueError('该 Radiance worker 未编入图片解码支持，请使用带 FFmpeg 的视觉构建。 This Radiance worker has no image decoder; use a vision build with FFmpeg.')
             require_launch_features(result['worker'], result['effective_parameters'])
+            apply_worker_keep_compat(result, result['worker'])
             if params['Backend'] != 'hipfire':
                 result['resolved_scoring'] = self.scoring_from_argv(result['argv'])
             with socket.socket() as probe:
@@ -491,10 +512,14 @@ class Controller:
                     result.setdefault('environment',{})['STRATA_API_KEY']=api_key if reveal_secrets else '<redacted>'
                 else:
                     argv.extend(['--api-key', api_key if reveal_secrets else '<redacted>'])
-            result['warnings'] = self.redact(run.stdout[:start].strip())
+            warnings = (run.stdout[:start].strip(), result.get('warnings', ''))
+            result['warnings'] = self.redact('\n'.join(filter(None, warnings)))
             native_argv = result.get('native_argv', argv)
-            result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'])
+            probe_env = result.get('environment') if params['Backend'] == 'polystrata' else None
+            result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'], probe_env)
             require_launch_features(result['worker'], result.get('effective_parameters', params))
+            apply_worker_keep_compat(result, result['worker'])
+            native_argv = result.get('native_argv', result['argv'])
             result['resolved_scoring'] = self.scoring_from_argv(native_argv)
             if params['Backend'] == 'polystrata':
                 block = params.get('BlockTokens', 32)
@@ -1002,15 +1027,22 @@ class Controller:
             raise ValueError('自动调整暂支持 Windows 控制台 / Automatic budget adjustment currently requires Windows')
         clean = normalize(data, self.backends, path_root=self.backend_root)
         p = clean['parameters']
-        if p.get('RecallStrategy', 'legacy') == 'layerwise':
-            raise ValueError('分层召回尚无独立自动预算报告；请保留所选 KV 格式并手动设置预算 / Layerwise auto budget is not qualified; set its budget explicitly')
+        layerwise = p.get('RecallStrategy', 'legacy') == 'layerwise'
         if p['Backend'] != 'ninfer' or not p.get('Gpu') or ',' in p['Gpu'] or p.get('TensorParallel'):
             raise ValueError('自动调整暂支持 NInfer 单卡，请选择一张显卡 / Auto budget requires single-GPU NInfer')
         # Budget is the output of this operation, not an input constraint. Use a
         # legal seed so an oversized or zero current value cannot block planning.
-        p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
-                              + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
-                          max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
+        reserve = p.get('Reserve', DEFAULTS['Reserve']) // 64 * 64
+        min_budget = minimum_budget_for_keep_bands(
+            64, p.get('SinkTokens'), p.get('RecentTokens'), max(128, 256 - reserve))
+        if layerwise:
+            # The seed passes launch validation. Native keep bands set the lower bound,
+            # and the worker sizes any temporary graph probe from a fitting quote.
+            p['Budget'] = (p.get('Context', DEFAULTS['Context']) - reserve) // 64 * 64
+            if p['Budget'] < min_budget:
+                raise ValueError('Context 无法容纳 Gen 与最低 Budget / Context cannot fit Gen and minimum Budget')
+        else:
+            p['Budget'] = min_budget
         with self.lock:
             if self.budget_busy or (self.process and self.process.poll() is None):
                 raise ValueError('请等待测算完成或停止运行中的服务 / Wait for planning or stop the running service')
@@ -1025,20 +1057,8 @@ class Controller:
             plan = self.plan(clean)
             if plan['worker'].get('budget_planning_version') != 1:
                 raise ValueError('后端尚不支持自动调整 budget，请更新后端 / Update worker to support automatic budget planning')
-            effective = plan['token_settings']['effective']
-            # Omitted fields use the launcher's defaults. Only explicit values
-            # must remain unchanged; report validation uses the effective plan.
-            if any(key in p and effective[key] != p[key] for key in ('Reserve', 'Prefill')):
-                prefill = p.get('Prefill')
-                reserve = effective['Reserve']
-                if prefill is not None and prefill > reserve:
-                    raise ValueError(
-                        f'Prefill 不能超过 Gen Reserve。当前 Prefill 为 {prefill:,}，生效的 Gen Reserve 为 {reserve:,}。'
-                        '请先修改其中一项，自动调整只修改 Budget。 / '
-                        f'Prefill ({prefill:,}) cannot exceed the effective Gen Reserve ({reserve:,}). '
-                        'Adjust either setting first. Auto adjustment changes Budget only.'
-                    )
-                raise ValueError('请先通过检查配置对齐 gen reserve 和 prefill；自动调整只修改 budget / Align reserve and prefill first; auto adjustment changes budget only')
+            if layerwise and (strategy_profile(plan['worker'], 'layerwise') or {}).get('budget_planning_version') != 1:
+                raise ValueError('请更新后端以支持分层召回自动预算 / Update worker to support layerwise automatic budget planning')
             result = validate_budget_plan(self._run_budget_plan(plan), p, plan['token_settings'])
             if self.budget_cancelled:
                 raise ValueError('Budget 测算已取消 / Budget planning cancelled')
@@ -1101,46 +1121,129 @@ class Controller:
             if not isinstance(report, dict) or report.get('schema_version') != 1 or type(report.get('can_start')) is not bool:
                 return unchecked('Unsupported inspector response')
             model = report.get('model', {})
-            if model.get('architecture') == 'inkling2_loop' and 'fp8' in model.get('kv_types', []):
+            arch = model.get('architecture')
+            if parameters.get('Backend') == 'polystrata' and arch and parameters.get('Worker'):
                 try:
-                    worker = self.worker_capabilities(parameters['Worker'], 'polystrata')
+                    probe_env = self._polystrata_probe_env(parameters)
+                    worker = (self.worker_capabilities(parameters['Worker'], 'polystrata', probe_env)
+                              if probe_env else self.worker_capabilities(parameters['Worker'], 'polystrata'))
+                    probed = isinstance(worker, dict) and bool(worker)
                 except (OSError, ValueError):
                     worker = {}
-                multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
-                drafting = bool(parameters.get('DraftModel') or
-                                parameters.get('SpeculativeMode', 'none') != 'none' or
-                                parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
-                if multi_session and worker.get('inkling2_multi_session') is not True:
-                    report.update(status='blocked', can_start=False)
-                    report['checks'].append({
-                        'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
-                        'zh': '当前后端程序不支持 Inkling 多会话，请更新后端程序',
-                        'en': 'This worker does not support Inkling multi-session. Update the worker.',
-                    })
-                if worker.get('inkling2_dspark') is not True:
-                    report['features']['mtp'] = 'unsupported'
-                    if drafting:
+                    probed = False
+                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+                    multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
+                    drafting = bool(parameters.get('DraftModel') or
+                                    parameters.get('SpeculativeMode', 'none') != 'none' or
+                                    parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
+                    if worker.get('inkling2_vision') is not True:
+                        report['features']['vision'] = 'unsupported'
+                        if parameters.get('Vision'):
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_vision_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 KVMem Inkling 视觉，请更新后端程序',
+                                'en': 'This worker does not support KVMem Inkling vision. Update the worker.',
+                                'fix': 'disable_vision',
+                            })
+                    if multi_session and worker.get('inkling2_multi_session') is not True:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_dspark_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 KVMem Inkling dSpark',
-                            'en': 'This worker does not support KVMem Inkling dSpark',
+                            'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序不支持 Inkling 多会话，可切换为单会话或更新后端程序',
+                            'en': 'This worker does not support Inkling multi-session. Switch to single session or update the worker.',
+                            'fix': 'single_session',
                         })
-                elif drafting and multi_session and worker.get('inkling2_dspark_batch') is not True:
-                    report.update(status='blocked', can_start=False)
-                    report['checks'].append({
-                        'code': 'inkling_dspark_batch_worker', 'layer': 'worker', 'status': 'error',
-                        'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
-                        'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
-                    })
-                if not supports_inkling_fp8(worker):
-                    model['kv_types'].remove('fp8')
-                    if parameters.get('KvType') == 'fp8':
+                    if worker.get('inkling2_dspark') is not True:
+                        report['features']['mtp'] = 'unsupported'
+                        if drafting:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_dspark_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 KVMem Inkling dSpark',
+                                'en': 'This worker does not support KVMem Inkling dSpark',
+                                'fix': 'disable_speculative',
+                            })
+                    elif drafting and multi_session and worker.get('inkling2_dspark_batch') is not True:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            'code': 'inkling_dspark_batch_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
+                            'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
+                            'fix': 'disable_speculative',
                         })
+                    if 'fp8' in model.get('kv_types', []) and not supports_inkling_fp8(worker):
+                        model['kv_types'].remove('fp8')
+                        if parameters.get('KvType') == 'fp8':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            })
+                    if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
+                        model['kv_types'].remove('q8_0')
+                        if parameters.get('KvType') == 'q8_0':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_q8_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling Q8_0 KV', 'en': 'Worker does not support Inkling Q8_0 KV',
+                            })
+                if probed:
+                    cap_arch = 'inkling2_loop' if arch == 'inkling2' else arch
+                    declared_arches = worker.get('model_architectures')
+                    if isinstance(declared_arches, list) and cap_arch not in declared_arches:
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'poly_worker_arch', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前 PolyStrata 后端程序不支持此模型架构',
+                            'en': 'This PolyStrata worker does not declare support for this model architecture',
+                            'detail': f'actual={arch}, supported={", ".join(map(str, declared_arches))}',
+                        })
+                    else:
+                        kv_map = worker.get('model_kv_formats')
+                        declared_kv = kv_map.get(cap_arch) if isinstance(kv_map, dict) else None
+                        if isinstance(declared_kv, list) and declared_kv:
+                            if isinstance(model.get('kv_types'), list):
+                                model['kv_types'] = [k for k in model['kv_types'] if k in declared_kv]
+                            selected_kv = parameters.get('KvType', 'f16')
+                            existing_codes = {c.get('code') for c in report['checks']}
+                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q8_worker', 'poly_kv'} & existing_codes):
+                                report.update(status='blocked', can_start=False)
+                                report['checks'].append({
+                                    'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前后端程序不支持此模型所选 KV 格式',
+                                    'en': 'This worker does not support the selected KV format for this model',
+                                    'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
+                                })
+                    worker_errors = [c for c in report['checks'] if c.get('layer') == 'worker' and c.get('status') == 'error']
+                    if not worker_errors:
+                        summary = [arch]
+                        if model.get('kv_types'):
+                            summary.append('KV: ' + ', '.join(model['kv_types']))
+                        if arch in ('inkling2_loop', 'inkling2'):
+                            caps_list = [name for flag, name in (
+                                ('inkling2_vision', 'vision'),
+                                ('inkling2_multi_session', 'multi-session'),
+                                ('inkling2_dspark', 'dSpark'),
+                            ) if worker.get(flag) is True]
+                            if caps_list:
+                                summary.append(', '.join(caps_list))
+                        cap_check = {
+                            'code': 'worker_capabilities', 'layer': 'worker', 'status': 'pass',
+                            'zh': 'Worker 能力声明已匹配当前模型与配置',
+                            'en': 'Worker capability contract matches the selected model and configuration',
+                            'detail': ' · '.join(summary),
+                        }
+                        compat_idx = next((i for i, c in enumerate(report['checks']) if c.get('code') == 'worker_compatibility'), None)
+                        if compat_idx is not None:
+                            report['checks'][compat_idx].update(
+                                zh='权重加载、显存占用与推理结果需启动后验证',
+                                en='Weight loading, VRAM use and inference are verified at startup',
+                                detail='Worker capability contract checked; no weights loaded, GPU allocation or inference.',
+                            )
+                            report['checks'].insert(compat_idx, cap_check)
+                        else:
+                            report['checks'].append(cap_check)
             return report
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return unchecked('Inspector unavailable or timed out; retry or attempt launch')
@@ -1308,6 +1411,53 @@ class Controller:
             self.memory_diagnosis_instance = None
             self.instance = secrets.token_hex(12)
             return self.status()
+
+    def update_check_status(self):
+        return self._update_checker_cls.status(self.backend_root, checking=self._update_checking)
+
+    def set_update_check(self, data):
+        if not isinstance(data, dict) or not isinstance(data.get('enabled'), bool):
+            raise ValueError('enabled must be a boolean')
+        self._update_checker_cls.set_preference(self.backend_root, data['enabled'])
+        return self.update_check_status()
+
+    def run_update_check(self, data=None):
+        del data
+        checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=False)
+        if checker is None:
+            info = self.update_check_status()
+            if info['source'] == 'invalid_endpoint':
+                raise ValueError('KVMEM_UPDATE_CHECK_URL is invalid')
+            raise ValueError('Update checks are unavailable in this environment')
+        with self._update_check_lock:
+            self._update_checking = True
+            try:
+                checker.check(mode='manual')
+            finally:
+                self._update_checking = False
+        return self.update_check_status()
+
+    def start_auto_update_check(self):
+        checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=True)
+        if checker is None:
+            return False
+
+        def worker():
+            if not self._update_check_lock.acquire(blocking=False):
+                return
+            self._update_checking = True
+            try:
+                checker.check(mode='auto')
+            finally:
+                self._update_checking = False
+                self._update_check_lock.release()
+
+        from launcher.update_check import spawn_background_check
+        try:
+            spawn_background_check(worker)
+            return True
+        except RuntimeError:
+            return False
 
     def stop(self):
         with self.lock:
@@ -1539,7 +1689,10 @@ class Handler(BaseHTTPRequestHandler):
                                 'backend_root': str(self.control.backend_root), 'gpus': self.server.gpus,
                                 'draft': self.control.draft(), 'status': self.runtime_status(),
                                 'workers': self.control.worker_defaults(),
+                                'update_check': self.control.update_check_status(),
                                 'native_options': {k: sorted(v | NATIVE_SWITCHES.get(k, set())) for k, v in NATIVE.items()}})
+            elif path == '/api/launcher/update-check':
+                self.reply(200, self.control.update_check_status())
             elif path == '/api/launcher/model-directories':
                 self.reply(200, self.control.model_directories())
             elif path == '/api/launcher/status':
@@ -1601,6 +1754,23 @@ class Handler(BaseHTTPRequestHandler):
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body = enrich_hardware(json.loads(body), self.server.hardware.snapshot())
+                        elif path == '/props' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                            props = json.loads(body)
+                            execution = props.get('execution') or {}
+                            if not isinstance(execution.get('monitor_devices'), list) or not execution.get('monitor_devices'):
+                                props['execution'] = {**execution, 'mode': 'single', 'monitor_devices': copy.deepcopy(state['monitor_devices'])}
+                            body = props
+                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                            if state.get('instance') != self.control.status(probe_health=False).get('instance'):
+                                raise ValueError('Service changed while reading runtime data')
+                            snap = json.loads(body)
+                            hw = snap.get('hardware')
+                            if isinstance(hw, dict) and not hw.get('gpus'):
+                                console_hw = self.server.hardware.snapshot()
+                                for key in ('gpus', 'gpu_status', 'gpu_sampled_at_ms'):
+                                    if key in console_hw:
+                                        hw[key] = copy.deepcopy(console_hw[key])
+                            body = snap
                         self.reply(response.status, body)
                 except urllib.error.HTTPError as error:
                     self.reply(error.code, {'error': 'Inference endpoint unavailable'})
@@ -1667,6 +1837,8 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/inspect-model': self.control.inspect_model,
                        '/api/launcher/worker-capabilities': self.control.selected_worker_capabilities,
                        '/api/launcher/model-directories': self.control.update_model_directories,
+                       '/api/launcher/update-check': self.control.set_update_check,
+                       '/api/launcher/update-check/run': self.control.run_update_check,
                        '/api/launcher/start': self.control.start, '/api/launcher/retry-memory': self.control.retry_memory,
                        '/api/launcher/stop': lambda _: self.control.stop()}
             action = actions.get(self.path)
@@ -1871,6 +2043,9 @@ def main():
               '  页面点击“停止服务”：只停止推理，控制台继续保留。\n'
               '  只关闭浏览器：服务继续运行。\n'
               '  另外单独启动的后端服务不受影响。\n', flush=True)
+    update_status = control.update_check_status()
+    if update_status['enabled']:
+        control.start_auto_update_check()
     if args.open_browser:
         threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
     try:

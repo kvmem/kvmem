@@ -1,32 +1,279 @@
 diff --git a/core/kvmem/generated_history.hpp b/core/kvmem/generated_history.hpp
 new file mode 100644
+index 0000000..8105dd3
 --- /dev/null
 +++ b/core/kvmem/generated_history.hpp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,348 @@
 +#pragma once
 +
 +#include <algorithm>
++#include <array>
 +#include <cstdint>
++#include <cstring>
 +#include <list>
 +#include <memory>
 +#include <mutex>
 +#include <string>
++#include <string_view>
 +#include <utility>
 +#include <vector>
 +
 +namespace kvmem {
 +
++// Length-delimited field encoding so arbitrary bytes or separators cannot
++// create a second interpretation of a structured transcript or media key.
++inline void append_history_field(std::string & out, std::string_view value) {
++    out += std::to_string(value.size());
++    out += '#';
++    out.append(value.data(), value.size());
++}
++
++// Header-only FIPS 180-4 SHA-256 for deterministic cross-backend media
++// fingerprints without external crypto library dependencies.
++inline std::string sha256_hex(const void * data, size_t size) {
++    static constexpr uint32_t k[64] = {
++        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
++    };
++    uint32_t h[8] = {
++        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
++    };
++    auto rotr = [](uint32_t x, unsigned n) noexcept -> uint32_t { return (x >> n) | (x << (32u - n)); };
++    auto compress = [&](const uint8_t block[64]) noexcept {
++        uint32_t w[64];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
++                   (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
++        }
++        for (int i = 16; i < 64; ++i) {
++            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++        }
++        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
++        for (int i = 0; i < 64; ++i) {
++            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++            const uint32_t ch = (e & f) ^ ((~e) & g);
++            const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
++            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++            const uint32_t t2 = S0 + maj;
++            hh = g; g = f; f = e; e = d + t1;
++            d = c; c = b; b = a; a = t1 + t2;
++        }
++        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
++        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
++    };
++    const auto * bytes = static_cast<const uint8_t *>(data);
++    size_t offset = 0;
++    while (size - offset >= 64) {
++        compress(bytes + offset);
++        offset += 64;
++    }
++    uint8_t tail[128] = {};
++    const size_t rem = size - offset;
++    if (rem > 0) std::memcpy(tail, bytes + offset, rem);
++    tail[rem] = 0x80u;
++    const size_t pad_blocks = (rem + 1 + 8 > 64) ? 2 : 1;
++    const uint64_t bit_len = uint64_t(size) * 8u;
++    for (int i = 0; i < 8; ++i) {
++        tail[pad_blocks * 64 - 1 - i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu);
++    }
++    compress(tail);
++    if (pad_blocks == 2) compress(tail + 64);
++    static constexpr char hex[] = "0123456789abcdef";
++    std::string out(64, '0');
++    for (int i = 0; i < 8; ++i) {
++        for (int j = 0; j < 8; ++j) {
++            out[i * 8 + j] = hex[(h[i] >> ((7 - j) * 4)) & 0xfu];
++        }
++    }
++    return out;
++}
++
++inline std::string media_fingerprint(std::string_view modality, const void * data, size_t size,
++                                     std::string_view options = {}) {
++    std::string out;
++    out.reserve(modality.size() + options.size() + 96);
++    append_history_field(out, modality);
++    append_history_field(out, std::to_string(size));
++    append_history_field(out, sha256_hex(data, size));
++    append_history_field(out, options);
++    return out;
++}
++
 +// One directory per model/tokenizer instance. The adapter supplies a structured
 +// transcript key and validates the rendering seam. This holds no native KV.
 +class GeneratedHistory {
 +public:
++    struct MediaSpan {
++        size_t byte_begin = 0;
++        size_t byte_end = 0;
++        size_t token_begin = 0;
++        size_t token_end = 0;
++        std::string identity;
++
++        bool operator==(const MediaSpan & other) const noexcept {
++            return byte_begin == other.byte_begin && byte_end == other.byte_end &&
++                   token_begin == other.token_begin && token_end == other.token_end &&
++                   identity == other.identity;
++        }
++        bool operator!=(const MediaSpan & other) const noexcept { return !(*this == other); }
++    };
++
 +    struct Prefix {
 +        std::string text;
 +        std::vector<int32_t> ids;
++        std::vector<MediaSpan> media;
++    };
++
++    struct MediaMatch {
++        bool ok = false;
++        size_t prefix_media_count = 0;
 +    };
 +
 +    explicit GeneratedHistory(size_t max_entries = 32, size_t max_bytes = 32u << 20)
 +        : max_entries_(max_entries), max_bytes_(max_bytes) {}
++
++    static bool valid_prefix_media(const Prefix & prefix) noexcept {
++        size_t prev_byte = 0;
++        size_t prev_tok = 0;
++        for (const auto & span : prefix.media) {
++            if (span.identity.empty()) return false;
++            if (span.byte_begin < prev_byte || span.byte_begin >= span.byte_end ||
++                span.byte_end > prefix.text.size()) return false;
++            if (span.token_begin < prev_tok || span.token_begin >= span.token_end ||
++                span.token_end > prefix.ids.size()) return false;
++            prev_byte = span.byte_end;
++            prev_tok = span.token_end;
++        }
++        return true;
++    }
++
++    // Verify that `seam` never divides an incoming media span and that every
++    // media span before `seam` matches the saved prefix in order, byte bounds
++    // and content/options identity.
++    static MediaMatch match_prefix_media(size_t seam, const std::vector<MediaSpan> & saved,
++                                         const std::vector<MediaSpan> & incoming) noexcept {
++        size_t prev_byte = 0;
++        size_t prefix_count = 0;
++        for (const auto & span : incoming) {
++            if (span.identity.empty() || span.byte_begin < prev_byte || span.byte_begin >= span.byte_end) {
++                return {false, 0};
++            }
++            prev_byte = span.byte_end;
++            if (span.byte_begin < seam && seam < span.byte_end) return {false, 0};
++            if (span.byte_end <= seam) ++prefix_count;
++        }
++        if (prefix_count != saved.size()) return {false, 0};
++        for (size_t i = 0; i < prefix_count; ++i) {
++            const auto & a = saved[i];
++            const auto & b = incoming[i];
++            if (a.byte_begin != b.byte_begin || a.byte_end != b.byte_end || a.identity != b.identity) {
++                return {false, 0};
++            }
++            if (b.token_end > 0 && (a.token_begin != b.token_begin || a.token_end != b.token_end)) {
++                return {false, 0};
++            }
++        }
++        return {true, prefix_count};
++    }
++
++    static bool verify_prefix_bytes(const Prefix & prefix, const std::string & rendered,
++                                    size_t max_tokens) noexcept {
++        return !prefix.ids.empty() && prefix.ids.size() < max_tokens &&
++               prefix.text.size() < rendered.size() &&
++               rendered.compare(0, prefix.text.size(), prefix.text) == 0 &&
++               valid_prefix_media(prefix);
++    }
++
++    // Scan `text` for ordered marker occurrences and pair each with its media
++    // identity. Returns false when marker count differs from `identities`.
++    static bool find_marker_media(const std::string & text, std::string_view marker,
++                                  const std::vector<std::string> & identities,
++                                  std::vector<MediaSpan> & out) {
++        out.clear();
++        if (identities.empty()) return marker.empty() || text.find(marker) == std::string::npos;
++        if (marker.empty()) return false;
++        out.reserve(identities.size());
++        size_t pos = 0;
++        for (const auto & identity : identities) {
++            if (identity.empty()) { out.clear(); return false; }
++            const size_t at = text.find(marker, pos);
++            if (at == std::string::npos) { out.clear(); return false; }
++            out.push_back(MediaSpan{at, at + marker.size(), 0, 0, identity});
++            pos = at + marker.size();
++        }
++        if (text.find(marker, pos) != std::string::npos) { out.clear(); return false; }
++        return true;
++    }
++
++    // Build byte end offsets per token index (`ends.size() == prefix.ids.size() + 1`,
++    // with `ends[0] == 0` and `ends[i + 1]` the byte end after token `i`).
++    // When `media_tokens_spell_text` is true (e.g. expanded placeholder tokens),
++    // media tokens are checked byte-for-byte against `prefix.text`. When false
++    // (e.g. single marker replaced by N media tokens), media spans advance
++    // atomically from `byte_begin` to `byte_end` at `token_end`.
++    template <typename DecodeBytes>
++    static bool map_prefix_token_ends(const Prefix & prefix, DecodeBytes && decode_bytes,
++                                      std::vector<size_t> & ends, bool media_tokens_spell_text,
++                                      bool allow_implicit_leading_bos = false,
++                                      int32_t bos_token = -1) {
++        ends.clear();
++        if (!valid_prefix_media(prefix)) return false;
++        ends.reserve(prefix.ids.size() + 1);
++        ends.push_back(0);
++        size_t offset = 0;
++        size_t media_index = 0;
++        for (size_t i = 0; i < prefix.ids.size(); ++i) {
++            if (media_index < prefix.media.size() && i == prefix.media[media_index].token_begin) {
++                const auto & span = prefix.media[media_index];
++                if (offset != span.byte_begin) { ends.clear(); return false; }
++                if (media_tokens_spell_text) {
++                    for (size_t j = span.token_begin; j < span.token_end; ++j) {
++                        const auto piece = decode_bytes(prefix.ids[j]);
++                        if (piece.empty() || prefix.text.compare(offset, piece.size(), piece) != 0) {
++                            ends.clear(); return false;
++                        }
++                        offset += piece.size();
++                        ends.push_back(offset);
++                    }
++                    if (offset != span.byte_end) { ends.clear(); return false; }
++                } else {
++                    for (size_t j = span.token_begin; j + 1 < span.token_end; ++j) {
++                        ends.push_back(span.byte_begin);
++                    }
++                    offset = span.byte_end;
++                    ends.push_back(offset);
++                }
++                i = span.token_end - 1;
++                ++media_index;
++                continue;
++            }
++            const auto piece = decode_bytes(prefix.ids[i]);
++            if (i == 0 && allow_implicit_leading_bos && bos_token >= 0 && prefix.ids[i] == bos_token &&
++                (piece.empty() || prefix.text.compare(0, piece.size(), piece) != 0)) {
++                ends.push_back(0);
++                continue;
++            }
++            if (piece.empty() || prefix.text.compare(offset, piece.size(), piece) != 0) {
++                ends.clear(); return false;
++            }
++            offset += piece.size();
++            ends.push_back(offset);
++        }
++        if (offset != prefix.text.size() || media_index != prefix.media.size()) {
++            ends.clear(); return false;
++        }
++        return true;
++    }
 +
 +    std::vector<std::shared_ptr<const Prefix>> candidates(const std::string & transcript,
 +            const std::vector<size_t> & assistant_ends) {
@@ -48,7 +295,7 @@ new file mode 100644
 +    }
 +
 +    void publish(std::string key, Prefix prefix) {
-+        if (prefix.text.empty() || prefix.ids.empty()) return;
++        if (prefix.text.empty() || prefix.ids.empty() || !valid_prefix_media(prefix)) return;
 +        record(std::move(key), &prefix);
 +    }
 +
@@ -57,6 +304,12 @@ new file mode 100644
 +    void mark_ambiguous(std::string key) { record(std::move(key), nullptr); }
 +
 +private:
++    static size_t media_charge(const std::vector<MediaSpan> & media) noexcept {
++        size_t bytes = media.capacity() * sizeof(MediaSpan);
++        for (const auto & span : media) bytes += span.identity.capacity();
++        return bytes;
++    }
++
 +    void record(std::string key, Prefix * prefix) {
 +        if (key.empty() || !max_entries_) return;
 +        std::lock_guard<std::mutex> guard(mutex_);
@@ -65,14 +318,16 @@ new file mode 100644
 +            entries_.splice(entries_.begin(), entries_, it);
 +            // A retained tombstone prevents a second lookup from picking one
 +            // of two indistinguishable branches by recency.
-+            if (it->prefix && (!prefix || it->prefix->text != prefix->text || it->prefix->ids != prefix->ids)) {
++            if (it->prefix && (!prefix || it->prefix->text != prefix->text ||
++                               it->prefix->ids != prefix->ids || it->prefix->media != prefix->media)) {
 +                bytes_ -= it->charge - it->key.capacity();
 +                it->charge = it->key.capacity();
 +                it->prefix.reset();
 +            }
 +            return;
 +        }
-+        const size_t charge = key.capacity() + (prefix ? prefix->text.capacity() + prefix->ids.capacity() * sizeof(int32_t) : 0);
++        const size_t charge = key.capacity() +
++            (prefix ? prefix->text.capacity() + prefix->ids.capacity() * sizeof(int32_t) + media_charge(prefix->media) : 0);
 +        if (charge > max_bytes_) return;
 +        auto immutable = prefix ? std::make_shared<const Prefix>(std::move(*prefix)) : nullptr;
 +        entries_.push_front({std::move(key), std::move(immutable), charge});
@@ -98,6 +353,7 @@ new file mode 100644
 +};
 +} // namespace kvmem
 diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index 5b78feb..8cc7929 100644
 --- a/core/server/oai.cpp
 +++ b/core/server/oai.cpp
 @@ -3,6 +3,8 @@
@@ -109,7 +365,7 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
  #include "rad_internal.h"
  #include "mm/processor.h"
  #include "server/nemotron35.h"
-@@ -272,6 +274,7 @@
+@@ -272,6 +274,7 @@ const char* kAcceptedCommon[] = {
  };
  
  const char* kAcceptedChat[] = {
@@ -117,7 +373,7 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
      "messages", "tools", "tool_choice", "response_format", "top_logprobs",
      "parallel_tool_calls", "add_generation_prompt", "max_completion_tokens",
      "chat_template_kwargs", "reasoning_effort", "reasoning", "thinking",
-@@ -1994,11 +1997,55 @@
+@@ -1994,11 +1997,69 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
      return RAD_OK;
  }
  
@@ -144,18 +400,32 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
 +    }
 +    return value.dump();
 +}
-+static std::string history_message(json msg) {
++static std::string history_message(json msg,
++                                   const std::vector<std::string>* media_identities = nullptr,
++                                   size_t* next_media = nullptr) {
 +    if (msg.contains("reasoning") && msg["reasoning"].is_string()) {
 +        if (!msg.contains("reasoning_content")) msg["reasoning_content"] = msg.at("reasoning").get<std::string>();
 +        if (msg.at("reasoning_content") == msg.at("reasoning")) msg.erase("reasoning");
 +    }
 +    auto c = msg.find("content");
-+    if (c != msg.end() && c->is_array() && c->size() == 1) {
-+        const auto& first = (*c)[0];
-+        if (first.is_object() && first.size() == 2 && str_or(first,"type") == "text" &&
-+                first.contains("text") && first.at("text").is_string()) {
-+            const std::string value = first.at("text").get<std::string>();
-+            *c = value;
++    if (c != msg.end() && c->is_array()) {
++        if (media_identities && next_media) {
++            for (auto& part : *c) {
++                if (part.is_object() && str_or(part, "type") == "media_marker") {
++                    if (*next_media < media_identities->size()) {
++                        part["kvmem_media_id"] = (*media_identities)[*next_media];
++                    }
++                    ++(*next_media);
++                }
++            }
++        }
++        if (c->size() == 1) {
++            const auto& first = (*c)[0];
++            if (first.is_object() && first.size() == 2 && str_or(first,"type") == "text" &&
++                    first.contains("text") && first.at("text").is_string()) {
++                const std::string value = first.at("text").get<std::string>();
++                *c = value;
++            }
 +        }
 +    }
 +    if (msg.contains("tool_calls") && (!msg.contains("content") || msg.at("content").is_null()))
@@ -173,62 +443,222 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
  
      out->endpoint = Endpoint::Chat;
      out->id = random_id("chatcmpl-");
-@@ -2357,12 +2404,53 @@
+@@ -2357,19 +2418,203 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      RAD_TRY(compile_grammar(d, out, out->tools_present ? "tools" : "grammar", err));
  
      const std::string& rendered = render.prompt;
 +    std::shared_ptr<const kvmem::GeneratedHistory::Prefix> selected;
++
++    MediaOpts mo;
++    mo.image_mode = out->image_mode;
++    mo.image_base_size = out->image_base_size;
++    mo.image_size = out->image_size;
++    size_t n_images = 0;
++    for (const auto& m : media) n_images += m.first == MediaKind::Image ? 1 : 0;
++    auto opts_for = [&](MediaKind k) {
++        MediaOpts cur = mo;
++        if (k == MediaKind::Image) cur.several_pictures = n_images > 1;
++        return cur;
++    };
++    std::vector<std::string> media_identities;
++    std::vector<kvmem::GeneratedHistory::MediaSpan> incoming_media;
++    if (!media.empty()) {
++        media_identities.reserve(media.size());
++        for (const auto& m : media) {
++            const MediaOpts cur = opts_for(m.first);
++            const char* kind_name = m.first == MediaKind::Image ? "image"
++                                  : m.first == MediaKind::Video ? "video"
++                                  : "audio";
++            const std::string opts_key = "mode=" + std::to_string(cur.image_mode) +
++                ";base=" + std::to_string(cur.image_base_size) +
++                ";size=" + std::to_string(cur.image_size) +
++                ";several=" + std::to_string(cur.several_pictures ? 1 : 0);
++            media_identities.push_back(
++                kvmem::media_fingerprint(kind_name, m.second.data(), m.second.size(), opts_key));
++        }
++    }
++    const bool history_media_ok = media.empty() ||
++        (d.mm != nullptr &&
++         kvmem::GeneratedHistory::find_marker_media(rendered, RAD_MEDIA_MARKER, media_identities, incoming_media));
  
      PromptInput p;
-     if (media.empty()) {
-         /* add_special is false: the template renders the model's special tokens; BOS is placed
-          * below. */
+-    if (media.empty()) {
+-        /* add_special is false: the template renders the model's special tokens; BOS is placed
+-         * below. */
 -        p.tokens = d.tok->encode(rendered, false, /*parse_special=*/true);
+-        p.text = rendered;
+-    } else {
+-        MediaOpts mo;
+-        mo.image_mode = out->image_mode;
+-        mo.image_base_size = out->image_base_size;
+-        mo.image_size = out->image_size;
+-        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err));
++    {
 +        const std::string role = messages.empty() ? "" : str_or(messages.back(), "role");
-+        if (d.generated_history && opt.add_generation_prompt && (role == "user" || role == "tool") &&
-+                !out->legacy_functions && out->model == lim.model_id) {
++        if (d.generated_history && history_media_ok && opt.add_generation_prompt &&
++                (role == "user" || role == "tool") && !out->legacy_functions && out->model == lim.model_id) {
 +            out->generated_history_key = history_json(json::array({out->model, out->cache_owner, out->control_vector})) + "\n";
 +            std::vector<size_t> ends;
++            size_t next_media = 0;
 +            for (const auto& msg : messages) {
-+                out->generated_history_key += history_message(msg);
++                out->generated_history_key += history_message(
++                    msg, media.empty() ? nullptr : &media_identities,
++                    media.empty() ? nullptr : &next_media);
 +                if (!reset_history && str_or(msg,"role") == "assistant") ends.push_back(out->generated_history_key.size());
 +            }
-+            const auto candidates = d.generated_history->candidates(out->generated_history_key, ends);
-+            const auto vi = d.tok->vocab_info();
-+            for (const auto& candidate : candidates) {
-+                const size_t seam = candidate->text.size();
-+                if (seam >= rendered.size() || rendered.compare(0, seam, candidate->text) != 0) continue;
-+                auto suffix = d.tok->encode(rendered.substr(seam), false, true);
++            if (!media.empty() && next_media != media_identities.size()) {
++                out->generated_history_key.clear();
++                incoming_media.clear();
++            } else {
++                out->generated_history_media_ids = media_identities;
++                const auto candidates = d.generated_history->candidates(out->generated_history_key, ends);
++                const auto vi = d.tok->vocab_info();
 +                const int32_t turn_end = vi.eot >= 0 ? vi.eot : vi.eos;
-+                if (suffix.empty() || suffix.front() != turn_end) continue;
-+                size_t at = seam;
-+                for (auto id : suffix) {
-+                    auto piece = d.tok->token_bytes(id);
-+                    if (piece.empty() || rendered.compare(at, piece.size(), piece) != 0) break;
-+                    at += piece.size();
++                std::vector<std::shared_ptr<mm::Item>> prepared(media.size());
++                auto prepare_item = [&](size_t mi) -> std::shared_ptr<mm::Item> {
++                    if (prepared[mi]) return prepared[mi];
++                    std::shared_ptr<mm::Item> item;
++                    std::string pwhy;
++                    if (d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first), &item, &pwhy) < 0 || !item) {
++                        return nullptr;
++                    }
++                    prepared[mi] = item;
++                    return item;
++                };
++                auto verify_segment_tokens = [&](size_t seg_begin, size_t seg_end, const std::vector<int32_t>& ids) -> bool {
++                    size_t at = seg_begin;
++                    for (auto id : ids) {
++                        auto piece = d.tok->token_bytes(id);
++                        if (piece.empty() || rendered.compare(at, piece.size(), piece) != 0) return false;
++                        at += piece.size();
++                    }
++                    return at == seg_end;
++                };
++                for (const auto& candidate : candidates) {
++                    const size_t seam = candidate->text.size();
++                    if (!kvmem::GeneratedHistory::verify_prefix_bytes(
++                            *candidate, rendered,
++                            lim.max_ctx > 0 ? size_t(lim.max_ctx) : std::numeric_limits<size_t>::max())) continue;
++                    const auto match = kvmem::GeneratedHistory::match_prefix_media(seam, candidate->media, incoming_media);
++                    if (!match.ok) continue;
++                    if (media.empty()) {
++                        auto suffix = d.tok->encode(rendered.substr(seam), false, true);
++                        if (suffix.empty() || suffix.front() != turn_end) continue;
++                        if (!verify_segment_tokens(seam, rendered.size(), suffix)) continue;
++                        const size_t bos_extra = (vi.add_bos && vi.bos >= 0 &&
++                                (candidate->ids.empty() || candidate->ids.front() != vi.bos)) ? 1 : 0;
++                        const size_t n = candidate->ids.size() + suffix.size() + bos_extra;
++                        if (lim.max_ctx > 0 && (n >= size_t(lim.max_ctx) ||
++                                (out->max_tokens > 0 && size_t(out->max_tokens) > size_t(lim.max_ctx)-n))) continue;
++                        chat_origin::Probe proof(rendered);
++                        ChatRender probe_render; auto probe_opts = opt; probe_opts.quiet = true;
++                        if (d.chat->apply(messages, tools, probe_opts, &probe_render, &why) < 0 ||
++                                probe_render.prompt != rendered ||
++                                !proof.owns(seam, seam + d.tok->token_bytes(suffix.front()).size())) continue;
++                        selected = candidate;
++                        out->generated_history_tokens = candidate->ids.size();
++                        p.tokens = candidate->ids;
++                        p.tokens.insert(p.tokens.end(), suffix.begin(), suffix.end());
++                        p.text = rendered;
++                        RAD_INFO("KVMEM_GENERATED_HISTORY selected=%zu suffix=%zu", candidate->ids.size(), suffix.size());
++                        break;
++                    } else {
++                        const std::string marker = RAD_MEDIA_MARKER;
++                        const size_t first_marker = rendered.find(marker, seam);
++                        const size_t head_end = first_marker == std::string::npos ? rendered.size() : first_marker;
++                        if (head_end == seam) continue;
++                        auto head_ids = d.tok->encode(rendered.substr(seam, head_end - seam), false, true);
++                        if (head_ids.empty() || head_ids.front() != turn_end) continue;
++                        if (!verify_segment_tokens(seam, head_end, head_ids)) continue;
++                        chat_origin::Probe proof(rendered);
++                        ChatRender probe_render; auto probe_opts = opt; probe_opts.quiet = true;
++                        if (d.chat->apply(messages, tools, probe_opts, &probe_render, &why) < 0 ||
++                                probe_render.prompt != rendered ||
++                                !proof.owns(seam, seam + d.tok->token_bytes(head_ids.front()).size())) continue;
++                        auto pm = std::make_shared<mm::PromptMedia>();
++                        std::vector<int32_t> tokens = candidate->ids;
++                        bool ok = true;
++                        for (size_t i = 0; i < match.prefix_media_count; ++i) {
++                            auto item = prepare_item(i);
++                            const auto& span = candidate->media[i];
++                            if (!item || span.token_end - span.token_begin != item->expand.size() ||
++                                    !std::equal(item->expand.begin(), item->expand.end(),
++                                                candidate->ids.begin() + span.token_begin)) {
++                                ok = false;
++                                break;
++                            }
++                            mm::Placed pl;
++                            pl.item = item;
++                            pl.tok = (int32_t)span.token_begin;
++                            pm->items.push_back(std::move(pl));
++                        }
++                        if (!ok) continue;
++                        tokens.insert(tokens.end(), head_ids.begin(), head_ids.end());
++                        size_t pos = head_end;
++                        size_t mi = match.prefix_media_count;
++                        while (pos < rendered.size()) {
++                            if (mi >= media.size() || rendered.compare(pos, marker.size(), marker) != 0) {
++                                ok = false;
++                                break;
++                            }
++                            auto item = prepare_item(mi);
++                            if (!item) { ok = false; break; }
++                            mm::Placed pl;
++                            pl.item = item;
++                            pl.tok = (int32_t)tokens.size();
++                            tokens.insert(tokens.end(), item->expand.begin(), item->expand.end());
++                            pm->items.push_back(std::move(pl));
++                            ++mi;
++                            pos += marker.size();
++                            const size_t next_at = rendered.find(marker, pos);
++                            const size_t seg_end = next_at == std::string::npos ? rendered.size() : next_at;
++                            if (seg_end > pos) {
++                                auto seg_ids = d.tok->encode(rendered.substr(pos, seg_end - pos), false, true);
++                                if (!verify_segment_tokens(pos, seg_end, seg_ids)) {
++                                    ok = false;
++                                    break;
++                                }
++                                tokens.insert(tokens.end(), seg_ids.begin(), seg_ids.end());
++                            }
++                            pos = seg_end;
++                        }
++                        if (!ok || mi != media.size()) continue;
++                        const size_t bos_extra = (vi.add_bos && vi.bos >= 0 &&
++                                (tokens.empty() || tokens.front() != vi.bos)) ? 1 : 0;
++                        const size_t n = tokens.size() + bos_extra;
++                        if (lim.max_ctx > 0 && (n >= size_t(lim.max_ctx) ||
++                                (out->max_tokens > 0 && size_t(out->max_tokens) > size_t(lim.max_ctx)-n))) continue;
++                        for (auto& m : media) {
++                            m.second.clear();
++                            m.second.shrink_to_fit();
++                        }
++                        pm->layout();
++                        selected = candidate;
++                        out->generated_history_tokens = candidate->ids.size();
++                        p.tokens = std::move(tokens);
++                        p.text = rendered;
++                        p.media = std::move(pm);
++                        RAD_INFO("KVMEM_GENERATED_HISTORY selected=%zu suffix=%zu media=%zu",
++                                 candidate->ids.size(), p.tokens.size() - candidate->ids.size(), p.media->items.size());
++                        break;
++                    }
 +                }
-+                if (at != rendered.size()) continue;
-+                const size_t n = candidate->ids.size() + suffix.size();
-+                if (lim.max_ctx > 0 && (n >= size_t(lim.max_ctx) ||
-+                        (out->max_tokens > 0 && size_t(out->max_tokens) > size_t(lim.max_ctx)-n))) continue;
-+                chat_origin::Probe proof(rendered);
-+                ChatRender probe_render; auto probe_opts = opt; probe_opts.quiet = true;
-+                if (d.chat->apply(messages, tools, probe_opts, &probe_render, &why) < 0 ||
-+                        probe_render.prompt != rendered ||
-+                        !proof.owns(seam, seam + d.tok->token_bytes(suffix.front()).size())) continue;
-+                selected = candidate;
-+                out->generated_history_tokens = candidate->ids.size();
-+                p.tokens = candidate->ids;
-+                p.tokens.insert(p.tokens.end(), suffix.begin(), suffix.end());
-+                RAD_INFO("KVMEM_GENERATED_HISTORY selected=%zu suffix=%zu", candidate->ids.size(), suffix.size());
-+                break;
 +            }
 +        }
-+        if (!selected) p.tokens = d.tok->encode(rendered, false, /*parse_special=*/true);
-         p.text = rendered;
-     } else {
-         MediaOpts mo;
-@@ -2385,8 +2473,39 @@
++    }
++    if (!selected) {
++        if (media.empty()) {
++            /* add_special is false: the template renders the model's special tokens; BOS is placed
++             * below. */
++            p.tokens = d.tok->encode(rendered, false, /*parse_special=*/true);
++            p.text = rendered;
++        } else {
++            RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err));
++        }
+     }
+     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
+      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
+@@ -2385,8 +2630,40 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
              }
          }
      }
@@ -236,44 +666,43 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
 +    // A boundary inside a saved token cannot define an admissible span.
 +    std::vector<size_t> saved_ends;
 +    if (selected) {
-+        size_t offset = 0;
 +        const auto vi = d.tok->vocab_info();
-+        for (auto id : selected->ids) {
-+            const auto piece = d.tok->token_bytes(id);
-+            if (saved_ends.empty() && vi.add_bos && vi.bos == id &&
-+                    selected->text.compare(0, piece.size(), piece) != 0) {
-+                saved_ends.push_back(0);
-+                continue;
-+            }
-+            if (piece.empty() || selected->text.compare(offset, piece.size(), piece) != 0) {
-+                saved_ends.clear(); break;
-+            }
-+            offset += piece.size(); saved_ends.push_back(offset);
-+        }
-+        if (offset != selected->text.size()) saved_ends.clear();
++        kvmem::GeneratedHistory::map_prefix_token_ends(
++            *selected,
++            [&](int32_t id) { return d.tok->token_bytes(id); },
++            saved_ends,
++            /*media_tokens_spell_text=*/false,
++            vi.add_bos, vi.bos);
 +    }
      const auto encode_prefix = [&](const std::string& text) {
          const auto encode = [&](const std::string& part) { return d.tok->encode(part, false, true); };
 +        if (selected && rendered.compare(0, text.size(), text) == 0) {
 +            if (text.size() >= selected->text.size()) {
 +                auto ids = selected->ids;
-+                const auto suffix = encode(text.substr(selected->text.size()));
++                const std::string tail = text.substr(selected->text.size());
++                const auto suffix = !p.media ? encode(tail)
++                    : (p.media->items.size() < selected->media.size() ? std::vector<int32_t>{}
++                       : encode_media_prefix(tail, RAD_MEDIA_MARKER,
++                           p.media->items.size() - selected->media.size(), encode,
++                           [&](size_t i) -> const std::vector<int32_t>& {
++                               return p.media->items[selected->media.size() + i].item->expand;
++                           }));
++                if (!tail.empty() && suffix.empty()) return std::vector<int32_t>{};
 +                ids.insert(ids.end(), suffix.begin(), suffix.end());
 +                return ids;
 +            }
++            if (text.empty() || saved_ends.empty()) return std::vector<int32_t>{};
 +            const auto end = std::lower_bound(saved_ends.begin(), saved_ends.end(), text.size());
 +            if (end == saved_ends.end() || *end != text.size()) return std::vector<int32_t>{};
-+            return std::vector<int32_t>(selected->ids.begin(), selected->ids.begin() + (end-saved_ends.begin())+1);
++            return std::vector<int32_t>(selected->ids.begin(), selected->ids.begin() + (end - saved_ends.begin()));
 +        }
          if (!p.media) return encode(text);
          return encode_media_prefix(text, RAD_MEDIA_MARKER, p.media->items.size(), encode,
              [&](size_t i) -> const std::vector<int32_t>& { return p.media->items[i].item->expand; });
-@@ -3056,6 +3175,41 @@
-         a.push_back(std::move(c));
-     }
+@@ -3058,6 +3335,58 @@ static json tool_calls_json(const std::vector<ToolCall>& tcs) {
      return a;
-+}
-+
+ }
+ 
 +void publish_generated_history(const OaiDeps& d, const OaiRequest& r, const ParsedMessage& msg,
 +                               const std::string& raw, const std::vector<int32_t>& gen, Finish finish) {
 +    if (!d.generated_history || r.generated_history_key.empty() || r.prompts.size() != 1 ||
@@ -304,13 +733,32 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
 +    }
 +    if (end == gen.begin()) return;
 +    const auto& prompt = r.prompts.front();
-+    kvmem::GeneratedHistory::Prefix prefix{prompt.text + raw, prompt.tokens};
++    kvmem::GeneratedHistory::Prefix prefix{prompt.text + raw, prompt.tokens, {}};
++    if (!r.generated_history_media_ids.empty()) {
++        if (!prompt.media ||
++                !kvmem::GeneratedHistory::find_marker_media(
++                    prompt.text, RAD_MEDIA_MARKER, r.generated_history_media_ids, prefix.media) ||
++                prompt.media->items.size() != prefix.media.size()) {
++            d.generated_history->mark_ambiguous(std::move(key)); return;
++        }
++        for (size_t i = 0; i < prefix.media.size(); ++i) {
++            if (prompt.media->items[i].tok < 0 || !prompt.media->items[i].item) {
++                d.generated_history->mark_ambiguous(std::move(key)); return;
++            }
++            prefix.media[i].token_begin = size_t(prompt.media->items[i].tok);
++            prefix.media[i].token_end = prefix.media[i].token_begin + prompt.media->items[i].item->expand.size();
++        }
++    } else if (prompt.media && !prompt.media->items.empty()) {
++        d.generated_history->mark_ambiguous(std::move(key)); return;
++    }
 +    prefix.ids.insert(prefix.ids.end(), gen.begin(), end);
 +    d.generated_history->publish(std::move(key), std::move(prefix));
- }
- 
++}
++
  static json usage_json(const UsageOut& u) {
-@@ -3118,7 +3272,11 @@
+     json d;
+     d["cached_tokens"] = u.cached;
+@@ -3118,7 +3447,11 @@ static std::string completion_object(const OaiRequest& r, const char* object, js
      if (!r.system_fingerprint.empty()) o["system_fingerprint"] = r.system_fingerprint;
      o["choices"] = std::move(choices);
      o["usage"] = usage_json(u);
@@ -324,6 +772,7 @@ diff --git a/core/server/oai.cpp b/core/server/oai.cpp
  }
  
 diff --git a/core/server/oai.h b/core/server/oai.h
+index 1fad92a..ea9b6d1 100644
 --- a/core/server/oai.h
 +++ b/core/server/oai.h
 @@ -20,6 +20,8 @@
@@ -335,30 +784,32 @@ diff --git a/core/server/oai.h b/core/server/oai.h
  namespace rad {
  namespace server {
  
-@@ -94,6 +96,8 @@
+@@ -94,6 +96,9 @@ struct OaiRequest {
       * /sessions. */
      std::string session_label;
      std::string cache_owner;
 +    std::string generated_history_key;
++    std::vector<std::string> generated_history_media_ids;
 +    size_t generated_history_tokens = 0;
      /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
      std::string system_fingerprint;
  
-@@ -289,7 +293,12 @@
+@@ -289,8 +294,13 @@ struct OaiDeps {
      IGrammarCompiler* grammar = nullptr;
      IMultimodal*      mm = nullptr;
      IEmbedder*        embed = nullptr;
--};
 +    std::shared_ptr<kvmem::GeneratedHistory> generated_history;
-+};
-+
+ };
+ 
 +void publish_generated_history(const OaiDeps&, const OaiRequest&, const ParsedMessage&,
 +                               const std::string& raw, const std::vector<int32_t>& generated,
 +                               Finish finish);
- 
++
  /* The request-key policy (oai.cpp, key vetting) as lists, so a test can cover every key. */
  struct KeyPolicy {
+     std::vector<std::string> common, chat, completion, embedding;   /* accepted per endpoint */
 diff --git a/core/server/server.cpp b/core/server/server.cpp
+index f50fb5f..a8452db 100644
 --- a/core/server/server.cpp
 +++ b/core/server/server.cpp
 @@ -1,8 +1,10 @@
@@ -372,7 +823,7 @@ diff --git a/core/server/server.cpp b/core/server/server.cpp
  #include "clef.h"
  #include "laya.h"
  #include "mica.h"
-@@ -54,6 +56,7 @@
+@@ -54,6 +56,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
      lim_.reasoning_effort_map = opt_.reasoning_effort_map;
      lim_.reasoning_format = opt_.reasoning_format;
  
@@ -380,7 +831,7 @@ diff --git a/core/server/server.cpp b/core/server/server.cpp
      odeps_.tok = deps_.tok;
      odeps_.chat = deps_.chat;
      odeps_.grammar = deps_.grammar;
-@@ -576,6 +579,15 @@
+@@ -576,6 +579,15 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
  
              Request rq;
              rq.prompt = r.prompts[p].tokens;
@@ -396,7 +847,7 @@ diff --git a/core/server/server.cpp b/core/server/server.cpp
              rq.query_begin = r.prompts[p].query_begin;
              rq.history_end = r.prompts[p].history_end;
              rq.history_reuse_end = r.prompts[p].history_end;
-@@ -781,7 +793,7 @@
+@@ -781,7 +793,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
              progress = true;
              for (size_t i = 0; i < n; ++i) {
                  g.think.push(r.sp.reasoning, buf[i].token);
@@ -405,7 +856,7 @@ diff --git a/core/server/server.cpp b/core/server/server.cpp
                      g.tokens.push_back(buf[i].token);
                  std::string piece = g.detok->push(buf[i].token);
                  if (!piece.empty()) g.text += piece;
-@@ -1096,6 +1108,8 @@
+@@ -1096,6 +1108,8 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r)
          }
      }
  
@@ -414,7 +865,7 @@ diff --git a/core/server/server.cpp b/core/server/server.cpp
      record(r, gens, overall);
      retire(gens);
      release(r.n_choices());
-@@ -1451,6 +1465,11 @@
+@@ -1451,6 +1465,11 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                          out += g.delta->error_chunk(e, gt, u);
                      } else {
                          out += g.delta->final_chunk(g.finish, gt, u);
@@ -428,6 +879,7 @@ diff --git a/core/server/server.cpp b/core/server/server.cpp
                  } else if (st->r.shape == ApiShape::LlamaNative) {
 diff --git a/vendor/llama/common/chat-origin.h b/vendor/llama/common/chat-origin.h
 new file mode 100644
+index 0000000..3b89a00
 --- /dev/null
 +++ b/vendor/llama/common/chat-origin.h
 @@ -0,0 +1,32 @@
@@ -464,6 +916,7 @@ new file mode 100644
 +};
 +}
 diff --git a/vendor/llama/common/chat.cpp b/vendor/llama/common/chat.cpp
+index 894dd68..cefc05f 100644
 --- a/vendor/llama/common/chat.cpp
 +++ b/vendor/llama/common/chat.cpp
 @@ -1,4 +1,5 @@
@@ -472,11 +925,10 @@ diff --git a/vendor/llama/common/chat.cpp b/vendor/llama/common/chat.cpp
  
  #include "chat-auto-parser-helpers.h"
  #include "chat-auto-parser.h"
-@@ -925,6 +926,24 @@
-     }
+@@ -926,6 +927,24 @@ static std::string common_chat_template_direct_apply_impl(
      if (inputs.add_eos && string_ends_with(result, tmpl.eos_token())) {
          result = result.substr(0, result.size() - tmpl.eos_token().size());
-+    }
+     }
 +
 +    if (auto * probe = chat_origin::Probe::current; probe && inputs.mark_input && result == probe->expected) {
 +        const auto parts = jinja::runtime::gather_string_parts(results);
@@ -494,6 +946,7 @@ diff --git a/vendor/llama/common/chat.cpp b/vendor/llama/common/chat.cpp
 +            }
 +        }
 +        probe->observe(std::move(literals));
-     }
++    }
      return result;
  }
+ 

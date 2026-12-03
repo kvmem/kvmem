@@ -115,6 +115,65 @@ class BackendLaunch(unittest.TestCase):
                 self.assertEqual(worker_args[worker_args.index('--prompt-batch') + 1], '4096')
                 self.assertIn('--kvmem-budget', worker_args)
 
+    def test_inkling_q8_requires_the_worker_contract_when_gguf_is_inkling(self):
+        import struct
+        uuid = 'GPU-12345678'
+        devices = '0, ' + uuid + '\n'
+        model = Path(self.directory.name) / 'model.gguf'
+        key = b'general.architecture'
+        val = b'inkling2_loop'
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+               + struct.pack('<Q', len(key)) + key
+               + struct.pack('<IQ', 8, len(val)) + val)
+        model.write_bytes(raw)
+        args = ['--gpu', uuid, '--kv-type', 'q8_0']
+        for supported in (False, True):
+            formats = ['f16', 'q8_0'] if supported else ['f16']
+            capabilities = {'model_kv_formats': {'inkling2_loop': formats}}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=capabilities):
+                if not supported:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(args, dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(args, dry=False, devices=devices)
+                self.assertEqual(cfg['args'][cfg['args'].index('--kv') + 1], 'q8_0')
+
+    def test_hip_gpu_vision_auto_selects_hip_reader_with_cpu_fallback(self):
+        root = Path(self.directory.name)
+        cpu_reader = root / 'strata-vision.exe'
+        hip_reader = root / 'strata-vision-hip.exe'
+        mmproj = root / 'mmproj.gguf'
+        for path in (cpu_reader, hip_reader, mmproj):
+            path.write_bytes(b'fixture')
+        cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(cpu_reader),
+                           '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg['vision']['exe'], str(hip_reader.resolve()))
+        self.assertEqual(cfg['vision']['cpu_exe'], str(cpu_reader.resolve()))
+        self.assertTrue(cfg['vision']['gpu'])
+        self.assertEqual(cfg['vision']['cuda_device'], 0)
+        cfg_cpu = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(cpu_reader),
+                               '--mmproj', str(mmproj), '--vision-device', 'cpu'])
+        self.assertEqual(cfg_cpu['vision']['exe'], str(cpu_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_cpu['vision'])
+        self.assertFalse(cfg_cpu['vision']['gpu'])
+        # Passing strata-vision-hip.exe directly preserves cpu_exe on GPU and switches to strata-vision.exe on CPU.
+        cfg_hip_explicit = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                        '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg_hip_explicit['vision']['exe'], str(hip_reader.resolve()))
+        self.assertEqual(cfg_hip_explicit['vision']['cpu_exe'], str(cpu_reader.resolve()))
+        cfg_hip_to_cpu = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                      '--mmproj', str(mmproj), '--vision-device', 'cpu'])
+        self.assertEqual(cfg_hip_to_cpu['vision']['exe'], str(cpu_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_hip_to_cpu['vision'])
+        self.assertFalse(cfg_hip_to_cpu['vision']['gpu'])
+        # HIP-only layout (no sibling strata-vision.exe) works without cpu_exe.
+        cpu_reader.unlink()
+        cfg_hip_only = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                    '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg_hip_only['vision']['exe'], str(hip_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_hip_only['vision'])
+        self.assertTrue(cfg_hip_only['vision']['gpu'])
+
 
 if __name__ == "__main__":
     unittest.main()

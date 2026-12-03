@@ -61,11 +61,26 @@ def worker_digest(path):
 def probe_worker(worker, backend, environment=None):
     path = Path(worker).resolve()
     identity = _identity(path)
+    env = {**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
+           'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'}
+    if backend == 'polystrata':
+        rocm_bins = []
+        for candidate in (
+            path.parent / 'rocm' / 'bin',
+            *(Path(env[key]) / 'bin' for key in ('ROCM_PATH', 'HIP_PATH') if env.get(key)),
+        ):
+            if candidate.is_dir():
+                text = str(candidate)
+                if text not in rocm_bins:
+                    rocm_bins.append(text)
+        if rocm_bins:
+            current_path = env.get('PATH', '')
+            env['PATH'] = os.pathsep.join(rocm_bins) + (os.pathsep + current_path if current_path else '')
+    probe = dict(capture_output=True, encoding='utf-8', errors='replace', timeout=10, cwd=path.parent,
+                 env=env,
+                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
-        run = subprocess.run([str(path), '--kvmem-capabilities'], capture_output=True,
-            encoding='utf-8', errors='replace', timeout=10, cwd=path.parent,
-            env={**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1', 'HIP_VISIBLE_DEVICES':'-1', 'ROCR_VISIBLE_DEVICES':'-1'},
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        run = subprocess.run([str(path), '--kvmem-capabilities'], **probe)
         value = json.loads(run.stdout)
         if (run.returncode or not isinstance(value, dict) or value.get('schema_version') != 1
                 or value.get('backend') != backend or value.get('query_scoring_revision', 0) < 2):
@@ -81,6 +96,20 @@ def probe_worker(worker, backend, environment=None):
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise ValueError('Worker does not support this launch contract; update the complete package. '
                          + str(path) + ': ' + str(error)) from error
+    if backend == 'ninfer':
+        if _identity(path) != identity:
+            raise ValueError('Worker changed during capability probing; retry after the update completes')
+        # With no artifact argument, accepted options reach the missing-model
+        # check without loading a model or initializing a GPU.
+        for feature, args in (
+            ('explicit_thinking_switches', ('--thinking', '--no-preserve-thinking')),
+            ('host_embedding', ('--embedding-residency', 'host')),
+        ):
+            try:
+                switches = subprocess.run([str(path), *args], **probe)
+                value[feature] = bool(switches.returncode and 'artifact path is required' in switches.stderr)
+            except (OSError, subprocess.TimeoutExpired):
+                value[feature] = False
     digest = worker_digest(path)
     if _identity(path) != identity:
         raise ValueError('Worker changed during capability probing; retry after the update completes')
@@ -94,7 +123,34 @@ def supports_inkling_fp8(capabilities):
     return isinstance(formats, list) and 'fp8' in formats
 
 
+def supports_inkling_q8(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('inkling2_loop') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'q8_0' in formats
+
+
+def supports_vision_overlay(capabilities):
+    # The KVMem Vision overlay patch advertises this mode in the layerwise
+    # profile and enables it on the legacy path as well.
+    strategies = capabilities.get('recall_strategies')
+    profile = strategies.get('layerwise') if isinstance(strategies, dict) else None
+    residency = profile.get('vision_residency') if isinstance(profile, dict) else None
+    return isinstance(residency, list) and 'overlay' in residency
+
+
 def require_launch_features(capabilities, parameters):
+    if (parameters.get('Backend') == 'ninfer' and parameters.get('Vision')
+            and parameters.get('VisionResidency') == 'overlay' and not supports_vision_overlay(capabilities)):
+        raise ValueError('所选 NInfer 不支持 GPU Vision Overlay，请更新后端。 / '
+                         'This worker does not support NInfer GPU Vision overlay; update the backend.')
+    if (parameters.get('Backend') == 'ninfer' and parameters.get('EmbeddingPlacement') == 'ram'
+            and capabilities.get('host_embedding') is not True):
+        raise ValueError('所选 NInfer 不支持将文本嵌入表放在 RAM，请更新后端。 / '
+                         'This worker does not support NInfer host embeddings; update the backend.')
+    if (parameters.get('Backend') == 'ninfer' and capabilities.get('explicit_thinking_switches') is False
+            and (parameters.get('ThinkingMode') == 'on' or parameters.get('PreserveThinking') is False)):
+        raise ValueError('当前 NInfer 无法在启动时显式开启思考或关闭历史思考保留，请更新后端。 / '
+                         'Update the NInfer worker to explicitly enable thinking or disable reasoning history.')
     if (parameters.get('Backend') == 'llamacpp' and '--mcp-servers-config' in parameters.get('WorkerArgs', [])
             and capabilities.get('mcp_stdio') is not True):
         raise ValueError('Update the llama.cpp worker to a version with native stdio MCP support')
@@ -102,6 +158,10 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
+    if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'
+            and parameters.get('ModelArchitecture') in ('inkling2_loop', 'inkling2')
+            and not supports_inkling_q8(capabilities)):
+        raise ValueError('This worker does not support Inkling Q8_0 KV with KVMem')
     require_recall_features(capabilities, parameters)
     if (parameters.get('Backend') == 'ninfer' and parameters.get('RecallStrategy', 'legacy') == 'legacy'
             and any(parameters.get(key, 0) == 0 for key in ('QueryMaxTokens', 'QueryReplayMaxTokens'))):

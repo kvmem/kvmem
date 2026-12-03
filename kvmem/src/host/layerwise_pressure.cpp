@@ -239,7 +239,7 @@ namespace {
 std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& catalog,
     const SessionIdentity& session_,const std::vector<uint32_t>& layers_,
     const LayerwisePrefillOptions& options_,const LayerwisePrefillSnapshot& state_,
-    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,bool lift) {
+    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks,bool lift) {
     if (catalog.descriptor().layout.block_tokens!=options_.block_tokens ||
         catalog.layers().size()!=layers_.size() || !budget || budget%options_.block_tokens ||
         budget>options_.select_tokens || budget/options_.block_tokens>UINT32_MAX ||
@@ -261,6 +261,18 @@ std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& 
         for (size_t i=0;i<std::min<size_t>(sinks,memory.blocks.size());++i) fixed.insert(memory.blocks[i].block.id);
         for (auto id:fixed) if (!resident.count(id))
             fail(MemoryErrorCode::Stale,"mandatory/sink Pressure block is outside this layer's resident lineage");
+        const size_t budget_blocks=budget/options_.block_tokens;
+        if (fixed.size()>budget_blocks)
+            fail(MemoryErrorCode::BudgetExceeded,"mandatory Pressure blocks exceed Active budget");
+        if (tail_blocks) {
+            size_t protected_tail=0;
+            for (size_t i=memory.blocks.size();i>0 && protected_tail<tail_blocks && fixed.size()<budget_blocks;--i) {
+                const auto id=memory.blocks[i-1].block.id;
+                if (!resident.count(id)) continue;
+                fixed.insert(id);
+                ++protected_tail;
+            }
+        }
         LayerwisePressureChoice choice; choice.model_layer=layers_[l];
         choice.accepted_score_end=history.end; choice.samples=history.samples; choice.chunks=history.chunks;
         std::vector<uint32_t> candidates,required;
@@ -314,8 +326,8 @@ void valid_stamp(const MemoryStamp& stamp,const SessionIdentity& session) {
 }
 
 std::vector<LayerwisePressureChoice> LayerwisePrefillPressure::select(const LayerwiseMemoryCatalog& catalog,
-    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks) const {
-    return select_seeds(catalog,session_,layers_,options_,state_,mandatory,budget,sinks,
+    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks) const {
+    return select_seeds(catalog,session_,layers_,options_,state_,mandatory,budget,sinks,tail_blocks,
         options_.scorer==LayerwisePrefillScorer::Lift);
 }
 
@@ -337,7 +349,8 @@ LayerwiseOutputPressure::LayerwiseOutputPressure(SessionIdentity session,std::ve
     LayerwisePrefillPressure(session_,layers_,prefill_options_);
     if (!options.interval || options.interval>4096 ||
         !std::isfinite(options.decay) || options.decay<0 || options.decay>1 || options.commit_max_bytes<4096 ||
-        (options.scope!=LayerwiseOutputScope::ToolCall && options.scope!=LayerwiseOutputScope::NonThinking))
+        (options.scope!=LayerwiseOutputScope::ToolCall && options.scope!=LayerwiseOutputScope::NonThinking &&
+         options.scope!=LayerwiseOutputScope::All))
         fail(MemoryErrorCode::Unsupported,"output Pressure requires exact model scope markers/policy");
     state_.session=session_;
     for (auto layer:layers_) state_.layers.push_back({layer,{},{},0,0});
@@ -397,7 +410,8 @@ uint64_t LayerwiseOutputPressure::prepare(uint64_t request,uint64_t begin,const 
         else if (token==markers_[3]) parser.thinking=false;
         else if (token==markers_[1]) parser.action=false;
         else if (token==markers_[0] && !parser.thinking) parser.action=true;
-        else if (!parser.thinking && (options_.scope==LayerwiseOutputScope::NonThinking || parser.action) &&
+        else if ((options_.scope==LayerwiseOutputScope::All ||
+                  (!parser.thinking && (options_.scope==LayerwiseOutputScope::NonThinking || parser.action))) &&
                  parser.tokens++%options_.interval==0)
             mask|=uint64_t(1)<<row;
         candidates.push_back(parser);
@@ -421,7 +435,9 @@ uint64_t LayerwiseOutputPressure::prepare_scope(uint64_t request,uint64_t begin,
            (input.body && (input.thinking!=parser.thinking || input.tool_call!=parser.action)))
             fail(MemoryErrorCode::InvalidPlan,"native scope body changed state without a control row");
         parser.thinking=input.thinking;parser.action=input.tool_call;
-        if(input.body && !parser.thinking && (options_.scope==LayerwiseOutputScope::NonThinking || parser.action) &&
+        if(input.body &&
+           (options_.scope==LayerwiseOutputScope::All ||
+            (!parser.thinking && (options_.scope==LayerwiseOutputScope::NonThinking || parser.action))) &&
            parser.tokens++%options_.interval==0)
             mask|=uint64_t(1)<<row;
         candidates.push_back(parser);
@@ -539,7 +555,8 @@ void LayerwiseOutputPressure::restore(LayerwiseOutputSnapshot next,uint64_t posi
     state_=std::move(next); candidate_.clear(); mask_=0; accepted_=0; prepared_=false;
 }
 std::vector<LayerwisePressureChoice> LayerwiseOutputPressure::select(const LayerwiseMemoryCatalog& catalog,
-    const LayerwisePrefillPressure& prefill,const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks) const {
+    const LayerwisePrefillPressure& prefill,const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,
+    uint32_t tail_blocks) const {
     const auto& fallback=prefill.snapshot();
     const auto& config=prefill.options();
     if (!(fallback.session==session_) || fallback.layers.size()!=layers_.size())
@@ -568,7 +585,7 @@ std::vector<LayerwisePressureChoice> LayerwiseOutputPressure::select(const Layer
     }
     // Output scores and their prefill fallback keep the ordinary ratio; only
     // an ordinary prefill Pressure call uses the optional lift ranking.
-    auto choices=select_seeds(catalog,session_,layers_,prefill_options_,seed,mandatory,budget,sinks,false);
+    auto choices=select_seeds(catalog,session_,layers_,prefill_options_,seed,mandatory,budget,sinks,tail_blocks,false);
     for (size_t i=0;i<choices.size();++i) {
         choices[i].source=output[i]?LayerwisePressureSource::Output:LayerwisePressureSource::Prefill;
         choices[i].output_samples=state_.layers[i].samples; choices[i].output_rounds=state_.layers[i].rounds;

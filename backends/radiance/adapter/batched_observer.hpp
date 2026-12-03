@@ -258,6 +258,8 @@ public:
                 {"vram_reserve_mib",cfg.gpu_headroom_mib},{"draft_policy",rad::draft_window_name(cfg.draft_window)},
                 {"sink_tokens",slots_.front().observer->keep_.sink_blocks*options_.block_tokens},
                 {"recent_tokens",slots_.front().observer->keep_.recent_blocks*options_.block_tokens},
+                {"sink_source",keep_source_name(slots_.front().observer->keep_.sink_source)},
+                {"recent_source",keep_source_name(slots_.front().observer->keep_.recent_source)},
                 {"query_scorer",options_.scorer==QueryScorer::PageSoftmax ? "page-softmax" : "meanq-cosine"},
                 {"graph_alpha",options_.graph_alpha},{"query_max_tokens",options_.query_tokens},
                 {"query_replay_max_tokens",options_.query_replay_tokens},{"rolling_generation",options_.rolling_generation},

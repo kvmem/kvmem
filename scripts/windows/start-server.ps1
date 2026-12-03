@@ -11,8 +11,8 @@ param(
     [string]$ApiKey,
     [string]$ApiKeyFile = $env:LLAMA_ARG_API_KEY_FILE,
     [ValidateRange(1, 2147483647)][int]$BlockTokens = 128,
-    [ValidateRange(0, 2147483647)][int]$SinkTokens = 12288,
-    [ValidateRange(0, 2147483647)][int]$RecentTokens = 1024,
+    [ValidateRange(0, 2147483647)][int]$SinkTokens = 0,
+    [ValidateRange(0, 2147483647)][int]$RecentTokens = 0,
     [string]$ReasoningEffort,
     [ValidateSet('f16', 'f32', 'q8_0', 'q5_0', 'q4_0')][string]$CacheTypeK,
     [ValidateSet('f16', 'f32', 'q8_0', 'q5_0', 'q4_0')][string]$CacheTypeV,
@@ -25,6 +25,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseMetadataMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseCheckpointTarget,
+    [switch]$LayerwiseSampleThinking,
     [ValidateRange(1, 2147483647)][int]$LayerwiseActivationMetadataMiB,
     [ValidateSet('page-softmax', 'meanq-cosine')][string]$QueryScorer = 'page-softmax',
     [ValidateRange(0.0, 1.0)][double]$GraphAlpha,
@@ -47,6 +48,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'native-process.ps1')
 . (Join-Path $PSScriptRoot 'query-scoring.ps1')
+. (Join-Path $PSScriptRoot 'token-settings.ps1')
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 if (!$BuildDir) {
     if (Test-Path -LiteralPath (Join-Path $root 'bin/llama-kvmem-server.exe')) { $BuildDir = $root }
@@ -79,15 +81,18 @@ if ([string]::IsNullOrWhiteSpace($ListenHost)) { $ListenHost = '127.0.0.1' }
 if (!$VisionDevice) { $VisionDevice = 'cpu' }
 $visionFlag = '--mmproj-offload'
 if ($VisionDevice -eq 'cpu') { $visionFlag = '--no-mmproj-offload' }
+$reqSink = if ($PSBoundParameters.ContainsKey('SinkTokens')) { $SinkTokens } else { $null }
+$reqRecent = if ($PSBoundParameters.ContainsKey('RecentTokens')) { $RecentTokens } else { $null }
+$keepBands = Resolve-KVMemKeepBands $budget $BlockTokens $reqSink $reqRecent
 $serverArgs = @('-m', $Model, '--host', $ListenHost, '--port', "$Port",
     '-c', '262144', '-n', "$reserve", '--kvmem-budget', "$budget", '--kvmem-gen-reserve', "$reserve",
     '--kv-dtype', $kv, '--spec-type', 'draft-mtp', '--spec-draft-n-max', "$Mtp",
     '--kvmem-block-tokens', "$BlockTokens", '--kvmem-query-policy', 'user',
-    '--kvmem-sink-tokens', "$SinkTokens", '--kvmem-recent-tokens', "$RecentTokens",
     '--enable-thinking', '--reasoning-budget', "$ReasoningBudget")
+if ($keepBands.sink_source -eq 'explicit') { $serverArgs += @('--kvmem-sink-tokens', "$($keepBands.sink_tokens)") }
+if ($keepBands.recent_source -eq 'explicit') { $serverArgs += @('--kvmem-recent-tokens', "$($keepBands.recent_tokens)") }
 if(!$NoVision){$serverArgs=@($serverArgs[0],$serverArgs[1],'--mmproj',$Mmproj,$visionFlag,'--image-max-tokens','512')+@($serverArgs | Select-Object -Skip 2)}
 $serverArgs += @(Get-KVMemQueryScoringArgs $PSBoundParameters)
-$serverArgs = @(Remove-KVMemImplicitRecallBands $serverArgs $PSBoundParameters)
 if ($CacheTypeK) { $serverArgs += @('--cache-type-k', $CacheTypeK) }
 if ($CacheTypeV) { $serverArgs += @('--cache-type-v', $CacheTypeV) }
 if ($ApiKey) { $serverArgs += @('--api-key', $ApiKey) }
@@ -115,8 +120,10 @@ if ($NoUi) { $serverArgs += '--no-ui' }
 $effective=@{};foreach($key in $PSBoundParameters.Keys){if($key -notin @('ApiKey','ApiKeyFile')){$effective[$key]=$PSBoundParameters[$key]}}
 $effective.Backend='llamacpp';$effective.Worker=$binary;$effective.Model=$Model;$effective.Gpu=$Gpu
 $effective.Budget=$budget;$effective.Reserve=$reserve;$effective.BlockTokens=$BlockTokens;$effective.Concurrency=1
+$effective.SinkTokens=[int]$keepBands.sink_tokens;$effective.RecentTokens=[int]$keepBands.recent_tokens
 $effective.KvType=$kv;$effective.SpeculativeMode='mtp';$effective.DraftTokens=$Mtp;$effective.DraftPolicy='fixed'
 $effective.Vision=!$NoVision;$effective.VisionResidency=if($VisionDevice -eq 'cpu'){'cpu'}else{'resident'}
+if ($PSBoundParameters.ContainsKey('LayerwiseSampleThinking')) { $effective.LayerwiseSampleThinking = [bool]$LayerwiseSampleThinking }
 if($CacheTypeK){$effective.KvTypeK=$CacheTypeK};if($CacheTypeV){$effective.KvTypeV=$CacheTypeV}
 if ($DryRun) {
     @{ argv = @($binary) + $serverArgs; effective_parameters=$effective; environment = @{ CUDA_VISIBLE_DEVICES = $Gpu; CUDA_DEVICE_ORDER = 'PCI_BUS_ID' } } |
@@ -124,6 +131,28 @@ if ($DryRun) {
     return
 }
 Invoke-KVMemRecallWorkerCheck $binary $effective $root
+if ($keepBands.sink_source -eq 'auto' -or $keepBands.recent_source -eq 'auto') {
+    $probeInfo = New-KVMemProcessInfo $binary @('--kvmem-capabilities')
+    $probeInfo.RedirectStandardOutput = $true; $probeInfo.RedirectStandardError = $true
+    $probeInfo.EnvironmentVariables['CUDA_VISIBLE_DEVICES'] = '-1'
+    $capProc = [Diagnostics.Process]::new(); $capProc.StartInfo = $probeInfo
+    try {
+        $null = $capProc.Start()
+        $outTask = $capProc.StandardOutput.ReadToEndAsync(); $errTask = $capProc.StandardError.ReadToEndAsync()
+        $supportsUnifiedKeep = $false
+        if ($capProc.WaitForExit(10000) -and $capProc.ExitCode -eq 0) {
+            try {
+                $contract = $outTask.Result | ConvertFrom-Json
+                $keepRev = if ($contract) { $contract.PSObject.Properties['keep_allocation_revision'] } else { $null }
+                $supportsUnifiedKeep = $keepRev -and ($keepRev.Value -is [int] -or $keepRev.Value -is [long]) -and $keepRev.Value -ge 1
+            } catch {}
+        } elseif (!$capProc.HasExited) { $capProc.Kill(); $capProc.WaitForExit() }
+        if (!$supportsUnifiedKeep) {
+            if ($keepBands.sink_source -eq 'auto') { $serverArgs += @('--kvmem-sink-tokens', "$($keepBands.sink_tokens)") }
+            if ($keepBands.recent_source -eq 'auto') { $serverArgs += @('--kvmem-recent-tokens', "$($keepBands.recent_tokens)") }
+        }
+    } finally { $capProc.Dispose() }
+}
 # Check for an existing listener without terminating any process. The server
 # still owns the final bind, so a race results in a normal startup failure.
 $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)

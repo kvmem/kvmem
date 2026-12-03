@@ -156,9 +156,11 @@ int StatisticsObserver::configure(const rad::Config& cfg, rad::CtxDesc& desc) no
             if (block_drafter_window_)
                 RAD_INFO("KVMEM_DFLASH_RECENT requested=%lld effective=%u ring=%u window_checkpoint=1",
                     (long long)options_.recent_tokens, keep_.recent_effective_tokens, block_drafter_window_);
-            RAD_INFO("KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_blocks=%u recent_blocks=%u budget=%u",
+            RAD_INFO("KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_blocks=%u recent_blocks=%u sink_source=%s recent_source=%s budget=%u",
                 keep_.sink_effective_tokens, keep_.recent_effective_tokens,
-                keep_.sink_blocks, keep_.recent_blocks, options_.budget_tokens);
+                keep_.sink_blocks, keep_.recent_blocks,
+                keep_source_name(keep_.sink_source), keep_source_name(keep_.recent_source),
+                options_.budget_tokens);
         }
         if(ranks_.empty())device_ = desc.device;
         max_rows_ = positive(cfg.max_tok);

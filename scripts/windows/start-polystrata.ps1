@@ -25,8 +25,6 @@ $mode=Setting 'SpeculativeMode' $(if((Setting 'MtpDrafts' 0) -gt 0){'mtp'}else{'
 $count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -in @('mtp','guess')){2}else{0}))
 if($Parameters.ContainsKey('MtpDrafts') -and $Parameters.ContainsKey('DraftTokens') -and $Parameters.MtpDrafts -ne $count) { throw 'DraftTokens conflicts with MtpDrafts' }
 if($mode -notin @('none','mtp','guess') -or ($mode -eq 'none' -and $count) -or ($mode -in @('mtp','guess') -and ($count -lt 1 -or $count -gt 3)) -or (Setting 'DraftPolicy' 'adaptive') -notin @('fixed','adaptive')) { throw 'PolyStrata supports a draft ceiling from 1 to 3' }
-$gpu=Setting 'Gpu' $env:CUDA_VISIBLE_DEVICES
-if($gpu -notmatch '^GPU-[0-9a-fA-F-]{8,64}$') { throw 'PolyStrata requires one GPU UUID' }
 $worker=Setting 'Worker' (Join-Path $Root 'workers/polystrata/strata-poly.exe')
 if(!$worker) { $worker=Join-Path $Root 'workers/polystrata/strata-poly.exe' }
 $model=Setting 'Model' ''
@@ -45,7 +43,59 @@ if(!(Test-Path -LiteralPath $python -PathType Leaf)) {
     $python=(Get-Command python -ErrorAction Stop).Source
 }
 $worker=(Resolve-Path -LiteralPath $worker).Path;$model=(Resolve-Path -LiteralPath $model).Path;$python=(Resolve-Path -LiteralPath $python).Path
-$arguments=@((Join-Path $Root 'tools/polystrata/server.py'),'--source',$tree,'--worker',$worker,'--model',$model,'--gpu',$gpu)
+$workerDir=Split-Path $worker
+$workerRocmDir=Join-Path $workerDir 'rocm'
+$workerIsHip=(Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf)
+$workerIsCuda=(@(Get-ChildItem -LiteralPath $workerDir -Filter 'cublas64_*.dll' -File -ErrorAction SilentlyContinue).Count -gt 0) -and !$workerIsHip
+$rocmPath=Setting 'RocmPath' ''
+$gpu=Setting 'Gpu' $(if($workerIsHip -or $rocmPath){''}else{$env:CUDA_VISIBLE_DEVICES})
+$gpuIsHipUuid=$gpu -match '^GPU-[0-9a-fA-F]{32}$'
+$gpuIsOrdinal=$gpu -match '^[0-9]{1,10}$'
+if($workerIsHip -and !$gpuIsHipUuid -and !$gpuIsOrdinal) { throw '[KVMEM_CONFIG] This PolyStrata worker is an AMD HIP build; select an AMD GPU.' }
+if($workerIsCuda -and ($gpuIsHipUuid -or $gpuIsOrdinal)) { throw '[KVMEM_CONFIG] This PolyStrata worker is an NVIDIA CUDA build; select an NVIDIA GPU.' }
+$useHip=$workerIsHip -or [bool]$rocmPath -or $gpuIsHipUuid -or $gpuIsOrdinal
+$polyBackend=if($useHip){'hip'}else{'cuda'}
+$rocmRoot=''
+$hipOrdinal=$gpu
+$monitorDevices=@()
+if($useHip) {
+    if($rocmPath) {
+        if(!(Test-Path -LiteralPath (Join-Path $rocmPath 'bin/amdhip64_7.dll') -PathType Leaf)) { throw "[KVMEM_CONFIG] Missing ROCm runtime: $(Join-Path $rocmPath 'bin/amdhip64_7.dll')" }
+        $rocmRoot=(Resolve-Path -LiteralPath $rocmPath).Path
+    } elseif(Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) {
+        $rocmRoot=(Resolve-Path -LiteralPath $workerRocmDir).Path
+    } elseif($env:ROCM_PATH -and (Test-Path -LiteralPath (Join-Path $env:ROCM_PATH 'bin/amdhip64_7.dll') -PathType Leaf)) {
+        $rocmRoot=(Resolve-Path -LiteralPath $env:ROCM_PATH).Path
+    } elseif($env:HIP_PATH -and (Test-Path -LiteralPath (Join-Path $env:HIP_PATH 'bin/amdhip64_7.dll') -PathType Leaf)) {
+        $rocmRoot=(Resolve-Path -LiteralPath $env:HIP_PATH).Path
+    }
+    if($gpuIsHipUuid) {
+        $hipDll=if($rocmRoot){Join-Path $rocmRoot 'bin/amdhip64_7.dll'}elseif(Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf){Join-Path $workerDir 'amdhip64_7.dll'}else{''}
+        if(!$hipDll) { throw '[KVMEM_CONFIG] Windows HIP runtime (amdhip64_7.dll) not found; configure RocmPath or use an AMD PolyStrata package.' }
+        $hwInfo=New-KVMemProcessInfo $python @('-I',(Join-Path $Root 'scripts/console_hardware.py'),'--hip-devices',$hipDll)
+        foreach($k in 'HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','CUDA_VISIBLE_DEVICES') { $null=$hwInfo.EnvironmentVariables.Remove($k) }
+        $hwInfo.RedirectStandardOutput=$true;$hwInfo.RedirectStandardError=$true
+        $hwProc=[Diagnostics.Process]::Start($hwInfo)
+        $hwOut=$hwProc.StandardOutput.ReadToEndAsync();$hwErr=$hwProc.StandardError.ReadToEndAsync()
+        try {
+            if(!$hwProc.WaitForExit(10000)) { $hwProc.Kill(); throw '[KVMEM_CONFIG] Windows HIP device enumeration timed out' }
+            $devices=if($hwProc.ExitCode -eq 0 -and $hwOut.Result.Trim()){@($hwOut.Result | ConvertFrom-Json)}else{@()}
+        } finally { $hwProc.Dispose() }
+        $matches=@($devices | Where-Object { $_.uuid -and $_.uuid.ToLowerInvariant() -eq $gpu.ToLowerInvariant() })
+        if($matches.Count -ne 1) { throw "[KVMEM_CONFIG] Windows HIP device $gpu is missing or ambiguous; refresh GPU selection" }
+        $matched=$matches[0]
+        $hipOrdinal=[string]$matched.ordinal
+        $devRecord=@{rank=0;hip_ordinal=[int]$matched.ordinal;uuid=[string]$matched.uuid;name=[string]$matched.name}
+        if($matched.PSObject.Properties['pci_bus_id'] -and $matched.pci_bus_id) { $devRecord.pci_bus_id=[string]$matched.pci_bus_id }
+        $monitorDevices=@($devRecord)
+    } elseif(!$gpuIsOrdinal) {
+        throw '[KVMEM_CONFIG] PolyStrata HIP requires an AMD GPU UUID or non-negative device ordinal'
+    }
+    $arguments=@((Join-Path $Root 'tools/polystrata/server.py'),'--source',$tree,'--worker',$worker,'--model',$model,'--backend','hip','--gpu',$hipOrdinal)
+} else {
+    if($gpu -notmatch '^GPU-[0-9a-fA-F-]{8,64}$') { throw 'PolyStrata requires one GPU UUID' }
+    $arguments=@((Join-Path $Root 'tools/polystrata/server.py'),'--source',$tree,'--worker',$worker,'--model',$model,'--gpu',$gpu)
+}
 $arguments+=@('--kvmem-block-tokens',[string](Setting 'BlockTokens' 32))
 if ((Setting 'CacheMinTokens' 0) -gt 0) { $arguments+=@('--cache-min-tokens',[string]$Parameters.CacheMinTokens) }
 $arguments+=@('--thinking-mode',[string](Setting 'ThinkingMode' 'default'))
@@ -57,15 +107,15 @@ if($tokenizer) {
     $arguments+=@('--tokenizer',(Resolve-Path -LiteralPath $tokenizer).Path)
 }
 $map=@{Host='ListenHost';Port='Port';Context='Context';Budget='Budget';Reserve='Reserve';'host-mib'='HostMiB';Prefill='Prefill';'max-tokens'='MaxTokens';'vram-reserve-mib'='VramReserveMiB';Sink='SinkTokens';Recent='RecentTokens';'retained-sessions'='RetainedSessions';Concurrency='Concurrency';'model-alias'='ModelAlias';'chat-template-file'='ChatTemplateFile';'disk-path'='DiskPath';'disk-mib'='DiskMiB'}
-$defaults=@{ListenHost='127.0.0.1';Port=18200;Context=262144;Budget=32768;Reserve=1024;HostMiB=16384;Prefill=512;MaxTokens=1024;VramReserveMiB=256;SinkTokens=12288;RecentTokens=1024;RetainedSessions=[Math]::Max(4,1+[int](Setting 'Concurrency' 1));Concurrency=1;QueryMaxTokens=512;ReplayMaxTokens=2048}
+$defaults=@{ListenHost='127.0.0.1';Port=18200;Context=262144;Budget=32768;Reserve=1024;HostMiB=16384;Prefill=512;MaxTokens=1024;VramReserveMiB=256;RetainedSessions=[Math]::Max(4,1+[int](Setting 'Concurrency' 1));Concurrency=1;QueryMaxTokens=512;ReplayMaxTokens=2048}
 foreach($key in $map.Keys) {
     $name=$map[$key]
-    if($layerwise -and $name -in @('SinkTokens','RecentTokens') -and !$recallBound.ContainsKey($name)) {continue}
+    if($name -in @('SinkTokens','RecentTokens') -and (($TokenPlan -and $TokenPlan.sources[$name] -eq 'auto') -or (!$TokenPlan -and (!$recallBound.ContainsKey($name) -or [long]$recallBound[$name] -eq 0L)))) {continue}
     if($Parameters.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$Parameters[$name]) }
     elseif($defaults.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$defaults[$name]) }
 }
 $kv=Setting 'KvType' 'f16'
-if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8' }
+if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
 if($layerwise){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''
@@ -82,9 +132,22 @@ foreach($value in $scoring) {
     else { $arguments+=$value }
 }
 if(Setting 'Vision' $false) {
-    $visionWorker=Setting 'VisionWorker' (Join-Path (Split-Path $worker) 'strata-vision.exe')
+    $visionDevice=if((Setting 'VisionResidency' 'resident') -eq 'cpu'){'cpu'}else{'gpu'}
+    $visionWorker=Setting 'VisionWorker' ''
     $mmproj=Setting 'Mmproj' ''
-    if(!$visionWorker) { $visionWorker=Join-Path (Split-Path $worker) 'strata-vision.exe' }
+    if(!$visionWorker) {
+        $cpuVision=Join-Path $workerDir 'strata-vision.exe'
+        $hipVision=Join-Path $workerDir 'strata-vision-hip.exe'
+        if($useHip) {
+            if($visionDevice -eq 'cpu') {
+                $visionWorker=if(Test-Path -LiteralPath $cpuVision -PathType Leaf){$cpuVision}elseif(Test-Path -LiteralPath $hipVision -PathType Leaf){$hipVision}else{$cpuVision}
+            } else {
+                $visionWorker=if(Test-Path -LiteralPath $hipVision -PathType Leaf){$hipVision}else{$cpuVision}
+            }
+        } else {
+            $visionWorker=$cpuVision
+        }
+    }
     if(!$mmproj) {
         $folder=Split-Path $model
         $stem=[IO.Path]::GetFileNameWithoutExtension($model)
@@ -95,8 +158,9 @@ if(Setting 'Vision' $false) {
     }
     if([IO.Path]::GetExtension($mmproj) -ne '.gguf') { throw 'Mmproj must be an existing matching GGUF file' }
     foreach($asset in @($visionWorker,$mmproj)) { if(!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing PolyStrata vision asset: $asset" } }
+    $visionWorker=(Resolve-Path -LiteralPath $visionWorker).Path
     $mmproj=(Resolve-Path -LiteralPath $mmproj).Path
-    $arguments+=@('--vision-worker',$visionWorker,'--mmproj',$mmproj,'--vision-tokens',[string](Setting 'VisionTokens' 1024),'--vision-device',$(if((Setting 'VisionResidency' 'resident') -eq 'cpu'){'cpu'}else{'gpu'}))
+    $arguments+=@('--vision-worker',$visionWorker,'--mmproj',$mmproj,'--vision-tokens',[string](Setting 'VisionTokens' 1024),'--vision-device',$visionDevice)
 }
 if($WorkerArgs.Count) { $arguments+=@('--')+$WorkerArgs }
 $effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$effective[$key]=$Parameters[$key]}}
@@ -105,7 +169,12 @@ $effective.SpeculativeMode=$mode;$effective.DraftTokens=$count;$effective.DraftP
 $effective.KvType=$kv;$effective.Concurrency=[int](Setting 'Concurrency' 1);$effective.BlockTokens=[int](Setting 'BlockTokens' 32)
 $effective.Reserve=[int](Setting 'Reserve' 1024);$effective.Vision=[bool](Setting 'Vision' $false)
 $effective.CacheMinTokens=[int](Setting 'CacheMinTokens' 0)
-$environment=@{CUDA_DEVICE_ORDER='PCI_BUS_ID'}
+$environment=if($useHip){@{}}else{@{CUDA_DEVICE_ORDER='PCI_BUS_ID'}}
+if($useHip -and $rocmRoot) {
+    $environment.ROCM_PATH=$rocmRoot
+    $environment.HIP_PATH=$rocmRoot
+    $environment.PATH=(Join-Path $rocmRoot 'bin')+[IO.Path]::PathSeparator+$env:PATH
+}
 if(Setting 'ApiKey' '') { $environment.STRATA_API_KEY=$Parameters.ApiKey }
 if(Setting 'DryRun' $false) {
     $safeEnv=@{};foreach($key in $environment.Keys) { $safeEnv[$key]=if($key -eq 'STRATA_API_KEY'){'<redacted>'}else{$environment[$key]} }
@@ -126,7 +195,9 @@ if(Setting 'DryRun' $false) {
         $safeEnv.STRATA_FATTN=$resolved.env.STRATA_FATTN
         $safeEnv.STRATA_FDEC=$resolved.env.STRATA_FDEC
     } finally { $check.Dispose() }
-    @{token_settings=$TokenPlan;effective_parameters=$effective;effective_settings=@{block_tokens=[int](Setting 'BlockTokens' 32);draft_policy=$effective.DraftPolicy;draft_tokens=$count;model_alias=$resolved.model_name;max_tokens=$resolved.kvmem_default_max_tokens;preserve_thinking=$resolved.preserve_thinking;vram_reserve_mib=$resolved.kvmem_vram_reserve_mib};backend='polystrata';native_argv=@($resolved.exe)+@($resolved.args);argv=@($python)+$arguments;environment=$safeEnv;capabilities=@{architectures=@('qwen35moe','gemma4','inkling2_loop');gpu_count=1;batch_mtp=[bool]$resolved.kvmem_batch_mtp;solo_mtp=($count -gt 0);concurrency=(Setting 'Concurrency' 1);kv_type=$kv;storage_quota='process'}} | ConvertTo-Json -Depth 8
+    $plan=@{token_settings=$TokenPlan;effective_parameters=$effective;effective_settings=@{block_tokens=[int](Setting 'BlockTokens' 32);draft_policy=$effective.DraftPolicy;draft_tokens=$count;model_alias=$resolved.model_name;max_tokens=$resolved.kvmem_default_max_tokens;preserve_thinking=$resolved.preserve_thinking;vram_reserve_mib=$resolved.kvmem_vram_reserve_mib};backend='polystrata';gpu_backend=$polyBackend;native_argv=@($resolved.exe)+@($resolved.args);argv=@($python)+$arguments;environment=$safeEnv;capabilities=@{architectures=@('qwen35moe','gemma4','inkling2_loop');gpu_count=1;batch_mtp=[bool]$resolved.kvmem_batch_mtp;solo_mtp=($count -gt 0);concurrency=(Setting 'Concurrency' 1);kv_type=$kv;storage_quota='process'}}
+    if($monitorDevices.Count) { $plan.monitor_devices=$monitorDevices }
+    $plan | ConvertTo-Json -Depth 8
     return
 }
 Invoke-KVMemRecallWorkerCheck $worker $effective $Root

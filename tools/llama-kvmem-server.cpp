@@ -141,9 +141,9 @@ static void print_usage(const char * argv0) {
             "  --kvmem / --no-kvmem       enable/disable KVMem (default off; positive B enables)\n"
             "  --kvmem-budget N           positive selected-history budget B (default 32768)\n"
             "  --kvmem-block-tokens N     block size (default 32)\n"
-            "  --kvmem-sink-tokens N      always-kept prefix; default 0 = one block; rounds down, minimum one block\n"
+            "  --kvmem-sink-tokens N      always-kept prefix; 0/auto/omitted = unified auto (1%% B in [1024,2048], <= B/4, >= 1 block); positive rounds up\n"
             "  --kvmem-gen-reserve N      positive append workspace R (default 1024; not an output limit)\n"
-            "  --kvmem-recent-tokens N    always-kept newest suffix in B (default 64; rounds down to blocks)\n"
+            "  --kvmem-recent-tokens N    always-kept newest suffix in B; 0/auto/omitted = unified auto (symmetric with sink); positive rounds up\n"
             "  --kvmem-method NAME        recency | retrieval (default retrieval)\n"
             "  --kvmem-query-last N       fallback query-last if last-user span missing (default 64)\n"
             "  --kvmem-query-scorer NAME    page-softmax (default) | meanq-cosine\n"
@@ -430,10 +430,45 @@ static json message_to_nlohmann(const common_chat_msg & msg) {
     return json::parse(msg.to_json_oaicompat().dump());
 }
 
-static std::string history_message(const common_chat_msg & msg) {
+static std::string history_message(const common_chat_msg & msg,
+        const std::vector<std::string> * media_identities = nullptr, size_t * next_media = nullptr,
+        std::string_view marker = {}) {
     // Responses echoes even a single output string as one typed text part.
     const bool single_text = msg.content_parts.size() == 1 && msg.content_parts.front().type == "text";
-    return json::parse(msg.to_json_oaicompat(single_text).dump()).dump() + "\n";
+    std::string out = json::parse(msg.to_json_oaicompat(single_text).dump()).dump();
+    if (media_identities && next_media && !marker.empty() && !media_identities->empty()) {
+        auto count_markers = [&](const std::string & s) -> size_t {
+            size_t count = 0;
+            for (size_t pos = s.find(marker); pos != std::string::npos; pos = s.find(marker, pos + marker.size())) {
+                ++count;
+            }
+            return count;
+        };
+        size_t n = msg.content_parts.empty() ? count_markers(msg.content) : 0;
+        for (const auto & part : msg.content_parts) n += count_markers(part.text);
+        if (n > 0) {
+            out += "|media:";
+            for (size_t i = 0; i < n && *next_media < media_identities->size(); ++i) {
+                kvmem::append_history_field(out, (*media_identities)[(*next_media)++]);
+            }
+        }
+    }
+    out += "\n";
+    return out;
+}
+
+static bool history_seam_part_limit(const common_chat_params & formatted, size_t seam, size_t & limit) {
+    size_t begin = 0;
+    for (const auto & part : formatted.prompt.parts) {
+        const size_t end = begin + part.text.size();
+        if (seam < end) {
+            if (part.is_input) return false;
+            limit = end - seam;
+            return true;
+        }
+        begin = end;
+    }
+    return false;
 }
 
 // End a splice only at a template-owned, indivisible end-of-turn token.
@@ -441,25 +476,18 @@ static bool history_suffix(const llama_vocab * vocab, const common_chat_params &
         const std::string & prompt, const std::string & prefix, std::vector<llama_token> & suffix) {
     const size_t seam = prefix.size();
     if (seam >= prompt.size() || prompt.compare(0, seam, prefix) != 0) return false;
-    size_t begin = 0;
-    for (const auto & part : formatted.prompt.parts) {
-        const size_t end = begin + part.text.size();
-        if (seam < end) {
-            if (part.is_input) return false;
-            suffix = llama_driver_tokenize(vocab, prompt.substr(seam), false);
-            if (suffix.empty() || !llama_vocab_is_eog(vocab, suffix.front())) return false;
-            size_t offset = seam;
-            for (const auto id : suffix) {
-                const auto piece = common_token_to_piece(vocab, id, true);
-                if (piece.empty() || prompt.compare(offset, piece.size(), piece) != 0) return false;
-                if (offset == seam && piece.size() > end - seam) return false;
-                offset += piece.size();
-            }
-            return offset == prompt.size();
-        }
-        begin = end;
+    size_t part_limit = 0;
+    if (!history_seam_part_limit(formatted, seam, part_limit)) return false;
+    suffix = llama_driver_tokenize(vocab, prompt.substr(seam), false);
+    if (suffix.empty() || !llama_vocab_is_eog(vocab, suffix.front())) return false;
+    size_t offset = seam;
+    for (const auto id : suffix) {
+        const auto piece = common_token_to_piece(vocab, id, true);
+        if (piece.empty() || prompt.compare(offset, piece.size(), piece) != 0) return false;
+        if (offset == seam && piece.size() > part_limit) return false;
+        offset += piece.size();
     }
-    return false;
+    return offset == prompt.size();
 }
 
 // OpenAI Responses "output" items for one assistant message. Kept as a free
@@ -921,6 +949,8 @@ int main(int argc, char ** argv) {
     st.kparams.query_begin = -1;
     st.kparams.query_end = -1;
     st.kparams.force_pos = -1;
+    const char * sink_source = "auto";
+    const char * recent_source = "auto";
 
     json config_sources = json::object();
     std::vector<std::pair<std::string, std::string>> config_inputs;
@@ -1186,6 +1216,8 @@ int main(int argc, char ** argv) {
     options.resolve();
     if (!mcp_config.empty() && options.api_keys.empty() && host != "127.0.0.1" && host != "::1" && host != "localhost")
         throw std::invalid_argument("MCP on a non-loopback listener requires --api-key");
+    sink_source = options.sink_tokens > 0 ? "explicit" : "auto";
+    recent_source = options.recent_tokens > 0 ? "explicit" : "auto";
     if (options.enabled) kvmem::normalize_memory_tokens(options.budget, options.gen_reserve,
         options.sink_tokens, options.recent_tokens, st.kparams.block_tokens, true, false);
     st.kparams.enabled = options.enabled;
@@ -1203,6 +1235,8 @@ int main(int argc, char ** argv) {
         int(options.lrfu),options.lrfu_lambda,options.lrfu_top_fraction,options.graph_alpha);
     if (options.enabled) fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%d query_replay_max_tokens=%d\n",
         st.query_max_tokens,st.query_replay_max_tokens);
+    if (options.enabled) fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
+        options.sink_tokens, options.recent_tokens, sink_source, recent_source);
     if (options.sessions_set && options.legacy_conversations)
         throw std::invalid_argument("--kvmem-sessions counts internal retention groups; do not combine it with deprecated --kvmem-conversations");
     if (options.legacy_conversations)
@@ -1398,7 +1432,9 @@ int main(int argc, char ** argv) {
         {"n_predict", st.n_predict_default},
         {"kv", {{"k", ggml_type_name(st.cache_type_k)}, {"v", ggml_type_name(st.cache_type_v)}}},
         {"kvmem", {{"enabled", st.kparams.enabled}, {"budget", st.kparams.budget}, {"gen_reserve", st.kparams.gen_reserve},
-                   {"sink_tokens", st.kparams.sink_tokens}, {"block_tokens", st.kparams.block_tokens}}},
+                   {"sink_tokens", st.kparams.sink_tokens}, {"recent_tokens", st.kparams.recent_tokens},
+                   {"sink_source", sink_source}, {"recent_source", recent_source},
+                   {"block_tokens", st.kparams.block_tokens}}},
         {"spec_type", kvmem::speculative_name(st.spec_algorithm)},
         {"vision", {{"enabled", !mmproj_path.empty()}, {"projector", mmproj_path}, {"gpu", mmproj_gpu},
                     {"device", mmproj_gpu ? (mmproj_device_name.empty() ? "auto" : mmproj_device_name) : "CPU"},
@@ -1800,6 +1836,11 @@ int main(int argc, char ** argv) {
     props["kvmem"]["vision"] = startup["vision"];
     props["kvmem"]["parallel"] = options.parallel;
     props["kvmem"]["enabled"] = options.enabled;
+    props["kvmem"]["block_tokens"] = st.kparams.block_tokens;
+    props["kvmem"]["sink_tokens"] = st.kparams.sink_tokens;
+    props["kvmem"]["recent_tokens"] = st.kparams.recent_tokens;
+    props["kvmem"]["sink_source"] = sink_source;
+    props["kvmem"]["recent_source"] = recent_source;
     props["kvmem"]["retained_sessions_limit"] = options.enabled && !options.legacy_conversations ? json(options.sessions) : json(nullptr);
     if (options.legacy_conversations) {
         props["kvmem"]["conversations_requested"] = requested_conversations;
@@ -2063,8 +2104,23 @@ int main(int argc, char ** argv) {
         std::string history_key;
         size_t history_rows = 0;
         std::shared_ptr<kvmem_prompt> parsed_prompt;
+        std::vector<kvmem::GeneratedHistory::MediaSpan> incoming_media;
         try {
-            if (st.kparams.enabled && media_files.empty() &&
+            const std::string marker = media_files.empty() ? std::string() : std::string(kvmem_vision_media_marker());
+            std::vector<std::string> media_identities;
+            if (!media_files.empty()) {
+                const std::string media_opts = "min=" + std::to_string(image_min_tokens) +
+                        ";max=" + std::to_string(image_max_tokens) +
+                        ";fps=" + std::to_string(video_fps);
+                media_identities.reserve(media_files.size());
+                for (const auto & file : media_files) {
+                    media_identities.push_back(kvmem::media_fingerprint("media", file.data(), file.size(), media_opts));
+                }
+            }
+            bool media_ok = media_files.empty() ||
+                    (st.vision != nullptr && !marker.empty() &&
+                     kvmem::GeneratedHistory::find_marker_media(prompt, marker, media_identities, incoming_media));
+            if (st.kparams.enabled && media_ok &&
                     (cr.msgs.back().role == "user" || cr.msgs.back().role == "tool")) {
                 size_t domain = 0;
                 if (!options.api_keys.empty()) {
@@ -2076,21 +2132,53 @@ int main(int argc, char ** argv) {
                 history_key = std::to_string(domain) + "\n";
                 std::vector<size_t> assistant_ends;
                 const bool allow_lookup = !body.value("cache_reset", false) && cr.query_begin < 0 && cr.query_end < 0;
+                size_t next_media = 0;
                 for (const auto & msg : cr.msgs) {
-                    history_key += history_message(msg);
+                    history_key += history_message(msg, media_files.empty() ? nullptr : &media_identities,
+                            media_files.empty() ? nullptr : &next_media, marker);
                     if (allow_lookup && msg.role == "assistant") assistant_ends.push_back(history_key.size());
                 }
-                for (const auto & prefix : generated_history.candidates(history_key, assistant_ends)) {
-                    std::vector<llama_token> suffix;
-                    int limit = cr.max_tokens;
-                    std::string reason;
-                    if (history_suffix(st.vocab, formatted, prompt, prefix->text, suffix) &&
-                            kvmem_resolve_output_limit(generation_limit, prefix->ids.size() + suffix.size(), limit, reason)) {
-                        auto effective = prefix->ids;
-                        effective.insert(effective.end(), suffix.begin(), suffix.end());
-                        parsed_prompt = std::make_shared<kvmem_prompt>(effective);
-                        history_rows = prefix->ids.size();
-                        break;
+                if (!media_files.empty() && next_media != media_identities.size()) {
+                    history_key.clear();
+                    incoming_media.clear();
+                } else {
+                    for (const auto & prefix : generated_history.candidates(history_key, assistant_ends)) {
+                        if (!kvmem::GeneratedHistory::verify_prefix_bytes(
+                                *prefix, prompt, std::numeric_limits<size_t>::max())) continue;
+                        const auto match = kvmem::GeneratedHistory::match_prefix_media(
+                                prefix->text.size(), prefix->media, incoming_media);
+                        if (!match.ok) continue;
+                        int limit = cr.max_tokens;
+                        std::string reason;
+                        if (media_files.empty()) {
+                            std::vector<llama_token> suffix;
+                            if (history_suffix(st.vocab, formatted, prompt, prefix->text, suffix) &&
+                                    kvmem_resolve_output_limit(generation_limit, prefix->ids.size() + suffix.size(), limit, reason)) {
+                                auto effective = prefix->ids;
+                                effective.insert(effective.end(), suffix.begin(), suffix.end());
+                                parsed_prompt = std::make_shared<kvmem_prompt>(effective);
+                                history_rows = prefix->ids.size();
+                                break;
+                            }
+                        } else if (st.vision) {
+                            size_t part_limit = 0;
+                            if (!history_seam_part_limit(formatted, prefix->text.size(), part_limit)) continue;
+                            const std::vector<std::vector<uint8_t>> prefix_files(
+                                    media_files.begin(),
+                                    media_files.begin() + (ptrdiff_t) match.prefix_media_count);
+                            const std::vector<std::vector<uint8_t>> suffix_files(
+                                    media_files.begin() + (ptrdiff_t) match.prefix_media_count,
+                                    media_files.end());
+                            auto spliced = st.vision->splice_generated_prefix(
+                                    st.vocab, *prefix, prefix_files, prompt.substr(prefix->text.size()),
+                                    suffix_files, part_limit);
+                            if (spliced &&
+                                    kvmem_resolve_output_limit(generation_limit, spliced->tokens.size(), limit, reason)) {
+                                parsed_prompt = std::move(spliced);
+                                history_rows = prefix->ids.size();
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2103,7 +2191,8 @@ int main(int argc, char ** argv) {
             return;
         }
         auto toks = parsed_prompt->tokens;
-        auto publish_history = [&generated_history, history_key = std::move(history_key), parsed_prompt,
+        auto publish_history = [&generated_history, history_key = std::move(history_key),
+                incoming_media = std::move(incoming_media), parsed_prompt,
                 vocab = st.vocab](const common_chat_msg & assistant, const std::string & rendered_prompt,
                 const std::string & content, const std::vector<llama_token> & gen) {
             if (history_key.empty() || gen.empty() || assistant.empty()) return;
@@ -2121,7 +2210,19 @@ int main(int argc, char ** argv) {
                 generated_history.mark_ambiguous(std::move(key));
                 return;
             }
-            kvmem::GeneratedHistory::Prefix prefix{rendered_prompt + content, parsed_prompt->tokens};
+            kvmem::GeneratedHistory::Prefix prefix{rendered_prompt + content, parsed_prompt->tokens, {}};
+            if (!incoming_media.empty()) {
+                const auto ranges = parsed_prompt->media_ranges();
+                if (ranges.size() != incoming_media.size()) {
+                    generated_history.mark_ambiguous(std::move(key));
+                    return;
+                }
+                prefix.media = incoming_media;
+                for (size_t i = 0; i < ranges.size(); ++i) {
+                    prefix.media[i].token_begin = ranges[i].first;
+                    prefix.media[i].token_end = ranges[i].second;
+                }
+            }
             prefix.ids.insert(prefix.ids.end(), gen.begin(), gen.end());
             generated_history.publish(std::move(key), std::move(prefix));
         };
@@ -2350,6 +2451,17 @@ int main(int argc, char ** argv) {
         st.log.start();
         LOG_INF("slot   processing task, n_prompt = %d, n_predict = %d\n", (int) toks.size(), cr.max_tokens);
         auto timings = std::make_shared<json>(json::object());
+        const auto report_prefill = [&st, &monitor, monitor_id, request_metrics](int rows, int remaining, int cached) {
+            st.log.prefilled(rows, remaining);
+            auto & partial = request_metrics->stats.native;
+            partial.n_prompt_processed += rows;
+            partial.t_prompt_last = ggml_time_us();
+            monitor.update(monitor_id, {
+                {"cached_tokens", cached},
+                {"prompt_processed_tokens", cached + partial.n_prompt_processed},
+                {"prefill_elapsed_ms", double(partial.t_prompt_last - partial.t_start) / 1000.0},
+            });
+        };
         kvmem_diag("KVMEM_TRACE generated_history_rows=%zu\n", history_rows);
         // 1:1 upstream timings block (server-context.cpp): prompt/predicted counts, ms, per-token and per-second rates.
         // 中文：对齐上游的 timings 统计块——prompt/predicted 的计数、耗时、每 token 与每秒速率，供 /v1 响应回传
@@ -2515,16 +2627,10 @@ int main(int argc, char ** argv) {
             auto monitor_error = std::make_shared<std::atomic<bool>>(false);
             res.set_chunked_content_provider("text/event-stream",
                 [slot, &st, &req, toks, cid, request_id, created, max_tokens, sparams, formatted, stops, publish_history,
-                 spec_stream, ctx, vocab, make_emit_gen_wall, timings, request_metrics, set_spec_metrics, timings_per_token, include_usage, is_responses, monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
+                 spec_stream, ctx, vocab, make_emit_gen_wall, report_prefill, timings, request_metrics, set_spec_metrics,
+                 timings_per_token, include_usage, is_responses, monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
                     kvmem_execution_scope execution(st.execution.get());
                     StreamIo io;
-                    io.on_prefill = [&st, request_metrics](int rows, int remaining) {
-                        st.log.prefilled(rows, remaining);
-                        auto & partial = request_metrics->stats.native;
-                        partial.n_prompt_processed += rows;
-                        partial.t_prompt_last = ggml_time_us();
-                    };
-                    request_metrics->stats.start(ggml_time_us());
                     io.sink = &sink;
                     io.req = &req;
                     auto send = [&](const std::string & payload) -> bool {
@@ -2593,8 +2699,12 @@ int main(int argc, char ** argv) {
                         sink.done();
                         return true;
                     }
-                    const auto t_turn0 = std::chrono::steady_clock::now();
                     int n_cache_hit = 0;
+                    io.on_prefill = [&report_prefill, &n_cache_hit](int rows, int remaining) {
+                        report_prefill(rows, remaining, n_cache_hit);
+                    };
+                    request_metrics->stats.start(ggml_time_us());
+                    const auto t_turn0 = std::chrono::steady_clock::now();
                     if (!llama_driver_prepare(st, toks, &io, &n_cache_hit)) {
                         if (!io.aborted) {
                             send(json{{"error", st.mm_error.empty() ? "prefill/retrieval failed" : st.mm_error}}.dump());
@@ -2855,14 +2965,11 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"error", st.mm_error}}.dump(), "application/json");
             return false;
         };
-        io.on_prefill = [&st, request_metrics](int rows, int remaining) {
-            st.log.prefilled(rows, remaining);
-            auto & partial = request_metrics->stats.native;
-            partial.n_prompt_processed += rows;
-            partial.t_prompt_last = ggml_time_us();
+        io.on_prefill = [&report_prefill, &n_cache_hit](int rows, int remaining) {
+            report_prefill(rows, remaining, n_cache_hit);
         };
-        request_metrics->stats.start(ggml_time_us());
         io.req = &req;
+        request_metrics->stats.start(ggml_time_us());
         const auto t_turn0 = std::chrono::steady_clock::now();
         if (!llama_driver_prepare(st, toks, &io, &n_cache_hit)) {
             if (io.aborted) {

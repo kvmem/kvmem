@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kvmem/generated_history.hpp"
 #include "llama.h"
 #include "mtmd.h"
 
@@ -54,6 +55,13 @@ public:
     ~kvmem_vision();
     bool supports_video() const;
     std::shared_ptr<kvmem_prompt> tokenize(const std::string & prompt, const std::vector<std::vector<uint8_t>> & files);
+    std::shared_ptr<kvmem_prompt> splice_generated_prefix(
+        const llama_vocab * vocab,
+        const kvmem::GeneratedHistory::Prefix & prefix,
+        const std::vector<std::vector<uint8_t>> & prefix_files,
+        const std::string & suffix,
+        const std::vector<std::vector<uint8_t>> & suffix_files,
+        size_t first_part_limit);
     void prepare(kvmem_prompt & prompt, size_t begin = 0,
                  const std::function<bool()> & cancelled = {});
     int decode(llama_context * ctx, const kvmem_prompt & prompt, size_t row, int n_batch,
@@ -79,3 +87,4 @@ private:
 // Rejects media that the configured projector/build does not support.
 std::string kvmem_parse_media_messages(const std::string & body, bool allow_images, bool allow_video,
                                       std::vector<std::vector<uint8_t>> & files);
+const char * kvmem_vision_media_marker();

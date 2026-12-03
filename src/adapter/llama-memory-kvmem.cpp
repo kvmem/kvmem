@@ -579,10 +579,15 @@ static kvmem::KvMemRuntimeConfig make_runtime_cfg(
     cfg.store.select_method = kvmem_current_execution().params.method == 1
         ? kvmem::KvMemMethod::Retrieval
         : kvmem::KvMemMethod::Recency;
-    cfg.store.sink_blocks = sink_tokens == 0
-        ? 1u
-        : std::max(1u, sink_tokens / block_tokens);
-    cfg.store.recent_blocks = recent_tokens / block_tokens;
+    const auto keep = kvmem::resolve_unified_keep_allocation(
+        block_tokens,
+        budget,
+        -1,
+        -1,
+        sink_tokens > 0 ? static_cast<int64_t>(sink_tokens) : -1,
+        recent_tokens > 0 ? static_cast<int64_t>(recent_tokens) : -1);
+    cfg.store.sink_blocks = keep.sink_blocks;
+    cfg.store.recent_blocks = keep.recent_blocks;
     cfg.store.gen_budget = 0;
     cfg.store.gpu_memory_ratio = kvmem_default_ratio(kvmem_current_execution().params.gpu_memory_ratio, 0.50);
     cfg.store.gpu_high_watermark = kvmem_default_ratio(kvmem_current_execution().params.gpu_high_watermark, 0.95);

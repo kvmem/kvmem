@@ -32,6 +32,8 @@ class DocumentationChangesTest(unittest.TestCase):
         paths = ['scripts/launcher/worker.py', 'scripts/windows/start-backend.ps1',
                  'tests/test_layerwise_launcher.py', 'tests/test_layerwise_product.py',
                  'tests/test_windows_worker_args.py', 'tests/test_launcher_export.py',
+                 'scripts/windows/token-settings.ps1', 'scripts/windows/test-backend-launcher.ps1',
+                 'tests/test_auto_budget.py',
                  '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py']
         self.assertTrue(changes.requires_ci(paths))
         self.assertFalse(changes.requires_native(paths))
@@ -200,8 +202,10 @@ class DocumentationChangesTest(unittest.TestCase):
             self.assertTrue(full)
             self.assertTrue(changes.requires_native(paths))
             self.assertFalse(cuda)
+            self.assertFalse(changes.requires_native(['scripts/console_memory.py']))
             self.assertFalse(changes.classify('push', {'before': before, 'after': after}, root)[1])
             self.assertFalse(changes.requires_cuda(paths + ['docs/guide.md', 'tests/test_ci_changes.py',
+                                                         'scripts/console_memory.py',
                                                          'tests/test_ninfer_dflash_conditioning.py',
                                                          'tests/query-pressure-regression.py'],
                                                   before, after, root))
@@ -252,9 +256,55 @@ class DocumentationChangesTest(unittest.TestCase):
                       'scripts/linux/build-engine.sh', 'scripts/launcher/../../CMakeLists.txt'):
             self.assertTrue(changes.requires_native(paths + [extra]))
 
+    def test_llama_server_changes_compile_the_server_object_without_cuda(self):
+        paths = ['tools/llama-kvmem-server.cpp', 'ui/monitor/monitor.js', 'ui/test-monitor.cjs']
+        self.assertTrue(changes.requires_native(paths))
+        cuda = changes.requires_cuda(paths, 'a', 'b')
+        self.assertFalse(cuda)
+        self.assertTrue(changes.requires_llama_server(paths, cuda))
+        self.assertFalse(changes.requires_llama_server(paths[1:], cuda))
+        for extra in ('CMakeLists.txt', 'backends/llamacpp', 'kvmem/src/cuda/quantize.cu'):
+            with self.subTest(extra=extra):
+                all_paths = paths + [extra]
+                cuda = changes.requires_cuda(all_paths, 'a', 'b')
+                self.assertTrue(cuda)
+                self.assertFalse(changes.requires_llama_server(all_paths, cuda))
+
+    def test_nariq_mtp_patch_alone_uses_the_focused_model_objects(self):
+        from unittest.mock import patch
+
+        manifest = 'backends/versions.json'
+        paths = [manifest, changes.NARIQ_MTP_PATCH]
+        existing = {'path': 'mtp.patch', 'after_tree': 'original'}
+        shared = {'path': changes.NARIQ_MTP_PATCH, 'after_tree': 'candidate'}
+        old = {'llamacpp': {'base_commit': 'base', 'patched_tree': 'original', 'patches': [existing]},
+               'polystrata': {'base_commit': 'polystrata'}}
+        new = {**old, 'llamacpp': {**old['llamacpp'], 'patched_tree': 'candidate', 'patches': [existing, shared]}}
+        source = (b'diff --git a/src/llama-model.cpp b/src/llama-model.cpp\n'
+                  b'diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp\n')
+        inputs = {'old:' + manifest: json.dumps(old).encode(),
+                  'new:' + manifest: json.dumps(new).encode(),
+                  'new:' + changes.NARIQ_MTP_PATCH: source}
+
+        with patch.object(changes, 'git', side_effect=lambda _op, ref, **_: inputs[ref]):
+            self.assertTrue(changes.requires_native(paths))
+            self.assertFalse(changes.requires_cuda(paths, 'old', 'new'))
+            self.assertTrue(changes.requires_cuda(paths + ['backends/llamacpp'], 'old', 'new'))
+            inputs['new:' + changes.NARIQ_MTP_PATCH] += b'diff --git a/ggml/kernels.cu b/ggml/kernels.cu\n'
+            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+            inputs['new:' + changes.NARIQ_MTP_PATCH] = source
+            changed_backend = {**new, 'polystrata': {'base_commit': 'updated'}}
+            inputs['new:' + manifest] = json.dumps(changed_backend).encode()
+            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+            replaced_patch = {**new, 'llamacpp': {**new['llamacpp'],
+                              'patches': [{**existing, 'path': 'replaced.patch'}, shared]}}
+            inputs['new:' + manifest] = json.dumps(replaced_patch).encode()
+            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+
     def test_launchers_do_not_recompile_unchanged_cuda(self):
         paths = ['scripts/windows/start-ninfer.ps1', 'scripts/windows/test-backend-launcher.ps1', 'README.md']
         self.assertTrue(changes.requires_ci(paths))
+        self.assertFalse(changes.requires_native(paths))
         self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
         for path in ('src/adapter/llama-memory-kvmem.cpp', 'backends/ninfer', 'CMakeLists.txt',
                      'scripts/windows/build-backends.ps1', 'backends/patches/ninfer-kvmem.patch',

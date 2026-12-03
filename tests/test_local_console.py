@@ -267,6 +267,9 @@ class ConsoleTests(unittest.TestCase):
                 normalize(Backend='llamacpp', **{'DraftModel': str(draft), **invalid})
 
     def setUp(self):
+        self.update_check_env = patch.dict(os.environ, {'KVMEM_NO_UPDATE_CHECK': '1'})
+        self.update_check_env.start()
+        self.addCleanup(self.update_check_env.stop)
         self.tmp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
         self.controller = console.Controller(console.ROOT, self.tmp.name, 18199)
         self.capability_stub = patch.object(self.controller, 'worker_capabilities', return_value={
@@ -303,12 +306,17 @@ class ConsoleTests(unittest.TestCase):
         worker = Path(self.tmp.name) / f'worker{EXE}'; worker.write_bytes(b'fixture')
         contract = dict(schema_version=1, backend='ninfer', query_scoring_revision=2,
                         independent_graph_lrfu=True, signed_lrfu_hits=True)
-        with patch.object(console.subprocess, 'run', return_value=SimpleNamespace(
-                returncode=0, stdout=json.dumps(contract))) as run:
+        with patch.object(console.subprocess, 'run', side_effect=[
+                SimpleNamespace(returncode=0, stdout=json.dumps(contract)),
+                SimpleNamespace(returncode=1, stderr='ninfer-serve: artifact path is required'),
+                SimpleNamespace(returncode=1, stderr='ninfer-serve: artifact path is required')]) as run:
             first = console.Controller.worker_capabilities(self.controller, worker, 'ninfer')
             second = console.Controller.worker_capabilities(self.controller, worker, 'ninfer')
-            self.assertEqual(first, second); self.assertEqual(run.call_count, 1)
+            self.assertEqual(first, second); self.assertEqual(run.call_count, 3)
+            self.assertTrue(first['explicit_thinking_switches'])
+            self.assertTrue(first['host_embedding'])
             self.assertEqual(len(first['executable_sha256']), 64)
+            self.assertEqual(run.call_args.args[0][1:], ['--embedding-residency', 'host'])
             self.assertEqual(run.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '-1')
         for value in ([], dict(contract, backend='llamacpp'), dict(contract, query_scoring_revision=1)):
             self.controller.worker_cache.clear()
@@ -403,6 +411,46 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(status['scoring_confirmed'])
         self.assertEqual(status['effective_scoring']['metadata_bytes'],1<<30)
         self.controller.active_plan['resolved_scoring']=dict(planned,metadata_bytes=256<<20)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
+    def test_layerwise_auto_staging_waits_for_resolved_marker(self):
+        planned=self.controller.scoring_from_argv(['worker','--kvmem-recall-strategy','layerwise'])
+        self.controller.active=self.config
+        self.controller.active_plan={'resolved_scoring':planned}
+        self.controller.log_path.write_text(
+            'KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 '
+            'requested_staging_bytes=0 (0=auto) requested_metadata_bytes=0 (0=auto) '
+            'activation_metadata_bytes=134217728\n'
+            'KVMEM_CHECKPOINT_RETENTION mode=auto target=10 estimated=10 metadata_bytes=1073741824 unit_bytes=1048576 state_bytes=524288\n',
+            encoding='utf-8')
+        status=self.controller.status()
+        self.assertFalse(status['scoring_confirmed'])
+        self.assertNotIn('staging_bytes', status['effective_scoring'])
+        with self.controller.log_path.open('a',encoding='utf-8') as stream:
+            stream.write('KVMEM_LAYERWISE_STAGING mode=auto staging_bytes=39845888 query_chunk=512 projection_bytes=22028288 graph_bytes=136 transfer_min_bytes=16777216\n')
+        status=self.controller.status()
+        self.assertTrue(status['scoring_confirmed'])
+        self.assertEqual(status['effective_scoring']['staging_bytes'], 38 << 20)
+        self.controller.active_plan['resolved_scoring']=dict(planned,staging_bytes=16<<20)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
+    def test_layerwise_sample_thinking_observation_and_mismatch(self):
+        planned=self.controller.scoring_from_argv([
+            'worker','--kvmem-recall-strategy','layerwise','--no-kvmem-layerwise-sample-thinking'])
+        self.assertIs(planned['sample_thinking'], False)
+        self.controller.active=self.config
+        self.controller.active_plan={'resolved_scoring':planned}
+        self.controller.log_path.write_text(
+            'KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 sample_thinking=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 staging_bytes=16777216 '
+            'metadata_bytes=1073741824 activation_metadata_bytes=134217728\n',
+            encoding='utf-8')
+        status=self.controller.status()
+        self.assertTrue(status['scoring_confirmed'])
+        self.assertFalse(status['scoring_mismatch'])
+        self.assertIs(status['effective_scoring']['sample_thinking'], False)
+        self.controller.active_plan['resolved_scoring']=dict(planned,sample_thinking=True)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
     def test_mixed_package_components_are_rejected(self):
@@ -571,7 +619,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_new_fields_validate_native_capabilities_and_single_key(self):
         for key, value in [('ApiKey', 'key,second'), ('ApiKey', 'key with space'), ('ApiKey', 'key\nheader'),
-                           ('LogLevel', 'verbose'), ('ThinkingMode', 'on'), ('Concurrency', 9),
+                           ('LogLevel', 'verbose'), ('ThinkingMode', 'invalid'), ('Concurrency', 9),
                            ('ChatTemplateFile', str(Path(self.tmp.name) / 'missing.jinja'))]:
             bad = json.loads(json.dumps(self.config)); bad['parameters'][key] = value
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
@@ -588,11 +636,12 @@ class ConsoleTests(unittest.TestCase):
         model = Path(self.tmp.name) / 'model with spaces.ninfer'; model.touch()
         self.config['parameters'].update(Model=str(model), Worker=str(worker),
             Gpu='GPU-00000000-0000-0000-0000-000000000001', ThinkingBudget=256,
-            ReasoningEffort='medium', PreserveThinking=True, WorkerArgs=['--threads', '2'])
+            ReasoningEffort='medium', ThinkingMode='on', PreserveThinking=True, WorkerArgs=['--threads', '2'])
         argv = self.controller.plan(self.config)['argv']
         self.assertEqual(argv[-2:], ['--threads', '2'])
         self.assertEqual(argv[argv.index('--default-reasoning-effort') + 1], 'medium')
         self.assertEqual(argv[argv.index('--default-thinking-budget') + 1], '256')
+        self.assertIn('--thinking', argv)
         self.assertIn('--preserve-thinking', argv)
         self.assertEqual(list(Path(self.tmp.name).glob('*.json')), [])
         for overrides in ({'ReasoningEffort': 'bad'}, {'ThinkingMode': 'off'},
@@ -799,7 +848,7 @@ class ConsoleTests(unittest.TestCase):
             chosen(projector)
             # Windows enumeration must include hidden files just like static inspection.
             gguf(root/'model.gguf',meta={'general.architecture':'qwen35moe'})
-            gguf(projector)
+            gguf(projector,meta={'general.architecture':'clip'})
             (root/'strata-vision.exe').write_bytes(b'fixture')
             health_params={k:params[k] for k in ('Backend','Model','Vision','VisionWorker')}
             attrs=ctypes.windll.kernel32.GetFileAttributesW(str(projector))
@@ -808,7 +857,7 @@ class ConsoleTests(unittest.TestCase):
             try:
                 self.assertTrue(model_health.Inspection(health_params,root).run()['can_start'])
                 chosen(projector)
-                visible=root/'visible-mmproj.gguf';gguf(visible)
+                visible=root/'visible-mmproj.gguf';gguf(visible,meta={'general.architecture':'clip'})
                 try:
                     self.assertFalse(model_health.Inspection(health_params,root).run()['can_start'])
                     with self.assertRaisesRegex(ValueError,'no unique adjacent projector'):
@@ -834,6 +883,120 @@ class ConsoleTests(unittest.TestCase):
             wrong=root/'projector.txt';wrong.touch()
             with self.assertRaisesRegex(ValueError,'Mmproj must be'):
                 plan(Mmproj=str(wrong))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows canonical launcher')
+    def test_polystrata_hip_worker_detection_vendor_guards_and_rocm_env(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        frontend = root / 'frontend/serve'; frontend.mkdir(parents=True)
+        tokenizer = root / 'tokenizer'; tokenizer.mkdir()
+        hip_dir = root / 'hip_worker'; (hip_dir / 'rocm/bin').mkdir(parents=True)
+        cuda_dir = root / 'cuda_worker'; cuda_dir.mkdir(parents=True)
+        for path in (hip_dir / 'strata-poly.exe', hip_dir / 'rocm/bin/amdhip64_7.dll',
+                     cuda_dir / 'strata-poly.exe', cuda_dir / 'cublas64_12.dll',
+                     root / 'model.gguf', frontend / 'server.py', frontend / 'kvmem.py',
+                     *(tokenizer / name for name in ('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja'))):
+            path.touch()
+        base = dict(Backend='polystrata', Model=str(root / 'model.gguf'),
+                    Tokenizer=str(tokenizer), PolystrataSource=str(frontend.parent), Python=sys.executable)
+        # HIP worker rejects NVIDIA GPU UUID; CUDA worker rejects AMD HIP UUID.
+        with patch.object(self.controller, 'worker_capabilities', return_value={'block_tokens': {'supported': [32, 64]}}):
+            with self.assertRaisesRegex(ValueError, 'AMD HIP build'):
+                self.controller.plan({'schema_version': 1, 'parameters': dict(
+                    base, Worker=str(hip_dir / 'strata-poly.exe'), Gpu='GPU-12345678')})
+            with self.assertRaisesRegex(ValueError, 'NVIDIA CUDA build'):
+                self.controller.plan({'schema_version': 1, 'parameters': dict(
+                    base, Worker=str(cuda_dir / 'strata-poly.exe'), Gpu='GPU-0123456789abcdef0123456789abcdef')})
+        # Direct Windows launcher dry-run with HIP ordinal emits --backend hip and bundles ROCm env.
+        ps = str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe')
+        run = subprocess.run([
+            ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+            '-Backend', 'polystrata', '-DryRun',
+            '-Worker', str(hip_dir / 'strata-poly.exe'), '-Model', str(root / 'model.gguf'),
+            '-Tokenizer', str(tokenizer), '-PolystrataSource', str(frontend.parent),
+            '-Python', sys.executable, '-Gpu', '0', '-KvType', 'q8_0',
+        ], capture_output=True, text=True, encoding='utf-8', timeout=45,
+           creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        plan = json.loads(run.stdout[run.stdout.find('{'):])
+        self.assertEqual(plan['gpu_backend'], 'hip')
+        self.assertIn('--backend', plan['argv'])
+        self.assertEqual(plan['argv'][plan['argv'].index('--backend') + 1], 'hip')
+        self.assertEqual(plan['argv'][plan['argv'].index('--gpu') + 1], '0')
+        rocm_expected = str((hip_dir / 'rocm').resolve())
+        self.assertEqual(plan['environment']['ROCM_PATH'], rocm_expected)
+        self.assertEqual(plan['environment']['HIP_PATH'], rocm_expected)
+        self.assertTrue(plan['environment']['PATH'].startswith(str((hip_dir / 'rocm/bin').resolve())))
+        self.assertNotIn('CUDA_DEVICE_ORDER', plan['environment'])
+        # Dual-vision HIP layout selects strata-vision-hip.exe on GPU and strata-vision.exe on CPU,
+        # and HIP-only vision layout succeeds without strata-vision.exe.
+        mmproj = root / 'mmproj.gguf'; mmproj.touch()
+        hip_vision = hip_dir / 'strata-vision-hip.exe'; hip_vision.touch()
+        cpu_vision = hip_dir / 'strata-vision.exe'
+        for create_cpu, residency, expected_vision in (
+            (False, 'resident', hip_vision),
+            (True, 'resident', hip_vision),
+            (True, 'cpu', cpu_vision),
+        ):
+            if create_cpu:
+                cpu_vision.touch()
+            vrun = subprocess.run([
+                ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+                '-Backend', 'polystrata', '-DryRun',
+                '-Worker', str(hip_dir / 'strata-poly.exe'), '-Model', str(root / 'model.gguf'),
+                '-Mmproj', str(mmproj), '-Vision', '-VisionResidency', residency,
+                '-Tokenizer', str(tokenizer), '-PolystrataSource', str(frontend.parent),
+                '-Python', sys.executable, '-Gpu', '0', '-KvType', 'q8_0',
+            ], capture_output=True, text=True, encoding='utf-8', timeout=45,
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(vrun.returncode, 0, vrun.stdout + vrun.stderr)
+            vplan = json.loads(vrun.stdout[vrun.stdout.find('{'):])
+            self.assertEqual(vplan['argv'][vplan['argv'].index('--vision-worker') + 1], str(expected_vision.resolve()))
+            self.assertEqual(vplan['argv'][vplan['argv'].index('--vision-device') + 1], 'cpu' if residency == 'cpu' else 'gpu')
+
+    def test_polystrata_rocm_path_reaches_capability_probe(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        worker = root / 'strata-poly.exe'; worker.write_bytes(b'fixture')
+        rocm = root / 'custom-rocm'; (rocm / 'bin').mkdir(parents=True)
+        model = root / 'inkling.gguf'; model.write_bytes(b'fixture')
+        fake_caps = {'path': str(worker), 'executable_sha256': 'a' * 64,
+                     'inkling2_vision': True, 'model_kv_formats': {'inkling2_loop': ['f16', 'q8_0']}}
+        backends = list(dict.fromkeys([*self.controller.backends, 'polystrata']))
+        with patch.object(self.controller, 'backends', backends):
+            with patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                self.controller.selected_worker_capabilities({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'RecallStrategy': 'legacy'},
+                })
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+            report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
+                      'model': {'architecture': 'inkling2_loop', 'kv_types': ['f16', 'fp8', 'q8_0']},
+                      'features': {'vision': 'external'}, 'checks': []}
+            with patch.object(console.subprocess, 'run',
+                              return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(report))), \
+                 patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                result = self.controller.inspect_model({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'KvType': 'q8_0'},
+                })
+            self.assertTrue(result['can_start'])
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        # probe_worker prepends ROCM_PATH/bin to PATH for source-built HIP workers.
+        from launcher import worker as worker_mod
+        seen_env = {}
+        def fake_run(cmd, **kwargs):
+            seen_env.update(kwargs['env'])
+            payload = {'schema_version': 1, 'backend': 'polystrata', 'query_scoring_revision': 2,
+                       'independent_graph_lrfu': True, 'signed_lrfu_hits': True}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+        with patch.object(worker_mod.subprocess, 'run', side_effect=fake_run):
+            worker_mod.probe_worker(worker, 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        self.assertTrue(seen_env['PATH'].startswith(str(rocm / 'bin')))
 
     def test_scan_filters_backend_auxiliary_and_split_files_without_loading(self):
         folder = Path(self.tmp.name)

@@ -21,9 +21,9 @@
 |---|---|---|
 | **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5 Dense**（0.8B / 2B / 4B / 9B / 27B）、**Qwen3.6 / Qwen3.8 27B**，以及兼容的微调模型，包括 **Ternary Bonsai 2 27B** | `.ninfer`，需使用兼容的模型文件或先转换权重 |
 | **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5 Dense**、**Qwen3.6 / Qwen3.8 27B**、**Ternary Bonsai 2 27B**，以及其他兼容的全注意力 GGUF 模型 | `.gguf` |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen3.6-35B-A3B**、**Ornith 1.5**、**Tiel Coder / Cyber-Tiel 35B-A3B** 等兼容的 `qwen35moe` 模型，以及 **Gemma 4 26B-A4B** | `.gguf`；图片输入还需匹配的 `mmproj` |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen3.6-35B-A3B**、**Ornith 1.5**、**Tiel Coder / Cyber-Tiel 35B-A3B** 等兼容的 `qwen35moe` 模型，以及 **Gemma 4 26B-A4B**、**Inkling 2 Mini** | `.gguf`；图片输入还需匹配的 `mmproj` |
 
-NInfer 的 KVMem 接入目前覆盖 **Dense** 模型；PolyStrata 覆盖 **`qwen35moe` MoE** 模型和 **Gemma 4 26B-A4B**。这两个上游引擎支持的其他模型尚不在上述 KVMem 范围内。llama.cpp 的 KVMem 适配器会跳过滑动窗口注意力（SWA）及纯循环架构模型。
+NInfer 的 KVMem 接入目前覆盖 **Dense** 模型；PolyStrata 覆盖 **`qwen35moe` MoE**、**Gemma 4 26B-A4B** 与 **Inkling 2 Mini**。这两个上游引擎支持的其他模型尚不在上述 KVMem 范围内。llama.cpp 的 KVMem 适配器会跳过滑动窗口注意力（SWA）及纯循环架构模型。
 
 架构支持不代表每个尺寸、量化和功能组合都已实测。具体范围见 [Qwen3.5 Dense 家族验收](docs/qwen35-dense-family.md)、[Bonsai 接入](docs/bonsai-integration.md) 和 [PolyStrata 接入](docs/polystrata-integration.md)。实际可用模型、视觉与 MTP 能力还取决于模型组件及所选[运行包](https://github.com/kvmem/kvmem/releases)。
 
@@ -35,7 +35,7 @@ NInfer 的 KVMem 接入目前覆盖 **Dense** 模型；PolyStrata 覆盖 **`qwen
 |---|---|---|
 | **NInfer** | **NVIDIA RTX 20 / 30 / 40 / 50 系**、**TITAN RTX**、**Tesla V100** | 仅 CUDA。V100 需 `sm_70` / CUDA 12 构建或匹配的历史运行包。A100 类 `sm_80` 有源码兼容目标，尚无 KVMem 实卡验收。 |
 | **llama.cpp** | **NVIDIA RTX 20 / 30 / 40 / 50 系**（CUDA）；**AMD Radeon RX 6800 / 6900**、**RX 7700 XT / 7800 XT / 7900 XT / XTX**、**RX 9060 XT / 9070 / 9070 XT**（HIP/ROCm） | AMD 可用范围取决于 SDK、操作系统与编译目标，见 [ROCm 指南](docs/rocm.md)。RX 9060 XT 已有 KVMem 长上下文实测记录。 |
-| **PolyStrata** | **NVIDIA RTX 20 / 30 / 40 / 50 系** | KVMem 当前使用 CUDA 单卡。源码中的 AMD HIP 入口仍为**实验性**，尚待 AMD 实卡推理验收，见[接入状态](docs/polystrata-integration.md)。 |
+| **PolyStrata** | **NVIDIA RTX 20 / 30 / 40 / 50 系**（CUDA）；**AMD Radeon RX 7000 / 9000 系**（HIP/ROCm） | KVMem 当前使用单卡 CUDA 或 AMD HIP。Windows AMD HIP 控制台启动、ADLX 遥测与 ROCm 打包取决于编译目标 `gfx` 架构及实卡范围，见[接入状态](docs/polystrata-integration.md)。 |
 
 RTX 代表型号包括 **2060 / 2080 Ti**、**3060 / 3090**、**4060 Ti / 4090**，以及 **5050 Laptop / 5060 Ti / 5090**。显卡系列符合要求后，仍需确认显存足够容纳所选模型和配置。
 
@@ -125,6 +125,10 @@ NInfer worker 也可以构建成容器镜像：`scripts/docker/build.sh` 先准�
 **QQ 交流群：1040777853** · [GitHub Issues](https://github.com/kvmem/kvmem/issues)
 
 反馈请附版本、GPU、驱动、模型、启动参数和错误日志，并移除日志中的私有对话。
+
+## 自动检查更新与隐私
+
+本地控制台默认每 24 小时最多向 `updates.kvmem.ai` 检查一次新版本（仅发送当前版本号、安装包类型、操作系统、检查方式以及用于首次去重的布尔标记 `first_install` / `first_version`，**不含设备标识、硬件信息、模型路径或对话内容**，边缘节点剥离 IP，服务端仅用于返回新版提示与聚合版本分布；不会自动下载或安装）。可在控制台界面关闭，或设置 `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`。详见 [自动检查更新说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) 与源码 [update_check.py](scripts/launcher/update_check.py)。
 
 ## 致谢与许可证
 

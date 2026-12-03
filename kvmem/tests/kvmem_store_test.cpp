@@ -350,11 +350,11 @@ static void test_budget_scaled_keep_allocation() {
             /*sink_tokens=*/-1,
             /*recent_tokens=*/-1);
         CHECK(keep.sink_target_tokens == 1024);
-        CHECK(keep.recent_target_tokens == 4096);
+        CHECK(keep.recent_target_tokens == 1024);
         CHECK(keep.sink_blocks == 32);
-        CHECK(keep.recent_blocks == 128);
+        CHECK(keep.recent_blocks == 32);
         CHECK(keep.sink_effective_tokens == 1024);
-        CHECK(keep.recent_effective_tokens == 4096);
+        CHECK(keep.recent_effective_tokens == 1024);
         CHECK(keep.sink_source == KvMemKeepSource::Auto);
         CHECK(keep.recent_source == KvMemKeepSource::Auto);
     }
@@ -364,9 +364,9 @@ static void test_budget_scaled_keep_allocation() {
             /*select_budget=*/224 * 1024,
             -1, -1, -1, -1);
         CHECK(keep.sink_target_tokens == 2048);
-        CHECK(keep.recent_target_tokens == 16384);
+        CHECK(keep.recent_target_tokens == 2048);
         CHECK(keep.sink_blocks == 4);
-        CHECK(keep.recent_blocks == 32);
+        CHECK(keep.recent_blocks == 4);
     }
     {
         const auto keep = resolve_kvmem_keep_allocation(
@@ -374,10 +374,10 @@ static void test_budget_scaled_keep_allocation() {
             /*select_budget=*/224 * 1024,
             -1, -1, -1, -1);
         CHECK(keep.sink_blocks == 2);
-        CHECK(keep.recent_blocks == 16);
+        CHECK(keep.recent_blocks == 2);
     }
     {
-        // Explicit block values preserve historical experiments byte-for-byte.
+        // Zero selects the unified symmetric auto allocation (minimum one block per band).
         const auto keep = resolve_kvmem_keep_allocation(
             /*block_tokens=*/512,
             /*select_budget=*/224 * 1024,
@@ -386,11 +386,27 @@ static void test_budget_scaled_keep_allocation() {
             /*sink_tokens=*/-1,
             /*recent_tokens=*/-1);
         CHECK(keep.sink_blocks == 8);
-        CHECK(keep.recent_blocks == 0);
+        CHECK(keep.recent_blocks == 4);
         CHECK(keep.sink_effective_tokens == 4096);
-        CHECK(keep.recent_effective_tokens == 0);
+        CHECK(keep.recent_effective_tokens == 2048);
         CHECK(keep.sink_source == KvMemKeepSource::Blocks);
-        CHECK(keep.recent_source == KvMemKeepSource::Blocks);
+        CHECK(keep.recent_source == KvMemKeepSource::Auto);
+    }
+    {
+        // Small budgets (< 4096) scale auto bands to max(1, budget_blocks / 4)
+        // so at least half of B stays selectable whenever budget_blocks >= 4.
+        const auto b4096 = resolve_kvmem_keep_allocation(64, 4096, -1, -1, 0, 0);
+        CHECK(b4096.sink_blocks == 16 && b4096.recent_blocks == 16);
+        CHECK(b4096.sink_effective_tokens == 1024 && b4096.recent_effective_tokens == 1024);
+        CHECK(b4096.sink_source == KvMemKeepSource::Auto && b4096.recent_source == KvMemKeepSource::Auto);
+
+        const auto b2048 = resolve_kvmem_keep_allocation(64, 2048, -1, -1, -1, -1);
+        CHECK(b2048.sink_blocks == 8 && b2048.recent_blocks == 8);
+        CHECK(b2048.sink_effective_tokens == 512 && b2048.recent_effective_tokens == 512);
+
+        const auto b128 = resolve_kvmem_keep_allocation(64, 128, -1, -1, 0, 0);
+        CHECK(b128.sink_blocks == 1 && b128.recent_blocks == 1);
+        CHECK(b128.sink_effective_tokens == 64 && b128.recent_effective_tokens == 64);
     }
     {
         // Explicit token values are rounded up independently of block size.
@@ -408,6 +424,14 @@ static void test_budget_scaled_keep_allocation() {
         CHECK(keep.sink_source == KvMemKeepSource::Tokens);
         CHECK(keep.recent_source == KvMemKeepSource::Tokens);
     }
+
+    bool one_block_threw = false;
+    try {
+        (void)resolve_kvmem_keep_allocation(64, 64, -1, -1, -1, -1);
+    } catch (const std::runtime_error &) {
+        one_block_threw = true;
+    }
+    CHECK(one_block_threw);
 
     bool conflict_threw = false;
     try {

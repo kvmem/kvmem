@@ -58,10 +58,15 @@ const server = http.createServer((req, res) => {
     }
     if (req.url.startsWith('/api/launcher/logs')) {
       if (fixture.logFailure) { res.statusCode=503; return res.end('{}'); }
-      const now = new Date(Date.now() - (fixture.staleThroughput ? 20000 : 0)), pad = n => String(n).padStart(2,'0');
-      const stamp = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.000`;
+      const updated = Date.now() - (fixture.staleThroughput ? 20000 : 0);
+      const now = new Date(updated), pad = n => String(n).padStart(2,'0');
+      const stamp = fixture.logZoneMinutes === undefined
+        ? `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.000`
+        : new Date(updated + fixture.logZoneMinutes * 60000).toISOString().slice(0,-1).replace('T',' ');
       const throughput = fixture.logThroughput ?? 'decode 58.4 tok/s (292 tok)';
-      return res.end(JSON.stringify({running:true,backend:'ninfer',session:'test',started_at:Date.now()-60000,revision:String(Date.now()),text:`${stamp}  INFO  throughput | 5.0s | ${throughput} | running 1 (decode-ready 1)\n`}));
+      return res.end(JSON.stringify({running:true,backend:'ninfer',session:'test',started_at:Date.now()-60000,
+        updated_at:fixture.logZoneMinutes === undefined ? undefined : updated,revision:String(Date.now()),
+        text:`${stamp}  INFO  throughput | 5.0s | ${throughput} | running 1 (decode-ready 1)\r\n`}));
     }
     const payload =
       req.url === "/props"
@@ -312,9 +317,9 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     fixtureScenario = {liveLlama:true,staleSpeed:true};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '—');
     fixtureScenario = {backend:'ninfer'};
-    await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '58.4');
+    await page.waitForFunction(() => document.querySelector('[data-value="engine-decode-speed"]').textContent === '58.4');
     assert.equal(await page.locator('[data-value="decode-mean"]').textContent(),'8.0');
-    assert.equal(await page.locator('[data-value="decode-label"]').textContent(),'实时 · 5s');
+    assert.equal(await page.locator('[data-live-speed]').isVisible(),false);
     assert.equal(await page.locator('[data-value="queue"]').textContent(),'活动 1 · 排队 2');
     fixtureScenario={backend:'ninfer',nativeStats:{queue:{depth:2,entries:[{request_id:'<img onerror=bad()>',prompt:'must-not-render'}]},
       kvmem:{history_misses:3,disk_errors:2,disk_written_bytes:2097152,statistics_bytes:1048576},
@@ -334,20 +339,38 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     // A non-streaming request can stay in processing while the engine reports both rates.
     fixtureScenario = {backend:'ninfer', active:[{...record(),status:'processing',
       generated_tokens:0,prefill_tps:null,decode_tps:null}],
-      logThroughput:'prefill 1.25k tok/s (6,250 tok) | decode 17.2 tok/s (86 tok)'};
+      logZoneMinutes:480, logThroughput:'prefill 1.25k tok/s (6,250 tok) | decode 17.2 tok/s (86 tok)'};
     const expectEngineRate = (phase, value) => page.waitForFunction(({phase, value}) =>
       document.querySelector(`[data-value="engine-${phase}-speed"]`).textContent === value, {phase, value});
     await expectEngineRate('prefill', '1,250.0');
     await expectEngineRate('decode', '17.2');
     assert.equal(await page.locator('[data-engine-throughput]').isVisible(), true);
-    assert.equal(await page.locator('[data-value="engine-throughput-window"]').textContent(), '5.0s 统计窗口');
+    assert.equal(await page.locator('[data-value="engine-throughput-window"]').textContent(), '最近 5.0 秒');
+    assert.equal(await page.locator('[data-value="engine-throughput-trend"]').textContent(), '近 60 秒趋势');
+    assert.equal(await page.locator('[data-value="engine-prefill-summary"]').textContent(), '新处理 6,250 tokens');
+    assert.equal(await page.locator('[data-value="engine-decode-summary"]').textContent(), '生成 86 tokens');
+    for (const phase of ['prefill','decode']) {
+      const tile = page.locator(`[data-engine-phase="${phase}"]`);
+      assert.equal(await tile.getAttribute('data-active'), '');
+      assert.match(await tile.locator('[data-wave-path="line"]').getAttribute('d'), /^M[\d.,]+H[\d.]+/);
+    }
+    assert.equal(await page.locator('[data-value="decode"]').textContent(), '—');
+    assert.equal(await page.locator('[data-live-speed]').isVisible(), false);
     assert.equal(await page.locator('[data-value="decode-mean"]').textContent(), '—');
     assert.equal(await page.locator('[data-value="prefill"]').textContent(), '—');
     await page.selectOption('[data-language-select]', 'en');
     assert.equal(await page.getByRole('region', {name:'Engine throughput'}).isVisible(), true);
     await page.selectOption('[data-language-select]', 'zh-CN');
+    const utc = await browser.newPage({timezoneId:'UTC'});
+    try {
+      await utc.goto(url);
+      await utc.waitForFunction(() => document.querySelector('[data-value="engine-decode-speed"]').textContent === '17.2');
+      assert.equal(await utc.locator('[data-value="engine-decode-speed"]').textContent(), '17.2');
+    } finally { await utc.close(); }
     fixtureScenario.logThroughput = 'prefill 1.25k tok/s (6,250 tok)';
     await expectEngineRate('decode', '0.0');
+    assert.equal(await page.locator('[data-value="engine-decode-summary"]').textContent(), '本窗口无生成');
+    assert.equal(await page.locator('[data-engine-phase="decode"]').getAttribute('data-active'), null);
     fixtureScenario.staleThroughput = true;
     await expectEngineRate('prefill', '—');
     await expectEngineRate('decode', '—');
@@ -358,6 +381,7 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
       mtp_drafts_offered:30,mtp_drafts_accepted:20,drafts_offered:40,drafts_accepted:25,
       speculative:{ngram_drafted_tokens:10,ngram_accepted_tokens:5}}};
     await page.waitForFunction(()=>document.querySelector('[data-value="decode"]').textContent==='21.0');
+    assert.equal(await page.locator('[data-live-speed]').isVisible(), true);
     assert.match(await page.locator('[data-value="prefill-times"]').textContent(),/0.25s/);
     assert.match(await page.locator('[data-value="speculative-live"]').textContent(),/MTP.*接受 20 \/ 提议 30.*N-gram.*5.*10/);
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('kvmem-runtime-status',
@@ -369,8 +393,6 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await page.waitForFunction(() => /推测.*接受 25 \/ 提议 40/.test(
       document.querySelector('[data-value="speculative-live"]').textContent));
     assert.match(await page.locator('[data-value="speculative-live"]').textContent(),/推测.*接受 25 \/ 提议 40/);
-    await page.evaluate(()=>window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:{state:'stopped'}})));
-    assert.equal(await page.locator('[data-live-speed]').getAttribute('title'),'');
     fixtureScenario = {backend:'ninfer',logFailure:true};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '—');
     await expectEngineRate('decode', '—');
@@ -386,14 +408,28 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await expectPrefill('2,000');
     assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
     assert.equal(await page.locator('[data-value="prefill-times"]').textContent(),'预填充中 · 累计平均 · 0.51s');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),true);
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 13% · 1,024 \/ 8,192 新算 · 约剩 3\.6s/);
+    assert.equal(await page.locator('[data-bar="prefill"]').evaluate(e => e.style.width),'12.5%');
+    assert.match(await page.locator('[data-value="output"]').textContent(),/预填充进度 13% · 1,024 \/ 8,192 新算 tokens · 约剩 3\.6s/);
+    assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),'prefill');
+    assert.equal(await page.locator('[data-bar="output"]').evaluate(e => e.style.width),'12.5%');
+    assert.equal(await page.locator('[role="meter"]').getAttribute('aria-valuenow'),'13');
+    assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'预填充 13%');
     fixtureScenario.active=[{...prefillRow,prompt_processed_tokens:11264,prefill_elapsed_ms:2048}];
     await expectPrefill('1,500');
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 38% · 3,072 \/ 8,192 新算 · 约剩 3\.4s/);
+    assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'预填充 38%');
     await page.locator('[data-requests] button').first().click();
     assert.match(await page.locator('[data-detail-body]').textContent(),/预填充 1,500.0 tok\/s/);
     assert.match(await page.locator('[data-detail-body]').textContent(),/累计平均 · 2.05s/);
+    assert.match(await page.locator('[data-detail-body]').textContent(),/预填充进度 38% · 3,072 \/ 8,192 新算 tokens/);
     await page.locator('[data-close]').click();
     await page.locator('[data-language-select]').selectOption('en');
     assert.match(await page.locator('[data-value="prefill-times"]').textContent(),/Prefilling · Cumulative mean/);
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/Progress 38% · 3,072 \/ 8,192 new · ~3\.4s left/);
+    assert.match(await page.locator('[data-value="output"]').textContent(),/Prefill 38% · 3,072 \/ 8,192 new tokens · ~3\.4s left/);
+    assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'Prefilling 38%');
     await page.locator('[data-language-select]').selectOption('zh-CN');
     for(const missing of [{prefill_elapsed_ms:0},{prefill_elapsed_ms:null},{cached_tokens:null},
       {prompt_processed_tokens:8191},{prompt_processed_tokens:16385}]) {
@@ -402,23 +438,64 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
       fixtureScenario.active[0].id='invalid-'+JSON.stringify(missing);
       await page.waitForFunction(id => document.querySelector('[data-value="request-scope"]').textContent.includes(id),fixtureScenario.active[0].id);
       await expectPrefill('—');
+      if (missing.cached_tokens === null || missing.prompt_processed_tokens === 8191 || missing.prompt_processed_tokens === 16385) {
+        assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+        assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),null);
+        assert.equal(await page.locator('[data-requests] .s-badge').first().textContent(),'预填充');
+      }
     }
     fixtureScenario.active=[{...prefillRow,prompt_processed_tokens:8192}];
     await expectPrefill('0');
+    assert.equal(await page.locator('[data-value="prefill-progress"]').textContent(),'进度 0% · 0 / 8,192 新算');
     fixtureScenario.active=[prefillRow,{...prefillRow,id:'other-prefill',prompt_processed_tokens:8704,prefill_elapsed_ms:1024}];
     await page.locator('[data-request-select] option[value="other-prefill"]').waitFor({state:'attached'});
+    const concurrentBadges = await page.locator('[data-requests] .s-badge').allTextContents();
+    assert.deepEqual(concurrentBadges.slice(0,2).sort(),['预填充 13%','预填充 6%']);
     await page.selectOption('[data-request-select]','other-prefill');
     await expectPrefill('500');
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 6% · 512 \/ 8,192 新算/);
     await page.selectOption('[data-request-select]','prefill-progress');
     await expectPrefill('2,000');
     const finalPrefill={...prefillRow,status:'generating',generated_tokens:1,prefill_tps:1234,prefill_ms:6638,ttft_ms:6638};
     fixtureScenario.active=[finalPrefill];
     await expectPrefill('1,234');
     assert.equal(await page.locator('[data-value="prefill-times"]').textContent(),'预填充 6.64s · 首 token 6.64s');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+    assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),null);
+    assert.match(await page.locator('[data-value="output"]').textContent(),/已生成 1 tokens · 输出预算 128/);
     recent=[{...finalPrefill,status:'completed'}];fixtureScenario.active=[];
     await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('历史请求'));
     await expectPrefill('1,234');
     await page.selectOption('[data-request-select]','');recent=[];
+    const llamaPrefill = {...prefillRow, id:'llama-prefill'};
+    fixtureScenario = {backend:'llamacpp',active:[{...llamaPrefill,
+      prompt_processed_tokens:null,prefill_elapsed_ms:null,cached_tokens:null}]};
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('llama-prefill'));
+    await expectPrefill('—');
+    fixtureScenario.active = [{...llamaPrefill,prompt_processed_tokens:1024,cached_tokens:0}];
+    await expectPrefill('2,000');
+    assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 0/);
+    fixtureScenario.active = [{...llamaPrefill,prefill_elapsed_ms:1024}];
+    await expectPrefill('1,000');
+    assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
+    fixtureScenario.active = [{...finalPrefill,id:llamaPrefill.id}];
+    await expectPrefill('1,234');
+    const polyPrefill = {...prefillRow, id:'poly-prefill'};
+    fixtureScenario = {backend:'polystrata',active:[{...polyPrefill,
+      prompt_processed_tokens:null,prefill_elapsed_ms:null,cached_tokens:null}]};
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('poly-prefill'));
+    await expectPrefill('—');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+    fixtureScenario.active = [{...polyPrefill}];
+    await expectPrefill('2,000');
+    assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),true);
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 13% · 1,024 \/ 8,192 新算/);
+    assert.equal(await page.locator('[data-bar="prefill"]').evaluate(e => e.style.width),'12.5%');
+    assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),'prefill');
+    fixtureScenario.active = [{...finalPrefill,id:polyPrefill.id}];
+    await expectPrefill('1,234');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
     fixtureScenario = {backend:'polystrata'};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '8.0');
     await expectPrefill('50');
@@ -520,19 +597,26 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
       host_payload_budget_bytes:4*1024**3,capabilities:{disk_budget_bytes:8*1024**3,ssd_enabled:true,max_active_requests:2,ngram_min_match:12}},
       speculative:{algorithm:'dflash2',draft_tokens:5,adaptive:false,ngram_draft_tokens:16},
       execution:{monitor_devices:[],stage_layers:[20,20]},total_slots:2}};
-    await runtime({state:'ready',instance:'config-ninfer',active_config:{parameters:{Backend:'ninfer',Budget:16384,Reserve:1024,
+    await runtime({state:'ready',instance:'config-ninfer',worker:{explicit_thinking_switches:true},active_config:{parameters:{Backend:'ninfer',Budget:16384,Reserve:1024,
       Prefill:512,Context:32768,KvType:'int8',SpeculativeMode:'dflash2',DraftTokens:5,NgramDrafts:16,FastPrefill:false,
-      Concurrency:2,MaxTokens:4096,ThinkingMode:'default',ThinkingBudget:0,PreserveThinking:false,
+      Concurrency:2,MaxTokens:4096,ThinkingMode:'on',ThinkingBudget:0,PreserveThinking:false,
       DiskEnabled:true,DiskPath:'C:/cache/<img src=x onerror=bad()>',ListenHost:'127.0.0.1',Port:18200}},
       token_settings:{block_tokens:64,effective:{Prefill:512}},effective_scoring:{scorer:'page-softmax',agg:'mean',graph_alpha:0.1,lrfu:true,query_max_tokens:512,query_replay_max_tokens:2048}});
     await page.waitForFunction(()=>document.querySelector('[data-runtime-key="NgramDrafts"] .s-runtime-value')?.textContent==='16 tokens');
     assert.equal(await value('Budget'),'16,384');
     assert.equal(await value('Reserve'),'1,024');
     assert.equal(await value('FastPrefill'),'关闭');
+    assert.equal(await value('ThinkingMode'),'开启');
+    assert.equal(await value('PreserveThinking'),'关闭');
     assert.equal(await setting('FastPrefill').getAttribute('data-source'),'launch');
     assert.equal(await value('StageLayers'),'20 / 20');
     assert.equal(await page.locator('[data-runtime-config] img').count(),0);
     assert.match(await value('DiskPath'),/<img/);
+    const previousScenario=fixtureScenario;
+    fixtureScenario={backend:'ninfer',props:{kvmem:{vision:{enabled:true,gpu:true}}}};
+    await runtime({state:'ready',instance:'config-ninfer-overlay',active_config:{parameters:{Backend:'ninfer',Vision:true,VisionResidency:'overlay'}}});
+    await page.waitForFunction(()=>document.querySelector('[data-runtime-key="VisionResidency"] .s-runtime-value')?.textContent==='GPU Overlay');
+    fixtureScenario=previousScenario;
     fixtureScenario={...fixtureScenario,props:{...fixtureScenario.props,execution:{mode:'tensor',tensor_attention:'heads',
       tensor_split:[3,1],tensor_shares:[{rank:0,kv_heads:[0,6]},{rank:1,kv_heads:[6,8]}],stage_layers:[]}}};
     const tensorRuntime={state:'ready',instance:'config-ninfer-tensor',active_config:{parameters:{Backend:'ninfer',TensorParallel:true,

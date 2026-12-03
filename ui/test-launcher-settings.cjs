@@ -20,12 +20,21 @@ module.exports = async function settingsChecks({browser,base,info}) {
  }}};
  await page.route('**/api/launcher/info',route=>route.fulfill({json:fixture}));
  await page.route('**/api/launcher/status',route=>route.fulfill({json:{state:'stopped'}}));
+ let hostEmbedding=true;
+ await page.route('**/api/launcher/worker-capabilities',route=>{
+  const {Backend,Worker,RecallStrategy}=route.request().postDataJSON().parameters;
+  if(Backend!=='ninfer')return route.continue();
+  return route.fulfill({json:{schema_version:1,backend:Backend,strategy:RecallStrategy,
+   requested_worker:Worker,worker:{executable_sha256:'fixture',host_embedding:hostEmbedding,vision_overlay:true},
+   profile:{available:true}}});
+ });
  await page.route('**/api/launcher/browse-template',route=>route.fulfill({json:{path:'C:/templates/ui fixture.jinja'}}));
  await page.route('**/api/launcher/preview',async route=>{
   previews.push(route.request().postDataJSON().parameters);
   await route.fulfill({json:{argv:['fixture-worker','--kvmem-gen-reserve','1024'],environment:{},token_settings:{block_tokens:64,
     requested:{Budget:10001,Reserve:1001,Prefill:999,SinkTokens:101,RecentTokens:101},
-    effective:{Budget:9984,Reserve:960,Prefill:896,SinkTokens:64,RecentTokens:64}}}});
+    effective:{Budget:9984,Reserve:960,Prefill:896,SinkTokens:128,RecentTokens:128},
+    sources:{SinkTokens:'explicit',RecentTokens:'explicit'}}}});
  });
  const field=key=>page.locator(`[data-param=${key}]`);
  const group=index=>page.locator(`#launch-tab-${index>=2?index+1:index}`).click();
@@ -63,6 +72,8 @@ module.exports = async function settingsChecks({browser,base,info}) {
   await page.getByRole('heading',{name:'启动配置',exact:true}).click();assert.equal(await tip.isVisible(),false,'outside click closes pinned help');
 
   await group(0);await field('DiskEnabled').uncheck();
+  assert.equal(await field('EmbeddingPlacement').inputValue(),'vram','NInfer defaults to GPU embeddings');
+  await field('EmbeddingPlacement').selectOption('ram');
   await disabled(['DiskPath','DiskMiB']);assert.equal(await field('DiskPath').inputValue(),'C:/cache/ui fixture');
   assert.equal(await field('DiskPath').getAttribute('required'),null,'disabled SSD does not require a path');
   assert.ok((await page.locator('[data-graph-recall]').textContent()).includes('历史检索'));
@@ -83,7 +94,15 @@ module.exports = async function settingsChecks({browser,base,info}) {
   await field('NgramDrafts').fill('8');await field('DraftPolicy').selectOption('fixed');await disabled(['NgramDrafts','NgramMinMatch'],false);
   await field('DraftPolicy').selectOption('adaptive');await field('SpeculativeMode').selectOption('none');
   await group(0);await field('KvType').selectOption('bf16');await disabled(['FastPrefill']);await disabled(['Prefill'],false);
-  await group(2);await field('ThinkingMode').selectOption('off');await disabled(['ThinkingBudget']);
+  await group(2);
+  assert.deepEqual(await field('ThinkingMode').locator('option:enabled').allTextContents(),['开启','关闭']);
+  assert.deepEqual(await field('PreserveThinking').locator('option').allTextContents(),['开启','关闭']);
+  assert.equal(await field('ThinkingMode').locator('option:checked').textContent(),'请选择开启或关闭');
+  await page.locator('[data-action=preview]').click();
+  assert.match(await page.locator('[data-dialog=check]').textContent(),/请为思考选择开启或关闭/);
+  await page.locator('[data-dialog=check] [data-dialog-close]').click();
+  assert.equal(previews.length,0,'an ambiguous legacy draft needs a concrete choice before preview');
+  await field('ThinkingMode').selectOption('off');await disabled(['ThinkingBudget']);
   await group(3);await field('Vision').uncheck();await disabled(['VisionTokens','VisionResidency']);
   await page.locator('.l-template-fields').locator('..').locator('summary').click();
   await page.locator('[data-browse-template]').click();await page.waitForFunction(()=>document.querySelector('[data-param=ChatTemplateFile]').value.endsWith('.jinja'));
@@ -104,6 +123,7 @@ module.exports = async function settingsChecks({browser,base,info}) {
   assert.equal(draft.parameters.DraftPolicy,'adaptive');assert.equal(draft.parameters.NgramDrafts,8);assert.equal(draft.parameters.FastPrefill,true);
   assert.equal(draft.parameters.SpeculativeMode,'none');assert.equal(draft.parameters.DraftTokens,4);
   const inactive=await preview();
+  assert.equal(inactive.EmbeddingPlacement,'ram','host embedding reaches the launch payload');
   for(const key of ['DiskEnabled','DiskPath','DiskMiB','VisionTokens','VisionResidency','ThinkingBudget','ReasoningEffort','MtpEnabled','DraftTokens','DraftPolicy','NgramDrafts','NgramMinMatch','FastPrefill','StageLayers'])assert.equal(Object.hasOwn(inactive,key),false,'inactive override omitted: '+key);
   assert.equal(inactive.PreserveThinking,true,'preserving past reasoning is independent of the current thinking switch');
   assert.equal(Object.hasOwn(inactive,'NoLrfu'),false);assert.equal(inactive.ScoreAggregation,'max');assert.equal(inactive.Lrfu,true);assert.equal(inactive.ThinkingMode,'off');
@@ -116,17 +136,25 @@ module.exports = async function settingsChecks({browser,base,info}) {
   assert.equal(Object.hasOwn(template.draft.parameters,'ApiKey'),false,'secret excluded from personal template');
   assert.equal(template.draft.parameters.DiskEnabled,false);assert.equal(template.draft.parameters.NgramDrafts,8);
   assert.equal(template.draft.parameters.SpeculativeMode,'none');assert.equal(template.draft.parameters.DraftTokens,4);
+  hostEmbedding=false;
   await page.reload();await field('Backend').waitFor();
   assert.equal(await field('ApiKey').inputValue(),'','secret does not survive reload');
   await disabled(['DiskPath','DiskMiB','VisionTokens','VisionResidency','ThinkingBudget','DraftTokens','DraftPolicy','NgramDrafts','NgramMinMatch','FastPrefill','StageLayers']);
   assert.equal(await field('SpeculativeMode').inputValue(),'none','off remains off after reload despite a retained positive draft length');
   assert.equal(await field('VisionResidency').inputValue(),'cpu');assert.equal(await field('ThinkingBudget').inputValue(),'512');
   await group(0);await field('DiskEnabled').check();
+  await page.waitForFunction(()=>document.querySelector('[data-param=EmbeddingPlacement]')?.validationMessage.includes('不支持'));
+  assert.equal(await field('EmbeddingPlacement').inputValue(),'ram','old worker preserves the saved RAM choice');
+  assert.equal(await field('EmbeddingPlacement').locator('option[value=ram]').evaluate(el=>el.disabled),true);
+  await field('EmbeddingPlacement').selectOption('vram');
+  assert.equal(await field('EmbeddingPlacement').evaluate(el=>el.validity.valid),true);
+  hostEmbedding=true;
   await page.locator('[data-template-tab=mine]').click();await page.locator('[data-apply-template]').click();
   assert.equal(await field('DiskEnabled').isChecked(),false);
   await disabled(['DiskPath']);assert.equal(await field('DiskMiB').inputValue(),'512');
 
   await field('Backend').selectOption('llamacpp');
+  assert.equal(await field('EmbeddingPlacement').count(),0,'Embedding placement is unavailable for llama.cpp');
   await field('Model').fill('C:/models/ui fixture.gguf');await page.locator('[data-gpu-choice]').first().check();
   await disabled(['StageLayers','DraftPolicy']);
   await disabled(['Vision','VisionTokens','VisionResidency','ThinkingBudget','DraftTokens','ReasoningEffort','PreserveThinking'],false);
@@ -141,14 +169,24 @@ module.exports = async function settingsChecks({browser,base,info}) {
   await group(0);await field('DiskEnabled').check();await field('KvType').selectOption('int8');
   await group(1);await field('SpeculativeMode').selectOption('mtp');await field('DraftTokens').fill('4');await disabled(['DraftPolicy','NgramDrafts','NgramMinMatch','FastPrefill'],false);
   assert.equal(await field('DraftPolicy').inputValue(),'adaptive');assert.equal(await field('FastPrefill').isChecked(),true);
-  await group(2);await field('ThinkingMode').selectOption('default');
+  await group(2);await field('ThinkingMode').selectOption('on');
   await group(3);await field('Vision').check();await disabled(['VisionTokens','VisionResidency','ThinkingBudget'],false);
   const active=await preview();
-  assert.equal(active.ReasoningEffort,'medium');assert.equal(active.PreserveThinking,true);
+  assert.equal(active.ReasoningEffort,'medium');assert.equal(active.PreserveThinking,true);assert.equal(active.ThinkingMode,'on');
   assert.equal(active.DraftTokens,4);assert.equal(active.SpeculativeMode,'mtp');assert.equal(Object.hasOwn(active,'MtpEnabled'),false,'the switch is browser state, not a new backend argument');
   for(const [key,value] of Object.entries({DiskMiB:512,VisionTokens:512,VisionResidency:'cpu',ThinkingBudget:512,DraftPolicy:'adaptive',NgramDrafts:8,NgramMinMatch:6,FastPrefill:true}))assert.equal(active[key],value,'reactivated '+key);
   assert.equal(Object.hasOwn(active,'NoLrfu'),false,'C omits the obsolete ranking switch');
   assert.equal(Object.hasOwn(active,'ApiKey'),false);
+  const placement=field('VisionResidency');
+  await page.locator('[data-gpu-choice]').first().check();
+  await placement.selectOption('overlay');
+  assert.equal((await preview()).VisionResidency,'overlay','NInfer GPU Overlay reaches the launch plan');
+  await page.locator('[data-gpu-choice]').nth(1).check();
+  assert.equal(await field('Gpu').evaluate(el=>el.selectedOptions.length),2,'fixture has two selected GPUs');
+  assert.equal(await placement.locator('option[value=overlay]').evaluate(el=>el.disabled),true,'GPU Overlay is single-GPU');
+  assert.equal(await placement.evaluate(el=>el.validity.valid),false,'an existing overlay selection may not launch on multiple GPUs');
+  await page.locator('[data-gpu-choice]').nth(1).uncheck();
+  await placement.selectOption('cpu');
   await group(1);await field('SpeculativeMode').selectOption('dflash2');
   assert.equal(await field('DraftTokens').inputValue(),'5');await disabled(['DraftPolicy','DraftModel']);
   const dflash=await preview();assert.equal(dflash.SpeculativeMode,'dflash2');assert.equal(dflash.DraftTokens,5);
@@ -166,6 +204,7 @@ module.exports = async function settingsChecks({browser,base,info}) {
   assert.equal(stagedDraft.Gpu.split(',').length,2);
   await page.locator('[data-gpu-choice]').nth(1).uncheck();
   await field('Backend').selectOption('llamacpp');await group(1);
+  assert.equal(await field('VisionResidency').locator('option[value=overlay]').count(),0,'GPU Overlay is NInfer only');
   await field('SpeculativeMode').selectOption('dflash2');await field('DraftModel').fill('C:/models/draft with spaces.gguf');
   const llamaDraft=await preview();assert.equal(llamaDraft.SpeculativeMode,'dflash2');assert.equal(llamaDraft.DraftTokens,5);
   assert.equal(llamaDraft.DraftModel,'C:/models/draft with spaces.gguf');assert.equal(Object.hasOwn(llamaDraft,'NgramDrafts'),false);

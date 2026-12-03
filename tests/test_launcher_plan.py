@@ -41,6 +41,93 @@ class PlanTest(unittest.TestCase):
     def plan(self, backend='ninfer', **values):
         return build_plan(self.config(backend, **values))
 
+    def test_explicit_ninfer_thinking_flags_and_worker_requirement(self):
+        for mode, preserve in (('on', False), ('off', True)):
+            with self.subTest(mode=mode, preserve=preserve):
+                plan = self.plan(ThinkingMode=mode, PreserveThinking=preserve)
+                self.assertIn('--thinking' if mode == 'on' else '--no-thinking', plan['argv'])
+                self.assertIn('--preserve-thinking' if preserve else '--no-preserve-thinking', plan['argv'])
+                caps = {'explicit_thinking_switches': mode == 'off', 'legacy_query_replay_revision': 1}
+                if mode == 'on':
+                    with self.assertRaisesRegex(ValueError, 'Update the NInfer worker'):
+                        require_launch_features(caps, plan['effective_parameters'])
+                caps['explicit_thinking_switches'] = mode == 'on'
+                require_launch_features(caps, plan['effective_parameters'])
+        argv = self.plan()['argv']
+        for flag in ('--thinking', '--no-thinking', '--preserve-thinking', '--no-preserve-thinking'):
+            self.assertNotIn(flag, argv)
+
+    def test_ninfer_gpu_vision_overlay(self):
+        plan = self.plan(Vision=True, VisionResidency='overlay', Concurrency=2)
+        argv = plan['argv']
+        self.assertIn('--vision', argv)
+        self.assertEqual(argv[argv.index('--vision-residency') + 1], 'overlay')
+        self.assertNotIn('--cpu-vision-idle-seconds', argv)
+
+        capabilities = {'legacy_query_replay_revision': 1, 'recall_strategies': {
+            'layerwise': {'vision_residency': ['resident', 'cpu']},
+        }}
+        with self.assertRaisesRegex(ValueError, 'does not support NInfer GPU Vision overlay'):
+            require_launch_features(capabilities, plan['effective_parameters'])
+        capabilities['recall_strategies']['layerwise']['vision_residency'].append('overlay')
+        require_launch_features(capabilities, plan['effective_parameters'])
+
+        with self.assertRaisesRegex(ValueError, 'requires Vision and a single GPU'):
+            self.plan(VisionResidency='overlay')
+        config = self.config(Vision=True, VisionResidency='overlay')
+        config['parameters']['Gpu'] = GPU + ',GPU-00000000-0000-0000-0000-000000000002'
+        with self.assertRaisesRegex(ValueError, 'requires Vision and a single GPU'):
+            build_plan(config)
+        with self.assertRaisesRegex(ValueError, 'only supported by NInfer'):
+            self.plan('llamacpp', Vision=True, VisionResidency='overlay')
+
+    def test_ninfer_embedding_placement(self):
+        caps = {'legacy_query_replay_revision': 1}
+        for values in ({}, {'EmbeddingPlacement': 'vram'}):
+            plan = self.plan(**values)
+            self.assertNotIn('--embedding-residency', plan['argv'])
+            require_launch_features(caps, plan['effective_parameters'])
+
+        for recall in ('legacy', 'layerwise'):
+            plan = self.plan(EmbeddingPlacement='ram', RecallStrategy=recall)
+            argv = plan['argv']
+            self.assertEqual(argv.count('--embedding-residency'), 1)
+            self.assertEqual(argv[argv.index('--embedding-residency') + 1], 'host')
+            with self.assertRaisesRegex(ValueError, 'does not support NInfer host embeddings'):
+                require_launch_features(caps, plan['effective_parameters'])
+        require_launch_features(dict(caps, host_embedding=True),
+                                self.plan(EmbeddingPlacement='ram')['effective_parameters'])
+        with self.assertRaisesRegex(ValueError, 'must be vram or ram'):
+            self.plan(EmbeddingPlacement='host')
+        with self.assertRaisesRegex(ValueError, 'configures NInfer and Radiance only'):
+            self.plan('llamacpp', EmbeddingPlacement='ram')
+
+    def test_ninfer_legacy_embedding_and_cuda_graph_allowance(self):
+        graph = ['--cuda-graph-allowance-mib', '16']
+        config = self.config(WorkerArgs=['--embedding-residency', 'host', *graph])
+        plan = build_plan(config)
+        argv = plan['argv']
+        self.assertEqual(plan['effective_parameters']['EmbeddingPlacement'], 'ram')
+        self.assertEqual(plan['effective_parameters']['WorkerArgs'], graph)
+        self.assertEqual(argv.count('--embedding-residency'), 1)
+        self.assertEqual(argv[argv.index('--embedding-residency') + 1], 'host')
+        self.assertEqual(argv[argv.index(graph[0]) + 1], graph[1])
+        self.assertEqual(config['parameters']['WorkerArgs'], ['--embedding-residency', 'host', *graph])
+
+        device = self.plan(WorkerArgs=['--embedding-residency', 'device'])
+        self.assertEqual(device['effective_parameters']['EmbeddingPlacement'], 'vram')
+        self.assertNotIn('--embedding-residency', device['argv'])
+        with self.assertRaisesRegex(ValueError, 'EmbeddingPlacement conflicts'):
+            self.plan(EmbeddingPlacement='vram', WorkerArgs=['--embedding-residency', 'host'])
+        with self.assertRaisesRegex(ValueError, 'duplicate native option'):
+            self.plan(WorkerArgs=['--embedding-residency', 'host'] * 2)
+        with self.assertRaisesRegex(ValueError, 'duplicate native option'):
+            self.plan(WorkerArgs=graph * 2)
+        with self.assertRaisesRegex(ValueError, 'Unsupported or incomplete native option'):
+            self.plan(WorkerArgs=[graph[0], '-1'])
+        with self.assertRaisesRegex(ValueError, 'Unsupported or incomplete native option'):
+            self.plan('llamacpp', WorkerArgs=graph)
+
     def test_full_query_limits_require_new_worker_without_changing_requested_values(self):
         cases = ({}, {'QueryMaxTokens': 512}, {'QueryReplayMaxTokens': 2048},
                  {'QueryMaxTokens': 0, 'QueryReplayMaxTokens': 2048},
@@ -129,12 +216,16 @@ class PlanTest(unittest.TestCase):
         result = token_settings('ninfer', dict(Budget=1024, Reserve=512, SinkTokens=0,
                                               RecentTokens=64, Prefill=0, Context=2048))
         self.assertEqual(result['effective']['Prefill'], 512)
-        self.assertEqual(result['effective']['SinkTokens'], 64)
+        self.assertEqual(result['effective']['SinkTokens'], 256)
+        self.assertEqual(result['sources']['SinkTokens'], 'auto')
+        self.assertEqual(result['sources']['RecentTokens'], 'explicit')
 
     def test_invalid_token_capacity_and_small_reserve_fail(self):
         for values in (dict(Budget=128, Reserve=128, SinkTokens=128, RecentTokens=64),
                        dict(Budget=1024, Reserve=1024, Context=1024),
-                       dict(Reserve=64), dict(RecentTokens=0)):
+                       dict(Budget=64, Reserve=128),
+                       dict(Reserve=64),
+                       dict(Budget=128, Reserve=128, RecentTokens=128)):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.plan(**values)
 
@@ -143,7 +234,8 @@ class PlanTest(unittest.TestCase):
                            SinkTokens=65, RecentTokens=64, Context=2048)
         args = result['argv']
         for flag, expected in [('--kvmem-budget', '1280'), ('--kvmem-gen-reserve', '384'),
-                               ('--prefill-chunk', '256'), ('--kvmem-sink-tokens', '64')]:
+                               ('--prefill-chunk', '256'), ('--kvmem-sink-tokens', '128'),
+                               ('--kvmem-recent-tokens', '64')]:
             self.assertEqual(args.count(flag), 1)
             self.assertEqual(args[args.index(flag) + 1], expected)
         self.assertEqual(result['requested_parameters']['Budget'], 1296)
@@ -393,6 +485,8 @@ class PlanTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'PowerShell regression comparison')
     def test_windows_canonical_cli_equivalence(self):
         cases = [('ninfer', {}), ('llamacpp', {}),
+                 ('ninfer', dict(EmbeddingPlacement='vram')),
+                 ('ninfer', dict(EmbeddingPlacement='ram', Vision=True, VisionResidency='cpu')),
                  ('llamacpp', dict(Lora=str(self.models['llamacpp']), LoraScale=-0.5)),
                  ('ninfer', dict(CheckpointExtraRecomputeTokens=16)),
                  ('ninfer', dict(CacheMinTokens=4096)),
@@ -565,8 +659,9 @@ class HipfirePlanTest(unittest.TestCase):
         self.assertEqual(plan['environment']['HIPFIRE_VISION_MODE'], 'auto')
         self.assertTrue(plan['api_key_configured'])
         self.assertNotIn('test-secret-value', json.dumps(plan))
-        with self.assertRaisesRegex(ValueError, 'vision.*speculative'):
-            build_plan(self.config(Vision=True, VisionSidecar=str(sidecar), SpeculativeMode='mtp'))
+        plan = build_plan(self.config(Vision=True, VisionSidecar=str(sidecar), SpeculativeMode='mtp'))
+        self.assertEqual(plan['environment']['HIPFIRE_SPEC_VISION'], '1')
+        self.assertEqual(plan['argv'][plan['argv'].index('--spec') + 1], 'mtp')
 
     def test_dflash_uses_hfq_draft(self):
         draft = self.directory / 'qwen38-27b-dflash-mq4.hfq'

@@ -12,9 +12,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1] / 'backends/ninfer')
     parser.add_argument('--build', type=Path, required=True)
+    parser.add_argument('--plan-only', action='store_true', help='inspect the focused Ninja plan without building')
     args = parser.parse_args()
     source, build = args.source.resolve(), args.build.resolve()
-    shared_include = Path(__file__).resolve().parents[1] / 'kvmem/include'
+    shared_core = Path(__file__).resolve().parents[1] / 'kvmem'
+    shared_include = shared_core / 'include'
     compiler = shutil.which('cl' if os.name == 'nt' else 'c++')
     if not compiler:
         parser.error('a C++ compiler environment is required')
@@ -35,15 +37,17 @@ def main():
     (project / 'CMakeLists.txt').write_text(
         'cmake_minimum_required(VERSION 3.24)\nproject(ninfer_policy LANGUAGES CXX)\n'
         'find_package(Threads REQUIRED)\n'
+        'add_subdirectory("' + shared_core.as_posix() + '" kvmem-core EXCLUDE_FROM_ALL)\n'
         'add_executable(ninfer_dflash_conditioning_host "' + test.as_posix() + '" "' +
         (source / 'src/runtime/engine/public_types.cpp').as_posix() + '")\n'
-        'target_link_libraries(ninfer_dflash_conditioning_host PRIVATE Threads::Threads)\n'
+        'target_link_libraries(ninfer_dflash_conditioning_host PRIVATE kvmem Threads::Threads)\n'
         'target_compile_features(ninfer_dflash_conditioning_host PRIVATE cxx_std_20)\n'
         'target_include_directories(ninfer_dflash_conditioning_host PRIVATE "' +
         (source / 'include').as_posix() + '" "' + (source / 'src').as_posix() + '" "' + shared_include.as_posix() + '")\n',
         encoding='utf-8')
     subprocess.run(['cmake', '-S', str(project), '-B', str(build), '-G', 'Ninja',
-                    '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_MAKE_PROGRAM=' + ninja,
+                    '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+                    '-DCMAKE_MAKE_PROGRAM=' + ninja,
                     '-DCMAKE_CXX_COMPILER=' + compiler], check=True)
     if os.name == 'nt':
         # Some localized CMake installations misdecode cl's /showIncludes prefix. Derive the
@@ -71,8 +75,15 @@ def main():
                                    'ninfer_dflash_conditioning_host'], stderr=subprocess.STDOUT, text=True)
     (build / 'policy-plan.log').write_text(plan, encoding='utf-8')
     print(plan)
-    if 'Building CUDA object' in plan or plan.count('Building CXX object') > 2:
-        raise RuntimeError('policy test expanded beyond its two host compilations')
+    compilations = [line.replace('\\', '/') for line in plan.splitlines() if 'Building ' in line]
+    # Budget planning calls the real keep-band resolver. Its portable library
+    # is the only build dependency added to the two policy translation units.
+    if len(compilations) > 28 or any('Building CXX object ' not in line or not any(
+            target in line for target in ('/ninfer_dflash_conditioning_host.dir/', '/kvmem.dir/'))
+            for line in compilations):
+        raise RuntimeError('policy test expanded beyond the host test and portable KVMem library')
+    if args.plan_only:
+        return
     subprocess.run([ninja, '-C', str(build), '-j', '8', 'ninfer_dflash_conditioning_host'], check=True)
     executable = build / ('ninfer_dflash_conditioning_host.exe' if os.name == 'nt'
                           else 'ninfer_dflash_conditioning_host')

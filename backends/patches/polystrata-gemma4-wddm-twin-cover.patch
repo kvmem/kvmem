@@ -1,0 +1,14 @@
+diff --git a/engine/src/poly/gemma4.cpp b/engine/src/poly/gemma4.cpp
+index 6b33795ade12d8fe4eb111f1f7528445348b4222..74e43aea33a9a71679bb137136b760800fc0fbba 100644
+--- a/engine/src/poly/gemma4.cpp
++++ b/engine/src/poly/gemma4.cpp
+@@ -412,8 +412,7 @@ Gemma4::~Gemma4() {
+ void Gemma4::twin_cover(size_t halves) {
+     if (halves <= twin_mapped_) return;
+     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
+-    size_t free_b = 0, total_b = 0;
+-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
++    size_t free_b = available_vram_bytes();
+     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
+         free_b = vpool_bytes();

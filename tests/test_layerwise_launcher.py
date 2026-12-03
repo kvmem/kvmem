@@ -79,6 +79,27 @@ class LayerwiseLauncherTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_plan(self.config(LayerwiseCheckpointTarget=invalid))
 
+    def test_thinking_sampling_switch_is_boolean_and_requires_worker_support(self):
+        on_flag = '--kvmem-layerwise-sample-thinking'
+        off_flag = '--no-kvmem-layerwise-sample-thinking'
+        omitted = build_plan(self.config())
+        self.assertNotIn(on_flag, omitted['argv'])
+        self.assertNotIn(off_flag, omitted['argv'])
+        self.assertNotIn('sample_thinking', omitted['resolved_scoring'])
+        for enabled, flag in ((True, on_flag), (False, off_flag)):
+            plan = build_plan(self.config(LayerwiseSampleThinking=enabled))
+            self.assertIn(flag, plan['argv'])
+            self.assertEqual(plan['resolved_scoring']['sample_thinking'], enabled)
+            p = plan['effective_parameters']
+            require_launch_features(contract(sample_thinking_default=True), p)
+            with self.assertRaisesRegex(ValueError, 'thinking sampling'):
+                require_launch_features(contract(), p)
+        with self.assertRaisesRegex(ValueError, 'layerwise'):
+            build_plan(self.fixture.config('ninfer', LayerwiseSampleThinking=False))
+        for invalid in (0, 1, 'true', 'off'):
+            with self.assertRaises(ValueError):
+                build_plan(self.config(LayerwiseSampleThinking=invalid))
+
     def test_omitted_resources_preserve_backend_defaults_and_explicit_values(self):
         missing = self.config()
         normalized = normalize(missing, ['ninfer'])['parameters']
@@ -105,6 +126,14 @@ class LayerwiseLauncherTest(unittest.TestCase):
         profile = strategy_profile(cap, 'layerwise')
         self.assertEqual(resource_defaults(profile)['LayerwiseMetadataMiB'], 1024<<20)
         self.assertEqual(resource_defaults(contract()['recall_strategies']['layerwise']), {})
+        auto_staging_cap = contract(
+            staging_default='auto',
+            default_resources=dict(activation_ram_bytes=256<<20,activation_disk_bytes=0,
+                                   activation_metadata_bytes=128<<20))
+        auto_profile = strategy_profile(auto_staging_cap, 'layerwise')
+        self.assertEqual(auto_profile.get('staging_default'), 'auto')
+        self.assertNotIn('LayerwiseStagingMiB', resource_defaults(auto_profile))
+        require_launch_features(auto_staging_cap, build_plan(self.config())['effective_parameters'])
         p = build_plan(self.config(LayerwiseMetadataMiB=256))['effective_parameters']
         require_launch_features(cap, p)
         self.assertEqual(p['LayerwiseMetadataMiB'],256)
@@ -208,7 +237,7 @@ class LayerwiseLauncherTest(unittest.TestCase):
         self.assertNotIn('--kvmem-layerwise-mtp-history', dflash['argv'])
         require_recall_features(contract(), dflash['effective_parameters'])
 
-    def test_finite_accounts_are_independent_and_zero_bands_are_literal(self):
+    def test_finite_accounts_are_independent_and_zero_bands_are_auto(self):
         result = build_plan(self.config(LayerwiseActivationRamMiB=0, LayerwiseActivationDiskMiB=64,
             DiskPath=str(self.fixture.directory/'activation'), DiskMiB=0,
             LayerwiseStagingMiB=3, LayerwiseMetadataMiB=19, LayerwiseActivationMetadataMiB=7,
@@ -218,9 +247,13 @@ class LayerwiseLauncherTest(unittest.TestCase):
                                ('--kvmem-layerwise-activation-disk-mib', '64'),
                                ('--kvmem-layerwise-staging-mib', '3'),
                                ('--kvmem-layerwise-metadata-mib', '19'),
-                               ('--kvmem-layerwise-activation-metadata-mib', '7'),
-                               ('--kvmem-sink-tokens', '0'), ('--kvmem-recent-tokens', '0')):
+                               ('--kvmem-layerwise-activation-metadata-mib', '7')):
             self.assertEqual(argv[argv.index(flag) + 1], expected)
+        self.assertNotIn('--kvmem-sink-tokens', argv)
+        self.assertNotIn('--kvmem-recent-tokens', argv)
+        self.assertEqual(result['token_settings']['effective']['SinkTokens'], 1024)
+        self.assertEqual(result['token_settings']['effective']['RecentTokens'], 1024)
+        self.assertEqual(result['token_settings']['sources'], {'SinkTokens': 'auto', 'RecentTokens': 'auto'})
         self.assertEqual(scoring_settings(argv)['activation_metadata_bytes'], 7 << 20)
         self.assertEqual(argv[argv.index('--kvmem-disk-mib') + 1], '0')
         for changes in (dict(LayerwiseActivationRamMiB=0, LayerwiseActivationDiskMiB=0),
@@ -247,7 +280,9 @@ class LayerwiseLauncherTest(unittest.TestCase):
         result = build_plan(self.config())
         self.assertNotIn('--kvmem-sink-tokens', result['argv'])
         self.assertNotIn('--kvmem-recent-tokens', result['argv'])
-        self.assertIsNone(result['token_settings']['effective']['SinkTokens'])
+        self.assertEqual(result['token_settings']['effective']['SinkTokens'], 1024)
+        self.assertEqual(result['token_settings']['effective']['RecentTokens'], 1024)
+        self.assertEqual(result['token_settings']['sources'], {'SinkTokens': 'auto', 'RecentTokens': 'auto'})
         for backend, block in (('ninfer', 64), ('llamacpp', 32), ('polystrata', 32), ('radiance', 128)):
             for reserve in (block, 2 * block, 3 * block):
                 p = dict(RecallStrategy='layerwise', Budget=1024, Reserve=reserve,
@@ -261,6 +296,32 @@ class LayerwiseLauncherTest(unittest.TestCase):
         p = build_plan(self.config())['effective_parameters']
         cap = contract(); del cap['recall_strategies']['layerwise']['minimum_reserve_blocks']
         with self.assertRaisesRegex(ValueError, 'reserve floor'): require_launch_features(cap, p)
+
+    def test_ninfer_normalizes_layerwise_tokens_before_admission_and_argv(self):
+        for prefill, effective_prefill in ((4095, 4032), (4352, 4096), (0, 1024)):
+            with self.subTest(prefill=prefill):
+                requested = dict(Budget=20000, Reserve=4097, Prefill=prefill,
+                                 SinkTokens=1025, RecentTokens=0, Context=24064)
+                plan = build_plan(self.config(**requested))
+                tokens = plan['token_settings']
+                effective = dict(requested, Budget=19968, Reserve=4096, Prefill=effective_prefill,
+                                 SinkTokens=1088, RecentTokens=1024)
+                self.assertEqual(tokens['requested'], requested)
+                self.assertEqual(tokens['effective'], effective)
+                self.assertEqual(tokens['sources'], {'SinkTokens': 'explicit', 'RecentTokens': 'auto'})
+                self.assertEqual({item['parameter'] for item in tokens['adjustments']},
+                                 {'Budget', 'Reserve', 'SinkTokens', 'Prefill'})
+                for flag, key in (('--kvmem-budget', 'Budget'), ('--kvmem-gen-reserve', 'Reserve'),
+                                  ('--prefill-chunk', 'Prefill'), ('--kvmem-sink-tokens', 'SinkTokens')):
+                    self.assertEqual(plan['argv'][plan['argv'].index(flag) + 1], str(effective[key]))
+                self.assertNotIn('--kvmem-recent-tokens', plan['argv'])
+
+        with self.assertRaisesRegex(ValueError, 'at least 64 prefill tokens'):
+            build_plan(self.config(Prefill=63))
+        with self.assertRaisesRegex(ValueError, 'need 4160 tokens.*effective Budget is 4096'):
+            build_plan(self.config(Budget=4096, SinkTokens=1, RecentTokens=4095))
+        with self.assertRaisesRegex(ValueError, 'at least 64 tokens after alignment'):
+            build_plan(self.config(Reserve=63))
 
     def test_worker_contract_is_required_and_never_inherited_from_legacy(self):
         p = build_plan(self.config())['effective_parameters']
@@ -324,7 +385,7 @@ class LayerwiseLauncherTest(unittest.TestCase):
                                                      LayerwiseMtpHistory='first-layer'))
 
     def test_optional_worker_window_is_per_owner_budget_plus_reserve(self):
-        p = build_plan(self.config(Budget=64, Reserve=64, Context=4096,
+        p = build_plan(self.config(Budget=128, Reserve=64, Context=4096,
             Prefill=64, SinkTokens=0, RecentTokens=0))['effective_parameters']
         require_launch_features(contract(), p)  # Older profile has no extra floor.
         with self.assertRaisesRegex(ValueError, r'Budget \+ Reserve >= 256'):
@@ -402,8 +463,10 @@ class LayerwiseLauncherTest(unittest.TestCase):
         self.assertEqual(current['effective_parameters']['Budget'], 32768)
         self.assertEqual(current['effective_parameters']['HostMiB'], 16384)
         self.assertNotIn('--kvmem-sink-tokens', current['argv'])
-        small = fixture.plan(RecallStrategy='layerwise', Budget=128, Reserve=128, SinkTokens=0, RecentTokens=0)
-        self.assertEqual(small['effective_parameters']['Budget'],128)
+        small = fixture.plan(RecallStrategy='layerwise', Budget=256, Reserve=128, SinkTokens=0, RecentTokens=0)
+        self.assertEqual(small['effective_parameters']['Budget'],256)
+        self.assertEqual(small['token_settings']['effective']['SinkTokens'],128)
+        self.assertEqual(small['token_settings']['effective']['RecentTokens'],128)
 
 
 if __name__ == '__main__':

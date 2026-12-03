@@ -5,25 +5,30 @@
 新增 `RecallStrategy=legacy|layerwise` 和五个有限激活/metadata 资源字段；
 完整字段、原生 flag、显式 OWN MTP 双策略、Gemma Guess 与 DFlash2 窗口语义见
 [分层召回配置](layerwise-recall.md)。下文旧参数对齐、评分器和 Query replay 说明属于 Legacy。
-Layerwise 的显式块值不自动取整；sink/recent 空缺与显式 0 分开处理，
-每个 worker 用独立策略能力声明实际最低 G、KV、并行和草稿组合。Radiance 新 prefill 缺省为 256。
+Layerwise 的显式 K/G 块值不自动取整；sink/recent 在 Legacy 与 Layerwise 以及全部四个原生后端之间已统一为同一契约（省略、`auto`、`0` 均走对称 auto 公式，显式正数向上对齐到整块，各至少 1 块），
+每个 worker 用独立策略能力声明实际最低 G、KV、并行和草稿组合，并通过 `keep_allocation_revision: 1` 声明支持统一保留带规则。Radiance 新 prefill 缺省为 256。
 
-## 启动参数对齐（2026-10-27）
+## 启动参数对齐与统一保留带（2026-10-27；2026-12-01 统一 sink/recent）
 
-llama.cpp 服务端与独立 CLI、PolyStrata 的默认 KV 管理块大小为 32；ninfer 仍为 64。
+llama.cpp 服务端与独立 CLI、PolyStrata 的默认 KV 管理块大小为 32；ninfer 仍为 64；Radiance 为 128。
 显式选择的块大小不因默认值改变而覆盖。PolyStrata 继续支持 32/64。
 
-Budget、Reserve、SinkTokens、RecentTokens 在容量计算前按后端实际块大小向下取整。
-ninfer 的 Prefill 按 128 向下取整；ninfer 和 PolyStrata 的 Prefill 同时限制在生效 Reserve 内。
-每个改变的参数输出一次 `KVMEM_CONFIG 参数: 请求值 -> 生效值 tokens (原因)`。
-Windows 启动预览返回 `token_settings` 的 requested、effective、block_tokens 和 adjustments；
-控制台检查页面展示这些值，启动日志记录同一调整。配置草稿保留用户输入。
+Budget、Reserve 在容量计算前按后端实际块大小向下取整；
+SinkTokens、RecentTokens 在全部后端与召回策略（Legacy / Layerwise）采用统一保留带规则：
+- 省略、`auto` 或 `0` 均选择对称 auto：`raw = clamp(ceil(1% * B), 1024, 2048)`，向上对齐到块，且不超过 `max(1, (B / block) / 4)` 块，两端各至少 1 块（因此所有后端均要求有效 `B >= 2 * block`）。
+- 显式正数 `N > 0` 按后端实际块大小**向上对齐**到整块（至少 1 块）。
+- 生效后的 `SinkTokens + RecentTokens` 不得超过 `Budget`，`Budget + Reserve` 不得超过 `Context`；超界直接报错，不静默截断。
+- 新版 worker 在 `--kvmem-capabilities` 中声明 `"keep_allocation_revision": 1`，启动日志输出 `KVMEM_KEEP sink_tokens=... recent_tokens=... sink_source=... recent_source=...`，`/props` 返回 `sink_tokens`、`recent_tokens`、`sink_source`、`recent_source`。启动器面向新版 worker 在 auto 模式下省略 `--kvmem-sink-tokens`/`--kvmem-recent-tokens`，面向缺少该能力的旧 worker 自动注入同一公式算出的显式值。
+- NInfer / Radiance 启用 DFlash2 时，运行时仍在上述解析结果之后保留 `recent >= draft_ring` 的条件窗口保底。
 
-最低容量与保护语义不变：ninfer/PolyStrata 的 Budget 至少 128；Reserve 至少一块；
-ninfer 的 Prefill/Reserve 必须容纳至少 128 个预填充 tokens。llama.cpp 保留已有的不足一块
-Budget/Reserve 补至一块规则。llama.cpp/ninfer 的 Sink=0 仍表示至少一块，PolyStrata 的
-Sink=0 仍为不额外保护前缀。llama.cpp 的 Recent 可向下取成 0；其他两个后端至少一块。
-取整后的 Sink+Recent 必须不超过 Budget，Budget+Reserve 必须不超过 Context。
+ninfer 的 Prefill 按 128 向下取整；ninfer 和 PolyStrata 的 Prefill 同时限制在生效 Reserve 内。
+每个改变的显式参数输出一次 `KVMEM_CONFIG 参数: 请求值 -> 生效值 tokens (原因)`（auto 模式不产生对齐告警）。
+Windows 启动预览与控制台检查返回 `token_settings` 的 requested、effective、sources、block_tokens 和 adjustments；
+控制台检查页面展示这些值，启动日志记录同一调整。配置草稿保留用户输入（新草稿与内置模板默认留空即 auto，已保存的显式正数原样保留）。
+
+最低容量与保护语义：所有后端的有效 Budget 至少为 `2 * block`（llama/PolyStrata 32-token 块下至少 64，NInfer/PolyStrata 64-token 块下至少 128，Radiance 128-token 块下至少 256）；Reserve 至少一块；
+ninfer 的 Prefill/Reserve 必须容纳至少 128 个预填充 tokens。llama.cpp 保留已有的不足最低块数向上补齐 Budget/Reserve 规则。
+对齐后的 Sink+Recent 必须不超过 Budget，Budget+Reserve 必须不超过 Context。
 这些组合冲突继续返回具体错误，不擅自削减历史或保护区来容纳它们。
 
 Context、输出/思考上限、Query/replay 上限和 RAM/SSD MiB 配额不套用 KV 块取整。
@@ -72,8 +77,8 @@ token_settings 表示规范化后的启动参数，不代表模型加载后的�
 | `--kvmem-host-mib H` | 全部活动与非活动历史共享的原生 KV payload RAM 硬预算，MiB；规范化后为正整数 | 两边共用；明确不包含整个进程 RAM，不把旧软上限并入此定义 |
 | `--kvmem-disk-mib D` | 全部活动与非活动历史共享的进程内 SSD 预算，MiB；0 统一表示关闭 | 两边均接受 0；D=0 时不得携带目录；启动器关闭 SSD 时不生成目录实参 |
 | `--kvmem-disk-path PATH` | 上述 SSD 层的目录；D>0 时必需，不代表跨重启持久缓存 | 配对校验使用同一规则；不与后端原生 disk-kv-path 混同 |
-| `--kvmem-sink-tokens` | B 内必须保留的前缀；0 表示后端最小一个检索块；正值按块对齐 | 同一计算规则，块粒度作为能力信息；展示有效 tokens |
-| `--kvmem-recent-tokens` | B 内必须保留的最近后缀；0 的概念是无额外后缀要求 | NInfer 当前至少一页属于能力约束，输入 0 时明确拒绝；不能把 0 静默解释成一页 |
+| `--kvmem-sink-tokens` | B 内必须保留的前缀；省略、`auto` 或 `0` 走统一对称 auto（1% B 夹紧在 1024..2048，不超过 B/4，至少 1 块）；正值按块向上对齐 | 全部后端与策略使用同一公式与校验；块粒度作为能力信息，展示来源与有效 tokens |
+| `--kvmem-recent-tokens` | B 内必须保留的最近后缀；规则与 `--kvmem-sink-tokens` 完全对称，省略、`auto` 或 `0` 均走 auto（至少 1 块），正值向上对齐 | 不再存在字面 0 或后端分叉；DFlash2 运行时仍保底覆盖 draft ring |
 | `--kvmem-lrfu` / `--no-kvmem-lrfu` | 同一个 lrfu 布尔配置；提供明确开启/关闭以覆盖模板值 | 两个扩展解析器共用定义；UI 始终使用正向标签 |
 | `--kvmem-lrfu-lambda`、`--kvmem-lrfu-top-frac`、`--kvmem-score-agg` | 分别为 [0,1] 衰减、(0,1] 命中比例、mean/max 聚合 | 名称和含义已经一致，继续沿用 |
 | `--kvmem-block-tokens`、`--kvmem-query-*`、`--kvmem-mtp-state` | 一个名称表示一种高级能力或策略 | 支持范围作为 capability，不为另一后端另起同义参数，也不强行模拟不具备的策略 |
@@ -155,8 +160,8 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | 启用 KVMem | 继承/开/关 | `--kvmem` / `--no-kvmem` | 同名 | 扩展接口统一为显式正反开关；继承在公共配置中解析为明确值 |
 | 历史选择预算 B | tokens | `--kvmem-budget` | 同名 | 新契约为正的历史选择预算；统一消除 0 的两种定义 |
 | 追加预留 R | tokens | `--kvmem-gen-reserve` | 同名 | 统一为追加工作空间；llama 当前输出限制作为待处理的适配限制 |
-| 固定前缀 | tokens | `--kvmem-sink-tokens` | 同名 | 直接沿用；0 表示一块/一页，正值按本后端粒度向下取整且至少一块/页 |
-| 最近历史 | tokens | `--kvmem-recent-tokens` | 同名 | 直接沿用；NInfer 至少 64，llama 允许 0；计入 B |
+| 固定前缀 | tokens | `--kvmem-sink-tokens` | 同名 | 直接沿用；省略、`auto` 或 `0` 走统一 auto（各至少 1 块）；正值按本后端粒度向上对齐 |
+| 最近历史 | tokens | `--kvmem-recent-tokens` | 同名 | 直接沿用；规则与 sink 完全对称，不再分叉；计入 B |
 | LRFU | 继承/开/关 | `--kvmem-lrfu` | 同名 | 公共正反开关统一；旧 EXE 关闭时移除正向开关；当前 EXE 默认关，0.18 模板开启 |
 | LRFU 衰减 | 小数 [0,1] | `--kvmem-lrfu-lambda` | 同名 | 直接沿用，默认 0.5 |
 | LRFU 命中比例 | 小数 (0,1] | `--kvmem-lrfu-top-frac` | 同名 | 直接沿用，默认 0.9 |
@@ -182,7 +187,7 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | 频率惩罚 | -2–2 | `--frequency-penalty` | 同名 | 直接沿用 |
 | 重复惩罚 | 正数 | `--repeat-penalty` / `--repetition-penalty` | 无对应项 | 保留 llama 原名；不映射到存在/频率惩罚 |
 | 随机种子 | 无符号整数或继承 | `--seed` / `-s`，uint32 | `--seed`，uint64 | 名称沿用，范围按后端；相同 seed 不承诺跨后端相同输出 |
-| 默认思考 | 继承/开/关 | `--enable-thinking` / `--no-think` | `--no-thinking`；普通聊天默认思考 | 公共 UI 正向显示；生成原生开关；不把所有模型默认推断为同一值 |
+| 思考 | 开启／关闭 | `--enable-thinking` / `--no-think` | `--thinking` / `--no-thinking` | 启动配置发出所选的原生开关 |
 | 思考预算 | 继承或 tokens | `--reasoning-budget`：-1 不限、0 立即结束、正整数 | `--default-thinking-budget`：仅正整数，省略未设置 | 公共 UI 的可移植输入为继承/正整数；llama 0 独立保留，不转换成 NInfer 关闭思考 |
 | 思考预算提示 | 文本 | `--reasoning-budget-message` | `--thinking-budget-message` | 公共 UI；保留原生名及结束控制语义 |
 | 思考强度 | 模型相关枚举 | `--reasoning-effort` | `--default-reasoning-effort` | 公共 UI；按模型和后端校验，不仅按名称翻译 |
@@ -202,7 +207,7 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | Ngram 草稿 | 无对应项 | `--ngram-draft-tokens`、`--ngram-min-match` | NInfer 可选；开启 spec 后省略宽度会默认 15，明确关闭须传 0 |
 | MTP KV 格式 | `--spec-kv-dtype` | 跟随主 KV 格式 | llama 可单独配置，NInfer 显示跟随主 KV |
 | 视觉启用 | 提供 `--mmproj` | `--vision` | 公共 UI；llama 需要独立 projector，NInfer 需要模型包含视觉资源 |
-| 视觉位置 | `--mmproj-offload` / `--no-mmproj-offload`，可选 `--mmproj-device` | `--vision-residency resident\|overlay\|cpu` | 公共 CPU/GPU 选择按后端映射，overlay 不是普通 GPU 开关，KVMem 下不可用 |
+| 视觉位置 | `--mmproj-offload` / `--no-mmproj-offload`，可选 `--mmproj-device` | `--vision-residency resident\|overlay\|cpu` | NInfer 支持 GPU 常驻、单卡 GPU Overlay 和 CPU；Overlay 需 worker 声明支持 |
 | 图像 token 控制 | `--image-min-tokens`、`--image-max-tokens` | `--vision-max-merged` | 同组展示，保留原生命名和计量含义，不承诺相同数值得到相同图像质量/大小 |
 | 视频采样 | `--video-fps` | 无对应启动项；当前 KVMem 不开放视频 | llama 高级项并按组合校验 |
 
@@ -269,9 +274,9 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | `--kvmem` / `--no-kvmem` | 默认关闭；显式开启或正 B 启用；显式关闭与预算冲突时报错 |
 | `--kvmem-budget` | 正整数 tokens；启用后默认 32768，显式 0 拒绝 |
 | `--kvmem-block-tokens` | 开启 KVMem 时必须为正；默认 128 |
-| `--kvmem-sink-tokens` | 默认 0 表示一块；正数向下取整且至少一块 |
+| `--kvmem-sink-tokens` | `N\|auto`；省略、`auto` 或 `0` 走统一对称 auto（至少一块）；正数向上对齐到整块，占用 B |
 | `--kvmem-gen-reserve` | 正整数 tokens，启用后默认 1024；R 是可复用追加空间；持续输出按 DecodePressure 腾空间 |
-| `--kvmem-recent-tokens` | 非负 tokens，默认 64；按 block 向下取整，占用 B；默认 block=32 时保留两个块 |
+| `--kvmem-recent-tokens` | `N\|auto`；规则与 `--kvmem-sink-tokens` 完全对称（省略、`auto` 或 `0` 走 auto，正数向上对齐到整块），占用 B |
 | `--kvmem-method` | 文档化选项 recency/retrieval；默认 retrieval；解析还接受 retrieve |
 | `--kvmem-lrfu` / `--no-kvmem-lrfu` | 开启/关闭历史衰减排序；默认关，后出现的开关覆盖前者 |
 | `--kvmem-lrfu-lambda` | [0,1]，默认 0.5 |
@@ -386,8 +391,8 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | `--kvmem-budget` | B，启用后默认 32768；必须 >=128 且为 64 的整数倍；显式 0 拒绝 |
 | `--kvmem-gen-reserve` | R，启用后默认 1024；必须 >=64 且为 64 的整数倍 |
 | `--kvmem-host-mib` | H，MiB，启用后默认 16384；必须为正；为原生 KV payload 硬预算 |
-| `--kvmem-sink-tokens` | 默认 0 表示一页 64 tokens；正值向下取整且至少一页 |
-| `--kvmem-recent-tokens` | 默认 64；开启 KVMem 时至少 64；按整页向下取整 |
+| `--kvmem-sink-tokens` | `N\|auto`；省略、`auto` 或 `0` 走统一对称 auto（至少一页 64 tokens）；正值按整页向上对齐 |
+| `--kvmem-recent-tokens` | `N\|auto`；与 `--kvmem-sink-tokens` 对称（省略、`auto` 或 `0` 走 auto，至少一页 64 tokens；正值向上对齐；DFlash2 保底覆盖 draft ring） |
 | `--kvmem-sessions` | 非活动 Host 历史数，1–16，默认 4 |
 | `--kvmem-disk-path` | 进程内公共 SSD 层目录 |
 | `--kvmem-disk-mib` | 非负整数 MiB；0 关闭且目录须省略，正值必须配目录 |
@@ -491,10 +496,10 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | 原生参数 | 输入和原生行为 |
 |---|---|
 | `--vision` | 启用模型的视觉资源，默认关；原生视频能力不代表 KVMem 视频可用 |
-| `--vision-residency` | resident/overlay/cpu，默认 resident；KVMem 仅 resident/cpu |
+| `--vision-residency` | resident/overlay/cpu，默认 resident；KVMem 的 overlay 需要单张 GPU 和配套 worker |
 | `--vision-cpu` | 同时启用 vision 并选择 CPU |
 | `--cpu-vision-idle-seconds` | Qwen CPU视觉权重按需加载；最后一个编码器释放后空闲超时卸载，默认300秒，0禁用自动卸载 |
-| `--vision-offload` | 必须带 on/off；on 选择 overlay，off 选择 resident，本身不启用 vision；KVMem 下不允许 on |
+| `--vision-offload` | 必须带 on/off；on 选择 overlay，off 选择 resident，本身不启用 vision；统一启动器使用 vision-residency |
 | `--vision-max-merged` | 每媒体项 merged tokens，64–16384；默认 16384，CPU 且未显式指定时为 256 |
 | `--media-cache-mib` | 保留的预处理媒体，默认 1024 MiB；0 关闭 |
 | `--media-live-mib` | 正整数 MiB；活跃预处理媒体总预算，默认 2048 |
@@ -585,7 +590,7 @@ Windows 启动器先按原生参数顺序解析 `WorkerArgs` 中的 Context、Pr
 |---|---|---|
 | NInfer KVMem 开启 | 归一化后 B>=128、R>=64，均为 64 的倍数；B+R>=256 且不超过 max-context；H>0；prefill 为 128 的倍数且 <=R | 先自动取整并显示生效值，再校验最低容量及组合约束 |
 | NInfer KV 总容量 | KVMem 按 (B+R)×并发生成；显式 kv-capacity 必须与之相等，不能为 auto | 展示推导值；不再提供一个相互独立的自动容量开关 |
-| sink/recent | 占用 B；NInfer 按 64 向下取整，sink 至少一页，recent 至少一页，二者不能超过 B | 同时展示输入值和有效值；媒体等其他必选区域还受运行时准入校验 |
+| sink/recent | 占用 B；全部后端统一：`0`/`auto`/省略走对称 auto，正值按块向上对齐，各至少一块，二者之和不能超过 B | 同时展示来源（auto/显式）、输入值和有效值；媒体等其他必选区域还受运行时准入校验 |
 | 默认输出 | llama 接受 -1 或正数；NInfer 只接受正数，省略为动态预算；两边显式 0 均不可作为公共关闭值 | 公共 UI 使用“后端默认”与“固定上限” |
 | R 与输出 | llama 当前开启 KVMem 时，R>0 会限制单次输出；NInfer 可在输出中复用 B+R 追加空间 | R 的公共定义只表示追加工作空间；当前限制如实展示，行为对齐须单独完成正确性设计和回归 |
 | 会话数 | 两边 sessions 均只计非活动历史；llama 的旧 conversations 仅显式兼容 | llama 在请求退出时执行配额，活动与切换中的状态不得淘汰；排队中的缓存预览可失效并重算 |
@@ -600,7 +605,7 @@ Windows 启动器先按原生参数顺序解析 `WorkerArgs` 中的 Context、Pr
 | NInfer 快速预填充 | 当前 KVMem 仅允许 int8/rk8v4/rk4v4/rk4v4-e8/rk2v4-e8；具体有效 chunk 可能被调整 | 格式切换时重新校验，展示调整结果 |
 | llama 多卡 | 显式选择至少两张同一 CUDA 后端的设备；不允许重复设备；需要 gpu-layers=all 和 layer/tensor；比例列表逐卡对应；row 被服务拒绝 | 切分方式、GPU 层数和设备列表一起校验；不因解析器识别 row 就展示为可用 |
 | GPU 顺序 | NInfer devices 与 device 互斥；stage-layers 依赖多卡；设备要求匹配 compute capability | UUID 持久保存，启动时解析可见索引；不假定索引长期稳定 |
-| NInfer KVMem 模式 | 不支持模型路由、休眠、graft、Flash Next 家族、overlay 视觉、并行 prefill、非 default CUDA memory policy | 参数仍保留在原生清单；当前配置禁用并说明原因 |
+| NInfer KVMem 模式 | 不支持模型路由、休眠、graft、Flash Next 家族、并行 prefill、非 default CUDA memory policy | 参数仍保留在原生清单；当前配置禁用并说明原因 |
 | NInfer 原生缓存 | catalog/hybrid 与 KVMem 历史管理不是同一套；KVMem 明确拒绝多项模式和专属参数，部分其他缓存字段被解析后原生缓存路径关闭 | UI 禁用不适用的原生缓存配置；不要把“参数被接受”标为“对 KVMem 生效”；no-prefix-reuse、derive-session-keys 单独保留 |
 | NInfer no-prefix-reuse | 与 derive-session-keys 和相应原生缓存容量/目录设置冲突 | 关闭复用时检查依赖项，不悄悄保留矛盾设置 |
 | NInfer hybrid | 与 catalog 专属参数、显式 original 模式和多卡 pipeline 互斥；prefix-cache-file 需要 Host 层 | 作为原生模式独立配置，不混入 KVMem SSD |
@@ -647,7 +652,7 @@ Windows 启动器先按原生参数顺序解析 `WorkerArgs` 中的 Context、Pr
 | B/R/H | 启用后默认 32768 / 1024 / 16384 MiB | 相同 |
 | sessions | 4，非活动历史 | 相同；能力范围 1–16 |
 | KV 格式 | q8_0 | bf16 |
-| sink/recent 输入默认 | 0 / 64；按本后端块粒度规范化 | 相同；64-token 页 |
+| sink/recent 输入默认 | `0`（auto）；按统一对称 auto 公式与本后端块粒度规范化（各至少一块） | 相同；64-token 页 |
 | LRFU/聚合 | 关 / mean | 关 / mean |
 | 输出预算 | n-predict=-1，仍受 generation limit | 动态上下文和并发准入预算 |
 | 推测解码 | 关闭 | 关闭；启用 spec 后默认 ngram=15，仍须指定有效 drafts |
@@ -681,17 +686,16 @@ UI 只提供常用设置，不复制完整原生命令行。以下名称属于 U
 | `ModelAlias` | 服务与并发 → 高级 | `--alias NAME` | `--model-id NAME` |
 | `LogLevel` | 服务与并发 → 高级 | `--verbosity`：off=0、error=1、warning=2、info=3、trace=4、debug=5 | `--log-level` 对应文字值 |
 | `ChatTemplateFile` | 模板与图像 → 高级 | `--chat-template-file PATH` | `--chat-template PATH`（此处原生含义就是文件） |
-| `ThinkingMode` | 生成与思考 | default 不传覆盖，on=`--enable-thinking`，off=`--no-think` | default 不传覆盖，off=`--no-thinking`；缺少原生启动 on 选项，UI 禁用 on，不模拟成其他参数 |
+| `ThinkingMode` | 生成与思考 | on=`--enable-thinking`，off=`--no-think` | on=`--thinking`，off=`--no-thinking` |
 | `Concurrency` | 服务与并发 | `--parallel N`，1–8；当前控制台单卡，允许公共 SSD，H 需容纳所有并发工作集 | `--max-concurrency N`，1–8 |
 
-模型名、日志和模板文件留空时不产生覆盖参数；思考模式继承各自原生默认，不能把 llama 的默认关闭和 NInfer 的模型默认描述为相同的运行状态。思考预算仍仅对 NInfer 开放，UI 关闭思考时不发送预算。温度、top-p 等继续交给聊天请求。
+模型名、日志和模板文件留空时省略对应的覆盖参数。启动配置提供开启和关闭两种思考选项。旧版配置中的 `default` 仍可由脚本与 API 读取。需要选择的旧草稿会在启动前提示用户。关闭思考时，界面省略思考预算与强度。温度、top-p 等在聊天请求中设置。
 
 密钥支持随机生成与显示/隐藏，只在页面内存和正在运行的控制器/worker 中保留。浏览器草稿、个人模板和控制器保存的草稿都排除密钥；刷新后重启服务需要重新输入。预览/复制命令使用 `<redacted>`，手动执行前要替换占位符。控制器不把密钥写入启动计划临时 JSON；状态只报告是否配置，日志接口屏蔽已用密钥。当前控制器对自己管理的服务自动携带密钥读取健康状态和固定监控路由；外部聊天客户端仍须提供密钥。
 
 启动器的同一设置不能同时从命名字段和 `WorkerArgs` 覆盖。未使用相应命名字段时，直接脚本仍可保留原有原生高级参数；UI 的原生参数数组继续使用小范围白名单，不开放任意参数传递。
 
-NInfer 启动器和 UI 另提供 `ReasoningEffort` 与 `PreserveThinking`，分别映射到
-`--default-reasoning-effort` 与 `--preserve-thinking`；当前两个控件只对 NInfer 开放。
+NInfer 的 `ReasoningEffort` 映射到 `--default-reasoning-effort`，`PreserveThinking` 映射到 `--preserve-thinking` 或 `--no-preserve-thinking`。旧版 NInfer 支持的开关以启动预检为准。
 思考模式为 off 时不得设置思考强度；保留历史思考独立控制。`ThinkingBudget` 保持原有映射。
 UI 继续通过 JSON 参数数组调用内部脚本。直接脚本增加 `WorkerArgsFile`，读取 UTF-8 JSON
 字符串数组，和 `WorkerArgs` 互斥，读取后走同一套冲突校验及原生参数编码。

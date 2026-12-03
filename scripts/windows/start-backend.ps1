@@ -6,6 +6,7 @@ param(
     [string]$Worker,
     [string]$Tokenizer,
     [string]$PolystrataSource,
+    [string]$RocmPath,
     [string]$Python,
     [string]$VisionWorker,
     [string]$Mmproj,
@@ -31,7 +32,7 @@ param(
     [ValidateSet(32,64)][int]$BlockTokens = 32,
     [ValidateRange(32, 2147483647)][int]$Reserve = 1024,
     [ValidateRange(1, 1048576)][int]$HostMiB = 16384,
-    [ValidateRange(1, 2147483647)][int]$Prefill = 128,
+    [ValidateRange(0, 2147483647)][int]$Prefill = 128,
     [ValidateRange(0, 2147483647)][int]$MaxTokens = 1024,
     [string]$KvType,
     [string]$KvTypeK,
@@ -49,13 +50,14 @@ param(
     [ValidateRange(1, 16)][int]$RetainedSessions = 4,
     [ValidateRange(0, 2147483647)][int]$CacheMinTokens = 0,
     [switch]$Vision,
-    [ValidateSet('resident', 'cpu')][string]$VisionResidency = 'resident',
+    [ValidateSet('resident', 'cpu', 'overlay')][string]$VisionResidency = 'resident',
+    [ValidateSet('vram', 'ram')][string]$EmbeddingPlacement = 'vram',
     [ValidateRange(0, 2147483647)][int]$CpuVisionIdleSeconds = 300,
     [ValidateRange(1, 16384)][int]$VisionTokens = 1024,
     [ValidateSet('off', 'auto')][string]$DeviceProfile = 'off',
     [ValidateRange(0, 2147483647)][int]$ThinkingBudget = 0,
-    [ValidateRange(0, 2147483647)][int]$SinkTokens = 12288,
-    [ValidateRange(0, 2147483647)][int]$RecentTokens = 1024,
+    [ValidateRange(0, 2147483647)][int]$SinkTokens = 0,
+    [ValidateRange(0, 2147483647)][int]$RecentTokens = 0,
     [ValidateSet('legacy', 'layerwise')][string]$RecallStrategy = 'legacy',
     [ValidateSet('upstream-global', 'first-layer')][string]$LayerwiseMtpHistory,
     [ValidateRange(0, 2147483647)][int]$LayerwiseActivationRamMiB,
@@ -63,6 +65,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseMetadataMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseCheckpointTarget,
+    [switch]$LayerwiseSampleThinking,
     [ValidateRange(1, 2147483647)][int]$LayerwiseActivationMetadataMiB,
     [ValidateSet('page-softmax', 'meanq-cosine')][string]$QueryScorer = 'page-softmax',
     [ValidateRange(0.0, 1.0)][double]$GraphAlpha,
@@ -104,14 +107,14 @@ if ($Backend -eq 'ninfer') {
     $capabilities.checkpoint_recompute_min_revision = 1
     $capabilities.supported_combinations = @{
         text = @{ kv = @('bf16', 'int8', 'fp8', 'nvfp4', 'k8v4', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'); max_concurrency = 8; mtp_drafts = @(0..15) }
-        images = @{ kv = @('bf16', 'int8', 'fp8', 'nvfp4', 'k8v4', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'); max_concurrency = 8; residency = @('resident', 'cpu') }
+        images = @{ kv = @('bf16', 'int8', 'fp8', 'nvfp4', 'k8v4', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'); max_concurrency = 8; residency = @('resident', 'cpu', 'overlay') }
         rk8v4 = @{ max_concurrency = 8; text_only = $false }
         cold_disk = @{ enabled = $false; reason = 'replaced_by_process_local_tiering' }
         active_disk = @{ enabled = $true; shared_active_idle_quota = $true; max_concurrency = 8 }
         ngram = @{ max_concurrency = 8; text_only = $false; image_kv = @('bf16', 'int8', 'fp8', 'nvfp4', 'k8v4', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'); requires_speculative = @('mtp', 'dflash2'); max_drafts = 63; concurrent_max_drafts = 15; wide_max_concurrency = 1; concurrent_width_policy = 'clamp_to_15' }
         lookup_ngram = @{ enabled = $false; reason = 'legacy_path_disabled'; replacement = '--ngram-draft-tokens --ngram-min-match' }
         adaptive_mtp = @{ max_concurrency = 8; text_only = $false; ngram = $true; ngram_max_concurrency = 8; ngram_concurrent_max_drafts = 15; cold_disk = $false }
-        fast_prefill = @{ kv = @('int8', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'); text_only = $false; max_concurrency = 8; residency = @('resident', 'cpu'); cold_disk = $false }
+        fast_prefill = @{ kv = @('int8', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'); text_only = $false; max_concurrency = 8; residency = @('resident', 'cpu', 'overlay'); cold_disk = $false }
         multi_gpu = @{ mode = 'layer'; modes = @('layer', 'tensor'); tensor_attention = @('heads'); tensor_split = $true;
             heads_tensor_parallel_min_revision = 1; max_devices = 8; vision_residency = @('resident', 'cpu'); mtp = $true; host_history = 'shared' }
         video = $false
@@ -124,13 +127,19 @@ if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
         text=@{architectures=@('qwen35moe','gemma4','inkling2_loop');kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;max_devices=1}
-        inkling2=@{platform='windows-cuda';kv=@('f16','fp8');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$false;speculative_decoding=$true;batch_mtp=$true}
+        inkling2=@{platform='windows-cuda-or-hip';kv=@('f16','fp8','q8_0');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$false;batch_fallback='ordinary_decode'}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}
         query=@{scorers=@('page-softmax','meanq-cosine');bounded_replay=$true;tool_continuation='resident_pressure'}
     }
 }
 if ($Describe) { $capabilities | ConvertTo-Json -Depth 4; return }
+if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('RocmPath')) {
+    throw 'RocmPath configures PolyStrata HIP in this launcher'
+}
+if ($Backend -ne 'ninfer' -and $PSBoundParameters.ContainsKey('EmbeddingPlacement')) {
+    throw 'EmbeddingPlacement configures NInfer only in this launcher'
+}
 if ($Backend -ne 'llamacpp' -and ($Lora -or $PSBoundParameters.ContainsKey('LoraScale'))) { throw 'Lora configures llama.cpp only' }
 if ($Backend -ne 'ninfer' -and $PSBoundParameters.ContainsKey('CheckpointExtraRecomputeTokens')) {
     throw '-CheckpointExtraRecomputeTokens configures NInfer only'
@@ -143,11 +152,11 @@ if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('BlockTokens')
     throw '-BlockTokens configures PolyStrata in this launcher'
 }
 if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Prefill')) { $Prefill=512 }
+if ($Prefill -eq 0 -and $Backend -ne 'ninfer') { throw "Prefill must be positive for $Backend" }
 $resolvedBlock = if ($Backend -eq 'llamacpp') { 32 } else { $BlockTokens }
 # A native logical-batch override must not change the independently emitted ubatch.
 $llamaPhysicalPrefill=$Prefill
 $tokenInputs = Resolve-KVMemTokenOverrides $Backend $WorkerArgs $Context $Prefill $resolvedBlock
-if($RecallStrategy -ne 'layerwise' -and $Budget -lt 128) {throw 'Legacy Budget must be at least 128 tokens'}
 $WorkerArgs = @($tokenInputs.WorkerArgs)
 $resolvedBlock = $tokenInputs.BlockTokens
 $resolvedContext = $tokenInputs.Context
@@ -210,14 +219,17 @@ foreach ($setting in @(
     @('ModelAlias', '^(-a|--alias|--model-id)(=|$)'),
     @('LogLevel', '^(-lv|--verbosity|--log-verbosity|--log-level)(=|$)'),
     @('ChatTemplateFile', '^--chat-template(-file)?(=|$)'),
-    @('ThinkingMode', '^--(enable-thinking|no-think(ing)?)(=|$)'),
+    @('ThinkingMode', '^--(thinking|enable-thinking|no-think(ing)?)(=|$)'),
     @('ReasoningEffort', '^--(default-reasoning-effort|reasoning-effort)(=|$)'),
     @('ThinkingBudget', '^--(default-thinking-budget|reasoning-budget)(=|$)'),
     @('MaxTokens', '^(-n|--n-predict|--predict|--default-max-tokens)(=|$)'),
     @('Vision', '^--(mmproj|mmproj-offload|no-mmproj-offload|mmproj-device|image-max-tokens)(=|$)'),
+    @('VisionResidency', '^--vision-(residency|offload|cpu)(=|$)'),
+    @('EmbeddingPlacement', '^--embedding-residency(=|$)'),
     @('Mmproj', '^--mmproj(=|$)'),
     @('Lora', '^--lora(-scale)?(=|$)'),
-    @('PreserveThinking', '^--(preserve-thinking|chat-template-kwargs)(=|$)'),
+    @('PreserveThinking', '^--((no-)?preserve-thinking|chat-template-kwargs)(=|$)'),
+    @('LayerwiseSampleThinking', '^--(no-)?kvmem-layerwise-sample-thinking(=|$)'),
     @('CpuVisionIdleSeconds', '^--cpu-vision-idle-seconds(=|$)'),
     @('Concurrency', '^(-np|--parallel|--max-concurrency)(=|$)')
 )) {
@@ -236,8 +248,8 @@ if ($ChatTemplateFile) {
     if (!(Test-Path -LiteralPath $ChatTemplateFile -PathType Leaf)) { throw 'ChatTemplateFile must be an existing template file' }
     $ChatTemplateFile = (Resolve-Path -LiteralPath $ChatTemplateFile).Path
 }
-if ($Backend -eq 'ninfer' -and $ThinkingMode -eq 'on') {
-    throw 'NInfer has no native thinking-on startup override; use default or off (requests can select thinking)'
+if ($ThinkingMode -eq 'on' -and $ReasoningEffort -eq 'none') {
+    throw 'ThinkingMode on requires a reasoning effort that enables thinking'
 }
 if ($Backend -eq 'ninfer' -and $ThinkingMode -eq 'off' -and
     ($ReasoningEffort -or @($WorkerArgs | Where-Object { $_ -match '^--default-reasoning-effort(=|$)' }).Count)) {
@@ -308,15 +320,8 @@ if ($Backend -eq 'ninfer') {
     if ($FastPrefill -and ($KvType -notin @('int8', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'))) {
         throw 'Fast prefill requires INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8'
     }
-    if ($VisionResidency -ne 'resident' -and !$Vision) { throw 'CPU Vision requires -Vision' }
-    if ($RecallStrategy -ne 'layerwise') {
-        if ($RecentTokens -lt 64) { throw 'ninfer -RecentTokens must be at least 64 to keep the newest append page' }
-        $sinkBlocks = if ($SinkTokens -lt 64) { 1 } else { [int][Math]::Floor($SinkTokens / 64) }
-        $recentBlocks = [int][Math]::Floor($RecentTokens / 64)
-        if (($sinkBlocks + $recentBlocks) * 64 -gt $Budget) {
-            throw 'ninfer sink and recent tokens exceed -Budget after rounding down to 64-token pages'
-        }
-    }
+    if ($VisionResidency -eq 'cpu' -and !$Vision) { throw 'CPU Vision requires -Vision' }
+    if ($VisionResidency -eq 'overlay' -and (!$Vision -or $gpuIds.Count -ne 1)) { throw 'GPU Vision overlay requires -Vision and a single GPU' }
     if ($RecallStrategy -ne 'layerwise' -and $NgramDrafts -and (!$MtpDrafts -or
         ([Math]::Max($MtpDrafts, $NgramDrafts) + $MtpDrafts) -gt $Reserve)) {
         throw 'ngram requires MTP and reserve >= max(MTP drafts, effective ngram drafts) + MTP drafts'
@@ -327,8 +332,9 @@ if ($Backend -eq 'ninfer') {
     $nativeArgs = @($Model, '--host', $ListenHost, '--port', "$Port", '--max-context', "$resolvedContext",
         '--max-concurrency', "$Concurrency", '--prefill-chunk', "$Prefill",
         '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve", '--kvmem-host-mib', "$HostMiB",
-        '--kvmem-sink-tokens', "$SinkTokens", '--kvmem-recent-tokens', "$RecentTokens",
         '--kvmem-sessions', "$RetainedSessions", '--kv-dtype', $KvType, '--device-profile', $DeviceProfile)
+    if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
+    if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
     if ($MaxTokens -gt 0) { $nativeArgs += @('--default-max-tokens', "$MaxTokens") }
     if ($gpuIds.Count -gt 1) { $nativeArgs += @('--devices', ((0..($gpuIds.Count - 1)) -join ',')) }
     else { $nativeArgs += @('--device', '0') }
@@ -344,12 +350,16 @@ if ($Backend -eq 'ninfer') {
         '--ngram-draft-tokens', "$NgramDrafts", '--ngram-min-match', "$NgramMinMatch") }
     if ($AdaptiveMtp) { $nativeArgs += '--adaptive-mtp' }
     if ($FastPrefill) { $nativeArgs += '--fast-prefill-kernel' }
+    if ($EmbeddingPlacement -eq 'ram') { $nativeArgs += @('--embedding-residency', 'host') }
     if ($Vision) { $nativeArgs += @('--vision', '--vision-residency', $VisionResidency, '--vision-max-merged', "$VisionTokens") }
     if ($Vision -and $VisionResidency -eq 'cpu') { $nativeArgs += @('--cpu-vision-idle-seconds', "$CpuVisionIdleSeconds") }
     if ($ThinkingBudget -gt 0) { $nativeArgs += @('--default-thinking-budget', "$ThinkingBudget") }
     if ($ReasoningEffort) { $nativeArgs += @('--default-reasoning-effort', $ReasoningEffort) }
-    if ($PreserveThinking) { $nativeArgs += '--preserve-thinking' } # false/unset inherits the model template
+    if ($PSBoundParameters.ContainsKey('PreserveThinking')) {
+        $nativeArgs += $(if ($PreserveThinking) { '--preserve-thinking' } else { '--no-preserve-thinking' })
+    }
 } else {
+    if ($VisionResidency -eq 'overlay') { throw 'GPU Vision overlay is only supported by NInfer' }
     # Legacy KvType still sets both sides. Explicit K/V values override that base;
     # emit separate native flags when either independent value was requested.
     $separateKv = $PSBoundParameters.ContainsKey('KvTypeK') -or $PSBoundParameters.ContainsKey('KvTypeV')
@@ -375,8 +385,9 @@ if ($Backend -eq 'ninfer') {
     } else { $nativeArgsSpec = @() }
     $nativeArgs = @('-m', $Model, '--host', $ListenHost, '--port', "$Port", '-c', "$resolvedContext",
         '-n', $(if ($MaxTokens -eq 0) { '-1' } else { "$MaxTokens" }), '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve",
-        '-b', "$Prefill", '-ub', "$llamaPhysicalPrefill",
-        '--kvmem-sink-tokens', "$SinkTokens", '--kvmem-recent-tokens', "$RecentTokens")
+        '-b', "$Prefill", '-ub', "$llamaPhysicalPrefill")
+    if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
+    if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
     if ($separateKv) { $nativeArgs += @('--cache-type-k', $effectiveK, '--cache-type-v', $effectiveV) }
     else { $nativeArgs += @('--kv-dtype', $KvType) }
     $nativeArgs += @('--kvmem-host-mib', "$HostMiB", '--kvmem-sessions', "$RetainedSessions")
@@ -413,7 +424,7 @@ if ($LogLevel) {
     else { $nativeArgs += @('--verbosity', "$(@{off=0; error=1; warning=2; info=3; trace=4; debug=5}[$LogLevel])") }
 }
 if ($ThinkingMode -eq 'off') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--no-thinking' } else { '--no-think' }) }
-if ($ThinkingMode -eq 'on') { $nativeArgs += '--enable-thinking' }
+if ($ThinkingMode -eq 'on') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--thinking' } else { '--enable-thinking' }) }
 $nativeArgs += '--kvmem'
 if ($CacheMinTokens -gt 0) { $nativeArgs += @('--kvmem-cache-min-tokens', "$CacheMinTokens") }
 if ($Backend -eq 'llamacpp') { $nativeArgs += @('--kvmem-block-tokens', "$resolvedBlock") }
@@ -431,15 +442,19 @@ if ($RecallStrategy -ne 'layerwise') {
     }
 }
 $nativeArgs += @(Get-KVMemQueryScoringArgs $scoringParameters)
-$nativeArgs = @(Remove-KVMemImplicitRecallBands $nativeArgs $PSBoundParameters)
 if($RecallStrategy -eq 'layerwise' -and @($WorkerArgs | Where-Object {$_ -match '^--(kvmem-mtp-state|spec[^=]*|draft[^=]*|mtp[^=]*|adaptive-mtp|ngram[^=]*)(=|$)'}).Count) {throw 'Use named layerwise speculative settings; WorkerArgs cannot override the qualified draft owner'}
+$workerArgsInsertAt = $nativeArgs.Count
 $nativeArgs += $WorkerArgs
 $effective=@{};foreach($entry in $PSBoundParameters.GetEnumerator()) {if($entry.Key -ne 'ApiKey'){$effective[$entry.Key]=$entry.Value}}
 foreach($name in @('Backend','Model','Worker','Gpu','Concurrency','KvType','Budget','Reserve','HostMiB','RetainedSessions','MaxTokens','Context','Prefill','Vision','VisionResidency','NgramDrafts','TensorParallel')) {$effective[$name]=Get-Variable -Name $name -ValueOnly}
+foreach ($name in @('SinkTokens','RecentTokens')) {
+    $effective[$name] = [int]$tokenPlan.effective[$name]
+}
 $effective.BlockTokens=$resolvedBlock;$effective.SpeculativeMode=$SpeculativeMode;$effective.DraftTokens=$MtpDrafts
 $effective.CacheMinTokens=$CacheMinTokens
 $effective.DraftPolicy=if($AdaptiveMtp){'adaptive'}else{'fixed'}
 $effective.Vision=[bool]$Vision;$effective.TensorParallel=[bool]$TensorParallel;$effective.AdaptiveMtp=[bool]$AdaptiveMtp
+if ($PSBoundParameters.ContainsKey('LayerwiseSampleThinking')) { $effective.LayerwiseSampleThinking = [bool]$LayerwiseSampleThinking }
 if ($DiskPath) { $effective.DiskPath=$DiskPath; $effective.DiskMiB=$DiskMiB }
 $launchEnvironment = @{ CUDA_VISIBLE_DEVICES = $Gpu; CUDA_DEVICE_ORDER = 'PCI_BUS_ID' }
 if ($Backend -eq 'ninfer') {
@@ -462,7 +477,10 @@ if ($DryRun) {
 Invoke-KVMemRecallWorkerCheck $Worker $effective $root
 $fullQueryReplay = $Backend -eq 'ninfer' -and $RecallStrategy -ne 'layerwise' -and
     ($scoringParameters.QueryMaxTokens -eq 0 -or $scoringParameters.QueryReplayMaxTokens -eq 0)
-if ($fullQueryReplay -or $Lora -or $TensorParallel -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0) {
+$legacyOverlay = $VisionResidency -eq 'overlay' -and $RecallStrategy -eq 'legacy'
+$autoKeepBands = ($tokenPlan.sources.SinkTokens -eq 'auto') -or ($tokenPlan.sources.RecentTokens -eq 'auto')
+$strictProbe = $fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0
+if ($strictProbe -or $autoKeepBands) {
     $probeInfo = New-KVMemProcessInfo $Worker @('--kvmem-capabilities')
     $probeInfo.RedirectStandardOutput = $true
     $probeInfo.RedirectStandardError = $true
@@ -473,15 +491,34 @@ if ($fullQueryReplay -or $Lora -or $TensorParallel -or $CheckpointExtraRecompute
         $null = $probe.Start()
         $stdout = $probe.StandardOutput.ReadToEndAsync()
         $stderr = $probe.StandardError.ReadToEndAsync()
-        if (!$probe.WaitForExit(10000)) { $probe.Kill(); $probe.WaitForExit(); throw 'NInfer capability probe timed out' }
-        $contract = $stdout.Result | ConvertFrom-Json
+        if (!$probe.WaitForExit(10000)) {
+            $probe.Kill(); $probe.WaitForExit()
+            if ($strictProbe) { throw 'Worker capability probe timed out' }
+            $contract = $null
+        } elseif ($probe.ExitCode -ne 0) {
+            if ($strictProbe) { throw 'Worker capability probe failed' }
+            $contract = $null
+        } else {
+            try { $contract = $stdout.Result | ConvertFrom-Json }
+            catch {
+                if ($strictProbe) { throw }
+                $contract = $null
+            }
+        }
         $revision = if ($contract) { $contract.PSObject.Properties['heads_tensor_parallel_revision'] } else { $null }
-        if ($probe.ExitCode -ne 0) { throw 'NInfer capability probe failed' }
         $queryRevision = if ($contract) { $contract.PSObject.Properties['legacy_query_replay_revision'] } else { $null }
         $workerBackend = if ($contract) { $contract.PSObject.Properties['backend'] } else { $null }
         if ($fullQueryReplay -and (!$workerBackend -or $workerBackend.Value -ne 'ninfer' -or !$queryRevision -or
             ($queryRevision.Value -isnot [int] -and $queryRevision.Value -isnot [long]) -or $queryRevision.Value -lt 1)) {
             throw 'This worker does not support NInfer full Query/replay (zero token limits); update the complete NInfer package, or explicitly set both QueryMaxTokens and QueryReplayMaxTokens to positive limits'
+        }
+        if ($legacyOverlay) {
+            $residency = $contract
+            foreach ($key in @('recall_strategies', 'layerwise', 'vision_residency')) {
+                $property = if ($residency) { $residency.PSObject.Properties[$key] }
+                $residency = if ($property) { $property.Value }
+            }
+            if ('overlay' -notin $residency) { throw 'This worker does not support NInfer GPU Vision overlay; update the backend' }
         }
         $loraCapability = if ($contract) { $contract.PSObject.Properties['fixed_lora'] } else { $null }
         if ($Lora -and (!$loraCapability -or $loraCapability.Value -isnot [bool] -or !$loraCapability.Value)) {
@@ -500,6 +537,20 @@ if ($fullQueryReplay -or $Lora -or $TensorParallel -or $CheckpointExtraRecompute
         if ($CheckpointExtraRecomputeTokens -gt 0 -and (!$checkpointRevision -or
             ($checkpointRevision.Value -isnot [int] -and $checkpointRevision.Value -isnot [long]) -or $checkpointRevision.Value -lt 1)) {
             throw 'Worker does not support checkpoint recompute limits; update the complete NInfer package'
+        }
+        if ($autoKeepBands) {
+            $keepRev = if ($contract) { $contract.PSObject.Properties['keep_allocation_revision'] } else { $null }
+            $supportsUnifiedKeep = $keepRev -and ($keepRev.Value -is [int] -or $keepRev.Value -is [long]) -and $keepRev.Value -ge 1
+            if (!$supportsUnifiedKeep) {
+                $compatKeep = @()
+                if ($tokenPlan.sources.SinkTokens -eq 'auto') { $compatKeep += @('--kvmem-sink-tokens', "$SinkTokens") }
+                if ($tokenPlan.sources.RecentTokens -eq 'auto') { $compatKeep += @('--kvmem-recent-tokens', "$RecentTokens") }
+                if ($compatKeep.Count -gt 0) {
+                    $prefixArgs = if ($workerArgsInsertAt -gt 0) { @($nativeArgs[0..($workerArgsInsertAt - 1)]) } else { @() }
+                    $tailArgs = if ($workerArgsInsertAt -lt $nativeArgs.Count) { @($nativeArgs[$workerArgsInsertAt..($nativeArgs.Count - 1)]) } else { @() }
+                    $nativeArgs = @($prefixArgs) + @($compatKeep) + @($tailArgs)
+                }
+            }
         }
     } finally { $probe.Dispose() }
 }

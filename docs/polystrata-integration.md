@@ -1,34 +1,36 @@
 # PolyStrata integration
 
-The integration pins upstream main at
-`36e654b1b7eb4cb462202445be296ba012c75edf`. This follows
-`v0.2.20-poly.4` and includes the Inkling decode-window fix. The ordered patches in
+The integration pins upstream `v0.2.20-poly.8` at
+`6864a41cbb95146577f2d53c49c2542239256c46`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
-Gemma 4 and Inkling 2 Mini and the corresponding Terminal frontend. Prepare the source with
+Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
+Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
+`Gemma4::twin_cover()`, spill-only chunked D2H with in-place GPU D2D compaction,
+Inkling 2 Mini vision and default sampling, and the corresponding Terminal
+frontend with multimodal `GeneratedHistory`). Prepare the source with
 `scripts/prepare-backends.py --backend polystrata` and configure
 `backends/polystrata/engine`. Source launches locate the frontend in
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
 Qwen35MoE uses F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
-Inkling 2 Mini supports FP16 and FP8 E4M3 KV for KVMem on Windows CUDA.
+Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
+and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
-`--kv-resident` uses its own host-backed cache.
-HIP support remains experimental.
+`--kv-resident` uses its own host-backed cache. Windows AMD HIP console
+launching, ADLX telemetry and ROCm packaging are available for compatible
+RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
+targets and local validation.
 
-Windows CUDA qualification for the preceding `v0.2.19-poly.1` pin used an RTX 5050 Laptop and a
-4096-token prefill chunk. Qwen35MoE passed Q8_0 prefix reuse, bounded replay
-with SSD readback, two-slot ordinary decode, and solo embedded MTP. Gemma 4
-passed F16 bounded replay and int8k two-slot ordinary decode, CPU vision
-with a compatible vision worker, and recovery after a client disconnect.
-The inherited KVMem startup check still rejects the external Gemma 4
-assistant on this revision. The MTP results below refer to earlier
-qualification builds.
+Windows CUDA qualification on `v0.2.20-poly.8` covered Qwen35MoE, Gemma 4 26B-A4B
+and Inkling 2 Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M
+(HIP `gfx1101`, 12 GB). External Gemma 4 assistant MTP remains disabled by the
+KVMem startup check and health inspection on this revision.
 
-For dSpark on Windows CUDA, select **MTP** and a matching dSpark GGUF in the
+For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in the
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE
---window 4` and the managed launch flags. Use FP16 or FP8 target KV. The default
-preset keeps ordinary decoding.
+--window 4` and the managed launch flags. Use FP16, FP8 (CUDA) or Q8_0 target KV.
+The default preset keeps ordinary decoding.
 
 The draft's full-attention layer keeps at most `--kvmem-budget` history rows
 and 64 extra rows for temporary writes in each slot. Draft weights and
@@ -40,18 +42,30 @@ and throughput depend on the workload and expert residency.
 
 ## Inkling 2 Mini
 
-Select **PolyStrata · Inkling 2 Mini** with a Mainline_Support GGUF declaring
-`inkling2_loop`. On one Windows CUDA GPU, text decoding supports up to eight
-active requests and 16 retained conversations, subject to the configured GPU
-and host-memory budgets. Each active slot advances on its own KV and recurrent
-state. Concurrent Inkling skips CUDA Graph replay and advances the slots in turn.
-Workers reporting `inkling2_dspark_batch` can draft and verify independently
-in each active slot. The Monitor reports draft offers and acceptances per request.
-FP16 is the default. FP8 requires an Ampere or newer NVIDIA GPU and Inkling
-Flash Attention. Use the model's own tokenizer and template.
-When the Inkling thinking-token budget expires, the server closes the thinking
-block and lets the model continue with an answer. The final answer omits
-the internal block delimiters.
+Select **PolyStrata · Inkling 2 Mini** with a Mainline_Support (`inkling2_loop`)
+or Unsloth (`inkling2`) GGUF. On one Windows CUDA or AMD HIP GPU, FP16/FP8
+decoding supports up to eight active requests and 16 retained conversations,
+subject to the configured GPU and host-memory budgets and worker capabilities
+(`--kv q8_0` runs one active sequence at a time and serializes concurrent
+requests). Each active slot advances on its own KV and recurrent state.
+Concurrent Inkling skips CUDA Graph replay and advances the slots in turn.
+Workers reporting `inkling2_dspark_batch` can draft and verify independently in
+each active slot. The Monitor reports draft offers and acceptances per request.
+Q8_0 is the default cross-backend preset (supported on CUDA and AMD HIP); FP8
+requires an Ampere or newer NVIDIA GPU and Inkling Flash Attention. Use the
+model's own tokenizer and template. When the Inkling thinking-token budget
+expires, the server closes the thinking block and lets the model continue with
+an answer. The final answer omits the internal block delimiters. When a client
+omits sampling parameters, the server defaults to `temperature=0.7`,
+`top_p=1.0`, `top_k=0` for Inkling 2.
+
+Vision input for Inkling 2 Mini requires a worker reporting
+`"inkling2_vision": true` in `--kvmem-capabilities`, a matching Inkling 2 Mini
+`mmproj` GGUF, and `strata-vision.exe` (CUDA or CPU) or `strata-vision-hip.exe`
+(AMD HIP GPU, with automatic fallback to `strata-vision.exe`). When an image
+expands to more embeddings than `--prompt-batch`, `Inkling2::whole()` chunks
+the pure-picture embeddings causally in `--prompt-batch` slices while
+preserving KVMem history capture and prefix reuse on follow-up turns.
 
 The Mini's 48 execution slots include eight full-attention slots. Each
 full-attention slot has its own KVMem plane, including repeated uses of the
@@ -61,7 +75,14 @@ token positions determine attention bias and query scaling. KVMem saves the
 boundary. A full FP16 state is about 164 MiB for this model and counts toward
 the RAM quota. Full-attention KV pages can also use the SSD tier.
 
-In the `v0.2.19-poly.1` qualification, a 22K-token retrieval test missed a cold
+Functional Inkling 2 Mini vision checks on this pin covered Windows CUDA
+(RTX 3080 Ti `sm_86`) and Windows AMD HIP (RX 7800M `gfx1101`) with a matching
+Inkling 2 Mini BF16 projector, verifying image OCR, second-turn KVMem prefix
+reuse, and >512-token pure-picture causal chunking under both CPU and HIP GPU
+vision readers. These are functional checks on individual test hosts, not a
+blanket throughput or quality claim across all cards or quantizations.
+
+In the earlier `v0.2.19-poly.1` qualification, a 22K-token retrieval test missed a cold
 record at a 512-token resident budget that native full-context inference found.
 In a separate test at that
 budget, Query restored the page containing the code while leaving the
@@ -222,12 +243,46 @@ python3 tools/polystrata/server.py --backend hip --gpu 0 \
 
 `--gpu` is the HIP runtime ordinal reported by `strata-device --list-devices`.
 This path does not query `nvidia-smi`. CUDA remains the default and requires a
-GPU UUID. Existing console/launcher GPU selection is unchanged; this option is
-for direct Python launches. Use a vision encoder built for the selected device
-and a projector matching the language model; the filename alone does not prove
-that their embedding widths match. HIP startup prints an experimental-status
-notice. Deployments still require inference checks on the intended AMD
-architecture; build success alone is not a correctness or performance claim.
+GPU UUID. When a packaged Windows HIP layout (`workers/polystrata/rocm/bin`) is
+present beside `strata-poly.exe`, the Python wrapper prepends `rocm/bin` to
+`PATH` automatically. With `--vision-worker`, GPU vision (`--vision-device gpu`)
+auto-selects sibling `strata-vision-hip` and retains `strata-vision` as
+`cpu_exe` fallback; CPU vision (`--vision-device cpu`) prefers sibling
+`strata-vision`. Use a vision encoder built for the selected device and a
+projector matching the language model; the filename alone does not prove that
+their embedding widths match. Direct HIP launches still print the experimental
+notice; deployments require inference checks on the intended AMD architecture,
+and build success alone is not a correctness or performance claim.
+
+### Windows AMD HIP console launch and packaging
+
+The Windows console and canonical launcher support packaged and source-built
+AMD HIP PolyStrata workers alongside NVIDIA CUDA workers:
+
+- `scripts/windows/start-ui.ps1` detects bundled
+  `workers/polystrata/rocm/bin/amdhip64_7.dll` and exports `ROCM_PATH`,
+  `HIP_PATH` and `PATH` so GPU discovery (`scripts/console_hardware.py --hip-devices`)
+  lists available AMD HIP devices automatically.
+- `scripts/windows/start-backend.ps1 -Backend polystrata` detects HIP vs CUDA
+  workers, rejects mismatched GPU vendors, maps a selected Windows HIP GPU UUID
+  to its HIP ordinal, injects ROCm runtime environment variables (from bundled
+  `rocm/`, `-RocmPath`, `ROCM_PATH` or `HIP_PATH`), and auto-selects
+  `strata-vision-hip.exe` (with `strata-vision.exe` fallback) in GPU vision mode
+  or `strata-vision.exe` in CPU vision mode. Source builds without a bundled
+  `rocm/` folder can supply **ROCm runtime directory** (`RocmPath`) in the
+  console's PolyStrata custom runtime settings so both capability probing and
+  launch succeed.
+- `scripts/local-console.py` enriches `/props` and `/api/monitor/snapshot` with
+  Windows ADLX GPU telemetry for active AMD HIP PolyStrata sessions.
+- `scripts/windows/package-polystrata.ps1 -Backend hip` packages `strata-poly.exe`
+  with optional `-VisionWorker` (`strata-vision.exe`) and `-VisionHipWorker`
+  (`strata-vision-hip.exe`), copying the transitive ROCm DLL closure,
+  architecture-filtered `rocblas/library`, `hipblaslt/library` and `.kpack`
+  files, VC++ 2015-2022 CRT DLLs, ROCm licenses and `NOTICE.txt`, then verifying
+  clean-`PATH` execution for `strata-poly.exe` and every bundled vision
+  executable before writing `BUILD-INFO.json` (`target: windows-x64-amd-polystrata`,
+  `gpu_backend: hip`) and `SHA256SUMS`. Packaging verifies dependency loading
+  only, not runtime qualification on every target GPU.
 
 ### Poly.7 HIP validation (2026-11-02)
 
@@ -303,9 +358,16 @@ the worker capability before launch. Native `KVMEM_BLOCKS` and `/props` report
 the effective value. Changing the value requires a service restart; all native
 slots, MTP state and retained histories in that process share it.
 
-B, R, sink and recent remain token counts. B must be at least 128; B/R/sink/recent
-round down to the selected block size with a configuration notice. R/recent must contain at least one block,
-sink + recent must fit B, B + R must fit context, and prefill is capped at the effective R with a configuration notice.
+B, R, sink and recent remain token counts. B must be at least two blocks
+(64 for 32-token blocks, 128 for 64-token blocks); B and R round down to the
+selected block size with a configuration notice, and R must contain at least one
+block. Sink and recent share the unified keep-band contract across all KVMem
+backends: omitted, `0`, or `auto` resolves symmetrically via
+`min(ceil_div(clamp(ceil(1% * B), 1024, 2048), block), max(1, (B/block)/4)) * block`
+(at least one block each), while positive explicit token counts round upward to
+whole blocks. `sink + recent` must fit B, `B + R` must fit context, and prefill
+is capped at the effective R with a configuration notice. Native `KVMEM_KEEP`,
+`INFO`, and `/props` report the effective sink/recent tokens and sources.
 For example, B=160, R=32, sink=32, recent=32, prefill=32 is valid with 32-token
 blocks. Native Q8 channel groups and the attention sampling cadence stay at 32;
 they are independent of KV management blocks.
@@ -495,7 +557,10 @@ median prefill throughput was 279.8 tokens/s upstream and 259.3 tokens/s integra
 (-7.3%). Decode was 37.96 versus 37.70 tokens/s (-0.7%). The prefill difference remains
 unresolved and does not establish a general throughput regression across configurations.
 
-Multi-GPU and batch MTP are unsupported in this integration. HIP and SYCL were not
-validated. SSD history is process-local. Host limits account for native KV payload
-and Gemma window-state images, not total process memory or every auxiliary
-checkpoint/workspace allocation.
+Multi-GPU is unsupported in this integration. Batch MTP remains ordinary decode
+for Qwen35MoE and Gemma 4; Inkling 2 Mini supports per-slot batch drafting on
+workers declaring `inkling2_dspark_batch`. AMD HIP has recorded functional
+checks on tested RDNA 3 GPUs, while SYCL has not been validated. SSD history is
+process-local. Host limits account for native KV payload and Gemma window-state
+images, not total process memory or every auxiliary checkpoint/workspace
+allocation.

@@ -1,5 +1,6 @@
 #include "llama-kvmem-diag.h"
 #include "kvmem-vision.h"
+#include "common.h"
 #include "server-common.h"
 #include "ggml-backend.h"
 
@@ -45,7 +46,7 @@ std::vector<std::pair<uint32_t, uint32_t>> kvmem_prompt::media_ranges() const {
     for (size_t row = 0; row < tokens.size();) {
         if (tokens[row] != LLAMA_TOKEN_NULL) { ++row; continue; }
         const auto end = media_end(row);
-        result.emplace_back(row, end);
+        result.emplace_back(static_cast<uint32_t>(row), static_cast<uint32_t>(end));
         row = end;
     }
     return result;
@@ -112,6 +113,10 @@ std::string kvmem_parse_media_messages(const std::string & body, bool allow_imag
     return parsed.dump();
 }
 
+const char * kvmem_vision_media_marker() {
+    return get_media_marker();
+}
+
 kvmem_vision::kvmem_vision(llama_model * model, const std::string & path, bool gpu,
                            ggml_backend_dev_t device, int min_tokens, int max_tokens, int n_threads,
                            float video_fps) : video_fps_(video_fps) {
@@ -146,6 +151,126 @@ std::shared_ptr<kvmem_prompt> kvmem_vision::tokenize(const std::string & prompt,
     opt.video_params.fps_target = video_fps_;
     auto native = std::make_shared<server_tokens>(process_mtmd_prompt(ctx_, prompt, files, opt));
     return std::make_shared<kvmem_prompt>(std::move(native));
+}
+
+std::shared_ptr<kvmem_prompt> kvmem_vision::splice_generated_prefix(
+        const llama_vocab * vocab,
+        const kvmem::GeneratedHistory::Prefix & prefix,
+        const std::vector<std::vector<uint8_t>> & prefix_files,
+        const std::string & suffix,
+        const std::vector<std::vector<uint8_t>> & suffix_files,
+        size_t first_part_limit) {
+    if (!vocab || !ctx_ || prefix.ids.empty() || suffix.empty() ||
+        prefix.media.size() != prefix_files.size() || !kvmem::GeneratedHistory::valid_prefix_media(prefix)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    auto opt = mtmd_helper_init_opt_default();
+    opt.video_params.fps_target = video_fps_;
+
+    auto tokenize_mtmd = [&](const std::string & text, const std::vector<std::vector<uint8_t>> & files,
+                             mtmd::input_chunks & chunks, std::vector<mtmd_helper::video_ptr> & videos) -> bool {
+        mtmd::bitmaps bitmaps;
+        for (const auto & file : files) {
+            auto out = mtmd_helper_bitmap_init_from_buf(ctx_, file.data(), file.size(), false, opt);
+            if (!out.bitmap) return false;
+            bitmaps.entries.emplace_back(out.bitmap);
+            if (out.video_ctx) videos.emplace_back(out.video_ctx);
+        }
+        mtmd_input_text inp_txt = {
+            text.data(),
+            text.size(),
+            /* add_special */ false,
+            /* parse_special */ true,
+        };
+        auto bitmaps_c_ptr = bitmaps.c_ptr();
+        return mtmd_tokenize(ctx_, chunks.ptr.get(), &inp_txt, bitmaps_c_ptr.data(), bitmaps_c_ptr.size()) == 0;
+    };
+
+    mtmd::input_chunks suffix_chunks(mtmd_input_chunks_init());
+    std::vector<mtmd_helper::video_ptr> suffix_videos;
+    if (!tokenize_mtmd(suffix, suffix_files, suffix_chunks, suffix_videos)) return nullptr;
+    if (mtmd_input_chunks_size(suffix_chunks.ptr.get()) == 0) return nullptr;
+    const auto * first_chunk = mtmd_input_chunks_get(suffix_chunks.ptr.get(), 0);
+    if (!first_chunk || mtmd_input_chunk_get_type(first_chunk) != MTMD_INPUT_CHUNK_TYPE_TEXT) return nullptr;
+    size_t first_n = 0;
+    const auto * first_tokens = mtmd_input_chunk_get_tokens_text(first_chunk, &first_n);
+    if (!first_tokens || first_n == 0 || !llama_vocab_is_eog(vocab, first_tokens[0])) return nullptr;
+    const auto eog_piece = common_token_to_piece(vocab, first_tokens[0], true);
+    if (eog_piece.empty() || eog_piece.size() > first_part_limit ||
+        suffix.compare(0, eog_piece.size(), eog_piece) != 0) {
+        return nullptr;
+    }
+    // Verify text before the first suffix media marker round-trips cleanly.
+    const std::string marker = get_media_marker();
+    const size_t first_marker = suffix.find(marker);
+    if ((first_marker == std::string::npos) != suffix_files.empty()) return nullptr;
+    if (suffix_files.empty() && mtmd_input_chunks_size(suffix_chunks.ptr.get()) != 1) return nullptr;
+    const std::string suffix_head = first_marker == std::string::npos ? suffix : suffix.substr(0, first_marker);
+    size_t head_offset = 0;
+    size_t head_tokens = 0;
+    for (; head_tokens < first_n && head_offset < suffix_head.size(); ++head_tokens) {
+        const auto piece = common_token_to_piece(vocab, first_tokens[head_tokens], true);
+        if (piece.empty() || suffix_head.compare(head_offset, piece.size(), piece) != 0) return nullptr;
+        head_offset += piece.size();
+    }
+    if (head_offset != suffix_head.size()) return nullptr;
+    if (suffix_files.empty() && head_tokens != first_n) return nullptr;
+
+    auto combined = std::make_shared<server_tokens>();
+    combined->has_mtmd = true;
+    if (prefix.media.empty()) {
+        for (llama_token tok : prefix.ids) {
+            if (tok == LLAMA_TOKEN_NULL) return nullptr;
+            combined->push_back(tok);
+        }
+    } else {
+        std::vector<mtmd::input_chunks_ptr> prefix_chunk_owners;
+        std::vector<mtmd_helper::video_ptr> prefix_videos;
+        std::vector<const mtmd_input_chunk *> reconstructed;
+        prefix_chunk_owners.reserve(prefix_files.size());
+        reconstructed.reserve(prefix_files.size());
+        for (size_t i = 0; i < prefix_files.size(); ++i) {
+            mtmd::input_chunks one(mtmd_input_chunks_init());
+            std::vector<std::vector<uint8_t>> single{prefix_files[i]};
+            if (!tokenize_mtmd(marker, single, one, prefix_videos)) return nullptr;
+            const mtmd_input_chunk * media_chunk = nullptr;
+            const size_t n_chunks = mtmd_input_chunks_size(one.ptr.get());
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const auto * ch = mtmd_input_chunks_get(one.ptr.get(), c);
+                if (ch && mtmd_input_chunk_get_type(ch) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                    if (media_chunk != nullptr) return nullptr; // multi-chunk prefix media falls back to canonical
+                    media_chunk = ch;
+                }
+            }
+            if (!media_chunk) return nullptr;
+            const size_t expected_n = prefix.media[i].token_end - prefix.media[i].token_begin;
+            if (mtmd_input_chunk_get_n_tokens(media_chunk) != expected_n) return nullptr;
+            reconstructed.push_back(media_chunk);
+            prefix_chunk_owners.push_back(std::move(one.ptr));
+        }
+        size_t media_idx = 0;
+        for (size_t row = 0; row < prefix.ids.size();) {
+            if (media_idx < prefix.media.size() && row == prefix.media[media_idx].token_begin) {
+                const auto & span = prefix.media[media_idx];
+                for (size_t j = span.token_begin; j < span.token_end; ++j) {
+                    if (prefix.ids[j] != LLAMA_TOKEN_NULL) return nullptr;
+                }
+                combined->push_back(reconstructed[media_idx]);
+                row = span.token_end;
+                ++media_idx;
+            } else {
+                if (prefix.ids[row] == LLAMA_TOKEN_NULL) return nullptr;
+                combined->push_back(prefix.ids[row++]);
+            }
+        }
+        if (media_idx != prefix.media.size()) return nullptr;
+    }
+    const size_t suffix_n_chunks = mtmd_input_chunks_size(suffix_chunks.ptr.get());
+    for (size_t c = 0; c < suffix_n_chunks; ++c) {
+        combined->push_back(mtmd_input_chunks_get(suffix_chunks.ptr.get(), c));
+    }
+    return std::make_shared<kvmem_prompt>(std::move(combined));
 }
 
 bool kvmem_prompt::media_ready(size_t begin) const {

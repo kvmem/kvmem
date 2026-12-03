@@ -54,7 +54,7 @@ try {
             try { $null = & $launcher @common -Backend $backend -Model $model @conflict } catch { $rejected = $true }
             if (!$rejected) { throw 'Accepted an incompatible scoring combination' }
         }
-        if (@($defaults.argv | Where-Object { $_ -match '^--(enable-thinking|no-think(ing)?)$' }).Count) { throw 'Default thinking must inherit the native default' }
+        if (@($defaults.argv | Where-Object { $_ -match '^--(thinking|enable-thinking|no-think(ing)?)$' }).Count) { throw 'Legacy default thinking must omit native overrides' }
         $limits = & $launcher @common -Backend $backend -Model $model -QueryMaxTokens 160 -QueryReplayMaxTokens 320 | ConvertFrom-Json
         foreach ($pair in @(@('--kvmem-query-max-tokens','160'), @('--kvmem-query-replay-max-tokens','320'))) {
             if ($limits.argv[[array]::IndexOf($limits.argv,$pair[0])+1] -ne $pair[1]) { throw 'Query/replay limit lost in launch plan' }
@@ -79,6 +79,11 @@ try {
         if (!$rejected) { throw 'Invalid checkpoint recompute setting accepted' }
     }
     if ($thinkingOn.argv -notcontains '--enable-thinking') { throw 'llama thinking-on mapping failed' }
+    $ninferThinking = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
+        -ThinkingMode on -PreserveThinking:$false | ConvertFrom-Json
+    if ($ninferThinking.argv -notcontains '--thinking' -or $ninferThinking.argv -notcontains '--no-preserve-thinking') {
+        throw 'Explicit NInfer thinking and history settings must produce native switches'
+    }
     $splitKv = & $launcher @common -Backend llamacpp -Model (Join-Path $testDir 'model.gguf') -KvTypeK q8_0 -KvTypeV q4_0 | ConvertFrom-Json
     if ($splitKv.argv -contains '--kv-dtype' -or
         $splitKv.argv[[array]::IndexOf($splitKv.argv, '--cache-type-k') + 1] -ne 'q8_0' -or
@@ -86,7 +91,7 @@ try {
         throw 'Independent K/V settings lost their separate native flags'
     }
     foreach ($case in @(
-        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); ThinkingMode='on'},
+        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); ThinkingMode='on'; ReasoningEffort='none'},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); KvTypeK='q8_0'},
         @{Backend='llamacpp'; Model=(Join-Path $testDir 'model.gguf'); KvTypeK='q8_0'; KvTypeV='f16'},
         @{Backend='llamacpp'; Model=(Join-Path $testDir 'model.gguf'); KvTypeK='q8_0'; WorkerArgs=@('--cache-type-v', 'q5_0')},
@@ -256,6 +261,17 @@ try {
     $cpu = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
         -KvType rk8v4 -Vision -VisionResidency cpu -MtpDrafts 15 -AdaptiveMtp | ConvertFrom-Json
     if ($cpu.argv[[array]::IndexOf($cpu.argv, '--vision-residency') + 1] -ne 'cpu') { throw 'CPU Vision mapping failed' }
+    $overlayModel = Join-Path $testDir 'model with spaces.ninfer'
+    $overlay = & $launcher @common -Backend ninfer -Model $overlayModel -Vision -VisionResidency overlay -Concurrency 2 | ConvertFrom-Json
+    if ($overlay.argv[[array]::IndexOf($overlay.argv, '--vision-residency') + 1] -ne 'overlay' -or
+        $overlay.argv -contains '--cpu-vision-idle-seconds' -or
+        $overlay.capabilities.supported_combinations.images.residency -notcontains 'overlay') {
+        throw 'GPU Vision overlay mapping failed'
+    }
+    $overlayError = $null
+    try { $null = & $launcher @common -Backend ninfer -Model $overlayModel -VisionResidency overlay }
+    catch { $overlayError = $_.Exception.Message }
+    if ($overlayError -notmatch 'requires -Vision and a single GPU') { throw 'Overlay must require Vision' }
     foreach ($residency in 'resident', 'cpu') {
         foreach ($lanes in 1..8) {
             $imageLanes = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
@@ -287,23 +303,30 @@ try {
         $budgetRejected = $_.Exception.Message -match 'Use -ThinkingBudget'
     }
     if (!$budgetRejected) { throw 'native thinking-budget argument was accepted' }
-    if ($copy.argv[[array]::IndexOf($copy.argv, '--kvmem-sink-tokens') + 1] -ne '12288' -or
-        $copy.argv[[array]::IndexOf($copy.argv, '--kvmem-recent-tokens') + 1] -ne '1024') {
-        throw 'default sink/recent windows were not 12288/1024 tokens'
+    if ($copy.argv -contains '--kvmem-sink-tokens' -or $copy.argv -contains '--kvmem-recent-tokens' -or
+        $copy.token_settings.effective.SinkTokens -ne 1024 -or $copy.token_settings.effective.RecentTokens -ne 1024 -or
+        $copy.token_settings.sources.SinkTokens -ne 'auto' -or $copy.token_settings.sources.RecentTokens -ne 'auto') {
+        throw 'default sink/recent windows were not unified auto (1024/1024 at B=32768)'
     }
     $windows = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
         -SinkTokens 128 -RecentTokens 127 | ConvertFrom-Json
     if ($windows.argv[[array]::IndexOf($windows.argv, '--kvmem-sink-tokens') + 1] -ne '128' -or
-        $windows.argv[[array]::IndexOf($windows.argv, '--kvmem-recent-tokens') + 1] -ne '64') {
-        throw 'sink/recent mapping failed'
+        $windows.argv[[array]::IndexOf($windows.argv, '--kvmem-recent-tokens') + 1] -ne '128') {
+        throw 'sink/recent upward alignment mapping failed'
     }
-    foreach ($recent in @(0, 1, 63)) {
-        $recentRejected = $false
-        try {
-            $null = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
-                -RecentTokens $recent
-        } catch { $recentRejected = $true }
-        if (!$recentRejected) { throw 'recent smaller than one 64-token page was accepted' }
+    $zeroAuto = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
+        -SinkTokens 0 -RecentTokens 0 | ConvertFrom-Json
+    if ($zeroAuto.argv -contains '--kvmem-sink-tokens' -or $zeroAuto.argv -contains '--kvmem-recent-tokens' -or
+        $zeroAuto.token_settings.effective.SinkTokens -ne 1024 -or $zeroAuto.token_settings.effective.RecentTokens -ne 1024 -or
+        $zeroAuto.token_settings.sources.SinkTokens -ne 'auto' -or $zeroAuto.token_settings.sources.RecentTokens -ne 'auto') {
+        throw 'explicit zero sink/recent must resolve as unified auto'
+    }
+    foreach ($recent in @(1, 63)) {
+        $smallRecent = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
+            -RecentTokens $recent | ConvertFrom-Json
+        if ($smallRecent.argv[[array]::IndexOf($smallRecent.argv, '--kvmem-recent-tokens') + 1] -ne '64') {
+            throw 'positive recent smaller than one 64-token page must round up to 64'
+        }
     }
     $windowsRejected = $false
     try {
@@ -318,7 +341,7 @@ try {
         $null = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
             -Budget 128 -RecentTokens 128
     } catch {
-        $windowsFit = $_.Exception.Message -match 'SinkTokens \+ RecentTokens must fit Budget'
+        $windowsFit = $_.Exception.Message -match 'SinkTokens \+ RecentTokens need'
     }
     if (!$windowsFit) { throw 'sink plus recent larger than the budget was accepted' }
     $llama = & $launcher @common -Backend llamacpp -Model (Join-Path $testDir 'model.gguf') `
@@ -419,7 +442,37 @@ try {
         if ($backend -eq 'llamacpp' -and $rounded.argv[[Array]::IndexOf($rounded.argv,'--kvmem-block-tokens')+1] -ne '32') { throw 'llama default block size must be explicit in the launch plan' }
         if ($alignmentWarnings.Count -ne $rounded.token_settings.adjustments.Count) { throw 'adjustments must be logged once' }
         foreach ($item in $rounded.token_settings.adjustments) {
-            if ($item.effective -gt $item.requested) { throw 'ordinary rounding increased a requested budget' }
+            if ($item.parameter -in @('SinkTokens','RecentTokens')) {
+                if ($item.effective -lt $item.requested) { throw 'explicit keep-band rounding decreased a requested minimum' }
+            } else {
+                if ($item.effective -gt $item.requested) { throw 'ordinary rounding increased a requested budget' }
+            }
+        }
+    }
+    foreach ($requestedPrefill in @(0,4095,4352)) {
+        $layerwise = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
+            -RecallStrategy layerwise -Context 24064 -Budget 20000 -Reserve 4097 -Prefill $requestedPrefill `
+            -SinkTokens 1025 -RecentTokens 0 -WarningVariable layerwiseWarnings | ConvertFrom-Json
+        $tokens = $layerwise.token_settings
+        $effectivePrefill = switch ($requestedPrefill) { 0 { 1024 } 4095 { 4032 } 4352 { 4096 } }
+        if ($tokens.requested.Prefill -ne $requestedPrefill -or $tokens.effective.Prefill -ne $effectivePrefill -or
+            $tokens.effective.Budget -ne 19968 -or $tokens.effective.Reserve -ne 4096 -or
+            $tokens.effective.SinkTokens -ne 1088 -or $tokens.effective.RecentTokens -ne 1024 -or
+            $tokens.sources.SinkTokens -ne 'explicit' -or $tokens.sources.RecentTokens -ne 'auto' -or
+            $layerwise.effective_parameters.SinkTokens -ne 1088 -or $layerwise.effective_parameters.RecentTokens -ne 1024 -or
+            $layerwiseWarnings.Count -ne 4) {
+            throw 'NInfer Layerwise must report the normalized token settings'
+        }
+        $flags = @{'--kvmem-budget'='Budget'; '--kvmem-gen-reserve'='Reserve'; '--prefill-chunk'='Prefill';
+                   '--kvmem-sink-tokens'='SinkTokens'}
+        foreach ($flag in $flags.Keys) {
+            $at = [Array]::IndexOf($layerwise.argv,$flag)
+            if ($at -lt 0 -or $layerwise.argv[$at+1] -ne [string]$tokens.effective.($flags[$flag])) {
+                throw "NInfer Layerwise argv disagrees with the launch plan for $flag"
+            }
+        }
+        if ($layerwise.argv -contains '--kvmem-recent-tokens') {
+            throw 'NInfer Layerwise auto RecentTokens (0) must be omitted from preview argv'
         }
     }
     # Values that look like token options must remain opaque to the launcher.
@@ -506,15 +559,16 @@ try {
         -Budget 10001 -Reserve 1001 -SinkTokens 101 -RecentTokens 101 `
         -WorkerArgs @('--kvmem-block-tokens','64','--kvmem-block-tokens=128') | ConvertFrom-Json
     if ($customBlock.token_settings.block_tokens -ne 128 -or $customBlock.token_settings.effective.Reserve -ne 896 -or
-        $customBlock.token_settings.effective.SinkTokens -ne 128 -or $customBlock.token_settings.effective.RecentTokens -ne 0 -or
+        $customBlock.token_settings.effective.SinkTokens -ne 128 -or $customBlock.token_settings.effective.RecentTokens -ne 128 -or
         @($customBlock.argv | Where-Object { $_ -match '^--kvmem-block-tokens(=|$)' }).Count -ne 1) {
-        throw 'explicit block size must use the native last-value rule and preserve minimum sink protection'
+        throw 'explicit block size must use the native last-value rule and round positive sink/recent upward'
     }
     $bad = @(
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); MtpDrafts=16},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); MtpDrafts=-1},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model.gguf')},
-        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); Budget=385},
+        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); Budget=127},
+        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); Budget=385; SinkTokens=256; RecentTokens=256},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); Reserve=64},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); Vision=$true; Concurrency=9},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); AdaptiveMtp=$true; MtpDrafts=0},
