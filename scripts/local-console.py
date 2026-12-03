@@ -558,6 +558,185 @@ class Controller:
             self.picker_lock.release()
 
     @staticmethod
+    def _fs_roots():
+        if os.name == 'nt':
+            roots = []
+            try:
+                mask = ctypes.windll.kernel32.GetLogicalDrives()
+                get_type = ctypes.windll.kernel32.GetDriveTypeW
+                for index in range(26):
+                    if not (mask & (1 << index)):
+                        continue
+                    drive = f'{chr(65 + index)}:\\'
+                    # Skip CD/DVD drives (5) and unknown/no-root drives (0, 1) so empty trays never block UI.
+                    if get_type(drive) in (2, 3, 4, 6):
+                        roots.append({'path': drive, 'label': drive})
+            except OSError:
+                roots = []
+            if roots:
+                return roots
+            anchor = Path(os.path.abspath(os.sep)).anchor or 'C:\\'
+            return [{'path': anchor, 'label': anchor}]
+        return [{'path': '/', 'label': '/'}]
+
+    def browse_fs(self, data):
+        if not isinstance(data, dict) or set(data) - {'backend', 'mode', 'path', 'current_path', 'show_all'}:
+            raise ValueError('Invalid file browser request')
+        backend = data.get('backend')
+        if backend not in self.backends:
+            raise ValueError('Unknown backend')
+        mode = data.get('mode', 'model')
+        if mode not in ('model', 'draft', 'mmproj', 'template', 'folder'):
+            raise ValueError('Invalid file browser mode')
+        show_all = data.get('show_all', False)
+        if not isinstance(show_all, bool):
+            raise ValueError('Invalid show_all flag')
+        raw_path = data.get('path', '')
+        raw_current = data.get('current_path', '')
+        for value in (raw_path, raw_current):
+            if not isinstance(value, str) or '\x00' in value or len(value) > 8192:
+                raise ValueError('Invalid path value')
+
+        def parse_abs_dir(text, strict):
+            cleaned = text.strip()
+            if len(cleaned) > 1 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+                cleaned = cleaned[1:-1]
+            if not cleaned:
+                return None
+            if cleaned.startswith('\\\\'):
+                raise ValueError('暂不支持浏览网络 UNC 路径，请使用本地路径或映射盘符。')
+            candidate = Path(cleaned).expanduser()
+            if not candidate.is_absolute():
+                if strict:
+                    raise ValueError('请输入完整的绝对路径，例如 D:\\Models。')
+                return None
+            if strict:
+                if not candidate.exists():
+                    raise ValueError('路径不存在或无法访问：' + str(candidate))
+                resolved = candidate.resolve()
+                if resolved.is_file():
+                    resolved = resolved.parent
+                if not resolved.is_dir():
+                    raise ValueError('目录不存在或无法访问：' + str(resolved))
+                return resolved
+            probe = candidate
+            while not probe.is_dir() and probe.parent != probe:
+                probe = probe.parent
+            if probe.is_dir() and not str(probe).startswith('\\\\'):
+                try:
+                    return probe.resolve()
+                except OSError:
+                    return None
+            return None
+
+        target = parse_abs_dir(raw_path, strict=True) if raw_path.strip() else None
+        if target is None:
+            candidates = []
+            cur_dir = parse_abs_dir(raw_current, strict=False) if raw_current.strip() else None
+            if cur_dir is not None:
+                candidates.append(cur_dir)
+            try:
+                candidates.extend(self._model_directory_paths())
+            except ValueError:
+                pass
+            candidates.extend([self.backend_root / 'models', self.backend_root, Path.home()])
+            roots = self._fs_roots()
+            if roots:
+                candidates.append(Path(roots[0]['path']))
+            for item in candidates:
+                try:
+                    if item and item.is_dir():
+                        target = item.resolve()
+                        break
+                except OSError:
+                    continue
+        if target is None or not target.is_dir():
+            raise ValueError('无法定位可浏览的本地目录。')
+
+        if mode == 'folder':
+            extensions = ()
+        elif mode == 'template':
+            extensions = ('.jinja', '.j2', '.txt')
+        elif mode in ('draft', 'mmproj'):
+            extensions = ('.gguf',)
+        elif backend == 'radiance':
+            extensions = ('.rad',)
+        elif backend == 'ninfer':
+            extensions = ('.ninfer',)
+        else:
+            extensions = ('.gguf',)
+
+        dirs = []
+        files = []
+        truncated = False
+        scanned = 0
+        max_entries = 1500
+        try:
+            with os.scandir(target) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > max_entries:
+                        truncated = True
+                        break
+                    try:
+                        if entry.is_dir():
+                            dirs.append({'name': entry.name, 'path': entry.path, 'kind': 'dir'})
+                        elif mode != 'folder' and entry.is_file():
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            matches = ext in extensions
+                            if matches or show_all:
+                                size = entry.stat().st_size
+                                files.append({'name': entry.name, 'path': entry.path, 'kind': 'file',
+                                              'bytes': size, 'matches': matches})
+                    except OSError:
+                        continue
+        except PermissionError:
+            raise ValueError('没有权限读取该目录：' + str(target)) from None
+        except OSError:
+            raise ValueError('无法读取该目录内容：' + str(target)) from None
+
+        dirs.sort(key=lambda item: item['name'].casefold())
+        files.sort(key=lambda item: (not item['matches'], item['name'].casefold()))
+        entries = dirs + files
+
+        shortcuts = []
+        seen = set()
+        shortcut_sources = []
+        try:
+            shortcut_sources.extend((p, 'remembered') for p in self._model_directory_paths())
+        except ValueError:
+            pass
+        shortcut_sources.extend([
+            (self.backend_root / 'models', 'models'),
+            (Path.home(), 'home'),
+        ])
+        for item_path, kind in shortcut_sources:
+            try:
+                if item_path.is_dir():
+                    resolved = item_path.resolve()
+                    key = os.path.normcase(str(resolved))
+                    if key not in seen:
+                        seen.add(key)
+                        shortcuts.append({'path': str(resolved), 'label': resolved.name or str(resolved), 'kind': kind})
+            except OSError:
+                continue
+            if len(shortcuts) >= 8:
+                break
+
+        at_anchor = target == Path(target.anchor)
+        return {
+            'path': str(target),
+            'parent': None if at_anchor else str(target.parent),
+            'can_select_folder': not at_anchor,
+            'roots': self._fs_roots(),
+            'shortcuts': shortcuts,
+            'extensions': list(extensions),
+            'show_all': show_all,
+            'truncated': truncated,
+            'entries': entries,
+        }
+
+    @staticmethod
     def model_directory(value, must_exist=True):
         if not isinstance(value, str) or '\x00' in value or not 0 < len(value) <= 8192:
             raise ValueError('请输入模型文件夹的完整路径。')
@@ -1583,6 +1762,7 @@ class Handler(BaseHTTPRequestHandler):
                                 'console_protocol': 1, 'console_root': str(ROOT.resolve()),
                                 'prefer_bundled_worker': self.control.prefer_bundled_worker,
                                 'model_library_version': 1,
+                                'file_browser_version': 1,
                                 'model_inspection_version': 1,
                                 'kv_cache_version': 1,
                                 'query_scoring_version': 2,
@@ -1716,6 +1896,7 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/service': self.control.service_action,
 
                        '/api/launcher/adjust-budget': self.control.adjust_budget,
+                       '/api/launcher/browse-fs': self.control.browse_fs,
                        '/api/launcher/browse-model': self.control.browse_model,
                        '/api/launcher/browse-mmproj': lambda data: self.control.browse_model(data, projector=True),
                        '/api/launcher/browse-template': lambda data: self.control.browse_model(data, template=True),

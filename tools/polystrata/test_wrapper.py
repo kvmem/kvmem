@@ -132,9 +132,12 @@ class WrapperTest(unittest.TestCase):
             self.assertTrue(thinking_cfg["preserve_thinking"])
             self.assertNotIn("--thinking-budget",thinking_cfg["args"])
             self.assertEqual(json.loads(run(["--thinking-mode","off"]).stdout)["reasoning_effort"],"none")
+            self.assertEqual(json.loads(run(["--thinking-mode","on"]).stdout)["reasoning_effort"],"medium")
+            self.assertEqual(json.loads(run(["--reasoning-effort","xhigh"]).stdout)["reasoning_effort"],"high")
+            self.assertEqual(json.loads(run(["--reasoning-effort","minimal"]).stdout)["reasoning_effort"],"low")
             for bad in (["--thinking-mode","on","--reasoning-effort","none"],
                         ["--thinking-mode","off","--reasoning-effort","high"],
-                        ["--thinking-budget","-1"],["--reasoning-effort","xhigh"]):
+                        ["--thinking-budget","-1"],["--reasoning-effort","invalid"]):
                 self.assertEqual(run(bad).returncode,2)
             self.assertIn("--kvmem-history-reuse", cfg["args"])
             reuse = run(["--history-reuse"])
