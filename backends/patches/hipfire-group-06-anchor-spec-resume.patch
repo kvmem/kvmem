@@ -611,7 +611,7 @@ index 88acab190..095471c15 100644
                          &target.weights[0],
                          Some(rot),
 diff --git a/crates/hipfire-arch-qwen35/src/mtp_head.rs b/crates/hipfire-arch-qwen35/src/mtp_head.rs
-index 3ba277687..3d6ca82ed 100644
+index 3ba277687..d04e362c0 100644
 --- a/crates/hipfire-arch-qwen35/src/mtp_head.rs
 +++ b/crates/hipfire-arch-qwen35/src/mtp_head.rs
 @@ -65,7 +65,7 @@ use hipfire_dispatch::pipeline::gated_mlp::{
@@ -739,7 +739,7 @@ index 3ba277687..3d6ca82ed 100644
      pub fn slide_to_shift(&mut self, gpu: &mut Gpu, shift: usize) -> HipResult<()> {
          if self.paged_only {
              self.head_shift = shift;
-@@ -916,6 +935,25 @@ impl Qwen35MtpHeadKvCache {
+@@ -916,6 +935,30 @@ impl Qwen35MtpHeadKvCache {
              return Ok(());
          }
          let delta = shift - self.head_shift;
@@ -751,7 +751,12 @@ index 3ba277687..3d6ca82ed 100644
 +            .map(|b| b.buf.size())
 +            .max()
 +            .unwrap_or(0);
-+        if needed > 0 && self.slide_buf.as_ref().is_none_or(|s| s.buf.size() < needed) {
++        if needed > 0
++            && self
++                .slide_buf
++                .as_ref()
++                .is_none_or(|s| s.buf.size() < needed)
++        {
 +            if let Some(old) = self.slide_buf.take() {
 +                let _ = gpu.free_tensor(old);
 +            }
@@ -765,7 +770,7 @@ index 3ba277687..3d6ca82ed 100644
          self.head_shift = shift;
          eprintln!("[kvmem-head] slide shift={shift} delta={delta}");
          for buf in self.inner.k_gpu.iter().chain(self.inner.v_gpu.iter()) {
-@@ -1062,6 +1100,20 @@ pub struct Qwen35MtpHead {
+@@ -1062,6 +1105,20 @@ pub struct Qwen35MtpHead {
      pub weights: Qwen35MtpHeadWeights,
  }
  
@@ -786,7 +791,7 @@ index 3ba277687..3d6ca82ed 100644
  impl Qwen35MtpHead {
      pub fn free_gpu(self, gpu: &mut Gpu) {
          self.weights.free_gpu(gpu);
-@@ -1287,12 +1339,28 @@ impl Qwen35MtpHeadConfig {
+@@ -1287,12 +1344,28 @@ impl Qwen35MtpHeadConfig {
              .get("partial_rotary_factor")
              .and_then(|v| v.as_f64())
              .unwrap_or(1.0);
@@ -817,7 +822,7 @@ index 3ba277687..3d6ca82ed 100644
          Some(Self {
              n_embd,
              n_head,
-@@ -1311,6 +1379,9 @@ impl Qwen35MtpHeadConfig {
+@@ -1311,6 +1384,9 @@ impl Qwen35MtpHeadConfig {
              vocab_size: gu("vocab_size")?,
              rope_theta,
              n_rot: (head_dim as f64 * prf) as usize,
@@ -827,7 +832,7 @@ index 3ba277687..3d6ca82ed 100644
              rms_norm_eps: tc
                  .get("rms_norm_eps")
                  .and_then(|v| v.as_f64())
-@@ -2733,6 +2804,7 @@ pub fn mtp_head_forward_block_only(
+@@ -2733,6 +2809,7 @@ pub fn mtp_head_forward_block_only(
          &scratch.pos_buf,
          pos,
          pos + 1,
@@ -835,7 +840,7 @@ index 3ba277687..3d6ca82ed 100644
          trunk_weights,
          None,
      )
-@@ -2758,6 +2830,9 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2758,6 +2835,9 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
      pos_buf: &DeviceBuffer,
      pos: usize,
      seq_len_hint: usize,
@@ -845,7 +850,7 @@ index 3ba277687..3d6ca82ed 100644
      trunk_weights: &Qwen35Weights,
      paged: Option<&HeadPagedKv<'_>>,
  ) -> HipResult<()> {
-@@ -2860,6 +2935,11 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2860,6 +2940,11 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
          ),
          None => (&kv.inner.k_gpu[0], &kv.inner.v_gpu[0], None, pos_buf),
      };
@@ -857,7 +862,7 @@ index 3ba277687..3d6ca82ed 100644
      let attention = GatedAttentionOp {
          dims: cfg.hybrid_dims(),
          x: &scratch.cur,
-@@ -2898,7 +2978,10 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
+@@ -2898,7 +2983,10 @@ pub fn mtp_head_forward_block_only_with_pos_buf(
          x_rot: &scratch.residual,
          q_gate: &scratch.q_full,
          tap: None,
@@ -869,7 +874,7 @@ index 3ba277687..3d6ca82ed 100644
          output: hipfire_dispatch::pipeline::hybrid::MixerOutput::Residual,
      };
      execute_steps(gpu, &ctx, &[Step::GatedAttention(attention)]).map_err(HipError::from)?;
-@@ -3220,6 +3303,9 @@ pub struct Qwen35MtpHeadBatchedScratch {
+@@ -3220,6 +3308,9 @@ pub struct Qwen35MtpHeadBatchedScratch {
      pub t_mtp_outs: GpuTensor,
      /// Per-slot positions device buffer. [max_n] i32, uploaded fresh each call.
      pub positions: GpuTensor,
@@ -879,15 +884,15 @@ index 3ba277687..3d6ca82ed 100644
      /// True only for scratch from [`Self::new_for_prompt_fill`]: the eleven
      /// inactive fields are borrowed views and `free_gpu` releases nine owners.
      prompt_fill_only: bool,
-@@ -3260,6 +3346,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3260,6 +3351,7 @@ impl Qwen35MtpHeadBatchedScratch {
              ffn_out: gpu.alloc_tensor(&[max_n * dim], DType::F32)?,
              t_mtp_outs: gpu.alloc_tensor(&[max_n * dim], DType::F32)?,
              positions: gpu.alloc_tensor(&[max_n], DType::F32)?, // F32 alias for i32 storage
-+            pos3: gpu.alloc_tensor(&[max_n * 3], DType::F32)?, // 3 i32 per row
++            pos3: gpu.alloc_tensor(&[max_n * 3], DType::F32)?,  // 3 i32 per row
              prompt_fill_only: false,
          })
      }
-@@ -3296,8 +3383,9 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3296,8 +3388,9 @@ impl Qwen35MtpHeadBatchedScratch {
              max_n * kv_dim,  // k
              max_n * kv_dim,  // v
              max_n,           // positions
@@ -898,7 +903,7 @@ index 3ba277687..3d6ca82ed 100644
          for (i, numel) in numels.into_iter().enumerate() {
              match gpu.alloc_tensor(&[numel], DType::F32) {
                  Ok(t) => owned[i] = Some(t),
-@@ -3321,6 +3409,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3321,6 +3414,7 @@ impl Qwen35MtpHeadBatchedScratch {
          let k = take(6);
          let v = take(7);
          let positions = take(8);
@@ -906,7 +911,7 @@ index 3ba277687..3d6ca82ed 100644
          // One-element non-owning views of the owned positions buffer; never
          // freed, never dereferenced beyond one element.
          let sentinel = || positions.sub_offset(0, 1);
-@@ -3350,6 +3439,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3350,6 +3444,7 @@ impl Qwen35MtpHeadBatchedScratch {
              ffn_out: sentinel(),
              t_mtp_outs: sentinel(),
              positions,
@@ -914,7 +919,7 @@ index 3ba277687..3d6ca82ed 100644
              prompt_fill_only: true,
          })
      }
-@@ -3374,6 +3464,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3374,6 +3469,7 @@ impl Qwen35MtpHeadBatchedScratch {
              + r(rows * kv_dim) * 2
              + r(rows * config.n_ff) * 3
              + r(rows)
@@ -922,7 +927,7 @@ index 3ba277687..3d6ca82ed 100644
      }
  
      /// Requested device bytes of the lean [`Self::new_for_prompt_fill`] layout
-@@ -3383,7 +3474,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3383,7 +3479,7 @@ impl Qwen35MtpHeadBatchedScratch {
          let kv_dim = config.head_dim * config.n_head_kv;
          let r = Self::requested_bytes;
          // tok_embd, e_norm, h_norm, cur, tmp
@@ -931,7 +936,7 @@ index 3ba277687..3d6ca82ed 100644
      }
  
      /// Requested bytes of one rotated-input scratch of `k` columns by `rows`.
-@@ -3477,6 +3568,7 @@ impl Qwen35MtpHeadBatchedScratch {
+@@ -3477,6 +3573,7 @@ impl Qwen35MtpHeadBatchedScratch {
              let _ = gpu.free_tensor(self.t_mtp_outs);
          }
          let _ = gpu.free_tensor(self.positions);
@@ -939,7 +944,7 @@ index 3ba277687..3d6ca82ed 100644
      }
  }
  
-@@ -3649,6 +3741,13 @@ pub fn mtp_head_forward_block_batched(
+@@ -3649,6 +3746,13 @@ pub fn mtp_head_forward_block_batched(
      next_tokens: &[u32],
      prev_hiddens_stacked: &GpuTensor,
      positions: &[i32],
@@ -953,7 +958,7 @@ index 3ba277687..3d6ca82ed 100644
      n: usize,
      trunk_weights: &Qwen35Weights,
      rotated_x_scratch: Option<&GpuTensor>,
-@@ -3743,6 +3842,53 @@ pub fn mtp_head_forward_block_batched(
+@@ -3743,6 +3847,53 @@ pub fn mtp_head_forward_block_batched(
          }
      }
  
@@ -979,9 +984,9 @@ index 3ba277687..3d6ca82ed 100644
 +                if idx < 0 {
 +                    continue;
 +                }
-+                let start = (idx as usize)
-+                    .checked_mul(dim)
-+                    .ok_or_else(|| HipError::new(0, "mtp head batched fill: visual row overflow"))?;
++                let start = (idx as usize).checked_mul(dim).ok_or_else(|| {
++                    HipError::new(0, "mtp head batched fill: visual row overflow")
++                })?;
 +                let src = embeds.get(start..start + dim).ok_or_else(|| {
 +                    HipError::new(
 +                        0,
@@ -1007,7 +1012,7 @@ index 3ba277687..3d6ca82ed 100644
      let position_bytes =
          unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, n * 4) };
      gpu.hip
-@@ -3951,29 +4097,78 @@ pub fn mtp_head_forward_block_batched(
+@@ -3951,29 +4102,77 @@ pub fn mtp_head_forward_block_batched(
      // the RoPE kernel, then restoring the compact slots for the K/V writes
      // below. `rope_shift == 0` keeps the single-coordinate path byte-identical
      // (no extra copies, same kernel arguments).
@@ -1082,9 +1087,8 @@ index 3ba277687..3d6ca82ed 100644
 +    } else {
 +        if rope_shift != 0 {
 +            let rope_positions: Vec<i32> = positions.iter().map(|&p| p + rope_shift).collect();
-+            let rope_bytes = unsafe {
-+                std::slice::from_raw_parts(rope_positions.as_ptr() as *const u8, n * 4)
-+            };
++            let rope_bytes =
++                unsafe { std::slice::from_raw_parts(rope_positions.as_ptr() as *const u8, n * 4) };
 +            gpu.hip.memcpy_htod(&scratch.positions.buf, rope_bytes)?;
 +        }
 +        gpu.rope_partial_interleaved_f32_batched(
@@ -1108,7 +1112,7 @@ index 3ba277687..3d6ca82ed 100644
      }
  
      // ── 6. v1 simplification: per-slot K/V writes + attention = V
-@@ -4212,6 +4407,9 @@ mod prompt_fill_budget_tests {
+@@ -4212,6 +4411,9 @@ mod prompt_fill_budget_tests {
              vocab_size: 248320,
              rope_theta: 10_000_000.0,
              n_rot: 64,
@@ -1118,7 +1122,7 @@ index 3ba277687..3d6ca82ed 100644
              rms_norm_eps: 1e-6,
              max_seq: 16384,
              tie_word_embeddings: false,
-@@ -4246,15 +4444,15 @@ mod prompt_fill_budget_tests {
+@@ -4246,15 +4448,15 @@ mod prompt_fill_budget_tests {
          let elems = 7 * 5120 + 2 * 5120 + 2 * 6144 + 3 * 6144 + 2 * 1024 + 3 * 17408 + 248320;
          assert_eq!(
              Qwen35MtpHeadScratch::requested_bytes("gfx1201", &c, None),
@@ -1137,7 +1141,7 @@ index 3ba277687..3d6ca82ed 100644
          );
      }
  
-@@ -4263,12 +4461,12 @@ mod prompt_fill_budget_tests {
+@@ -4263,12 +4465,12 @@ mod prompt_fill_budget_tests {
          let c = cfg_27b();
          assert_eq!(
              Qwen35MtpHeadBatchedScratch::full_requested_bytes(&c, 512),
@@ -2430,7 +2434,7 @@ index 0660230be..d609ee2cc 100644
 +    }
 +}
 diff --git a/crates/hipfire-arch-qwen35/src/serve_engine_model.rs b/crates/hipfire-arch-qwen35/src/serve_engine_model.rs
-index 48adb4982..8f0983b52 100644
+index 48adb4982..ba215ed94 100644
 --- a/crates/hipfire-arch-qwen35/src/serve_engine_model.rs
 +++ b/crates/hipfire-arch-qwen35/src/serve_engine_model.rs
 @@ -188,18 +188,24 @@ impl ModelRig {
@@ -2546,21 +2550,112 @@ index 48adb4982..8f0983b52 100644
          row_off: usize,
          m: usize,
      ) -> Result<(), String> {
-@@ -602,7 +625,12 @@ impl ModelRig {
-                     Ok(()) => Some(plane),
-                     Err(e) => {
-                         let _ = plane.free(&mut gpu);
+@@ -562,52 +585,59 @@ impl ModelRig {
+         // writes it alongside the contiguous archive staging. The first draft
+         // after the prompt then restores with no archive copy.
+         #[cfg(all(feature = "deltanet", feature = "kvmem"))]
+-        let mut legacy_plane: Option<crate::kvmem_ctl::LegacyHeadPlane> =
+-            if self.kvmem.as_ref().is_some_and(|c| c.head_live_enabled()) {
+-                let (kv_mode, window_pages) = {
+-                    let ctl = self.kvmem.as_ref().unwrap();
+-                    // P1b: pass only the retained trunk window. The plane itself
+-                    // adds the sink and draft spare page. A 1024-row prefill
+-                    // chunk spans at most eight pages, so its start page stays
+-                    // retained while `stage_rows` remaps to the chunk end.
+-                    let window = ctl.budget_blocks();
+-                    (
+-                        ctl.kv_mode(),
+-                        u32::try_from(window)
+-                            .map_err(|_| format!("mtp head plane: window {window} overflow"))?,
+-                    )
+-                };
+-                if window_pages == 0 {
+-                    self.mtp_states[slot.0] = Some(state);
+-                    return Err("mtp head plane: head window is empty".to_string());
+-                }
+-                let mut plane = match self.legacy_head_planes[slot.0].take() {
+-                    Some(p) => p,
+-                    None => crate::kvmem_ctl::LegacyHeadPlane::new(
+-                        &mut gpu,
+-                        kv_mode,
+-                        head.config.n_head_kv,
+-                        head.config.head_dim,
+-                        window_pages,
+-                    )?,
+-                };
+-                let start = u32::try_from(chunk_positions[0]).map_err(|_| {
+-                    format!("mtp head plane: start {} overflow", chunk_positions[0])
+-                })?;
+-                let restored = {
+-                    let ctl = self.kvmem.as_ref().unwrap();
+-                    plane.restore(&mut gpu, ctl, slot.0, start)
+-                };
+-                match restored {
+-                    Ok(()) => Some(plane),
+-                    Err(e) => {
+-                        let _ = plane.free(&mut gpu);
 -                        return Err(format!("mtp head prefill paged restore: {e}"));
-+                        // Fail open: an aux gap after an anchor rewind must not
-+                        // fail the request. Stage this chunk full-resident (the
-+                        // head_live-off path); draft-time restores degrade the
-+                        // same way.
-+                        eprintln!("[kvmem-head] prefill paged restore skipped slot={slot:?} start={start}: {e}");
-+                        None
-                     }
-                 }
-             } else {
-@@ -645,6 +673,9 @@ impl ModelRig {
+-                    }
+-                }
+-            } else {
+-                None
++        let mut legacy_plane: Option<crate::kvmem_ctl::LegacyHeadPlane> = if self
++            .kvmem
++            .as_ref()
++            .is_some_and(|c| c.head_live_enabled())
++        {
++            let (kv_mode, window_pages) = {
++                let ctl = self.kvmem.as_ref().unwrap();
++                // P1b: pass only the retained trunk window. The plane itself
++                // adds the sink and draft spare page. A 1024-row prefill
++                // chunk spans at most eight pages, so its start page stays
++                // retained while `stage_rows` remaps to the chunk end.
++                let window = ctl.budget_blocks();
++                (
++                    ctl.kv_mode(),
++                    u32::try_from(window)
++                        .map_err(|_| format!("mtp head plane: window {window} overflow"))?,
++                )
++            };
++            if window_pages == 0 {
++                self.mtp_states[slot.0] = Some(state);
++                return Err("mtp head plane: head window is empty".to_string());
++            }
++            let mut plane = match self.legacy_head_planes[slot.0].take() {
++                Some(p) => p,
++                None => crate::kvmem_ctl::LegacyHeadPlane::new(
++                    &mut gpu,
++                    kv_mode,
++                    head.config.n_head_kv,
++                    head.config.head_dim,
++                    window_pages,
++                )?,
+             };
++            let start = u32::try_from(chunk_positions[0])
++                .map_err(|_| format!("mtp head plane: start {} overflow", chunk_positions[0]))?;
++            let restored = {
++                let ctl = self.kvmem.as_ref().unwrap();
++                plane.restore(&mut gpu, ctl, slot.0, start)
++            };
++            match restored {
++                Ok(()) => Some(plane),
++                Err(e) => {
++                    let _ = plane.free(&mut gpu);
++                    // Fail open: an aux gap after an anchor rewind must not
++                    // fail the request. Stage this chunk full-resident (the
++                    // head_live-off path); draft-time restores degrade the
++                    // same way.
++                    eprintln!("[kvmem-head] prefill paged restore skipped slot={slot:?} start={start}: {e}");
++                    None
++                }
++            }
++        } else {
++            None
++        };
+         #[cfg(not(all(feature = "deltanet", feature = "kvmem")))]
+         let mut legacy_plane: Option<LegacyHeadPlane> = None;
+         // Disjoint field borrows: `scratch`/`rot` from mtp_prefill_batched,
+@@ -645,6 +675,9 @@ impl ModelRig {
                      chunk_tokens,
                      &staged,
                      &compact_positions,
@@ -2570,7 +2665,7 @@ index 48adb4982..8f0983b52 100644
                      m,
                      &self.weights,
                      Some(rot),
-@@ -671,6 +702,9 @@ impl ModelRig {
+@@ -671,6 +704,9 @@ impl ModelRig {
                      chunk_tokens,
                      &staged,
                      &compact_positions,
@@ -2580,7 +2675,7 @@ index 48adb4982..8f0983b52 100644
                      m,
                      &self.weights,
                      Some(rot),
-@@ -872,6 +906,13 @@ impl ModelRig {
+@@ -872,6 +908,13 @@ impl ModelRig {
  
          let prompt_tokens = std::mem::take(&mut work.remaining_prompt);
          let pos = work.next_pos;
@@ -2594,7 +2689,7 @@ index 48adb4982..8f0983b52 100644
  
          // P4.1② f2 (C): restore the head's bounded aux arena before the draft
          // attends (ninfer NL:10274-10339). The controller is taken out so the
-@@ -1001,6 +1042,7 @@ impl ModelRig {
+@@ -1001,6 +1044,7 @@ impl ModelRig {
                  hlw,
                  legacy_plane.as_mut(),
                  head_shift,
@@ -2810,6 +2905,23 @@ index 9eacb7f03..b3a3c85f0 100644
  - [`src/config_tuning.rs`](src/config_tuning.rs)
  - [`src/config_view.rs`](src/config_view.rs)
  - [`src/doctor/calibrate.rs`](src/doctor/calibrate.rs)
+diff --git a/crates/hipfire-cli/src/serve/metrics.rs b/crates/hipfire-cli/src/serve/metrics.rs
+index c249e2a31..1d33c4de2 100644
+--- a/crates/hipfire-cli/src/serve/metrics.rs
++++ b/crates/hipfire-cli/src/serve/metrics.rs
+@@ -87,7 +87,11 @@ impl Histogram {
+     /// quantile, the resolution the exposition itself carries.
+     fn snapshot(&self) -> serde_json::Value {
+         let count = self.count();
+-        let mean = if count > 0 { self.sum() / count as f64 } else { 0.0 };
++        let mean = if count > 0 {
++            self.sum() / count as f64
++        } else {
++            0.0
++        };
+         let quantile = |q: f64| -> Option<f64> {
+             if count == 0 {
+                 return None;
 diff --git a/crates/hipfire-config/map.md b/crates/hipfire-config/map.md
 index f09e33fb9..caeac3be2 100644
 --- a/crates/hipfire-config/map.md
