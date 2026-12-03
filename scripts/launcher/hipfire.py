@@ -53,8 +53,8 @@ def build_hipfire_plan(p, supplied, root, platform, reveal_secrets, capabilities
     aggregation = p.get('ScoreAggregation', 'mean')
     if mode not in ('none', 'mtp', 'dflash2'):
         raise ValueError('hipfire SpeculativeMode must be none, mtp or dflash2')
-    if p.get('Vision') and mode != 'none':
-        raise ValueError('hipfire vision requests require speculative decoding off')
+    if p.get('Vision') and mode == 'dflash2':
+        raise ValueError('hipfire vision requests do not support DFlash2')
     if mode == 'dflash2' and not p.get('DraftModel'):
         raise ValueError('hipfire DFlash2 requires an explicit HFQ DraftModel')
     if mode != 'dflash2' and p.get('DraftModel'):
@@ -126,6 +126,17 @@ def build_hipfire_plan(p, supplied, root, platform, reveal_secrets, capabilities
             argv += ['--kvmem-disk-path', p['DiskPath'], '--kvmem-disk-mib', str(p['DiskMiB'])]
     argv += p.get('WorkerArgs', [])
 
+    # Agent-serving defaults (Qoder/DSH): keep the system prompt, tool schemas,
+    # and the user task prefix resident; disable the idle DN demote path; emit
+    # slot traces. DSH is ~2.5k system + ~23.5k tools before the task, so a
+    # 25.6k pin ends exactly before the task and the first decode spill evicts
+    # it. The cap is budget-aware and only raised when the budget can hold it.
+    protocol_pins = 0
+    if strategy == 'legacy' and p['Budget'] >= 32768:
+        slack = p['Budget'] - p['SinkTokens'] - p['RecentTokens'] - 512
+        cap = 36864 if p['Budget'] >= 49152 else 25600
+        protocol_pins = min(cap, max(0, slack // 128 * 128))
+
     environment = {
         'HIP_VISIBLE_DEVICES': p['Gpu'],
         'ROCR_VISIBLE_DEVICES': p['Gpu'],
@@ -140,8 +151,17 @@ def build_hipfire_plan(p, supplied, root, platform, reveal_secrets, capabilities
         'HIPFIRE_KVMEM_QUERY_SPAN': '1',
         'HIPFIRE_KVMEM_SELECT_METHOD': 'retrieval',
         'HIPFIRE_KVMEM_LRFU': '0',
-        'HIPFIRE_KVMEM_HEAD_LIVE': '1' if strategy == 'legacy' and mode == 'mtp' else '0',
-        'HIPFIRE_KVMEM_DN_IDLE': '1',
+        # Legacy live MTP head paging: keeps MTP drafting across anchor-rewind
+        # continuations (HEAD_LIVE=0 admits those turns as spec=None / pure AR,
+        # measured 37 vs 102 tok/s decode) and is cheaper in VRAM (measured
+        # -474 MiB). An aux gap after a rewind now degrades that chunk to the
+        # full-resident head path instead of failing the request (serve_engine_
+        # model.rs mtp_head_prefill_chunk fail-open, 2026-12-03).
+        'HIPFIRE_KVMEM_HEAD_LIVE': '1',
+        'HIPFIRE_KVMEM_PROTOCOL_PINS': str(protocol_pins),
+        'HIPFIRE_KVMEM_DN_IDLE': '0',
+        'HIPFIRE_SLOT_TRACE': '1',
+        'HIPFIRE_SPEC_VISION': '1' if p.get('Vision') and mode == 'mtp' else '0',
         'HIPFIRE_DFLASH_DRAFT': p.get('DraftModel') or '',
     }
     if strategy == 'layerwise':

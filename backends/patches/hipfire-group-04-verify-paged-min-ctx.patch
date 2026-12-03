@@ -1,0 +1,42 @@
+diff --git a/crates/hipfire-arch-qwen35/src/forward_slots.rs b/crates/hipfire-arch-qwen35/src/forward_slots.rs
+index 66f61a05c..6c0c90d9f 100644
+--- a/crates/hipfire-arch-qwen35/src/forward_slots.rs
++++ b/crates/hipfire-arch-qwen35/src/forward_slots.rs
+@@ -118,9 +118,7 @@ use hipfire_dispatch::pipeline::batched::{
+     run_fused_qkv_key, run_fused_qkvza_key, run_mq4v2_lloyd_gate_up, run_mq4v2_lloyd_qkv,
+     run_mq4v2_lloyd_qkvza, run_mq4v2_lloyd_residual, run_plain_gemm_key, run_residual_gemm_key,
+ };
+-use hipfire_dispatch::pipeline::batched_attention::{
+-    fa_pertoken_min_ctx, q8_multirow_attn_admitted,
+-};
++use hipfire_dispatch::pipeline::batched_attention::q8_multirow_attn_admitted;
+ use hipfire_runtime::slot_batch::SlotBatch;
+ 
+ use hipfire_dispatch::families::gemv::{GemvFamily, RotateInputs};
+@@ -5689,7 +5687,7 @@ pub fn forward_batch_slots_opts(
+             config.head_dim,
+             n,
+             logical_ctx,
+-            fa_pertoken_min_ctx(gpu.arch.as_str()),
++            Some(hipfire_dispatch::pipeline::batched_attention::PAGED_VERIFY_MIN_CTX),
+             false,
+             false,
+             gpu.graphs.capture_mode,
+diff --git a/crates/hipfire-dispatch/src/pipeline/batched_attention.rs b/crates/hipfire-dispatch/src/pipeline/batched_attention.rs
+index cabad9a42..d4f49e5be 100644
+--- a/crates/hipfire-dispatch/src/pipeline/batched_attention.rs
++++ b/crates/hipfire-dispatch/src/pipeline/batched_attention.rs
+@@ -1515,6 +1515,13 @@ fn fa_pertoken_min_ctx_for(arch: &str, explicit: Option<usize>) -> Option<usize>
+     }
+ }
+ 
++/// Paged-pool spec-verify crossover. The contiguous boundary above was tuned
++/// against the contiguous flash-prefill kernel, which stays competitive at
++/// small shapes; a paged pool instead falls back to the per-head query-tile
++/// sweep there (~15-25x the verifier on the 7900 XT at 2.6k), so the
++/// verifier wins at every context length.
++pub const PAGED_VERIFY_MIN_CTX: usize = 64;
++
+ /// Opt-in gfx1201 split-KV packed-Q8 verifier: `HIPFIRE_GFX12_FA2_SPLIT_VERIFY`
+ /// (`1`/`on`/`true`) enables it, `HIPFIRE_GFX12_FA2_SPLIT_COUNT` picks the
+ /// split count (`2`, `4`, `8`, `16`, `32` or `64`; default `8`; anything else

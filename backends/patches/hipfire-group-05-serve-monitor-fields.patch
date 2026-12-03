@@ -1,0 +1,109 @@
+diff --git a/crates/hipfire-cli/src/serve/http.rs b/crates/hipfire-cli/src/serve/http.rs
+index 69889b0ec..75833d521 100644
+--- a/crates/hipfire-cli/src/serve/http.rs
++++ b/crates/hipfire-cli/src/serve/http.rs
+@@ -1047,6 +1047,13 @@ async fn handle_request(
+         }
+         (Method::GET, "/stats") => {
+             let meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
++            // The load ack of a multi-slot engine carries no `max_seq`; the
++            // effective context (`n_ctx`) is the resident KV capacity the
++            // monitor shows as "context limit", so publish it in its place.
++            let mut loaded_config = loaded_config_json(&meta);
++            if loaded_config.get("max_seq").is_some_and(|v| v.is_null()) && meta.n_ctx > 0 {
++                loaded_config["max_seq"] = serde_json::json!(meta.n_ctx);
++            }
+             let mut body = serde_json::json!({
+                 "model": meta.current_model,
+                 "uptime_sec": meta.started.elapsed().as_secs(),
+@@ -1055,8 +1062,10 @@ async fn handle_request(
+                 "retries_attempted": meta.retries_attempted,
+                 "retries_succeeded": meta.retries_succeeded,
+                 "recent_tok_s": meta.recent_tok_s,
+-                "loaded_config": loaded_config_json(&meta),
++                "loaded_config": loaded_config,
+                 "swap": meta.loaded.swap.clone(),
++                // Gateway-measured distributions (same numbers as `/metrics`).
++                "timings": shared.metrics.snapshot_json(),
+             });
+             // Per-position speculative acceptance folded from lane done events
+             // (`draft_positions`, `spec_cycles`, `spec_committed_tokens`).
+@@ -1066,6 +1075,20 @@ async fn handle_request(
+             ) {
+                 obj.extend(spec.clone());
+             }
++            // Engine-side snapshots that otherwise exist only in `/metrics`:
++            // the KVMem controller counters and the speculative request
++            // totals. Present from the first completed request (the daemon
++            // refreshes them on every `done`).
++            if let Some(stats) = meta.engine_stats.as_ref() {
++                if let Ok(value) = serde_json::to_value(stats) {
++                    if let Some(kvmem) = value.get("kvmem").cloned() {
++                        body["kvmem"] = kvmem;
++                    }
++                    if let Some(speculative) = value.get("speculative").cloned() {
++                        body["speculative"] = speculative;
++                    }
++                }
++            }
+             json_response(body, 200)
+         }
+         (Method::GET, "/props") => {
+diff --git a/crates/hipfire-cli/src/serve/metrics.rs b/crates/hipfire-cli/src/serve/metrics.rs
+index fc11aee3b..c249e2a31 100644
+--- a/crates/hipfire-cli/src/serve/metrics.rs
++++ b/crates/hipfire-cli/src/serve/metrics.rs
+@@ -82,6 +82,34 @@ impl Histogram {
+         self.sum_milli.load(Ordering::Relaxed) as f64 / 1000.0
+     }
+ 
++    /// JSON view for `/stats`: count, mean and bucket-approximate p50/p95.
++    /// The percentile is the upper bound of the bucket that first crosses the
++    /// quantile, the resolution the exposition itself carries.
++    fn snapshot(&self) -> serde_json::Value {
++        let count = self.count();
++        let mean = if count > 0 { self.sum() / count as f64 } else { 0.0 };
++        let quantile = |q: f64| -> Option<f64> {
++            if count == 0 {
++                return None;
++            }
++            let target = (count as f64 * q).ceil() as u64;
++            let mut cumulative = 0u64;
++            for (bucket, bound) in self.buckets.iter().zip(self.bounds) {
++                cumulative += bucket.load(Ordering::Relaxed);
++                if cumulative >= target {
++                    return Some(*bound);
++                }
++            }
++            None
++        };
++        serde_json::json!({
++            "count": count,
++            "mean": (mean * 1000.0).round() / 1000.0,
++            "p50": quantile(0.50),
++            "p95": quantile(0.95),
++        })
++    }
++
+     /// Prometheus histogram: cumulative buckets, then `_sum` and `_count`.
+     fn render(&self, out: &mut String, name: &str, help: &str) {
+         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+@@ -362,6 +390,18 @@ impl Metrics {
+         self.admission_rejected.fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// JSON distributions for `/stats` (the same numbers `/metrics` carries,
++    /// in the shape the monitor renders): TTFT, latency, TPOT and throughput.
++    pub(crate) fn snapshot_json(&self) -> serde_json::Value {
++        serde_json::json!({
++            "ttft_ms": self.ttft_ms.snapshot(),
++            "latency_ms": self.latency_ms.snapshot(),
++            "tpot_ms": self.tpot_ms.snapshot(),
++            "decode_tok_s": self.decode_tok_s.snapshot(),
++            "prefill_tok_s": self.prefill_tok_s.snapshot(),
++        })
++    }
++
+     /// Prometheus text exposition (v0.0.4). Serve facts come from `ServeMeta`,
+     /// never from the runtime lock (see `/health`).
+     pub(crate) fn render(

@@ -6,7 +6,7 @@
   "layout": "external-checkout-with-patches",
   "shim_header": "hipfire_kvmem_shim.h",
   "shim_source": "hipfire_kvmem_shim.cpp",
-  "patched_tree": "31372dc25ace364d7af6886b65e1a18f26943e6c",
+  "patched_tree": "8cf5bc416b22da2bc9fc4edcabe3a7be19bd7a92",
   "patches": [
     {
       "id": "escha-baseline",
@@ -41,8 +41,44 @@
         "kvmem-stack"
       ],
       "after_tree": "31372dc25ace364d7af6886b65e1a18f26943e6c"
+    },
+    {
+      "id": "vl-multislot",
+      "path": "../patches/hipfire-group-03-vl-multislot.patch",
+      "sha256": "b6f0f48a8c535460205c196336844d101708b72df5fc25438561144a7d613e57",
+      "requires": [
+        "layerwise-no-refresh"
+      ],
+      "after_tree": "5cc3fdb5bdb89e9aeea94c1a055266da87bf9c7a"
+    },
+    {
+      "id": "verify-paged-min-ctx",
+      "path": "../patches/hipfire-group-04-verify-paged-min-ctx.patch",
+      "sha256": "95c5e3565f403dea5fce455ea3b5e0e8a133e96c5c5d56e52a206eaf5281972a",
+      "requires": [
+        "vl-multislot"
+      ],
+      "after_tree": "6642a9fdcd915d89c1137853c3f37c5831c19a6b"
+    },
+    {
+      "id": "serve-monitor-fields",
+      "path": "../patches/hipfire-group-05-serve-monitor-fields.patch",
+      "sha256": "43f3bdeb1504659d6690063f5d29c70ce9b9174ad27e77b86ec640769544146a",
+      "requires": [
+        "verify-paged-min-ctx"
+      ],
+      "after_tree": "be566aad84171cdd63478fc9169dd6b0b41140f2"
+    },
+    {
+      "id": "anchor-spec-resume",
+      "path": "../patches/hipfire-group-06-anchor-spec-resume.patch",
+      "sha256": "747b7bd6018456d6fa236b499bfe7662af201eb6b94de78c14db59724ab4414e",
+      "requires": [
+        "serve-monitor-fields"
+      ],
+      "after_tree": "8cf5bc416b22da2bc9fc4edcabe3a7be19bd7a92"
     }
   ],
-  "series": "grouped-v8",
-  "previous_series": "upstream-75.json"
+  "series": "grouped-v9",
+  "previous_series": "upstream-76.json"
 }

@@ -627,7 +627,10 @@
         recent_tok_s:stats.recent_tok_s,swap:stats.swap,
         draft_positions:stats.draft_positions,spec_cycles:stats.spec_cycles,
         spec_committed_tokens:stats.spec_committed_tokens}});
-      if (state.kvmem) groups.push({id:'kvmem',label:'hipfire · KVMem',value:state.kvmem});
+      if (stats?.speculative) groups.push({id:'speculation',label:'hipfire · MTP 推测',value:stats.speculative});
+      if (stats?.timings) groups.push({id:'timings',label:'hipfire · 时延与吞吐分布',value:stats.timings});
+      const kvmem = stats?.kvmem || state.kvmem;
+      if (kvmem) groups.push({id:'kvmem',label:'hipfire · KVMem',value:kvmem});
     }
     const keep = new Set();
     for (const group of groups) {
@@ -938,11 +941,15 @@
       `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp", hipfire: "hipfire"}[state.backend] || state.backend}`,
     );
     const activeStates = new Set(state.active.map(displayState));
-    const serviceStatus = !state.active.length ? "idle" :
+    // The engine's queue depth is the only signal for traffic this console did
+    // not originate (external harnesses talk to the worker directly).
+    const externalDepth = state.backend === "hipfire" && !state.active.length && number(stats?.queue_depth) ? stats.queue_depth : 0;
+    const serviceStatus = !state.active.length ? (externalDepth > 0 ? "generating" : "idle") :
       ["generating", "media", "reading", "processing", "queued"].find((s) => activeStates.has(s)) || "processing";
     const serviceBadge = $("[data-service-state]");
     serviceBadge.dataset.kind = serviceStatus;
-    serviceBadge.textContent = statuses[serviceStatus] + (state.active.length > 1 ? t(" · {0} 个请求", state.active.length) : "");
+    serviceBadge.textContent = statuses[serviceStatus] + (state.active.length > 1 ? t(" · {0} 个请求", state.active.length)
+      : externalDepth > 0 ? t(" · 服务端 {0} 个请求", externalDepth) : "");
     const mediaRequests = state.active.filter(processingMedia);
     $("[data-media-hint]").hidden = !mediaRequests.length;
     text("media-hint", t("正在处理含图片的输入，请稍候。") +
@@ -982,6 +989,16 @@
     }
     const requestSpeed = requestLiveSpeed(state, r, liveRequest);
     const engineDecode = state.backend === "ninfer" ? ninferLiveSpeed(r, liveRequest, nativeThroughput) : null;
+    // External clients (any harness that does not go through this console) leave
+    // no per-request record here; fall back to the engine's own completed-request
+    // distributions so the cards still show live server truth.
+    const engineRow = r ? null : state.backend === "hipfire" ? {
+      decode_tps_mean: number(stats?.timings?.decode_tok_s?.mean) ? stats.timings.decode_tok_s.mean
+        : number(stats?.recent_tok_s) ? stats.recent_tok_s : null,
+      prefill_tps: number(stats?.timings?.prefill_tok_s?.mean) ? stats.timings.prefill_tok_s.mean : null,
+      ttft_ms: number(stats?.timings?.ttft_ms?.mean) ? stats.timings.ttft_ms.mean : null,
+    } : null;
+    const speedRow = r || engineRow;
     const realtimeSpeed = state.backend === "ninfer"
       ? requestSpeed ?? engineDecode
       : ["llamacpp","radiance","hipfire"].includes(state.backend) ? requestLiveSpeed(state, r, liveRequest)
@@ -998,11 +1015,11 @@
       : state.backend === "hipfire" && requestSpeed !== null
         ? t("与 hipfire 原生 UI 同口径：SSE delta 事件/秒；事后均值才是 token/s。") : "";
     $("[data-live-speed]").hidden = !liveRequest;
-    text("decode-mean", fmt(meanSpeed(r), 1));
-    const prefill = prefillMetrics(state, r, liveRequest);
+    text("decode-mean", fmt(meanSpeed(speedRow), 1));
+    const prefill = prefillMetrics(state, speedRow, liveRequest);
     text("prefill", fmt(prefill.rate, 0));
     text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefill.tokens), fmt(r?.cached_tokens)));
-    text("prefill-times", prefillTimes(prefill, r));
+    text("prefill-times", prefillTimes(prefill, speedRow));
     const queued = state.queued_count ?? (state.backend === "ninfer" ? stats?.queue?.depth
       : ["llamacpp", "radiance"].includes(state.backend) && !state.dropped_records ? state.active.filter(x => x.status === "queued").length : null);
     const pending=number(queued)?fmt(queued):"—";
@@ -1032,7 +1049,8 @@
     const used =
       number(r?.prompt_tokens) && number(r?.generated_tokens)
         ? r.prompt_tokens + r.generated_tokens
-        : null;
+        : number(stats?.kvmem?.tokens) ? stats.kvmem.tokens
+        : number(state.kvmem?.tokens) ? state.kvmem.tokens : null;
     const percent = ratio(used, context);
     text("context-percent", number(percent) ? `${fmt(percent, percent > 0 && percent < 1 ? 1 : 0)}%` : "—");
     text("context", `${fmt(used)} / ${fmt(context)}`);

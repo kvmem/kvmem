@@ -739,8 +739,8 @@
     get('SpeculativeMode')?.setCustomValidity(specReason);
     for(const option of get('SpeculativeMode')?.options||[]){const c=profiles[option.value];option.disabled=!c||layerwise&&c.available!==true||(option.value==='guess'&&!layerwise)||(option.value!=='none'&&(Number(get('Concurrency')?.value||1)>(c.max_concurrency||profile?.max_concurrency||1)||selectedCount>(c.max_devices||profile?.max_devices||1)));}
     if(backend==='hipfire'&&get('Vision')?.checked){
-      for(const option of get('SpeculativeMode')?.options||[])if(option.value!=='none')option.disabled=true;
-      get('SpeculativeMode')?.setCustomValidity(mode!=='none'?tr('hipfire 视觉请求不支持推测解码，请选择关闭。','hipfire vision requests require speculative decoding off.'):'');
+      for(const option of get('SpeculativeMode')?.options||[])if(option.value==='dflash2')option.disabled=true;
+      get('SpeculativeMode')?.setCustomValidity(mode==='dflash2'?tr('hipfire 视觉请求不支持 DFlash2，请选择 MTP 或关闭。','hipfire vision requests do not support DFlash2; choose MTP or off.'):'');
     }else if(backend==='hipfire')get('SpeculativeMode')?.setCustomValidity('');
     const historyChoice=get('LayerwiseMtpHistory');
     historyChoice?.setCustomValidity(layerwise&&mode==='mtp'&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');

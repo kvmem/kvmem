@@ -22,7 +22,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HIPFIRE_DIR = ROOT / "backends" / "hipfire"
 DEFAULT_MANIFEST = HIPFIRE_DIR / "upstream.json"
-DEFAULT_ARCHIVE = HIPFIRE_DIR / "upstream-75.json"
+DEFAULT_ARCHIVE = HIPFIRE_DIR / "upstream-76.json"
 
 # Each underlying patch belongs to exactly one group and groups stay in the
 # verified sequential order. Keep this list in sync with the ids in the
@@ -80,6 +80,26 @@ GROUPS = (
         "id": "layerwise-no-refresh",
         "file": "hipfire-layerwise-no-refresh.patch",
         "patches": ("layerwise-no-refresh",),
+    },
+    {
+        "id": "vl-multislot",
+        "file": "hipfire-group-03-vl-multislot.patch",
+        "patches": ("vl-multislot",),
+    },
+    {
+        "id": "verify-paged-min-ctx",
+        "file": "hipfire-group-04-verify-paged-min-ctx.patch",
+        "patches": ("verify-paged-min-ctx",),
+    },
+    {
+        "id": "serve-monitor-fields",
+        "file": "hipfire-group-05-serve-monitor-fields.patch",
+        "patches": ("serve-monitor-fields",),
+    },
+    {
+        "id": "anchor-spec-resume",
+        "file": "hipfire-group-06-anchor-spec-resume.patch",
+        "patches": ("anchor-spec-resume",),
     },
 )
 
