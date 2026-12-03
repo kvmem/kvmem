@@ -5,7 +5,7 @@ module.exports=async({browser,base,info})=>{
  try{
   const page=await context.newPage(),errors=[],inspections=[];
   page.on('pageerror',error=>errors.push(error.message));
-  const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'C:/fixture/gemma.gguf',Gpu:'GPU-gemma-fixture',SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',NgramDrafts:0,KvType:'f16'};
+  const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'',Gpu:'GPU-gemma-fixture',SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',NgramDrafts:0,KvType:'f16'};
   await page.route('**/api/launcher/info',r=>r.fulfill({json:{...info,model_inspection_version:1,gpus:[{uuid:parameters.Gpu,name:'Fixture GPU'}],status:{state:'stopped'},draft:{schema_version:1,parameters}}}));
   await page.route('**/api/launcher/status',r=>r.fulfill({json:{state:'stopped'}}));
   await page.route('**/api/launcher/inspect-model',r=>{
@@ -25,16 +25,15 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await f('DraftTokens').inputValue(),'0');
   await f('Model').fill('C:/fixture/gemma.gguf');
   const health=state=>page.waitForFunction(expected=>document.querySelector('[data-model-health]')?.dataset.state===expected,state);
-  await health('ready');assert.equal(await f('KvType').inputValue(),'f16');assert.equal(inspections.at(-1).KvType,'f16');
+  await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='f16'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
+  assert.equal(inspections.at(-1).KvType,'f16');
   await f('KvType').selectOption('int8k');
   await health('ready');assert.equal(inspections.at(-1).KvType,'int8k');
   await f('Model').fill('C:/fixture/qwen.gguf');
-  await health('ready');
-  await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp');
+  await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('DraftTokens').inputValue(),'2');
   await f('Model').fill('C:/fixture/inkling.gguf');
-  await health('ready');
-  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none');
+  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('KvType').inputValue(),'q8_0');assert.equal(await f('DraftTokens').inputValue(),'0');
   await page.locator('#launch-tab-1').click();
   await f('SpeculativeMode').selectOption('mtp');
