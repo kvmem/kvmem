@@ -1,0 +1,53 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 99929fb..7980ac1 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -8937,7 +8937,10 @@ void Engine::run(const int32_t* tokens, int n) {
+     bool replay = opt_.graphs && n <= opt_.window && (windowed_ || block_pass_ || n == 1) && !opt_.dump &&
+                   !prompt_scratch_;
+ #ifdef STRATA_KVMEM
+-    if (memory_ && (memory_->capture_query() || (memory_window_ && own_blocks()))) replay = false;
++    if (memory_ && (memory_->capture_query() ||
++                    (memory_window_ && own_blocks() &&
++                     (!windowed_ || memory_reaccept_ || n < 2 || pos_ != memory_batch_start_))))
++        replay = false;
+ #endif
+     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
+     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index ad43fb1..9e25ca4 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -1403,7 +1403,11 @@ void Inkling2::ds_commit(int n) {
+     }
+     const size_t E = (size_t) n_embd_;
+     output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * E);
++#ifdef STRATA_KVMEM
++    const DsPos p{recording_ ? (memory_ ? at_ + 1 : at_) : nullptr, (long long) pos_};
++#else
+     const DsPos p{recording_ ? at_ : nullptr, (long long) pos_};
++#endif
+     DsMix m;
+     m.tap = ds_tap_;
+     m.tap_stride = (size_t) buf_rows_ * E;
+@@ -1437,7 +1441,11 @@ void Inkling2::ds_commit(int n) {
+ void Inkling2::ds_commit2(int n) {
+     const size_t E = (size_t) n_embd_;
+     output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * E);
++#ifdef STRATA_KVMEM
++    const DsPos p{recording_ ? (memory_ ? at_ + 1 : at_) : nullptr, (long long) pos_};
++#else
+     const DsPos p{recording_ ? at_ : nullptr, (long long) pos_};
++#endif
+     const DsSequence& sequence = ds_sequence();
+     ds2_cat(ds_tap_, (size_t) buf_rows_ * E, n_embd_, n, ds2_cat_, st_);
+     lin(ds2_fc_, ds2_cat_, ds_mix_, n);
+@@ -3372,7 +3380,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
+                     size_t(hi-lo)*hq*sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "Inkling Query capture");
+             }
+         }
+-        const int samples = recording_ ? 1 : memory_sample_count_;
++        const int samples = recording_ ? n : memory_sample_count_;
+         if (samples > 0)
+             kvmem_inkling_page_mass(q_, S.keys, rr_, fp(B.rel_bias), B.extent, memory_pages_, n_head_, n_kv_,
+                 samples, memory_config_, memory_samples_, memory_mass_, memory_page_stride_, memory_planes_, block,

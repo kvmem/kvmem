@@ -264,7 +264,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "1ec11716ff78a02655e1e65a3cb6d71443dd3462",
+    "patched_tree": "cb3a26b7f77bb17a48edd3469432d09a22bf34ef",
     "patches": [
       {
         "id": "kvmem",
@@ -353,6 +353,16 @@
         ],
         "after_tree": "1ec11716ff78a02655e1e65a3cb6d71443dd3462",
         "source": "Report per-request live prefill progress (prompt_processed_tokens, prefill_elapsed_ms, prefill_reused_tokens) from PolyStrata PP/RESUME protocol lines into kvmem_monitor snapshots for solo and batch execution."
+      },
+      {
+        "id": "polystrata-inkling-dspark-graph-replay",
+        "path": "backends/patches/polystrata-inkling-dspark-graph-replay.patch",
+        "sha256": "e8d350b98623fba6bf89212d60a6d4954f61050a1cc8e5a19984d18a24421d56",
+        "requires": [
+          "polystrata-live-prefill-progress"
+        ],
+        "after_tree": "cb3a26b7f77bb17a48edd3469432d09a22bf34ef",
+        "source": "Enable CUDA/HIP graph replay for KVMem + Inkling 2 dSpark speculative verification windows (windowed_ && !memory_reaccept_ && n >= 2 && pos_ == memory_batch_start_), read logical position at_ + 1 in Inkling2::ds_commit/ds_commit2 under KVMem graph replay so post-eviction draft ring/KV tags remain aligned, and pass n recorded sample rows to kvmem_inkling_page_mass."
       }
     ]
   }
