@@ -726,7 +726,7 @@ class ConsoleTests(unittest.TestCase):
             chosen(projector)
             # Windows enumeration must include hidden files just like static inspection.
             gguf(root/'model.gguf',meta={'general.architecture':'qwen35moe'})
-            gguf(projector)
+            gguf(projector,meta={'general.architecture':'clip'})
             (root/'strata-vision.exe').write_bytes(b'fixture')
             health_params={k:params[k] for k in ('Backend','Model','Vision','VisionWorker')}
             attrs=ctypes.windll.kernel32.GetFileAttributesW(str(projector))
@@ -735,7 +735,7 @@ class ConsoleTests(unittest.TestCase):
             try:
                 self.assertTrue(model_health.Inspection(health_params,root).run()['can_start'])
                 chosen(projector)
-                visible=root/'visible-mmproj.gguf';gguf(visible)
+                visible=root/'visible-mmproj.gguf';gguf(visible,meta={'general.architecture':'clip'})
                 try:
                     self.assertFalse(model_health.Inspection(health_params,root).run()['can_start'])
                     with self.assertRaisesRegex(ValueError,'no unique adjacent projector'):

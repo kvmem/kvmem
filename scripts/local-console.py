@@ -1048,66 +1048,128 @@ class Controller:
             if not isinstance(report, dict) or report.get('schema_version') != 1 or type(report.get('can_start')) is not bool:
                 return unchecked('Unsupported inspector response')
             model = report.get('model', {})
-            if model.get('architecture') in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+            arch = model.get('architecture')
+            if parameters.get('Backend') == 'polystrata' and arch and parameters.get('Worker'):
                 try:
                     probe_env = self._polystrata_probe_env(parameters)
                     worker = (self.worker_capabilities(parameters['Worker'], 'polystrata', probe_env)
                               if probe_env else self.worker_capabilities(parameters['Worker'], 'polystrata'))
+                    probed = isinstance(worker, dict) and bool(worker)
                 except (OSError, ValueError):
                     worker = {}
-                multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
-                drafting = bool(parameters.get('DraftModel') or
-                                parameters.get('SpeculativeMode', 'none') != 'none' or
-                                parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
-                if worker.get('inkling2_vision') is not True:
-                    report['features']['vision'] = 'unsupported'
-                    if parameters.get('Vision'):
+                    probed = False
+                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+                    multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
+                    drafting = bool(parameters.get('DraftModel') or
+                                    parameters.get('SpeculativeMode', 'none') != 'none' or
+                                    parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
+                    if worker.get('inkling2_vision') is not True:
+                        report['features']['vision'] = 'unsupported'
+                        if parameters.get('Vision'):
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_vision_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 KVMem Inkling 视觉，请更新后端程序',
+                                'en': 'This worker does not support KVMem Inkling vision. Update the worker.',
+                                'fix': 'disable_vision',
+                            })
+                    if multi_session and worker.get('inkling2_multi_session') is not True:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_vision_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 KVMem Inkling 视觉，请更新后端程序',
-                            'en': 'This worker does not support KVMem Inkling vision. Update the worker.',
-                            'fix': 'disable_vision',
+                            'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序不支持 Inkling 多会话，请更新后端程序',
+                            'en': 'This worker does not support Inkling multi-session. Update the worker.',
                         })
-                if multi_session and worker.get('inkling2_multi_session') is not True:
-                    report.update(status='blocked', can_start=False)
-                    report['checks'].append({
-                        'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
-                        'zh': '当前后端程序不支持 Inkling 多会话，请更新后端程序',
-                        'en': 'This worker does not support Inkling multi-session. Update the worker.',
-                    })
-                if worker.get('inkling2_dspark') is not True:
-                    report['features']['mtp'] = 'unsupported'
-                    if drafting:
+                    if worker.get('inkling2_dspark') is not True:
+                        report['features']['mtp'] = 'unsupported'
+                        if drafting:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_dspark_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 KVMem Inkling dSpark',
+                                'en': 'This worker does not support KVMem Inkling dSpark',
+                                'fix': 'disable_speculative',
+                            })
+                    elif drafting and multi_session and worker.get('inkling2_dspark_batch') is not True:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_dspark_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 KVMem Inkling dSpark',
-                            'en': 'This worker does not support KVMem Inkling dSpark',
+                            'code': 'inkling_dspark_batch_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
+                            'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
+                            'fix': 'disable_speculative',
                         })
-                elif drafting and multi_session and worker.get('inkling2_dspark_batch') is not True:
-                    report.update(status='blocked', can_start=False)
-                    report['checks'].append({
-                        'code': 'inkling_dspark_batch_worker', 'layer': 'worker', 'status': 'error',
-                        'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
-                        'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
-                    })
-                if 'fp8' in model.get('kv_types', []) and not supports_inkling_fp8(worker):
-                    model['kv_types'].remove('fp8')
-                    if parameters.get('KvType') == 'fp8':
+                    if 'fp8' in model.get('kv_types', []) and not supports_inkling_fp8(worker):
+                        model['kv_types'].remove('fp8')
+                        if parameters.get('KvType') == 'fp8':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            })
+                    if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
+                        model['kv_types'].remove('q8_0')
+                        if parameters.get('KvType') == 'q8_0':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_q8_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling Q8_0 KV', 'en': 'Worker does not support Inkling Q8_0 KV',
+                            })
+                if probed:
+                    cap_arch = 'inkling2_loop' if arch == 'inkling2' else arch
+                    declared_arches = worker.get('model_architectures')
+                    if isinstance(declared_arches, list) and cap_arch not in declared_arches:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            'code': 'poly_worker_arch', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前 PolyStrata 后端程序不支持此模型架构',
+                            'en': 'This PolyStrata worker does not declare support for this model architecture',
+                            'detail': f'actual={arch}, supported={", ".join(map(str, declared_arches))}',
                         })
-                if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
-                    model['kv_types'].remove('q8_0')
-                    if parameters.get('KvType') == 'q8_0':
-                        report.update(status='blocked', can_start=False)
-                        report['checks'].append({
-                            'code': 'inkling_q8_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 Inkling Q8_0 KV', 'en': 'Worker does not support Inkling Q8_0 KV',
-                        })
+                    else:
+                        kv_map = worker.get('model_kv_formats')
+                        declared_kv = kv_map.get(cap_arch) if isinstance(kv_map, dict) else None
+                        if isinstance(declared_kv, list) and declared_kv:
+                            if isinstance(model.get('kv_types'), list):
+                                model['kv_types'] = [k for k in model['kv_types'] if k in declared_kv]
+                            selected_kv = parameters.get('KvType', 'f16')
+                            existing_codes = {c.get('code') for c in report['checks']}
+                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q8_worker', 'poly_kv'} & existing_codes):
+                                report.update(status='blocked', can_start=False)
+                                report['checks'].append({
+                                    'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前后端程序不支持此模型所选 KV 格式',
+                                    'en': 'This worker does not support the selected KV format for this model',
+                                    'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
+                                })
+                    worker_errors = [c for c in report['checks'] if c.get('layer') == 'worker' and c.get('status') == 'error']
+                    if not worker_errors:
+                        summary = [arch]
+                        if model.get('kv_types'):
+                            summary.append('KV: ' + ', '.join(model['kv_types']))
+                        if arch in ('inkling2_loop', 'inkling2'):
+                            caps_list = [name for flag, name in (
+                                ('inkling2_vision', 'vision'),
+                                ('inkling2_multi_session', 'multi-session'),
+                                ('inkling2_dspark', 'dSpark'),
+                            ) if worker.get(flag) is True]
+                            if caps_list:
+                                summary.append(', '.join(caps_list))
+                        cap_check = {
+                            'code': 'worker_capabilities', 'layer': 'worker', 'status': 'pass',
+                            'zh': 'Worker 能力声明已匹配当前模型与配置',
+                            'en': 'Worker capability contract matches the selected model and configuration',
+                            'detail': ' · '.join(summary),
+                        }
+                        compat_idx = next((i for i, c in enumerate(report['checks']) if c.get('code') == 'worker_compatibility'), None)
+                        if compat_idx is not None:
+                            report['checks'][compat_idx].update(
+                                zh='权重加载、显存占用与推理结果需启动后验证',
+                                en='Weight loading, VRAM use and inference are verified at startup',
+                                detail='Worker capability contract checked; no weights loaded, GPU allocation or inference.',
+                            )
+                            report['checks'].insert(compat_idx, cap_check)
+                        else:
+                            report['checks'].append(cap_check)
             return report
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return unchecked('Inspector unavailable or timed out; retry or attempt launch')
