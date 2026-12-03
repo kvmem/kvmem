@@ -120,7 +120,6 @@ jobs:
     timeout-minutes: 12
     env:
       PYTHONUTF8: '1'
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}\ms-playwright
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -136,7 +135,7 @@ jobs:
         id: pw_cache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          path: ~/AppData/Local/ms-playwright
           key: playwright-win-v1-${{ hashFiles('ui/package-lock.json') }}
       - name: Install console browser dependencies
         shell: bash
@@ -159,7 +158,7 @@ jobs:
         if: github.ref == 'refs/heads/master' && steps.pw_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          path: ~/AppData/Local/ms-playwright
           key: playwright-win-v1-${{ hashFiles('ui/package-lock.json') }}
 
   polystrata-python:
@@ -847,8 +846,6 @@ jobs:
       fail-fast: false
       matrix:
         mode: [lightweight, full]
-    env:
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
     steps:
       - name: Require successful change detection
         env:
@@ -895,7 +892,7 @@ jobs:
         id: pw_cache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          path: ~/.cache/ms-playwright
           key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
       - name: Install console browser tests
         if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
@@ -929,7 +926,7 @@ jobs:
         if: github.ref == 'refs/heads/master' && matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true') && steps.pw_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          path: ~/.cache/ms-playwright
           key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
       - name: Save npm cache on master
         if: github.ref == 'refs/heads/master' && matrix.mode == 'lightweight' && needs.changes.outputs.run_ui_build == 'true' && steps.npm_cache.outputs.cache-hit != 'true'
