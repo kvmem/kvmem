@@ -117,5 +117,102 @@ class MonitorTest(unittest.TestCase):
             self.assertEqual(usage['retained_sessions'],3)
             self.assertEqual(usage['retained_records'],12)
 
+    def test_live_prefill_progress_solo_fallback_and_batch_isolation(self):
+        s = self.service()
+        now = time.time()
+        # Untracked solo request falls back to engine.progress/progress_ms/reused while reading.
+        s.engine.batch = 0
+        s.engine.progress = (60, 100)
+        s.engine.progress_ms = 200.0
+        s.engine.reused = 20
+        s.engine.prefill_tok_s_mean = 200.0
+        s.status = {'busy': True, 'started': now - 0.3, 'first_token': None, 'generated': 0,
+                    'prompt_tokens': 100, 'max_tokens': 32, 'kvmem_monitor_id': 'solo-1'}
+        with patch('serve.kvmem_monitor.time.time', return_value=now):
+            row = snapshot(s)['active'][0]
+        self.assertEqual(row['status'], 'reading')
+        self.assertEqual(row['prompt_processed_tokens'], 60)
+        self.assertEqual(row['prefill_elapsed_ms'], 200.0)
+        self.assertEqual(row['cached_tokens'], 20)
+        self.assertEqual(row['prefill_ms'], 200.0)
+        self.assertEqual(row['prefill_tps'], 200.0)
+
+        # Tracked batch requests isolate per-request progress and ignore stale global engine.progress.
+        s.engine.batch = 2
+        s.engine.progress = (9999, 9999)
+        s.engine.progress_ms = 9999.0
+        s.engine.reused = 9999
+        s.status = {'busy': False}
+        req_a = {'busy': True, 'started': now - 1.0, 'first_token': None, 'generated': 0,
+                 'prompt_tokens': 16384, 'max_tokens': 64, 'kvmem_monitor_id': 'req-a',
+                 '_kvmem_prefill_tracked': True, 'actual_cached_tokens': 8192,
+                 'prompt_processed_tokens': 9216, 'prefill_elapsed_ms': 512.0, 'prefill_tps': 2000.0}
+        req_b = {'busy': True, 'started': now - 0.2, 'first_token': None, 'generated': 0,
+                 'prompt_tokens': 4096, 'max_tokens': 64, 'kvmem_monitor_id': 'req-b',
+                 '_kvmem_prefill_tracked': True}
+        s.live_reqs = {1: (req_a, []), 2: (req_b, [])}
+        with patch('serve.kvmem_monitor.time.time', return_value=now):
+            rows = {r['id']: r for r in snapshot(s)['active']}
+        self.assertEqual(rows['req-a']['prompt_processed_tokens'], 9216)
+        self.assertEqual(rows['req-a']['prefill_elapsed_ms'], 512.0)
+        self.assertEqual(rows['req-a']['cached_tokens'], 8192)
+        self.assertEqual(rows['req-a']['prefill_tps'], 2000.0)
+        self.assertIsNone(rows['req-b']['prompt_processed_tokens'])
+        self.assertIsNone(rows['req-b']['prefill_elapsed_ms'])
+        self.assertIsNone(rows['req-b']['cached_tokens'])
+        self.assertIsNone(rows['req-b']['prefill_tps'])
+
+    def test_control_pp_and_resume_update_tracked_status_until_first_token(self):
+        from serve.server import Service, StrataEngine
+
+        class ScriptedLines:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            def get(self, *, timeout):
+                return self._lines.pop(0)
+
+        engine = StrataEngine.__new__(StrataEngine)
+        engine.batch, engine.gen = 2, 1
+        engine.cache_reuse = {}
+        engine.prefill_progress = None
+        engine.last = {}
+        engine._ctl_mode = 'batch'
+        engine.lines = ScriptedLines([
+            'CACHE_REUSE planned_cached_tokens=8192 actual_cached_tokens=8192 cache_source=shared\n',
+            'RESUME 8192\n',
+            'PP 9216 16384 512 2000.0\n',
+            'T 42\n',
+            'DONE 1 16384 512 10 stop\n',
+        ])
+        service = Service.__new__(Service)
+        service.engine = engine
+        service.status_lock = threading.Lock()
+        st = {'busy': True, 'started': time.time(), 'first_token': None, 'generated': 0,
+              'prompt_tokens': 16384, 'max_tokens': 64, 'kvmem_monitor_id': 'ctl-1',
+              '_kvmem_prefill_tracked': True}
+        service._begin_native_cache_observation(st)
+        tokens = []
+        control = engine._control(threading.Event(), tokens.append)
+        try:
+            self.assertIsNone(next(control))  # CACHE_REUSE
+            service._observe_native_cache(st, {})
+            service._observe_prefill_progress(st)
+            self.assertIsNone(next(control))  # PP (after RESUME)
+            service._observe_native_cache(st, {})
+            service._observe_prefill_progress(st)
+            self.assertEqual(st['prompt_processed_tokens'], 9216)
+            self.assertEqual(st['prefill_elapsed_ms'], 512.0)
+            self.assertEqual(st['prefill_reused_tokens'], 8192)
+            self.assertEqual(st['prefill_tps'], 2000.0)
+            self.assertFalse(next(control))   # T 42
+            st['first_token'] = time.time()
+            engine._record_prefill_progress(processed=12345, elapsed_ms=999.0, rate=111.0)
+            service._observe_prefill_progress(st)
+            self.assertEqual(st['prompt_processed_tokens'], 9216)
+            self.assertEqual(st['prefill_elapsed_ms'], 512.0)
+        finally:
+            control.close()
+
 
 if __name__ == '__main__':unittest.main()

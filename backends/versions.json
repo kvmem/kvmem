@@ -264,7 +264,7 @@
     "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "f1ae4c1e354330cfd0e18ea9cf01ce09223bd916",
+    "patched_tree": "1ec11716ff78a02655e1e65a3cb6d71443dd3462",
     "patches": [
       {
         "id": "kvmem",
@@ -343,6 +343,16 @@
         ],
         "after_tree": "f1ae4c1e354330cfd0e18ea9cf01ce09223bd916",
         "source": "Fix Inkling2::init_memory() multi-slot capture buffer reallocation/uninitialized memory_pages_ bug, restore elastic_enabled_ with v0.2.20-poly.8 default stage_read_mib=-1, align elastic_admit/workspace/tick with WDDM DXGI available_vram_bytes() and disable competing prompt_lends_ under elastic_enabled_, accept Unsloth inkling2 arch in Engine/KvmemMemory::rebind, and make poly_kvmem_mtp_test deterministic under RAM expert pool."
+      },
+      {
+        "id": "polystrata-live-prefill-progress",
+        "path": "backends/patches/polystrata-live-prefill-progress.patch",
+        "sha256": "5c81f49f34c78ec31bd8e5226e092a5b09ef2b7b7a9782c689e6bb1551a479ef",
+        "requires": [
+          "polystrata-pre-release-fixes"
+        ],
+        "after_tree": "1ec11716ff78a02655e1e65a3cb6d71443dd3462",
+        "source": "Report per-request live prefill progress (prompt_processed_tokens, prefill_elapsed_ms, prefill_reused_tokens) from PolyStrata PP/RESUME protocol lines into kvmem_monitor snapshots for solo and batch execution."
       }
     ]
   }
