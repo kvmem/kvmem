@@ -183,6 +183,10 @@
     };
   }
   let throughputLog = null;
+  function ninferLiveSpeed(row, active, sample) {
+    return active && row?.status === 'generating' && sample?.decode && sample.at >= row.started_at_ms
+      ? sample.decode.rate : null;
+  }
   function requestLiveSpeed(snapshot, row, active) {
     if (!active || row?.status !== 'generating' || !number(row.decode_tps_live) ||
         !number(row.decode_tps_sampled_at_ms) || !number(row.decode_tps_window_ms)) return null;
@@ -1117,11 +1121,11 @@ const outputBar = $('[data-bar="output"]');
         );
       else meter.removeAttribute("aria-valuenow");
     }
+    const samples = throughputLog?.samples || [];
+    const nativeThroughput = freshNinferThroughput(state, samples.at(-1));
     const engineThroughput = $("[data-engine-throughput]");
     if (engineThroughput) {
       engineThroughput.hidden = state.backend !== "ninfer";
-      const samples = throughputLog?.samples || [];
-      const nativeThroughput = freshNinferThroughput(state, samples.at(-1));
       const end = Math.max(state.sampled_at_ms, nativeThroughput?.at ?? 0);
       text("engine-throughput-window", nativeThroughput
         ? t("最近 {0} 秒", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 1))
@@ -1172,7 +1176,7 @@ const outputBar = $('[data-bar="output"]');
       ? t("引擎区间吞吐，包含同期所有请求；本轮平均仅统计所选请求。")
       : state.backend === "hipfire" && requestSpeed !== null
         ? t("与 hipfire 原生 UI 同口径：SSE delta 事件/秒；事后均值才是 token/s。") : "";
-    $("[data-live-speed]").hidden = !liveRequest;
+    $("[data-live-speed]").hidden = !liveRequest || (state.backend === "ninfer" && requestSpeed === null);
     text("decode-mean", fmt(meanSpeed(speedRow), 1));
     const prefillSpeed = prefillMetrics(state, speedRow, liveRequest);
     text("prefill", fmt(prefillSpeed.rate, 0));

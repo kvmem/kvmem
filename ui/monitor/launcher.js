@@ -103,11 +103,10 @@
   const hipfireDefaultPreset={Backend:'hipfire',Context:65536,Budget:4096,Reserve:1024,HostMiB:16384,
     Prefill:512,MaxTokens:1024,Concurrency:1,RetainedSessions:1,SinkTokens:128,RecentTokens:128,
     KvType:'q8',SpeculativeMode:'mtp',DraftPolicy:'fixed',Vision:false,VisionResidency:'cpu',
-    ThinkingMode:'default',ThinkingBudget:0,ReasoningEffort:'xhigh',PreserveThinking:true,
+    ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'xhigh',PreserveThinking:true,
     QueryScorer:'page-softmax',ScoreAggregation:'mean',GraphAlpha:0,Lrfu:false,
     QueryMaxTokens:512,QueryReplayMaxTokens:2048,NgramDrafts:0,NgramMinMatch:12,CacheMinTokens:0,DiskMiB:0,IdleTimeout:0};
   const presets = [
-    {id:'radiance',title:['RX 9000 系列 16GB · 极速档','RX 9000 Series 16GB · Speed'],note:['256K 上下文 · 36K KV · CPU 视觉','256K context · 36K KV · CPU vision'],parameters:{...commonPreset,"Backend":"radiance","Budget":36864,"Reserve":4096,"KvType":"fp8","StateCacheType":"f32","Prefill":256,"SpeculativeMode":"dflash2","DraftTokens":7,"DraftPolicy":"fixed","Vision":true,"ThinkingMode":"default","ThinkingBudget":0,"VramReserveMiB":256,"EmbeddingPlacement":"ram","CpuThreads":8,"VisionCacheMiB":64,"VisionTokens":256,"NgramDrafts":0,"NgramMinMatch":12}},
     {id:'hipfire-default',title:['hipfire · Qwen3.5 默认','hipfire · Qwen3.5 Default'],parameters:hipfireDefaultPreset,
       note:['单卡 · q8 KV · Legacy · MTP · 64K 上下文','Single GPU · q8 KV · Legacy · MTP · 64K context']},
     {id:'hipfire-layerwise',title:['hipfire · 分层召回','hipfire · Layerwise'],parameters:{...hipfireDefaultPreset,RecallStrategy:'layerwise',SpeculativeMode:'mtp',SinkTokens:'',RecentTokens:'',...explicitLayerwiseRecipeResources.hipfire},
@@ -1805,7 +1804,6 @@
     field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',placements,
       n?['GPU Overlay 在处理图片时临时借用模型显存，需要支持该模式的 NInfer 和单张 GPU。','GPU Overlay temporarily borrows model VRAM for image encoding. Requires a compatible NInfer worker and one GPU.']:
       ['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
-    templateFileField(panels[4],p);
     if(hip){
       visionTokens.closest('label').hidden=true;
       const sidecar=field(panels[4],p,'VisionSidecar','视觉 sidecar · HFQ','Vision sidecar · HFQ','text',null,['主模型未内置视觉塔时必填；sidecar 必须是 arch_id 5/6 的 HFQ。','Required when the trunk has no embedded tower; the sidecar must be an arch_id 5/6 HFQ.']);
@@ -1823,7 +1821,7 @@
     const serviceAdvanced=make('details',{class:'l-advanced l-wide'});serviceAdvanced.append(make('summary',{},tr('高级 · 服务标识与日志','Advanced · Service identity & logs')));const serviceFields=make('div',{class:'l-fields l-service-fields'});serviceAdvanced.append(serviceFields);panels[5].append(serviceAdvanced);
     const modelAlias=field(serviceFields,p,'ModelAlias','对外模型名（可选）','Served model name (optional)','text',null,poly?['供 API 客户端使用；留空使用 kvmem-polystrata-qwen35。','API model name; empty uses kvmem-polystrata-qwen35.']:['供 API 客户端使用的稳定名称；留空沿用模型名称。','A stable name for API clients; leave empty to inherit the model name.'],hip);
     if(hip)modelAlias.closest('label').hidden=true;
-    alias.placeholder=tr('未设置别名','No alias configured');
+    modelAlias.placeholder=tr('未设置别名','No alias configured');
     field(serviceFields,p,'LogLevel','日志级别','Log level','text',[['info','Info'],['debug','Debug'],['trace','Trace'],['warning','Warning'],['error','Error'],['off',tr('关闭日志','Off')]],['通常使用 Info；排查问题时可临时选择 Debug。','Use Info normally; select Debug temporarily for troubleshooting.']);
     if(n){
       const ngram=field(panels[1],p,'NgramDrafts','N-gram 推测 token 数','N-gram draft tokens','number',null,['依赖支持 N-gram 的草稿方式；0 或留空关闭。Layerwise 的宽度及并发上限来自当前 worker，超限保留原值并拒绝启动。','Requires a draft method supporting N-gram. 0 or empty disables it. Layerwise width and concurrency limits come from the selected worker; an excessive value is retained and blocks launch.']);ngram.max='63';

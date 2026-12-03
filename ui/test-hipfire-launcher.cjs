@@ -14,7 +14,7 @@ module.exports = async ({ browser, base, info }) => {
     Prefill: 512, MaxTokens: 1024, Port: 18200, ListenHost: '127.0.0.1',
     SinkTokens: 128, RecentTokens: 128, Concurrency: 1, RetainedSessions: 1,
     KvType: 'q8', SpeculativeMode: 'mtp', DraftPolicy: 'fixed', Vision: false,
-    VisionResidency: 'cpu', ThinkingMode: 'default', ThinkingBudget: 0,
+    VisionResidency: 'cpu', ThinkingMode: 'on', ThinkingBudget: 0,
     ReasoningEffort: 'xhigh', PreserveThinking: true, QueryScorer: 'page-softmax',
     ScoreAggregation: 'mean', GraphAlpha: 0, Lrfu: false, QueryMaxTokens: 512,
     QueryReplayMaxTokens: 2048, CacheMinTokens: 0, DiskMiB: 0,

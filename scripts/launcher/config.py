@@ -119,7 +119,7 @@ ENGINE_DEFAULTS['hipfire'] = {'Backend': 'hipfire', 'Context': 65536, 'Budget': 
     'QueryMaxTokens': 512, 'QueryReplayMaxTokens': 2048, 'KvType': 'q8',
     'Prefill': 512, 'SpeculativeMode': 'mtp', 'DraftPolicy': 'fixed',
     'Vision': False, 'VisionResidency': 'cpu', 'MaxTokens': 1024,
-    'ThinkingMode': 'default', 'ThinkingBudget': 0, 'ReasoningEffort': 'xhigh',
+    'ThinkingMode': 'on', 'ThinkingBudget': 0, 'ReasoningEffort': 'xhigh',
     'PreserveThinking': True, 'NgramDrafts': 0, 'NgramMinMatch': 12,
     'CacheMinTokens': 0, 'DiskMiB': 0, 'IdleTimeout': 0}
 
