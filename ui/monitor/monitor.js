@@ -59,7 +59,7 @@
   }
   function meanSpeed(row) { return row?.decode_tps_mean ?? row?.decode_tps; }
   function prefillMetrics(snapshot, row, active) {
-    const live = ['llamacpp','ninfer','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
+    const live = ['llamacpp','ninfer','polystrata','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
     if (!live) return {live: false, rate: row?.prefill_tps, ms: row?.prefill_ms,
       tokens: row?.prompt_new_tokens ?? (number(row?.prompt_tokens) && number(row?.cached_tokens)
         ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null),

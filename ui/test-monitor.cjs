@@ -464,6 +464,22 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
     fixtureScenario.active = [{...finalPrefill,id:llamaPrefill.id}];
     await expectPrefill('1,234');
+    const polyPrefill = {...prefillRow, id:'poly-prefill'};
+    fixtureScenario = {backend:'polystrata',active:[{...polyPrefill,
+      prompt_processed_tokens:null,prefill_elapsed_ms:null,cached_tokens:null}]};
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('poly-prefill'));
+    await expectPrefill('—');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+    fixtureScenario.active = [{...polyPrefill}];
+    await expectPrefill('2,000');
+    assert.match(await page.locator('[data-value="prefill-tokens"]').textContent(),/新算 1,024 · 复用 8,192/);
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),true);
+    assert.match(await page.locator('[data-value="prefill-progress"]').textContent(),/进度 13% · 1,024 \/ 8,192 新算/);
+    assert.equal(await page.locator('[data-bar="prefill"]').evaluate(e => e.style.width),'12.5%');
+    assert.equal(await page.locator('[data-bar="output"]').getAttribute('data-phase'),'prefill');
+    fixtureScenario.active = [{...finalPrefill,id:polyPrefill.id}];
+    await expectPrefill('1,234');
+    assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
     fixtureScenario = {backend:'polystrata'};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '8.0');
     await expectPrefill('50');
