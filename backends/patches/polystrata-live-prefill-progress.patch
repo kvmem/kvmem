@@ -1,0 +1,228 @@
+diff --git a/terminal/serve/kvmem_monitor.py b/terminal/serve/kvmem_monitor.py
+index 1dbe9d1..f5f835a 100644
+--- a/terminal/serve/kvmem_monitor.py
++++ b/terminal/serve/kvmem_monitor.py
+@@ -95,14 +95,50 @@ def snapshot(service):
+         started = st.get('started', now)
+         generating = st.get('first_token') is not None
+         count = st.get('generated', 0)
++        preparing = bool(st.get('preparing_media'))
++        tracked = bool(st.get('_kvmem_prefill_tracked'))
++        fallback_solo = solo and not preparing and not tracked
++        progress = getattr(service.engine, 'progress', None) if fallback_solo else None
++        prompt_processed = (
++            None if preparing
++            else st['prompt_processed_tokens'] if number(st.get('prompt_processed_tokens'))
++            else progress[0] if isinstance(progress, tuple) and len(progress) >= 2 and number(progress[0])
++            else None
++        )
++        prefill_elapsed_ms = (
++            None if preparing
++            else st['prefill_elapsed_ms'] if number(st.get('prefill_elapsed_ms'))
++            else getattr(service.engine, 'progress_ms', None) if fallback_solo and prompt_processed is not None
++            else None
++        )
++        cached_tokens = st.get('actual_cached_tokens')
++        if cached_tokens is None and not preparing:
++            if number(st.get('prefill_reused_tokens')):
++                cached_tokens = st['prefill_reused_tokens']
++            elif fallback_solo and (generating or prompt_processed is not None):
++                cached_tokens = getattr(service.engine, 'reused', None)
++        prefill_ms = (
++            None if preparing
++            else st['prefill_elapsed_ms'] if number(st.get('prefill_elapsed_ms'))
++            else getattr(service.engine, 'progress_ms', None) if fallback_solo
++            else None
++        )
++        prefill_tps = (
++            None if preparing
++            else st['prefill_tps'] if number(st.get('prefill_tps'))
++            else getattr(service.engine, 'prefill_tok_s_mean', None) if fallback_solo
++            else None
++        )
+         active.append({'id': st.get('kvmem_monitor_id', str(started)),
+                        'client_request_id': st.get('kvmem_client_request_id'),
+                        'started_at_ms': started * 1000, 'elapsed_ms': max(0, (now-started)*1000),
+                        'status': 'generating' if generating else 'reading', 'phase': st.get('phase'),
+                        'has_media': bool(st.get('has_media')),
+                        'endpoint': 'generation', 'prompt_tokens': st.get('prompt_tokens'),
++                       'prompt_processed_tokens': prompt_processed,
++                       'prefill_elapsed_ms': prefill_elapsed_ms,
+                        'generated_tokens': count,
+-                       'cached_tokens': st.get('actual_cached_tokens', getattr(service.engine, 'reused', None) if solo and generating else None),
++                       'cached_tokens': cached_tokens,
+                        'planned_cached_tokens': st.get('planned_cached_tokens'),
+                        'actual_cached_tokens': st.get('actual_cached_tokens'),
+                        'cache_source': st.get('cache_source'),
+@@ -111,10 +147,10 @@ def snapshot(service):
+                        'limit': st.get('max_tokens'),
+                        'ttft_ms': (st['first_token']-started)*1000 if generating else None,
+                        'ttft_scope': 'execution',
+-                       'prefill_ms': getattr(service.engine, 'progress_ms', None) if solo and not st.get('preparing_media') else None,
++                       'prefill_ms': prefill_ms,
+                        'decode_tps': service._rate_of(st, rate) if generating and count > 1 else None,
+                        'decode_tps_mean': count / max(1e-6, now-st['first_token']) if generating and count > 1 else None,
+-                       'prefill_tps': getattr(service.engine, 'prefill_tok_s_mean', None) if solo and not st.get('preparing_media') else None})
++                       'prefill_tps': prefill_tps})
+     recent = []
+     for row in reversed(history):
+         started = row['time']
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 01b808d..c6741b3 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -906,6 +906,34 @@ class StrataEngine:
+         else:
+             self.__dict__['_cache_reuse'] = value
+ 
++    @property
++    def prefill_progress(self):
++        if getattr(self, 'batch', 0):
++            tl = self.__dict__.setdefault('_tl', threading.local())
++            return getattr(tl, 'prefill_progress', None)
++        return self.__dict__.get('_prefill_progress')
++
++    @prefill_progress.setter
++    def prefill_progress(self, value):
++        if getattr(self, 'batch', 0):
++            self.__dict__.setdefault('_tl', threading.local()).prefill_progress = value
++        else:
++            self.__dict__['_prefill_progress'] = value
++
++    def _record_prefill_progress(self, *, processed=None, total=None, elapsed_ms=None, rate=None, reused=None):
++        current = dict(self.prefill_progress or {})
++        if processed is not None:
++            current['processed'] = int(processed)
++        if total is not None:
++            current['total'] = int(total)
++        if elapsed_ms is not None and not isinstance(elapsed_ms, bool) and math.isfinite(elapsed_ms):
++            current['elapsed_ms'] = float(elapsed_ms)
++        if rate is not None and not isinstance(rate, bool) and math.isfinite(rate):
++            current['rate'] = float(rate)
++        if reused is not None:
++            current['reused'] = int(reused)
++        self.prefill_progress = current
++
+     def _parse_cache_reuse(self, line):
+         observation = {}
+         for token in line.split()[1:]:
+@@ -1782,6 +1810,12 @@ class StrataEngine:
+                     self.progress = (int(f[1]), int(f[2]))
+                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
++                    self._record_prefill_progress(
++                        processed=int(f[1]),
++                        total=int(f[2]),
++                        elapsed_ms=self.progress_ms,
++                        rate=self.prefill_tok_s_mean,
++                    )
+                 if not stopped and cancel.is_set():
+                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
+                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
+@@ -1790,7 +1824,9 @@ class StrataEngine:
+                 yield None
+             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
+                 try:
+-                    self.reused = int(line.split()[1])
++                    reused_n = int(line.split()[1])
++                    self.reused = reused_n
++                    self._record_prefill_progress(reused=reused_n)
+                 except (IndexError, ValueError):
+                     pass
+             elif line.startswith("CACHE_REUSE "):
+@@ -2255,6 +2291,7 @@ class StrataEngine:
+         if not self.alive():
+             raise EngineDied("the engine is unavailable; this request was not sent")
+         self.progress, self.progress_ms, self.reused = None, 0, 0
++        self.prefill_progress = None
+         born = self.gen                                 # the engine process this request is sent to
+         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
+         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+@@ -2829,6 +2866,7 @@ class StrataEngine:
+ 
+     def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+         self.progress, self.progress_ms, self.reused = None, 0, 0
++        self.prefill_progress = None
+         self.cache_reuse = {}
+         self.prefill_tok_s_mean = None
+         lines_q, stop_line = self.lines, "STOP\n"
+@@ -2925,6 +2963,12 @@ class StrataEngine:
+                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
+                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
++                        self._record_prefill_progress(
++                            processed=int(f[1]),
++                            total=int(f[2]),
++                            elapsed_ms=self.progress_ms,
++                            rate=self.prefill_tok_s_mean,
++                        )
+                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+                         read_to = int(f[1])
+                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+@@ -2934,7 +2978,9 @@ class StrataEngine:
+                     yield None
+                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
+                     try:
+-                        read_to = self.reused = int(line.split()[1])
++                        reused_n = int(line.split()[1])
++                        read_to = self.reused = reused_n
++                        self._record_prefill_progress(reused=reused_n)
+                     except (IndexError, ValueError):
+                         pass
+                 elif line.startswith("CACHE_REUSE "):
+@@ -4451,7 +4497,8 @@ class Service:
+     def _begin_native_cache_observation(self, status):
+         # C1 reuses self.status. Reset only when this HTTP request owns the
+         # execution turn; clearing it while queued would erase the active turn.
+-        for key in ('planned_cached_tokens','actual_cached_tokens','cache_source','cache_semantics_revision','restore_path','_kvmem_reuse_observed'):
++        for key in ('planned_cached_tokens','actual_cached_tokens','cache_source','cache_semantics_revision','restore_path','_kvmem_reuse_observed',
++                    'prompt_processed_tokens','prefill_elapsed_ms','prefill_reused_tokens','prefill_tps'):
+             status.pop(key,None)
+ 
+     def _observe_native_cache(self, status, previous):
+@@ -4477,6 +4524,27 @@ class Service:
+             if source in self.kvmem_reuse_totals:
+                 self.kvmem_reuse_totals[source]+=1
+ 
++    def _observe_prefill_progress(self, status):
++        if status.get('first_token') is not None:
++            return
++        obs = getattr(self.engine, 'prefill_progress', None)
++        if not isinstance(obs, dict):
++            return
++        values = {}
++        for src, dst in (('processed', 'prompt_processed_tokens'),
++                         ('elapsed_ms', 'prefill_elapsed_ms'),
++                         ('rate', 'prefill_tps'),
++                         ('reused', 'prefill_reused_tokens')):
++            val = obs.get(src)
++            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
++                values[dst] = val
++        if not values:
++            return
++        with self.status_lock:
++            if status.get('first_token') is not None:
++                return
++            status.update(values)
++
+     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
+                  vision: Vision | None = None, sampling_defaults: dict | None = None,
+                  fit_max_tokens: bool = True):
+@@ -7238,7 +7306,8 @@ class Service:
+                         self._begin_native_cache_observation(st)
+                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
+-                                  max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
++                                  max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget,
++                                  _kvmem_prefill_tracked=True)
+                         if getattr(self, 'kvmem_monitor_gpu_uuid', None):
+                             st['kvmem_monitor_id'] = getattr(self.embeddings, 'kvmem_monitor_id', None) or uuid.uuid4().hex[:12]
+                             st['kvmem_client_request_id'] = (sampling or {}).get('_kvmem_request_id')
+@@ -7288,6 +7357,7 @@ class Service:
+                             last_out = time.perf_counter()
+                             for t in gen:
+                                 self._observe_native_cache(st, segment_before)
++                                self._observe_prefill_progress(st)
+                                 if t is None:               # heartbeat while the engine is quiet
+                                     last_print = self._progress(last_print, st=st)
+                                     last_out = time.perf_counter()
