@@ -1,6 +1,12 @@
 {
   "name": "kvmem-console-tests",
   "private": true,
-  "scripts": { "test": "node test-layerwise-resources.cjs && node test-layerwise-constraints.cjs && node test-host-kv-capacity.cjs && node test-layerwise-sample-thinking.cjs && node test-log-parser.cjs && node test-logs.cjs && node test-monitor.cjs && node test-launcher.cjs && node test-memory-recovery.cjs && node test-auto-budget.cjs && node test-model-health.cjs" },
+  "scripts": {
+    "test:unit": "node run-tests.cjs --concurrency 4 test-layerwise-resources.cjs test-layerwise-constraints.cjs test-host-kv-capacity.cjs test-layerwise-sample-thinking.cjs test-log-parser.cjs",
+    "test:browser-all": "node run-tests.cjs --concurrency 3 test-monitor.cjs test-launcher.cjs test-model-health.cjs test-logs.cjs test-memory-recovery.cjs test-auto-budget.cjs",
+    "test:browser-windows": "node test-launcher.cjs",
+    "test:chat": "node run-tests.cjs --concurrency 3 test-chat-props.cjs test-chat-history.cjs test-chat-attachments.cjs test-chat-actions.cjs test-chat-background.cjs test-chat-metrics.cjs",
+    "test": "npm run test:unit && npm run test:browser-all"
+  },
   "devDependencies": { "playwright": "1.56.1" }
 }

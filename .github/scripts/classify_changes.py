@@ -1,184 +1,180 @@
-"""Skip build/test jobs only for known documentation changes; otherwise run CI."""
+"""Classify changed repository paths into minimal CI execution domains.
+
+Fail-closed policy:
+- Pure documentation changes skip compilation and tests (`run_ci=false`).
+- Known paths enable only the domain jobs that consume or test them.
+- Any unknown path, path traversal, unparseable manifest/workflow diff, missing
+  commit range, or manual/scheduled trigger conservatively enables all domains.
+"""
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
-DOC_SUFFIXES = {'.md', '.rst', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.pdf'}
 WORKFLOW = '.github/workflows/server-compat.yml'
 LLAMA_SERVER = 'tools/llama-kvmem-server.cpp'
 NARIQ_MTP_PATCH = 'backends/patches/llamacpp-nariq-mtp-shared-output.patch'
-CUDA_JOBS = ('cuda-build-linux', 'polystrata-cuda-build-linux', 'polystrata-hip-build-linux')
-NON_CUDA_PATHS = {
-    WORKFLOW, '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py',
-    'tests/test_ninfer_dflash_conditioning.py',
-    'tests/query-pressure-regression.py',
-    'scripts/windows/start-backend.ps1', 'scripts/windows/start-ninfer.ps1',
-    'scripts/windows/start-server.ps1', 'scripts/windows/test-backend-launcher.ps1',
-    'scripts/windows/test-launcher.ps1',
-    LLAMA_SERVER,
-}
-CONSOLE_PATHS = {
-    'scripts/windows/token-settings.ps1', 'scripts/windows/start-ninfer.ps1', 'scripts/windows/test-backend-launcher.ps1',
-    'tests/test_auto_budget.py',
-    '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py',
-    'tests/test_radiance_launcher.py',
-    'tests/test_layerwise_launcher.py', 'tests/test_layerwise_product.py',
-    'tests/test_windows_worker_args.py', 'scripts/windows/start-backend.ps1',
-    'START-HERE-CN.sh', 'START-HERE-EN.sh', 'START-HERE-CN.bat', 'START-HERE-EN.bat',
-    'scripts/local-console.py', 'scripts/launcher-cli.py', 'scripts/launcher-capabilities.json',
-    'scripts/console_chat.py', 'scripts/console_memory.py', 'scripts/console_radiance.py', 'scripts/console_state.py', 'scripts/console_hardware.py', 'scripts/model_health.py',
-    'scripts/requirements-console.txt', 'scripts/speculative-capabilities.json',
-    'scripts/linux/start-ui.sh', 'scripts/linux/package-console.py',
-    'scripts/windows/start-ui.ps1', 'scripts/windows/package-console.ps1',
-    'scripts/windows/package-polystrata.ps1',
-    'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py',
-    'tests/test_windows_amd_hardware.py', 'tests/test_windows_gpu_hardware.py',
-    'scripts/windows/package-unified.py', 'scripts/windows/native-process.ps1',
-    'scripts/windows/describe-launch-json.ps1', 'scripts/install-console-dependency.py',
-    'scripts/windows/start-polystrata.ps1', 'scripts/windows/select-model.ps1',
-    'ui/package.json', 'ui/package-lock.json', 'ui/README.md', 'ui/memory-fixture.py',
-}
+VERSIONS_MANIFEST = 'backends/versions.json'
 
-# These files audit archived results; none is an input to a native target.
-EVIDENCE_PATHS = {
+DOC_SUFFIXES = {'.md', '.rst', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.pdf'}
+
+ALL_DOMAINS = (
+    'run_console',
+    'run_ui_build',
+    'run_host_core',
+    'run_host_server_tests',
+    'run_llamacpp_cuda',
+    'run_polystrata_py',
+    'run_polystrata_native',
+    'run_radiance',
+    'run_ninfer',
+)
+
+ALL_OUTPUTS = (
+    'run_ci',
+    *ALL_DOMAINS,
+    'run_llama_server',
+    'run_nariq_mtp_host',
+)
+
+# Files checked purely by the fast `changes` job (never inputs to engine builds).
+EVIDENCE_ONLY_PATHS = {
     'backends/radiance/README.md',
     'backends/radiance/tools/check_cpu_image_evidence.py',
     'backends/radiance/tests/cpu_image_evidence_test.py',
-    'docs/benchmarks/radiance-cpu-image-20261103.json',
+    '.github/scripts/classify_changes.py',
+    'tests/test_ci_changes.py',
+    'tests/test_ci_apt.py',
+    'tests/test_multi_needle.py',
+    'scripts/native_stats.py',
+    'scripts/test_native_stats.py',
 }
-EVIDENCE_TEST_STEP = (
-    '      - name: Test offline CPU image evidence checks\n'
-    "        if: steps.classify.outputs.run_ci == 'true'\n"
-    '        run: python3 backends/radiance/tests/cpu_image_evidence_test.py\n'
+
+# Handled by docker-worker.yml, never consumed by server-compat builds.
+DOCKER_ONLY_PATHS = {
+    'Dockerfile',
+    'Dockerfile.dockerignore',
+    '.github/workflows/docker-worker.yml',
+}
+
+CONSOLE_EXACT_PATHS = {
+    'START-HERE-CN.sh', 'START-HERE-EN.sh', 'START-HERE-CN.bat', 'START-HERE-EN.bat',
+    'scripts/local-console.py', 'scripts/launcher-cli.py', 'scripts/launcher-capabilities.json',
+    'scripts/console_chat.py', 'scripts/console_memory.py', 'scripts/console_radiance.py',
+    'scripts/console_state.py', 'scripts/console_hardware.py', 'scripts/model_health.py',
+    'scripts/requirements-console.txt', 'scripts/speculative-capabilities.json',
+    'scripts/install-console-dependency.py',
+    'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py',
+    'scripts/linux/start-ui.sh', 'scripts/linux/package-console.py',
+    'scripts/windows/start-ui.ps1', 'scripts/windows/start-backend.ps1',
+    'scripts/windows/start-ninfer.ps1', 'scripts/windows/start-polystrata.ps1',
+    'scripts/windows/start-server.ps1', 'scripts/windows/start-dflash2.ps1',
+    'scripts/windows/start-iq3.ps1', 'scripts/windows/start-iq4.ps1',
+    'scripts/windows/select-model.ps1', 'scripts/windows/token-settings.ps1',
+    'scripts/windows/native-process.ps1', 'scripts/windows/describe-launch-json.ps1',
+    'scripts/windows/query-scoring.ps1', 'scripts/windows/recall-strategy.ps1',
+    'scripts/windows/test-backend-launcher.ps1', 'scripts/windows/test-launcher.ps1',
+    'scripts/windows/package-console.ps1', 'scripts/windows/package-polystrata.ps1',
+    'scripts/windows/package-unified.py',
+    'scripts/public_evidence.py',
+    'tests/test_public_evidence.py',
+    'tests/test_validation_portability.py',
+}
+
+CONSOLE_TEST_RE = re.compile(
+    r'tests/test_(launcher[^/]*|local_console|console_[^/]+|one_click|model_health'
+    r'|auto_budget|radiance_launcher|layerwise_[^/]+|windows_[^/]+'
+    r'|engine_defaults|unified_keep_bands)\.py'
 )
-CONSOLE_CONTRACT_TEST_STEP = (
-    '      - name: Test model-free recall and worker contracts\n'
-    '        shell: bash\n'
-    '        run: |\n'
-    '          python -m unittest discover -s tests -p "test_layerwise_launcher.py"\n'
-    '          python -m unittest discover -s tests -p "test_layerwise_product.py"\n'
-    '          python -m unittest discover -s tests -p "test_windows_worker_args.py"\n'
-)
-HARDWARE_TEST_STEP = (
-    '      - name: Test hardware telemetry contracts without a GPU\n'
-    '        shell: bash\n'
-    '        run: |\n'
-    '          python -m unittest discover -s tests -p "test_console_hardware.py"\n'
-    '          python -m unittest discover -s tests -p "test_console_radiance.py"\n'
-    '          python -m unittest discover -s tests -p "test_windows_*hardware.py"\n'
-)
+
+HOST_CORE_EXACT_PATHS = {
+    'scripts/windows/package.ps1',
+    'scripts/windows/test-package.ps1',
+    'scripts/start-server.py',
+    'scripts/test_start_server.py',
+    'scripts/build-rocm.py',
+    'scripts/test_build_rocm.py',
+    'tests/test_launcher_key_file.py',
+    'tests/lane-pool-test.cpp',
+    'tests/conversation-store-test.cpp',
+    'tests/shared-cache-test.cpp',
+    'tests/session-snapshot-test.cpp',
+    'tests/session-transfer-test.cpp',
+    'tests/spill-lifecycle-worker.cpp',
+    'tests/test_spill_lifecycle.py',
+    'tests/content-cache-regression.py',
+}
+
+HOST_SERVER_TEST_PATHS = {
+    'scripts/test_server_portable.sh',
+    'tests/http-pool-test.cpp',
+    'tests/http-host-memory-test.cpp',
+    'tests/reasoning-budget-test.cpp',
+    'tests/chat-template-test.cpp',
+    'tests/chat-id-test.cpp',
+    'tests/server-options-test.cpp',
+    'tests/monitor-test.cpp',
+    'tests/server-metrics-test.cpp',
+    'tests/server-progress-test.cpp',
+    'tests/output-limit-test.cpp',
+    'tests/responses-test.cpp',
+    'tests/responses-media-test.cpp',
+}
+
+LLAMACPP_CUDA_TESTS = {
+    'tests/lane-conversations-test.cpp',
+    'tests/speculative-shared-model-test.cpp',
+    'tests/mtp-kv-test.cpp',
+    'tests/checkpoint-tail-test.cpp',
+    'tests/gemma4-prepare-test.cpp',
+    'tests/gdn-replay-test.cpp',
+    'tests/gdn-output-fusion-test.cpp',
+    'tests/bonsai-quant-test.cpp',
+    'tests/llama-backend-perf.cpp',
+    'tests/llama-commit-order-test.cpp',
+}
+
+WORKFLOW_JOB_DOMAINS = {
+    'console-python': ('run_console',),
+    'console-browser-windows': ('run_console',),
+    'ui-linux': ('run_console', 'run_ui_build'),
+    'host-linux': ('run_host_core', 'run_host_server_tests'),
+    'host-windows': ('run_host_core', 'run_host_server_tests'),
+    'cuda-build-linux': ('run_llamacpp_cuda',),
+    'polystrata-python': ('run_polystrata_py',),
+    'polystrata-cuda-build-linux': ('run_polystrata_native',),
+    'polystrata-hip-build-linux': ('run_polystrata_native',),
+    'radiance-host-contracts': ('run_radiance',),
+    'ninfer-pinned-sources': ('run_ninfer',),
+}
 
 
-def is_console_path(path):
-    if '..' in PurePosixPath(path).parts or path.startswith('/'):
-        return False
-    return (path in CONSOLE_PATHS or path.startswith(('scripts/launcher/', 'scripts/model_health_ninfer/', 'ui/monitor/', 'ui/lightweight/'))
-            or bool(re.fullmatch(r'tests/test_(launcher[^/]*|local_console|console_[^/]+|one_click|model_health)\.py', path))
-            or bool(re.fullmatch(r'ui/test-[^/]+\.cjs', path)))
+def empty_domains(run_ci=False):
+    result = {name: False for name in ALL_OUTPUTS}
+    result['run_ci'] = run_ci
+    return result
 
 
-def requires_native(paths, before=None, after=None, cwd=None):
-    if radiance_only_change(paths, before, after, cwd):
-        return False
-    # Unknown paths and CI recipe changes stay conservative. Pure UI changes
-    # still run Python/browser checks, without configuring or building engines.
-    return not paths or any(
-        not is_documentation(path) and not is_console_path(path) and path not in EVIDENCE_PATHS
-        and not (path == WORKFLOW and only_test_step_added(before, after,
-                 (EVIDENCE_TEST_STEP, CONSOLE_CONTRACT_TEST_STEP, HARDWARE_TEST_STEP), cwd))
-        for path in paths)
+def full_domains():
+    result = {name: True for name in ALL_OUTPUTS}
+    # Full CUDA supersedes the focused host-only compile shortcuts.
+    result['run_llama_server'] = False
+    result['run_nariq_mtp_host'] = False
+    return result
 
 
-def radiance_only_change(paths, before=None, after=None, cwd=None):
-    """Route isolated Radiance work to its own native checks, retaining unknown-path fallback."""
-    if not paths or not any(path not in EVIDENCE_PATHS and path.startswith(('backends/radiance/', 'backends/patches/radiance-'))
-                            for path in paths):
+def is_safe_path(path):
+    if not path or path.startswith('/'):
         return False
-    if WORKFLOW in paths and not only_radiance_workflow_changed(before, after, cwd):
-        return False
-    for path in paths:
-        parts = PurePosixPath(path).parts
-        if '..' in parts or path.startswith('/'):
-            return False
-        if (is_documentation(path) or is_console_path(path) or path == WORKFLOW
-                or path.startswith('backends/radiance/')
-                or re.fullmatch(r'backends/patches/radiance-[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.patch', path)
-                or re.fullmatch(r'docs/benchmarks/radiance-[A-Za-z0-9_-]+\.json', path)):
-            continue
-        if path == '.gitattributes' and before and after:
-            try:
-                old = git('show', before + ':.gitattributes', cwd=cwd).decode().replace('\r\n', '\n')
-                new = git('show', after + ':.gitattributes', cwd=cwd).decode().replace('\r\n', '\n')
-            except (OSError, UnicodeError, subprocess.CalledProcessError):
-                return False
-            addition = ('\n# These files retain their existing CRLF byte layout.\n'
-                        'backends/radiance/upstream.json whitespace=cr-at-eol\n'
-                        'ui/test-monitor.cjs whitespace=cr-at-eol\n'
-                        '.github/workflows/server-compat.yml whitespace=cr-at-eol\n')
-            chat_attributes = '\n# Preserve existing lightweight chat CRLF blobs.\nui/lightweight/+page.svelte whitespace=cr-at-eol\nui/lightweight/labels.ts whitespace=cr-at-eol\n'
-            if new in (old + addition, old + chat_attributes):
-                continue
-        return False
-    return True
-
-
-def only_radiance_workflow_changed(before, after, cwd=None):
-    if not before or not after:
-        return False
-    try:
-        old = git('show', before + ':' + WORKFLOW, cwd=cwd).decode().replace('\r\n', '\n')
-        new = git('show', after + ':' + WORKFLOW, cwd=cwd).decode().replace('\r\n', '\n')
-    except (OSError, UnicodeError, subprocess.CalledProcessError):
-        return False
-    def sections(text):
-        start = text.find('\njobs:\n')
-        if start < 0:
-            return None, {}
-        matches = list(re.finditer(r'^  ([A-Za-z0-9_-]+):[ \t]*$', text[start:], re.MULTILINE))
-        return text[:start], {m[1]: text[start+m.start():start+(matches[i+1].start()
-            if i+1<len(matches) else len(text)-start)] for i,m in enumerate(matches)}
-    prefix_old, jobs_old = sections(old)
-    prefix_new, jobs_new = sections(new)
-    if prefix_old is None or prefix_old != prefix_new or jobs_old.keys() != jobs_new.keys():
-        return False
-    if ('      run_radiance: ${{ steps.classify.outputs.run_radiance }}\n' in jobs_old.get('changes', '') and
-            '          RUN_RADIANCE: ${{ needs.changes.outputs.run_radiance }}\n' in jobs_old.get('host-and-server-units-linux', '')):
-        # Routing already exists: only its own job body may change. Retain the
-        # bootstrap transformation below for the original routing migration.
-        return all(body == jobs_old[name] for name, body in jobs_new.items()
-                   if name != 'radiance-host-contracts')
-    output = '      run_native: ${{ steps.classify.outputs.run_native }}\n'
-    expected_changes = jobs_old.get('changes', '').replace(output,
-        output + '      run_radiance: ${{ steps.classify.outputs.run_radiance }}\n')
-    expected_gate = jobs_old.get('host-and-server-units-linux', '')
-    env = '          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}\n'
-    expected_gate = expected_gate.replace(env,
-        env + '          RUN_RADIANCE: ${{ needs.changes.outputs.run_radiance }}\n')
-    expected_gate = expected_gate.replace('            test "$RADIANCE_RESULT" = success\n', '')
-    expected_gate = expected_gate.replace('            test "$RADIANCE_RESULT" = skipped\n', '')
-    expected_gate = expected_gate.replace('          if [ "$RUN_CUDA" = true ]; then',
-        '          if [ "$RUN_RADIANCE" = true ]; then\n'
-        '            test "$RADIANCE_RESULT" = success\n'
-        '          else\n'
-        '            test "$RUN_RADIANCE" = false\n'
-        '            test "$RADIANCE_RESULT" = skipped\n'
-        '          fi\n'
-        '          if [ "$RUN_CUDA" = true ]; then')
-    for name, body in jobs_new.items():
-        if name == 'radiance-host-contracts':
-            continue
-        expected = expected_changes if name == 'changes' else expected_gate if name == 'host-and-server-units-linux' else jobs_old[name]
-        if body != expected:
-            return False
-    return True
+    parts = PurePosixPath(path).parts
+    return bool(parts) and '..' not in parts
 
 
 def is_documentation(path):
-    parts = PurePosixPath(path).parts
-    if not parts or '..' in parts or path.startswith('/'):
+    if not is_safe_path(path):
         return False
+    parts = PurePosixPath(path).parts
     name = parts[-1]
     suffix = PurePosixPath(name).suffix.lower()
     if len(parts) == 1:
@@ -188,103 +184,86 @@ def is_documentation(path):
     return parts[0] == 'scripts' and name.startswith('README') and suffix in {'.md', '.rst'}
 
 
-def requires_ci(paths):
-    return not paths or not all(is_documentation(path) for path in paths)
-
-
 def git(*args, cwd=None):
     return subprocess.check_output(['git', *args], cwd=cwd, stderr=subprocess.PIPE)
 
 
-def only_evidence_test_step_changed(before, after, cwd=None):
-    return only_test_step_added(before, after, (EVIDENCE_TEST_STEP,), cwd)
+def _valid_sha(ref):
+    return isinstance(ref, str) and bool(re.fullmatch(r'[0-9a-f]{40}', ref)) and ref != '0' * 40
 
 
-def only_test_step_added(before, after, steps, cwd=None):
-    # Only an exact known model-free test addition can avoid native builds.
-    # Other recipe edits retain the conservative native-build policy.
-    if not all(isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{40}', ref) for ref in (before, after)):
+def _parse_workflow_sections(text):
+    text = text.replace('\r\n', '\n')
+    jobs_match = re.search(r'^jobs:[ \t]*$', text, re.MULTILINE)
+    if jobs_match is None:
+        return None, {}
+    header = text[:jobs_match.start()]
+    body = text[jobs_match.end():]
+    matches = list(re.finditer(r'^  ([A-Za-z0-9_-]+):[ \t]*$', body, re.MULTILINE))
+    if not matches:
+        return None, {}
+    jobs = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        jobs[match.group(1)] = body[match.start():end]
+    return header, jobs
+
+
+def _classify_workflow_change(before, after, cwd=None):
+    """Map edits in server-compat.yml to only the affected job domains."""
+    if not before or not after:
+        return None
+    try:
+        old_text = git('show', f'{before}:{WORKFLOW}', cwd=cwd).decode('utf-8')
+        new_text = git('show', f'{after}:{WORKFLOW}', cwd=cwd).decode('utf-8')
+    except (OSError, UnicodeError, subprocess.CalledProcessError):
+        return None
+    old_header, old_jobs = _parse_workflow_sections(old_text)
+    new_header, new_jobs = _parse_workflow_sections(new_text)
+    if old_header is None or new_header is None or old_header != new_header:
+        return None
+    if set(old_jobs) != set(new_jobs):
+        return None
+    affected = set()
+    for job_name, new_body in new_jobs.items():
+        if new_body == old_jobs[job_name]:
+            continue
+        if job_name not in WORKFLOW_JOB_DOMAINS:
+            return None
+        affected.update(WORKFLOW_JOB_DOMAINS[job_name])
+    return affected
+
+
+def _gitattributes_only_crlf_notes(before, after, cwd=None):
+    if not before or not after:
         return False
     try:
-        old, new = (git('show', ref + ':' + WORKFLOW, cwd=cwd).decode('utf-8').replace('\r\n', '\n')
-                    for ref in (before, after))
-        return any(new.count(step) == 1 and new.replace(step, '', 1) == old for step in steps)
+        old = git('show', f'{before}:.gitattributes', cwd=cwd).decode('utf-8').replace('\r\n', '\n')
+        new = git('show', f'{after}:.gitattributes', cwd=cwd).decode('utf-8').replace('\r\n', '\n')
     except (OSError, UnicodeError, subprocess.CalledProcessError):
         return False
-
-
-def cuda_build_definition(text):
-    """Keep globals and every native CUDA recipe; ignore only job eligibility."""
-    text = text.replace('\r\n', '\n')
-    jobs = re.search(r'^jobs:[ \t]*$', text, re.MULTILINE)
-    sections = list(re.finditer(r'^  ([a-zA-Z0-9_-]+):[ \t]*$', text, re.MULTILINE))
-    if jobs is None:
-        return None
-    recipes = {}
-    for index, section in enumerate(sections):
-        if section.group(1) in CUDA_JOBS:
-            end = sections[index + 1].start() if index + 1 < len(sections) else len(text)
-            body = text[section.start():end]
-            body = '\n'.join(line for line in body.splitlines()
-                             if not re.match(r'^    (needs|if):', line))
-            recipes[section.group(1)] = body
-    if any(name not in recipes for name in CUDA_JOBS):
-        return None
-    return text[:jobs.start()], tuple(recipes[name] for name in CUDA_JOBS)
-
-
-def ninfer_only_backend_change(paths, before, after, cwd=None):
-    # The CUDA/HIP jobs build llama.cpp and PolyStrata, not NInfer. A manifest
-    # update may skip those jobs only when every other backend record is equal.
-    if 'backends/versions.json' not in paths:
+    if not new.startswith(old):
         return False
-    for path in paths:
-        if is_documentation(path) or path in NON_CUDA_PATHS or is_console_path(path):
-            continue
-        # Published NInfer measurements accompany its patch manifest, but are
-        # not inputs to the llama.cpp/PolyStrata CUDA or HIP builds.
-        if re.fullmatch(r'docs/benchmarks/ninfer-[A-Za-z0-9_-]+\.json', path):
-            continue
-        if path in {'backends/versions.json', 'backends/ninfer'}:
-            continue
-        if re.fullmatch(r'backends/patches/ninfer-[^/]+\.patch', path):
-            continue
-        return False
+    added = [line.strip() for line in new[len(old):].splitlines() if line.strip() and not line.strip().startswith('#')]
+    return bool(added) and all(line.endswith(' whitespace=cr-at-eol') for line in added)
+
+
+def _nariq_mtp_only_manifest(old_llama, new_llama, after, cwd=None):
     try:
-        old, new = (json.loads(git('show', ref + ':backends/versions.json', cwd=cwd))
-                    for ref in (before, after))
-        if not all(isinstance(value, dict) and isinstance(value.get('ninfer'), dict)
-                   for value in (old, new)):
-            return False
-        return ({key: value for key, value in old.items() if key != 'ninfer'} ==
-                {key: value for key, value in new.items() if key != 'ninfer'})
-    except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
-        return False
-
-
-def nariq_mtp_host_only(paths, before, after, cwd=None):
-    manifest = 'backends/versions.json'
-    inputs = {manifest, NARIQ_MTP_PATCH}
-    if not before or not after or not inputs <= set(paths):
-        return False
-    if any(path not in inputs and path not in NON_CUDA_PATHS
-           and not is_documentation(path) and not is_console_path(path) for path in paths):
-        return False
-    try:
-        old, new = (json.loads(git('show', ref + ':' + manifest, cwd=cwd)) for ref in (before, after))
-        old_llama, new_llama = (record.pop('llamacpp') for record in (old, new))
-        old_stack, new_stack = (llama.pop('patches') for llama in (old_llama, new_llama))
-        old_tree, new_tree = (llama.pop('patched_tree') for llama in (old_llama, new_llama))
-        if old != new or old_llama != new_llama or not old_stack or new_stack[:-1] != old_stack:
+        old_copy = dict(old_llama)
+        new_copy = dict(new_llama)
+        old_stack = old_copy.pop('patches')
+        new_stack = new_copy.pop('patches')
+        old_tree = old_copy.pop('patched_tree')
+        new_tree = new_copy.pop('patched_tree')
+        if old_copy != new_copy or not old_stack or new_stack[:-1] != old_stack:
             return False
         entry = new_stack[-1]
         if (entry['path'] != NARIQ_MTP_PATCH or entry['after_tree'] != new_tree
                 or old_stack[-1]['after_tree'] != old_tree):
             return False
-        patch = git('show', after + ':' + NARIQ_MTP_PATCH, cwd=cwd)
+        patch = git('show', f'{after}:{NARIQ_MTP_PATCH}', cwd=cwd)
         touched = re.findall(rb'^diff --git (.+)$', patch, re.MULTILINE)
-        # The host job compiles both affected objects. Any other native input
-        # or a change to the existing patch stack keeps the full CUDA route.
         return sorted(touched) == [
             b'a/src/llama-model.cpp b/src/llama-model.cpp',
             b'a/src/models/qwen35.cpp b/src/models/qwen35.cpp',
@@ -293,32 +272,173 @@ def nariq_mtp_host_only(paths, before, after, cwd=None):
         return False
 
 
-def requires_cuda(paths, before, after, cwd=None):
-    if not paths or any(not is_documentation(path) and path not in NON_CUDA_PATHS and not is_console_path(path) and path not in EVIDENCE_PATHS for path in paths):
-        if not (ninfer_only_backend_change(paths, before, after, cwd)
-                or radiance_only_change(paths, before, after, cwd)
-                or nariq_mtp_host_only(paths, before, after, cwd)):
-            return True
-    if WORKFLOW in paths:
-        try:
-            old = cuda_build_definition(git('show', before + ':' + WORKFLOW, cwd=cwd).decode('utf-8'))
-            new = cuda_build_definition(git('show', after + ':' + WORKFLOW, cwd=cwd).decode('utf-8'))
-        except (OSError, UnicodeError, subprocess.CalledProcessError):
-            return True
-        if old is None or new is None or old != new:
-            return True
-    return False
+def _classify_versions_change(paths, before, after, cwd=None):
+    """Diff backends/versions.json per top-level backend key."""
+    if not before or not after:
+        return None
+    try:
+        old = json.loads(git('show', f'{before}:{VERSIONS_MANIFEST}', cwd=cwd))
+        new = json.loads(git('show', f'{after}:{VERSIONS_MANIFEST}', cwd=cwd))
+    except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
+        return None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    changed_keys = {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
+    if not changed_keys:
+        return set()
+    affected = set()
+    for key in changed_keys:
+        if key == 'llamacpp':
+            if (NARIQ_MTP_PATCH in paths
+                    and isinstance(old.get('llamacpp'), dict)
+                    and isinstance(new.get('llamacpp'), dict)
+                    and _nariq_mtp_only_manifest(old['llamacpp'], new['llamacpp'], after, cwd)):
+                affected.update(('run_host_core', 'run_host_server_tests', 'run_nariq_mtp_host'))
+            else:
+                affected.update(('run_host_core', 'run_host_server_tests', 'run_llamacpp_cuda', 'run_ui_build'))
+        elif key == 'polystrata':
+            affected.update(('run_polystrata_native', 'run_polystrata_py'))
+        elif key == 'ninfer':
+            affected.add('run_ninfer')
+        else:
+            return None
+    return affected
 
 
-def requires_llama_server(paths, cuda):
-    # The HTTP server translation unit can be built with the CPU-only llama
-    # headers. Changes to backend inputs still take the full CUDA route.
-    return not cuda and LLAMA_SERVER in paths
+def classify_domains(paths, before=None, after=None, cwd=None):
+    if not paths:
+        return full_domains()
+    if all(is_documentation(path) for path in paths):
+        return empty_domains(run_ci=False)
+
+    domains = empty_domains(run_ci=True)
+
+    for path in paths:
+        if not is_safe_path(path):
+            return full_domains()
+        if is_documentation(path):
+            continue
+        if path in EVIDENCE_ONLY_PATHS or path in DOCKER_ONLY_PATHS or path.startswith('scripts/docker/'):
+            continue
+        if re.fullmatch(r'docs/benchmarks/[A-Za-z0-9_.-]+\.json', path):
+            continue
+        if path == '.gitattributes':
+            if _gitattributes_only_crlf_notes(before, after, cwd):
+                continue
+            return full_domains()
+        if path == WORKFLOW:
+            wf_domains = _classify_workflow_change(before, after, cwd)
+            if wf_domains is None:
+                return full_domains()
+            for name in wf_domains:
+                domains[name] = True
+            continue
+        if path == VERSIONS_MANIFEST:
+            ver_domains = _classify_versions_change(paths, before, after, cwd)
+            if ver_domains is None:
+                return full_domains()
+            for name in ver_domains:
+                domains[name] = True
+            continue
+        if path == '.github/scripts/run_python_tests.py':
+            domains['run_console'] = True
+            domains['run_host_core'] = True
+            continue
+        if path == '.github/scripts/cache_key.py':
+            for name in ('run_host_core', 'run_host_server_tests', 'run_llamacpp_cuda',
+                         'run_polystrata_native', 'run_ui_build'):
+                domains[name] = True
+            continue
+        if path == '.github/scripts/inspect_ninja.py':
+            for name in ('run_llamacpp_cuda', 'run_polystrata_native', 'run_radiance'):
+                domains[name] = True
+            continue
+        if path == 'VERSION':
+            domains['run_console'] = True
+            domains['run_host_core'] = True
+            continue
+        if path in {'CMakeLists.txt'} or path.startswith('kvmem/'):
+            for name in ('run_host_core', 'run_host_server_tests', 'run_llamacpp_cuda',
+                         'run_polystrata_native', 'run_polystrata_py', 'run_radiance', 'run_ninfer'):
+                domains[name] = True
+            continue
+        if path in {'ui/test-polystrata-contract.cjs', 'ui/test-polystrata-stream.cjs'}:
+            domains['run_polystrata_py'] = True
+            continue
+        if path.startswith('ui/'):
+            domains['run_console'] = True
+            domains['run_ui_build'] = True
+            continue
+        if path in {'scripts/build-webui.py', 'tests/test_webui_builder.py'}:
+            domains['run_ui_build'] = True
+            continue
+        if (path in CONSOLE_EXACT_PATHS
+                or path.startswith(('scripts/launcher/', 'scripts/model_health_ninfer/'))
+                or CONSOLE_TEST_RE.fullmatch(path)):
+            domains['run_console'] = True
+            continue
+        if path in {'scripts/prepare-backends.py', 'tests/test_prepare_backends.py'}:
+            for name in ('run_host_core', 'run_host_server_tests', 'run_polystrata_py', 'run_ninfer'):
+                domains[name] = True
+            continue
+        if path in HOST_CORE_EXACT_PATHS:
+            domains['run_host_core'] = True
+            continue
+        if path in HOST_SERVER_TEST_PATHS:
+            domains['run_host_core'] = True
+            domains['run_host_server_tests'] = True
+            continue
+        if path == LLAMA_SERVER:
+            domains['run_host_core'] = True
+            domains['run_host_server_tests'] = True
+            domains['run_llama_server'] = True
+            continue
+        if path == NARIQ_MTP_PATCH and VERSIONS_MANIFEST in paths:
+            # Handled alongside backends/versions.json via _classify_versions_change;
+            # if versions.json did not trigger the fast path, it already set run_llamacpp_cuda.
+            domains['run_host_core'] = True
+            domains['run_host_server_tests'] = True
+            continue
+        if (path in LLAMACPP_CUDA_TESTS
+                or path.startswith(('src/adapter/', 'tools/llama-', 'tools/kvmem-'))
+                or path == 'backends/llamacpp'
+                or re.fullmatch(r'backends/patches/llamacpp-[^/]+\.patch', path)):
+            domains['run_host_core'] = True
+            domains['run_host_server_tests'] = True
+            domains['run_llamacpp_cuda'] = True
+            if path == 'backends/llamacpp' or path.startswith('backends/patches/llamacpp-'):
+                domains['run_ui_build'] = True
+            continue
+        if path.startswith('tools/polystrata/') or re.fullmatch(r'tests/polystrata-[^/]+\.py', path):
+            domains['run_polystrata_py'] = True
+            continue
+        if path == 'backends/polystrata' or re.fullmatch(r'backends/patches/polystrata[^/]*\.patch', path):
+            domains['run_polystrata_native'] = True
+            domains['run_polystrata_py'] = True
+            continue
+        if path.startswith('backends/radiance/') or re.fullmatch(r'backends/patches/radiance-[^/]+\.patch', path):
+            domains['run_radiance'] = True
+            continue
+        if (path == 'backends/ninfer'
+                or re.fullmatch(r'backends/patches/ninfer-[^/]+\.patch', path)
+                or re.fullmatch(r'tests/(?:test_)?ninfer[^/]*\.py', path)
+                or path in {'tests/query-pressure-regression.py', 'tests/query-policy-regression.py'}):
+            domains['run_ninfer'] = True
+            continue
+        # Unknown path: fail closed and run all domains.
+        return full_domains()
+
+    # Full llama.cpp CUDA build supersedes the single-object host compile shortcuts.
+    if domains['run_llamacpp_cuda']:
+        domains['run_llama_server'] = False
+        domains['run_nariq_mtp_host'] = False
+
+    return domains
 
 
-def classify(event_name, event, cwd=None):
-    if event_name == 'workflow_dispatch':
-        return True, True, 'manual dispatch always runs full CI', []
+def classify_event(event_name, event, cwd=None):
+    if event_name in ('workflow_dispatch', 'schedule'):
+        return full_domains(), f'{event_name} always runs full CI', []
     if event_name == 'pull_request':
         request = event.get('pull_request', {})
         before = request.get('base', {}).get('sha', '')
@@ -326,45 +446,29 @@ def classify(event_name, event, cwd=None):
     elif event_name == 'push':
         before, after = event.get('before', ''), event.get('after', '')
     else:
-        return True, True, 'unrecognized event runs full CI', []
-    if any(not re.fullmatch(r'[0-9a-f]{40}', sha) or sha == '0' * 40 for sha in (before, after)):
-        return True, True, 'missing comparison runs full CI', []
+        return full_domains(), 'unrecognized event runs full CI', []
+    if not _valid_sha(before) or not _valid_sha(after):
+        return full_domains(), 'missing comparison runs full CI', []
     try:
         if event_name == 'pull_request':
             before = git('merge-base', before, after, cwd=cwd).decode().strip()
         # A source-to-document rename must include the deleted source path.
         paths = [os.fsdecode(path) for path in git('diff', '--no-renames', '--name-only', '-z',
-                                                  before, after, cwd=cwd).split(b'\0') if path]
+                                                   before, after, cwd=cwd).split(b'\0') if path]
     except (OSError, subprocess.CalledProcessError):
-        return True, True, 'comparison unavailable runs full CI', []
-    full = requires_ci(paths)
-    cuda = requires_cuda(paths, before, after, cwd=cwd) if full else False
-    return full, cuda, 'source/configuration or empty change' if full else 'documentation only', paths
+        return full_domains(), 'comparison unavailable runs full CI', []
+    domains = classify_domains(paths, before, after, cwd=cwd)
+    reason = 'documentation only' if not domains['run_ci'] else 'domain-routed change'
+    return domains, reason, paths
 
 
 def main():
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
-    full, cuda, reason, paths = classify(os.environ['GITHUB_EVENT_NAME'], event)
-    if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
-        request = event.get('pull_request', {})
-        before, after = request.get('base', {}).get('sha'), request.get('head', {}).get('sha')
-    else:
-        before, after = event.get('before'), event.get('after')
-    native = full and requires_native(paths, before, after)
-    radiance = full and (native or radiance_only_change(paths, before, after))
-    llama_server = requires_llama_server(paths, cuda)
-    nariq_mtp_host = not cuda and NARIQ_MTP_PATCH in paths
+    domains, reason, paths = classify_event(os.environ['GITHUB_EVENT_NAME'], event)
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-        output.write('run_ci=' + str(full).lower() + '\n')
-        output.write('run_cuda=' + str(cuda).lower() + '\n')
-        output.write('run_native=' + str(native).lower() + '\n')
-        output.write('run_radiance=' + str(radiance).lower() + '\n')
-        output.write('run_llama_server=' + str(llama_server).lower() + '\n')
-        output.write('run_nariq_mtp_host=' + str(nariq_mtp_host).lower() + '\n')
-    print(json.dumps({'run_ci': full, 'run_cuda': cuda, 'run_native': native,
-                      'run_radiance': radiance, 'run_llama_server': llama_server,
-                      'run_nariq_mtp_host': nariq_mtp_host,
-                      'reason': reason, 'paths': paths}, ensure_ascii=True))
+        for key in ALL_OUTPUTS:
+            output.write(f'{key}={str(domains[key]).lower()}\n')
+    print(json.dumps({**domains, 'reason': reason, 'paths': paths}, ensure_ascii=True))
 
 
 if __name__ == '__main__':

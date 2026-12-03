@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [master, feat/multi-backend-framework]
+  schedule:
+    # Daily full-matrix safety net (including ubuntu-22.04 and full Windows browser suite).
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -11,7 +14,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   changes:
@@ -19,19 +22,25 @@ jobs:
     timeout-minutes: 5
     outputs:
       run_ci: ${{ steps.classify.outputs.run_ci }}
-      run_cuda: ${{ steps.classify.outputs.run_cuda }}
-      run_native: ${{ steps.classify.outputs.run_native }}
+      run_console: ${{ steps.classify.outputs.run_console }}
+      run_ui_build: ${{ steps.classify.outputs.run_ui_build }}
+      run_host_core: ${{ steps.classify.outputs.run_host_core }}
+      run_host_server_tests: ${{ steps.classify.outputs.run_host_server_tests }}
+      run_llamacpp_cuda: ${{ steps.classify.outputs.run_llamacpp_cuda }}
       run_llama_server: ${{ steps.classify.outputs.run_llama_server }}
       run_nariq_mtp_host: ${{ steps.classify.outputs.run_nariq_mtp_host }}
+      run_polystrata_py: ${{ steps.classify.outputs.run_polystrata_py }}
+      run_polystrata_native: ${{ steps.classify.outputs.run_polystrata_native }}
       run_radiance: ${{ steps.classify.outputs.run_radiance }}
+      run_ninfer: ${{ steps.classify.outputs.run_ninfer }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Classify documentation-only changes
+      - name: Classify changes into CI domains
         id: classify
         run: python3 .github/scripts/classify_changes.py
-      - name: Test CI change detection
+      - name: Test CI change detection and APT bootstrap
         if: steps.classify.outputs.run_ci == 'true'
         run: |
           python3 tests/test_ci_changes.py
@@ -46,15 +55,16 @@ jobs:
       - name: Test offline CPU image evidence checks
         if: steps.classify.outputs.run_ci == 'true'
         run: python3 backends/radiance/tests/cpu_image_evidence_test.py
-  console:
+
+  console-python:
     needs: changes
-    if: needs.changes.outputs.run_ci == 'true'
+    if: needs.changes.outputs.run_console == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-22.04", "ubuntu-24.04", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     env:
       PYTHONUTF8: '1'
     steps:
@@ -71,40 +81,141 @@ jobs:
           "TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: python -m pip install -r scripts/requirements-console.txt
-      - name: Test launcher and console without compiling an engine
+      - name: Test launcher, console, telemetry, and worker contracts in parallel
         shell: bash
         run: |
-          python -m unittest discover -s tests -p "test_launcher_plan.py"
-          python -m unittest discover -s tests -p "test_launcher_export.py"
-          python -m unittest discover -s tests -p "test_launcher_process.py"
-          python -m unittest discover -s tests -p "test_launcher_services.py"
-          python -m unittest discover -s tests -p "test_launcher_package.py"
-          python -m unittest discover -s tests -p "test_radiance_launcher.py"
-          python tests/test_local_console.py
-          python tests/test_console_update_check.py
-          python -m unittest discover -s tests -p "test_auto_budget.py"
-          python -m unittest discover -s tests -p "test_console_memory.py"
-          python tests/test_console_logs.py
-          python tests/test_console_chat.py
-          python tests/test_model_health.py
-          python tests/test_one_click.py
-      - name: Test hardware telemetry contracts without a GPU
-        shell: bash
-        run: |
-          python -m unittest discover -s tests -p "test_console_hardware.py"
-          python -m unittest discover -s tests -p "test_console_radiance.py"
-          python -m unittest discover -s tests -p "test_windows_*hardware.py"
-      - name: Test model-free recall and worker contracts
-        shell: bash
-        run: |
-          python -m unittest discover -s tests -p "test_layerwise_launcher.py"
-          python -m unittest discover -s tests -p "test_layerwise_product.py"
-          python -m unittest discover -s tests -p "test_windows_worker_args.py"
+          python .github/scripts/run_python_tests.py --jobs 4 \
+            tests/test_local_console.py \
+            tests/test_windows_worker_args.py \
+            tests/test_layerwise_product.py \
+            tests/test_launcher_plan.py \
+            tests/test_engine_defaults.py \
+            tests/test_one_click.py \
+            tests/test_console_radiance.py \
+            tests/test_launcher_package.py \
+            tests/test_console_chat.py \
+            tests/test_validation_portability.py \
+            tests/test_model_health.py \
+            tests/test_console_logs.py \
+            tests/test_public_evidence.py \
+            tests/test_console_update_check.py \
+            tests/test_radiance_launcher.py \
+            tests/test_console_hardware.py \
+            tests/test_layerwise_launcher.py \
+            tests/test_launcher_services.py \
+            tests/test_auto_budget.py \
+            tests/test_console_memory.py \
+            "tests/test_windows_*hardware.py" \
+            tests/test_launcher_export.py \
+            tests/test_launcher_process.py
+      - name: Test native PowerShell launcher
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/windows/test-launcher.ps1
+
+  console-browser-windows:
+    needs: changes
+    if: needs.changes.outputs.run_console == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}\ms-playwright
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+      - run: python -m pip install -r scripts/requirements-console.txt
+      - name: Restore Playwright Chromium cache
+        id: pw_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-win-v1-${{ hashFiles('ui/package-lock.json') }}
+      - name: Install console browser dependencies
+        shell: bash
+        run: |
+          node --check ui/monitor/launcher.js
+          npm ci --prefix ui
+          if [ "${{ steps.pw_cache.outputs.cache-hit }}" != "true" ]; then
+            npx --prefix ui playwright install chromium
+          fi
+      - name: Run Windows launcher browser tests
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            npm test --prefix ui
+          else
+            npm run test:unit --prefix ui
+            npm run test:browser-windows --prefix ui
+          fi
+      - name: Save Playwright Chromium cache on master
+        if: github.ref == 'refs/heads/master' && steps.pw_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-win-v1-${{ hashFiles('ui/package-lock.json') }}
+
+  polystrata-python:
+    needs: changes
+    if: needs.changes.outputs.run_polystrata_py == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate PolyStrata integration patch and adapters
+        run: |
+          python3 scripts/prepare-backends.py --backend polystrata
+          python3 scripts/prepare-backends.py --backend polystrata --check
+          python3 -m pip install Jinja2==3.1.6 regex==2026.9.10
+          python3 .github/scripts/run_python_tests.py --jobs 4 \
+            tools/polystrata/test_wrapper.py \
+            tools/polystrata/test_backend_launch.py \
+            tools/polystrata/test_build_contract.py \
+            tools/polystrata/test_image_query.py \
+            tools/polystrata/test_assets.py \
+            tools/polystrata/test_benchmark_evidence.py \
+            tools/polystrata/test_monitor.py \
+            tools/polystrata/test_cache_owner.py \
+            tools/polystrata/test_cache_observability.py \
+            tools/polystrata/test_cache_service.py \
+            tools/polystrata/test_ui_contract.py \
+            tools/polystrata/test_prompt_policy.py \
+            tools/polystrata/test_console_routes.py
+          (cd backends/polystrata/terminal && python3 -m unittest serve.test_kvmem serve.test_gemma serve.test_server.VisionShutdown serve.test_web_sampling serve.test_inkling)
+          python3 tools/polystrata/test_attention_rows.py
+          python3 tools/polystrata/test_sequence_buffers.py
+          node ui/test-polystrata-contract.cjs
+          node ui/test-polystrata-stream.cjs
+
+  host-linux:
+    needs: changes
+    if: needs.changes.outputs.run_host_core == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache-host-linux
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 500M
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Prepare reliable Ubuntu package downloads
-        if: runner.os == 'Linux'
         shell: bash
         # Containers need this before checkout can install git. Share the same
         # bootstrap with browser jobs without fetching an unpinned helper.
@@ -145,39 +256,40 @@ jobs:
             -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt([[:space:]]|$)#https://mirrors.kernel.org/ubuntu\1#g' \
             "${sources[@]}"
           timeout 180 "${admin[@]}" apt-get update
-      - name: Browser and launcher syntax checks
-        shell: bash
+      - name: Ensure ccache is installed
         run: |
-          node --check ui/monitor/launcher.js
-          npm ci --prefix ui
-          npx --prefix ui playwright install --with-deps chromium
-          npm test --prefix ui
-  host-linux:
-    needs: changes
-    if: needs.changes.outputs.run_native == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python3 tests/test_launcher_key_file.py
-      - run: python3 scripts/test_start_server.py
-      - run: python3 scripts/test_build_rocm.py
-      - name: Test local console and monitor packaging
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache
+          fi
+      - name: Test host Python scripts
         run: |
-          python3 tests/test_local_console.py
-          python3 tests/test_console_logs.py
-          python3 tests/test_model_health.py
-          python3 tests/test_prepare_backends.py
-          python3 tests/test_console_chat.py
-          python3 tests/test_one_click.py
-          python3 tests/test_webui_builder.py
+          python3 .github/scripts/run_python_tests.py --jobs 4 \
+            tests/test_launcher_key_file.py \
+            scripts/test_start_server.py \
+            scripts/test_build_rocm.py \
+            tests/test_prepare_backends.py
       - name: Prepare pinned llama.cpp integration
+        if: needs.changes.outputs.run_host_server_tests == 'true' || needs.changes.outputs.run_llama_server == 'true' || needs.changes.outputs.run_nariq_mtp_host == 'true'
         run: |
           python3 scripts/prepare-backends.py --backend llamacpp
           python3 scripts/prepare-backends.py --backend llamacpp --check
+      - name: Identify host compiler toolchain and cache key
+        id: cache_meta
+        run: |
+          c++ --version > "$RUNNER_TEMP/host-compiler-versions.txt"
+          ccache --version >> "$RUNNER_TEMP/host-compiler-versions.txt"
+          sha256sum "$(command -v c++)" "$(command -v ccache)" >> "$RUNNER_TEMP/host-compiler-versions.txt"
+          printf 'toolchain=%s\n' "$(sha256sum "$RUNNER_TEMP/host-compiler-versions.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/cache_key.py --target host-linux
+      - name: Restore host compiler cache
+        id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: host-linux-ccache-v1-${{ steps.cache_meta.outputs.toolchain }}-${{ steps.cache_meta.outputs.key }}
+          restore-keys: |
+            host-linux-ccache-v1-${{ steps.cache_meta.outputs.toolchain }}-
+            host-linux-ccache-v1-
       - name: Compile the changed llama.cpp server object
         if: needs.changes.outputs.run_llama_server == 'true'
         run: |
@@ -189,7 +301,7 @@ jobs:
           plan="$(ninja -C "$build" -n -d explain "$target" 2>&1)" || { printf '%s\n' "$plan"; exit 1; }
           printf '%s\n' "$plan"
           grep -Fx "[1/1] Building CXX object $target" <<<"$plan"
-          ninja -C "$build" -j8 "$target"
+          ninja -C "$build" -j4 "$target"
       - name: Compile the NariQ MTP model objects
         if: needs.changes.outputs.run_nariq_mtp_host == 'true'
         run: |
@@ -207,44 +319,35 @@ jobs:
           for target in "${targets[@]}"; do
             grep -F "Building CXX object $target" <<<"$plan"
           done
-          ninja -C "$build" -j8 "${targets[@]}"
-      - name: Validate PolyStrata integration patch and adapters
-        run: |
-          python3 scripts/prepare-backends.py --backend polystrata
-          python3 scripts/prepare-backends.py --backend polystrata --check
-          python3 -m pip install Jinja2==3.1.6 regex==2026.9.10
-          python3 -m unittest discover -s tools/polystrata -p test_wrapper.py
-          python3 -m unittest discover -s tools/polystrata -p test_backend_launch.py
-          python3 -m unittest discover -s tools/polystrata -p test_build_contract.py
-          python3 -m unittest discover -s tools/polystrata -p test_image_query.py
-          (cd backends/polystrata/terminal && python3 -m unittest serve.test_kvmem serve.test_gemma serve.test_server.VisionShutdown serve.test_web_sampling serve.test_inkling)
-          python3 -m unittest discover -s tools/polystrata -p test_assets.py
-          python3 -m unittest discover -s tools/polystrata -p test_benchmark_evidence.py
-          python3 -m unittest discover -s tools/polystrata -p test_monitor.py
-          python3 -m unittest discover -s tools/polystrata -p test_cache_owner.py
-          python3 -m unittest discover -s tools/polystrata -p test_cache_observability.py
-          python3 -m unittest discover -s tools/polystrata -p test_cache_service.py
-          python3 -m unittest discover -s tools/polystrata -p test_ui_contract.py
-          python3 -m unittest discover -s tools/polystrata -p test_prompt_policy.py
-          python3 tools/polystrata/test_attention_rows.py
-          python3 tools/polystrata/test_sequence_buffers.py
-          python3 -m unittest discover -s tools/polystrata -p test_console_routes.py
-          node ui/test-polystrata-contract.cjs
-          node ui/test-polystrata-stream.cjs
+          ninja -C "$build" -j4 "${targets[@]}"
       - name: Configure host and model-free server tests
         run: >-
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          -DKVMEM_BUILD_LLAMA=OFF -DKVMEM_BUILD_SERVER_TESTS=ON
-          -DGGML_NATIVE=OFF
-          -DGGML_CUDA=OFF -DGGML_HIP=OFF
-      - run: cmake --build build --parallel 2
-      - run: ctest --test-dir build --output-on-failure --no-tests=error
-      - run: bash scripts/test_server_portable.sh build/portable
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DKVMEM_BUILD_LLAMA=OFF
+          -DKVMEM_BUILD_SERVER_TESTS=${{ needs.changes.outputs.run_host_server_tests == 'true' && 'ON' || 'OFF' }}
+          -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DGGML_HIP=OFF
+          -DGGML_CCACHE=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build host tests
+        run: |
+          ccache --zero-stats
+          cmake --build build --parallel 4
+          ccache --show-stats
+      - run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
+      - name: Test portable server compilation
+        if: needs.changes.outputs.run_host_server_tests == 'true'
+        run: bash scripts/test_server_portable.sh build/portable
+      - name: Save host compiler cache on master
+        if: github.ref == 'refs/heads/master' && needs.changes.outputs.run_host_server_tests == 'true' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: host-linux-ccache-v1-${{ steps.cache_meta.outputs.toolchain }}-${{ steps.cache_meta.outputs.key }}
+
   host-windows:
     needs: changes
-    if: needs.changes.outputs.run_native == 'true'
+    if: needs.changes.outputs.run_host_core == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
     steps:
@@ -259,36 +362,37 @@ jobs:
           New-Item -ItemType Directory -Path $testTemp -Force | Out-Null
           "TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - run: python scripts/test_build_rocm.py
-      - name: Test portable validation and evidence export
+      - name: Test host Python scripts
         run: |
-          python tests/test_validation_portability.py
-          python tests/test_public_evidence.py
-      - name: Test local console and monitor packaging
-        run: |
-          python tests/test_local_console.py
-          python tests/test_console_logs.py
-          python tests/test_model_health.py
-          python tests/test_prepare_backends.py
-          python tests/test_console_chat.py
-          python tests/test_windows_worker_args.py
-          python tests/test_one_click.py
-          python tests/test_webui_builder.py
+          python .github/scripts/run_python_tests.py --jobs 2 \
+            scripts/test_build_rocm.py \
+            tests/test_prepare_backends.py
       - name: Prepare pinned llama.cpp integration
+        if: needs.changes.outputs.run_host_server_tests == 'true'
         run: |
           python scripts/prepare-backends.py --backend llamacpp
           python scripts/prepare-backends.py --backend llamacpp --check
-      - name: Configure host and model-free server tests
-        run: >-
-          cmake -S . -B build -A x64
-          -DKVMEM_BUILD_LLAMA=OFF -DKVMEM_BUILD_SERVER_TESTS=ON
-          -DGGML_NATIVE=OFF
-          -DGGML_CUDA=OFF -DGGML_HIP=OFF
-      - run: cmake --build build --config Release --parallel 2
-      - run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
-      - name: Test native PowerShell launcher
-        shell: powershell
-        run: ./scripts/windows/test-launcher.ps1
+      - name: Configure, build, and test host targets with Ninja
+        shell: pwsh
+        env:
+          SERVER_TESTS: ${{ needs.changes.outputs.run_host_server_tests == 'true' && 'ON' || 'OFF' }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools were not found' }
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) {
+            throw 'Ninja was not found in the Visual Studio developer shell'
+          }
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DKVMEM_BUILD_LLAMA=OFF -DKVMEM_BUILD_SERVER_TESTS=$env:SERVER_TESTS `
+            -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DGGML_HIP=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Windows packaging
         shell: powershell
         run: |
@@ -296,10 +400,11 @@ jobs:
           $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
           if (!$dumpbin) { throw 'MSVC dumpbin was not found' }
           $env:PATH = "$(Split-Path -Parent $dumpbin);$env:PATH"
-          ./scripts/windows/test-package.ps1 -TestExe "$PWD/build/bin/Release/kvmem_store_test.exe"
+          ./scripts/windows/test-package.ps1 -TestExe "$PWD/build/bin/kvmem_store_test.exe"
+
   cuda-build-linux:
     needs: changes
-    if: needs.changes.outputs.run_cuda == 'true'
+    if: needs.changes.outputs.run_llamacpp_cuda == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container: nvidia/cuda:12.8.1-devel-ubuntu24.04
@@ -324,7 +429,7 @@ jobs:
         run: |
           python3 scripts/prepare-backends.py --backend llamacpp
           python3 scripts/prepare-backends.py --backend llamacpp --check
-      - name: Identify the compiler toolchain
+      - name: Identify the compiler toolchain and cache key
         id: toolchain
         run: |
           c++ --version > "$RUNNER_TEMP/compiler-versions.txt"
@@ -332,12 +437,13 @@ jobs:
           ccache --version >> "$RUNNER_TEMP/compiler-versions.txt"
           sha256sum "$(command -v c++)" "$(command -v nvcc)" "$(command -v ccache)" >> "$RUNNER_TEMP/compiler-versions.txt"
           printf 'id=%s\n' "$(sha256sum "$RUNNER_TEMP/compiler-versions.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/cache_key.py --target llamacpp-cuda
       - name: Restore compiler cache
-        uses: actions/cache@v5
+        id: cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          # Keep one snapshot per build/kernel configuration, rather than per commit.
-          key: cuda12.8.1-120a-ccache-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('.github/workflows/server-compat.yml', 'CMakeLists.txt', 'kvmem/CMakeLists.txt', 'backends/versions.json', 'backends/patches/**', 'backends/llamacpp/ggml/src/ggml-cuda/**') }}
+          key: cuda12.8.1-120a-ccache-v1-${{ steps.toolchain.outputs.id }}-${{ steps.toolchain.outputs.key }}
           restore-keys: |
             cuda12.8.1-120a-ccache-v1-${{ steps.toolchain.outputs.id }}-
             cuda12.8.1-120a-ccache-v1-
@@ -359,9 +465,6 @@ jobs:
         run: |
           nproc
           free -h
-          # Cross-platform compile/link qualification needs the complete llama
-          # adapter closure. Windows validation libraries cannot serve this job;
-          # keep compatible Linux compiler-cache entries and inspect first.
           python3 .github/scripts/inspect_ninja.py --build build --target all --resolve-regeneration --output cuda-build-plan.json
           ccache --zero-stats
           /usr/bin/time -v cmake --build build --parallel 2
@@ -372,9 +475,16 @@ jobs:
       - name: Compiler cache statistics
         if: ${{ always() && steps.toolchain.outcome == 'success' }}
         run: ccache --show-stats
+      - name: Save compiler cache on master
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: cuda12.8.1-120a-ccache-v1-${{ steps.toolchain.outputs.id }}-${{ steps.toolchain.outputs.key }}
+
   polystrata-cuda-build-linux:
     needs: changes
-    if: needs.changes.outputs.run_cuda == 'true'
+    if: needs.changes.outputs.run_polystrata_native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # PolyStrata recommends CUDA >= 13 for Blackwell; do not inherit the
@@ -405,7 +515,7 @@ jobs:
         run: |
           python3 scripts/prepare-backends.py --backend polystrata
           python3 scripts/prepare-backends.py --backend polystrata --check
-      - name: Identify the compiler toolchain
+      - name: Identify the compiler toolchain and cache key
         id: toolchain
         run: |
           c++ --version > "$RUNNER_TEMP/polystrata-compiler-versions.txt"
@@ -413,11 +523,13 @@ jobs:
           ccache --version >> "$RUNNER_TEMP/polystrata-compiler-versions.txt"
           sha256sum "$(command -v c++)" "$(command -v nvcc)" "$(command -v ccache)" >> "$RUNNER_TEMP/polystrata-compiler-versions.txt"
           printf 'id=%s\n' "$(sha256sum "$RUNNER_TEMP/polystrata-compiler-versions.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/cache_key.py --target polystrata
       - name: Restore compiler cache
-        uses: actions/cache@v5
+        id: cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: polystrata-cuda13.2.0-120a-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('.github/workflows/server-compat.yml', 'kvmem/CMakeLists.txt', 'backends/versions.json', 'backends/patches/polystrata*.patch') }}
+          key: polystrata-cuda13.2.0-120a-v1-${{ steps.toolchain.outputs.id }}-${{ steps.toolchain.outputs.key }}
           restore-keys: |
             polystrata-cuda13.2.0-120a-v1-${{ steps.toolchain.outputs.id }}-
       - name: Prepare the CUDA driver stub for linking
@@ -425,8 +537,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/polystrata-driver-stubs"
           ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/polystrata-driver-stubs/libcuda.so.1"
       - name: Configure PolyStrata against this checkout's KVMem core
-        # PolyStrata uses its own kernels by default and vendors ggml for test oracles.
-        # A fixed architecture avoids probing for a GPU on the hosted runner.
         run: |
           set -o pipefail
           cmake -S backends/polystrata/engine -B build-polystrata -G Ninja \
@@ -460,6 +570,12 @@ jobs:
       - name: Compiler cache statistics
         if: ${{ always() && steps.toolchain.outcome == 'success' }}
         run: ccache --show-stats
+      - name: Save compiler cache on master
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: polystrata-cuda13.2.0-120a-v1-${{ steps.toolchain.outputs.id }}-${{ steps.toolchain.outputs.key }}
       - name: Preserve native build and test diagnostics
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -472,9 +588,10 @@ jobs:
             build-polystrata/CMakeCache.txt
             build-polystrata/CMakeFiles/CMakeConfigureLog.yaml
             build-polystrata/Testing/Temporary/LastTest.log
+
   polystrata-hip-build-linux:
     needs: changes
-    if: needs.changes.outputs.run_cuda == 'true'
+    if: needs.changes.outputs.run_polystrata_native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -506,16 +623,20 @@ jobs:
             hipblas-dev=3.2.0.70204-93~24.04 rocblas-dev=5.2.0.70204-93~24.04 hipblaslt-dev=1.2.2.70204-93~24.04
       - uses: actions/checkout@v4
       - name: Prepare and verify pinned PolyStrata integration
+        id: cache_key
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 scripts/prepare-backends.py --backend polystrata
           python3 scripts/prepare-backends.py --backend polystrata --check
           /opt/rocm/llvm/bin/clang++ --version | tee polystrata-hip-toolchain.log
           dpkg-query -W 'hip*' 'roc*' >> polystrata-hip-toolchain.log
-      - uses: actions/cache@v4
+          python3 .github/scripts/cache_key.py --target polystrata
+      - name: Restore compiler cache
+        id: cache
+        uses: actions/cache/restore@v5
         with:
           path: .ccache-polystrata-hip
-          key: polystrata-hip7.2.4-bdc8e610-${{ matrix.arch }}-v1-${{ hashFiles('.github/workflows/server-compat.yml', 'kvmem/CMakeLists.txt', 'backends/versions.json', 'backends/patches/polystrata*.patch') }}
+          key: polystrata-hip7.2.4-bdc8e610-${{ matrix.arch }}-v1-${{ steps.cache_key.outputs.key }}
           restore-keys: |
             polystrata-hip7.2.4-bdc8e610-${{ matrix.arch }}-v1-
       - name: Configure without probing AMD hardware
@@ -541,6 +662,12 @@ jobs:
           df -h .
           cmake --build build-polystrata-hip --parallel 8 --target "${targets[@]}" 2>&1 | tee polystrata-hip-build.log
           # Do not execute HIP binaries without an AMD GPU.
+      - name: Save compiler cache on master
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache-polystrata-hip
+          key: polystrata-hip7.2.4-bdc8e610-${{ matrix.arch }}-v1-${{ steps.cache_key.outputs.key }}
       - name: Preserve HIP build diagnostics
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -551,6 +678,7 @@ jobs:
             polystrata-hip-*.log
             build-polystrata-hip/CMakeCache.txt
             build-polystrata-hip/CMakeFiles/CMakeConfigureLog.yaml
+
   radiance-host-contracts:
     needs: changes
     if: needs.changes.outputs.run_radiance == 'true'
@@ -601,12 +729,14 @@ jobs:
           python3 .github/scripts/inspect_ninja.py --build build-radiance-host --target all --expect-no-cuda --resolve-regeneration --output radiance-host-plan.json
           cmake --build build-radiance-host --parallel 8
           ctest --test-dir build-radiance-host --output-on-failure --no-tests=error
+
   ninfer-pinned-sources:
     needs: changes
-    if: needs.changes.outputs.run_ci == 'true'
+    if: needs.changes.outputs.run_ninfer == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
@@ -633,99 +763,156 @@ jobs:
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           python tests/test_ninfer_dflash_conditioning.py --build "$env:RUNNER_TEMP/ninfer-dflash-policy"
-  # Keep required status names; only verified documentation changes may skip builds.
+
+  # Keep required status name on master; enforce exact alignment with change domains.
   host-and-server-units-linux:
     if: ${{ always() }}
-    needs: [changes, console, host-linux, host-windows, cuda-build-linux, polystrata-cuda-build-linux, polystrata-hip-build-linux, radiance-host-contracts, ninfer-pinned-sources]
+    needs:
+      - changes
+      - console-python
+      - console-browser-windows
+      - polystrata-python
+      - host-linux
+      - host-windows
+      - cuda-build-linux
+      - polystrata-cuda-build-linux
+      - polystrata-hip-build-linux
+      - radiance-host-contracts
+      - ninfer-pinned-sources
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require all host and build checks
+      - name: Require all triggered domain checks
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          RUN_CUDA: ${{ needs.changes.outputs.run_cuda }}
-          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}
+          RUN_CONSOLE: ${{ needs.changes.outputs.run_console }}
+          RUN_HOST_CORE: ${{ needs.changes.outputs.run_host_core }}
+          RUN_LLAMACPP_CUDA: ${{ needs.changes.outputs.run_llamacpp_cuda }}
+          RUN_POLYSTRATA_PY: ${{ needs.changes.outputs.run_polystrata_py }}
+          RUN_POLYSTRATA_NATIVE: ${{ needs.changes.outputs.run_polystrata_native }}
           RUN_RADIANCE: ${{ needs.changes.outputs.run_radiance }}
-          CONSOLE_RESULT: ${{ needs.console.result }}
-          LINUX_RESULT: ${{ needs.host-linux.result }}
-          WINDOWS_RESULT: ${{ needs.host-windows.result }}
+          RUN_NINFER: ${{ needs.changes.outputs.run_ninfer }}
+          CONSOLE_PY_RESULT: ${{ needs.console-python.result }}
+          CONSOLE_WIN_BROWSER_RESULT: ${{ needs.console-browser-windows.result }}
+          POLYSTRATA_PY_RESULT: ${{ needs.polystrata-python.result }}
+          HOST_LINUX_RESULT: ${{ needs.host-linux.result }}
+          HOST_WINDOWS_RESULT: ${{ needs.host-windows.result }}
           CUDA_RESULT: ${{ needs.cuda-build-linux.result }}
           POLYSTRATA_CUDA_RESULT: ${{ needs.polystrata-cuda-build-linux.result }}
           POLYSTRATA_HIP_RESULT: ${{ needs.polystrata-hip-build-linux.result }}
           RADIANCE_RESULT: ${{ needs.radiance-host-contracts.result }}
           NINFER_RESULT: ${{ needs.ninfer-pinned-sources.result }}
         run: |
+          set -euo pipefail
+          check_job() {
+            local flag="$1" result="$2" name="$3"
+            if [ "$flag" = true ]; then
+              if [ "$result" != success ]; then
+                echo "Required job $name did not succeed (result=$result)" >&2
+                exit 1
+              fi
+            else
+              test "$flag" = false
+              if [ "$result" != skipped ]; then
+                echo "Untriggered job $name was not skipped (result=$result)" >&2
+                exit 1
+              fi
+            fi
+          }
           test "$CHANGES_RESULT" = success
           if [ "$RUN_CI" = false ]; then
             echo 'Documentation only: compilation and tests skipped.'
             exit 0
           fi
           test "$RUN_CI" = true
-          test "$CONSOLE_RESULT" = success
-          if [ "$RUN_NATIVE" = true ]; then
-            test "$LINUX_RESULT" = success
-            test "$WINDOWS_RESULT" = success
-          else
-            test "$RUN_NATIVE" = false
-            test "$LINUX_RESULT" = skipped
-            test "$WINDOWS_RESULT" = skipped
-          fi
-          if [ "$RUN_RADIANCE" = true ]; then
-            test "$RADIANCE_RESULT" = success
-          else
-            test "$RUN_RADIANCE" = false
-            test "$RADIANCE_RESULT" = skipped
-          fi
-          if [ "$RUN_CUDA" = true ]; then
-            test "$CUDA_RESULT" = success
-            test "$POLYSTRATA_CUDA_RESULT" = success
-            test "$POLYSTRATA_HIP_RESULT" = success
-          else
-            test "$RUN_CUDA" = false
-            test "$CUDA_RESULT" = skipped
-            test "$POLYSTRATA_CUDA_RESULT" = skipped
-            test "$POLYSTRATA_HIP_RESULT" = skipped
-          fi
-          test "$NINFER_RESULT" = success
+          check_job "$RUN_CONSOLE" "$CONSOLE_PY_RESULT" console-python
+          check_job "$RUN_CONSOLE" "$CONSOLE_WIN_BROWSER_RESULT" console-browser-windows
+          check_job "$RUN_POLYSTRATA_PY" "$POLYSTRATA_PY_RESULT" polystrata-python
+          check_job "$RUN_HOST_CORE" "$HOST_LINUX_RESULT" host-linux
+          check_job "$RUN_HOST_CORE" "$HOST_WINDOWS_RESULT" host-windows
+          check_job "$RUN_LLAMACPP_CUDA" "$CUDA_RESULT" cuda-build-linux
+          check_job "$RUN_POLYSTRATA_NATIVE" "$POLYSTRATA_CUDA_RESULT" polystrata-cuda-build-linux
+          check_job "$RUN_POLYSTRATA_NATIVE" "$POLYSTRATA_HIP_RESULT" polystrata-hip-build-linux
+          check_job "$RUN_RADIANCE" "$RADIANCE_RESULT" radiance-host-contracts
+          check_job "$RUN_NINFER" "$NINFER_RESULT" ninfer-pinned-sources
+
   ui-linux:
-    # Preserve both matrix check names required by master, even for documentation.
+    # Preserve both matrix check names required by master even when UI is untouched.
     needs: changes
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         mode: [lightweight, full]
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
     steps:
       - name: Require successful change detection
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
         run: test "$CHANGES_RESULT" = success
-      - uses: actions/checkout@v4
-        if: needs.changes.outputs.run_ci == 'true'
-      - uses: actions/setup-node@v4
-        if: needs.changes.outputs.run_ci == 'true'
+      - name: Checkout repository
+        if: needs.changes.outputs.run_ui_build == 'true' || (matrix.mode == 'lightweight' && needs.changes.outputs.run_console == 'true')
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        if: needs.changes.outputs.run_ui_build == 'true' || (matrix.mode == 'lightweight' && needs.changes.outputs.run_console == 'true')
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: python3 tests/test_webui_builder.py
-        if: needs.changes.outputs.run_ci == 'true'
+      - name: Set up Python for Linux browser tests
+        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install Python console dependencies for Linux browser tests
+        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
+        run: python -m pip install -r scripts/requirements-console.txt
+      - name: Compute UI npm cache key
+        if: needs.changes.outputs.run_ui_build == 'true'
+        id: ui_cache_key
+        run: python3 .github/scripts/cache_key.py --target ui-npm
+      - name: Restore npm cache
+        if: needs.changes.outputs.run_ui_build == 'true'
+        id: npm_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.npm
+          key: ui-npm-v1-${{ steps.ui_cache_key.outputs.key }}
+          restore-keys: |
+            ui-npm-v1-
+      - name: Test WebUI builder contracts
+        if: needs.changes.outputs.run_ui_build == 'true'
+        run: python3 tests/test_webui_builder.py
       - name: Prepare reliable Ubuntu package downloads
-        if: needs.changes.outputs.run_ci == 'true' && matrix.mode == 'lightweight'
+        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
         shell: bash
         run: *prepare-ubuntu-apt
+      - name: Restore Playwright Chromium cache
+        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
+        id: pw_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
       - name: Install console browser tests
-        if: needs.changes.outputs.run_ci == 'true' && matrix.mode == 'lightweight'
+        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
         working-directory: ui
         run: |
           npm ci
-          npx playwright install --with-deps chromium
-      - name: Test console and monitor in Chromium
-        if: needs.changes.outputs.run_ci == 'true' && matrix.mode == 'lightweight'
+          if [ "${{ steps.pw_cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - name: Test console and monitor in Chromium (Linux)
+        if: matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true')
         working-directory: ui
         run: npm test
       - name: Build UI
-        if: needs.changes.outputs.run_ci == 'true'
+        if: needs.changes.outputs.run_ui_build == 'true'
         env:
           UI_MODE: ${{ matrix.mode }}
         run: |
@@ -735,15 +922,21 @@ jobs:
             python3 scripts/build-webui.py
           fi
       - name: Test unified chat against all backend settings
-        if: needs.changes.outputs.run_ci == 'true' && matrix.mode == 'lightweight'
+        if: needs.changes.outputs.run_ui_build == 'true' && matrix.mode == 'lightweight'
         working-directory: ui
-        run: |
-          node test-chat-props.cjs
-          node test-chat-history.cjs
-          node test-chat-attachments.cjs
-          node test-chat-actions.cjs
-          node test-chat-background.cjs
-          node test-chat-metrics.cjs
-      - name: Documentation-only result
-        if: needs.changes.outputs.run_ci == 'false'
-        run: echo 'Documentation only; UI tests and builds skipped.'
+        run: npm run test:chat
+      - name: Save Playwright Chromium cache on master
+        if: github.ref == 'refs/heads/master' && matrix.mode == 'lightweight' && (needs.changes.outputs.run_console == 'true' || needs.changes.outputs.run_ui_build == 'true') && steps.pw_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-linux-v1-${{ hashFiles('ui/package-lock.json') }}
+      - name: Save npm cache on master
+        if: github.ref == 'refs/heads/master' && matrix.mode == 'lightweight' && needs.changes.outputs.run_ui_build == 'true' && steps.npm_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.npm
+          key: ui-npm-v1-${{ steps.ui_cache_key.outputs.key }}
+      - name: Fast-pass result when UI checks are not affected
+        if: needs.changes.outputs.run_ui_build == 'false' && (matrix.mode == 'full' || needs.changes.outputs.run_console == 'false')
+        run: echo 'No UI or console changes; skipped UI build/tests while preserving required status.'
