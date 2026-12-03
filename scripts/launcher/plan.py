@@ -79,8 +79,8 @@ def _effective_prefill(prefill, reserve, alignment):
 
 def token_settings(backend, values, block=32, supplied=None):
     """Resolve token invariants; all consumers use the resulting effective values."""
-    block = 128 if backend == 'radiance' else 64 if backend == 'ninfer' else block
-    if block not in ((128,) if backend == 'radiance' else (32, 64)):
+    block = 128 if backend in ('radiance', 'hipfire') else 64 if backend == 'ninfer' else block
+    if block not in ((128,) if backend in ('radiance', 'hipfire') else (32, 64)):
         raise ValueError('BlockTokens must be 32 or 64')
     explicit = values if supplied is None else supplied
     requested = {
@@ -120,9 +120,9 @@ def token_settings(backend, values, block=32, supplied=None):
         elif requested['Prefill'] <= 0:
             raise ValueError('Layerwise Prefill must be positive')
     else:
-        if backend in ('ninfer', 'polystrata', 'radiance'):
-            prefill = requested['Prefill'] or (1024 if backend == 'ninfer' else 0)
-            alignment = 128 if backend == 'ninfer' else 1
+        if backend in ('ninfer', 'polystrata', 'radiance', 'hipfire'):
+            prefill = requested['Prefill'] or (1024 if backend == 'ninfer' else 512 if backend == 'hipfire' else 0)
+            alignment = 128 if backend in ('ninfer', 'hipfire') else 1
             effective['Prefill'] = _effective_prefill(prefill, effective['Reserve'], alignment)
         if backend == 'radiance' and effective['Reserve'] <= effective['Prefill'] + block:
             raise ValueError('Radiance Reserve must exceed Prefill plus one 128-token block')
@@ -213,7 +213,8 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     params = data.get('parameters') if isinstance(data, dict) else None
     if isinstance(params, dict):
         for key in ('Worker', 'Model', 'DraftModel', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
-                    'Tokenizer', 'PolystrataSource', 'Python', 'VisionWorker', 'RadianceHome', 'RocmPath'):
+                    'Tokenizer', 'PolystrataSource', 'Python', 'VisionWorker', 'RadianceHome', 'RocmPath',
+                    'VisionSidecar', 'ApiKeyFile'):
             value = params.get(key)
             if isinstance(value, str) and value:
                 if platform == 'linux' and PureWindowsPath(value).drive:
@@ -225,6 +226,14 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     supplied = normalize(data, tuple(caps), path_root=root)['parameters']
     p = dict(LAUNCH_DEFAULTS, **supplied)
     backend = p['Backend']
+    if backend == 'hipfire':
+        if p.get('RecallStrategy') == 'layerwise':
+            for key in ('SinkTokens', 'RecentTokens'):
+                if key not in supplied:
+                    p[key] = 128
+        from .hipfire import build_hipfire_plan
+        return build_hipfire_plan(p, supplied, root, platform, reveal_secrets,
+                                  caps[backend], token_settings(backend, p, supplied=supplied))
     if backend == 'radiance':
         from .radiance import build_radiance_plan
         plan = build_radiance_plan(supplied, root, platform, reveal_secrets, caps[backend])

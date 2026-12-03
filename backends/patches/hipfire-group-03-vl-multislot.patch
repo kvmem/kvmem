@@ -1,0 +1,195 @@
+diff --git a/crates/hipfire-cli/src/serve/complete.rs b/crates/hipfire-cli/src/serve/complete.rs
+index 12ca78137..5d3d9c36b 100644
+--- a/crates/hipfire-cli/src/serve/complete.rs
++++ b/crates/hipfire-cli/src/serve/complete.rs
+@@ -1778,10 +1778,11 @@ pub(crate) fn project_request_contract(
+     if multi_slot {
+         validate_multi_slot_request_fields(body)?;
+     }
+-    // The singleton route renders an image at its message position (the
+-    // daemon expands each slot); the experimental multi-slot route has no
+-    // slot contract and keeps its text-only projection.
+-    let mark_images = !multi_slot && !request_images_base64(body.get("messages"))?.is_empty();
++    // Both routes render an image at its message position (the daemon
++    // expands each slot). The multi-slot route frames the whole conversation
++    // with the model's chat template; its no-template legacy path strips the
++    // slot and renders one image.
++    let mark_images = !request_images_base64(body.get("messages"))?.is_empty();
+     let mut messages =
+         normalize_openai_messages_marked(body.get("messages"), include_reasoning, mark_images);
+     let default_system = request_string(resolved, "prompt.system", None)?;
+@@ -2361,17 +2362,7 @@ pub(crate) fn complete_request_attempt(
+         if contract.min_tokens > 0 {
+             generate["min_tokens"] = contract.min_tokens.into();
+         }
+-        if runtime.multi_slot_enabled {
+-            // The slot engine reads one `image_base64` and renders a
+-            // single-turn VL prompt; more than one image cannot be honoured.
+-            match images_base64.as_slice() {
+-                [] => {}
+-                [image] => generate["image_base64"] = serde_json::Value::String(image.clone()),
+-                _ => bail_invalid!(
+-                    "experimental multi-slot supports at most one image_url per request"
+-                ),
+-            }
+-        } else if !images_base64.is_empty() {
++        if !images_base64.is_empty() {
+             generate["images_base64"] = serde_json::json!(images_base64);
+         }
+         for (key, config_key) in [
+@@ -2892,29 +2883,13 @@ pub(crate) fn complete_request_attempt(
+ /// `response_format` (json_schema) is forwarded — the daemon slot backend
+ /// validates grammar-compiler availability and refuses with a typed error
+ /// when the compiled artifact or lossless token-byte table is unavailable
+-/// (spec §7 G1/G2). Images and tools are each supported but not together —
+-/// the VL prompt path cannot render a tool contract. Rejects non-null stop,
+-/// logprobs, reasoning caps >= 2, and named thinking budgets other than
+-/// `"off"`. Callers with `serve.multi_slot` enabled must surface the error —
+-/// there is no ordinary-model fallback in that mode.
+-fn multi_slot_request_has_image(body: &serde_json::Value) -> bool {
+-    let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) else {
+-        return false;
+-    };
+-    for message in messages {
+-        let Some(parts) = message.get("content").and_then(serde_json::Value::as_array) else {
+-            continue;
+-        };
+-        if parts
+-            .iter()
+-            .any(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("image_url"))
+-        {
+-            return true;
+-        }
+-    }
+-    false
+-}
+-
++/// (spec §7 G1/G2). Images and tools are each supported in multi-slot; the
++/// combination requires the model's chat template, a gate the daemon owns
++/// (it can see the template) — the gateway forwards and the daemon returns
++/// the typed refusal otherwise. Rejects non-null stop, logprobs, reasoning
++/// caps >= 2, and named thinking budgets other than `"off"`. Callers with
++/// `serve.multi_slot` enabled must surface the error — there is no
++/// ordinary-model fallback in that mode.
+ /// [`multi_slot_request_supported`] as a typed client error (HTTP 400).
+ fn require_multi_slot_support(request: &serde_json::Value) -> Result<()> {
+     multi_slot_request_supported(request).map_err(|reason| {
+@@ -2922,29 +2897,21 @@ fn require_multi_slot_support(request: &serde_json::Value) -> Result<()> {
+     })
+ }
+ 
++/// validates grammar-compiler availability and refuses with a typed error
++/// when the compiled artifact or lossless token-byte table is unavailable
++/// (spec §7 G1/G2). Images and tools are each supported in multi-slot; the
++/// combination requires the model's chat template, a gate the daemon owns
++/// (it can see the template) — the gateway forwards and the daemon returns
++/// the typed refusal otherwise. Rejects non-null stop, logprobs, reasoning
++/// caps >= 2, and named thinking budgets other than `"off"`. Callers with
++/// `serve.multi_slot` enabled must surface the error — there is no
++/// ordinary-model fallback in that mode.
+ pub(crate) fn multi_slot_request_supported(body: &serde_json::Value) -> Result<(), String> {
+-    let has_image = multi_slot_request_has_image(body)
+-        || body.get("image").is_some_and(|value| !value.is_null())
+-        || body
+-            .get("image_base64")
+-            .is_some_and(|value| !value.is_null());
+-    let has_tools = body
+-        .get("tools")
+-        .and_then(serde_json::Value::as_array)
+-        .is_some_and(|tools| !tools.is_empty())
+-        || body
+-            .get("messages")
+-            .and_then(serde_json::Value::as_array)
+-            .is_some_and(|messages| {
+-                messages.iter().any(|message| {
+-                    message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+-                })
+-            });
+-    if has_image && has_tools {
+-        return Err(
+-            "images and tools together are not supported in experimental multi-slot".to_owned(),
+-        );
+-    }
++    // Images and tools together are accepted when the model has a chat
++    // template: the daemon frames the whole conversation and the tool
++    // contract in one Jinja render. The daemon owns that check (it can see
++    // the template) and rejects the combination with a typed validation
++    // error otherwise, so the gateway does not pre-empt it here.
+     // `stop` is unsupported, but an EMPTY stop (`[]` or `""`) is neutral —
+     // refusing it 400s a request that asks for nothing. Only a non-empty
+     // stop is refused (matches the daemon's `stop_nonempty` rule in
+@@ -8657,15 +8624,13 @@ mod tests {
+                 ]
+             }]
+         })));
+-        // Images + tools together are still refused — the VL prompt path
+-        // cannot render a tool contract.
+-        err_contains(
+-            serde_json::json!({
+-                "image_base64": "aa",
+-                "tools": [{"type": "function", "function": {"name": "x"}}]
+-            }),
+-            "images and tools",
+-        );
++        // Images + tools together are accepted here: the daemon frames the
++        // whole conversation and the tool contract in one Jinja render and
++        // owns the no-template refusal (it can see the template).
++        assert!(ok(serde_json::json!({
++            "image_base64": "aa",
++            "tools": [{"type": "function", "function": {"name": "x"}}]
++        })));
+         err_contains(serde_json::json!({ "stop": ["\n\n"] }), "stop");
+         err_contains(serde_json::json!({ "stop": "END" }), "stop");
+         err_contains(serde_json::json!({ "logprobs": true }), "logprobs");
+diff --git a/crates/hipfire-generate/src/vision.rs b/crates/hipfire-generate/src/vision.rs
+index 239d49150..69393a286 100644
+--- a/crates/hipfire-generate/src/vision.rs
++++ b/crates/hipfire-generate/src/vision.rs
+@@ -565,12 +565,12 @@ pub(crate) fn dots_spec_cancel(
+ /// around a SINGLE `<|image_pad|>`. [`expand_image_pads`] widens the pad to
+ /// the image's visual-token count once its grid is known, so the chat template
+ /// (and the assistant-turn cache) never sees a thousand pad tokens.
+-pub(crate) const VL_IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
++pub const VL_IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+ 
+ /// Geometry of one image after smart-resize: the pre-merge patch grid and the
+ /// number of visual tokens it expands to.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub(crate) struct VlGrid {
++pub struct VlGrid {
+     pub grid_h: usize,
+     pub grid_w: usize,
+     pub n_visual: usize,
+@@ -579,7 +579,7 @@ pub(crate) struct VlGrid {
+ /// Widen each single `<|image_pad|>` of `tokens` to that image's visual-token
+ /// count (`visual_counts`, in image order). The prompt must carry exactly one
+ /// pad per image.
+-pub(crate) fn expand_image_pads(
++pub fn expand_image_pads(
+     tokens: &[u32],
+     image_pad_id: u32,
+     visual_counts: &[usize],
+@@ -679,7 +679,7 @@ pub(crate) fn vl_plan_reuse(
+ ///
+ /// `tokens` carry every image expanded to its visual-token run; `grids` are
+ /// the images in order.
+-pub(crate) fn vl_mrope_positions(
++pub fn vl_mrope_positions(
+     tokens: &[u32],
+     image_pad_id: u32,
+     grids: &[VlGrid],
+diff --git a/crates/hipfire-loader/src/lib.rs b/crates/hipfire-loader/src/lib.rs
+index b16a0b35f..85893b29d 100644
+--- a/crates/hipfire-loader/src/lib.rs
++++ b/crates/hipfire-loader/src/lib.rs
+@@ -3120,6 +3120,10 @@ fn finish_qwen35_load(
+     }
+     let mtp_present = mtp.is_some();
+     let mtp = mtp.map(|(mut head, _source)| {
++        // The standalone `.mtp` metadata has no vision geometry; adopt the
++        // trunk's M-RoPE sections so VL sessions draft at the same phases the
++        // trunk wrote. Text-only trunks keep the 1D path.
++        head.adopt_trunk_mrope(&config);
+         // Exact gfx1100: draft over a fixed token subset sliced from the trunk
+         // lm_head (`HIPFIRE_GFX1100_DRAFT_VOCAB=0` keeps the full-vocab draft).
+         hipfire_arch_qwen35::draft_vocab::attach_trunk_draft_vocab(

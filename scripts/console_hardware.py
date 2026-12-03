@@ -254,10 +254,119 @@ class WindowsGpuSampler:
         if self.thread: self.thread.join(timeout=6)
 
 
+def linux_gpu_inventory():
+    """Runtime agent table even when ROCM_PATH was not exported (source checkout)."""
+    rows = amd_gpu_inventory()
+    if rows:
+        return rows
+    executable = next((str(p) for p in sorted(Path('/opt').glob('rocm*/bin/rocminfo'))), None)
+    if executable is None:
+        return []
+    try:
+        result = subprocess.run([executable], capture_output=True, text=True, timeout=5)
+        return parse_rocr_agents(result.stdout) if result.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+class LinuxGpuSampler:
+    """amd sysfs readings joined to the runtime inventory by VRAM size.
+
+    The worker's device UUID comes from the same ROCr agent table rocminfo
+    reports, so an inventory row with a matching VRAM size carries the UUID
+    the monitor binds to the service.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.value = {}
+        self.thread = None
+        self.inventory = []
+        self.inventory_at = 0.0
+
+    @staticmethod
+    def _read_int(path):
+        try:
+            return int(Path(path).read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def cards():
+        rows = []
+        for card in sorted(Path('/sys/class/drm').glob('card[0-9]*')):
+            device = card / 'device'
+            try:
+                if (device / 'vendor').read_text().strip() != '0x1002':
+                    continue
+            except OSError:
+                continue
+            total = LinuxGpuSampler._read_int(device / 'mem_info_vram_total')
+            if total:
+                rows.append((card.name, device, total))
+        return rows
+
+    def _identity(self, total):
+        now = time.monotonic()
+        if not self.inventory or now - self.inventory_at > 30:
+            self.inventory, self.inventory_at = linux_gpu_inventory(), now
+        want = str(total // 2**20)
+        return next((row for row in self.inventory if row.get('memory_mib') == want), None)
+
+    def sample(self):
+        gpus = []
+        for name, device, total in self.cards():
+            row = dict(uuid=None, name=None, vendor='amd',
+                       used_bytes=self._read_int(device / 'mem_info_vram_used'), total_bytes=total,
+                       utilization_percent=self._read_int(device / 'gpu_busy_percent'))
+            hwmon = next(iter((device / 'hwmon').glob('hwmon*')), None) if (device / 'hwmon').is_dir() else None
+            if hwmon:
+                raw = self._read_int(hwmon / 'temp1_input')
+                row['temperature_c'] = raw / 1000 if raw is not None else None
+                raw = self._read_int(hwmon / 'power1_average')
+                if raw is None: raw = self._read_int(hwmon / 'power1_input')
+                row['power_w'] = raw / 1_000_000 if raw is not None else None
+            identity = self._identity(total)
+            if identity:
+                row['uuid'], row['name'] = identity.get('uuid'), identity.get('name')
+            row['name'] = row['name'] or f'AMD GPU ({name})'
+            missing = [k for k in ('used_bytes', 'utilization_percent', 'temperature_c', 'power_w') if row.get(k) is None]
+            if missing: row['unavailable_metrics'] = missing
+            gpus.append(row)
+        with self.lock:
+            self.value = {'gpus': gpus, 'gpu_sampled_at_ms': time.time() * 1000}
+
+    def snapshot(self):
+        with self.lock:
+            value = copy.deepcopy(self.value)
+        return {'gpus': value.get('gpus', []), 'gpu_status': 'ready',
+                'gpu_sampled_at_ms': value.get('gpu_sampled_at_ms')}
+
+    def start(self):
+        if self.thread is None:
+            self.thread = Thread(target=self._loop, name='console-gpu-linux', daemon=True)
+            self.thread.start()
+        return self
+
+    def _loop(self):
+        while not self.stop_event.is_set():
+            try:
+                self.sample()
+            except (OSError, ValueError, StopIteration):
+                pass
+            self.stop_event.wait(1.0)
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread: self.thread.join(timeout=2)
+
+
 class SystemHardwareSampler(SystemDiskSampler):
     def __init__(self, gpu_sampler=None):
         super().__init__()
-        self.gpu_sampler = gpu_sampler if gpu_sampler is not None else (WindowsGpuSampler() if os.name == 'nt' else None)
+        self.gpu_sampler = gpu_sampler if gpu_sampler is not None else (
+            WindowsGpuSampler() if os.name == 'nt' else
+            LinuxGpuSampler() if Path('/sys/class/drm').is_dir() else None)
 
     def sample(self):
         value = self._sample_disk()

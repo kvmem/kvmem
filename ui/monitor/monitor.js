@@ -183,6 +183,10 @@
     };
   }
   let throughputLog = null;
+  function ninferLiveSpeed(row, active, sample) {
+    return active && row?.status === 'generating' && sample?.decode && sample.at >= row.started_at_ms
+      ? sample.decode.rate : null;
+  }
   function requestLiveSpeed(snapshot, row, active) {
     if (!active || row?.status !== 'generating' || !number(row.decode_tps_live) ||
         !number(row.decode_tps_sampled_at_ms) || !number(row.decode_tps_window_ms)) return null;
@@ -547,7 +551,7 @@
       ? list.reduce((n, x) => n + x[field], 0)
       : null;
   function cacheData() {
-    if (state.backend === "polystrata" || state.backend === "radiance" ||
+    if (state.backend === "polystrata" || state.backend === "radiance" || state.backend === "hipfire" ||
         (state.backend === "llamacpp" && Object.hasOwn(state.kvmem || {}, "physical_payload_bytes"))) return state.kvmem || {};
     if (state.backend === "ninfer")
       return stats?.kvmem || props.kvmem?.usage || {};
@@ -707,6 +711,17 @@
     if (state.backend === 'llamacpp') slots.forEach((slot,index) => {
       if (slot.kvmem?.conversations) groups.push({id:'lane-'+index,label:t('执行槽 {0} · 会话',fmt(slot.id ?? index)),value:slot.kvmem.conversations});
     });
+    if (state.backend === 'hipfire') {
+      if (stats) groups.push({id:'scheduler',label:'hipfire · 服务',value:{
+        requests_served:stats.requests_served,queue_depth:stats.queue_depth,
+        recent_tok_s:stats.recent_tok_s,swap:stats.swap,
+        draft_positions:stats.draft_positions,spec_cycles:stats.spec_cycles,
+        spec_committed_tokens:stats.spec_committed_tokens}});
+      if (stats?.speculative) groups.push({id:'speculation',label:'hipfire · MTP 推测',value:stats.speculative});
+      if (stats?.timings) groups.push({id:'timings',label:'hipfire · 时延与吞吐分布',value:stats.timings});
+      const kvmem = stats?.kvmem || state.kvmem;
+      if (kvmem) groups.push({id:'kvmem',label:'hipfire · KVMem',value:kvmem});
+    }
     const keep = new Set();
     for (const group of groups) {
       const id = state.backend + '/' + group.id;
@@ -1055,14 +1070,18 @@
     const model = props.model_name || props.model_alias || t("本地模型");
     text(
       "model",
-      `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp"}[state.backend] || state.backend}`,
+      `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp", hipfire: "hipfire"}[state.backend] || state.backend}`,
     );
     const activeStates = new Set(state.active.map(displayState));
-    const serviceStatus = !state.active.length ? "idle" :
+    // The engine's queue depth is the only signal for traffic this console did
+    // not originate (external harnesses talk to the worker directly).
+    const externalDepth = state.backend === "hipfire" && !state.active.length && number(stats?.queue_depth) ? stats.queue_depth : 0;
+    const serviceStatus = !state.active.length ? (externalDepth > 0 ? "generating" : "idle") :
       ["generating", "media", "reading", "processing", "queued"].find((s) => activeStates.has(s)) || "processing";
     const serviceBadge = $("[data-service-state]");
     serviceBadge.dataset.kind = serviceStatus;
-    serviceBadge.textContent = statuses[serviceStatus] + (state.active.length > 1 ? t(" · {0} 个请求", state.active.length) : "");
+    serviceBadge.textContent = statuses[serviceStatus] + (state.active.length > 1 ? t(" · {0} 个请求", state.active.length)
+      : externalDepth > 0 ? t(" · 服务端 {0} 个请求", externalDepth) : "");
     const mediaRequests = state.active.filter(processingMedia);
     $("[data-media-hint]").hidden = !mediaRequests.length;
     text("media-hint", t("正在处理含图片的输入，请稍候。") +
@@ -1072,7 +1091,8 @@
     const requestScope = !r ? t("暂无请求") : liveRequest ? t("当前请求") : followLatest ? t("上次请求") : t("历史请求");
     text("request-scope", r ? `${requestScope} #${r.id} · ${requestStatus(r)}` : requestScope);
     $$("[data-request-scope]").forEach((e) => e.textContent = requestScope);
-    const outputBar = $('[data-bar="output"]');
+    const outputBudget = number(r?.limit) && r.limit > 0 ? fmt(r.limit) : t("未设上限");
+const outputBar = $('[data-bar="output"]');
     const meter = $('[role="meter"]');
     if (prefill.live && prefill.progress) {
       text("output", prefillHeaderProgress(prefill.progress));
@@ -1084,7 +1104,11 @@
       text(
         "output",
         r
-          ? t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), number(r.limit) && r.limit > 0 ? fmt(r.limit) : t("未设上限"))
+          ? number(r.generated_tokens)
+            ? t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), outputBudget)
+            : liveRequest && state.backend === "hipfire"
+              ? t("已接收 {0} 段 · {1} 字符 · 输出预算 {2}", fmt(r.stream_deltas), fmt(r.stream_chars), outputBudget)
+              : t("已生成 {0} tokens · 输出预算 {1}", fmt(r.generated_tokens), outputBudget)
           : t("等待请求"),
       );
       bar("output", ratio(r?.generated_tokens, r?.limit));
@@ -1097,11 +1121,11 @@
         );
       else meter.removeAttribute("aria-valuenow");
     }
+    const samples = throughputLog?.samples || [];
+    const nativeThroughput = freshNinferThroughput(state, samples.at(-1));
     const engineThroughput = $("[data-engine-throughput]");
     if (engineThroughput) {
       engineThroughput.hidden = state.backend !== "ninfer";
-      const samples = throughputLog?.samples || [];
-      const nativeThroughput = freshNinferThroughput(state, samples.at(-1));
       const end = Math.max(state.sampled_at_ms, nativeThroughput?.at ?? 0);
       text("engine-throughput-window", nativeThroughput
         ? t("最近 {0} 秒", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 1))
@@ -1126,25 +1150,44 @@
       }
     }
     const requestSpeed = requestLiveSpeed(state, r, liveRequest);
-    const realtimeSpeed = ["ninfer","llamacpp","radiance"].includes(state.backend) ? requestSpeed
+    const engineDecode = state.backend === "ninfer" ? ninferLiveSpeed(r, liveRequest, nativeThroughput) : null;
+    // External clients (any harness that does not go through this console) leave
+    // no per-request record here; fall back to the engine's own completed-request
+    // distributions so the cards still show live server truth.
+    const engineRow = r ? null : state.backend === "hipfire" ? {
+      decode_tps_mean: number(stats?.timings?.decode_tok_s?.mean) ? stats.timings.decode_tok_s.mean
+        : number(stats?.recent_tok_s) ? stats.recent_tok_s : null,
+      prefill_tps: number(stats?.timings?.prefill_tok_s?.mean) ? stats.timings.prefill_tok_s.mean : null,
+      ttft_ms: number(stats?.timings?.ttft_ms?.mean) ? stats.timings.ttft_ms.mean : null,
+    } : null;
+    const speedRow = r || engineRow;
+    const realtimeSpeed = state.backend === "ninfer"
+      ? requestSpeed ?? engineDecode
+      : ["llamacpp","radiance","hipfire"].includes(state.backend) ? requestLiveSpeed(state, r, liveRequest)
       : liveRequest && state.backend === "polystrata" ? r?.decode_tps : null;
     text("decode", fmt(realtimeSpeed, 1));
-    const requestWindow = r?.decode_tps_window_ms;
-    const hasRequestWindow = state.backend === "ninfer" ? requestSpeed !== null
-      : ["llamacpp","radiance"].includes(state.backend) && number(requestWindow);
-    text("decode-label", hasRequestWindow
-      ? t("实时 · {0}s", fmt(requestWindow / 1000, state.backend === "ninfer" ? 0 : 1)) : t("实时速度"));
+    text("decode-label", state.backend === "ninfer" && requestSpeed !== null
+      ? t("实时 · {0}s", fmt(r.decode_tps_window_ms / 1000, 0))
+      : engineDecode !== null
+      ? t("实时 · {0}s", fmt(nativeThroughput.seconds, nativeThroughput.seconds < 1 ? 2 : 0))
+      : ["llamacpp","radiance","hipfire"].includes(state.backend) && number(r?.decode_tps_window_ms)
+        ? state.backend === "hipfire" ? t("实时 · Δ/s") : t("实时 · {0}s", fmt(r.decode_tps_window_ms / 1000, 1)) : t("实时速度"));
+    $("[data-live-speed]").title = state.backend === "ninfer" && requestSpeed === null
+      ? t("引擎区间吞吐，包含同期所有请求；本轮平均仅统计所选请求。")
+      : state.backend === "hipfire" && requestSpeed !== null
+        ? t("与 hipfire 原生 UI 同口径：SSE delta 事件/秒；事后均值才是 token/s。") : "";
     $("[data-live-speed]").hidden = !liveRequest || (state.backend === "ninfer" && requestSpeed === null);
-    text("decode-mean", fmt(meanSpeed(r), 1));
-    text("prefill", fmt(prefill.rate, 0));
-    text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefill.tokens), fmt(r?.cached_tokens)));
-    text("prefill-times", prefillTimes(prefill, r));
+    text("decode-mean", fmt(meanSpeed(speedRow), 1));
+    const prefillSpeed = prefillMetrics(state, speedRow, liveRequest);
+    text("prefill", fmt(prefillSpeed.rate, 0));
+    text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefillSpeed.tokens), fmt(r?.cached_tokens)));
+    text("prefill-times", prefillTimes(prefillSpeed, speedRow));
     const prefillProgressBox = $("[data-prefill-progress]");
     if (prefillProgressBox) {
-      const showProgress = Boolean(prefill.live && prefill.progress);
+      const showProgress = Boolean(prefillSpeed.live && prefillSpeed.progress);
       prefillProgressBox.hidden = !showProgress;
-      text("prefill-progress", showProgress ? prefillCardProgress(prefill.progress) : "");
-      bar("prefill", showProgress ? prefill.progress.percent : 0);
+      text("prefill-progress", showProgress ? prefillCardProgress(prefillSpeed.progress) : "");
+      bar("prefill", showProgress ? prefillSpeed.progress.percent : 0);
     }
     const queued = state.queued_count ?? (state.backend === "ninfer" ? stats?.queue?.depth
       : ["llamacpp", "radiance"].includes(state.backend) && !state.dropped_records ? state.active.filter(x => x.status === "queued").length : null);
@@ -1175,7 +1218,8 @@
     const used =
       number(r?.prompt_tokens) && number(r?.generated_tokens)
         ? r.prompt_tokens + r.generated_tokens
-        : null;
+        : number(stats?.kvmem?.tokens) ? stats.kvmem.tokens
+        : number(state.kvmem?.tokens) ? state.kvmem.tokens : null;
     const percent = ratio(used, context);
     text("context-percent", number(percent) ? `${fmt(percent, percent > 0 && percent < 1 ? 1 : 0)}%` : "—");
     text("context", `${fmt(used)} / ${fmt(context)}`);
@@ -1343,11 +1387,11 @@
       }), load("../slots", value => {
         if (Array.isArray(value)) slots = value;
       }, error => {
-        if (error.status === 404 && snapshot.backend === "radiance") return [];
+        if (error.status === 404 && ["radiance","hipfire"].includes(snapshot.backend)) return [];
         throw error;
       }));
     }
-    if (["ninfer", "radiance"].includes(snapshot.backend)) {
+    if (["ninfer", "radiance", "hipfire"].includes(snapshot.backend)) {
       pending.push(load("../stats", value => { stats = value; }));
     }
     if (snapshot.backend === "ninfer") {
