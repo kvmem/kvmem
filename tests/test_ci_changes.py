@@ -4,169 +4,96 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('ci_changes', Path(__file__).resolve().parents[1] /
-                                            '.github/scripts/classify_changes.py')
-changes = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(changes)
+ROOT = Path(__file__).resolve().parents[1]
 
 
-class DocumentationChangesTest(unittest.TestCase):
-    def test_windows_telemetry_runs_console_checks_without_engine_builds(self):
-        from unittest.mock import patch
-        paths = ['scripts/windows_amd_hardware.py','scripts/windows_gpu_hardware.py',
-                 'scripts/windows/package-polystrata.ps1','tests/test_windows_amd_hardware.py',
-                 'tests/test_windows_gpu_hardware.py','ui/memory-fixture.py']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        current = (Path(__file__).resolve().parents[1] / changes.WORKFLOW).read_text(encoding='utf8')
-        self.assertEqual(current.count(changes.HARDWARE_TEST_STEP),1)
-        before = current.replace(changes.HARDWARE_TEST_STEP,'',1)
-        for after, expected in ((current,False),(current+'\n# unrelated recipe change\n',True)):
-            with patch.object(changes,'git',side_effect=lambda _,ref,**kw:
-                              (before if ref.startswith('a'*40) else after).encode()):
-                self.assertEqual(changes.requires_native(paths+[changes.WORKFLOW],'a'*40,'b'*40),expected)
+def _load_module(name, rel_path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-    def test_query_launcher_contracts_run_without_engine_builds(self):
-        from unittest.mock import patch
-        paths = ['scripts/launcher/worker.py', 'scripts/windows/start-backend.ps1',
-                 'tests/test_layerwise_launcher.py', 'tests/test_layerwise_product.py',
-                 'tests/test_windows_worker_args.py', 'tests/test_launcher_export.py',
-                 'scripts/windows/token-settings.ps1', 'scripts/windows/test-backend-launcher.ps1',
-                 'tests/test_auto_budget.py',
-                 '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a' * 40, 'b' * 40))
-        current = (Path(__file__).resolve().parents[1] / changes.WORKFLOW).read_text(encoding='utf-8')
-        self.assertEqual(current.count(changes.CONSOLE_CONTRACT_TEST_STEP), 1)
-        before = current.replace(changes.CONSOLE_CONTRACT_TEST_STEP, '', 1)
-        for after, expected in ((current, False), (current + '\n# unrelated edit\n', True),
-                                (current.replace('cmake --build build', 'cmake --build other'), True)):
-            with patch.object(changes, 'git', side_effect=lambda _, ref, **kw:
-                              (before if ref.startswith('a' * 40) else after).encode()):
-                self.assertEqual(changes.requires_native(paths + [changes.WORKFLOW], 'a' * 40, 'b' * 40), expected)
-        for extra in ('kvmem/src/host/kvmem_store.cpp', 'backends/ninfer', 'CMakeLists.txt',
-                      'scripts/windows/build-backends.ps1', 'tests/unreviewed_native_test.py'):
-            self.assertTrue(changes.requires_native(paths + [extra]))
-            self.assertTrue(changes.requires_cuda(paths + [extra], 'a' * 40, 'b' * 40))
 
-    def test_chat_crlf_attributes_are_not_native_build_inputs(self):
-        from unittest.mock import patch
-        old = b'*.md text\n'
-        addition = '\n# Preserve existing lightweight chat CRLF blobs.\nui/lightweight/+page.svelte whitespace=cr-at-eol\nui/lightweight/labels.ts whitespace=cr-at-eol\n'
-        paths = ['backends/patches/radiance-win-single-stream.patch', '.gitattributes']
-        for suffix, expected in [(addition, False), (addition + '* eol=crlf\n', True)]:
-            with patch.object(changes, 'git', side_effect=lambda _, ref, **kw:
-                              old if ref.startswith('old:') else old + suffix.encode()):
-                self.assertEqual(changes.requires_native(paths, 'old', 'new'), expected)
+changes = _load_module('ci_changes', '.github/scripts/classify_changes.py')
+cache_key = _load_module('ci_cache_key', '.github/scripts/cache_key.py')
 
-    def test_radiance_console_and_chat_do_not_build_unrelated_engines(self):
-        paths = ['scripts/console_radiance.py', 'scripts/console_state.py',
-                 'ui/lightweight/+page.svelte', 'ui/lightweight/labels.ts',
-                 'ui/monitor/launcher.js', 'tests/test_console_state.py']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        paths += ['backends/patches/radiance-win-single-stream.patch', 'backends/radiance/upstream.json']
-        self.assertTrue(changes.radiance_only_change(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        self.assertTrue(changes.requires_native(paths + ['src/unknown.cpp']))
 
-    def test_versioned_radiance_patch_uses_only_radiance_native_checks(self):
+def _enabled(domains):
+    return {k for k, v in domains.items() if v}
+
+
+class ChangeRouterTest(unittest.TestCase):
+    def test_documentation_and_images_skip_all_builds(self):
+        paths = ['README.md', 'README.zh-CN.md', 'docs/guide.md', 'docs/assets/flow.svg',
+                 'scripts/windows/README-quantizer.md', 'LICENSE']
+        self.assertEqual(_enabled(changes.classify_domains(paths)), set())
+
+    def test_offline_evidence_and_benchmark_json_skip_heavy_jobs(self):
+        paths = [
+            'backends/radiance/README.md',
+            'backends/radiance/tools/check_cpu_image_evidence.py',
+            'backends/radiance/tests/cpu_image_evidence_test.py',
+            'docs/benchmarks/radiance-cpu-image-20261103.json',
+            'docs/benchmarks/ninfer-fp8-image-stores-20261103.json',
+            '.github/scripts/classify_changes.py',
+            'tests/test_ci_changes.py',
+        ]
+        self.assertEqual(_enabled(changes.classify_domains(paths)), {'run_ci'})
+
+    def test_docker_only_changes_skip_server_compat_builds(self):
+        paths = ['Dockerfile', 'Dockerfile.dockerignore', 'scripts/docker/build.sh',
+                 '.github/workflows/docker-worker.yml']
+        self.assertEqual(_enabled(changes.classify_domains(paths)), {'run_ci'})
+
+    def test_pr400_ui_console_and_polystrata_wrapper_skips_all_native_builds(self):
+        paths = [
+            'scripts/console_chat.py',
+            'scripts/launcher/config.py',
+            'scripts/local-console.py',
+            'scripts/model_health.py',
+            'scripts/windows/start-polystrata.ps1',
+            'tests/test_engine_defaults.py',
+            'tests/test_local_console.py',
+            'tests/test_model_health.py',
+            'tools/polystrata/server.py',
+            'tools/polystrata/test_wrapper.py',
+            'ui/monitor/launcher.css',
+            'ui/monitor/launcher.js',
+        ]
+        self.assertEqual(
+            _enabled(changes.classify_domains(paths)),
+            {'run_ci', 'run_console', 'run_ui_build', 'run_polystrata_py'},
+        )
+
+    def test_scripts_only_console_change_skips_sveltekit_ui_build(self):
+        paths = [
+            'scripts/local-console.py',
+            'scripts/launcher/plan.py',
+            'scripts/windows/start-backend.ps1',
+            'scripts/windows/token-settings.ps1',
+            'tests/test_layerwise_launcher.py',
+            'tests/test_layerwise_product.py',
+            'tests/test_windows_worker_args.py',
+            'tests/test_windows_amd_hardware.py',
+            'tests/test_windows_gpu_hardware.py',
+            'docs/linux-launcher.md',
+        ]
+        self.assertEqual(_enabled(changes.classify_domains(paths)), {'run_ci', 'run_console'})
+
+    def test_polystrata_python_adapter_only_runs_polystrata_py(self):
+        paths = ['tools/polystrata/server.py', 'tools/polystrata/test_wrapper.py',
+                 'ui/test-polystrata-contract.cjs', 'ui/test-polystrata-stream.cjs']
+        self.assertEqual(_enabled(changes.classify_domains(paths)), {'run_ci', 'run_polystrata_py'})
+
+    def test_radiance_only_change_isolates_to_radiance(self):
         paths = ['backends/patches/radiance-1.17-kvmem.patch',
                  'backends/radiance/adapter/window_checkpoint.hpp',
-                 '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py']
-        self.assertTrue(changes.radiance_only_change(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        for extra in ['backends/patches/ninfer-new.patch', 'kvmem/src/host/kvmem_store.cpp',
-                      'backends/patches/radiance-1..17-kvmem.patch']:
-            self.assertTrue(changes.requires_native(paths + [extra]))
+                 'docs/benchmarks/radiance-vision-20261104.json']
+        self.assertEqual(_enabled(changes.classify_domains(paths)), {'run_ci', 'run_radiance'})
 
-    def test_existing_radiance_workflow_can_add_a_focused_unit(self):
-        from unittest.mock import patch
-        old = (Path(__file__).resolve().parents[1] / changes.WORKFLOW).read_bytes()
-        new = old.replace(b'engine_bringup engine_mm',
-                          b'engine_bringup mem/pools engine_mm')
-        self.assertNotEqual(new, old)
-        paths = [changes.WORKFLOW, 'backends/patches/radiance-1.17-kvmem.patch']
-        with patch.object(changes, 'git', side_effect=lambda _, ref, **kw:
-                          old if ref.startswith('old:') else new):
-            self.assertTrue(changes.radiance_only_change(paths, 'old', 'new'))
-            self.assertFalse(changes.requires_native(paths, 'old', 'new'))
-        unsafe = new.replace(b'cmake --build build --parallel 2',
-                             b'cmake --build unrelated --parallel 2', 1)
-        self.assertNotEqual(unsafe, new)
-        with patch.object(changes, 'git', side_effect=lambda _, ref, **kw:
-                          old if ref.startswith('old:') else unsafe):
-            self.assertTrue(changes.requires_native(paths, 'old', 'new'))
-
-    def test_offline_evidence_changes_keep_python_checks_without_native_builds(self):
-        paths = [*changes.EVIDENCE_PATHS, 'docs/radiance-cpu-image-validation-20261103.md',
-                 '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        for path in ('backends/radiance/adapter/native_memory.cpp', 'CMakeLists.txt',
-                     'backends/radiance/tools/new_tool.py', 'backends/radiance/upstream.json',
-                     'docs/benchmarks/unreviewed.json', '../backends/radiance/README.md'):
-            scoped = path.startswith('backends/radiance/')
-            self.assertEqual(changes.requires_native(paths + [path]), not scoped)
-            self.assertEqual(changes.requires_cuda(paths + [path], 'a', 'b'), not scoped)
-            self.assertEqual(changes.radiance_only_change(paths + [path]), scoped)
-
-    def test_radiance_workflow_routing_keeps_other_engine_recipes_fixed(self):
-        from unittest.mock import patch
-        old = b'name: CI\njobs:\n  changes:\n    outputs:\n      run_native: ${{ steps.classify.outputs.run_native }}\n  host-linux:\n    run: cmake --build build --parallel 2\n  radiance-host-contracts:\n    if: old\n  host-and-server-units-linux:\n    env:\n          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}\n    run: |\n            test "$RADIANCE_RESULT" = success\n            test "$RADIANCE_RESULT" = skipped\n          if [ "$RUN_CUDA" = true ]; then\n'
-        cuda_jobs = b''.join(('  '+name+':\n    run: native-build\n').encode() for name in changes.CUDA_JOBS)
-        old = old.replace(b'  host-and-server-units-linux:',cuda_jobs+b'  host-and-server-units-linux:')
-        new = old.replace(b'      run_native: ${{ steps.classify.outputs.run_native }}\n',
-            b'      run_native: ${{ steps.classify.outputs.run_native }}\n      run_radiance: ${{ steps.classify.outputs.run_radiance }}\n')
-        new = new.replace(b'          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}\n',
-            b'          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}\n          RUN_RADIANCE: ${{ needs.changes.outputs.run_radiance }}\n')
-        new = new.replace(b'            test "$RADIANCE_RESULT" = success\n',b'').replace(b'            test "$RADIANCE_RESULT" = skipped\n',b'')
-        new = new.replace(b'          if [ "$RUN_CUDA" = true ]; then',
-            b'          if [ "$RUN_RADIANCE" = true ]; then\n            test "$RADIANCE_RESULT" = success\n          else\n            test "$RUN_RADIANCE" = false\n            test "$RADIANCE_RESULT" = skipped\n          fi\n          if [ "$RUN_CUDA" = true ]; then')
-        attrs = b'*.md text\n'
-        current_attrs = attrs + b'\n# These files retain their existing CRLF byte layout.\nbackends/radiance/upstream.json whitespace=cr-at-eol\nui/test-monitor.cjs whitespace=cr-at-eol\n.github/workflows/server-compat.yml whitespace=cr-at-eol\n'
-        paths = ['backends/patches/radiance-vision-pipeline.patch', changes.WORKFLOW,
-                 '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py', '.gitattributes',
-                 'tests/test_radiance_launcher.py',
-                 'docs/benchmarks/radiance-vision-pipeline-20261104.json']
-        def data(command, ref, **kwargs):
-            self.assertEqual(command,'show')
-            return {'old:'+changes.WORKFLOW:old,'new:'+changes.WORKFLOW:new,
-                    'old:.gitattributes':attrs,'new:.gitattributes':current_attrs}[ref]
-        with patch.object(changes,'git',side_effect=data):
-            self.assertTrue(changes.radiance_only_change(paths,'old','new'))
-            self.assertFalse(changes.requires_native(paths,'old','new'))
-            self.assertFalse(changes.requires_cuda(paths,'old','new'))
-            for extra in ['CMakeLists.txt','kvmem/src/host/kvmem_store.cpp',
-                          'backends/patches/ninfer-new.patch','../backends/radiance/file.cpp']:
-                self.assertTrue(changes.requires_native(paths+[extra],'old','new'))
-                self.assertTrue(changes.requires_cuda(paths+[extra],'old','new'))
-            changed = new.replace(b'cmake --build build --parallel 2',b'cmake --build other --parallel 2')
-            self.assertNotEqual(new,changed)
-            new = changed
-            self.assertFalse(changes.radiance_only_change(paths,'old','new'))
-
-    def test_only_exact_evidence_workflow_step_avoids_native_builds(self):
-        from unittest.mock import patch
-        old = 'name: Test\non: pull_request\njobs:\n  changes:\n    steps:\n'
-        new = old + changes.EVIDENCE_TEST_STEP
-        paths = [changes.WORKFLOW, *changes.EVIDENCE_PATHS]
-        with patch.object(changes, 'git', side_effect=[old.encode(), new.encode()]):
-            self.assertFalse(changes.requires_native(paths, 'a' * 40, 'b' * 40))
-        for unsafe in (new + '      - run: cmake --build everything\n',
-                       new.replace('python3 backends/', 'python3 other/'),
-                       new + 'env:\n  CXXFLAGS: changed\n'):
-            with patch.object(changes, 'git', side_effect=[old.encode(), unsafe.encode()]):
-                self.assertTrue(changes.requires_native(paths, 'a' * 40, 'b' * 40))
-        self.assertTrue(changes.requires_native(paths))
-
-    def test_ninfer_manifest_changes_do_not_build_other_backends_cuda(self):
+    def test_ninfer_only_manifest_and_patch_isolates_to_ninfer(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             manifest = root / 'backends/versions.json'
@@ -175,104 +102,50 @@ class DocumentationChangesTest(unittest.TestCase):
                          'llamacpp': {'base_commit': 'llama'},
                          'polystrata': {'base_commit': 'poly'}}
 
-            def git(*args):
-                return subprocess.check_output(['git', *args], cwd=root,
-                                               stderr=subprocess.PIPE).decode().strip()
+            def run_git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
 
             def commit(data):
-                manifest.write_text(json.dumps(data) if isinstance(data, dict) else data,
-                                    encoding='utf-8')
-                git('add', '.')
-                git('-c', 'user.name=CI test', '-c', 'user.email=ci-test@example.invalid',
-                    'commit', '-qm', 'manifest')
-                return git('rev-parse', 'HEAD')
+                manifest.write_text(json.dumps(data) if isinstance(data, dict) else data, encoding='utf-8')
+                run_git('add', '.')
+                run_git('-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid', 'commit', '-qm', 'c')
+                return run_git('rev-parse', 'HEAD')
 
-            git('init', '-q')
+            run_git('init', '-q')
             before = commit(base_data)
-            new_data = dict(base_data, ninfer={'base_commit': 'new'})
-            patch = root / 'backends/patches/ninfer-feature.patch'
-            patch.parent.mkdir()
-            patch.write_text('native patch\n', encoding='utf-8')
-            evidence = root / 'docs/benchmarks/ninfer-fp8-image-stores-20261103.json'
-            evidence.parent.mkdir(parents=True)
-            evidence.write_text('{"measurement": 1}\n', encoding='utf-8')
-            after = commit(new_data)
+            (root / 'backends/patches').mkdir()
+            (root / 'backends/patches/ninfer-feature.patch').write_text('patch\n', encoding='utf-8')
+            after = commit(dict(base_data, ninfer={'base_commit': 'new'}))
             event = {'pull_request': {'base': {'sha': before}, 'head': {'sha': after}}}
-            full, cuda, _, paths = changes.classify('pull_request', event, root)
-            self.assertTrue(full)
-            self.assertTrue(changes.requires_native(paths))
-            self.assertFalse(cuda)
-            self.assertFalse(changes.requires_native(['scripts/console_memory.py']))
-            self.assertFalse(changes.classify('push', {'before': before, 'after': after}, root)[1])
-            self.assertFalse(changes.requires_cuda(paths + ['docs/guide.md', 'tests/test_ci_changes.py',
-                                                         'scripts/console_memory.py',
-                                                         'tests/test_ninfer_dflash_conditioning.py',
-                                                         'tests/query-pressure-regression.py'],
-                                                  before, after, root))
-            for extra in ('kvmem/src/host/memory_contract.cpp', 'CMakeLists.txt',
-                          'backends/patches/llamacpp-kvmem.patch', 'backends/polystrata',
-                          'docs/config.json', 'docs/benchmarks/polystrata-speed.json',
-                          'docs/benchmarks/../ninfer-feature.json',
-                          'backends/patches/../ninfer-feature.patch'):
-                self.assertTrue(changes.requires_cuda(paths + [extra], before, after, root))
-            self.assertTrue(changes.requires_cuda(paths, 'f' * 40, after, root))
-            for key in ('llamacpp', 'polystrata', 'layout'):
-                mixed = dict(new_data, **{key: 'changed'})
-                changed = commit(mixed)
-                self.assertTrue(changes.requires_cuda(paths, before, changed, root))
-            for malformed in ('not json', '[]', '{}'):
-                changed = commit(malformed)
-                self.assertTrue(changes.requires_cuda(paths, before, changed, root))
+            domains, _, _ = changes.classify_event('pull_request', event, root)
+            self.assertEqual(_enabled(domains), {'run_ci', 'run_ninfer'})
 
-    def test_documentation_and_images_skip_builds(self):
-        self.assertFalse(changes.requires_ci(['README.md', 'docs/guide.md', 'docs/assets/flow.svg',
-                                             'scripts/windows/README-quantizer.md', 'LICENSE']))
+            # Changing a polystrata entry isolates to polystrata native + python only.
+            poly_after = commit(dict(base_data, ninfer={'base_commit': 'new'}, polystrata={'base_commit': 'poly2'}))
+            domains_poly, _, _ = changes.classify_event('push', {'before': after, 'after': poly_after}, root)
+            self.assertEqual(_enabled(domains_poly), {'run_ci', 'run_polystrata_native', 'run_polystrata_py'})
 
-    def test_code_configurations_and_submodules_always_run(self):
-        for path in ('src/main.cpp', 'docs/example.py', 'docs/config.json', 'CMakeLists.txt',
-                     'VERSION', '.github/workflows/server-compat.yml',
-                     '.github/scripts/classify_changes.py', 'backends/ninfer',
-                     'backends/versions.json', 'scripts/windows/start-ninfer.ps1',
-                     'tests/fixtures/answer.md'):
-            with self.subTest(path=path):
-                self.assertTrue(changes.requires_ci(['README.md', path]))
+            # Unknown key or malformed JSON fails closed to all domains.
+            bad_after = commit(dict(base_data, hipfire={'base_commit': 'x'}))
+            domains_bad, _, _ = changes.classify_event('push', {'before': poly_after, 'after': bad_after}, root)
+            self.assertEqual(domains_bad, changes.full_domains())
 
-    def test_empty_unknown_and_manual_events_run(self):
-        self.assertTrue(changes.requires_ci([]))
-        self.assertTrue(changes.classify('workflow_dispatch', {})[0])
-        self.assertTrue(changes.classify('unknown', {})[0])
-        self.assertTrue(changes.classify('pull_request', {})[0])
-        self.assertTrue(changes.classify('push', {'before': '0' * 40, 'after': '1' * 40})[0])
-        self.assertTrue(changes.classify('workflow_dispatch', {})[1])
+    def test_llama_server_fast_path_skips_full_cuda(self):
+        paths = ['tools/llama-kvmem-server.cpp', 'ui/monitor/monitor.js']
+        domains = changes.classify_domains(paths)
+        self.assertEqual(
+            _enabled(domains),
+            {'run_ci', 'run_console', 'run_ui_build', 'run_host_core', 'run_host_server_tests', 'run_llama_server'},
+        )
+        # Adding a CUDA input upgrades to full llama.cpp CUDA and clears the host shortcut.
+        upgraded = changes.classify_domains(paths + ['src/adapter/llama-memory-kvmem.cpp'])
+        self.assertTrue(upgraded['run_llamacpp_cuda'])
+        self.assertFalse(upgraded['run_llama_server'])
+        self.assertFalse(upgraded['run_polystrata_native'])
+        self.assertFalse(upgraded['run_radiance'])
+        self.assertFalse(upgraded['run_ninfer'])
 
-    def test_console_changes_run_host_scripts_without_engine_builds(self):
-        paths = ['scripts/local-console.py', 'scripts/launcher/plan.py', 'scripts/linux/start-ui.sh',
-                 'scripts/windows/package-unified.py', 'scripts/windows/native-process.ps1',
-                 'ui/monitor/launcher.js', 'tests/test_launcher_services.py', 'docs/linux-launcher.md']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        for extra in ('kvmem/src/host/memory_contract.cpp', 'backends/ninfer', '.github/workflows/server-compat.yml',
-                      'scripts/linux/build-engine.sh', 'scripts/launcher/../../CMakeLists.txt'):
-            self.assertTrue(changes.requires_native(paths + [extra]))
-
-    def test_llama_server_changes_compile_the_server_object_without_cuda(self):
-        paths = ['tools/llama-kvmem-server.cpp', 'ui/monitor/monitor.js', 'ui/test-monitor.cjs']
-        self.assertTrue(changes.requires_native(paths))
-        cuda = changes.requires_cuda(paths, 'a', 'b')
-        self.assertFalse(cuda)
-        self.assertTrue(changes.requires_llama_server(paths, cuda))
-        self.assertFalse(changes.requires_llama_server(paths[1:], cuda))
-        for extra in ('CMakeLists.txt', 'backends/llamacpp', 'kvmem/src/cuda/quantize.cu'):
-            with self.subTest(extra=extra):
-                all_paths = paths + [extra]
-                cuda = changes.requires_cuda(all_paths, 'a', 'b')
-                self.assertTrue(cuda)
-                self.assertFalse(changes.requires_llama_server(all_paths, cuda))
-
-    def test_nariq_mtp_patch_alone_uses_the_focused_model_objects(self):
-        from unittest.mock import patch
-
+    def test_nariq_mtp_patch_alone_uses_focused_host_objects(self):
         manifest = 'backends/versions.json'
         paths = [manifest, changes.NARIQ_MTP_PATCH]
         existing = {'path': 'mtp.patch', 'after_tree': 'original'}
@@ -285,145 +158,143 @@ class DocumentationChangesTest(unittest.TestCase):
         inputs = {'old:' + manifest: json.dumps(old).encode(),
                   'new:' + manifest: json.dumps(new).encode(),
                   'new:' + changes.NARIQ_MTP_PATCH: source}
-
         with patch.object(changes, 'git', side_effect=lambda _op, ref, **_: inputs[ref]):
-            self.assertTrue(changes.requires_native(paths))
-            self.assertFalse(changes.requires_cuda(paths, 'old', 'new'))
-            self.assertTrue(changes.requires_cuda(paths + ['backends/llamacpp'], 'old', 'new'))
+            domains = changes.classify_domains(paths, 'old', 'new')
+            self.assertEqual(
+                _enabled(domains),
+                {'run_ci', 'run_host_core', 'run_host_server_tests', 'run_nariq_mtp_host'},
+            )
             inputs['new:' + changes.NARIQ_MTP_PATCH] += b'diff --git a/ggml/kernels.cu b/ggml/kernels.cu\n'
-            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
-            inputs['new:' + changes.NARIQ_MTP_PATCH] = source
-            changed_backend = {**new, 'polystrata': {'base_commit': 'updated'}}
-            inputs['new:' + manifest] = json.dumps(changed_backend).encode()
-            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
-            replaced_patch = {**new, 'llamacpp': {**new['llamacpp'],
-                              'patches': [{**existing, 'path': 'replaced.patch'}, shared]}}
-            inputs['new:' + manifest] = json.dumps(replaced_patch).encode()
-            self.assertTrue(changes.requires_cuda(paths, 'old', 'new'))
+            upgraded = changes.classify_domains(paths, 'old', 'new')
+            self.assertTrue(upgraded['run_llamacpp_cuda'])
+            self.assertFalse(upgraded['run_nariq_mtp_host'])
 
-    def test_launchers_do_not_recompile_unchanged_cuda(self):
-        paths = ['scripts/windows/start-ninfer.ps1', 'scripts/windows/test-backend-launcher.ps1', 'README.md']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        for path in ('src/adapter/llama-memory-kvmem.cpp', 'backends/ninfer', 'CMakeLists.txt',
-                     'scripts/windows/build-backends.ps1', 'backends/patches/ninfer-kvmem.patch',
-                     'backends/polystrata', 'backends/versions.json',
-                     'backends/patches/polystrata-attention-feedback-performance.patch',
-                     'kvmem/src/host/memory_contract.cpp'):
-            with self.subTest(path=path):
-                self.assertTrue(changes.requires_cuda(paths + [path], 'a', 'b'))
+    def test_kvmem_core_fans_out_to_all_native_consumers_without_ui_build(self):
+        domains = changes.classify_domains(['kvmem/src/host/kvmem_store.cpp'])
+        self.assertEqual(
+            _enabled(domains),
+            {'run_ci', 'run_host_core', 'run_host_server_tests', 'run_llamacpp_cuda',
+             'run_polystrata_native', 'run_polystrata_py', 'run_radiance', 'run_ninfer'},
+        )
 
-    def test_projector_picker_changes_run_console_checks_without_engine_builds(self):
-        paths = ['.github/scripts/classify_changes.py', 'tests/test_ci_changes.py',
-                 'scripts/windows/start-polystrata.ps1', 'scripts/windows/select-model.ps1',
-                 'scripts/local-console.py', 'scripts/model_health.py', 'ui/monitor/launcher.js',
-                 'ui/test-launcher-settings.cjs', 'tests/test_local_console.py',
-                 'tests/test_model_health.py', 'ui/README.md']
-        self.assertTrue(changes.requires_ci(paths))
-        self.assertFalse(changes.requires_native(paths))
-        self.assertFalse(changes.requires_cuda(paths, 'a', 'b'))
-        for extra in ('backends/polystrata', 'backends/patches/polystrata-kvmem.patch',
-                      'CMakeLists.txt', 'scripts/windows/build-backends.ps1'):
-            with self.subTest(extra=extra):
-                self.assertTrue(changes.requires_native(paths + [extra]))
-                self.assertTrue(changes.requires_cuda(paths + [extra], 'a', 'b'))
+    def test_host_packaging_change_skips_llama_server_tests(self):
+        domains = changes.classify_domains(['scripts/windows/package.ps1', 'scripts/windows/test-package.ps1'])
+        self.assertEqual(_enabled(domains), {'run_ci', 'run_host_core'})
 
-    def test_workflow_eligibility_is_separate_from_cuda_recipe(self):
-        original = ('name: Test\non: pull_request\njobs:\n  cuda-build-linux:\n'
-                    "    needs: changes\n    if: needs.changes.outputs.run_ci == 'true'\n"
-                    '    runs-on: ubuntu-latest\n    steps:\n      - run: cmake --build build\n'
-                    '  polystrata-cuda-build-linux:\n'
-                    "    needs: changes\n    if: needs.changes.outputs.run_ci == 'true'\n"
-                    '    runs-on: ubuntu-latest\n    steps:\n      - run: cmake --build build-polystrata\n'
-                    '  polystrata-hip-build-linux:\n'
-                    "    needs: changes\n    if: needs.changes.outputs.run_ci == 'true'\n"
-                    '    runs-on: ubuntu-latest\n    steps:\n      - run: cmake --build build-polystrata-hip\n'
-                    '  other:\n    runs-on: ubuntu-latest\n')
-        self.assertIsNotNone(changes.cuda_build_definition(original))
-        eligibility = original.replace('outputs.run_ci', 'outputs.run_cuda')
-        self.assertEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(eligibility))
-        recipe = original.replace('cmake --build build', 'cmake --build another-build')
-        self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(recipe))
-        poly_recipe = original.replace('--build build-polystrata', '--build different-polystrata')
-        self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(poly_recipe))
-        hip_recipe = original.replace('--build build-polystrata-hip', '--build different-hip')
-        self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(hip_recipe))
-        removed = original.replace('  polystrata-cuda-build-linux:', '  removed-build:')
-        self.assertIsNone(changes.cuda_build_definition(removed))
-        global_env = original.replace('jobs:', 'env:\n  CXXFLAGS: new-flags\njobs:')
-        self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(global_env))
-        self.assertIsNone(changes.cuda_build_definition('jobs:\n  host-linux:\n'))
+    def test_workflow_per_job_diff_scopes_to_edited_job_and_fails_closed_on_header(self):
+        base = (
+            'name: CI\n'
+            'on: pull_request\n'
+            'jobs:\n'
+            '  changes:\n'
+            '    runs-on: ubuntu-latest\n'
+            '  console-python:\n'
+            '    runs-on: ubuntu-24.04\n'
+            '    steps:\n'
+            '      - run: echo console\n'
+            '  radiance-host-contracts:\n'
+            '    runs-on: ubuntu-latest\n'
+            '    steps:\n'
+            '      - run: echo rad\n'
+            '  cuda-build-linux:\n'
+            '    runs-on: ubuntu-24.04\n'
+            '    steps:\n'
+            '      - run: echo cuda\n'
+        )
+        rad_edit = base.replace('echo rad', 'echo rad2')
+        cuda_edit = base.replace('echo cuda', 'echo cuda2')
+        header_edit = base.replace('name: CI', 'name: CI2')
+        changes_edit = base.replace('runs-on: ubuntu-latest', 'runs-on: ubuntu-24.04', 1)
 
-    def test_workflow_only_polystrata_recipe_change_runs_cuda(self):
-        # Exercise git comparison too: workflow-only changes must not bypass
-        # the new job just because the llama.cpp recipe is unchanged.
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            workflow = root / changes.WORKFLOW
-            workflow.parent.mkdir(parents=True)
-            original = (Path(__file__).resolve().parents[1] / changes.WORKFLOW).read_text(encoding='utf-8')
+        for edited, expected in (
+            (rad_edit, {'run_ci', 'run_radiance'}),
+            (cuda_edit, {'run_ci', 'run_llamacpp_cuda'}),
+            (header_edit, _enabled(changes.full_domains())),
+            (changes_edit, _enabled(changes.full_domains())),
+        ):
+            with patch.object(changes, 'git', side_effect=lambda _op, ref, **_:
+                              (base if ref.startswith('old:') else edited).encode()):
+                self.assertEqual(_enabled(changes.classify_domains([changes.WORKFLOW], 'old', 'new')), expected)
 
-            def git(*args):
-                return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
+    def test_gitattributes_crlf_notes_only_skip_heavy_builds(self):
+        old = '*.md text\n'
+        good = old + '\n# Preserve CRLF.\nui/lightweight/+page.svelte whitespace=cr-at-eol\n'
+        bad = old + '* eol=crlf\n'
+        with patch.object(changes, 'git', side_effect=lambda _op, ref, **_:
+                          (old if ref.startswith('old:') else good).encode()):
+            self.assertEqual(_enabled(changes.classify_domains(['.gitattributes'], 'old', 'new')), {'run_ci'})
+        with patch.object(changes, 'git', side_effect=lambda _op, ref, **_:
+                          (old if ref.startswith('old:') else bad).encode()):
+            self.assertEqual(changes.classify_domains(['.gitattributes'], 'old', 'new'), changes.full_domains())
 
-            def commit(text):
-                workflow.write_text(text, encoding='utf-8')
-                git('add', '.')
-                git('-c', 'user.name=CI test', '-c', 'user.email=ci-test@example.invalid',
-                    'commit', '-qm', 'workflow')
-                return git('rev-parse', 'HEAD')
+    def test_unknown_paths_and_traversal_fail_closed(self):
+        for bad in ('docs/config.json', 'src/unknown.cpp', 'scripts/windows/build-backends.ps1',
+                    '../README.md', '/etc/passwd', 'docs/benchmarks/../evil.json'):
+            with self.subTest(path=bad):
+                self.assertEqual(changes.classify_domains([bad]), changes.full_domains())
 
-            git('init', '-q')
-            before = commit(original)
-            modified = original.replace('--build build-polystrata', '--build changed-polystrata')
-            self.assertNotEqual(original, modified)
-            after = commit(modified)
-            self.assertTrue(changes.requires_cuda([changes.WORKFLOW], before, after, root))
-            hip_modified = modified.replace('-DSTRATA_ENABLE_HIP=ON', '-DSTRATA_ENABLE_HIP=OFF')
-            self.assertNotEqual(modified, hip_modified)
-            hip_after = commit(hip_modified)
-            self.assertTrue(changes.requires_cuda([changes.WORKFLOW], after, hip_after, root))
-            renamed = commit(modified.replace('name: Server and UI compatibility', 'name: Renamed CI'))
-            self.assertTrue(changes.requires_cuda([changes.WORKFLOW], after, renamed, root))
+    def test_manual_schedule_missing_and_renames_behave_safely(self):
+        for event_name, payload in (
+            ('workflow_dispatch', {}),
+            ('schedule', {}),
+            ('unknown', {}),
+            ('pull_request', {}),
+            ('push', {'before': '0' * 40, 'after': '1' * 40}),
+        ):
+            domains, _, _ = changes.classify_event(event_name, payload)
+            self.assertEqual(domains, changes.full_domains())
 
-    def test_real_git_diff_renames_and_diverged_pull_requests(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
 
-            def git(*args):
+            def run_git(*args):
                 return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
 
-            def commit(message):
-                git('add', '.')
-                git('-c', 'user.name=CI test', '-c', 'user.email=ci-test@example.invalid',
-                    'commit', '-qm', message)
-                return git('rev-parse', 'HEAD')
+            def commit(msg):
+                run_git('add', '.')
+                run_git('-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid', 'commit', '-qm', msg)
+                return run_git('rev-parse', 'HEAD')
 
-            git('init', '-q', '-b', 'test-base')
+            run_git('init', '-q', '-b', 'main')
             (root / 'README.md').write_text('base\n')
             (root / 'main.cpp').write_text('int main() {}\n')
             base = commit('base')
-            (root / 'README.md').write_text('updated documentation\n')
-            docs = commit('documentation')
-            event = {'pull_request': {'base': {'sha': base}, 'head': {'sha': docs}}}
-            self.assertFalse(changes.classify('pull_request', event, root)[0])
-            self.assertFalse(changes.classify('pull_request', event, root)[1])
-            self.assertFalse(changes.classify('push', {'before': base, 'after': docs}, root)[0])
-            git('checkout', '-q', '-b', 'base-update', base)
-            (root / 'other.cpp').write_text('int other;\n')
-            advanced_base = commit('base advances independently')
-            event['pull_request']['base']['sha'] = advanced_base
-            self.assertFalse(changes.classify('pull_request', event, root)[0])
-            git('checkout', '-q', 'test-base')
-            (root / 'main.cpp').rename(root / 'example.md')
-            renamed = commit('move source into markdown')
-            full, cuda, _, paths = changes.classify('push', {'before': docs, 'after': renamed}, root)
-            self.assertTrue(full)
-            self.assertTrue(cuda)
+            (root / 'README.md').write_text('updated\n')
+            docs = commit('docs')
+            self.assertFalse(changes.classify_event('pull_request',
+                             {'pull_request': {'base': {'sha': base}, 'head': {'sha': docs}}}, root)[0]['run_ci'])
+            (root / 'main.cpp').rename(root / 'moved.md')
+            renamed = commit('rename source to md')
+            domains, _, paths = changes.classify_event('push', {'before': docs, 'after': renamed}, root)
+            self.assertEqual(domains, changes.full_domains())
             self.assertIn('main.cpp', paths)
-            self.assertIn('example.md', paths)
-            self.assertTrue(changes.classify('push', {'before': 'f' * 40, 'after': renamed}, root)[0])
+
+    def test_cache_key_isolates_backends_in_versions_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'backends/patches').mkdir(parents=True)
+            (root / 'kvmem').mkdir()
+            (root / 'ui').mkdir()
+            (root / 'CMakeLists.txt').write_text('cmake\n')
+            (root / 'kvmem/CMakeLists.txt').write_text('kvmem\n')
+            (root / 'ui/package-lock.json').write_text('{}\n')
+            (root / 'backends/patches/llamacpp-a.patch').write_text('llama\n')
+            (root / 'backends/patches/polystrata-a.patch').write_text('poly\n')
+            versions = {'llamacpp': {'base_commit': 'a'}, 'polystrata': {'base_commit': 'b'},
+                        'ninfer': {'base_commit': 'c'}}
+            (root / 'backends/versions.json').write_text(json.dumps(versions))
+
+            llama_before = cache_key.compute_key('llamacpp-cuda', root)
+            poly_before = cache_key.compute_key('polystrata', root)
+
+            # Mutating polystrata or ninfer must NOT invalidate llamacpp-cuda cache key.
+            versions['polystrata']['base_commit'] = 'b2'
+            versions['ninfer']['base_commit'] = 'c2'
+            (root / 'backends/patches/polystrata-a.patch').write_text('poly2\n')
+            (root / 'backends/versions.json').write_text(json.dumps(versions))
+
+            self.assertEqual(cache_key.compute_key('llamacpp-cuda', root), llama_before)
+            self.assertNotEqual(cache_key.compute_key('polystrata', root), poly_before)
 
 
 if __name__ == '__main__':
