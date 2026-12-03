@@ -12,6 +12,7 @@ const backendRoot = path.join(temporary, 'package');
 const scripts = path.join(backendRoot, 'scripts', 'windows');
 fs.mkdirSync(scripts, {recursive:true});
 fs.copyFileSync(path.join(root, 'scripts/windows/start-backend.ps1'), path.join(scripts, 'start-backend.ps1'));
+fs.copyFileSync(path.join(root, 'scripts/launcher-capabilities.json'), path.join(backendRoot, 'scripts/launcher-capabilities.json'));
 fs.copyFileSync(path.join(root, 'scripts/speculative-capabilities.json'), path.join(backendRoot, 'scripts/speculative-capabilities.json'));
 fs.writeFileSync(path.join(backendRoot, 'console-build.json'), JSON.stringify({supported_backends:['ninfer']}));
 const bundledWorker=path.join(backendRoot,'workers','ninfer','ninfer-kvmem-server.exe');
@@ -44,6 +45,7 @@ async function ready() {
     assert.deepEqual(info.backends, ['ninfer']);
     assert.equal(info.prefer_bundled_worker, true);
     assert.equal(info.workers.ninfer.path, bundledWorker);
+    assert.deepEqual(info.bundled_runtime_resets, {ninfer: []});
     assert.equal(info.draft.parameters.Backend, 'ninfer');
     const refused = await fetch(base + '/api/launcher/preview', {method:'POST',
         headers:{'Content-Type':'application/json', 'X-KVMem-Token':info.token},
