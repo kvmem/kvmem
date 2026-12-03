@@ -607,9 +607,15 @@
   }
   function usableDraft(value){return value&&value.version===2&&value.parameters&&typeof value.parameters==='object'&&info.backends.includes(value.parameters.Backend)&&Array.isArray(value.parameters.StageLayers||[])&&Array.isArray(value.parameters.TensorSplit||[])&&(!value.raw||typeof value.raw==='object');}
   function preferBundledWorker(draft){
-    const worker=info?.prefer_bundled_worker&&info.workers?.[draft.parameters.Backend];
-    if(!worker?.available||draft.parameters.Worker===worker.path)return draft;
-    const migrated=structuredClone(draft);migrated.parameters.Worker=worker.path;return migrated;
+    if(!info?.prefer_bundled_worker||!draft?.parameters)return draft;
+    const backend=draft.parameters.Backend;
+    const worker=info.workers?.[backend];
+    const resets=Array.isArray(info.bundled_runtime_resets?.[backend])?info.bundled_runtime_resets[backend]:[];
+    let migrated=null;
+    const ensure=()=>{migrated||=structuredClone(draft);};
+    if(worker?.available&&draft.parameters.Worker!==worker.path){ensure();migrated.parameters.Worker=worker.path;}
+    for(const key of resets)if(draft.parameters[key]){ensure();delete migrated.parameters[key];}
+    return migrated||draft;
   }
   function draftStatus(){
     const el=root.querySelector('[data-draft-state]');if(!el)return;
@@ -1562,7 +1568,8 @@
       selectedPreset = preset.id;
       polyAdaptedModel = '';
       activeTab = 0;
-      render(next);
+      const normalized = preferBundledWorker({version: 2, parameters: next, raw: {}}).parameters;
+      render(normalized);
       scheduleSave();
       message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
       root.querySelector(`[data-preset="${preset.id}"]`).focus();
@@ -2489,7 +2496,7 @@
   async function poll(){if(info&&!busy){try{updateStatus(await api('status'),true);}catch(e){message(e.message,true);}}setTimeout(poll,document.hidden?5000:2000);}
   // The shared i18n bindings translate navigation, including its mobile label.
   window.addEventListener('kvmem-language-change',()=>{if(info){try{restoreDraft(captureDraft());}catch(e){message(e.message,true);}}});
-  async function init(){try{info=await api('info');let saved;try{saved=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{saveError=true;}try{const drafts=JSON.parse(localStorage.getItem(BACKENDS_KEY)||'{}');for(const [key,value] of Object.entries(drafts))if(usableDraft(value)&&value.parameters.Backend===key)perBackend[key]=value;}catch{saveError=true;}if(usableDraft(saved))restoreDraft(saved);else render(info.draft.parameters);updateStatus(info.status,true);scheduleUpdateRefresh();if(location.pathname!=='/chat/'&&!location.hash&&!['starting','ready'].includes(info.status.state))document.querySelector('[data-page=config]').click();poll();}catch(e){root.replaceChildren(make('section',{class:'s-card'},tr('启动配置需要独立的本地控制台。请运行 scripts/local-console.py，然后打开它显示的地址；推理服务停止后，这个控制台仍然可用。','Launch settings require the independent local console. Run scripts/local-console.py and open its printed URL; the console remains available when inference stops.')));}}
+  async function init(){try{info=await api('info');let saved;try{saved=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{saveError=true;}try{const drafts=JSON.parse(localStorage.getItem(BACKENDS_KEY)||'{}');for(const [key,value] of Object.entries(drafts))if(usableDraft(value)&&value.parameters.Backend===key)perBackend[key]=preferBundledWorker(value);}catch{saveError=true;}if(usableDraft(saved))restoreDraft(saved);else render(info.draft.parameters);updateStatus(info.status,true);scheduleUpdateRefresh();if(location.pathname!=='/chat/'&&!location.hash&&!['starting','ready'].includes(info.status.state))document.querySelector('[data-page=config]').click();poll();}catch(e){root.replaceChildren(make('section',{class:'s-card'},tr('启动配置需要独立的本地控制台。请运行 scripts/local-console.py，然后打开它显示的地址；推理服务停止后，这个控制台仍然可用。','Launch settings require the independent local console. Run scripts/local-console.py and open its printed URL; the console remains available when inference stops.')));}}
   init();
   document.documentElement.dataset.launcherReady = "true";
 })();

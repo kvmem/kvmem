@@ -373,12 +373,56 @@ class Controller:
             result[backend] = {'path': str(path), 'available': path.is_file()}
         return result
 
+    def bundled_runtime_resets(self):
+        """Return package-shipped runtime override keys to reset per backend."""
+        workers = self.worker_defaults()
+        resets = {backend: [] for backend in self.backends}
+        exe = '.exe' if os.name == 'nt' else ''
+        if 'polystrata' in resets:
+            items = resets['polystrata']
+            poly_root = self.backend_root / 'backends/polystrata'
+            if (poly_root / 'serve/server.py').is_file() or (poly_root / 'terminal/serve/server.py').is_file():
+                items.append('PolystrataSource')
+            bundled_py = self.backend_root / ('runtime/python/python.exe' if os.name == 'nt' else 'runtime/python/bin/python3')
+            if bundled_py.is_file():
+                items.append('Python')
+            worker = workers.get('polystrata')
+            if worker and worker['available']:
+                worker_dir = Path(worker['path']).parent
+                if (worker_dir / f'strata-vision{exe}').is_file() or (worker_dir / f'strata-vision-hip{exe}').is_file():
+                    items.append('VisionWorker')
+                bundled_rocm = (
+                    ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file())
+                    if os.name == 'nt' else (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+                )
+                bundled_cuda = os.name == 'nt' and not bundled_rocm and any(worker_dir.glob('cublas64_*.dll'))
+                if bundled_rocm or bundled_cuda:
+                    items.append('RocmPath')
+        if 'radiance' in resets:
+            items = resets['radiance']
+            worker = workers.get('radiance')
+            if worker and worker['available']:
+                worker_dir = Path(worker['path']).parent
+                home = worker_dir / 'radiance_home'
+                if (home / 'kernels.rkb').is_file() and (home / 'architectures').is_dir() and (home / 'kernels').is_dir():
+                    items.append('RadianceHome')
+                bundled_rocm = (
+                    ((worker_dir / 'amdhip64_7.dll').is_file() or (worker_dir / 'rocm/bin/amdhip64_7.dll').is_file())
+                    if os.name == 'nt' else ((worker_dir / 'libamdhip64.so').is_file() or (worker_dir / 'rocm/lib/libamdhip64.so').is_file())
+                )
+                if bundled_rocm:
+                    items.append('RocmPath')
+        return resets
+
     def prefer_packaged_worker(self, parameters):
         parameters = copy.deepcopy(parameters)
         if self.prefer_bundled_worker:
-            worker = self.worker_defaults().get(parameters.get('Backend'))
+            backend = parameters.get('Backend')
+            worker = self.worker_defaults().get(backend)
             if worker and worker['available']:
                 parameters['Worker'] = worker['path']
+            for key in self.bundled_runtime_resets().get(backend, ()):
+                parameters.pop(key, None)
         return parameters
 
     def draft(self):
@@ -1364,6 +1408,7 @@ class Controller:
         if type(data.get('store_api_key', False)) is not bool:
             raise ValueError('store_api_key must be boolean')
         clean = normalize(data.get('config'), self.backends, path_root=self.backend_root)
+        clean['parameters'] = self.prefer_packaged_worker(clean['parameters'])
         health = self.inspect_model(clean, for_launch=for_launch)
         if not health['can_start']:
             raise ValueError('Model inspection blocked export: ' + '; '.join(
@@ -1780,6 +1825,7 @@ class Handler(BaseHTTPRequestHandler):
                                 'backend_root': str(self.control.backend_root), 'gpus': self.server.gpus,
                                 'draft': self.control.draft(), 'status': self.runtime_status(),
                                 'workers': self.control.worker_defaults(),
+                                'bundled_runtime_resets': self.control.bundled_runtime_resets(),
                                 'update_check': self.control.update_check_status(),
                                 'native_options': {k: sorted(v | NATIVE_SWITCHES.get(k, set())) for k, v in NATIVE.items()}})
             elif path == '/api/launcher/update-check':

@@ -621,6 +621,169 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(saved['parameters']['Worker'], str(packaged))
             self.assertEqual(controller.draft()['parameters']['Worker'], str(packaged))
 
+    def test_packaged_launch_resets_stale_bundled_runtimes_and_preserves_user_assets(self):
+        root = Path(self.tmp.name)
+        model = root / 'model.gguf'; model.touch()
+        mmproj = root / 'mmproj.gguf'; mmproj.touch()
+        draft_model = root / 'draft.gguf'; draft_model.touch()
+        chat_tpl = root / 'chat.jinja'; chat_tpl.touch()
+        tokenizer = root / 'tokenizer'; tokenizer.mkdir()
+        disk_dir = root / 'ssd'; disk_dir.mkdir()
+        old_root = root / 'old-package'
+        old_worker = old_root / f'strata-poly{EXE}'; old_worker.parent.mkdir(parents=True); old_worker.touch()
+        old_poly_src = old_root / 'backends/polystrata'; old_poly_src.mkdir(parents=True)
+        old_py = old_root / 'python.exe'; old_py.touch()
+        old_vision = old_root / f'strata-vision{EXE}'; old_vision.touch()
+        old_rocm = old_root / 'rocm'; old_rocm.mkdir()
+        old_rad_home = old_root / 'radiance_home'; old_rad_home.mkdir()
+
+        # 1. Packaged PolyStrata CUDA layout resets bundled runtime keys while preserving user assets.
+        cuda_pkg = root / 'poly-cuda-pkg'
+        poly_worker = cuda_pkg / f'workers/polystrata/strata-poly{EXE}'
+        poly_worker.parent.mkdir(parents=True); poly_worker.touch()
+        (poly_worker.parent / f'strata-vision{EXE}').touch()
+        if os.name == 'nt':
+            (poly_worker.parent / 'cublas64_12.dll').touch()
+        else:
+            (poly_worker.parent / 'rocm/lib').mkdir(parents=True)
+            (poly_worker.parent / 'rocm/lib/libamdhip64.so').touch()
+        (cuda_pkg / 'backends/polystrata/serve').mkdir(parents=True)
+        (cuda_pkg / 'backends/polystrata/serve/server.py').write_text('# fixture\n')
+        py_rel = 'runtime/python/python.exe' if os.name == 'nt' else 'runtime/python/bin/python3'
+        (cuda_pkg / py_rel).parent.mkdir(parents=True)
+        (cuda_pkg / py_rel).touch()
+
+        state_cuda = root / 'state-cuda'; state_cuda.mkdir()
+        controller = console.Controller(console.ROOT, state_cuda, 18197, prefer_bundled_worker=True)
+        if 'polystrata' not in controller.backends:
+            controller.backends.append('polystrata')
+        controller.backend_root = cuda_pkg
+        with patch.object(console, 'ROOT', cuda_pkg):
+            self.assertEqual(set(controller.bundled_runtime_resets()['polystrata']),
+                             {'PolystrataSource', 'Python', 'VisionWorker', 'RocmPath'})
+            payload = {
+                'schema_version': 1,
+                'parameters': {
+                    'Backend': 'polystrata',
+                    'Model': str(model),
+                    'Mmproj': str(mmproj),
+                    'DraftModel': str(draft_model),
+                    'SpeculativeMode': 'mtp',
+                    'DraftTokens': 2,
+                    'Tokenizer': str(tokenizer),
+                    'ChatTemplateFile': str(chat_tpl),
+                    'DiskPath': str(disk_dir),
+                    'DiskMiB': 512,
+                    'Gpu': 'GPU-12345678',
+                    'Context': 65536,
+                    'Budget': 8192,
+                    'Worker': str(old_worker),
+                    'PolystrataSource': str(old_poly_src),
+                    'Python': str(old_py),
+                    'VisionWorker': str(old_vision),
+                    'RocmPath': str(old_rocm),
+                },
+            }
+            saved = controller.save(payload)
+            for container in (saved['parameters'], controller.draft()['parameters'],
+                              controller.prefer_packaged_worker(payload['parameters'])):
+                self.assertEqual(container['Worker'], str(poly_worker))
+                for key in ('PolystrataSource', 'Python', 'VisionWorker', 'RocmPath'):
+                    self.assertNotIn(key, container)
+                self.assertEqual(container['Model'], str(model))
+                self.assertEqual(container['Mmproj'], str(mmproj))
+                self.assertEqual(container['DraftModel'], str(draft_model))
+                self.assertEqual(container['Tokenizer'], str(tokenizer))
+                self.assertEqual(container['ChatTemplateFile'], str(chat_tpl))
+                self.assertEqual(container['DiskPath'], str(disk_dir))
+                self.assertEqual(container['Gpu'], 'GPU-12345678')
+                self.assertEqual(container['Context'], 65536)
+                self.assertEqual(container['Budget'], 8192)
+
+        # 2. Packaged PolyStrata HIP layout includes VisionWorker and RocmPath in resets.
+        hip_pkg = root / 'poly-hip-pkg'
+        hip_worker = hip_pkg / f'workers/polystrata/strata-poly{EXE}'
+        hip_worker.parent.mkdir(parents=True); hip_worker.touch()
+        (hip_worker.parent / f'strata-vision-hip{EXE}').touch()
+        if os.name == 'nt':
+            (hip_worker.parent / 'rocm/bin').mkdir(parents=True)
+            (hip_worker.parent / 'rocm/bin/amdhip64_7.dll').touch()
+        else:
+            (hip_worker.parent / 'rocm/lib').mkdir(parents=True)
+            (hip_worker.parent / 'rocm/lib/libamdhip64.so').touch()
+        controller.backend_root = hip_pkg
+        with patch.object(console, 'ROOT', hip_pkg):
+            self.assertEqual(set(controller.bundled_runtime_resets()['polystrata']),
+                             {'VisionWorker', 'RocmPath'})
+
+        # 3. Packaged Radiance layout resets RadianceHome and RocmPath while preserving Model.
+        rad_pkg = root / 'rad-pkg'
+        rad_worker = rad_pkg / f'bin/radiance-kvmem-server{EXE}'
+        rad_worker.parent.mkdir(parents=True); rad_worker.touch()
+        (rad_worker.parent / 'radiance_home/architectures').mkdir(parents=True)
+        (rad_worker.parent / 'radiance_home/kernels').mkdir(parents=True)
+        (rad_worker.parent / 'radiance_home/kernels.rkb').write_bytes(b'rkb')
+        (rad_worker.parent / ('amdhip64_7.dll' if os.name == 'nt' else 'libamdhip64.so')).touch()
+        controller.backend_root = rad_pkg
+        with patch.object(console, 'ROOT', rad_pkg):
+            self.assertEqual(set(controller.bundled_runtime_resets()['radiance']),
+                             {'RadianceHome', 'RocmPath'})
+            rad_migrated = controller.prefer_packaged_worker({
+                'Backend': 'radiance',
+                'Model': str(model),
+                'Worker': str(old_worker),
+                'RadianceHome': str(old_rad_home),
+                'RocmPath': str(old_rocm),
+            })
+            self.assertEqual(rad_migrated['Worker'], str(rad_worker))
+            self.assertNotIn('RadianceHome', rad_migrated)
+            self.assertNotIn('RocmPath', rad_migrated)
+            self.assertEqual(rad_migrated['Model'], str(model))
+
+        # 4. Partial PolyStrata package without bundled runtime assets leaves overrides untouched.
+        partial_pkg = root / 'partial-pkg'
+        partial_worker = partial_pkg / f'workers/polystrata/strata-poly{EXE}'
+        partial_worker.parent.mkdir(parents=True); partial_worker.touch()
+        controller.backend_root = partial_pkg
+        with patch.object(console, 'ROOT', partial_pkg):
+            self.assertEqual(controller.bundled_runtime_resets()['polystrata'], [])
+            partial_migrated = controller.prefer_packaged_worker({
+                'Backend': 'polystrata',
+                'Worker': str(old_worker),
+                'PolystrataSource': str(old_poly_src),
+                'Python': str(old_py),
+                'VisionWorker': str(old_vision),
+                'RocmPath': str(old_rocm),
+            })
+            self.assertEqual(partial_migrated['Worker'], str(partial_worker))
+            self.assertEqual(partial_migrated['PolystrataSource'], str(old_poly_src))
+            self.assertEqual(partial_migrated['Python'], str(old_py))
+            self.assertEqual(partial_migrated['VisionWorker'], str(old_vision))
+            self.assertEqual(partial_migrated['RocmPath'], str(old_rocm))
+
+        # 5. Direct/source launch (prefer_bundled_worker=False) preserves all explicit runtime overrides.
+        source_ctrl = console.Controller(console.ROOT, root / 'state-source', 18197, prefer_bundled_worker=False)
+        if 'polystrata' not in source_ctrl.backends:
+            source_ctrl.backends.append('polystrata')
+        source_ctrl.backend_root = cuda_pkg
+        with patch.object(console, 'ROOT', cuda_pkg):
+            direct = source_ctrl.prefer_packaged_worker({
+                'Backend': 'polystrata',
+                'Model': str(model),
+                'Worker': str(old_worker),
+                'PolystrataSource': str(old_poly_src),
+                'Python': str(old_py),
+                'VisionWorker': str(old_vision),
+                'RocmPath': str(old_rocm),
+                'RadianceHome': str(old_rad_home),
+            })
+            self.assertEqual(direct['Worker'], str(old_worker))
+            self.assertEqual(direct['PolystrataSource'], str(old_poly_src))
+            self.assertEqual(direct['Python'], str(old_py))
+            self.assertEqual(direct['VisionWorker'], str(old_vision))
+            self.assertEqual(direct['RocmPath'], str(old_rocm))
+            self.assertEqual(direct['RadianceHome'], str(old_rad_home))
+
     def test_worker_discovery_separate_console_root_and_bounded_scope(self):
         installation = Path(self.tmp.name) / 'console'
         installation.mkdir()
