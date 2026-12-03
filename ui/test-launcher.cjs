@@ -176,32 +176,36 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
   assert.ok((await page.locator('[data-default-worker]').textContent()).includes(process.env.TEST_NINFER_WORKER));
  }
  // Browser-level picker contract: cancellation, path fill, recent reuse, no upload.
- const picked='C:/models/selected model.ninfer';let pickerRequests=0;
- await page.route('**/api/launcher/browse-model',async route=>{
-  const body=route.request().postDataJSON();assert.equal(body.backend,'ninfer');
+ const picked='C:/models/selected model.ninfer';
+ const fsModelListing={path:'C:/models',parent:'C:/',can_select_folder:true,roots:[{path:'C:/',label:'C:\\'}],shortcuts:[],extensions:['.ninfer'],show_all:false,truncated:false,entries:[{name:'selected model.ninfer',path:picked,kind:'file',bytes:1024,matches:true}]};
+ await page.route('**/api/launcher/browse-fs',async route=>{
+  const body=route.request().postDataJSON();assert.equal(body.backend,'ninfer');assert.equal(body.mode,'model');
   assert.ok(!Object.hasOwn(body,'file'),'never upload model contents');
-  pickerRequests++;await route.fulfill({json:{path:pickerRequests===1?null:picked}});
+  await route.fulfill({json:fsModelListing});
  });
  await page.locator('[data-param=Model]').fill('C:/models/original.ninfer');
  await page.locator('[data-browse-model]').click();
+ await page.locator('[data-fs-dialog] .l-fs-row.is-file').waitFor();
+ await page.locator('[data-fs-dialog] .l-fs-footer button:not([data-fs-confirm])').click();
  await page.waitForFunction(()=>document.querySelector('[data-launch-message]').textContent.includes('已取消'));
  assert.equal(await page.locator('[data-param=Model]').inputValue(),'C:/models/original.ninfer');
  await page.locator('[data-browse-model]').click();
+ await page.locator('[data-fs-dialog] .l-fs-row.is-file').click();
+ await page.locator('[data-fs-dialog] [data-fs-confirm]').click();
  await page.waitForFunction(()=>document.querySelector('[data-param=Model]').value.includes('selected model'));
  await page.locator('[data-param=Model]').fill('');
  await page.locator('[data-recent-model]').selectOption(picked);
  assert.equal(await page.locator('[data-param=Model]').inputValue(),picked);
  await page.reload();await page.locator('[data-browse-model]').waitFor();
  assert.equal(await page.locator('[data-recent-model] option').count(),2);
- await page.unroute('**/api/launcher/browse-model');
+ await page.unroute('**/api/launcher/browse-fs');
  const chooserPage=await browser.newPage();
  try{
   const chooserErrors=[];chooserPage.on('pageerror',error=>chooserErrors.push(error.message));
-  let chooserStatus={state:'stopped'},releasePicker;
+  let chooserStatus={state:'stopped'};
   await chooserPage.route('**/api/launcher/status',route=>route.fulfill({json:chooserStatus}));
-  await chooserPage.route('**/api/launcher/browse-model',async route=>{
-   await new Promise(resolve=>{releasePicker=resolve;});
-   await route.fulfill({json:{path:picked}});
+  await chooserPage.route('**/api/launcher/browse-fs',async route=>{
+   await route.fulfill({json:fsModelListing});
   });
   const model='C:/models/active.ninfer';
   await chooserPage.addInitScript(model=>{
@@ -218,11 +222,12 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
   assert.equal(await chooserPage.locator('[data-param=EmbeddingPlacement]').inputValue(),'ram');
   assert.deepEqual(JSON.parse(await chooserPage.locator('[data-native]').inputValue()),['--cuda-graph-allowance-mib','16']);
   await browse.click();
-  await until(()=>releasePicker);
+  await chooserPage.locator('[data-fs-dialog] .l-fs-row.is-file').waitFor();
   chooserStatus={state:'ready',instance:'picker-lock',active_config:{parameters:{Backend:'ninfer',Model:model,Prefill:4096}}};
   await chooserPage.locator('[data-running-config]').waitFor();
   assert.equal(await browse.isDisabled(),true);
-  releasePicker();
+  await chooserPage.locator('[data-fs-dialog] .l-fs-row.is-file').click();
+  await chooserPage.locator('[data-fs-dialog] [data-fs-confirm]').click();
   await chooserPage.getByText('已加入该引擎的最近选择列表。',{exact:true}).waitFor();
   assert.equal(await browse.isDisabled(),true);
   assert.equal(await chooserPage.locator('[data-param=Model]').inputValue(),model);

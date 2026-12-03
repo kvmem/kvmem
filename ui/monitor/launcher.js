@@ -1104,7 +1104,8 @@
 
   function openFileBrowser({mode,backend,currentPath,titleZh,titleEn,onSelect}){
     return new Promise(resolve=>{
-      root.querySelectorAll('[data-fs-dialog]').forEach(el=>{try{el.close();}catch{}el.remove();});
+      const host=root.closest('.s-launch')||root;
+      host.querySelectorAll('[data-fs-dialog]').forEach(el=>{try{el.close();}catch{}el.remove();});
       const el=make('dialog',{class:'l-model-dialog l-fs-dialog','data-fs-dialog':'','aria-labelledby':'kvmem-fs-title'});
       const head=make('div',{class:'l-heading'});
       const closeBtn=make('button',{type:'button',class:'s-button'},tr('关闭','Close'));
@@ -1145,7 +1146,7 @@
       footer.append(selectedHint,footerActions);
 
       el.append(head,rootsRow,pathRow,toolbar,statusLine,listBox,footer);
-      root.append(el);
+      host.append(el);
 
       let latest=null, selectedPath='', seq=0, activeCtrl=null, settled=false;
       const rememberKey=`kvmem-fs-last-${mode}`;
