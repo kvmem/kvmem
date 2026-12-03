@@ -1,660 +1,660 @@
 {
-  "repository": "https://github.com/smashdog/hipfire.git",
-  "base_commit": "c1061ff001f24d0fd42f575525bee5adc14256c9",
-  "version": "0.4.8",
-  "license": "Apache-2.0",
-  "layout": "external-checkout-with-patches",
-  "shim_header": "hipfire_kvmem_shim.h",
-  "shim_source": "hipfire_kvmem_shim.cpp",
-  "patched_tree": "18b681c3c121024b743dadf25b9c82e7ef669ada",
-  "series": "individual",
-  "previous_series": "upstream-76.json",
-  "patches": [
-    {
-      "id": "escha-baseline",
-      "path": "../patches/hipfire-escha-baseline.patch",
-      "sha256": "86723372844d999103b3e09df34dd27f8ac95e477fc0d0d2eb780fe80c2162c0",
-      "requires": [],
-      "after_tree": "a0eb83192af4e1d43a3c81393042ff1c7c9b5504"
-    },
-    {
-      "id": "tool-recover",
-      "path": "../patches/hipfire-tool-recover.patch",
-      "sha256": "66562ce636334668ac375b048b9c59fed3aea8c6f27861f778ddd567b4cc3302",
-      "requires": [
-        "escha-baseline"
-      ],
-      "after_tree": "fa5ec9f19b6a3812ba149195f795e938aead3d37"
-    },
-    {
-      "id": "codex-responses",
-      "path": "../patches/hipfire-codex-responses.patch",
-      "sha256": "b8271a59aa503d1b99fbe84dc383841d9f83265ef36d15f409e3d15154d0f5ed",
-      "requires": [
-        "tool-recover"
-      ],
-      "after_tree": "39c8e21774e6eb76d0e11589cc3f1478ff887517"
-    },
-    {
-      "id": "bonsai-render",
-      "path": "../patches/hipfire-bonsai-render.patch",
-      "sha256": "b88d5256bce018d2de75b760e469275dd8cb2c1762f606ebd8092bb1cb394aef",
-      "requires": [
-        "codex-responses"
-      ],
-      "after_tree": "74669e3cf25adebfd656d34053dcd2629e4d7233"
-    },
-    {
-      "id": "kvmem",
-      "path": "../patches/hipfire-kvmem-adapter.patch",
-      "sha256": "828f73d99445b581caa82f2893460173646843053bcad8be65dcc3156aa0852d",
-      "requires": [
-        "bonsai-render"
-      ],
-      "after_tree": "805670c37c001dbadbf218efb24702e1bf442028"
-    },
-    {
-      "id": "rdna3-opt",
-      "path": "../patches/hipfire-rdna3-opt.patch",
-      "sha256": "09af6acfaaa991ef284cf9835df8c745309060520c829cb5ddebced5cd564282",
-      "requires": [
-        "kvmem"
-      ],
-      "after_tree": "8bcd0b5b6718f0e34129a76d3f3a4d90dae914c7"
-    },
-    {
-      "id": "spec-accept",
-      "path": "../patches/hipfire-spec-accept.patch",
-      "sha256": "1e6b270914bba123dec3109616a680869a00929b0bb0453aaddcc3798d46802b",
-      "requires": [
-        "rdna3-opt"
-      ],
-      "after_tree": "34c409a3083a7ce193f2f54346edd9b260d11aa3"
-    },
-    {
-      "id": "batch-restore",
-      "path": "../patches/hipfire-batch-restore.patch",
-      "sha256": "0f62d4c9c8c1733bb23a54f39e65f8bd9b08eede528857fd6ff513bd78823b16",
-      "requires": [
-        "spec-accept"
-      ],
-      "after_tree": "b4d82127cf79dea285f206f2c8e5d12eb4b131db"
-    },
-    {
-      "id": "policy-knobs",
-      "path": "../patches/hipfire-policy-knobs.patch",
-      "sha256": "ccae5b011e29ad192e0b68f02c5057456d2bef2207ce8fcc7e07621a37c98077",
-      "requires": [
-        "batch-restore"
-      ],
-      "after_tree": "43e32586d4dc10ae13450dce25a56f9b4f07bd2d"
-    },
-    {
-      "id": "query-span",
-      "path": "../patches/hipfire-query-span.patch",
-      "sha256": "e14e0b70803b6180e62ad56e0da54e1bbd5d4b9b25b9414c79c0fbfedb5d43c9",
-      "requires": [
-        "policy-knobs"
-      ],
-      "after_tree": "d5a00a357f5c181da8ea2ce633287a9093e719d4"
-    },
-    {
-      "id": "softmax-simd",
-      "path": "../patches/hipfire-softmax-simd.patch",
-      "sha256": "46941780c59da7feb908e2e08b86fccfaf0b90983da604e9623875b11294007e",
-      "requires": [
-        "query-span"
-      ],
-      "after_tree": "6109fc1862c2bb64b80fb7ee17050b7c405aa116"
-    },
-    {
-      "id": "layerwise-foundation",
-      "path": "../patches/hipfire-layerwise-foundation-rebased.patch",
-      "sha256": "5a9ca66f844a8623b0f0ed74dcba328151ea980a2b5e00dbc535a5232ac9862c",
-      "requires": [
-        "softmax-simd"
-      ],
-      "after_tree": "b919bdc01d3d816e5355da3e37b1fdda1a2e430e"
-    },
-    {
-      "id": "layerwise-function",
-      "path": "../patches/hipfire-layerwise-function.patch",
-      "sha256": "cddf14ea7c6b5d3c1cfd6976e030831497ae65d3f2f15d72c5d643c644bc1ab6",
-      "requires": [
-        "layerwise-foundation"
-      ],
-      "after_tree": "4fe1de2e7a8e6d23328ab28964b97b7bfd4f1fdf"
-    },
-    {
-      "id": "layerwise-complete",
-      "path": "../patches/hipfire-layerwise-complete.patch",
-      "sha256": "ae7da9c886c38578ed546698713829b386125cbc8209183dc8e82a44758a6ead",
-      "requires": [
-        "layerwise-function"
-      ],
-      "after_tree": "1c406a65a8c286852e4800b5db0227842c08b62d"
-    },
-    {
-      "id": "mtp-foundation",
-      "path": "../patches/hipfire-mtp-foundation.patch",
-      "sha256": "f979ef915fbb007d5e46c8d7185b40e68e18ad49b60f205e5722262e5fdc6560",
-      "requires": [
-        "layerwise-complete"
-      ],
-      "after_tree": "3e54cd863affe57d7bea1df12670b2e3745cb001"
-    },
-    {
-      "id": "mtp-function",
-      "path": "../patches/hipfire-mtp-function.patch",
-      "sha256": "03372d6ca2fc37cc87c88b99f05dee19128ce388cd3c92d3b8c7c0d56de341c9",
-      "requires": [
-        "mtp-foundation"
-      ],
-      "after_tree": "9e706841d6edfe4cdb840c1beac70ab6b88bb3ec"
-    },
-    {
-      "id": "prefix-pin",
-      "path": "../patches/hipfire-prefix-pin.patch",
-      "sha256": "ebd0c57814a3db57639473318989ce8b9735f14267c7e822e523aa70e5bfb1b8",
-      "requires": [
-        "mtp-function"
-      ],
-      "after_tree": "27d09c3d1db30c9d714f440960b23427d39ea9a2"
-    },
-    {
-      "id": "nonq8-mask",
-      "path": "../patches/hipfire-nonq8-mask.patch",
-      "sha256": "91003612dd37a3eaa7e3d3bc0ae34a7a1e65e1cb5babf2c214850f500ad926e2",
-      "requires": [
-        "prefix-pin"
-      ],
-      "after_tree": "ac01ead53e9e9a9aeeb4ae81f09f2c0ebd0717fc"
-    },
-    {
-      "id": "ar-head-aux-coarchive",
-      "path": "../patches/hipfire-ar-head-aux-coarchive.patch",
-      "sha256": "0b5e992f842e3f95bd376097fff4d75b61c40e4902a8eb40ba4aeed8e600207f",
-      "requires": [
-        "nonq8-mask"
-      ],
-      "after_tree": "fa174d936391e5828a436805bc568464fa9d4d57"
-    },
-    {
-      "id": "layerwise-suffix-overflow",
-      "path": "../patches/hipfire-layerwise-suffix-overflow.patch",
-      "sha256": "7fd63a14d595e8e54b459c4658791abd3c69f03b599b66e1ea42391ce3e54083",
-      "requires": [
-        "ar-head-aux-coarchive"
-      ],
-      "after_tree": "fcead2d5230504ef9d1260ec966fa648b4a1473b"
-    },
-    {
-      "id": "kvmem-metrics",
-      "path": "../patches/hipfire-kvmem-metrics.patch",
-      "sha256": "52fa9bb3868704d5ccfa3859046afa5550c3c56abb2dc10e1227a4cb4b6f4786",
-      "requires": [
-        "layerwise-suffix-overflow"
-      ],
-      "after_tree": "49b8434b476d573aae1487622842b83395126256"
-    },
-    {
-      "id": "layerwise-window-import",
-      "path": "../patches/hipfire-layerwise-window-import.patch",
-      "sha256": "c5afc5d4f36c6f3be0fc26b9729140b965f9c68c806fb3057bdb5f36c317e697",
-      "requires": [
-        "kvmem-metrics"
-      ],
-      "after_tree": "987b23870e867f99c69ffb812b3a7c3d9d7f6e62"
-    },
-    {
-      "id": "import-admission",
-      "path": "../patches/hipfire-import-admission.patch",
-      "sha256": "d40d16cfce393605c357b101869128c6bc61c4e4316f4ed7c5b2dab4c113a72c",
-      "requires": [
-        "layerwise-window-import"
-      ],
-      "after_tree": "15106ccd9c5b1c937dfb0b32f111b987d065a51d"
-    },
-    {
-      "id": "import-coverage-fallback",
-      "path": "../patches/hipfire-import-coverage-fallback.patch",
-      "sha256": "0d04fe7d5ea49513aca46927e82624c99dbc35a1a0d213dd512b80c808250e78",
-      "requires": [
-        "import-admission"
-      ],
-      "after_tree": "d8a73b9b3a56247356a56fda9f2e487a7dee03a8"
-    },
-    {
-      "id": "endpoint-coverage",
-      "path": "../patches/hipfire-endpoint-coverage.patch",
-      "sha256": "0d2a57c75cad57d3d786c85b0bbd52a047ee73ef676f1fac05172b3bf221e4b9",
-      "requires": [
-        "import-coverage-fallback"
-      ],
-      "after_tree": "e9db6f12b02e81ac03f47e2361fe058792ceb129"
-    },
-    {
-      "id": "checkpoint-policy",
-      "path": "../patches/hipfire-checkpoint-policy.patch",
-      "sha256": "8b5a400472c1d5d664abc1b6f1d9ae09335e83e163d27d83b37bd855f26618a6",
-      "requires": [
-        "endpoint-coverage"
-      ],
-      "after_tree": "5844ed896c56c99df3681adc96ae0c0675d9dc54"
-    },
-    {
-      "id": "checkpoint-policy-wiring",
-      "path": "../patches/hipfire-checkpoint-policy-wiring.patch",
-      "sha256": "823ed0964ec679a8ac69c4fb9a71d5c8eccb75844d1630d91dadf15f0df4528b",
-      "requires": [
-        "checkpoint-policy"
-      ],
-      "after_tree": "3c348e1299e32e7eb1fcceea809d91d121d8f085"
-    },
-    {
-      "id": "keep-trace",
-      "path": "../patches/hipfire-keep-trace.patch",
-      "sha256": "ac6616d29c7323df8ff1fb50ed5d740e2278fa759f96dc450c488f3a4395767e",
-      "requires": [
-        "checkpoint-policy-wiring"
-      ],
-      "after_tree": "c871825dee1ab731a9bd23fe87203cec67465cd2"
-    },
-    {
-      "id": "content-cache",
-      "path": "../patches/hipfire-content-cache.patch",
-      "sha256": "c8761cabe27eb0bf91ded50a3e5af37f1ef95607220e92d3bbcabca61a20a46d",
-      "requires": [
-        "keep-trace"
-      ],
-      "after_tree": "ac6bca01647c4cdeaf2227c3a60810a7e0f22a6e"
-    },
-    {
-      "id": "content-retention",
-      "path": "../patches/hipfire-content-retention.patch",
-      "sha256": "734e82979819fc3fb68ad1c6d77648351b22b995704b0bd784e35e7d1ca6190e",
-      "requires": [
-        "content-cache"
-      ],
-      "after_tree": "22c9c81a65095b95e06b3659d660c19029cb4011"
-    },
-    {
-      "id": "dflash2-kvmem",
-      "path": "../patches/hipfire-dflash2-kvmem.patch",
-      "sha256": "edcde6bef88ef55c21010656a6d3113709b8fb49dbf47bed535f893887d20385",
-      "requires": [
-        "content-retention"
-      ],
-      "after_tree": "80f70e35a948988ca3b0e88ec7d42cf98fb09102"
-    },
-    {
-      "id": "speculative-interface",
-      "path": "../patches/hipfire-speculative-interface.patch",
-      "sha256": "5f319248e01c5e82e180ee7ecf148d9a95ab040f53547b8b7cbc0412afc0fe14",
-      "requires": [
-        "dflash2-kvmem"
-      ],
-      "after_tree": "012c2cb73a4e88c8ce95881ed1825c4f9b188430"
-    },
-    {
-      "id": "query-span-identity",
-      "path": "../patches/hipfire-query-span-identity.patch",
-      "sha256": "00ebfe3123ffe6b570dd82d6899afc10e94b4c0840385bdc7e140e5c94460b18",
-      "requires": [
-        "speculative-interface"
-      ],
-      "after_tree": "0447420955e0d450dfedfaa19c30679f970b2f17"
-    },
-    {
-      "id": "kv-snapshot",
-      "path": "../patches/hipfire-kv-snapshot.patch",
-      "sha256": "494b8f92fd7e577712ade75cb676103aa0a88cc0aa52fe75d6ec96d9a5451d3f",
-      "requires": [
-        "query-span-identity"
-      ],
-      "after_tree": "1e3eb02dac51eb4d2fb7cd525edfd0b47796d06e"
-    },
-    {
-      "id": "content-directory",
-      "path": "../patches/hipfire-content-directory.patch",
-      "sha256": "0137caf6f4a57ad5377e58aa5783ce1725d9697965909551b874b3bc595d1327",
-      "requires": [
-        "kv-snapshot"
-      ],
-      "after_tree": "cb4192fb696d48d4947cabe4a4ca8b1862462dde"
-    },
-    {
-      "id": "content-ssd",
-      "path": "../patches/hipfire-content-ssd.patch",
-      "sha256": "403afc70c9f2da30665de34234fff9fc4adee9f08f472f4306e8fb3406d33c64",
-      "requires": [
-        "content-directory"
-      ],
-      "after_tree": "39993c39b0132672b51d98645f4ef153d39c6714"
-    },
-    {
-      "id": "content-pack",
-      "path": "../patches/hipfire-content-pack.patch",
-      "sha256": "6b7efe815cc2ee8afbead3190ff7ec4b4ba59b04ec02c53605905e149ec55361",
-      "requires": [
-        "content-ssd"
-      ],
-      "after_tree": "35b7036894983845cc3f35fe7d00a1f7e2f06b67"
-    },
-    {
-      "id": "content-pack-wire",
-      "path": "../patches/hipfire-content-pack-wire.patch",
-      "sha256": "4fc73442cd1820925aff185bc4bec194ff23335ca39b3be21e5dcccb158cc233",
-      "requires": [
-        "content-pack"
-      ],
-      "after_tree": "af9f6d37c91faec26f0bf2431f68234473d23cdb"
-    },
-    {
-      "id": "dn-persist",
-      "path": "../patches/hipfire-dn-persist.patch",
-      "sha256": "bc33176f0c72b1b0cbffd5e4132972c49a52f0a30809ce74682864b376ea89a0",
-      "requires": [
-        "content-pack-wire"
-      ],
-      "after_tree": "a267d755695617a78ecab67c4e2e726f99025a35"
-    },
-    {
-      "id": "endpoint-dn",
-      "path": "../patches/hipfire-endpoint-dn.patch",
-      "sha256": "680506c90ebb274ca44d722ed6ef0f67dfd91f649d95ac59b4c6ef404f386b2e",
-      "requires": [
-        "dn-persist"
-      ],
-      "after_tree": "7f5ca8e806a834783877d585063c66f6d07f62ce"
-    },
-    {
-      "id": "content-single-tier",
-      "path": "../patches/hipfire-content-single-tier.patch",
-      "sha256": "6a61ffdb8a7ffed002bf20652002cb145d0f9038b44702cc102149fd6091ff25",
-      "requires": [
-        "endpoint-dn"
-      ],
-      "after_tree": "168337306ced24fded80dc23f77aee35208da25b"
-    },
-    {
-      "id": "snapshot-origin-inherit",
-      "path": "../patches/hipfire-snapshot-origin-inherit.patch",
-      "sha256": "7f0e4dedd03cf34de9b473cb94838038c4d656b4482e9f6d718872d20a60dc00",
-      "requires": [
-        "content-single-tier"
-      ],
-      "after_tree": "4a8188660f27cc8896fc3f6ce53ee5663d9e7fc6"
-    },
-    {
-      "id": "snapshot-origin-accounting",
-      "path": "../patches/hipfire-snapshot-origin-accounting.patch",
-      "sha256": "a0f7f76392c6ac8cf4ea533c3257692e376045542f3409219907d3b18c9f9028",
-      "requires": [
-        "snapshot-origin-inherit"
-      ],
-      "after_tree": "775625f502d019edd6b1d6ad999559cd5eca5d7f"
-    },
-    {
-      "id": "prefix-demote-reclaim",
-      "path": "../patches/hipfire-prefix-demote-reclaim.patch",
-      "sha256": "a621975333dccf583073b8c0dd5d2f7a624f5175b479c8d1ed650fb688d41265",
-      "requires": [
-        "snapshot-origin-accounting"
-      ],
-      "after_tree": "7ea829013f84f13ebbae3cb44dc12b4462696c92"
-    },
-    {
-      "id": "content-hit-metrics",
-      "path": "../patches/hipfire-content-hit-metrics.patch",
-      "sha256": "573cabce1069a794f297e8e46740b4fb21a49a7d71a4e889c100e0ba2820dae7",
-      "requires": [
-        "prefix-demote-reclaim"
-      ],
-      "after_tree": "fafb4717a7ed2093f276f110108884a93894487b"
-    },
-    {
-      "id": "env-docs-config-owned",
-      "path": "../patches/hipfire-env-docs-config-owned.patch",
-      "sha256": "9f4f6074e647d06ffec4a4ff976105491be1c8426c2be2b93122d9206cc9e9d8",
-      "requires": [
-        "content-hit-metrics"
-      ],
-      "after_tree": "623337daaa90df4772a262a13f0e094ecfe62beb"
-    },
-    {
-      "id": "single-tier-cleanup",
-      "path": "../patches/hipfire-single-tier-cleanup.patch",
-      "sha256": "aaab0062a74f93f2ff277b45d9361674971c85d6b30544a21d9550d928ec39ba",
-      "requires": [
-        "env-docs-config-owned"
-      ],
-      "after_tree": "c20fef3e59438e43f93c56c73ec9fbcb0616601a"
-    },
-    {
-      "id": "cold-import-staging",
-      "path": "../patches/hipfire-cold-import-staging.patch",
-      "sha256": "7b8d42bc377fd9e93c2c21dc48573064b79e69fd59f5017a624a907d39ac3d5b",
-      "requires": [
-        "single-tier-cleanup"
-      ],
-      "after_tree": "823cf8895a3a2761c6890247c41a385876363e93"
-    },
-    {
-      "id": "media-prefix-anchor",
-      "path": "../patches/hipfire-media-prefix-anchor.patch",
-      "sha256": "97b4dea28dc59d59c5d12dd49f8c3d4289d09d732b25e9943343a374bb1faeb0",
-      "requires": [
-        "cold-import-staging"
-      ],
-      "after_tree": "e3ad8da6ea4d254e2b1dd620f24cad9e7829f0c3"
-    },
-    {
-      "id": "vl-media-identity",
-      "path": "../patches/hipfire-vl-media-identity.patch",
-      "sha256": "f2f8103893dad8df7f22d26dd64a9df73085a5558569e60e6c7452373d768509",
-      "requires": [
-        "media-prefix-anchor"
-      ],
-      "after_tree": "e30f89a48f6a55a3381f637bead0d4484e7b382a"
-    },
-    {
-      "id": "vl-media-refreeze",
-      "path": "../patches/hipfire-vl-media-refreeze.patch",
-      "sha256": "bb8ffaf882985dbc12dd54d0fa23827d8eb70753ee203577e56351f330eb92d6",
-      "requires": [
-        "vl-media-identity"
-      ],
-      "after_tree": "5f91a95e76952e8b41982aa5858134e32bd23750"
-    },
-    {
-      "id": "vl-reuse-finish",
-      "path": "../patches/hipfire-vl-reuse-finish.patch",
-      "sha256": "cc130997a1f9eb6dc2693371bfcfaa7080ed6fd3f5184a90f24fbef7a20b224d",
-      "requires": [
-        "vl-media-refreeze"
-      ],
-      "after_tree": "fbb7e645668c24c02afa5041a0d5699c4266a020"
-    },
-    {
-      "id": "layerwise-vl-admission",
-      "path": "../patches/hipfire-layerwise-vl-admission.patch",
-      "sha256": "18a54950050b459ae08e929b3636ea4c6026520dd7349aa6a1633087ef302020",
-      "requires": [
-        "vl-reuse-finish"
-      ],
-      "after_tree": "5f6ef5ad0a80bffaab13a590e9f1a5f36374260b"
-    },
-    {
-      "id": "media-replay-probe",
-      "path": "../patches/hipfire-media-replay-probe.patch",
-      "sha256": "ffd5338d8b5f113da889d52d113e13812e0891ffcd30b1cb6552ab68cbc9687c",
-      "requires": [
-        "layerwise-vl-admission"
-      ],
-      "after_tree": "334605721bc0cfc30112094bf4c2e0610c4637be"
-    },
-    {
-      "id": "content-pack-io",
-      "path": "../patches/hipfire-content-pack-io.patch",
-      "sha256": "f79073414ef8ced4ee7328e244ba8dc8e5412093438ef9bca481dc4fcda971dd",
-      "requires": [
-        "media-replay-probe"
-      ],
-      "after_tree": "f3031ec75fa8ae81ebd1b9aec2c2ce3e4e2a72c7"
-    },
-    {
-      "id": "rdna3-weight-prefill",
-      "path": "../patches/hipfire-rdna3-weight-prefill.patch",
-      "sha256": "4ef5873672f47ff463d9f93ed530f75ee7e4065ea49653b3915d73ed108a7989",
-      "requires": [
-        "content-pack-io"
-      ],
-      "after_tree": "8ac071563256b9ca88552a3bb455669d47a42540"
-    },
-    {
-      "id": "mtp-complete",
-      "path": "../patches/hipfire-mtp-complete.patch",
-      "sha256": "08443a6869317c8d84dca5eb6357f0d5a9b890ac847dc301b939cbd48fe9a4b1",
-      "requires": [
-        "rdna3-weight-prefill"
-      ],
-      "after_tree": "03e80059f0ee28d907daa921adc0c75c939401f4"
-    },
-    {
-      "id": "legacy-contract",
-      "path": "../patches/hipfire-legacy-contract.patch",
-      "sha256": "25714117cd1b677db6d9f1e6276bbd1ecafe5aece2fb47109d6c603341587203",
-      "requires": [
-        "mtp-complete"
-      ],
-      "after_tree": "66bd32cdd682d232ab42b6a7bc65979e3f91d1b7"
-    },
-    {
-      "id": "think-recovery",
-      "path": "../patches/hipfire-think-recovery.patch",
-      "sha256": "80e08ad796b0ca797fd036d0219b21fc816142f66f5668de71388970192a0cc2",
-      "requires": [
-        "legacy-contract"
-      ],
-      "after_tree": "f48fb6fc27c3f1f827f9a8ce4ec1914a3b7f738f"
-    },
-    {
-      "id": "legacy-budget-clamp",
-      "path": "../patches/hipfire-legacy-budget-clamp.patch",
-      "sha256": "bd761aee1edc62f8c238017e89919fbf83f2421674b2f4e9fb98618d2d7b7685",
-      "requires": [
-        "think-recovery"
-      ],
-      "after_tree": "fdac1cea8c129ab1261ee8b867d80b61914f1f53"
-    },
-    {
-      "id": "think-budget-emitter",
-      "path": "../patches/hipfire-think-budget-emitter.patch",
-      "sha256": "5da90e420622f5bffec1be702f2a8332f443b09dcc12c77d8a4b9bf5d1a7c046",
-      "requires": [
-        "legacy-budget-clamp"
-      ],
-      "after_tree": "da65c8893a7abca9c01d488cfbe52e65ef091d95"
-    },
-    {
-      "id": "think-knobs-answer-room",
-      "path": "../patches/hipfire-think-knobs-answer-room.patch",
-      "sha256": "17cdeb2c243321c2c3d4029527e35cb66041ec2ef95b1e2c3d7318c9b7bfa036",
-      "requires": [
-        "think-budget-emitter"
-      ],
-      "after_tree": "8a052d121ee6b2f825c34706fef627a1ead3b7f5"
-    },
-    {
-      "id": "sequential-loop-recovery",
-      "path": "../patches/hipfire-sequential-loop-recovery.patch",
-      "sha256": "bdfa57bcfd6c50622d7698b3e38dd19d4a9ab54eaf639b9dde8dcfa0cc61b709",
-      "requires": [
-        "think-knobs-answer-room"
-      ],
-      "after_tree": "c16cf50bc85bd16601dd3bf45019e0a80f44e36c"
-    },
-    {
-      "id": "fork-k2-k13-requeue",
-      "path": "../patches/hipfire-fork-k2-k13-requeue.patch",
-      "sha256": "df0a1f563b01917acfc870144596fad01cb48bebe8f68496bd0fed63a8b53d7d",
-      "requires": [
-        "sequential-loop-recovery"
-      ],
-      "after_tree": "e7a47d01e80181aae201dcc5de6d0bd50fd488bb"
-    },
-    {
-      "id": "kvmem-full-takeover",
-      "path": "../patches/hipfire-kvmem-full-takeover.patch",
-      "sha256": "88bbdafbb4663b4040fcba145bfea00bcc25ee087c2e7177faa42f46f9aea88a",
-      "requires": [
-        "fork-k2-k13-requeue"
-      ],
-      "after_tree": "51099d0cb4bb5bbd78b88891e4101ff1f31ac0fc"
-    },
-    {
-      "id": "ui-capability-inspect",
-      "path": "../patches/hipfire-ui-capability-inspect.patch",
-      "sha256": "c8c310443252710930e8496cfcce7284814948b263e4783f5bda81d998ee3362",
-      "requires": [
-        "kvmem-full-takeover"
-      ],
-      "after_tree": "a1985cb502990434b6e6d071a7469a698d1c1cc9"
-    },
-    {
-      "id": "layerwise-feed-capture",
-      "path": "../patches/hipfire-layerwise-feed-capture.patch",
-      "sha256": "00c96de0c60e6ebfe2b9057acb0acd40cd1fe9fc6fad9bb861087219d234f0bc",
-      "requires": [
-        "ui-capability-inspect"
-      ],
-      "after_tree": "2ddae90e7d69c37aa580cd3fb72634530ee61bd5"
-    },
-    {
-      "id": "layerwise-no-refresh",
-      "path": "../patches/hipfire-layerwise-no-refresh.patch",
-      "sha256": "280185a1bd71339cf43cb9e65be208f8d09a221ec3a39fd4edae74ee93c4ba33",
-      "requires": [
-        "layerwise-feed-capture"
-      ],
-      "after_tree": "0c1769b8bd6211e3b230f80cb2eb06b2577fac02"
-    },
-    {
-      "id": "vl-multislot",
-      "path": "../patches/hipfire-group-03-vl-multislot.patch",
-      "sha256": "380f10e64362abc0430eaf41b1138d901aafb8ea2708c26ed74d8de52cb89ff3",
-      "requires": [
-        "layerwise-no-refresh"
-      ],
-      "after_tree": "4f3aa2775a25c3f0e6132a971cb3fbe93205db19"
-    },
-    {
-      "id": "verify-paged-min-ctx",
-      "path": "../patches/hipfire-group-04-verify-paged-min-ctx.patch",
-      "sha256": "af4661a6555d5706de3124f03c8643846a7b4a2013219bfcede5ac1cfed7db91",
-      "requires": [
-        "vl-multislot"
-      ],
-      "after_tree": "5977901736ff2015e64ccf9fb3cf05fe6a499bf6"
-    },
-    {
-      "id": "serve-monitor-fields",
-      "path": "../patches/hipfire-group-05-serve-monitor-fields.patch",
-      "sha256": "2886388148f3a911df6cbdacc46ab4873d509c106739d2a91ecb45d4bcf082e5",
-      "requires": [
-        "verify-paged-min-ctx"
-      ],
-      "after_tree": "570e608ed3d4a6be19b3391357224b5255af8f38"
-    },
-    {
-      "id": "anchor-spec-resume",
-      "path": "../patches/hipfire-group-06-anchor-spec-resume.patch",
-      "sha256": "03faaf53303ab6006040e54b337599606581f0fb9e22ecc15208ff7540e26b90",
-      "requires": [
-        "serve-monitor-fields"
-      ],
-      "after_tree": "18b681c3c121024b743dadf25b9c82e7ef669ada"
-    }
-  ]
+ "repository": "https://github.com/smashdog/hipfire.git",
+ "base_commit": "c1061ff001f24d0fd42f575525bee5adc14256c9",
+ "version": "0.4.8",
+ "license": "Apache-2.0",
+ "layout": "external-checkout-with-patches",
+ "shim_header": "hipfire_kvmem_shim.h",
+ "shim_source": "hipfire_kvmem_shim.cpp",
+ "patched_tree": "9c354a17770bf1044c1959fedd7ad0949af3f87c",
+ "series": "individual",
+ "previous_series": "upstream-76.json",
+ "patches": [
+  {
+   "id": "escha-baseline",
+   "path": "../patches/hipfire-escha-baseline.patch",
+   "sha256": "86723372844d999103b3e09df34dd27f8ac95e477fc0d0d2eb780fe80c2162c0",
+   "requires": [],
+   "after_tree": "a0eb83192af4e1d43a3c81393042ff1c7c9b5504"
+  },
+  {
+   "id": "tool-recover",
+   "path": "../patches/hipfire-tool-recover.patch",
+   "sha256": "66562ce636334668ac375b048b9c59fed3aea8c6f27861f778ddd567b4cc3302",
+   "requires": [
+    "escha-baseline"
+   ],
+   "after_tree": "fa5ec9f19b6a3812ba149195f795e938aead3d37"
+  },
+  {
+   "id": "codex-responses",
+   "path": "../patches/hipfire-codex-responses.patch",
+   "sha256": "b8271a59aa503d1b99fbe84dc383841d9f83265ef36d15f409e3d15154d0f5ed",
+   "requires": [
+    "tool-recover"
+   ],
+   "after_tree": "39c8e21774e6eb76d0e11589cc3f1478ff887517"
+  },
+  {
+   "id": "bonsai-render",
+   "path": "../patches/hipfire-bonsai-render.patch",
+   "sha256": "b88d5256bce018d2de75b760e469275dd8cb2c1762f606ebd8092bb1cb394aef",
+   "requires": [
+    "codex-responses"
+   ],
+   "after_tree": "74669e3cf25adebfd656d34053dcd2629e4d7233"
+  },
+  {
+   "id": "kvmem",
+   "path": "../patches/hipfire-kvmem-adapter.patch",
+   "sha256": "828f73d99445b581caa82f2893460173646843053bcad8be65dcc3156aa0852d",
+   "requires": [
+    "bonsai-render"
+   ],
+   "after_tree": "805670c37c001dbadbf218efb24702e1bf442028"
+  },
+  {
+   "id": "rdna3-opt",
+   "path": "../patches/hipfire-rdna3-opt.patch",
+   "sha256": "09af6acfaaa991ef284cf9835df8c745309060520c829cb5ddebced5cd564282",
+   "requires": [
+    "kvmem"
+   ],
+   "after_tree": "8bcd0b5b6718f0e34129a76d3f3a4d90dae914c7"
+  },
+  {
+   "id": "spec-accept",
+   "path": "../patches/hipfire-spec-accept.patch",
+   "sha256": "1e6b270914bba123dec3109616a680869a00929b0bb0453aaddcc3798d46802b",
+   "requires": [
+    "rdna3-opt"
+   ],
+   "after_tree": "34c409a3083a7ce193f2f54346edd9b260d11aa3"
+  },
+  {
+   "id": "batch-restore",
+   "path": "../patches/hipfire-batch-restore.patch",
+   "sha256": "0f62d4c9c8c1733bb23a54f39e65f8bd9b08eede528857fd6ff513bd78823b16",
+   "requires": [
+    "spec-accept"
+   ],
+   "after_tree": "b4d82127cf79dea285f206f2c8e5d12eb4b131db"
+  },
+  {
+   "id": "policy-knobs",
+   "path": "../patches/hipfire-policy-knobs.patch",
+   "sha256": "ccae5b011e29ad192e0b68f02c5057456d2bef2207ce8fcc7e07621a37c98077",
+   "requires": [
+    "batch-restore"
+   ],
+   "after_tree": "43e32586d4dc10ae13450dce25a56f9b4f07bd2d"
+  },
+  {
+   "id": "query-span",
+   "path": "../patches/hipfire-query-span.patch",
+   "sha256": "e14e0b70803b6180e62ad56e0da54e1bbd5d4b9b25b9414c79c0fbfedb5d43c9",
+   "requires": [
+    "policy-knobs"
+   ],
+   "after_tree": "d5a00a357f5c181da8ea2ce633287a9093e719d4"
+  },
+  {
+   "id": "softmax-simd",
+   "path": "../patches/hipfire-softmax-simd.patch",
+   "sha256": "46941780c59da7feb908e2e08b86fccfaf0b90983da604e9623875b11294007e",
+   "requires": [
+    "query-span"
+   ],
+   "after_tree": "6109fc1862c2bb64b80fb7ee17050b7c405aa116"
+  },
+  {
+   "id": "layerwise-foundation",
+   "path": "../patches/hipfire-layerwise-foundation-rebased.patch",
+   "sha256": "5a9ca66f844a8623b0f0ed74dcba328151ea980a2b5e00dbc535a5232ac9862c",
+   "requires": [
+    "softmax-simd"
+   ],
+   "after_tree": "b919bdc01d3d816e5355da3e37b1fdda1a2e430e"
+  },
+  {
+   "id": "layerwise-function",
+   "path": "../patches/hipfire-layerwise-function.patch",
+   "sha256": "cddf14ea7c6b5d3c1cfd6976e030831497ae65d3f2f15d72c5d643c644bc1ab6",
+   "requires": [
+    "layerwise-foundation"
+   ],
+   "after_tree": "4fe1de2e7a8e6d23328ab28964b97b7bfd4f1fdf"
+  },
+  {
+   "id": "layerwise-complete",
+   "path": "../patches/hipfire-layerwise-complete.patch",
+   "sha256": "ae7da9c886c38578ed546698713829b386125cbc8209183dc8e82a44758a6ead",
+   "requires": [
+    "layerwise-function"
+   ],
+   "after_tree": "1c406a65a8c286852e4800b5db0227842c08b62d"
+  },
+  {
+   "id": "mtp-foundation",
+   "path": "../patches/hipfire-mtp-foundation.patch",
+   "sha256": "f979ef915fbb007d5e46c8d7185b40e68e18ad49b60f205e5722262e5fdc6560",
+   "requires": [
+    "layerwise-complete"
+   ],
+   "after_tree": "3e54cd863affe57d7bea1df12670b2e3745cb001"
+  },
+  {
+   "id": "mtp-function",
+   "path": "../patches/hipfire-mtp-function.patch",
+   "sha256": "03372d6ca2fc37cc87c88b99f05dee19128ce388cd3c92d3b8c7c0d56de341c9",
+   "requires": [
+    "mtp-foundation"
+   ],
+   "after_tree": "9e706841d6edfe4cdb840c1beac70ab6b88bb3ec"
+  },
+  {
+   "id": "prefix-pin",
+   "path": "../patches/hipfire-prefix-pin.patch",
+   "sha256": "ebd0c57814a3db57639473318989ce8b9735f14267c7e822e523aa70e5bfb1b8",
+   "requires": [
+    "mtp-function"
+   ],
+   "after_tree": "27d09c3d1db30c9d714f440960b23427d39ea9a2"
+  },
+  {
+   "id": "nonq8-mask",
+   "path": "../patches/hipfire-nonq8-mask.patch",
+   "sha256": "91003612dd37a3eaa7e3d3bc0ae34a7a1e65e1cb5babf2c214850f500ad926e2",
+   "requires": [
+    "prefix-pin"
+   ],
+   "after_tree": "ac01ead53e9e9a9aeeb4ae81f09f2c0ebd0717fc"
+  },
+  {
+   "id": "ar-head-aux-coarchive",
+   "path": "../patches/hipfire-ar-head-aux-coarchive.patch",
+   "sha256": "0b5e992f842e3f95bd376097fff4d75b61c40e4902a8eb40ba4aeed8e600207f",
+   "requires": [
+    "nonq8-mask"
+   ],
+   "after_tree": "fa174d936391e5828a436805bc568464fa9d4d57"
+  },
+  {
+   "id": "layerwise-suffix-overflow",
+   "path": "../patches/hipfire-layerwise-suffix-overflow.patch",
+   "sha256": "7fd63a14d595e8e54b459c4658791abd3c69f03b599b66e1ea42391ce3e54083",
+   "requires": [
+    "ar-head-aux-coarchive"
+   ],
+   "after_tree": "fcead2d5230504ef9d1260ec966fa648b4a1473b"
+  },
+  {
+   "id": "kvmem-metrics",
+   "path": "../patches/hipfire-kvmem-metrics.patch",
+   "sha256": "52fa9bb3868704d5ccfa3859046afa5550c3c56abb2dc10e1227a4cb4b6f4786",
+   "requires": [
+    "layerwise-suffix-overflow"
+   ],
+   "after_tree": "49b8434b476d573aae1487622842b83395126256"
+  },
+  {
+   "id": "layerwise-window-import",
+   "path": "../patches/hipfire-layerwise-window-import.patch",
+   "sha256": "c5afc5d4f36c6f3be0fc26b9729140b965f9c68c806fb3057bdb5f36c317e697",
+   "requires": [
+    "kvmem-metrics"
+   ],
+   "after_tree": "987b23870e867f99c69ffb812b3a7c3d9d7f6e62"
+  },
+  {
+   "id": "import-admission",
+   "path": "../patches/hipfire-import-admission.patch",
+   "sha256": "d40d16cfce393605c357b101869128c6bc61c4e4316f4ed7c5b2dab4c113a72c",
+   "requires": [
+    "layerwise-window-import"
+   ],
+   "after_tree": "15106ccd9c5b1c937dfb0b32f111b987d065a51d"
+  },
+  {
+   "id": "import-coverage-fallback",
+   "path": "../patches/hipfire-import-coverage-fallback.patch",
+   "sha256": "0d04fe7d5ea49513aca46927e82624c99dbc35a1a0d213dd512b80c808250e78",
+   "requires": [
+    "import-admission"
+   ],
+   "after_tree": "d8a73b9b3a56247356a56fda9f2e487a7dee03a8"
+  },
+  {
+   "id": "endpoint-coverage",
+   "path": "../patches/hipfire-endpoint-coverage.patch",
+   "sha256": "0d2a57c75cad57d3d786c85b0bbd52a047ee73ef676f1fac05172b3bf221e4b9",
+   "requires": [
+    "import-coverage-fallback"
+   ],
+   "after_tree": "e9db6f12b02e81ac03f47e2361fe058792ceb129"
+  },
+  {
+   "id": "checkpoint-policy",
+   "path": "../patches/hipfire-checkpoint-policy.patch",
+   "sha256": "8b5a400472c1d5d664abc1b6f1d9ae09335e83e163d27d83b37bd855f26618a6",
+   "requires": [
+    "endpoint-coverage"
+   ],
+   "after_tree": "5844ed896c56c99df3681adc96ae0c0675d9dc54"
+  },
+  {
+   "id": "checkpoint-policy-wiring",
+   "path": "../patches/hipfire-checkpoint-policy-wiring.patch",
+   "sha256": "823ed0964ec679a8ac69c4fb9a71d5c8eccb75844d1630d91dadf15f0df4528b",
+   "requires": [
+    "checkpoint-policy"
+   ],
+   "after_tree": "3c348e1299e32e7eb1fcceea809d91d121d8f085"
+  },
+  {
+   "id": "keep-trace",
+   "path": "../patches/hipfire-keep-trace.patch",
+   "sha256": "ac6616d29c7323df8ff1fb50ed5d740e2278fa759f96dc450c488f3a4395767e",
+   "requires": [
+    "checkpoint-policy-wiring"
+   ],
+   "after_tree": "c871825dee1ab731a9bd23fe87203cec67465cd2"
+  },
+  {
+   "id": "content-cache",
+   "path": "../patches/hipfire-content-cache.patch",
+   "sha256": "c8761cabe27eb0bf91ded50a3e5af37f1ef95607220e92d3bbcabca61a20a46d",
+   "requires": [
+    "keep-trace"
+   ],
+   "after_tree": "ac6bca01647c4cdeaf2227c3a60810a7e0f22a6e"
+  },
+  {
+   "id": "content-retention",
+   "path": "../patches/hipfire-content-retention.patch",
+   "sha256": "734e82979819fc3fb68ad1c6d77648351b22b995704b0bd784e35e7d1ca6190e",
+   "requires": [
+    "content-cache"
+   ],
+   "after_tree": "22c9c81a65095b95e06b3659d660c19029cb4011"
+  },
+  {
+   "id": "dflash2-kvmem",
+   "path": "../patches/hipfire-dflash2-kvmem.patch",
+   "sha256": "edcde6bef88ef55c21010656a6d3113709b8fb49dbf47bed535f893887d20385",
+   "requires": [
+    "content-retention"
+   ],
+   "after_tree": "80f70e35a948988ca3b0e88ec7d42cf98fb09102"
+  },
+  {
+   "id": "speculative-interface",
+   "path": "../patches/hipfire-speculative-interface.patch",
+   "sha256": "5f319248e01c5e82e180ee7ecf148d9a95ab040f53547b8b7cbc0412afc0fe14",
+   "requires": [
+    "dflash2-kvmem"
+   ],
+   "after_tree": "012c2cb73a4e88c8ce95881ed1825c4f9b188430"
+  },
+  {
+   "id": "query-span-identity",
+   "path": "../patches/hipfire-query-span-identity.patch",
+   "sha256": "00ebfe3123ffe6b570dd82d6899afc10e94b4c0840385bdc7e140e5c94460b18",
+   "requires": [
+    "speculative-interface"
+   ],
+   "after_tree": "0447420955e0d450dfedfaa19c30679f970b2f17"
+  },
+  {
+   "id": "kv-snapshot",
+   "path": "../patches/hipfire-kv-snapshot.patch",
+   "sha256": "494b8f92fd7e577712ade75cb676103aa0a88cc0aa52fe75d6ec96d9a5451d3f",
+   "requires": [
+    "query-span-identity"
+   ],
+   "after_tree": "1e3eb02dac51eb4d2fb7cd525edfd0b47796d06e"
+  },
+  {
+   "id": "content-directory",
+   "path": "../patches/hipfire-content-directory.patch",
+   "sha256": "0137caf6f4a57ad5377e58aa5783ce1725d9697965909551b874b3bc595d1327",
+   "requires": [
+    "kv-snapshot"
+   ],
+   "after_tree": "cb4192fb696d48d4947cabe4a4ca8b1862462dde"
+  },
+  {
+   "id": "content-ssd",
+   "path": "../patches/hipfire-content-ssd.patch",
+   "sha256": "403afc70c9f2da30665de34234fff9fc4adee9f08f472f4306e8fb3406d33c64",
+   "requires": [
+    "content-directory"
+   ],
+   "after_tree": "39993c39b0132672b51d98645f4ef153d39c6714"
+  },
+  {
+   "id": "content-pack",
+   "path": "../patches/hipfire-content-pack.patch",
+   "sha256": "6b7efe815cc2ee8afbead3190ff7ec4b4ba59b04ec02c53605905e149ec55361",
+   "requires": [
+    "content-ssd"
+   ],
+   "after_tree": "35b7036894983845cc3f35fe7d00a1f7e2f06b67"
+  },
+  {
+   "id": "content-pack-wire",
+   "path": "../patches/hipfire-content-pack-wire.patch",
+   "sha256": "4fc73442cd1820925aff185bc4bec194ff23335ca39b3be21e5dcccb158cc233",
+   "requires": [
+    "content-pack"
+   ],
+   "after_tree": "af9f6d37c91faec26f0bf2431f68234473d23cdb"
+  },
+  {
+   "id": "dn-persist",
+   "path": "../patches/hipfire-dn-persist.patch",
+   "sha256": "bc33176f0c72b1b0cbffd5e4132972c49a52f0a30809ce74682864b376ea89a0",
+   "requires": [
+    "content-pack-wire"
+   ],
+   "after_tree": "a267d755695617a78ecab67c4e2e726f99025a35"
+  },
+  {
+   "id": "endpoint-dn",
+   "path": "../patches/hipfire-endpoint-dn.patch",
+   "sha256": "680506c90ebb274ca44d722ed6ef0f67dfd91f649d95ac59b4c6ef404f386b2e",
+   "requires": [
+    "dn-persist"
+   ],
+   "after_tree": "7f5ca8e806a834783877d585063c66f6d07f62ce"
+  },
+  {
+   "id": "content-single-tier",
+   "path": "../patches/hipfire-content-single-tier.patch",
+   "sha256": "6a61ffdb8a7ffed002bf20652002cb145d0f9038b44702cc102149fd6091ff25",
+   "requires": [
+    "endpoint-dn"
+   ],
+   "after_tree": "168337306ced24fded80dc23f77aee35208da25b"
+  },
+  {
+   "id": "snapshot-origin-inherit",
+   "path": "../patches/hipfire-snapshot-origin-inherit.patch",
+   "sha256": "7f0e4dedd03cf34de9b473cb94838038c4d656b4482e9f6d718872d20a60dc00",
+   "requires": [
+    "content-single-tier"
+   ],
+   "after_tree": "4a8188660f27cc8896fc3f6ce53ee5663d9e7fc6"
+  },
+  {
+   "id": "snapshot-origin-accounting",
+   "path": "../patches/hipfire-snapshot-origin-accounting.patch",
+   "sha256": "a0f7f76392c6ac8cf4ea533c3257692e376045542f3409219907d3b18c9f9028",
+   "requires": [
+    "snapshot-origin-inherit"
+   ],
+   "after_tree": "775625f502d019edd6b1d6ad999559cd5eca5d7f"
+  },
+  {
+   "id": "prefix-demote-reclaim",
+   "path": "../patches/hipfire-prefix-demote-reclaim.patch",
+   "sha256": "a621975333dccf583073b8c0dd5d2f7a624f5175b479c8d1ed650fb688d41265",
+   "requires": [
+    "snapshot-origin-accounting"
+   ],
+   "after_tree": "7ea829013f84f13ebbae3cb44dc12b4462696c92"
+  },
+  {
+   "id": "content-hit-metrics",
+   "path": "../patches/hipfire-content-hit-metrics.patch",
+   "sha256": "573cabce1069a794f297e8e46740b4fb21a49a7d71a4e889c100e0ba2820dae7",
+   "requires": [
+    "prefix-demote-reclaim"
+   ],
+   "after_tree": "fafb4717a7ed2093f276f110108884a93894487b"
+  },
+  {
+   "id": "env-docs-config-owned",
+   "path": "../patches/hipfire-env-docs-config-owned.patch",
+   "sha256": "9f4f6074e647d06ffec4a4ff976105491be1c8426c2be2b93122d9206cc9e9d8",
+   "requires": [
+    "content-hit-metrics"
+   ],
+   "after_tree": "623337daaa90df4772a262a13f0e094ecfe62beb"
+  },
+  {
+   "id": "single-tier-cleanup",
+   "path": "../patches/hipfire-single-tier-cleanup.patch",
+   "sha256": "aaab0062a74f93f2ff277b45d9361674971c85d6b30544a21d9550d928ec39ba",
+   "requires": [
+    "env-docs-config-owned"
+   ],
+   "after_tree": "c20fef3e59438e43f93c56c73ec9fbcb0616601a"
+  },
+  {
+   "id": "cold-import-staging",
+   "path": "../patches/hipfire-cold-import-staging.patch",
+   "sha256": "7b8d42bc377fd9e93c2c21dc48573064b79e69fd59f5017a624a907d39ac3d5b",
+   "requires": [
+    "single-tier-cleanup"
+   ],
+   "after_tree": "823cf8895a3a2761c6890247c41a385876363e93"
+  },
+  {
+   "id": "media-prefix-anchor",
+   "path": "../patches/hipfire-media-prefix-anchor.patch",
+   "sha256": "97b4dea28dc59d59c5d12dd49f8c3d4289d09d732b25e9943343a374bb1faeb0",
+   "requires": [
+    "cold-import-staging"
+   ],
+   "after_tree": "e3ad8da6ea4d254e2b1dd620f24cad9e7829f0c3"
+  },
+  {
+   "id": "vl-media-identity",
+   "path": "../patches/hipfire-vl-media-identity.patch",
+   "sha256": "f2f8103893dad8df7f22d26dd64a9df73085a5558569e60e6c7452373d768509",
+   "requires": [
+    "media-prefix-anchor"
+   ],
+   "after_tree": "e30f89a48f6a55a3381f637bead0d4484e7b382a"
+  },
+  {
+   "id": "vl-media-refreeze",
+   "path": "../patches/hipfire-vl-media-refreeze.patch",
+   "sha256": "bb8ffaf882985dbc12dd54d0fa23827d8eb70753ee203577e56351f330eb92d6",
+   "requires": [
+    "vl-media-identity"
+   ],
+   "after_tree": "5f91a95e76952e8b41982aa5858134e32bd23750"
+  },
+  {
+   "id": "vl-reuse-finish",
+   "path": "../patches/hipfire-vl-reuse-finish.patch",
+   "sha256": "cc130997a1f9eb6dc2693371bfcfaa7080ed6fd3f5184a90f24fbef7a20b224d",
+   "requires": [
+    "vl-media-refreeze"
+   ],
+   "after_tree": "fbb7e645668c24c02afa5041a0d5699c4266a020"
+  },
+  {
+   "id": "layerwise-vl-admission",
+   "path": "../patches/hipfire-layerwise-vl-admission.patch",
+   "sha256": "18a54950050b459ae08e929b3636ea4c6026520dd7349aa6a1633087ef302020",
+   "requires": [
+    "vl-reuse-finish"
+   ],
+   "after_tree": "5f6ef5ad0a80bffaab13a590e9f1a5f36374260b"
+  },
+  {
+   "id": "media-replay-probe",
+   "path": "../patches/hipfire-media-replay-probe.patch",
+   "sha256": "ffd5338d8b5f113da889d52d113e13812e0891ffcd30b1cb6552ab68cbc9687c",
+   "requires": [
+    "layerwise-vl-admission"
+   ],
+   "after_tree": "334605721bc0cfc30112094bf4c2e0610c4637be"
+  },
+  {
+   "id": "content-pack-io",
+   "path": "../patches/hipfire-content-pack-io.patch",
+   "sha256": "f79073414ef8ced4ee7328e244ba8dc8e5412093438ef9bca481dc4fcda971dd",
+   "requires": [
+    "media-replay-probe"
+   ],
+   "after_tree": "f3031ec75fa8ae81ebd1b9aec2c2ce3e4e2a72c7"
+  },
+  {
+   "id": "rdna3-weight-prefill",
+   "path": "../patches/hipfire-rdna3-weight-prefill.patch",
+   "sha256": "4ef5873672f47ff463d9f93ed530f75ee7e4065ea49653b3915d73ed108a7989",
+   "requires": [
+    "content-pack-io"
+   ],
+   "after_tree": "8ac071563256b9ca88552a3bb455669d47a42540"
+  },
+  {
+   "id": "mtp-complete",
+   "path": "../patches/hipfire-mtp-complete.patch",
+   "sha256": "08443a6869317c8d84dca5eb6357f0d5a9b890ac847dc301b939cbd48fe9a4b1",
+   "requires": [
+    "rdna3-weight-prefill"
+   ],
+   "after_tree": "03e80059f0ee28d907daa921adc0c75c939401f4"
+  },
+  {
+   "id": "legacy-contract",
+   "path": "../patches/hipfire-legacy-contract.patch",
+   "sha256": "25714117cd1b677db6d9f1e6276bbd1ecafe5aece2fb47109d6c603341587203",
+   "requires": [
+    "mtp-complete"
+   ],
+   "after_tree": "66bd32cdd682d232ab42b6a7bc65979e3f91d1b7"
+  },
+  {
+   "id": "think-recovery",
+   "path": "../patches/hipfire-think-recovery.patch",
+   "sha256": "80e08ad796b0ca797fd036d0219b21fc816142f66f5668de71388970192a0cc2",
+   "requires": [
+    "legacy-contract"
+   ],
+   "after_tree": "f48fb6fc27c3f1f827f9a8ce4ec1914a3b7f738f"
+  },
+  {
+   "id": "legacy-budget-clamp",
+   "path": "../patches/hipfire-legacy-budget-clamp.patch",
+   "sha256": "bd761aee1edc62f8c238017e89919fbf83f2421674b2f4e9fb98618d2d7b7685",
+   "requires": [
+    "think-recovery"
+   ],
+   "after_tree": "fdac1cea8c129ab1261ee8b867d80b61914f1f53"
+  },
+  {
+   "id": "think-budget-emitter",
+   "path": "../patches/hipfire-think-budget-emitter.patch",
+   "sha256": "5da90e420622f5bffec1be702f2a8332f443b09dcc12c77d8a4b9bf5d1a7c046",
+   "requires": [
+    "legacy-budget-clamp"
+   ],
+   "after_tree": "da65c8893a7abca9c01d488cfbe52e65ef091d95"
+  },
+  {
+   "id": "think-knobs-answer-room",
+   "path": "../patches/hipfire-think-knobs-answer-room.patch",
+   "sha256": "17cdeb2c243321c2c3d4029527e35cb66041ec2ef95b1e2c3d7318c9b7bfa036",
+   "requires": [
+    "think-budget-emitter"
+   ],
+   "after_tree": "8a052d121ee6b2f825c34706fef627a1ead3b7f5"
+  },
+  {
+   "id": "sequential-loop-recovery",
+   "path": "../patches/hipfire-sequential-loop-recovery.patch",
+   "sha256": "bdfa57bcfd6c50622d7698b3e38dd19d4a9ab54eaf639b9dde8dcfa0cc61b709",
+   "requires": [
+    "think-knobs-answer-room"
+   ],
+   "after_tree": "c16cf50bc85bd16601dd3bf45019e0a80f44e36c"
+  },
+  {
+   "id": "fork-k2-k13-requeue",
+   "path": "../patches/hipfire-fork-k2-k13-requeue.patch",
+   "sha256": "df0a1f563b01917acfc870144596fad01cb48bebe8f68496bd0fed63a8b53d7d",
+   "requires": [
+    "sequential-loop-recovery"
+   ],
+   "after_tree": "e7a47d01e80181aae201dcc5de6d0bd50fd488bb"
+  },
+  {
+   "id": "kvmem-full-takeover",
+   "path": "../patches/hipfire-kvmem-full-takeover.patch",
+   "sha256": "88bbdafbb4663b4040fcba145bfea00bcc25ee087c2e7177faa42f46f9aea88a",
+   "requires": [
+    "fork-k2-k13-requeue"
+   ],
+   "after_tree": "51099d0cb4bb5bbd78b88891e4101ff1f31ac0fc"
+  },
+  {
+   "id": "ui-capability-inspect",
+   "path": "../patches/hipfire-ui-capability-inspect.patch",
+   "sha256": "c8c310443252710930e8496cfcce7284814948b263e4783f5bda81d998ee3362",
+   "requires": [
+    "kvmem-full-takeover"
+   ],
+   "after_tree": "a1985cb502990434b6e6d071a7469a698d1c1cc9"
+  },
+  {
+   "id": "layerwise-feed-capture",
+   "path": "../patches/hipfire-layerwise-feed-capture.patch",
+   "sha256": "00c96de0c60e6ebfe2b9057acb0acd40cd1fe9fc6fad9bb861087219d234f0bc",
+   "requires": [
+    "ui-capability-inspect"
+   ],
+   "after_tree": "2ddae90e7d69c37aa580cd3fb72634530ee61bd5"
+  },
+  {
+   "id": "layerwise-no-refresh",
+   "path": "../patches/hipfire-layerwise-no-refresh.patch",
+   "sha256": "280185a1bd71339cf43cb9e65be208f8d09a221ec3a39fd4edae74ee93c4ba33",
+   "requires": [
+    "layerwise-feed-capture"
+   ],
+   "after_tree": "0c1769b8bd6211e3b230f80cb2eb06b2577fac02"
+  },
+  {
+   "id": "vl-multislot",
+   "path": "../patches/hipfire-group-03-vl-multislot.patch",
+   "sha256": "380f10e64362abc0430eaf41b1138d901aafb8ea2708c26ed74d8de52cb89ff3",
+   "requires": [
+    "layerwise-no-refresh"
+   ],
+   "after_tree": "4f3aa2775a25c3f0e6132a971cb3fbe93205db19"
+  },
+  {
+   "id": "verify-paged-min-ctx",
+   "path": "../patches/hipfire-group-04-verify-paged-min-ctx.patch",
+   "sha256": "af4661a6555d5706de3124f03c8643846a7b4a2013219bfcede5ac1cfed7db91",
+   "requires": [
+    "vl-multislot"
+   ],
+   "after_tree": "5977901736ff2015e64ccf9fb3cf05fe6a499bf6"
+  },
+  {
+   "id": "serve-monitor-fields",
+   "path": "../patches/hipfire-group-05-serve-monitor-fields.patch",
+   "sha256": "2886388148f3a911df6cbdacc46ab4873d509c106739d2a91ecb45d4bcf082e5",
+   "requires": [
+    "verify-paged-min-ctx"
+   ],
+   "after_tree": "570e608ed3d4a6be19b3391357224b5255af8f38"
+  },
+  {
+   "id": "anchor-spec-resume",
+   "path": "../patches/hipfire-group-06-anchor-spec-resume.patch",
+   "sha256": "2f3f8927cf8969ae6c8fcc01f26f0877fd7fc9b2f00f49dfc32e2cde6a577b4e",
+   "requires": [
+    "serve-monitor-fields"
+   ],
+   "after_tree": "9c354a17770bf1044c1959fedd7ad0949af3f87c"
+  }
+ ]
 }
