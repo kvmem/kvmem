@@ -333,6 +333,9 @@ class DocumentationChangesTest(unittest.TestCase):
         original = ('name: Test\non: pull_request\njobs:\n  cuda-build-linux:\n'
                     "    needs: changes\n    if: needs.changes.outputs.run_ci == 'true'\n"
                     '    runs-on: ubuntu-latest\n    steps:\n      - run: cmake --build build\n'
+                    '  pascal-sm60-cuda-build-linux:\n'
+                    "    needs: changes\n    if: needs.changes.outputs.run_cuda == 'true'\n"
+                    '    runs-on: ubuntu-latest\n    steps:\n      - run: cmake --build build-pascal-sm60\n'
                     '  polystrata-cuda-build-linux:\n'
                     "    needs: changes\n    if: needs.changes.outputs.run_ci == 'true'\n"
                     '    runs-on: ubuntu-latest\n    steps:\n      - run: cmake --build build-polystrata\n'
@@ -347,6 +350,8 @@ class DocumentationChangesTest(unittest.TestCase):
         self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(recipe))
         poly_recipe = original.replace('--build build-polystrata', '--build different-polystrata')
         self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(poly_recipe))
+        pascal_recipe = original.replace('--build build-pascal-sm60', '--build different-pascal-sm60')
+        self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(pascal_recipe))
         hip_recipe = original.replace('--build build-polystrata-hip', '--build different-hip')
         self.assertNotEqual(changes.cuda_build_definition(original), changes.cuda_build_definition(hip_recipe))
         removed = original.replace('  polystrata-cuda-build-linux:', '  removed-build:')
@@ -380,6 +385,10 @@ class DocumentationChangesTest(unittest.TestCase):
             self.assertNotEqual(original, modified)
             after = commit(modified)
             self.assertTrue(changes.requires_cuda([changes.WORKFLOW], before, after, root))
+            pascal_modified = original.replace('--build build-pascal-sm60', '--build changed-pascal-sm60')
+            self.assertNotEqual(original, pascal_modified)
+            pascal_after = commit(pascal_modified)
+            self.assertTrue(changes.requires_cuda([changes.WORKFLOW], before, pascal_after, root))
             hip_modified = modified.replace('-DSTRATA_ENABLE_HIP=ON', '-DSTRATA_ENABLE_HIP=OFF')
             self.assertNotEqual(modified, hip_modified)
             hip_after = commit(hip_modified)

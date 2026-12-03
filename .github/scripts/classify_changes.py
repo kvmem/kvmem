@@ -9,7 +9,7 @@ DOC_SUFFIXES = {'.md', '.rst', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', 
 WORKFLOW = '.github/workflows/server-compat.yml'
 LLAMA_SERVER = 'tools/llama-kvmem-server.cpp'
 NARIQ_MTP_PATCH = 'backends/patches/llamacpp-nariq-mtp-shared-output.patch'
-CUDA_JOBS = ('cuda-build-linux', 'polystrata-cuda-build-linux', 'polystrata-hip-build-linux')
+CUDA_JOBS = ('cuda-build-linux', 'pascal-sm60-cuda-build-linux', 'polystrata-cuda-build-linux', 'polystrata-hip-build-linux')
 NON_CUDA_PATHS = {
     WORKFLOW, '.github/scripts/classify_changes.py', 'tests/test_ci_changes.py',
     'tests/test_ninfer_dflash_conditioning.py',
