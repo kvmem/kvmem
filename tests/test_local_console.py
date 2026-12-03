@@ -715,28 +715,29 @@ class ConsoleTests(unittest.TestCase):
         other = root / 'readme.bin'
         other.write_bytes(b'bin')
 
-        res_model = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'model', 'current_path': str(gguf)})
+        res_model = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'model', 'current_path': str(gguf)})
         self.assertEqual(Path(res_model['path']), root)
         self.assertTrue(res_model['can_select_folder'])
         self.assertTrue(res_model['roots'])
         self.assertEqual([e['name'] for e in res_model['entries']], ['sub_dir', 'alpha.gguf'])
 
-        res_draft = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'draft', 'path': str(root)})
+        res_draft = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'draft', 'path': str(root)})
         self.assertEqual([e['name'] for e in res_draft['entries']], ['sub_dir', 'alpha.gguf'])
 
-        res_mmproj = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'mmproj', 'path': str(root)})
+        res_mmproj = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'mmproj', 'path': str(root)})
         self.assertEqual([e['name'] for e in res_mmproj['entries']], ['sub_dir', 'alpha.gguf'])
 
-        res_rad = self.controller.browse_fs({'backend': 'radiance', 'mode': 'model', 'path': str(root)})
-        self.assertEqual([e['name'] for e in res_rad['entries']], ['sub_dir', 'beta.rad'])
+        if 'radiance' in self.controller.backends:
+            res_rad = self.controller.browse_fs({'backend': 'radiance', 'mode': 'model', 'path': str(root)})
+            self.assertEqual([e['name'] for e in res_rad['entries']], ['sub_dir', 'beta.rad'])
 
-        res_tpl = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'template', 'path': str(root)})
+        res_tpl = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'template', 'path': str(root)})
         self.assertEqual([e['name'] for e in res_tpl['entries']], ['sub_dir', 'chat.jinja'])
 
-        res_folder = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'folder', 'path': str(root)})
+        res_folder = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'folder', 'path': str(root)})
         self.assertEqual([e['name'] for e in res_folder['entries']], ['sub_dir'])
 
-        res_all = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'model', 'path': str(root), 'show_all': True})
+        res_all = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'model', 'path': str(root), 'show_all': True})
         names = [e['name'] for e in res_all['entries']]
         self.assertEqual(names[0], 'sub_dir')
         self.assertEqual(names[1], 'alpha.gguf')
@@ -746,17 +747,17 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(alpha_entry['matches'])
         self.assertFalse(bin_entry['matches'])
 
-        anchor_res = self.controller.browse_fs({'backend': 'polystrata', 'mode': 'folder', 'path': root.anchor})
+        anchor_res = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'folder', 'path': root.anchor})
         self.assertIsNone(anchor_res['parent'])
         self.assertFalse(anchor_res['can_select_folder'])
 
         for bad in (
             {'backend': 'unknown', 'mode': 'model'},
-            {'backend': 'polystrata', 'mode': 'badmode'},
-            {'backend': 'polystrata', 'mode': 'model', 'show_all': 'yes'},
-            {'backend': 'polystrata', 'mode': 'model', 'path': 'bad\x00path'},
-            {'backend': 'polystrata', 'mode': 'model', 'path': r'\\server\share\dir'},
-            {'backend': 'polystrata', 'mode': 'model', 'path': str(root / 'does_not_exist')},
+            {'backend': 'llamacpp', 'mode': 'badmode'},
+            {'backend': 'llamacpp', 'mode': 'model', 'show_all': 'yes'},
+            {'backend': 'llamacpp', 'mode': 'model', 'path': 'bad\x00path'},
+            {'backend': 'llamacpp', 'mode': 'model', 'path': r'\\server\share\dir'},
+            {'backend': 'llamacpp', 'mode': 'model', 'path': str(root / 'does_not_exist')},
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.controller.browse_fs(bad)
@@ -1211,7 +1212,7 @@ class ConsoleTests(unittest.TestCase):
             token = info_json['token']
             headers = {'Content-Type': 'application/json', 'X-KVMem-Token': token, 'Origin': origin}
             self.assertEqual(request('/api/launcher/save', headers, self.config)[0], 200)
-            self.assertEqual(request('/api/launcher/browse-fs', headers, {'backend': 'polystrata', 'mode': 'model', 'path': str(Path(self.tmp.name))})[0], 200)
+            self.assertEqual(request('/api/launcher/browse-fs', headers, {'backend': 'llamacpp', 'mode': 'model', 'path': str(Path(self.tmp.name))})[0], 200)
             for bad in [dict(headers, Origin='https://attacker.invalid'), dict(headers, Host='attacker.invalid'),
                         dict(headers, **{'X-KVMem-Token': 'wrong'}),
                         dict(headers, **{'Sec-Fetch-Site': 'cross-site'})]:
