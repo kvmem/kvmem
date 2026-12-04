@@ -6,6 +6,8 @@
 
 ## News · 最新发布
 
+- **2026-12-04 · PolyStrata · NVIDIA RTX 20 / 30 / 40 / 50、Tesla V100 与 AMD Radeon RX 7000 / 9000 · Windows**\
+  PolyStrata Windows 独立预编译包首次同时覆盖 NVIDIA CUDA 与 AMD Radeon HIP 显卡（含 Strix Halo），在 Qwen3.6 MoE 基础上新增 **Inkling 2 Mini**（支持可选 dSpark Graph Replay 加速）与 **Gemma 4 26B-A4B**，并带来 `Q8_0` KV 缓存、Windows 显存预算保护、Prefill 实时进度监控及 NVIDIA / AMD 图文视觉输入。[v0.19.poly2 下载与说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
 - **2026-11-14 · AMD Radeon RX 9060 XT / 9070 / 9070 XT · Windows**\
   Radiance 预发布版为 16 GB 显卡提供 256K 上下文预设，支持 DFlash2 和图文输入。同日更新了 GPU 利用率、显存、温度和功耗监控。**RX 9060 XT** 选 `gfx1200`，**RX 9070 / 9070 XT** 选 `gfx1201`。[v0.19.rad1 下载与说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
 - **2026-10-31 · NVIDIA GeForce RTX 20 / 30 / 40 / 50、Tesla V100 · Windows**\
