@@ -4,6 +4,7 @@
 #include "llama-kvmem-snapshot-stats.h"
 #include "kvmem/retrieval_options.hpp"
 #include "llama-memory-kvmem-hybrid.h"
+#include "llama-memory-kvmem-hybrid-idx.h"
 #include "llama-memory-kvmem-iswa.h"
 #include "llama-memory-kvmem-mtp.h"
 
@@ -25,6 +26,7 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-model.h"
 
@@ -85,9 +87,10 @@ struct llama_memory_kvmem::ConvStore {
     ggml_type type_k = GGML_TYPE_F16, type_v = GGML_TYPE_F16;
     uint32_t slots = 0;
     bool has_mtp = false;
+    bool has_idx = false;
     bool cold = false;
     std::unique_ptr<kvmem::KvMemRuntime> runtime;
-    std::unique_ptr<kvmem::RawKvStore>   raw, means;
+    std::unique_ptr<kvmem::RawKvStore>   raw, means, idx_raw;
     std::unique_ptr<kvmem::KvContent> content;
     std::vector<RowPosition>             row_positions;
     std::vector<std::vector<float>>      q_rows;
@@ -99,7 +102,7 @@ struct llama_memory_kvmem::ConvStore {
     int32_t think_open=-1,think_close=-1;
     // Follower mirror, swapped in lockstep: it is keyed by the trunk's block
     // ids and is meaningless beside another conversation's store.
-    std::unique_ptr<kvmem::RawKvStore>   mtp_raw;
+    std::unique_ptr<kvmem::RawKvStore>   mtp_raw, mtp_idx_raw;
     // Block ids that were GPU-resident at detach, ascending.
     std::vector<uint32_t>                resident;
 };
@@ -111,7 +114,7 @@ struct llama_kvmem_store_bundle {
 struct llama_kvmem_checkpoint_snapshot {
     // Private native metadata/statistics; packed bindings are removed.
     std::unique_ptr<llama_memory_kvmem::ConvStore> metadata;
-    std::unique_ptr<kvmem::PackedKvSnapshot> target, draft;
+    std::unique_ptr<kvmem::PackedKvSnapshot> target, target_idx, draft, draft_idx;
     std::unique_ptr<kvmem::KvSnapshot> image;
     uint64_t metadata_bytes = 0;
 };
@@ -259,9 +262,10 @@ void llama_memory_kvmem::set_recurrent(llama_memory_recurrent * recr) {
         if (recr->r_l[il]) conv_bytes += ggml_nbytes(recr->r_l[il]);
         if (recr->s_l[il]) recurrent_bytes += ggml_nbytes(recr->s_l[il]);
     }
-    const size_t planes = recr->n_rs_seq + 1;
+    const size_t planes = (recr->rs_replay || recr->replay_capacity) ? 1 : (recr->n_rs_seq + 1);
     kvmem_diag("KVMEM_GDN_ALLOCATION mode=%s recurrent_bytes=%zu conv_bytes=%zu rollback_bytes=%zu\n",
-            recr->replay_capacity ? "replay" : "snapshots", recurrent_bytes / planes, conv_bytes / planes,
+            recr->replay_capacity ? "replay" : (recr->rs_replay ? "rs_replay" : "snapshots"),
+            recurrent_bytes / planes, conv_bytes / planes,
             (recurrent_bytes + conv_bytes) / planes * (planes - 1));
     if (!recr->replay_capacity) return;
     auto replay = std::make_unique<GdnReplay>();
@@ -316,6 +320,40 @@ void llama_memory_kvmem::set_recurrent(llama_memory_recurrent * recr) {
         replay->groups.push_back(std::move(group));
     }
     gdn_replay_ = std::move(replay);
+}
+
+void llama_memory_kvmem::set_indexer(
+        llama_kv_cache * idx_kv,
+        std::function<void(llama_seq_id, llama_pos)> stale_cb) {
+    idx_kv_ = idx_kv;
+    idx_stale_cb_ = std::move(stale_cb);
+    idx_raw_.reset();
+    idx_n_embd_k_ = 0;
+    if (!idx_kv_ || idx_kv_->get_layer_ids().empty()) {
+        return;
+    }
+    const uint32_t il0 = idx_kv_->get_layer_ids().front();
+    const ggml_tensor * kt = idx_kv_->get_k_storage(static_cast<int32_t>(il0));
+    if (!kt || kt->ne[1] != kv_size_ || kt->nb[1] != ggml_row_size(kt->type, kt->ne[0])) {
+        throw std::runtime_error("KVMem indexer cache layout does not match packed K transfers");
+    }
+    idx_type_k_ = kt->type;
+    idx_n_embd_k_ = static_cast<uint32_t>(kt->ne[0]);
+    idx_raw_cfg_ = {};
+    idx_raw_cfg_.payload_storage = kvmem_execution_payload_storage();
+    idx_raw_cfg_.n_layer = n_layer_;
+    idx_raw_cfg_.n_embd_k = idx_n_embd_k_;
+    idx_raw_cfg_.n_embd_v = 0;
+    idx_raw_cfg_.block_tokens = block_tokens_;
+    if (ggml_is_quantized(idx_type_k_)) {
+        idx_raw_cfg_.k_row_bytes = ggml_row_size(idx_type_k_, idx_n_embd_k_);
+    }
+    idx_raw_cfg_.k_gpu_row_bytes = ggml_row_size(idx_type_k_, idx_n_embd_k_);
+    idx_raw_cfg_.v_gpu_row_bytes = 0;
+    idx_raw_ = std::make_unique<kvmem::RawKvStore>(idx_raw_cfg_);
+    LLAMA_LOG_INFO("%s: KVMem QSA indexer mirror layers=%zu type_k=%s n_embd_k=%u row_bytes=%zu\n",
+            __func__, idx_kv_->get_layer_ids().size(), ggml_type_name(idx_type_k_),
+            idx_n_embd_k_, ggml_row_size(idx_type_k_, idx_n_embd_k_));
 }
 
 bool llama_memory_kvmem::gdn_replay_enabled() const {
@@ -752,7 +790,11 @@ static kvmem_pool_plan kvmem_compute_pool(
     const uint32_t n_embd_v = model.hparams.n_embd_v_gqa(il0);
     const uint64_t k_row = ggml_row_size(params.type_k, n_embd_k);
     const uint64_t v_row = ggml_row_size(params.type_v, n_embd_v);
-    p.block_bytes = static_cast<uint64_t>(n_attn) * (k_row + v_row) * p.block_tokens;
+    const uint64_t idx_k_row = (model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_head_size > 0)
+            ? ggml_row_size(params.type_k, model.hparams.indexer_head_size *
+                    (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1))
+            : 0;
+    p.block_bytes = static_cast<uint64_t>(n_attn) * (k_row + v_row + idx_k_row) * p.block_tokens;
 
     const double ratio = kvmem_default_ratio(kvmem_current_execution().params.gpu_memory_ratio, 0.50);
     p.gpu_total = kvmem_first_gpu_total_bytes();
@@ -781,7 +823,8 @@ static kvmem_pool_plan kvmem_compute_pool(
         auto * dev = model.dev_layer(static_cast<int>(il));
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
         bytes_per_token[dev] += ggml_row_size(params.type_k, model.hparams.n_embd_k_gqa(il))
-                              + ggml_row_size(params.type_v, model.hparams.n_embd_v_gqa(il));
+                              + ggml_row_size(params.type_v, model.hparams.n_embd_v_gqa(il))
+                              + idx_k_row;
     }
     ggml_backend_dev_t mtp_owner = nullptr;
     uint64_t mtp_row_bytes = 0;
@@ -929,6 +972,9 @@ llama_memory_i * llama_memory_kvmem_maybe_create(
         if (!tgt) {
             return nullptr;
         }
+        if (model.arch == LLM_ARCH_QWEN4EXP) {
+            return new llama_memory_kvmem_mtp_hybrid_idx(model, params, cparams, tgt);
+        }
         return new llama_memory_kvmem_mtp(model, params, cparams, tgt);
     }
     if (llm_arch_is_recurrent(model.arch)) {
@@ -949,6 +995,9 @@ llama_memory_i * llama_memory_kvmem_maybe_create(
         }
         LLAMA_LOG_WARN("%s: KVMem skips SWA models\n", __func__);
         return nullptr;
+    }
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        return new llama_memory_kvmem_hybrid_idx(model, params, cparams);
     }
     if (llm_arch_is_hybrid(model.arch)) {
         return new llama_memory_kvmem_hybrid(model, params, cparams);
@@ -1218,6 +1267,9 @@ void llama_memory_kvmem::reset_policy() {
         raw_->clear();
         if (means_) means_->clear();
     }
+    if (idx_raw_) {
+        idx_raw_->clear();
+    }
     if (runtime_) {
         runtime_->truncate_to(0);
         runtime_->store().restore_retrieval({});
@@ -1252,6 +1304,9 @@ void llama_memory_kvmem::truncate_cached(uint32_t n_past) {
         raw_->truncate_to(n_past);
         if (means_) means_->truncate_to(n_past);
     }
+    if (idx_raw_) {
+        idx_raw_->truncate_to(n_past);
+    }
     if (runtime_ && n_past < runtime_->store().total_tokens()) {
         runtime_->truncate_to(n_past);
     }
@@ -1262,7 +1317,7 @@ bool llama_memory_kvmem::restore_checkpoint_tail() {
     const uint32_t rows = store_n_tokens();
     if (rows % block_tokens_) {
         const uint32_t id = rows / block_tokens_;
-        if (!gpu_kv_complete(id, kv_)) {
+        if (!gpu_kv_complete(id, kv_) || (idx_kv_ && !gpu_kv_complete(id, idx_kv_))) {
             // An append only writes the new rows. Restore the old partial
             // block before its length grows or its empty prefix looks live.
             if (store().blocks()[id].gpu_slot >= 0 || !packed_complete(id, rows % block_tokens_)) return false;
@@ -1276,8 +1331,9 @@ bool llama_memory_kvmem::restore_checkpoint_tail() {
         std::vector<uint32_t> repair;
         for (const auto & b : store().blocks()) {
             if (b.gpu_slot < 0 || !b.n_tokens) continue;
-            if (!gpu_kv_complete(b.block_id, kv_)) return false;
-            if (!gpu_kv_complete(b.block_id, mtp_->get_kv())) {
+            if (!gpu_kv_complete(b.block_id, kv_) || (idx_kv_ && !gpu_kv_complete(b.block_id, idx_kv_))) return false;
+            if (!gpu_kv_complete(b.block_id, mtp_->get_kv()) ||
+                    (mtp_->get_idx_kv() && !gpu_kv_complete(b.block_id, mtp_->get_idx_kv()))) {
                 if (!mtp_->checkpoint_block_packed(b.block_id, b.n_tokens)) return false;
                 repair.push_back(b.block_id);
             }
@@ -1313,6 +1369,7 @@ void llama_memory_kvmem::set_replay(bool replay) {
         const uint32_t begin = std::max(0, explicit_spans_ ? turn_spans_.replay_begin : query_begin_);
         content_->change_execution();
         if (raw_) raw_->invalidate_packed_from(begin);
+        if (idx_raw_) idx_raw_->invalidate_packed_from(begin);
         if (mtp_) mtp_->invalidate_packed_from(begin);
         // Q stays frozen, but Mean-K must describe the final execution. The
         // driver restored the prefix mean/graph before entering replay.
@@ -1371,6 +1428,7 @@ bool llama_memory_kvmem::conv_compatible(const llama_memory_kvmem & other) const
     return &model_ == &other.model_ && kv_->type_k() == other.kv_->type_k() &&
         kv_->type_v() == other.kv_->type_v() && n_slots_ == other.n_slots_ &&
         (mtp_ != nullptr) == (other.mtp_ != nullptr) &&
+        (idx_kv_ != nullptr) == (other.idx_kv_ != nullptr) &&
         rt_cfg_.store.block_tokens == other.rt_cfg_.store.block_tokens &&
         rt_cfg_.store.lrfu == other.rt_cfg_.store.lrfu &&
         rt_cfg_.store.lrfu_lambda == other.rt_cfg_.store.lrfu_lambda &&
@@ -1388,9 +1446,13 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::make_conv() {
     conv->type_v = kv_->type_v();
     conv->slots = n_slots_;
     conv->has_mtp = mtp_ != nullptr;
+    conv->has_idx = idx_kv_ != nullptr;
     conv->runtime = std::make_unique<kvmem::KvMemRuntime>(rt_cfg_);
     conv->raw = std::make_unique<kvmem::RawKvStore>(raw_cfg_);
     conv->means = std::make_unique<kvmem::RawKvStore>(raw_cfg_);
+    if (idx_kv_) {
+        conv->idx_raw = std::make_unique<kvmem::RawKvStore>(idx_raw_cfg_);
+    }
     conv->content = std::make_unique<kvmem::KvContent>(block_tokens_);
     conv->q_rows.assign(n_layer_, std::vector<float>());
     conv->q_count.assign(n_layer_, 0);
@@ -1398,6 +1460,7 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::make_conv() {
     conv->graph.set_budget(std::make_shared<kvmem::GraphStatisticsBudget>(32u<<20,kvmem_current_execution().graph_budget));
     if (mtp_) {
         conv->mtp_raw = mtp_->make_raw();
+        conv->mtp_idx_raw = mtp_->make_idx_raw();
     }
     return conv;
 }
@@ -1427,7 +1490,8 @@ static std::unique_ptr<kvmem::RawKvStore> fork_accepted_means(
 
 std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::fork_conv(ConvStore & source, bool checkpoint) {
     if (source.cold || source.model != &model_ || source.type_k != kv_->type_k() || source.type_v != kv_->type_v() ||
-        source.slots != n_slots_ || source.has_mtp != bool(mtp_) || !source.content || !source.content->stamp().valid)
+        source.slots != n_slots_ || source.has_mtp != bool(mtp_) || source.has_idx != bool(idx_kv_) ||
+        !source.content || !source.content->stamp().valid)
         throw std::invalid_argument("incompatible native conversation fork");
     auto result = make_conv();
     const auto rows = source.runtime->store().total_tokens();
@@ -1435,7 +1499,9 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::fork_conv(Con
     result->content = source.content->fork();
     result->means = source.means ? fork_accepted_means(*source.means, rows) : nullptr;
     if (!checkpoint || !source.means) result->raw = source.raw->fork_prefix(rows);
+    if (!checkpoint && source.idx_raw) result->idx_raw = source.idx_raw->fork_prefix(rows);
     if (!checkpoint && source.mtp_raw) result->mtp_raw = source.mtp_raw->fork_prefix(rows);
+    if (!checkpoint && source.mtp_idx_raw) result->mtp_idx_raw = source.mtp_idx_raw->fork_prefix(rows);
     result->runtime->store() = source.runtime->store();
     result->runtime->clone_cpu_tier_from(*source.runtime);
     result->runtime->store().restore_retrieval(source.runtime->store().retrieval_checkpoint());
@@ -1455,7 +1521,7 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::fork_active_c
         throw std::runtime_error("active fork has unaccepted content");
     auto result = make_conv();
     for (const auto& block : runtime_->store().blocks()) if (block.gpu_slot >= 0) {
-        if (!gpu_kv_complete(block.block_id, kv_))
+        if (!gpu_kv_complete(block.block_id, kv_) || (idx_kv_ && !gpu_kv_complete(block.block_id, idx_kv_)))
             throw std::runtime_error("active fork has incomplete native target cells");
         harvest_gpu_v(block.block_id);
         if (mtp_) mtp_->capture_checkpoint_block(block.block_id);
@@ -1469,23 +1535,39 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::fork_active_c
             if (!raw_->has_k_gpu(id,layer,block.n_tokens) || (!v_trans_ && !raw_->has_v_gpu(id,layer,block.n_tokens)))
                 throw std::runtime_error("active fork has incomplete packed KV");
         }
+        if (idx_kv_ && idx_raw_) {
+            for (uint32_t layer : idx_kv_->get_layer_ids()) {
+                if (!idx_raw_->has_k_gpu(id, layer, block.n_tokens))
+                    throw std::runtime_error("active fork has incomplete packed indexer KV");
+            }
+        }
     }
     result->content = content_->fork();
     result->means = means_ ? fork_accepted_means(*means_, rows) : nullptr;
     if (checkpoint) {
         // Both exports observe the same accepted frontier under this execution's
         // exclusive owner. Publish only after every plane and statistic succeeds.
-        std::vector<kvmem::PackedKvSelection> target, draft;
+        std::vector<kvmem::PackedKvSelection> target, target_idx, draft, draft_idx;
         auto * draft_raw = mtp_ ? mtp_->checkpoint_raw() : nullptr;
+        auto * draft_idx_raw = mtp_ ? mtp_->checkpoint_idx_raw() : nullptr;
         for (const auto & block : runtime_->store().blocks()) {
             if (!block.n_tokens) continue;
             for (uint32_t layer = 0; layer < n_layer_; ++layer) {
                 if (kvmem_cache_has_layer(kv_, int32_t(layer)))
                     target.push_back({block.block_id, layer, block.n_tokens});
             }
+            if (idx_kv_ && idx_raw_) {
+                for (uint32_t layer : idx_kv_->get_layer_ids()) {
+                    target_idx.push_back({block.block_id, layer, block.n_tokens});
+                }
+            }
             if (draft_raw && draft_raw->has_k_gpu(block.block_id, 0, block.n_tokens) &&
-                    draft_raw->has_v_gpu(block.block_id, 0, block.n_tokens))
+                    draft_raw->has_v_gpu(block.block_id, 0, block.n_tokens)) {
                 draft.push_back({block.block_id, 0, block.n_tokens});
+                if (draft_idx_raw && draft_idx_raw->has_k_gpu(block.block_id, 0, block.n_tokens)) {
+                    draft_idx.push_back({block.block_id, 0, block.n_tokens});
+                }
+            }
         }
         if (!means_) {
             // Old combined archives retain their native statistics/legacy rows.
@@ -1493,14 +1575,25 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::fork_active_c
             result->raw->import_packed(result->raw->export_packed({}));
         }
         checkpoint->target = std::make_unique<kvmem::PackedKvSnapshot>(raw_->export_packed(target));
+        if (idx_kv_ && idx_raw_) {
+            checkpoint->target_idx = std::make_unique<kvmem::PackedKvSnapshot>(idx_raw_->export_packed(target_idx));
+        }
         if (mtp_) {
             // A follower with no mirror still contributes a compatible empty image.
             auto & mirror = draft_raw ? *draft_raw : *result->mtp_raw;
             checkpoint->draft = std::make_unique<kvmem::PackedKvSnapshot>(mirror.export_packed(draft));
+            if (mtp_->has_indexer()) {
+                auto & imirror = draft_idx_raw ? *draft_idx_raw : *result->mtp_idx_raw;
+                checkpoint->draft_idx = std::make_unique<kvmem::PackedKvSnapshot>(imirror.export_packed(draft_idx));
+            }
         }
     } else {
         result->raw = raw_->fork_prefix(rows);
-        if (mtp_) result->mtp_raw = mtp_->fork_raw(rows);
+        if (idx_kv_ && idx_raw_) result->idx_raw = idx_raw_->fork_prefix(rows);
+        if (mtp_) {
+            result->mtp_raw = mtp_->fork_raw(rows);
+            result->mtp_idx_raw = mtp_->fork_idx_raw(rows);
+        }
     }
     result->runtime->store() = runtime_->store();
     result->runtime->clone_cpu_tier_from(*runtime_);
@@ -1528,7 +1621,10 @@ uint64_t llama_memory_kvmem::conv_host_bytes(const ConvStore & conv) const {
     if (!conv.raw) {
         return 0;
     }
-    uint64_t bytes = conv.raw->allocated_bytes() + (conv.means ? conv.means->allocated_bytes() : 0) + (conv.mtp_raw ? conv.mtp_raw->allocated_bytes() : 0);
+    uint64_t bytes = conv.raw->allocated_bytes() + (conv.means ? conv.means->allocated_bytes() : 0) +
+            (conv.idx_raw ? conv.idx_raw->allocated_bytes() : 0) +
+            (conv.mtp_raw ? conv.mtp_raw->allocated_bytes() : 0) +
+            (conv.mtp_idx_raw ? conv.mtp_idx_raw->allocated_bytes() : 0);
     bytes += conv.content ? conv.content->allocated_bytes() : 0;
     bytes += conv.runtime->allocated_bytes() + conv.row_positions.capacity()*sizeof(RowPosition);
     bytes += conv.q_count.capacity()*sizeof(uint32_t) + conv.resident.capacity()*sizeof(uint32_t);
@@ -1542,7 +1638,8 @@ uint64_t llama_memory_kvmem::host_bytes() const {
     if (!raw_) {
         return 0;
     }
-    uint64_t bytes = raw_->allocated_bytes() + (means_ ? means_->allocated_bytes() : 0) + (mtp_ ? mtp_->host_bytes() : 0);
+    uint64_t bytes = raw_->allocated_bytes() + (means_ ? means_->allocated_bytes() : 0) +
+            (idx_raw_ ? idx_raw_->allocated_bytes() : 0) + (mtp_ ? mtp_->host_bytes() : 0);
     bytes += content_ ? content_->allocated_bytes() : 0;
     bytes += evaluation_queue_.capacity()*sizeof(evaluation_queue_[0]);
     bytes += runtime_->allocated_bytes() + row_positions_.capacity()*sizeof(RowPosition);
@@ -1553,10 +1650,13 @@ uint64_t llama_memory_kvmem::host_bytes() const {
     return bytes;
 }
 uint64_t llama_memory_kvmem::payload_bytes(bool disk_only) const {
-    return (raw_ ? raw_->payload_bytes(disk_only) : 0) + (mtp_ ? mtp_->payload_bytes(disk_only) : 0);
+    return (raw_ ? raw_->payload_bytes(disk_only) : 0) +
+        (idx_raw_ ? idx_raw_->payload_bytes(disk_only) : 0) +
+        (mtp_ ? mtp_->payload_bytes(disk_only) : 0);
 }
 uint64_t llama_memory_kvmem::payload_capacity_bytes(uint32_t tokens) const {
     return (raw_ ? raw_->payload_capacity_bytes(tokens, uint32_t(kv_->get_layer_ids().size())) : 0) +
+        (idx_kv_ && idx_raw_ ? idx_raw_->payload_capacity_bytes(tokens, uint32_t(idx_kv_->get_layer_ids().size())) : 0) +
         (mtp_ ? mtp_->payload_capacity_bytes(tokens) : 0);
 }
 uint64_t llama_memory_kvmem::payload_budget() const {
@@ -1577,7 +1677,7 @@ uint64_t llama_memory_kvmem::host_capacity(uint32_t tokens) const {
     // one logical recurrent row, irrespective of GPU rollback plane count.
     uint64_t checkpoint = 65536;
     if (recr_) {
-        for (const auto * list : { &recr_->r_l, &recr_->s_l, &recr_->p_l })
+        for (const auto * list : { &recr_->r_l, &recr_->s_l, &recr_->p_l, &recr_->spk_l, &recr_->spv_l, &recr_->spgb_l })
             for (const auto * t : *list) if (t) checkpoint += ggml_row_size(t->type, t->ne[0]);
     }
     // The pinned native cache skips non-SWA attention for PARTIAL_ONLY.
@@ -1587,6 +1687,7 @@ uint64_t llama_memory_kvmem::host_capacity(uint32_t tokens) const {
     // MTP carry, token/prompt indexes, query state and bounded allocator slack.
     return 8*checkpoint + 8*1024*1024 + uint64_t(tokens)*64 +
         raw_->capacity_bytes(tokens, uint32_t(kv_->get_layer_ids().size())) +
+        (idx_kv_ && idx_raw_ ? idx_raw_->capacity_bytes(tokens, uint32_t(idx_kv_->get_layer_ids().size())) : 0) +
         (means_ ? means_->capacity_bytes(tokens, 0) : 0) + (mtp_ ? mtp_->capacity_bytes(tokens) : 0) +
         uint64_t(tokens)*sizeof(RowPosition)*2 +
         ((uint64_t(tokens)/block_tokens_) + 2)*(sizeof(kvmem::KvMemBlock) + sizeof(uint64_t))*2;
@@ -1713,6 +1814,10 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::detach_conv()
     if (kv_) {
         (void) kv_->seq_rm(0, -1, -1);
     }
+    if (idx_kv_) {
+        (void) idx_kv_->seq_rm(0, -1, -1);
+        mark_idx_stale(-1, 0);
+    }
     if (mtp_) {
         mtp_->drop_gpu();
     }
@@ -1744,15 +1849,18 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::detach_conv()
     conv->type_v = kv_->type_v();
     conv->slots = n_slots_;
     conv->has_mtp = mtp_ != nullptr;
+    conv->has_idx = idx_kv_ != nullptr;
     conv->runtime = std::move(runtime_);
     conv->raw = std::move(raw_);
     conv->means = std::move(means_);
+    conv->idx_raw = std::move(idx_raw_);
     conv->content = std::move(content_);
     // One statement after the trunk's own mirror, the way truncate_cached()
     // drives mtp_->truncate_cached(): the follower's packed draft K/V is keyed
     // by the trunk's block ids and means nothing beside another store.
     if (mtp_) {
         conv->mtp_raw = mtp_->swap_raw(nullptr);
+        conv->mtp_idx_raw = mtp_->swap_idx_raw(nullptr);
     }
     conv->row_positions = std::move(row_positions_);
     conv->q_rows = std::move(q_rows_);
@@ -1784,6 +1892,7 @@ bool llama_memory_kvmem::attach_conv(std::unique_ptr<ConvStore> conv) {
     runtime_ = std::move(conv->runtime);
     raw_ = std::move(conv->raw);
     means_ = std::move(conv->means);
+    idx_raw_ = std::move(conv->idx_raw);
     content_ = std::move(conv->content);
     evaluation_queue_.clear();
     evaluation_cursor_ = 0;
@@ -1818,6 +1927,17 @@ bool llama_memory_kvmem::attach_conv(std::unique_ptr<ConvStore> conv) {
             }
         }
         mtp_->swap_raw(std::move(mirror));
+        if (mtp_->has_indexer()) {
+            std::unique_ptr<kvmem::RawKvStore> imirror = std::move(conv->mtp_idx_raw);
+            if (!imirror) {
+                try {
+                    imirror = mtp_->make_idx_raw();
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_WARN("%s: KVMem MTP indexer mirror allocation failed (%s)\n", __func__, e.what());
+                }
+            }
+            mtp_->swap_idx_raw(std::move(imirror));
+        }
     }
     ++attention_epoch_;
     reset_slots();
@@ -1868,6 +1988,18 @@ bool llama_memory_kvmem::attach_conv(std::unique_ptr<ConvStore> conv) {
                     miss = "packed_k_missing";
                 } else if (!v_trans_ && !raw_->has_v_gpu(id, il, b.n_tokens)) {
                     miss = "packed_v_missing";
+                }
+            }
+            if (!miss && idx_kv_) {
+                if (!idx_raw_) {
+                    miss = "packed_idx_missing";
+                } else {
+                    for (uint32_t il : idx_kv_->get_layer_ids()) {
+                        if (!idx_raw_->has_k_gpu(id, il, b.n_tokens)) {
+                            miss = "packed_idx_missing";
+                            break;
+                        }
+                    }
                 }
             }
             if (miss) {
@@ -1928,6 +2060,10 @@ void llama_memory_kvmem::conv_reset_to_empty(const char * what) noexcept {
             // does: apply_plan_to_kv() may already have admitted cells for a
             // store that is about to be emptied.
             (void) kv_->seq_rm(0, -1, -1);
+        }
+        if (idx_kv_) {
+            (void) idx_kv_->seq_rm(0, -1, -1);
+            mark_idx_stale(-1, 0);
         }
         // Set before reset_policy(), which clears it again on its way out. A
         // store whose cells are gone while its block table still reads full is
@@ -2013,6 +2149,7 @@ bool llama_memory_kvmem::swap_conv(std::unique_ptr<ConvStore> & conv) {
     }
     if (conv->model != &model_ || conv->type_k != kv_->type_k() || conv->type_v != kv_->type_v() ||
             conv->slots != n_slots_ || conv->has_mtp != (mtp_ != nullptr) ||
+            conv->has_idx != (idx_kv_ != nullptr) ||
             conv->runtime->config().store.block_tokens != rt_cfg_.store.block_tokens ||
             conv->runtime->config().store.select_budget != rt_cfg_.store.select_budget ||
             conv->runtime->config().cpu_bytes != rt_cfg_.cpu_bytes) {
@@ -2220,7 +2357,14 @@ void llama_memory_kvmem::apply_plan_to_kv(const kvmem::NativeResidencyPlan & pla
             if (b.n_tokens > 0) {
                 kv_->seq_rm_logical(0, static_cast<llama_pos>(b.orig_pos_start),
                             static_cast<llama_pos>(b.orig_pos_end()));
+                if (idx_kv_) {
+                    idx_kv_->seq_rm_logical(0, static_cast<llama_pos>(b.orig_pos_start),
+                                static_cast<llama_pos>(b.orig_pos_end()));
+                }
             }
+        }
+        if (idx_kv_ && !plan.stage_out.empty()) {
+            mark_idx_stale(0, 0);
         }
         if (retr_.enabled) {
             retr_.seq_rm_us += ggml_time_us() - t0;
@@ -2245,10 +2389,18 @@ bool llama_memory_kvmem::gpu_kv_already_resident(uint32_t block_id) const {
     }
     const llama_kv_cells & cells = kv_->get_cells(0);
     const uint32_t idx = static_cast<uint32_t>(b.gpu_slot) * block_tokens_;
-    if (idx >= cells.size() || cells.is_empty(idx)) {
+    if (idx >= cells.size() || cells.is_empty(idx) ||
+            cells.ext_get(idx).logical_pos != static_cast<llama_pos>(b.orig_pos_start)) {
         return false;
     }
-    return cells.ext_get(idx).logical_pos == static_cast<llama_pos>(b.orig_pos_start);
+    if (idx_kv_) {
+        const llama_kv_cells & icells = idx_kv_->get_cells(0);
+        if (idx >= icells.size() || icells.is_empty(idx) ||
+                icells.ext_get(idx).logical_pos != static_cast<llama_pos>(b.orig_pos_start)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llama_memory_kvmem::occupy_in(llama_kv_cache * cache, uint32_t block_id) {
@@ -2309,6 +2461,10 @@ void llama_memory_kvmem::occupy_in(llama_kv_cache * cache, uint32_t block_id) {
 
 void llama_memory_kvmem::occupy_block_cells(uint32_t block_id) {
     occupy_in(kv_, block_id);
+    if (idx_kv_) {
+        occupy_in(idx_kv_, block_id);
+        mark_idx_stale(0, 0);
+    }
 }
 
 llama_pos llama_memory_kvmem::model_pos(uint32_t logical) const {
@@ -2321,7 +2477,7 @@ llama_pos llama_memory_kvmem::model_pos(uint32_t logical) const {
 
 bool llama_memory_kvmem::remove_logical(llama_context * ctx, llama_pos begin, llama_pos end) {
     ++attention_epoch_;
-    if (mtp_ && llama_get_memory(ctx) == mtp_) return mtp_->remove_logical(begin, end);
+    if (mtp_ && mtp_->owns_memory(llama_get_memory(ctx))) return mtp_->remove_logical(begin, end);
     // Recurrent rollback is only valid across consecutive text positions.
     if (recr_ && end < 0 && begin > 0 && (size_t) begin < row_positions_.size()) {
         const auto p = model_pos(begin);
@@ -2331,7 +2487,13 @@ bool llama_memory_kvmem::remove_logical(llama_context * ctx, llama_pos begin, ll
             if (!recr_->seq_rm(0, p, -1)) return false;
         }
     }
-    return kv_->seq_rm_logical(0, begin, end);
+    const bool ok = kv_->seq_rm_logical(0, begin, end);
+    if (idx_kv_) {
+        const bool ok_idx = idx_kv_->seq_rm_logical(0, begin, end);
+        mark_idx_stale(0, 0);
+        return ok && ok_idx;
+    }
+    return ok;
 }
 
 bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
@@ -2381,9 +2543,11 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
 
     const size_t krow = ggml_row_size(type_k_, n_embd_k_);
     const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
+    const size_t ikrow = idx_kv_ ? ggml_row_size(idx_type_k_, idx_n_embd_k_) : 0;
     const uint64_t kspan = static_cast<uint64_t>(block_tokens_) * krow;
     const uint64_t vspan = static_cast<uint64_t>(block_tokens_) * vrow;
-    const uint64_t scratch_stride = kspan + vspan;
+    const uint64_t ispan = static_cast<uint64_t>(block_tokens_) * ikrow;
+    const uint64_t scratch_stride = std::max(kspan + vspan, ispan);
 
     std::vector<size_t> res_ix(items.size(), static_cast<size_t>(-1));
     size_t n_res = 0;
@@ -2407,6 +2571,15 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
             kvmem_diag("KVMEM_TRACE layout_host reason=non_cuda_storage layer=%u\n", il);
         }
     }
+    if (d2d_ok && idx_kv_) {
+        for (uint32_t il : idx_kv_->get_layer_ids()) {
+            auto * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+            if (ikt && !kvmem_cuda_tensor_ptr(ikt)) {
+                d2d_ok = false;
+                break;
+            }
+        }
+    }
     uint8_t * scratch = native_layout_scratch_;
     if (d2d_ok) {
         const cudaError_t alloc_error = scratch ? cudaSuccess : cudaMalloc(reinterpret_cast<void **>(&scratch),
@@ -2420,8 +2593,8 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
             d2d_ok = false;
             LLAMA_LOG_WARN("%s: layout scratch cudaMalloc failed, host fallback\n", __func__);
         }
-        kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max(n_embd_k_, n_embd_v_),
-                                std::max(krow, vrow) * (size_t) block_tokens_);
+        kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max({n_embd_k_, n_embd_v_, idx_n_embd_k_}),
+                                std::max({krow, vrow, ikrow}) * (size_t) block_tokens_);
     }
 
     if (d2d_ok) {
@@ -2515,6 +2688,57 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
                 retr_.layout_h2d_us += ggml_time_us() - t_s;
             }
         }
+        if (copy_ok && idx_kv_ && ikrow > 0) {
+            for (uint32_t il : idx_kv_->get_layer_ids()) {
+                ggml_tensor * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+                uint8_t * ibase = ikt ? kvmem_cuda_tensor_ptr(ikt) : nullptr;
+                if (ikt && !ibase) {
+                    copy_ok = false;
+                    break;
+                }
+                if (!ibase) continue;
+                std::vector<const void *> gsrc, ssrc;
+                std::vector<void *> gdst, sdst;
+                std::vector<size_t> gbytes, sbytes;
+                gsrc.reserve(n_res); gdst.reserve(n_res); gbytes.reserve(n_res);
+                ssrc.reserve(n_res); sdst.reserve(n_res); sbytes.reserve(n_res);
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (res_ix[i] == static_cast<size_t>(-1) || items[i].n == 0) continue;
+                    const uint32_t src0 = static_cast<uint32_t>(items[i].slot) * block_tokens_;
+                    const uint32_t dst0 = static_cast<uint32_t>(i) * block_tokens_;
+                    uint8_t * slot_sc = scratch + res_ix[i] * scratch_stride;
+                    const size_t nb = static_cast<size_t>(items[i].n) * ikrow;
+                    gsrc.push_back(ibase + static_cast<size_t>(src0) * ikrow);
+                    gdst.push_back(slot_sc);
+                    gbytes.push_back(nb);
+                    ssrc.push_back(slot_sc);
+                    sdst.push_back(ibase + static_cast<size_t>(dst0) * ikrow);
+                    sbytes.push_back(nb);
+                }
+                const int ng = static_cast<int>(gsrc.size());
+                if (ng > 0 && !kvmem_d2d_batched(gsrc.data(), gdst.data(), gbytes.data(), ng)) {
+                    for (int j = 0; j < ng && copy_ok; ++j) {
+                        copy_ok = kvmem_d2d(static_cast<uint8_t *>(gdst[j]),
+                                            static_cast<const uint8_t *>(gsrc[j]), gbytes[j], st);
+                    }
+                }
+                if (!copy_ok || cudaStreamSynchronize(st) != cudaSuccess) {
+                    copy_ok = false;
+                    break;
+                }
+                const int ns = static_cast<int>(ssrc.size());
+                if (ns > 0 && !kvmem_d2d_batched(ssrc.data(), sdst.data(), sbytes.data(), ns)) {
+                    for (int j = 0; j < ns && copy_ok; ++j) {
+                        copy_ok = kvmem_d2d(static_cast<uint8_t *>(sdst[j]),
+                                            static_cast<const uint8_t *>(ssrc[j]), sbytes[j], st);
+                    }
+                }
+                if (!copy_ok || cudaStreamSynchronize(st) != cudaSuccess) {
+                    copy_ok = false;
+                    break;
+                }
+            }
+        }
         if (!native_layout_scratch_) cudaFree(scratch);
         scratch = nullptr;
         d2d_ok = copy_ok;
@@ -2539,7 +2763,10 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
     } else if (n_res > 0) {
         const uint64_t payload_bytes =
                 static_cast<uint64_t>(n_layer_) * (krow + vrow) * block_tokens_;
+        const uint64_t idx_payload_bytes =
+                idx_kv_ ? static_cast<uint64_t>(idx_kv_->get_layer_ids().size()) * ikrow * block_tokens_ : 0;
         std::vector<std::vector<uint8_t>> payloads(items.size());
+        std::vector<std::vector<uint8_t>> idx_payloads(items.size());
         const int64_t t_d2h = ggml_time_us();
         for (size_t i = 0; i < items.size(); ++i) {
             if (res_ix[i] == static_cast<size_t>(-1) || payload_bytes == 0) {
@@ -2548,6 +2775,19 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
             payloads[i].assign(static_cast<size_t>(payload_bytes), 0);
             copy_gpu_block_to_host(items[i].id, items[i].slot,
                                    payloads[i].data(), payload_bytes);
+            if (idx_kv_ && idx_payload_bytes > 0) {
+                idx_payloads[i].assign(static_cast<size_t>(idx_payload_bytes), 0);
+                const uint32_t cell0 = static_cast<uint32_t>(items[i].slot) * block_tokens_;
+                const uint32_t nget = cell0 < kv_size_ ? std::min(block_tokens_, kv_size_ - cell0) : 0;
+                uint64_t off = 0;
+                for (uint32_t il : idx_kv_->get_layer_ids()) {
+                    ggml_tensor * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+                    if (ikt && nget > 0) {
+                        kvmem_tensor_get(ikt, idx_payloads[i].data() + off, cell0 * ikrow, nget * ikrow);
+                    }
+                    off += ispan;
+                }
+            }
         }
         if (retr_.enabled) {
             retr_.layout_d2h_us += ggml_time_us() - t_d2h;
@@ -2557,12 +2797,17 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
             for (const auto & it : items) {
                 kv_->seq_rm_logical(0, static_cast<llama_pos>(it.orig),
                             static_cast<llama_pos>(it.orig + it.n));
+                if (idx_kv_) {
+                    idx_kv_->seq_rm_logical(0, static_cast<llama_pos>(it.orig),
+                                static_cast<llama_pos>(it.orig + it.n));
+                }
                 if (mtp_) {
                     mtp_->remove_logical(static_cast<llama_pos>(it.orig),
                                  static_cast<llama_pos>(it.orig + it.n));
                 }
                 store.set_block_gpu_slot(it.id, -1);
             }
+            if (idx_kv_) mark_idx_stale(0, 0);
             if (retr_.enabled) {
                 retr_.seq_rm_us += ggml_time_us() - t0;
             }
@@ -2592,6 +2837,19 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
                 const int64_t t_h2d = ggml_time_us();
                 copy_gpu_block_from_host(items[i].id, slot,
                                          payloads[i].data(), payload_bytes);
+                if (idx_kv_ && !idx_payloads[i].empty()) {
+                    const uint32_t cell0 = static_cast<uint32_t>(slot) * block_tokens_;
+                    const uint32_t nset = cell0 < kv_size_ ? std::min(block_tokens_, kv_size_ - cell0) : 0;
+                    uint64_t off = 0;
+                    for (uint32_t il : idx_kv_->get_layer_ids()) {
+                        ggml_tensor * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+                        if (ikt && nset > 0) {
+                            kvmem_tensor_set(ikt, idx_payloads[i].data() + off, cell0 * ikrow, nset * ikrow);
+                        }
+                        off += ispan;
+                    }
+                    mark_idx_stale(0, 0);
+                }
                 if (retr_.enabled) {
                     retr_.layout_h2d_us += ggml_time_us() - t_h2d;
                 }
@@ -2621,12 +2879,17 @@ bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
         for (const auto & it : items) {
             kv_->seq_rm_logical(0, static_cast<llama_pos>(it.orig),
                         static_cast<llama_pos>(it.orig + it.n));
+            if (idx_kv_) {
+                idx_kv_->seq_rm_logical(0, static_cast<llama_pos>(it.orig),
+                            static_cast<llama_pos>(it.orig + it.n));
+            }
             if (mtp_) {
                 mtp_->remove_logical(static_cast<llama_pos>(it.orig),
                              static_cast<llama_pos>(it.orig + it.n));
             }
             store.set_block_gpu_slot(it.id, -1);
         }
+        if (idx_kv_) mark_idx_stale(0, 0);
         if (retr_.enabled) {
             retr_.seq_rm_us += ggml_time_us() - t0;
         }
@@ -2790,6 +3053,7 @@ bool llama_memory_kvmem::prepare_ubatches(
         harvest_flush();
         harvest_gpu_v_commit();
         raw_->invalidate_packed_from(rewrite_begin);
+        if (idx_raw_) idx_raw_->invalidate_packed_from(rewrite_begin);
         if (mtp_) mtp_->invalidate_packed_from(rewrite_begin);
         content_->change_execution();
         ++attention_epoch_;
@@ -2805,7 +3069,10 @@ bool llama_memory_kvmem::prepare_ubatches(
             auto & row = row_positions_[logical];
             row.spatial = ub.is_pos_2d();
             for (uint32_t j = 0; j < 4; ++j) row.pos[j] = ub.pos[(j < ub.n_pos ? j*ub.n_tokens : 0) + i];
-            row.token = ub.token ? ub.token[i] : LLAMA_TOKEN_NULL;
+            const bool is_embd = !ub.token || (ub.is_mixed() && ub.type[i]);
+            row.token = !is_embd
+                    ? ub.token[i]
+                    : (model_.hparams.ple_n_heads > 0 ? model_.hparams.ple_embd_token : LLAMA_TOKEN_NULL);
         }
     }
     sinfos.clear();
@@ -2884,6 +3151,10 @@ void llama_memory_kvmem::clear(bool data) {
     if (kv_) {
         kv_->clear(data);
     }
+    if (idx_kv_) {
+        idx_kv_->clear(data);
+        mark_idx_stale(-1, 0);
+    }
     reset_policy();
 }
 
@@ -2892,6 +3163,10 @@ bool llama_memory_kvmem::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
     const bool ok = kv_->seq_rm(seq_id, p0, p1);
     if (!ok) {
         return false;
+    }
+    if (idx_kv_) {
+        (void) idx_kv_->seq_rm(seq_id, p0, p1);
+        mark_idx_stale(seq_id, 0);
     }
     // Query replay seq_rm's the query span, which can be the whole prompt on
     // short inputs. That must not wipe KvMemStore metadata / GPU slots.
@@ -2911,21 +3186,37 @@ bool llama_memory_kvmem::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 void llama_memory_kvmem::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     ++attention_epoch_;
     kv_->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (idx_kv_) {
+        idx_kv_->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        mark_idx_stale(seq_id_dst, 0);
+    }
 }
 
 void llama_memory_kvmem::seq_keep(llama_seq_id seq_id) {
     ++attention_epoch_;
     kv_->seq_keep(seq_id);
+    if (idx_kv_) {
+        idx_kv_->seq_keep(seq_id);
+        mark_idx_stale(-1, 0);
+    }
 }
 
 void llama_memory_kvmem::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     ++attention_epoch_;
     kv_->seq_add(seq_id, p0, p1, shift);
+    if (idx_kv_) {
+        idx_kv_->seq_add(seq_id, p0, p1, shift);
+        mark_idx_stale(seq_id, 0);
+    }
 }
 
 void llama_memory_kvmem::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     ++attention_epoch_;
     kv_->seq_div(seq_id, p0, p1, d);
+    if (idx_kv_) {
+        idx_kv_->seq_div(seq_id, p0, p1, d);
+        mark_idx_stale(seq_id, 0);
+    }
 }
 
 llama_pos llama_memory_kvmem::seq_pos_min(llama_seq_id seq_id) const {
@@ -3896,7 +4187,9 @@ void llama_memory_kvmem::harvest_write_batch() {
         }
         std::vector<uint8_t> packed(j.nbytes);
         auto commit = [&](const uint8_t * src) {
-            if (j.is_k) {
+            if (j.is_idx) {
+                if (idx_raw_) idx_raw_->write_layer_k_gpu(j.pos0, j.n, j.il, src);
+            } else if (j.is_k) {
                 raw_->write_layer_k_gpu(j.pos0, j.n, j.il, src);
             } else {
                 raw_->write_layer_v_gpu(j.pos0, j.n, j.il, src);
@@ -3920,7 +4213,9 @@ void llama_memory_kvmem::harvest_write_batch() {
     for (const HarvestVJob & j : b.jobs) {
         const uint8_t * p = (base && j.nbytes) ? base + j.pin_off : nullptr;
         if (p) {
-            if (j.is_k) {
+            if (j.is_idx) {
+                if (idx_raw_) idx_raw_->write_layer_k_gpu(j.pos0, j.n, j.il, p);
+            } else if (j.is_k) {
                 raw_->write_layer_k_gpu(j.pos0, j.n, j.il, p);
             } else {
                 raw_->write_layer_v_gpu(j.pos0, j.n, j.il, p);
@@ -4005,22 +4300,24 @@ void llama_memory_kvmem::harvest_gpu_v(uint32_t block_id) {
     }
     const size_t krow = ggml_row_size(type_k_, n_embd_k_);
     const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
+    const size_t ikrow = idx_kv_ ? ggml_row_size(idx_type_k_, idx_n_embd_k_) : 0;
     const uint32_t nt = (uint32_t) std::min<uint64_t>(blk.n_tokens,
             content_->stamp().frontier > blk.orig_pos_start ? content_->stamp().frontier - blk.orig_pos_start : 0);
     if (!nt) return;
     const uint32_t cell0 = static_cast<uint32_t>(blk.gpu_slot) * block_tokens_;
     if (!multi_gpu_) {
-        kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max(n_embd_k_, n_embd_v_),
-                                std::max(krow, vrow) * (size_t) block_tokens_);
+        kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max({n_embd_k_, n_embd_v_, idx_n_embd_k_}),
+                                std::max({krow, vrow, ikrow}) * (size_t) block_tokens_);
     }
-    auto enqueue_or_get = [&](ggml_tensor * t, uint32_t il, uint32_t nget, bool is_k) {
-        const size_t row = is_k ? krow : vrow;
+    auto enqueue_or_get = [&](ggml_tensor * t, uint32_t il, uint32_t nget, bool is_k, bool is_idx = false) {
+        const size_t row = is_idx ? ikrow : (is_k ? krow : vrow);
         const size_t nbytes = static_cast<size_t>(nget) * row;
         const size_t toff = static_cast<size_t>(cell0) * row;
         if (multi_gpu_) {
             std::vector<uint8_t> packed(nbytes);
             kvmem_tensor_get(t, packed.data(), toff, nbytes);
-            if (is_k) raw_->write_layer_k_gpu(blk.orig_pos_start, nget, il, packed.data());
+            if (is_idx) { if (idx_raw_) idx_raw_->write_layer_k_gpu(blk.orig_pos_start, nget, il, packed.data()); }
+            else if (is_k) raw_->write_layer_k_gpu(blk.orig_pos_start, nget, il, packed.data());
             else raw_->write_layer_v_gpu(blk.orig_pos_start, nget, il, packed.data());
             llama_kvmem_record_snapshot_capture(is_k ? llama_kvmem_capture_plane::packed_k :
                 llama_kvmem_capture_plane::packed_v, nbytes);
@@ -4033,6 +4330,7 @@ void llama_memory_kvmem::harvest_gpu_v(uint32_t block_id) {
         job.n = nget;
         job.il = il;
         job.is_k = is_k;
+        job.is_idx = is_idx;
         job.gpu_src = gpu_src;
         job.nbytes = nbytes;
         job.pin_off = kvmem_stageout_used();
@@ -4052,7 +4350,9 @@ void llama_memory_kvmem::harvest_gpu_v(uint32_t block_id) {
         }
         std::vector<uint8_t> packed(nbytes);
         kvmem_tensor_get(t, packed.data(), toff, nbytes);
-        if (is_k) {
+        if (is_idx) {
+            if (idx_raw_) idx_raw_->write_layer_k_gpu(blk.orig_pos_start, nget, il, packed.data());
+        } else if (is_k) {
             raw_->write_layer_k_gpu(blk.orig_pos_start, nget, il, packed.data());
         } else {
             raw_->write_layer_v_gpu(blk.orig_pos_start, nget, il, packed.data());
@@ -4084,6 +4384,20 @@ void llama_memory_kvmem::harvest_gpu_v(uint32_t block_id) {
             n_ok++;
         } else {
             n_skip++;
+        }
+    }
+    if (idx_kv_ && idx_raw_ && ikrow > 0) {
+        const uint32_t nget = (cell0 < kv_size_) ? std::min(nt, kv_size_ - cell0) : 0;
+        if (nget > 0) {
+            for (uint32_t il : idx_kv_->get_layer_ids()) {
+                ggml_tensor * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+                if (ikt && !idx_raw_->has_k_gpu(block_id, il, nget)) {
+                    enqueue_or_get(ikt, il, nget, true, true);
+                    n_ok++;
+                } else {
+                    n_skip++;
+                }
+            }
         }
     }
     if (n_ok > 0) {
@@ -4120,6 +4434,14 @@ void llama_memory_kvmem::harvest_full_blocks_async() {
                 (!v_trans_ && !raw_->has_v_gpu(b.block_id, il, b.n_tokens))) {
                 need = true;
                 break;
+            }
+        }
+        if (!need && idx_kv_ && idx_raw_) {
+            for (uint32_t il : idx_kv_->get_layer_ids()) {
+                if (!idx_raw_->has_k_gpu(b.block_id, il, b.n_tokens)) {
+                    need = true;
+                    break;
+                }
             }
         }
         if (!need) {
@@ -4469,12 +4791,14 @@ void llama_memory_kvmem::write_block_to_gpu(uint32_t block_id) {
     const uint32_t nt = blk.n_tokens;
     const size_t krow = ggml_row_size(type_k_, n_embd_k_);
     const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
+    const size_t ikrow = idx_kv_ ? ggml_row_size(idx_type_k_, idx_n_embd_k_) : 0;
     std::vector<uint8_t> kpack(static_cast<size_t>(nt) * krow);
     std::vector<uint8_t> vpack(static_cast<size_t>(nt) * vrow);
+    std::vector<uint8_t> ipack(static_cast<size_t>(nt) * ikrow);
     const uint32_t cell0 = static_cast<uint32_t>(blk.gpu_slot) * block_tokens_;
     if (!multi_gpu_) {
-        kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max(n_embd_k_, n_embd_v_),
-                                std::max(krow, vrow) * (size_t) block_tokens_);
+        kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max({n_embd_k_, n_embd_v_, idx_n_embd_k_}),
+                                std::max({krow, vrow, ikrow}) * (size_t) block_tokens_);
     }
     int64_t * sacc = retr_.enabled ? &retr_.set_us : nullptr;
     auto write_packed = [&](ggml_tensor * t, uint8_t * base, const uint8_t * host,
@@ -4523,6 +4847,19 @@ void llama_memory_kvmem::write_block_to_gpu(uint32_t block_id) {
         if (have_v) {
             write_packed(vt, vbase, vpack.data(), vrow, vrow * (size_t) nt);
         }
+    }
+    if (idx_kv_ && idx_raw_ && ikrow > 0) {
+        for (uint32_t il : idx_kv_->get_layer_ids()) {
+            const bool have_idx = idx_raw_->copy_k_gpu(block_id, il, ipack.data(), nt);
+            if (native_transfer_pending_ && !have_idx) {
+                throw std::runtime_error("KVMem packed indexer K read failed");
+            }
+            if (!have_idx) continue;
+            ggml_tensor * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+            uint8_t * ibase = multi_gpu_ ? nullptr : kvmem_cuda_tensor_ptr(ikt);
+            write_packed(ikt, ibase, ipack.data(), ikrow, ikrow * (size_t) nt);
+        }
+        mark_idx_stale(0, 0);
     }
     if (trace_) {
         kvmem_diag("KVMEM_TRACE stage_in_packed block=%u slot=%d n=%u orig=%u\n",
@@ -4759,13 +5096,17 @@ llama_kvmem_attention_view llama_memory_kvmem::attention_view(bool canonical) co
         if (b.gpu_slot < 0 || !b.n_tokens) continue;
         resident_rows += b.n_tokens;
         if ((canonical && b.gpu_slot != (int32_t) view.blocks.size()) || !gpu_kv_complete(b.block_id, kv_) ||
-                (mtp_ && !gpu_kv_complete(b.block_id, mtp_->get_kv()))) view.valid = false;
+                (idx_kv_ && !gpu_kv_complete(b.block_id, idx_kv_)) ||
+                (mtp_ && (!gpu_kv_complete(b.block_id, mtp_->get_kv()) ||
+                          (mtp_->get_idx_kv() && !gpu_kv_complete(b.block_id, mtp_->get_idx_kv()))))) view.valid = false;
         view.blocks.push_back(b.block_id);
     }
     // Extra live cells (for example an untrimmed speculative tail) are also
     // part of attention. A proof must account for them, not just known blocks.
     if (kv_ && kv_->get_cells(0).get_used() != resident_rows) view.valid = false;
+    if (idx_kv_ && idx_kv_->get_cells(0).get_used() != resident_rows) view.valid = false;
     if (mtp_ && mtp_->get_kv()->get_cells(0).get_used() != resident_rows) view.valid = false;
+    if (mtp_ && mtp_->get_idx_kv() && mtp_->get_idx_kv()->get_cells(0).get_used() != resident_rows) view.valid = false;
     return view;
 }
 
@@ -5660,7 +6001,15 @@ bool llama_kvmem_remove_logical(llama_context * ctx, llama_pos begin, llama_pos 
         if (model_begin >= 0 && recurrent->seq_pos_max(0) >= model_begin
                 && !recurrent->seq_rm(0, model_begin, -1)) return false;
     }
-    return kv->seq_rm_logical(0, begin, end);
+    const bool ok = kv->seq_rm_logical(0, begin, end);
+    if (auto * hidx = dynamic_cast<llama_memory_hybrid_idx *>(native)) {
+        if (auto * idx = hidx->get_mem_idx()) {
+            const bool ok_idx = idx->seq_rm_logical(0, begin, end);
+            hidx->mem_idx_stale_set(0, 0);
+            return ok && ok_idx;
+        }
+    }
+    return ok;
 }
 
 void llama_kvmem_set_media_ranges(const uint32_t * starts, const uint32_t * ends, size_t count) {
@@ -5743,16 +6092,21 @@ std::shared_ptr<const llama_kvmem_checkpoint_snapshot> llama_kvmem_checkpoint_ca
     size_t bytes = 0;
     const auto append = [&](const kvmem::PackedKvSnapshot & packed) {
         for (const auto & entry : packed.entries()) for (const auto * record : {&entry.k, &entry.v}) {
+            if (!*record || record->size() == 0) continue;
             spans.push_back({blocks.size(), 0, bytes, record->size()});
             blocks.push_back(std::make_shared<kvmem::SealedKvBlock>(*record));
             bytes += record->size();
         }
     };
     append(*result->target);
+    if (result->target_idx) append(*result->target_idx);
     if (result->draft) append(*result->draft);
+    if (result->draft_idx) append(*result->draft_idx);
     if (bytes) result->image = std::make_unique<kvmem::KvSnapshot>(std::move(blocks), std::move(spans), bytes);
     result->metadata_bytes = sizeof(*result) + mem->conv_host_bytes(state) + result->target->metadata_bytes();
+    if (result->target_idx) result->metadata_bytes += result->target_idx->metadata_bytes();
     if (result->draft) result->metadata_bytes += result->draft->metadata_bytes();
+    if (result->draft_idx) result->metadata_bytes += result->draft_idx->metadata_bytes();
     if (result->image) result->metadata_bytes += result->image->metadata_bytes();
     return result;
 }
@@ -5763,7 +6117,9 @@ bool llama_kvmem_checkpoint_restore(const llama_kvmem_checkpoint_snapshot & snap
         throw std::invalid_argument("missing immutable attention checkpoint");
     auto candidate = mem->fork_conv(*snapshot.metadata, true);
     candidate->raw->import_packed(*snapshot.target);
+    if (snapshot.target_idx && candidate->idx_raw) candidate->idx_raw->import_packed(*snapshot.target_idx);
     if (snapshot.draft) candidate->mtp_raw->import_packed(*snapshot.draft);
+    if (snapshot.draft_idx && candidate->mtp_idx_raw) candidate->mtp_idx_raw->import_packed(*snapshot.draft_idx);
     // The rejected outgoing execution is discarded, not harvested again.
     // Failure can affect the private candidate, never the immutable source.
     const bool empty = snapshot.metadata->runtime->store().total_tokens() == 0;
@@ -5804,8 +6160,10 @@ void llama_kvmem_store_bundle_reset(llama_kvmem_store_bundle * bundle) {
     store.runtime->truncate_to(0);
     store.raw->truncate_to(0);
     if (store.means) store.means->truncate_to(0);
+    if (store.idx_raw) store.idx_raw->truncate_to(0);
     store.content->reset();
     if (store.mtp_raw) store.mtp_raw->truncate_to(0);
+    if (store.mtp_idx_raw) store.mtp_idx_raw->truncate_to(0);
     store.row_positions.clear();
     store.resident.clear();
     store.cold = false;
@@ -5828,7 +6186,9 @@ uint64_t llama_kvmem_store_bundle_bytes(const llama_kvmem_store_bundle * bundle)
     uint64_t bytes = store.runtime ? store.runtime->allocated_bytes() : 0;
     bytes += store.raw ? store.raw->allocated_bytes() : 0;
     bytes += store.means ? store.means->allocated_bytes() : 0;
+    bytes += store.idx_raw ? store.idx_raw->allocated_bytes() : 0;
     bytes += store.mtp_raw ? store.mtp_raw->allocated_bytes() : 0;
+    bytes += store.mtp_idx_raw ? store.mtp_idx_raw->allocated_bytes() : 0;
     bytes += store.row_positions.capacity()*sizeof(store.row_positions.front());
     bytes += store.resident.capacity()*sizeof(uint32_t) + store.q_count.capacity()*sizeof(uint32_t);
     for (const auto & sum : store.q_rows) bytes += sizeof(sum) + sum.capacity()*sizeof(float);
@@ -6011,7 +6371,9 @@ uint64_t llama_kvmem_store_payload_bytes(int32_t store_id, bool disk_only) {
     if (!entry || !entry->store) return 0;
     const auto & store = *entry->store;
     return (store.raw ? store.raw->payload_bytes(disk_only) : 0) +
-        (store.mtp_raw ? store.mtp_raw->payload_bytes(disk_only) : 0);
+        (store.idx_raw ? store.idx_raw->payload_bytes(disk_only) : 0) +
+        (store.mtp_raw ? store.mtp_raw->payload_bytes(disk_only) : 0) +
+        (store.mtp_idx_raw ? store.mtp_idx_raw->payload_bytes(disk_only) : 0);
 }
 uint64_t llama_kvmem_store_payload_capacity(uint32_t tokens) {
     const auto * mem = kvmem_capture_active();
@@ -6034,7 +6396,9 @@ static void kvmem_freeze_store(llama_memory_kvmem::ConvStore & s, std::vector<kv
     if (s.cold) throw std::runtime_error("session is already frozen");
     s.raw->snapshot_buffers(buffers);
     if (s.means) s.means->snapshot_buffers(buffers);
+    if (s.idx_raw) s.idx_raw->snapshot_buffers(buffers);
     if (s.mtp_raw) s.mtp_raw->snapshot_buffers(buffers);
+    if (s.mtp_idx_raw) s.mtp_idx_raw->snapshot_buffers(buffers);
     s.cold = true; // partial stores must never be attached to inference
 }
 
@@ -6052,7 +6416,8 @@ void llama_kvmem_store_bundle_thaw(llama_kvmem_store_bundle * bundle) {
 uint64_t llama_kvmem_store_bundle_payload_bytes(const llama_kvmem_store_bundle * bundle) {
     if (!bundle || !bundle->store) return 0;
     const auto & s = *bundle->store;
-    return (s.raw ? s.raw->payload_bytes() : 0) + (s.mtp_raw ? s.mtp_raw->payload_bytes() : 0);
+    return (s.raw ? s.raw->payload_bytes() : 0) + (s.idx_raw ? s.idx_raw->payload_bytes() : 0) +
+        (s.mtp_raw ? s.mtp_raw->payload_bytes() : 0) + (s.mtp_idx_raw ? s.mtp_idx_raw->payload_bytes() : 0);
 }
 
 void llama_kvmem_store_thaw(int32_t id) {
@@ -6067,17 +6432,24 @@ void llama_kvmem_store_snapshot_write(int32_t id, kvmem::SnapshotWriter & out) {
     kvmem::write_lrfu(out, s.runtime->store().retrieval_checkpoint());
     s.raw->snapshot_write(out);
     // Values 0/1 identify the original combined image, with optional MTP.
-    out.scalar(uint8_t((s.means ? 2 : 0) | (s.mtp_raw ? 1 : 0)));
+    // Bit 2 (4) = target idx_raw, bit 3 (8) = MTP idx_raw.
+    out.scalar(uint8_t((s.means ? 2 : 0) | (s.mtp_raw ? 1 : 0) | (s.idx_raw ? 4 : 0) | (s.mtp_idx_raw ? 8 : 0)));
     if (s.means) s.means->snapshot_write(out);
     if (s.mtp_raw) s.mtp_raw->snapshot_write(out);
+    if (s.idx_raw) s.idx_raw->snapshot_write(out);
+    if (s.mtp_idx_raw) s.mtp_idx_raw->snapshot_write(out);
 }
 
 void llama_kvmem_store_release_payload(int32_t id) {
     auto & s = kvmem_detached(id);
     auto raw = std::make_unique<kvmem::RawKvStore>(s.raw->config());
+    auto idx = s.idx_raw ? std::make_unique<kvmem::RawKvStore>(s.idx_raw->config()) : nullptr;
     auto mtp = s.mtp_raw ? std::make_unique<kvmem::RawKvStore>(s.mtp_raw->config()) : nullptr;
+    auto mtp_idx = s.mtp_idx_raw ? std::make_unique<kvmem::RawKvStore>(s.mtp_idx_raw->config()) : nullptr;
     s.means.reset();
-    s.raw = std::move(raw); s.mtp_raw = std::move(mtp); s.cold = true;
+    s.raw = std::move(raw); s.idx_raw = std::move(idx);
+    s.mtp_raw = std::move(mtp); s.mtp_idx_raw = std::move(mtp_idx);
+    s.cold = true;
 }
 
 void llama_kvmem_store_snapshot_read(int32_t id, kvmem::SnapshotReader & in) {
@@ -6088,15 +6460,22 @@ void llama_kvmem_store_snapshot_read(int32_t id, kvmem::SnapshotReader & in) {
     auto raw = std::make_unique<kvmem::RawKvStore>(s.raw->config());
     raw->snapshot_read(in, s.runtime->store().block_count());
     const auto flags = in.scalar<uint8_t>();
-    if (flags > 3 || bool(flags & 1) != bool(s.mtp_raw))
+    if (flags > 15 || bool(flags & 1) != bool(s.mtp_raw) ||
+            bool(flags & 4) != bool(s.idx_raw) || bool(flags & 8) != bool(s.mtp_idx_raw))
         throw kvmem::SnapshotCorrupt("incompatible llama checkpoint planes");
     auto means = (flags & 2) ? std::make_unique<kvmem::RawKvStore>(raw->config()) : nullptr;
     if (means) means->snapshot_read(in, s.runtime->store().block_count());
     auto mtp = s.mtp_raw ? std::make_unique<kvmem::RawKvStore>(s.mtp_raw->config()) : nullptr;
     if (mtp) mtp->snapshot_read(in, s.runtime->store().block_count());
+    auto idx = s.idx_raw ? std::make_unique<kvmem::RawKvStore>(s.idx_raw->config()) : nullptr;
+    if (idx) idx->snapshot_read(in, s.runtime->store().block_count());
+    auto mtp_idx = s.mtp_idx_raw ? std::make_unique<kvmem::RawKvStore>(s.mtp_idx_raw->config()) : nullptr;
+    if (mtp_idx) mtp_idx->snapshot_read(in, s.runtime->store().block_count());
     s.runtime->store().restore_retrieval(history);
     s.means = std::move(means);
-    s.raw = std::move(raw); s.mtp_raw = std::move(mtp); s.cold = false;
+    s.raw = std::move(raw); s.idx_raw = std::move(idx);
+    s.mtp_raw = std::move(mtp); s.mtp_idx_raw = std::move(mtp_idx);
+    s.cold = false;
 }
 
 uint64_t llama_kvmem_store_capacity(uint32_t tokens) {
@@ -6151,6 +6530,12 @@ bool llama_memory_kvmem::packed_complete(uint32_t id, uint32_t tokens) const {
     for (uint32_t il : kv_->get_layer_ids()) {
         if (!raw_->has_k_gpu(id, il, tokens) || !raw_->has_v_gpu(id, il, tokens)) return false;
     }
+    if (idx_kv_) {
+        if (!idx_raw_) return false;
+        for (uint32_t il : idx_kv_->get_layer_ids()) {
+            if (!idx_raw_->has_k_gpu(id, il, tokens)) return false;
+        }
+    }
     return true;
 }
 
@@ -6158,17 +6543,20 @@ bool llama_memory_kvmem::native_cells_complete(const kvmem::BlockDescriptor & bl
     const auto & b = store().blocks().at((size_t) block.id);
     if (b.gpu_slot < 0 || b.in_flight || b.tier != kvmem::KvTier::GPU) return false;
     const uint32_t cell0 = b.gpu_slot * block_tokens_;
-    const auto & cells = kv_->get_cells(0);
-    if ((uint64_t) cell0 + block.valid_tokens > cells.size() ||
-        block.original_start + block.valid_tokens > row_positions_.size()) return false;
-    for (uint32_t j = 0; j < block.valid_tokens; ++j) {
-        const auto & row = row_positions_[(size_t) block.original_start + j];
-        const auto & ext = cells.ext_get(cell0 + j);
-        if (cells.is_empty(cell0 + j) || !cells.seq_has(cell0 + j, 0) ||
-            ext.logical_pos != (llama_pos) (block.original_start + j) || cells.pos_get(cell0 + j) != row.pos[0] ||
-            (row.spatial && (ext.y != row.pos[1] || ext.x != row.pos[2]))) return false;
-    }
-    return true;
+    auto check_cache = [&](const llama_kv_cache * cache) {
+        const auto & cells = cache->get_cells(0);
+        if ((uint64_t) cell0 + block.valid_tokens > cells.size() ||
+            block.original_start + block.valid_tokens > row_positions_.size()) return false;
+        for (uint32_t j = 0; j < block.valid_tokens; ++j) {
+            const auto & row = row_positions_[(size_t) block.original_start + j];
+            const auto & ext = cells.ext_get(cell0 + j);
+            if (cells.is_empty(cell0 + j) || !cells.seq_has(cell0 + j, 0) ||
+                ext.logical_pos != (llama_pos) (block.original_start + j) || cells.pos_get(cell0 + j) != row.pos[0] ||
+                (row.spatial && (ext.y != row.pos[1] || ext.x != row.pos[2]))) return false;
+        }
+        return true;
+    };
+    return check_cache(kv_) && (!idx_kv_ || check_cache(idx_kv_));
 }
 
 // These objects never escape run_native_transaction: the engine owner outlives
@@ -6286,6 +6674,8 @@ struct llama_memory_kvmem::NativeTransfer final : kvmem::MemoryTransfer {
         }
         if (cells.get_used() != view.visible_tokens)
             throw std::runtime_error("native publish contains unaccounted attention rows");
+        if (o.idx_kv_ && o.idx_kv_->get_cells(0).get_used() != view.visible_tokens)
+            throw std::runtime_error("native publish contains unaccounted indexer rows");
         if (o.native_probe_) o.native_probe_(o, kvmem::MemoryPhase::Ready);
         o.content_->publish(plan.expected, view.stamp);
         o.native_transfer_pending_ = false;
@@ -6330,13 +6720,19 @@ std::unique_ptr<kvmem::MemoryTransfer> llama_memory_kvmem::NativeBackend::prepar
     auto transfer = std::make_unique<NativeTransfer>(*this, plan);
     // Physical destination capacity is the already allocated, exclusively owned
     // slot pool. Reserve packed host destinations and layout device scratch now.
-    for (const auto & b : plan.evict) o.raw_->reserve_packed((uint32_t) b.id, o.kv_->get_layer_ids());
-    if (!kvmem_stagein_gpu_ready((size_t) o.block_tokens_ * std::max(o.n_embd_k_, o.n_embd_v_),
-            o.block_tokens_ * std::max(ggml_row_size(o.type_k_, o.n_embd_k_), ggml_row_size(o.type_v_, o.n_embd_v_))))
+    for (const auto & b : plan.evict) {
+        o.raw_->reserve_packed((uint32_t) b.id, o.kv_->get_layer_ids());
+        if (o.idx_kv_ && o.idx_raw_) o.idx_raw_->reserve_packed((uint32_t) b.id, o.idx_kv_->get_layer_ids());
+    }
+    const size_t ikrow = o.idx_kv_ ? ggml_row_size(o.idx_type_k_, o.idx_n_embd_k_) : 0;
+    if (!kvmem_stagein_gpu_ready((size_t) o.block_tokens_ * std::max({o.n_embd_k_, o.n_embd_v_, o.idx_n_embd_k_}),
+            o.block_tokens_ * std::max({ggml_row_size(o.type_k_, o.n_embd_k_), ggml_row_size(o.type_v_, o.n_embd_v_), ikrow})))
         throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded, "native copy scratch unavailable");
     if (purpose == NativePurpose::Retrieval && !selected.empty()) {
-        const size_t bytes = selected.size() * o.block_tokens_ *
+        const size_t kv_stride = (size_t) o.block_tokens_ *
                 (ggml_row_size(o.type_k_, o.n_embd_k_) + ggml_row_size(o.type_v_, o.n_embd_v_));
+        const size_t idx_stride = (size_t) o.block_tokens_ * ikrow;
+        const size_t bytes = selected.size() * std::max(kv_stride, idx_stride);
         if (cudaMalloc(reinterpret_cast<void **>(&transfer->layout), bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded, "native layout scratch unavailable");

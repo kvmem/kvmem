@@ -318,8 +318,8 @@ static common_json nlohmann_to_common(const json & j) {
     return common_json::parse(j.dump());
 }
 
-static const char * tool_choice_cstr(common_chat_tool_choice c) {
-    switch (c) {
+static const char * tool_choice_cstr(const common_chat_tool_choice & c) {
+    switch (c.mode) {
         case COMMON_CHAT_TOOL_CHOICE_NONE:     return "none";
         case COMMON_CHAT_TOOL_CHOICE_REQUIRED: return "required";
         default:                               return "auto";
@@ -404,15 +404,37 @@ static common_params_sampling make_chat_sampling(
     return sp;
 }
 
+static common_chat_input make_chat_input(
+        const llama_vocab * vocab,
+        const std::vector<llama_token> & gen,
+        const std::string & content) {
+    common_chat_input in;
+    if (vocab) {
+        for (const llama_token id : gen) {
+            in.append(token_piece(vocab, id), id);
+        }
+        if (in.size() >= content.size() && in.text.compare(0, content.size(), content) == 0) {
+            in.truncate(content.size());
+            return in;
+        }
+        return common_chat_input_tokenize(vocab, content);
+    }
+    return common_chat_input(content);
+}
+
 static common_chat_msg parse_assistant_output(
-        const std::string & content,
-        const common_chat_params & chat) {
+        const common_chat_input & input,
+        const common_chat_params & chat,
+        const llama_vocab * vocab) {
     try {
         common_chat_parser_params pp(chat);
         if (!chat.parser.empty()) {
             pp.parser = chat.parser;
         }
-        common_chat_msg msg = common_chat_parse(common_chat_input(content), false, pp);
+        if (vocab && !chat.generation_prompt.empty()) {
+            pp.generation_prompt = common_chat_input_tokenize(vocab, chat.generation_prompt);
+        }
+        common_chat_msg msg = common_chat_parse(input, false, pp);
         if (msg.role.empty()) {
             msg.role = "assistant";
         }
@@ -421,7 +443,7 @@ static common_chat_msg parse_assistant_output(
         LOG_WRN("srv    KVMEM_TRACE chat_out_parse_fail %s\n", e.what());
         common_chat_msg msg;
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = input.text;
         return msg;
     }
 }
@@ -577,7 +599,7 @@ static json chat_diff_to_delta(const common_chat_msg_diff & diff) {
 // `json` here is the server's nlohmann type, not upstream common_json.
 struct ResponsesStreamOut {
     common_chat_msg prev;
-    std::string acc;
+    common_chat_input acc;
     std::vector<std::string> tc_ids;
     std::string request_id;
     KvMemResponsesStreamState state;
@@ -585,19 +607,22 @@ struct ResponsesStreamOut {
 
     common_chat_parser_params pp;
 
-    ResponsesStreamOut(const common_chat_params & chat, const std::string & id)
+    ResponsesStreamOut(const common_chat_params & chat, const std::string & id, const llama_vocab * vocab = nullptr)
         : request_id(id) {
         pp = common_chat_parser_params(chat);
         if (!chat.parser.empty()) {
             pp.parser = chat.parser;
         }
+        if (vocab && !chat.generation_prompt.empty()) {
+            pp.generation_prompt = common_chat_input_tokenize(vocab, chat.generation_prompt);
+        }
     }
 
-    std::vector<std::string> set_text(const std::string & text, bool partial) {
-        acc = text;
+    std::vector<std::string> set_input(const common_chat_input & input, bool partial) {
+        acc = input;
         std::vector<std::string> events;
         try {
-            common_chat_msg msg = common_chat_parse(common_chat_input(acc), partial, pp);
+            common_chat_msg msg = common_chat_parse(acc, partial, pp);
             if (msg.empty() && partial) {
                 return events;
             }
@@ -626,24 +651,27 @@ struct ResponsesStreamOut {
 struct StreamChatOut {
     common_chat_parser_params pp;
     common_chat_msg prev;
-    std::string acc;
+    common_chat_input acc;
     std::vector<std::string> tc_ids;
     std::string request_id;
     int n_id = 0;
     int n_tc_delta = 0;
 
-    StreamChatOut(const common_chat_params & chat, const std::string & id) : request_id(id) {
+    StreamChatOut(const common_chat_params & chat, const std::string & id, const llama_vocab * vocab = nullptr) : request_id(id) {
         pp = common_chat_parser_params(chat);
         if (!chat.parser.empty()) {
             pp.parser = chat.parser;
         }
+        if (vocab && !chat.generation_prompt.empty()) {
+            pp.generation_prompt = common_chat_input_tokenize(vocab, chat.generation_prompt);
+        }
     }
 
-    std::vector<json> set_text(const std::string & text, bool partial) {
-        acc = text;
+    std::vector<json> set_input(const common_chat_input & input, bool partial) {
+        acc = input;
         std::vector<json> chunks;
         try {
-            common_chat_msg msg = common_chat_parse(common_chat_input(acc), partial, pp);
+            common_chat_msg msg = common_chat_parse(acc, partial, pp);
             if (msg.empty() && partial) {
                 return chunks;
             }
@@ -801,11 +829,8 @@ static bool parse_chat_request(const json & body, ChatRequest & out, std::string
     if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
         const auto & tc = body.at("tool_choice");
         try {
-            if (tc.is_string()) {
-                out.tool_choice = common_chat_tool_choice_parse_oaicompat(tc.get<std::string>());
-            } else if (tc.is_object()) {
-                // OpenAI named-function form → required (template/grammar in T2).
-                out.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            if (tc.is_string() || tc.is_object()) {
+                out.tool_choice = common_chat_tool_choice_parse_oaicompat(nlohmann_to_common(tc), out.tools);
             } else {
                 err = "tool_choice must be a string or object";
                 return false;
@@ -1450,6 +1475,16 @@ int main(int argc, char ** argv) {
     if (!st.model) {
         fprintf(stderr, "failed to load model\n");
         return 1;
+    }
+    if (st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state == 2 &&
+            !config_sources.contains("--kvmem-mtp-state")) {
+        char arch[64] = {};
+        if (llama_model_meta_val_str(st.model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+                std::strcmp(arch, "qwen4exp") == 0) {
+            st.kparams.mtp_state = 0;
+            llama_kvmem_set_params(&st.kparams);
+            LOG_INF("srv    KVMEM qwen4exp uses upstream rs_replay for GDN+PLE rollback; auto-selecting --kvmem-mtp-state snapshots\n");
+        }
     }
     if (st.spec_algorithm == kvmem::SpeculativeAlgorithm::DFlash2 && llama_model_n_devices(st.model) > 1) {
         fprintf(stderr, "KVMEM_STARTUP_ERROR DFlash2 requires a single target GPU; select one device\n");
@@ -2539,7 +2574,7 @@ int main(int argc, char ** argv) {
         int n_cache_hit = 0;
         auto emit_json = [&](const std::string & content, const std::vector<llama_token> & gen, bool hit_limit) {
             const int n_gen = int(gen.size());
-            common_chat_msg msg = parse_assistant_output(content, formatted);
+            common_chat_msg msg = parse_assistant_output(make_chat_input(vocab, gen, content), formatted, vocab);
             std::vector<std::string> tc_ids;
             int n_id = 0;
             msg.set_tool_call_ids(tc_ids, [&n_id, &request_id]() {
@@ -2678,7 +2713,7 @@ int main(int argc, char ** argv) {
                         return false;
                     };
                     if (is_responses) {
-                        responses.emplace(formatted, request_id);
+                        responses.emplace(formatted, request_id, vocab);
                     }
                     const bool stream_open = is_responses
                         ? [&] {
@@ -2727,22 +2762,24 @@ int main(int argc, char ** argv) {
 
                     std::vector<llama_token> gen;
                     std::string content;
-                    StreamChatOut sco(formatted, request_id);
+                    common_chat_input chat_in;
+                    StreamChatOut sco(formatted, request_id, vocab);
                     bool aborted = false;
                     if (spec_stream) {
                         const auto gst = kvmem_spec_generate(st.ctx, st.model, st.spec, toks, max_tokens, sparams,
                             [&](llama_token id, const std::string & piece, bool) {
                                 gen.push_back(id);
                                 content += piece;
+                                chat_in.append(piece, id);
                                 emit_gen_wall((int) gen.size(), false);
                                 if (is_responses) {
-                                    for (const std::string & ev : responses->set_text(content, true)) {
+                                    for (const std::string & ev : responses->set_input(chat_in, true)) {
                                         if (!send_raw(ev)) {
                                             break;
                                         }
                                     }
                                 } else {
-                                    auto deltas = sco.set_text(content, true);
+                                    auto deltas = sco.set_input(chat_in, true);
                                     for (size_t i = 0; i < deltas.size(); ++i) {
                                         const json * ts = timings_per_token && i + 1 == deltas.size() ? &*timings : nullptr;
                                         send(stream_choice_chunk(cid, st.model_name, created, deltas[i], nullptr, ts).dump());
@@ -2799,18 +2836,22 @@ int main(int argc, char ** argv) {
                                 break;
                             }
                             content += piece;
+                            chat_in.append(piece, id);
                             gen.push_back(id);
                             hit_stop = strip_stop(content, stops);
+                            if (hit_stop) {
+                                chat_in.truncate(content.size());
+                            }
                             ++request_metrics->stats.decode_calls;
                             emit_gen_wall((int) gen.size(), false, sampled_us);
                             if (is_responses) {
-                                for (const std::string & ev : responses->set_text(content, !hit_stop)) {
+                                for (const std::string & ev : responses->set_input(chat_in, !hit_stop)) {
                                     if (!send_raw(ev)) {
                                         break;
                                     }
                                 }
                             } else {
-                                auto deltas = sco.set_text(content, !hit_stop);
+                                auto deltas = sco.set_input(chat_in, !hit_stop);
                                 for (size_t i = 0; i < deltas.size(); ++i) {
                                     const json * ts = timings_per_token && i + 1 == deltas.size() ? &*timings : nullptr;
                                     send(stream_choice_chunk(cid, st.model_name, created, deltas[i], nullptr, ts).dump());
@@ -2831,7 +2872,7 @@ int main(int argc, char ** argv) {
                         if (is_responses) {
                             // The non-partial parse turns accumulated text into the final diffs;
                             // the *.done sequence then closes every block the stream opened.
-                            for (const std::string & ev : responses->set_text(content, false)) {
+                            for (const std::string & ev : responses->set_input(chat_in, false)) {
                                 if (!send_raw(ev)) {
                                     break;
                                 }
@@ -2853,7 +2894,7 @@ int main(int argc, char ** argv) {
                             return true;
                         }
                         const bool hit_limit = (int) gen.size() >= max_tokens;
-                        auto flush_deltas = sco.set_text(content, false);
+                        auto flush_deltas = sco.set_input(chat_in, false);
                         for (size_t i = 0; i < flush_deltas.size(); ++i) {
                             const json * ts = timings_per_token && i + 1 == flush_deltas.size() ? &*timings : nullptr;
                             send(stream_choice_chunk(cid, st.model_name, created, flush_deltas[i], nullptr, ts).dump());
@@ -2894,7 +2935,7 @@ int main(int argc, char ** argv) {
                     if (is_responses) {
                         // The non-partial parse turns accumulated text into the final diffs;
                         // the *.done sequence then closes every block the stream opened.
-                        for (const std::string & ev : responses->set_text(content, false)) {
+                        for (const std::string & ev : responses->set_input(chat_in, false)) {
                             if (!send_raw(ev)) {
                                 break;
                             }
@@ -2916,7 +2957,7 @@ int main(int argc, char ** argv) {
                         return true;
                     }
                     const bool hit_limit = (int) gen.size() >= max_tokens;
-                    auto flush_deltas = sco.set_text(content, false);
+                    auto flush_deltas = sco.set_input(chat_in, false);
                     for (size_t i = 0; i < flush_deltas.size(); ++i) {
                         const json * ts = timings_per_token && i + 1 == flush_deltas.size() ? &*timings : nullptr;
                         send(stream_choice_chunk(cid, st.model_name, created, flush_deltas[i], nullptr, ts).dump());

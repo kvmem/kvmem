@@ -1,6 +1,6 @@
 diff --git a/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh b/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1dd87196bf64eef8464164ab48c0038af2abf39
+index 00000000..e1dd8719
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh
 @@ -0,0 +1,488 @@
@@ -493,7 +493,7 @@ index 0000000000000000000000000000000000000000..e1dd87196bf64eef8464164ab48c0038
 +    return true;
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index ed5d2a9321b21091e314829686679a72756d4750..73ef7a87b1501f7eb19e9ced30f721d98e2648ff 100644
+index d053a182..93cc77de 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,9 +1,14 @@
@@ -511,7 +511,7 @@ index ed5d2a9321b21091e314829686679a72756d4750..73ef7a87b1501f7eb19e9ced30f721d9
  #include <type_traits>
  
  // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
-@@ -317,6 +322,9 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+@@ -335,6 +340,9 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
  }
  
  bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
@@ -521,7 +521,7 @@ index ed5d2a9321b21091e314829686679a72756d4750..73ef7a87b1501f7eb19e9ced30f721d9
      if (!ggml_is_quantized(type)) {
          return false;
      }
-@@ -1562,6 +1570,33 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1658,6 +1666,33 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -532,7 +532,7 @@ index ed5d2a9321b21091e314829686679a72756d4750..73ef7a87b1501f7eb19e9ced30f721d9
 +        const char * value = std::getenv("GGML_CUDA_PTQ1_FAST");
 +        return value == nullptr || std::strcmp(value, "0") != 0;
 +    }();
-+    if (ptq1_fast && src0->type == GGML_TYPE_PTQ1_0 && !ids &&
++    if (ptq1_fast && src0->type == GGML_TYPE_PTQ1_0 && src1->type == GGML_TYPE_F32 && !ids &&
 +        (!fusion_local.gate || fusion_local.glu_op == GGML_GLU_OP_SWIGLU ||
 +                              fusion_local.glu_op == GGML_GLU_OP_GEGLU ||
 +                              fusion_local.glu_op == GGML_GLU_OP_SWIGLU_OAI) &&
@@ -543,7 +543,7 @@ index ed5d2a9321b21091e314829686679a72756d4750..73ef7a87b1501f7eb19e9ced30f721d9
 +        ggml_cuda_pool_alloc<char> planar(ctx.pool(), ne11*ne10_padded*sizeof(block_q8_1)/QK8_1);
 +        const ggml_cuda_kernel_launch_params launch(
 +            dim3((ne10_padded + 255)/256, ne11, 1), dim3(256, 1, 1), 0, stream);
-+        ggml_cuda_kernel_launch(quantize_ptq1_0_planar, launch, src1_d, planar.get(),
++        ggml_cuda_kernel_launch(quantize_ptq1_0_planar, launch, (const float *) src1->data, planar.get(),
 +                                ne10, int64_t(src1->nb[1]/ts_src1), ne10_padded);
 +        const bool launched = mul_mat_vec_ptq1_0_pt_switch(
 +            src0->data, planar.get(), fusion_local, dst_d, ne00, ne01, ne11,

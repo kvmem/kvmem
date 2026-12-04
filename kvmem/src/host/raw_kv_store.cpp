@@ -139,8 +139,8 @@ void RawKvStore::reserve_packed(uint32_t block_id, const std::vector<uint32_t> &
     for (uint32_t il : layers) {
         if (il >= cfg_.n_layer) throw std::invalid_argument("invalid packed layer reservation");
         auto & lb = blocks_[block_id].layers[il];
-        if (lb.k_gpu.empty()) lb.k_gpu = payload_storage_->allocate(cfg_.k_gpu_row_bytes * cfg_.block_tokens);
-        if (lb.v_gpu.empty()) lb.v_gpu = payload_storage_->allocate(cfg_.v_gpu_row_bytes * cfg_.block_tokens);
+        if (cfg_.k_gpu_row_bytes && lb.k_gpu.empty()) lb.k_gpu = payload_storage_->allocate(cfg_.k_gpu_row_bytes * cfg_.block_tokens);
+        if (cfg_.v_gpu_row_bytes && lb.v_gpu.empty()) lb.v_gpu = payload_storage_->allocate(cfg_.v_gpu_row_bytes * cfg_.block_tokens);
     }
 }
 
@@ -844,7 +844,8 @@ PackedKvSnapshot RawKvStore::export_packed(const std::vector<PackedKvSelection> 
                                           PackedKvOptions options) {
     packed_poll(options);
     const auto kbytes = packed_extent(cfg_.block_tokens, cfg_.k_gpu_row_bytes);
-    const auto vbytes = packed_extent(cfg_.block_tokens, cfg_.v_gpu_row_bytes);
+    const bool has_v = cfg_.v_gpu_row_bytes != 0;
+    const auto vbytes = has_v ? packed_extent(cfg_.block_tokens, cfg_.v_gpu_row_bytes) : 0;
     if (options.metadata_limit < sizeof(PackedKvSnapshot) || selection.size() >
             (options.metadata_limit - sizeof(PackedKvSnapshot)) / sizeof(PackedKvSnapshot::Entry))
         throw MemoryError(MemoryErrorCode::BudgetExceeded, "packed snapshot metadata allowance exhausted");
@@ -868,16 +869,21 @@ PackedKvSnapshot RawKvStore::export_packed(const std::vector<PackedKvSelection> 
                     s.layer == result.entries_[i-1].selection.layer))
                 throw MemoryError(MemoryErrorCode::InvalidPlan, "invalid or duplicate packed selection");
             const auto & l = blocks_[s.block].layers[s.layer];
-            if (!l.k_gpu_fmt || !l.v_gpu_fmt || l.k_gpu.size() != kbytes || l.v_gpu.size() != vbytes ||
-                    !payload_storage_->owns(l.k_gpu) || !payload_storage_->owns(l.v_gpu) ||
-                    !coverage_prefix(l.k_coverage, s.valid_tokens) || !coverage_prefix(l.v_coverage, s.valid_tokens))
+            if (!l.k_gpu_fmt || l.k_gpu.size() != kbytes ||
+                    !payload_storage_->owns(l.k_gpu) || !coverage_prefix(l.k_coverage, s.valid_tokens) ||
+                    (has_v && (!l.v_gpu_fmt || l.v_gpu.size() != vbytes ||
+                               !payload_storage_->owns(l.v_gpu) || !coverage_prefix(l.v_coverage, s.valid_tokens))))
                 throw MemoryError(MemoryErrorCode::InvalidPlan, "packed selection lacks proved contiguous coverage");
         }
         packed_poll(options);
         for (auto & entry : result.entries_) {
             auto & l = blocks_[entry.selection.block].layers[entry.selection.layer];
-            l.k_gpu.seal(); l.v_gpu.seal();
-            entry.k = l.k_gpu.fork(); entry.v = l.v_gpu.fork();
+            l.k_gpu.seal();
+            entry.k = l.k_gpu.fork();
+            if (has_v) {
+                l.v_gpu.seal();
+                entry.v = l.v_gpu.fork();
+            }
         }
     }
     for (auto & entry : result.entries_) {
@@ -891,7 +897,7 @@ PackedKvSnapshot RawKvStore::export_packed(const std::vector<PackedKvSelection> 
             source = std::move(private_tail);
         };
         copy_tail(entry.k, cfg_.k_gpu_row_bytes);
-        copy_tail(entry.v, cfg_.v_gpu_row_bytes);
+        if (has_v) copy_tail(entry.v, cfg_.v_gpu_row_bytes);
     }
     packed_poll(options);
     return result;
@@ -905,13 +911,14 @@ void RawKvStore::import_packed(const PackedKvSnapshot & snapshot, PackedKvOption
             c.k_gpu_row_bytes != cfg_.k_gpu_row_bytes || c.v_gpu_row_bytes != cfg_.v_gpu_row_bytes)
         throw MemoryError(MemoryErrorCode::InvalidPlan, "incompatible packed snapshot configuration");
     const auto kbytes = packed_extent(cfg_.block_tokens, cfg_.k_gpu_row_bytes);
-    const auto vbytes = packed_extent(cfg_.block_tokens, cfg_.v_gpu_row_bytes);
+    const bool has_v = cfg_.v_gpu_row_bytes != 0;
+    const auto vbytes = has_v ? packed_extent(cfg_.block_tokens, cfg_.v_gpu_row_bytes) : 0;
     size_t count = 0;
     for (const auto & e : snapshot.entries_) {
         const auto & s = e.selection;
         if (s.block == UINT32_MAX || s.layer >= cfg_.n_layer || !s.valid_tokens || s.valid_tokens > cfg_.block_tokens ||
-                e.k.size() != kbytes || e.v.size() != vbytes ||
-                !payload_storage_->owns(e.k) || !payload_storage_->owns(e.v))
+                e.k.size() != kbytes || !payload_storage_->owns(e.k) ||
+                (has_v ? (e.v.size() != vbytes || !payload_storage_->owns(e.v)) : bool(e.v)))
             throw MemoryError(MemoryErrorCode::InvalidPlan, "invalid or foreign-account packed snapshot");
         count = std::max(count, size_t(s.block) + 1);
     }
@@ -949,15 +956,22 @@ void RawKvStore::import_packed(const PackedKvSnapshot & snapshot, PackedKvOption
         const auto & s = e.selection;
         auto & dst = next[s.block].layers[s.layer];
         if (dst.k_gpu || dst.v_gpu) throw MemoryError(MemoryErrorCode::InvalidPlan, "duplicate packed import mapping");
-        const size_t proof_bytes = ((uint64_t(cfg_.block_tokens) + 63) / 64) * sizeof(uint64_t) * 2;
+        const size_t proof_bytes = ((uint64_t(cfg_.block_tokens) + 63) / 64) * sizeof(uint64_t) * (has_v ? 2 : 1);
         budget(metadata + proof_bytes);
-        coverage_prepare(dst.k_coverage, cfg_.block_tokens); coverage_prepare(dst.v_coverage, cfg_.block_tokens);
-        coverage_mark(dst.k_coverage, 0, s.valid_tokens); coverage_mark(dst.v_coverage, 0, s.valid_tokens);
+        coverage_prepare(dst.k_coverage, cfg_.block_tokens);
+        coverage_mark(dst.k_coverage, 0, s.valid_tokens);
+        dst.k_gpu = e.k.fork();
+        dst.k_gpu_fmt = true;
+        dst.k_gpu_tokens = s.valid_tokens;
+        if (has_v) {
+            coverage_prepare(dst.v_coverage, cfg_.block_tokens);
+            coverage_mark(dst.v_coverage, 0, s.valid_tokens);
+            dst.v_gpu = e.v.fork();
+            dst.v_gpu_fmt = true;
+            dst.v_gpu_tokens = s.valid_tokens;
+        }
         metadata += (dst.k_coverage.capacity() + dst.v_coverage.capacity()) * sizeof(uint64_t);
         budget(metadata);
-        dst.k_gpu = e.k.fork(); dst.v_gpu = e.v.fork();
-        dst.k_gpu_fmt = dst.v_gpu_fmt = true;
-        dst.k_gpu_tokens = dst.v_gpu_tokens = s.valid_tokens;
         dst.n_tokens = std::max(dst.n_tokens, s.valid_tokens);
     }
     packed_poll(options);
@@ -1011,6 +1025,7 @@ void RawKvStore::snapshot_read(SnapshotReader & in, uint32_t max_blocks) {
         const auto bytes = in.scalar<uint64_t>();
         if (bytes > max_bytes || bytes > SIZE_MAX || bytes > in.remaining())
             throw SnapshotCorrupt("invalid native KV snapshot length");
+        if (bytes == 0) return HostKvRecord{};
         auto record = payload_storage_->allocate(static_cast<size_t>(bytes));
         in.read(record.writable_data(), bytes);
         record.seal();

@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -183,6 +184,9 @@ public:
     void decode_mean_flush();
     void set_recurrent(llama_memory_recurrent * recr);
     bool has_recurrent() const { return recr_ != nullptr; }
+    void set_indexer(llama_kv_cache * idx_kv, std::function<void(llama_seq_id, llama_pos)> stale_cb);
+    llama_kv_cache * get_idx_kv() const { return idx_kv_; }
+    bool has_indexer() const { return idx_kv_ != nullptr; }
     bool gdn_replay_enabled() const;
     bool gdn_replay_begin(llama_pos start, uint32_t width);
     bool gdn_replay_commit(llama_context * ctx, uint32_t n_keep);
@@ -317,6 +321,7 @@ private:
         uint32_t n = 0;
         uint32_t il = 0;
         bool is_k = false;
+        bool is_idx = false;
         const uint8_t * gpu_src = nullptr;
         size_t nbytes = 0;
         size_t pin_off = 0;
@@ -429,6 +434,15 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_owned_;
     llama_kv_cache * kv_ = nullptr;
+    llama_kv_cache * idx_kv_ = nullptr;
+    std::function<void(llama_seq_id, llama_pos)> idx_stale_cb_;
+    uint32_t idx_n_embd_k_ = 0;
+    ggml_type idx_type_k_ = GGML_TYPE_F16;
+    kvmem::RawKvStoreConfig idx_raw_cfg_{};
+    std::unique_ptr<kvmem::RawKvStore> idx_raw_;
+    void mark_idx_stale(llama_seq_id seq_id = 0, llama_pos p0 = 0) {
+        if (idx_stale_cb_) idx_stale_cb_(seq_id, p0);
+    }
     llama_memory_recurrent * recr_ = nullptr;
     struct GdnReplay;
     std::unique_ptr<GdnReplay> gdn_replay_;

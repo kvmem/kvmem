@@ -11,6 +11,7 @@ struct ggml_backend_sched;
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -26,7 +27,11 @@ public:
             const llama_model & model,
             const llama_memory_params & params,
             const llama_cparams & cparams,
-            llama_memory_kvmem * target);
+            llama_memory_kvmem * target,
+            llama_kv_cache * ext_kv = nullptr,
+            llama_kv_cache * ext_idx_kv = nullptr,
+            std::function<void(llama_seq_id, llama_pos)> idx_stale_cb = nullptr,
+            llama_memory_i * owner_mem = nullptr);
 
     ~llama_memory_kvmem_mtp() override;
 
@@ -57,8 +62,15 @@ public:
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     uint32_t kv_size() const { return kv_size_; }
-    llama_kv_cache * get_kv() { return kv_.get(); }
+    llama_kv_cache * get_kv() { return kv_; }
+    llama_kv_cache * get_idx_kv() const { return idx_kv_; }
+    bool has_indexer() const { return idx_kv_ != nullptr; }
+    bool owns_memory(const llama_memory_i * mem) const { return mem == this || mem == owner_mem_; }
     llama_memory_kvmem * target() { return target_; }
+
+    bool prepare_ubatches(
+            const std::vector<llama_ubatch> & ubatches,
+            llama_kv_cache::slot_info_vec_t & sinfos);
 
     bool is_mtp_layer(int il) const { return il >= 0 && (uint32_t) il >= n_layer_trunk_; }
     void register_capture(struct ggml_tensor * t, int il, char which);
@@ -69,7 +81,11 @@ public:
     int64_t harvest_perf_sync_us() const { return perf_sync_us_; }
     void on_stage_out(uint32_t block_id);
     // Fork/checkpoint capture must not remove the source's native draft cells.
-    void capture_checkpoint_block(uint32_t block_id) { harvest_k(block_id); harvest_v(block_id); }
+    void capture_checkpoint_block(uint32_t block_id) {
+        harvest_k(block_id);
+        harvest_v(block_id);
+        harvest_idx(block_id);
+    }
     void harvest_resident_v();
     // A block with no packed draft K in the mirror is occupied anyway, which
     // is what the single-store server has always done: the cells hold this
@@ -78,7 +94,8 @@ public:
     // slot is tainted (see slot_tainted_ below).
     void follow_retrieval();
     bool checkpoint_block_packed(uint32_t id, uint32_t tokens) const {
-        return raw_ && raw_->has_k_gpu(id, 0, tokens) && raw_->has_v_gpu(id, 0, tokens);
+        return raw_ && raw_->has_k_gpu(id, 0, tokens) && raw_->has_v_gpu(id, 0, tokens) &&
+            (!idx_kv_ || (idx_raw_ && idx_raw_->has_k_gpu(id, 0, tokens)));
     }
     // Checkpoint recovery must have both packed planes. It cannot use the
     // optional-context fallback in follow_retrieval().
@@ -98,7 +115,13 @@ public:
     void occupy_block(uint32_t block_id);
     bool remove_logical(llama_pos p0, llama_pos p1) {
         if (target_) target_->note_attention_change();
-        return kv_->seq_rm_logical(0, p0, p1);
+        const bool ok = kv_->seq_rm_logical(0, p0, p1);
+        if (idx_kv_) {
+            const bool ok_idx = idx_kv_->seq_rm_logical(0, p0, p1);
+            mark_idx_stale(0, 0);
+            return ok && ok_idx;
+        }
+        return ok;
     }
     // raw_ is null between the two halves of a store swap, and stays null for
     // a conversation whose mirror could not be allocated (attach_conv logs and
@@ -107,8 +130,14 @@ public:
     // the early returns in harvest_k(), harvest_v() and write_block_to_gpu(),
     // the coverage test in follow_retrieval(), and the null checks in clear()
     // and harvest_flush().
-    void truncate_cached(uint32_t n) { if (raw_) raw_->truncate_to(n); }
-    void invalidate_packed_from(uint32_t n) { if (raw_) raw_->invalidate_packed_from(n); }
+    void truncate_cached(uint32_t n) {
+        if (raw_) raw_->truncate_to(n);
+        if (idx_raw_) idx_raw_->truncate_to(n);
+    }
+    void invalidate_packed_from(uint32_t n) {
+        if (raw_) raw_->invalidate_packed_from(n);
+        if (idx_raw_) idx_raw_->invalidate_packed_from(n);
+    }
     // Store swap, driven by the target one statement apart from its own, as
     // truncate_cached above is. The follower mirror is keyed by the target's
     // block ids, so it only means anything next to the trunk store it was
@@ -138,10 +167,33 @@ public:
     }
     // The target drains both harvest queues before checkpoint capture.
     kvmem::RawKvStore * checkpoint_raw() { return raw_.get(); }
-    uint64_t host_bytes() const { return raw_ ? raw_->allocated_bytes() : 0; }
-    uint64_t payload_bytes(bool disk_only = false) const { return raw_ ? raw_->payload_bytes(disk_only) : 0; }
-    uint64_t payload_capacity_bytes(uint32_t tokens) const { return raw_ ? raw_->payload_capacity_bytes(tokens) : 0; }
-    uint64_t capacity_bytes(uint32_t tokens) const { return raw_ ? raw_->capacity_bytes(tokens) : 0; }
+    std::unique_ptr<kvmem::RawKvStore> swap_idx_raw(std::unique_ptr<kvmem::RawKvStore> in) {
+        harvest_flush();
+        std::unique_ptr<kvmem::RawKvStore> out = std::move(idx_raw_);
+        idx_raw_ = std::move(in);
+        return out;
+    }
+    std::unique_ptr<kvmem::RawKvStore> make_idx_raw() const {
+        return idx_kv_ ? std::make_unique<kvmem::RawKvStore>(idx_raw_cfg_) : nullptr;
+    }
+    std::unique_ptr<kvmem::RawKvStore> fork_idx_raw(uint32_t rows) {
+        if (!idx_kv_) return nullptr;
+        harvest_flush();
+        return idx_raw_ ? idx_raw_->fork_prefix(rows) : make_idx_raw();
+    }
+    kvmem::RawKvStore * checkpoint_idx_raw() { return idx_raw_.get(); }
+    uint64_t host_bytes() const {
+        return (raw_ ? raw_->allocated_bytes() : 0) + (idx_raw_ ? idx_raw_->allocated_bytes() : 0);
+    }
+    uint64_t payload_bytes(bool disk_only = false) const {
+        return (raw_ ? raw_->payload_bytes(disk_only) : 0) + (idx_raw_ ? idx_raw_->payload_bytes(disk_only) : 0);
+    }
+    uint64_t payload_capacity_bytes(uint32_t tokens) const {
+        return (raw_ ? raw_->payload_capacity_bytes(tokens) : 0) + (idx_raw_ ? idx_raw_->payload_capacity_bytes(tokens) : 0);
+    }
+    uint64_t capacity_bytes(uint32_t tokens) const {
+        return (raw_ ? raw_->capacity_bytes(tokens) : 0) + (idx_raw_ ? idx_raw_->capacity_bytes(tokens) : 0);
+    }
     // Empty the draft cells but keep the mirror, unlike clear(bool) which also
     // wipes raw_. Called from the target's detach after its own drain, which
     // is where on_stage_out() mirrors each resident block -- every one of
@@ -152,6 +204,10 @@ public:
     void drop_gpu() {
         if (target_) target_->note_attention_change();
         (void) kv_->seq_rm(0, -1, -1);
+        if (idx_kv_) {
+            (void) idx_kv_->seq_rm(0, -1, -1);
+            mark_idx_stale(-1, 0);
+        }
         pos_queue_.clear();
     }
 
@@ -160,6 +216,10 @@ private:
     void write_block_to_gpu(uint32_t block_id);
     void harvest_k(uint32_t block_id);
     void harvest_v(uint32_t block_id);
+    void harvest_idx(uint32_t block_id);
+    void mark_idx_stale(llama_seq_id seq_id = 0, llama_pos p0 = 0) {
+        if (idx_stale_cb_) idx_stale_cb_(seq_id, p0);
+    }
 
     // True while this slot's cells may still hold another conversation's
     // packed draft K. swap_raw() marks the whole pool and write_block_to_gpu()
@@ -205,9 +265,17 @@ private:
     bool v_trans_ = false;
     bool trace_ = false;
     kvmem::RopeConfig rope_{};
-    std::unique_ptr<llama_kv_cache> kv_;
+    std::unique_ptr<llama_kv_cache> kv_owned_;
+    llama_kv_cache * kv_ = nullptr;
+    llama_kv_cache * idx_kv_ = nullptr;
+    std::function<void(llama_seq_id, llama_pos)> idx_stale_cb_;
+    llama_memory_i * owner_mem_ = nullptr;
+    uint32_t idx_n_embd_k_ = 0;
+    ggml_type idx_type_k_ = GGML_TYPE_F16;
     kvmem::RawKvStoreConfig raw_cfg_{};
     std::unique_ptr<kvmem::RawKvStore> raw_;
+    kvmem::RawKvStoreConfig idx_raw_cfg_{};
+    std::unique_ptr<kvmem::RawKvStore> idx_raw_;
     std::vector<bool> slot_tainted_;
 
     struct CaptureNode {

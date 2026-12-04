@@ -57,6 +57,7 @@ llama_memory_kvmem_hybrid::llama_memory_kvmem_hybrid(
             std::max((uint32_t) 1, cparams.n_seq_max),
             cparams.n_seq_max,
             cparams.n_rs_seq,
+            cparams.rs_replay,
             cparams.offload_kqv,
             /* unified */ true,
             [&](int32_t il) {

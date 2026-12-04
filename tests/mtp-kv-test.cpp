@@ -3,8 +3,10 @@
 #include "llama-kvmem-hooks.h"
 #include "llama-memory-kvmem-mtp.h"
 #include "llama-memory-kvmem-hybrid.h"
+#include "llama-memory-kvmem-hybrid-idx.h"
 #include "llama-kvmem-stagein.h"
 #include "llama-memory-recurrent.h"
+#include "llama-model.h"
 #include "llama-ext.h"
 
 #include "ggml-backend.h"
@@ -23,6 +25,17 @@
 struct test_spec_session : kvmem_spec_session {
     ~test_spec_session() { kvmem_spec_stop(*this); }
 };
+
+static llama_memory_kvmem * resolve_kvmem(llama_memory_t m) {
+    if (auto * h = dynamic_cast<llama_memory_kvmem_hybrid_idx *>(m)) return h->attn_kvmem();
+    if (auto * h = dynamic_cast<llama_memory_kvmem_hybrid *>(m)) return h->attn_kvmem();
+    return dynamic_cast<llama_memory_kvmem *>(m);
+}
+
+static llama_memory_kvmem_mtp * resolve_mtp(llama_memory_t m) {
+    if (auto * h = dynamic_cast<llama_memory_kvmem_mtp_hybrid_idx *>(m)) return h->mtp_kvmem();
+    return dynamic_cast<llama_memory_kvmem_mtp *>(m);
+}
 
 struct kvmem_transfer_test_access {
     static inline kvmem::MemoryPhase fail_at = kvmem::MemoryPhase::Idle;
@@ -383,8 +396,7 @@ static void check_replay_logits(llama_model * model, ggml_type type, int mtp_sta
     // The first two fail before destructive admission; the latter two require
     // an invalid session and fresh prefill, never a metadata-only rollback.
     if (type == GGML_TYPE_Q8_0 && mtp_state == 0 && type_v == GGML_TYPE_COUNT) {
-        auto * hybrid = dynamic_cast<llama_memory_kvmem_hybrid *>(llama_get_memory(ctx.get()));
-        auto * mem = hybrid ? hybrid->attn_kvmem() : dynamic_cast<llama_memory_kvmem *>(llama_get_memory(ctx.get()));
+        auto * mem = resolve_kvmem(llama_get_memory(ctx.get()));
         require(mem != nullptr, "missing native adapter for fault test");
         for (auto phase : {kvmem::MemoryPhase::Prepared, kvmem::MemoryPhase::Spilling,
                            kvmem::MemoryPhase::Restoring, kvmem::MemoryPhase::Ready}) {
@@ -512,8 +524,7 @@ static void check_replay_logits(llama_model * model, ggml_type type, int mtp_sta
     require(llama_kvmem_commit_unchanged(sparse_before, same_sparse), "unchanged sparse attention view rejected");
     require(sparse_after.blocks.size() < (uint32_t) (end / 32), "test did not create sparse history");
     if (type == GGML_TYPE_Q8_0 && mtp_state == 0 && type_v == GGML_TYPE_COUNT) {
-        auto * hybrid = dynamic_cast<llama_memory_kvmem_hybrid *>(llama_get_memory(ctx.get()));
-        auto * mem = hybrid ? hybrid->attn_kvmem() : dynamic_cast<llama_memory_kvmem *>(llama_get_memory(ctx.get()));
+        auto * mem = resolve_kvmem(llama_get_memory(ctx.get()));
         require(mem != nullptr, "missing native adapter for acceptance test");
         llama_kvmem_pin_working_set();
         int next = new_end;
@@ -756,7 +767,7 @@ int main(int argc, char ** argv) {
             require(kvmem_spec_start(sess, model.get(), ctx.get(), opts), "MTP init failed");
             require(llama_get_ctx_other(sess.ctx_dft) == nullptr,
                     "Qwen MTP must own separate native KV, even when following KVMem slots");
-            auto * mtp = dynamic_cast<llama_memory_kvmem_mtp *>(llama_get_memory(sess.ctx_dft));
+            auto * mtp = resolve_mtp(llama_get_memory(sess.ctx_dft));
             require(mtp != nullptr, "missing KVMem MTP follower");
             require(mtp->target()->get_kv()->type_k() == type && mtp->target()->get_kv()->type_v() == type_v,
                     "draft override changed target KV types");
@@ -768,7 +779,7 @@ int main(int argc, char ** argv) {
         check_replay_logits(model.get(), GGML_TYPE_Q8_0);
         check_replay_logits(model.get(), GGML_TYPE_Q5_0);
         check_replay_logits(model.get(), GGML_TYPE_Q8_0, 0, GGML_TYPE_Q4_0);
-        if (!target_only) {
+        if (!target_only && model->arch == LLM_ARCH_QWEN35) {
             for (auto type : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
                 check_gdn_transactions(model.get(), type);
             }

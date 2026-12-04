@@ -1,0 +1,66 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 4cfa3ff6..36038b3f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -81,6 +81,7 @@ if (LLAMA_KVMEM)
+         ${LLAMA_KVMEM_ROOT}/src/adapter/llama-memory-kvmem-iswa.cpp
+         ${LLAMA_KVMEM_ROOT}/src/adapter/llama-kvmem-attention.cpp
+         ${LLAMA_KVMEM_ROOT}/src/adapter/llama-memory-kvmem-hybrid.cpp
++        ${LLAMA_KVMEM_ROOT}/src/adapter/llama-memory-kvmem-hybrid-idx.cpp
+         ${LLAMA_KVMEM_ROOT}/src/adapter/llama-memory-kvmem-mtp.cpp
+         ${LLAMA_KVMEM_ROOT}/src/adapter/llama-kvmem-batch.cpp
+         ${LLAMA_KVMEM_ROOT}/src/adapter/llama-kvmem-capture.cpp
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082ab..c86bd397 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -109,6 +109,9 @@ public:
+     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
+     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+ 
++    // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
++    void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
++
+ private:
+     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+@@ -123,9 +126,6 @@ private:
+     // unique_ptr because kpool_layout is incomplete here
+     std::unique_ptr<kpool_layout> kpool_lay;
+ 
+-    // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
+-    void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
+-
+     // the position an edit at p0 stales the sequence from
+     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12ee..6a3fd54d 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1041,6 +1041,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+     cb(Qcur, "Qcur_normed", il);
++    if (il < n_layer) {
++        kvmem_capture_q(Qcur, il);
++    }
+ 
+     ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+     cb(Kcur, "Kcur", il);
+@@ -1051,6 +1054,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+     cb(Kcur, "Kcur_normed", il);
++    kvmem_capture_k(Kcur, il);
+ 
+     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+@@ -1068,6 +1072,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     cb(Qcur, "Qcur", il);
+     cb(Kcur, "Kcur", il);
+     cb(Vcur, "Vcur", il);
++    kvmem_capture_v(Vcur, il);
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 

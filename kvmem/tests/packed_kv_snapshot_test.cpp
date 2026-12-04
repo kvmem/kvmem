@@ -188,7 +188,55 @@ static void concurrent_branches() {
     CHECK(read(r.entries()[0].v)==std::vector<uint8_t>(16,22));
     CHECK(l.entries()[0].k.storage_identity()!=r.entries()[0].k.storage_identity());
 }
+static void k_only_indexer() {
+    RawKvStoreConfig c;
+    c.n_layer = 2; c.n_embd_k = 4; c.n_embd_v = 0; c.block_tokens = 4;
+    c.k_gpu_row_bytes = 8; c.v_gpu_row_bytes = 0;
+    c.payload_storage = std::make_shared<HostKvStorage>(4096);
+    RawKvStore src(c), dst(c), snap_dst(c);
+    std::vector<uint8_t> blk0(32, 0x3c), blk1(32, 0x5a);
+    src.write_layer_k_gpu(0, 4, 0, blk0.data());
+    src.write_layer_k_gpu(4, 3, 0, blk1.data());
+    CHECK(src.has_k_gpu(0, 0, 4) && src.has_k_gpu(1, 0, 3));
+    CHECK(src.bytes_k() == 64 && src.bytes_v() == 0);
+
+    auto exported = src.export_packed({{0, 0, 4}, {1, 0, 3}});
+    CHECK(exported.entries().size() == 2);
+    CHECK(exported.entries()[0].k.size() == 32 && exported.entries()[0].v.empty());
+    CHECK(exported.entries()[1].k.size() == 32 && exported.entries()[1].v.empty());
+    CHECK(read(exported.entries()[0].k) == blk0);
+
+    dst.import_packed(exported);
+    CHECK(dst.has_k_gpu(0, 0, 4) && dst.has_k_gpu(1, 0, 3));
+    std::vector<uint8_t> got(32, 0);
+    CHECK(dst.copy_k_gpu(0, 0, got.data(), 4) && got == blk0);
+    got.assign(24, 0);
+    CHECK(dst.copy_k_gpu(1, 0, got.data(), 3) && std::memcmp(got.data(), blk1.data(), 24) == 0);
+
+    std::vector<uint8_t> image;
+    SnapshotWriter writer([&](const void * p, size_t n) {
+        const auto * b = static_cast<const uint8_t *>(p);
+        image.insert(image.end(), b, b + n);
+    });
+    src.snapshot_write(writer);
+    size_t offset = 0;
+    SnapshotReader reader([&](void * p, size_t n) {
+        std::memcpy(p, image.data() + offset, n);
+        offset += n;
+    }, image.size());
+    snap_dst.snapshot_read(reader, 1);
+    CHECK(snap_dst.has_k_gpu(0, 0, 4) && snap_dst.has_k_gpu(1, 0, 3));
+    got.assign(32, 0);
+    CHECK(snap_dst.copy_k_gpu(0, 0, got.data(), 4) && got == blk0);
+
+    auto forked = src.fork_prefix(6);
+    CHECK(forked->has_k_gpu(0, 0, 4) && forked->has_k_gpu(1, 0, 2) && !forked->has_k_gpu(1, 0, 3));
+    src.truncate_to(4);
+    CHECK(src.has_k_gpu(0, 0, 4) && !src.has_k_gpu(1, 0, 1));
+    src.clear();
+    CHECK(src.bytes_k() == 0 && src.bytes_v() == 0);
+}
 int main() {
-    coverage(); sharing_and_import(); failures_and_legacy(); ssd(); concurrent_branches();
+    coverage(); sharing_and_import(); failures_and_legacy(); ssd(); concurrent_branches(); k_only_indexer();
     std::puts("PASS packed snapshot contracts");
 }

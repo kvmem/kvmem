@@ -1,7 +1,8 @@
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 46f7da05..d8288aa2 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1722,8 +1722,7 @@
+@@ -1867,8 +1867,7 @@ static void check_trellis_gathers(const llama_trellis & trellis) {
      check(trellis.embed_gather);
  }
  
@@ -11,7 +12,7 @@ diff --git a/src/llama-model.cpp b/src/llama-model.cpp
  static void check_trellis_uses(const llama_model & model) {
      if (model.trellis.weights.empty()) {
          return;
-@@ -1735,6 +1734,7 @@
+@@ -1880,6 +1879,7 @@ static void check_trellis_uses(const llama_model & model) {
          }
      }
      const bool plain_embd = model.tok_embd != nullptr && model.trellis_weight(model.tok_embd) == nullptr;
@@ -19,7 +20,7 @@ diff --git a/src/llama-model.cpp b/src/llama-model.cpp
      for (uint32_t il = model.hparams.n_layer(); il < model.hparams.n_layer_all; ++il) {
          const auto & nextn = model.layers[il].nextn;
          if (nextn.eh_proj == nullptr) {
-@@ -1743,8 +1743,8 @@
+@@ -1888,8 +1888,8 @@ static void check_trellis_uses(const llama_model & model) {
          if (nextn.embed_tokens == nullptr && !plain_embd) {
              throw std::runtime_error("trellis: the MTP block needs a plain token embedding (nextn.embed_tokens or an uncoded token_embd.weight)");
          }
@@ -30,7 +31,7 @@ diff --git a/src/llama-model.cpp b/src/llama-model.cpp
          }
      }
  }
-@@ -2570,7 +2570,11 @@
+@@ -2571,7 +2571,11 @@ void llama_model_base::load_tensors_hadamard() {
  
  ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
      const buft_list_t * buft_list_layer = nullptr;
@@ -44,23 +45,22 @@ diff --git a/src/llama-model.cpp b/src/llama-model.cpp
          buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
      }
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 2956da67..f9d16316 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -674,10 +674,14 @@
+@@ -676,9 +676,13 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
      cur = ggml_get_rows(ctx0, cur, inp_out_ids);
      cb(cur, "mtp_shared_head_norm", -1);
  
 -    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
--    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
 -    GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
--    cur = build_lora_mm(head_w, cur, head_s);
+-    cur = build_lora_mm(head_w, cur);
 +    if (layer.nextn.shared_head_head == nullptr && model.output == nullptr && !model.trellis.bands.empty()) {
 +        cur = build_trellis_bands(cur);
 +    } else {
 +        ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-+        ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
 +        GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head");
-+        cur = build_lora_mm(head_w, cur, head_s);
++        cur = build_lora_mm(head_w, cur);
 +    }
      cb(cur, "result_output", -1);
  

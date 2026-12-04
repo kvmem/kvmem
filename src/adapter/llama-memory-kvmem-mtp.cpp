@@ -43,9 +43,16 @@ llama_memory_kvmem_mtp::llama_memory_kvmem_mtp(
         const llama_model & model,
         const llama_memory_params & params,
         const llama_cparams & cparams,
-        llama_memory_kvmem * target) :
+        llama_memory_kvmem * target,
+        llama_kv_cache * ext_kv,
+        llama_kv_cache * ext_idx_kv,
+        std::function<void(llama_seq_id, llama_pos)> idx_stale_cb,
+        llama_memory_i * owner_mem) :
     model_(model),
-    target_(target) {
+    target_(target),
+    idx_kv_(ext_idx_kv),
+    idx_stale_cb_(std::move(idx_stale_cb)),
+    owner_mem_(owner_mem ? owner_mem : this) {
     GGML_ASSERT(target_ && "MTP follower requires a KVMem target");
     trace_ = kvmem_diag_enabled();
     kv_size_ = target_->kv_size();
@@ -84,24 +91,29 @@ llama_memory_kvmem_mtp::llama_memory_kvmem_mtp(
     llama_kv_cache::layer_filter_cb filter =
             [n_layer](uint32_t il) { return il >= n_layer; };
 
-    kv_ = std::make_unique<llama_kv_cache>(
-            model,
-            params.no_alloc,
-            model.hparams,
-            type_k_,
-            type_v_,
-            v_trans_,
-            cparams.offload_kqv,
-            /* unified */ true,
-            kv_size_,
-            /* n_seq_max */ 1,
-            model.hparams.n_swa,
-            model.hparams.swa_type,
-            nullptr,
-            filter,
-            nullptr,
-            nullptr,
-            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? "" : "kvmem-mtp");
+    if (ext_kv) {
+        kv_ = ext_kv;
+    } else {
+        kv_owned_ = std::make_unique<llama_kv_cache>(
+                model,
+                params.no_alloc,
+                model.hparams,
+                type_k_,
+                type_v_,
+                v_trans_,
+                cparams.offload_kqv,
+                /* unified */ true,
+                kv_size_,
+                /* n_seq_max */ 1,
+                model.hparams.n_swa,
+                model.hparams.swa_type,
+                nullptr,
+                filter,
+                nullptr,
+                nullptr,
+                model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? "" : "kvmem-mtp");
+        kv_ = kv_owned_.get();
+    }
 
     const size_t krow = ggml_row_size(type_k_, n_embd_k_);
     const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
@@ -160,9 +172,35 @@ llama_memory_kvmem_mtp::llama_memory_kvmem_mtp(
     }
     raw_ = std::make_unique<kvmem::RawKvStore>(rcfg);
 
+    if (idx_kv_ && !idx_kv_->get_layer_ids().empty()) {
+        const ggml_tensor * ikt = idx_kv_->get_k_storage(static_cast<int32_t>(il_graph_));
+        if (!ikt || ikt->ne[1] != kv_size_ || ikt->nb[1] != ggml_row_size(ikt->type, ikt->ne[0])) {
+            throw std::runtime_error("KVMem MTP indexer cache layout does not match packed K transfers");
+        }
+        idx_type_k_ = ikt->type;
+        idx_n_embd_k_ = static_cast<uint32_t>(ikt->ne[0]);
+        idx_raw_cfg_ = {};
+        idx_raw_cfg_.payload_storage = kvmem_execution_payload_storage();
+        idx_raw_cfg_.n_layer = std::max(1u, model.hparams.n_layer_nextn);
+        idx_raw_cfg_.n_embd_k = idx_n_embd_k_;
+        idx_raw_cfg_.n_embd_v = 0;
+        idx_raw_cfg_.block_tokens = block_tokens_;
+        if (ggml_is_quantized(idx_type_k_)) {
+            idx_raw_cfg_.k_row_bytes = ggml_row_size(idx_type_k_, idx_n_embd_k_);
+        }
+        idx_raw_cfg_.k_gpu_row_bytes = ggml_row_size(idx_type_k_, idx_n_embd_k_);
+        idx_raw_cfg_.v_gpu_row_bytes = 0;
+        idx_raw_ = std::make_unique<kvmem::RawKvStore>(idx_raw_cfg_);
+    }
+
     size_t bytes = 0;
     for (const auto & kv : kv_->memory_breakdown()) {
         bytes += kv.second;
+    }
+    if (idx_kv_) {
+        for (const auto & kv : idx_kv_->memory_breakdown()) {
+            bytes += kv.second;
+        }
     }
     const uint32_t n_layers = (uint32_t) kv_->get_layer_ids().size();
     kvmem_diag("KVMEM_TRACE mtp_pool cells=%u target_cells=%u n_ctx=%u bytes=%zu layers=%u block_tokens=%u"
@@ -237,6 +275,21 @@ bool llama_memory_kvmem_mtp::fill_from_target(
     return out.idxs[0].size() == ubatch.n_tokens;
 }
 
+bool llama_memory_kvmem_mtp::prepare_ubatches(
+        const std::vector<llama_ubatch> & ubatches,
+        llama_kv_cache::slot_info_vec_t & sinfos) {
+    sinfos.clear();
+    sinfos.reserve(ubatches.size());
+    for (const auto & ubatch : ubatches) {
+        llama_kv_cache::slot_info sinfo;
+        if (!fill_from_target(ubatch, sinfo)) {
+            return false;
+        }
+        sinfos.push_back(std::move(sinfo));
+    }
+    return true;
+}
+
 llama_memory_context_ptr llama_memory_kvmem_mtp::init_batch(
         llama_batch_allocr & balloc,
         uint32_t n_ubatch,
@@ -256,21 +309,11 @@ llama_memory_context_ptr llama_memory_kvmem_mtp::init_batch(
             break;
         }
         llama_kv_cache::slot_info_vec_t sinfos;
-        sinfos.reserve(ubatches.size());
-        bool ok = true;
-        for (const auto & ubatch : ubatches) {
-            llama_kv_cache::slot_info sinfo;
-            if (!fill_from_target(ubatch, sinfo)) {
-                ok = false;
-                break;
-            }
-            sinfos.push_back(std::move(sinfo));
-        }
-        if (!ok) {
+        if (!prepare_ubatches(ubatches, sinfos)) {
             break;
         }
         return std::make_unique<llama_kv_cache_context>(
-                kv_.get(), std::move(sinfos), std::move(ubatches));
+                kv_, std::move(sinfos), std::move(ubatches));
     } while (false);
     return std::make_unique<llama_kv_cache_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
@@ -286,8 +329,15 @@ llama_memory_context_ptr llama_memory_kvmem_mtp::init_update(llama_context * lct
 void llama_memory_kvmem_mtp::clear(bool data) {
     if (target_) target_->note_attention_change();
     kv_->clear(data);
+    if (idx_kv_) {
+        idx_kv_->clear(data);
+        mark_idx_stale(-1, 0);
+    }
     if (raw_) {
         raw_->clear();
+    }
+    if (idx_raw_) {
+        idx_raw_->clear();
     }
     pos_queue_.clear();
 }
@@ -295,27 +345,49 @@ void llama_memory_kvmem_mtp::clear(bool data) {
 bool llama_memory_kvmem_mtp::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (target_ && kv_->seq_pos_max(seq_id) >= std::max<llama_pos>(0, p0) &&
             (p1 < 0 || kv_->seq_pos_min(seq_id) < p1)) target_->note_attention_change();
-    return kv_->seq_rm(seq_id, p0, p1);
+    const bool ok = kv_->seq_rm(seq_id, p0, p1);
+    if (idx_kv_) {
+        const bool ok_idx = idx_kv_->seq_rm(seq_id, p0, p1);
+        mark_idx_stale(seq_id, 0);
+        return ok && ok_idx;
+    }
+    return ok;
 }
 
 void llama_memory_kvmem_mtp::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (target_) target_->note_attention_change();
     kv_->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (idx_kv_) {
+        idx_kv_->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        mark_idx_stale(seq_id_dst, 0);
+    }
 }
 
 void llama_memory_kvmem_mtp::seq_keep(llama_seq_id seq_id) {
     if (target_) target_->note_attention_change();
     kv_->seq_keep(seq_id);
+    if (idx_kv_) {
+        idx_kv_->seq_keep(seq_id);
+        mark_idx_stale(-1, 0);
+    }
 }
 
 void llama_memory_kvmem_mtp::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     if (target_) target_->note_attention_change();
     kv_->seq_add(seq_id, p0, p1, shift);
+    if (idx_kv_) {
+        idx_kv_->seq_add(seq_id, p0, p1, shift);
+        mark_idx_stale(seq_id, 0);
+    }
 }
 
 void llama_memory_kvmem_mtp::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     if (target_) target_->note_attention_change();
     kv_->seq_div(seq_id, p0, p1, d);
+    if (idx_kv_) {
+        idx_kv_->seq_div(seq_id, p0, p1, d);
+        mark_idx_stale(seq_id, 0);
+    }
 }
 
 llama_pos llama_memory_kvmem_mtp::seq_pos_min(llama_seq_id seq_id) const {
@@ -327,16 +399,29 @@ llama_pos llama_memory_kvmem_mtp::seq_pos_max(llama_seq_id seq_id) const {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_kvmem_mtp::memory_breakdown() const {
-    return kv_->memory_breakdown();
+    auto mb = kv_->memory_breakdown();
+    if (idx_kv_) {
+        for (const auto & kv : idx_kv_->memory_breakdown()) {
+            mb[kv.first] += kv.second;
+        }
+    }
+    return mb;
 }
 
 void llama_memory_kvmem_mtp::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_->state_write(io, seq_id, flags);
+    if (idx_kv_) {
+        idx_kv_->state_write(io, seq_id, flags);
+    }
 }
 
 void llama_memory_kvmem_mtp::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (target_) target_->note_attention_change();
     kv_->state_read(io, seq_id, flags);
+    if (idx_kv_) {
+        idx_kv_->state_read(io, seq_id, flags);
+        mark_idx_stale(seq_id, 0);
+    }
 }
 
 void llama_memory_kvmem_mtp::register_capture(struct ggml_tensor * t, int il, char which) {
@@ -360,7 +445,13 @@ void llama_memory_kvmem_mtp::harvest_pending(struct ggml_backend_sched * sched) 
 }
 
 void llama_memory_kvmem_mtp::occupy_block(uint32_t block_id) {
-    if (target_ && kv_) target_->occupy_in(kv_.get(), block_id);
+    if (target_ && kv_) {
+        target_->occupy_in(kv_, block_id);
+        if (idx_kv_) {
+            target_->occupy_in(idx_kv_, block_id);
+            mark_idx_stale(0, 0);
+        }
+    }
 }
 
 void llama_memory_kvmem_mtp::harvest_k(uint32_t block_id) {
@@ -431,20 +522,63 @@ void llama_memory_kvmem_mtp::harvest_v(uint32_t block_id) {
     llama_kvmem_record_snapshot_capture(llama_kvmem_capture_plane::packed_v, packed.size());
 }
 
+void llama_memory_kvmem_mtp::harvest_idx(uint32_t block_id) {
+    if (!target_ || !idx_kv_ || !idx_raw_) {
+        return;
+    }
+    const auto & st = target_->store();
+    if (block_id >= st.block_count()) {
+        return;
+    }
+    const kvmem::KvMemBlock & blk = st.blocks()[block_id];
+    if (blk.gpu_slot < 0 || blk.n_tokens == 0) {
+        return;
+    }
+    const llama_kv_cells & cells = idx_kv_->get_cells(0);
+    const uint32_t idx0 = (uint32_t) blk.gpu_slot * block_tokens_;
+    if (idx0 >= cells.size() || cells.is_empty(idx0)
+            || cells.ext_get(idx0).logical_pos != (llama_pos) blk.orig_pos_start) {
+        return;
+    }
+    if (idx_raw_->has_k_gpu(block_id, 0, blk.n_tokens)) {
+        return;
+    }
+    ggml_tensor * kt = idx_kv_->get_k_storage((int32_t) il_graph_);
+    if (!kt) {
+        return;
+    }
+    const uint32_t nt = blk.n_tokens;
+    const uint32_t cell0 = (uint32_t) blk.gpu_slot * block_tokens_;
+    const size_t row = ggml_row_size(idx_type_k_, idx_n_embd_k_);
+    std::vector<uint8_t> packed((size_t) nt * row);
+    kvmem_tensor_get(kt, packed.data(), (size_t) cell0 * row, (size_t) nt * row);
+    idx_raw_->write_layer_k_gpu(blk.orig_pos_start, nt, 0, packed.data());
+    llama_kvmem_record_snapshot_capture(llama_kvmem_capture_plane::packed_k, packed.size());
+}
+
 bool llama_memory_kvmem_mtp::slot_holds(int32_t slot, uint32_t orig_pos) const {
     if (!kv_ || slot < 0) {
         return false;
     }
     const llama_kv_cells & cells = kv_->get_cells(0);
     const uint32_t idx = (uint32_t) slot * block_tokens_;
-    if (idx >= cells.size() || cells.is_empty(idx)) {
+    if (idx >= cells.size() || cells.is_empty(idx) ||
+            cells.ext_get(idx).logical_pos != (llama_pos) orig_pos) {
         return false;
     }
-    return cells.ext_get(idx).logical_pos == (llama_pos) orig_pos;
+    if (idx_kv_) {
+        const llama_kv_cells & icells = idx_kv_->get_cells(0);
+        if (idx >= icells.size() || icells.is_empty(idx) ||
+                icells.ext_get(idx).logical_pos != (llama_pos) orig_pos) {
+            return false;
+        }
+    }
+    return true;
 }
 
 size_t llama_memory_kvmem_mtp::layout_scratch_bytes(size_t n_moves) const {
-    return n_moves * block_tokens_ * (ggml_row_size(type_k_, n_embd_k_) + ggml_row_size(type_v_, n_embd_v_));
+    const size_t ikrow = idx_kv_ ? ggml_row_size(idx_type_k_, idx_n_embd_k_) : 0;
+    return n_moves * block_tokens_ * (ggml_row_size(type_k_, n_embd_k_) + ggml_row_size(type_v_, n_embd_v_) + ikrow);
 }
 
 bool llama_memory_kvmem_mtp::layout_d2d(const LayoutMove * moves, size_t n_moves, uint8_t * prepared_scratch) {
@@ -453,19 +587,26 @@ bool llama_memory_kvmem_mtp::layout_d2d(const LayoutMove * moves, size_t n_moves
     }
     ggml_tensor * kt = kv_->get_k_storage((int32_t) il_graph_);
     ggml_tensor * vt = kv_->get_v_storage((int32_t) il_graph_);
+    ggml_tensor * ikt = idx_kv_ ? idx_kv_->get_k_storage((int32_t) il_graph_) : nullptr;
     uint8_t * kbase = kvmem_mtp_cuda_ptr(kt);
     uint8_t * vbase = (vt && !v_trans_) ? kvmem_mtp_cuda_ptr(vt) : nullptr;
+    uint8_t * ibase = ikt ? kvmem_mtp_cuda_ptr(ikt) : nullptr;
     if (kt && !kbase) {
         return false;
     }
     if (vt && !v_trans_ && !vbase) {
         return false;
     }
+    if (ikt && !ibase) {
+        return false;
+    }
     const size_t krow = ggml_row_size(type_k_, n_embd_k_);
     const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
+    const size_t ikrow = ikt ? ggml_row_size(idx_type_k_, idx_n_embd_k_) : 0;
     const uint64_t kspan = (uint64_t) block_tokens_ * krow;
     const uint64_t vspan = (uint64_t) block_tokens_ * vrow;
-    const uint64_t stride = kspan + vspan;
+    const uint64_t ispan = (uint64_t) block_tokens_ * ikrow;
+    const uint64_t stride = kspan + vspan + ispan;
     uint8_t * scratch = prepared_scratch;
     const size_t scratch_bytes = n_moves * (size_t) stride;
     const cudaError_t alloc_error = scratch ? cudaSuccess : cudaMalloc(reinterpret_cast<void **>(&scratch), scratch_bytes);
@@ -478,20 +619,21 @@ bool llama_memory_kvmem_mtp::layout_d2d(const LayoutMove * moves, size_t n_moves
         }
         return false;
     }
-    kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max(n_embd_k_, n_embd_v_),
-                            std::max(krow, vrow) * (size_t) block_tokens_);
+    kvmem_stagein_gpu_ready((size_t) block_tokens_ * std::max({n_embd_k_, n_embd_v_, idx_n_embd_k_}),
+                            std::max({krow, vrow, ikrow}) * (size_t) block_tokens_);
     std::vector<const void *> gsrc;
     std::vector<void *> gdst;
     std::vector<size_t> gbytes;
     std::vector<const void *> ssrc;
     std::vector<void *> sdst;
     std::vector<size_t> sbytes;
-    gsrc.reserve(n_moves * 2);
-    gdst.reserve(n_moves * 2);
-    gbytes.reserve(n_moves * 2);
-    ssrc.reserve(n_moves * 2);
-    sdst.reserve(n_moves * 2);
-    sbytes.reserve(n_moves * 2);
+    const size_t n_planes = ikt ? 3 : 2;
+    gsrc.reserve(n_moves * n_planes);
+    gdst.reserve(n_moves * n_planes);
+    gbytes.reserve(n_moves * n_planes);
+    ssrc.reserve(n_moves * n_planes);
+    sdst.reserve(n_moves * n_planes);
+    sbytes.reserve(n_moves * n_planes);
     for (size_t i = 0; i < n_moves; ++i) {
         const uint32_t nt = moves[i].n_tokens;
         if (nt == 0 || moves[i].src_slot < 0 || moves[i].dst_slot < 0) {
@@ -518,6 +660,15 @@ bool llama_memory_kvmem_mtp::layout_d2d(const LayoutMove * moves, size_t n_moves
             sdst.push_back(vbase + (size_t) dst0 * vrow);
             sbytes.push_back(nb);
         }
+        if (ibase && ikrow) {
+            const size_t nb = (size_t) nt * ikrow;
+            gsrc.push_back(ibase + (size_t) src0 * ikrow);
+            gdst.push_back(slot_sc + (size_t) (kspan + vspan));
+            gbytes.push_back(nb);
+            ssrc.push_back(slot_sc + (size_t) (kspan + vspan));
+            sdst.push_back(ibase + (size_t) dst0 * ikrow);
+            sbytes.push_back(nb);
+        }
     }
     bool ok = true;
     const int ng = (int) gsrc.size();
@@ -539,6 +690,9 @@ bool llama_memory_kvmem_mtp::layout_d2d(const LayoutMove * moves, size_t n_moves
     }
     if (ok && cudaDeviceSynchronize() != cudaSuccess) {
         ok = false;
+    }
+    if (ok && idx_kv_) {
+        mark_idx_stale(0, 0);
     }
     if (!prepared_scratch) cudaFree(scratch);
     return ok;
@@ -571,10 +725,22 @@ void llama_memory_kvmem_mtp::write_block_to_gpu(uint32_t block_id) {
     // Cold blocks: copy the GPU-format K saved at stage-out (already
     // RoPE+Hadamard+quant). Do not rebuild from unrotated raw-K — that path
     // does not match the live MTP graph and zeroes accept rate.
+    bool idx_ok = !idx_kv_;
+    if (idx_kv_ && idx_raw_) {
+        ggml_tensor * ikt = idx_kv_->get_k_storage((int32_t) il_graph_);
+        const size_t ikrow = ggml_row_size(idx_type_k_, idx_n_embd_k_);
+        std::vector<uint8_t> ipack((size_t) nt * ikrow);
+        if (ikt && idx_raw_->copy_k_gpu(block_id, 0, ipack.data(), nt)) {
+            kvmem_tensor_set(ikt, ipack.data(), cell0 * ikrow, nt * ikrow);
+            mark_idx_stale(0, 0);
+            idx_ok = true;
+        }
+    }
+
     std::vector<uint8_t> kpack((size_t) nt * krow);
     if (raw_->copy_k_gpu(block_id, 0, kpack.data(), nt)) {
         kvmem_tensor_set(kt, kpack.data(), cell0 * krow, nt * krow);
-        if (nt == block_tokens_) {
+        if (nt == block_tokens_ && idx_ok) {
             // This slot now holds this conversation's packed draft K end to
             // end. A partial block leaves its tail cells untouched, so that
             // slot keeps whatever taint it had.
@@ -597,24 +763,35 @@ bool llama_memory_kvmem_mtp::restore_checkpoint_block(uint32_t block_id) {
             !checkpoint_block_packed(block_id, block.n_tokens)) return false;
     ggml_tensor * kt = kv_->get_k_storage((int32_t) il_graph_);
     ggml_tensor * vt = kv_->get_v_storage((int32_t) il_graph_);
-    if (!kt || !vt) return false;
+    ggml_tensor * ikt = idx_kv_ ? idx_kv_->get_k_storage((int32_t) il_graph_) : nullptr;
+    if (!kt || !vt || (idx_kv_ && !ikt)) return false;
     harvest_flush();
     const size_t krow = ggml_row_size(type_k_, n_embd_k_);
     const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
+    const size_t ikrow = idx_kv_ ? ggml_row_size(idx_type_k_, idx_n_embd_k_) : 0;
     const size_t cell0 = (size_t) block.gpu_slot * block_tokens_;
-    const size_t kbytes = block.n_tokens * krow, vbytes = block.n_tokens * vrow;
-    std::vector<uint8_t> kpack(kbytes), vpack(vbytes);
-    // Read both complete payloads before marking any native cell reusable.
+    const size_t kbytes = block.n_tokens * krow, vbytes = block.n_tokens * vrow, ibytes = block.n_tokens * ikrow;
+    std::vector<uint8_t> kpack(kbytes), vpack(vbytes), ipack(ibytes);
+    // Read all complete payloads before marking any native cell reusable.
     if (!raw_->copy_k_gpu(block_id, 0, kpack.data(), block.n_tokens) ||
             !raw_->copy_v_gpu(block_id, 0, vpack.data(), block.n_tokens)) return false;
+    if (idx_kv_ && (!idx_raw_ || !idx_raw_->copy_k_gpu(block_id, 0, ipack.data(), block.n_tokens))) return false;
     target_->note_attention_change();
     kvmem_tensor_set(kt, kpack.data(), cell0 * krow, kbytes);
     kvmem_tensor_set(vt, vpack.data(), cell0 * vrow, vbytes);
+    if (idx_kv_) {
+        kvmem_tensor_set(ikt, ipack.data(), cell0 * ikrow, ibytes);
+    }
     if (trace_) {
         std::vector<uint8_t> actual_k(kbytes), actual_v(vbytes);
         kvmem_tensor_get(kt, actual_k.data(), cell0 * krow, kbytes);
         kvmem_tensor_get(vt, actual_v.data(), cell0 * vrow, vbytes);
         if (actual_k != kpack || actual_v != vpack) return false;
+        if (idx_kv_) {
+            std::vector<uint8_t> actual_i(ibytes);
+            kvmem_tensor_get(ikt, actual_i.data(), cell0 * ikrow, ibytes);
+            if (actual_i != ipack) return false;
+        }
         kvmem_diag("KVMEM_TRACE checkpoint_mtp_restore block=%u tokens=%u bytes_verified=1\n",
                 block_id, block.n_tokens);
     }
@@ -630,6 +807,7 @@ void llama_memory_kvmem_mtp::on_stage_out(uint32_t block_id) {
     }
     harvest_k(block_id);
     harvest_v(block_id);
+    harvest_idx(block_id);
     const auto & st = target_->store();
     if (block_id >= st.block_count()) {
         return;
@@ -637,6 +815,10 @@ void llama_memory_kvmem_mtp::on_stage_out(uint32_t block_id) {
     const kvmem::KvMemBlock & b = st.blocks()[block_id];
     if (b.n_tokens > 0) {
         kv_->seq_rm_logical(0, (llama_pos) b.orig_pos_start, (llama_pos) b.orig_pos_end());
+        if (idx_kv_) {
+            idx_kv_->seq_rm_logical(0, (llama_pos) b.orig_pos_start, (llama_pos) b.orig_pos_end());
+            mark_idx_stale(0, 0);
+        }
     }
 }
 
@@ -661,6 +843,7 @@ void llama_memory_kvmem_mtp::harvest_resident_v() {
         }
         harvest_k(b.block_id);
         harvest_v(b.block_id);
+        harvest_idx(b.block_id);
     }
 }
 
@@ -690,7 +873,9 @@ void llama_memory_kvmem_mtp::follow_retrieval() {
             n_keep++;
             continue;
         }
-        if (raw_ && raw_->has_k_gpu(b.block_id, 0)) {
+        const bool have_packed = raw_ && raw_->has_k_gpu(b.block_id, 0) &&
+                (!idx_kv_ || (idx_raw_ && idx_raw_->has_k_gpu(b.block_id, 0)));
+        if (have_packed) {
             write_block_to_gpu(b.block_id);
             n_host++;
         } else {

@@ -1,22 +1,18 @@
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index e254aefba5e6469bdaccc2dc2896f8503ecb6d0e..e4bc4bd39b625d5078d14e500af849def88de683 100644
+index d9e7a738..ebdd6727 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
-@@ -8,10 +8,10 @@ extern "C" {
- 
- #define RPC_PROTO_MAJOR_VERSION    10
- #define RPC_PROTO_MINOR_VERSION    0
--#define RPC_PROTO_PATCH_VERSION    3
-+#define RPC_PROTO_PATCH_VERSION    4
+@@ -11,7 +11,7 @@ extern "C" {
+ #define RPC_PROTO_PATCH_VERSION    0
  
  #ifdef  __cplusplus
--static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
-+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
  #endif
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index aeb6325bf89b90b2c89c60f4074cd93733cf7c3b..085f0c3ade326340c29a901e8611d083eee9b9dd 100644
+index 748752e5..82190909 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,6 +260,13 @@ extern "C" {
@@ -33,8 +29,8 @@ index aeb6325bf89b90b2c89c60f4074cd93733cf7c3b..085f0c3ade326340c29a901e8611d083
          GGML_TYPE_PQ2_0 = 142,
          GGML_TYPE_PTQ1_0 = 143,
          GGML_TYPE_COUNT   = 144,
-@@ -436,6 +443,8 @@ extern "C" {
-         GGML_OP_GLU,
+@@ -442,6 +449,8 @@ extern "C" {
+         GGML_OP_SIGMOID_BACK,
  
          GGML_OP_GATED_DELTA_NET_RECORD,
 +        GGML_OP_TRELLIS,          // trellis fork: a coded linear (ggml_trellis_mul_mat)
@@ -42,7 +38,7 @@ index aeb6325bf89b90b2c89c60f4074cd93733cf7c3b..085f0c3ade326340c29a901e8611d083
  
          GGML_OP_COUNT,
      };
-@@ -1559,6 +1568,71 @@ extern "C" {
+@@ -1591,6 +1600,71 @@ extern "C" {
              struct ggml_tensor  * a,  // data
              struct ggml_tensor  * b); // row indices
  
@@ -115,7 +111,7 @@ index aeb6325bf89b90b2c89c60f4074cd93733cf7c3b..085f0c3ade326340c29a901e8611d083
              struct ggml_context * ctx,
              struct ggml_tensor  * a,  // gradients of ggml_get_rows result
 diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
-index 5ff78f240720f99e4c0c3d5f8ff719b746c2cb7e..ad62ac8de725da472465f15e2ea27883add2900b 100644
+index 20de5a86..1402ab97 100644
 --- a/ggml/src/CMakeLists.txt
 +++ b/ggml/src/CMakeLists.txt
 @@ -200,6 +200,7 @@ add_library(ggml-base
@@ -127,19 +123,19 @@ index 5ff78f240720f99e4c0c3d5f8ff719b746c2cb7e..ad62ac8de725da472465f15e2ea27883
  
  set_target_properties(ggml-base PROPERTIES
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index aab72877182b9049baa88b86372df54416e45cc2..bd73c4192820ea4a14e0d0ec8fca32871c387cd7 100644
+index c89cb587..eb3b58a2 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -2634,6 +2634,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
-         case GGML_OP_ARGSORT:
+@@ -2714,6 +2714,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
          case GGML_OP_TOP_K:
          case GGML_OP_ARGMAX:
+         case GGML_OP_CONV_2D:
 +        case GGML_OP_TRELLIS: // trellis fork
              return true;
          default:
              return false;
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index 8327c52e6daec622fc4462ba4eb12f270e4af621..4bc3de33c2894406f2539c3628628c98ff768ad5 100644
+index 172789bd..c2e4e0a0 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
 +++ b/ggml/src/ggml-cpu/CMakeLists.txt
 @@ -51,6 +51,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
@@ -152,7 +148,7 @@ index 8327c52e6daec622fc4462ba4eb12f270e4af621..4bc3de33c2894406f2539c3628628c98
          ggml-cpu/vec.h
          ggml-cpu/vec.cpp
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index e77543dfe47ccf9bc4024a6dc59889534129eac1..32c1a8a41176f0f03af7d742972f9e04327318e7 100644
+index 93d38cf9..42b7733d 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -10,6 +10,7 @@
@@ -163,7 +159,7 @@ index e77543dfe47ccf9bc4024a6dc59889534129eac1..32c1a8a41176f0f03af7d742972f9e04
  #include "vec.h"
  #include "ops.h"
  #include "ggml.h"
-@@ -2081,6 +2082,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2227,6 +2228,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_glu(params, tensor);
              } break;
@@ -178,7 +174,7 @@ index e77543dfe47ccf9bc4024a6dc59889534129eac1..32c1a8a41176f0f03af7d742972f9e04
          case GGML_OP_GET_REL_POS:
              {
                  ggml_compute_forward_get_rel_pos(params, tensor);
-@@ -2387,6 +2396,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2535,6 +2544,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_MUL_MAT_ID:
          case GGML_OP_OUT_PROD:
          case GGML_OP_SET_ROWS:
@@ -187,8 +183,8 @@ index e77543dfe47ccf9bc4024a6dc59889534129eac1..32c1a8a41176f0f03af7d742972f9e04
              {
                  n_tasks = n_threads;
              } break;
-@@ -3053,6 +3064,15 @@ struct ggml_cplan ggml_graph_plan(
-                         const int64_t per_thread = S_v + (K != 1 ? S_v * S_v : 0);
+@@ -3201,6 +3212,15 @@ struct ggml_cplan ggml_graph_plan(
+                         const int64_t per_thread = S_v + (K != 1 || keep ? S_v * S_v : 0);
                          cur = per_thread * sizeof(float) * n_tasks;
                      } break;
 +                case GGML_OP_TRELLIS:
@@ -204,10 +200,10 @@ index e77543dfe47ccf9bc4024a6dc59889534129eac1..32c1a8a41176f0f03af7d742972f9e04
                      {
                          GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 29783400186d0cc4b4b64ed85cea93e2b4c4ad34..e772864a26614db053a219209b1fb8fc014c1b27 100644
+index c251c6b7..7c12271e 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -439,6 +439,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -440,6 +440,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
          }
      }
  
@@ -224,9 +220,9 @@ index 29783400186d0cc4b4b64ed85cea93e2b4c4ad34..e772864a26614db053a219209b1fb8fc
 +    }
 +
      switch (op->op) {
-         case GGML_OP_CPY:
-         case GGML_OP_SET_ROWS:
-@@ -450,6 +462,26 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_FLASH_ATTN_EXT:
+             // Q is read as F32 (a BF16 Q is not supported yet)
+@@ -458,6 +470,26 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                  op->type != GGML_TYPE_IQ2_S   &&
                  op->type != GGML_TYPE_IQ1_S   &&
                  op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
@@ -252,12 +248,12 @@ index 29783400186d0cc4b4b64ed85cea93e2b4c4ad34..e772864a26614db053a219209b1fb8fc
 +            }
          case GGML_OP_MUL_MAT:
              if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
-                 src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
+                 src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 4e1b450d53a56b49d1088cdba7a2d9ef401ee1fa..4598041751b27670bac3c2d9fc8085e9c3367edf 100644
+index daee1df7..c573eac1 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6126,6 +6126,12 @@ void ggml_compute_forward_clamp(
+@@ -6313,6 +6313,12 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_I32:
          case GGML_TYPE_I64:
          case GGML_TYPE_F64:
@@ -272,7 +268,7 @@ index 4e1b450d53a56b49d1088cdba7a2d9ef401ee1fa..4598041751b27670bac3c2d9fc8085e9
                  GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cpu/trellis.cpp b/ggml/src/ggml-cpu/trellis.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..67a430ff63f747ecb76f37ebeb2de04f7860d59c
+index 00000000..67a430ff
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/trellis.cpp
 @@ -0,0 +1,464 @@
@@ -742,7 +738,7 @@ index 0000000000000000000000000000000000000000..67a430ff63f747ecb76f37ebeb2de04f
 +#endif
 diff --git a/ggml/src/ggml-cpu/trellis.h b/ggml/src/ggml-cpu/trellis.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..aab261aaaf54949a98df8cb0d7200425b3ad49ab
+index 00000000..aab261aa
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/trellis.h
 @@ -0,0 +1,18 @@
@@ -765,12 +761,12 @@ index 0000000000000000000000000000000000000000..aab261aaaf54949a98df8cb0d7200425
 +}
 +#endif
 diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
-index 211a8dac7ac50eea0bb6d3990aa979ec675dee27..d3c8f0a0952b2fc821bbcd937370a47861ab0a8a 100644
+index 00d11561..37479d6b 100644
 --- a/ggml/src/ggml-cuda/CMakeLists.txt
 +++ b/ggml/src/ggml-cuda/CMakeLists.txt
-@@ -133,6 +133,44 @@ if (CUDAToolkit_FOUND)
-                              ${GGML_SOURCES_CUDA}
-                             )
+@@ -131,6 +131,44 @@ if (CUDAToolkit_FOUND)
+ 
+     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
  
 +    # Build the vendored libtrellis, or the optional GGML_CUDA_TRELLIS_DIR override.
 +    # Keep sm_80+ architectures; otherwise coded linears run on the CPU.
@@ -814,10 +810,10 @@ index 211a8dac7ac50eea0bb6d3990aa979ec675dee27..d3c8f0a0952b2fc821bbcd937370a478
          add_compile_definitions(GGML_CUDA_USE_GRAPHS)
      endif()
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 9568b51685526ffeefc30cc1000e6c964730141e..bb5ff06727863436732b96667b79048acd7110ff 100644
+index 2ae4ec0f..392f0dd7 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1432,6 +1432,9 @@ struct ggml_backend_cuda_context {
+@@ -1493,6 +1493,9 @@ struct ggml_backend_cuda_context {
  
      int curr_stream_no = 0;
  
@@ -827,8 +823,143 @@ index 9568b51685526ffeefc30cc1000e6c964730141e..bb5ff06727863436732b96667b79048a
  #ifdef USE_CUDA_GRAPH
      // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
      // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index dfbff9c2..121a9b96 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -17,6 +17,7 @@
+ #include "ssm-conv.cuh"
+ #include "ssm-scan.cuh"
+ #include "topk-moe.cuh"
++#include "trellis.cuh"
+ #include "unary.cuh"
+ 
+ #include <cstring>
+@@ -1318,6 +1319,26 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+         return true;
+     }
+ 
++    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_MUL
++     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS) {
++        const ggml_tensor * add   = cgraph->nodes[node_idx];
++        const ggml_tensor * unary = cgraph->nodes[node_idx+1];
++        const ggml_tensor * mul   = cgraph->nodes[node_idx+2];
++
++        if (ggml_get_unary_op(unary) != GGML_UNARY_OP_SOFTPLUS || unary->src[0] != add) {
++            return false;
++        }
++        const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
++        // the fused kernel reads its three inputs densely and does not broadcast
++        const ggml_tensor * const dense[] = { add->src[0], add->src[1], other, mul };
++        for (const ggml_tensor * t : dense) {
++            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
+      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_RELU) {
+         const ggml_tensor * unary = cgraph->nodes[node_idx];
+@@ -1373,6 +1394,48 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+     return false;
+ }
+ 
++// ADD, then RMS_NORM of the sum, then MUL of the norm, with the sum used later as well (a residual stream)
++static bool ggml_cuda_can_fuse_add_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
++    const ggml_op ops[3]     = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
++    const int     outputs[2] = { i, i + 2 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 2)) {
++        return false;
++    }
++    const ggml_tensor * add  = cgraph->nodes[i];
++    const ggml_tensor * norm = cgraph->nodes[i + 1];
++    const ggml_tensor * mul  = cgraph->nodes[i + 2];
++    if (norm->src[0] != add || (mul->src[0] != norm && mul->src[1] != norm)) {
++        return false;
++    }
++    const ggml_tensor * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ add->src[0], add->src[1], add, norm, mul }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add)) {
++            return false;
++        }
++    }
++    if (weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight) || weight->ne[0] != add->ne[0] || ggml_nrows(weight) != 1) {
++        return false;
++    }
++    // each thread reads every input at an index before it writes the outputs at that index,
++    // so an output may alias an input exactly, but no tensor may overlap another one partially
++    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
++        const char * a0 = (const char *) a->data;
++        const char * b0 = (const char *) b->data;
++        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
++    };
++    for (const ggml_tensor * out : { add, mul }) {
++        for (const ggml_tensor * in : std::initializer_list<const ggml_tensor *>{ add->src[0], add->src[1] }) {
++            if (in->data != out->data && overlap(in, out)) {
++                return false;
++            }
++        }
++        if (overlap(weight, out)) {
++            return false;
++        }
++    }
++    return !overlap(add, mul);
++}
++
+ // fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
+ 
+ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+@@ -1994,6 +2057,32 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    // measured for single-token decode of models with coded linears only, so not enabled for other graphs yet
++    if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && ggml_nrows(node) == 1 &&
++            cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i)) {
++        ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
++        return 2;
++    }
++
++    // trellis fork: an MLP's up/gate, swiglu and down as one chain; consecutive coded linears of one x as an input group
++    if (node->op == GGML_OP_TRELLIS && cuda_ctx->stream_context().concurrent_events.empty()) {
++        if (ggml_cuda_trellis_mlp_chain(cgraph, i) == 4) {
++            ggml_cuda_op_trellis_mlp_chain(*cuda_ctx, cgraph->nodes + i);
++            return 3;
++        }
++        const int n = ggml_cuda_trellis_group_size(cgraph, i);
++        if (n > 1) {
++            int outputs[TRELLIS_GROUP_MAX];
++            for (int j = 0; j < n; ++j) {
++                outputs[j] = i + j;
++            }
++            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, n)) {
++                ggml_cuda_op_trellis_group(*cuda_ctx, cgraph->nodes + i, n);
++                return n - 1;
++            }
++        }
++    }
++
+     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+ 
+@@ -2504,6 +2593,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return 1;
+     }
+ 
++    // softplus(x + b) * g (a delta-net gate); measured for single-token decode of models with coded linears only
++    if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op &&
++        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
++        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
++        return 2;
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
+         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
+         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index 6ad37dae2c75969aa41bcc96a8f828f19b346a24..3607b840c534160c6a81d9da8fd3df25f3d74f63 100644
+index e3e34dc2..87b8f68b 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
 +++ b/ggml/src/ggml-cuda/getrows.cu
 @@ -101,6 +101,27 @@ static __global__ void k_get_rows_float(
@@ -959,7 +1090,7 @@ index 6ad37dae2c75969aa41bcc96a8f828f19b346a24..3607b840c534160c6a81d9da8fd3df25
  
  void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 diff --git a/ggml/src/ggml-cuda/getrows.cuh b/ggml/src/ggml-cuda/getrows.cuh
-index 3c5bea5f48c1c71f0ceb9b8a7dad30bfad18d901..1866477d7fd61aec4f315890c45622955f01a979 100644
+index 3c5bea5f..1866477d 100644
 --- a/ggml/src/ggml-cuda/getrows.cuh
 +++ b/ggml/src/ggml-cuda/getrows.cuh
 @@ -8,7 +8,7 @@ void get_rows_cuda(
@@ -972,18 +1103,18 @@ index 3c5bea5f48c1c71f0ceb9b8a7dad30bfad18d901..1866477d7fd61aec4f315890c4562295
  void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e99b68b0ca86d21e976621d19f499455eb44ada1..5aae13bcd9a938156d6a7f618709bb4b87328bd0 100644
+index 0836b6b5..46cb5ca8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -29,6 +29,7 @@
- #include "ggml-cuda/fattn.cuh"
+@@ -30,6 +30,7 @@
  #include "ggml-cuda/fp8.cuh"
+ #include "ggml-cuda/fusion.cuh"
  #include "ggml-cuda/fwht.cuh"
 +#include "ggml-cuda/trellis.cuh"
  #include "ggml-cuda/getrows.cuh"
  #include "ggml-cuda/im2col.cuh"
- #include "ggml-cuda/mmf.cuh"
-@@ -2832,6 +2833,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+ #include "ggml-cuda/internal-ops.cuh"
+@@ -2708,6 +2709,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                      return false;
              }
              break;
@@ -993,130 +1124,7 @@ index e99b68b0ca86d21e976621d19f499455eb44ada1..5aae13bcd9a938156d6a7f618709bb4b
          case GGML_OP_GLU:
              switch (ggml_get_glu_op(dst)) {
                  case GGML_GLU_OP_REGLU:
-@@ -4315,6 +4319,26 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
-         return true;
-     }
- 
-+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_MUL
-+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS) {
-+        const ggml_tensor * add   = cgraph->nodes[node_idx];
-+        const ggml_tensor * unary = cgraph->nodes[node_idx+1];
-+        const ggml_tensor * mul   = cgraph->nodes[node_idx+2];
-+
-+        if (ggml_get_unary_op(unary) != GGML_UNARY_OP_SOFTPLUS || unary->src[0] != add) {
-+            return false;
-+        }
-+        const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
-+        // the fused kernel reads its three inputs densely and does not broadcast
-+        const ggml_tensor * const dense[] = { add->src[0], add->src[1], other, mul };
-+        for (const ggml_tensor * t : dense) {
-+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add)) {
-+                return false;
-+            }
-+        }
-+        return true;
-+    }
-+
-     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
-      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_RELU) {
-         const ggml_tensor * unary = cgraph->nodes[node_idx];
-@@ -4370,6 +4394,48 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
-     return false;
- }
- 
-+// ADD, then RMS_NORM of the sum, then MUL of the norm, with the sum used later as well (a residual stream)
-+static bool ggml_cuda_can_fuse_add_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
-+    const ggml_op ops[3]     = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
-+    const int     outputs[2] = { i, i + 2 };
-+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 2)) {
-+        return false;
-+    }
-+    const ggml_tensor * add  = cgraph->nodes[i];
-+    const ggml_tensor * norm = cgraph->nodes[i + 1];
-+    const ggml_tensor * mul  = cgraph->nodes[i + 2];
-+    if (norm->src[0] != add || (mul->src[0] != norm && mul->src[1] != norm)) {
-+        return false;
-+    }
-+    const ggml_tensor * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ add->src[0], add->src[1], add, norm, mul }) {
-+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add)) {
-+            return false;
-+        }
-+    }
-+    if (weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight) || weight->ne[0] != add->ne[0] || ggml_nrows(weight) != 1) {
-+        return false;
-+    }
-+    // each thread reads every input at an index before it writes the outputs at that index,
-+    // so an output may alias an input exactly, but no tensor may overlap another one partially
-+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
-+        const char * a0 = (const char *) a->data;
-+        const char * b0 = (const char *) b->data;
-+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
-+    };
-+    for (const ggml_tensor * out : { add, mul }) {
-+        for (const ggml_tensor * in : std::initializer_list<const ggml_tensor *>{ add->src[0], add->src[1] }) {
-+            if (in->data != out->data && overlap(in, out)) {
-+                return false;
-+            }
-+        }
-+        if (overlap(weight, out)) {
-+            return false;
-+        }
-+    }
-+    return !overlap(add, mul);
-+}
-+
- // try and fuse nodes and return the number of nodes to skip
- static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
- 
-@@ -4379,6 +4445,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
- 
-     ggml_tensor * node = cgraph->nodes[i];
- 
-+    // measured for single-token decode of models with coded linears only, so not enabled for other graphs yet
-+    if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && ggml_nrows(node) == 1 &&
-+            cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i)) {
-+        ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-+        return 2;
-+    }
-+
-+    // trellis fork: an MLP's up/gate, swiglu and down as one chain; consecutive coded linears of one x as an input group
-+    if (node->op == GGML_OP_TRELLIS && cuda_ctx->stream_context().concurrent_events.empty()) {
-+        if (ggml_cuda_trellis_mlp_chain(cgraph, i) == 4) {
-+            ggml_cuda_op_trellis_mlp_chain(*cuda_ctx, cgraph->nodes + i);
-+            return 3;
-+        }
-+        const int n = ggml_cuda_trellis_group_size(cgraph, i);
-+        if (n > 1) {
-+            int outputs[TRELLIS_GROUP_MAX];
-+            for (int j = 0; j < n; ++j) {
-+                outputs[j] = i + j;
-+            }
-+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, n)) {
-+                ggml_cuda_op_trellis_group(*cuda_ctx, cgraph->nodes + i, n);
-+                return n - 1;
-+            }
-+        }
-+    }
-+
-     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
-             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
-             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
-@@ -5193,6 +5285,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
-         return 1;
-     }
- 
-+    // softplus(x + b) * g (a delta-net gate); measured for single-token decode of models with coded linears only
-+    if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op &&
-+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-+        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-+        return 2;
-+    }
-+
-     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
-         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
-         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-@@ -5521,6 +5620,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3586,6 +3590,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      ggml_cuda_set_device(cuda_ctx->device);
  
@@ -1131,7 +1139,7 @@ index e99b68b0ca86d21e976621d19f499455eb44ada1..5aae13bcd9a938156d6a7f618709bb4b
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
      const void * graph_key = nullptr;
-@@ -6382,11 +6489,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4292,11 +4304,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  default:
                      return false;
              }
@@ -1153,7 +1161,7 @@ index e99b68b0ca86d21e976621d19f499455eb44ada1..5aae13bcd9a938156d6a7f618709bb4b
                  }
 diff --git a/ggml/src/ggml-cuda/libtrellis/LICENSE b/ggml/src/ggml-cuda/libtrellis/LICENSE
 new file mode 100644
-index 0000000000000000000000000000000000000000..261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64
+index 00000000..261eeb9e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/LICENSE
 @@ -0,0 +1,201 @@
@@ -1360,7 +1368,7 @@ index 0000000000000000000000000000000000000000..261eeb9e9f8b2b4b0d119366dda99c6f
 +   limitations under the License.
 diff --git a/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h b/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..855aeb05d31b2d0c26d17126046254b7e30cecda
+index 00000000..855aeb05
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
 @@ -0,0 +1,166 @@
@@ -1532,7 +1540,7 @@ index 0000000000000000000000000000000000000000..855aeb05d31b2d0c26d17126046254b7
 +#endif
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/common.cuh b/ggml/src/ggml-cuda/libtrellis/src/common.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf2fd4ec6389d5b7abb8af9cfd7dd29c15cfb7e7
+index 00000000..bf2fd4ec
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/common.cuh
 @@ -0,0 +1,290 @@
@@ -1828,7 +1836,7 @@ index 0000000000000000000000000000000000000000..bf2fd4ec6389d5b7abb8af9cfd7dd29c
 +}  // namespace tq
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/decode.cu b/ggml/src/ggml-cuda/libtrellis/src/decode.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..077e4ca0e42e971e63010da75f92d34b3b51f039
+index 00000000..077e4ca0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/decode.cu
 @@ -0,0 +1,166 @@
@@ -2000,7 +2008,7 @@ index 0000000000000000000000000000000000000000..077e4ca0e42e971e63010da75f92d34b
 +}
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/gemm.cu b/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..5d5f9aaf9455f4ce5669fadad5cfdb42f44ed67e
+index 00000000..5d5f9aaf
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
 @@ -0,0 +1,508 @@
@@ -2514,7 +2522,7 @@ index 0000000000000000000000000000000000000000..5d5f9aaf9455f4ce5669fadad5cfdb42
 +}
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/gemv.cu b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..5ee01630483460537fea49d6e78c3bc21ebafc6d
+index 00000000..5ee01630
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
 @@ -0,0 +1,810 @@
@@ -3330,7 +3338,7 @@ index 0000000000000000000000000000000000000000..5ee01630483460537fea49d6e78c3bc2
 +}
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/host.cpp b/ggml/src/ggml-cuda/libtrellis/src/host.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c40dbb694276ac040a1f28990b98bf8353ebe6de
+index 00000000..c40dbb69
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/host.cpp
 @@ -0,0 +1,73 @@
@@ -3409,7 +3417,7 @@ index 0000000000000000000000000000000000000000..c40dbb694276ac040a1f28990b98bf83
 +}
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/rotate.cu b/ggml/src/ggml-cuda/libtrellis/src/rotate.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..12a8330ce60f9aa5157ce3662d84ad53cc62e3d2
+index 00000000..12a8330c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/rotate.cu
 @@ -0,0 +1,516 @@
@@ -3931,7 +3939,7 @@ index 0000000000000000000000000000000000000000..12a8330ce60f9aa5157ce3662d84ad53
 +}
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/runtime.cu b/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..b79a79fac3109cc30938d0453149b7575b46ecae
+index 00000000..b79a79fa
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
 @@ -0,0 +1,81 @@
@@ -4017,10 +4025,10 @@ index 0000000000000000000000000000000000000000..b79a79fac3109cc30938d0453149b757
 +}
 +}
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc0dd739ac 100644
+index a4fd72c3..120061cc 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
-@@ -109,7 +109,8 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
+@@ -124,7 +124,8 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
  }
  
  // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
@@ -4030,7 +4038,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
  static __global__ void rms_norm_f32(const T *     x,
                                      T *           dst,
                                      const int     ncols,
-@@ -135,7 +136,9 @@ static __global__ void rms_norm_f32(const T *     x,
+@@ -150,7 +151,9 @@ static __global__ void rms_norm_f32(const T *     x,
                                      const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
                                      const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                      const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
@@ -4041,7 +4049,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
      ggml_cuda_pdl_lc();
      const int nrows = gridDim.x;
      const int row   = blockIdx.x;
-@@ -143,6 +146,7 @@ static __global__ void rms_norm_f32(const T *     x,
+@@ -158,6 +161,7 @@ static __global__ void rms_norm_f32(const T *     x,
  
      static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
      static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
@@ -4049,7 +4057,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
  
      extern __shared__ float s_sum[];
  
-@@ -170,6 +174,14 @@ static __global__ void rms_norm_f32(const T *     x,
+@@ -185,6 +189,14 @@ static __global__ void rms_norm_f32(const T *     x,
                  addc = add + add_sample * add_stride_sample + add_channel * add_stride_channel + add_row * add_stride_row;
              }
  
@@ -4064,7 +4072,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
              if constexpr (do_vec) {
                  const int      ncols4 = ncols / 4;
                  const float4 * mul4   = (const float4 *) mulc;
-@@ -182,6 +194,11 @@ static __global__ void rms_norm_f32(const T *     x,
+@@ -197,6 +209,11 @@ static __global__ void rms_norm_f32(const T *     x,
                      const int i = tid + k*block_size;
                      if (i < ncols4) {
                          xs[k] = rms_norm_load4(xc, i);
@@ -4076,7 +4084,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
                          tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
                      }
                  }
-@@ -220,7 +237,11 @@ static __global__ void rms_norm_f32(const T *     x,
+@@ -235,7 +252,11 @@ static __global__ void rms_norm_f32(const T *     x,
                  float tmp = 0.0f; // partial sum for thread in warp
  
                  for (int col = tid; col < ncols; col += block_size) {
@@ -4089,7 +4097,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
                      tmp += xi * xi;
                  }
  
-@@ -231,7 +252,8 @@ static __global__ void rms_norm_f32(const T *     x,
+@@ -246,7 +267,8 @@ static __global__ void rms_norm_f32(const T *     x,
                  const float scale = rsqrtf(mean + eps);
  
                  for (int col = tid; col < ncols; col += block_size) {
@@ -4099,7 +4107,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
                      if constexpr (do_multiply && do_add) {
                          const int mul_col = fastmodulo(col, mul_ncols_packed);
                          const int add_col = fastmodulo(col, add_ncols_packed);
-@@ -448,15 +470,15 @@ static void group_norm_f32_cuda(
+@@ -528,15 +550,15 @@ static void group_norm_f32_cuda(
      do { \
          const dim3 block_dims(BLOCK_SIZE, 1, 1); \
          const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
@@ -4118,7 +4126,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
  static void rms_norm_f32_dispatch(
          const dim3     blocks_num,
          const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
-@@ -465,7 +487,8 @@ static void rms_norm_f32_dispatch(
+@@ -545,7 +567,8 @@ static void rms_norm_f32_dispatch(
          const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
          const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
          const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
@@ -4128,7 +4136,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
      static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
      static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
  
-@@ -484,6 +507,9 @@ static void rms_norm_f32_dispatch(
+@@ -564,6 +587,9 @@ static void rms_norm_f32_dispatch(
          vec = vec && add_ncols_packed.z == (uint32_t) ncols
              && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
      }
@@ -4138,7 +4146,7 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
  
      const int n4 = ncols / 4;
      if (vec) {
-@@ -877,6 +903,42 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
+@@ -1034,6 +1060,42 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
      });
  }
  
@@ -4182,10 +4190,10 @@ index c919485c91a72a0e6fdd99dbc55586da930a596a..d86ebcaee4550e618d128a3e3f55cecc
      const ggml_tensor * grad  = dst->src[0]; // gradients
      const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
 diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
-index 65d5179cbdc24764116ca0905a4456f1dd8e6b94..e950bd28cbebde2a156c8ce52d4699edd95a22c4 100644
+index 7d87d07e..468ffef2 100644
 --- a/ggml/src/ggml-cuda/norm.cuh
 +++ b/ggml/src/ggml-cuda/norm.cuh
-@@ -17,6 +17,12 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
+@@ -20,6 +20,12 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                       ggml_tensor *               mul_tensor,
                                       ggml_tensor *               add_tensor);
  
@@ -4200,7 +4208,7 @@ index 65d5179cbdc24764116ca0905a4456f1dd8e6b94..e950bd28cbebde2a156c8ce52d4699ed
  void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/trellis.cu b/ggml/src/ggml-cuda/trellis.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..82dbce26e20708fe0bd1531513a16e99c48d3b44
+index 00000000..82dbce26
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/trellis.cu
 @@ -0,0 +1,596 @@
@@ -4802,7 +4810,7 @@ index 0000000000000000000000000000000000000000..82dbce26e20708fe0bd1531513a16e99
 +#endif
 diff --git a/ggml/src/ggml-cuda/trellis.cuh b/ggml/src/ggml-cuda/trellis.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..c30a95349a296c6d2d708d6edc45d482ae115955
+index 00000000..c30a9534
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/trellis.cuh
 @@ -0,0 +1,28 @@
@@ -4835,10 +4843,10 @@ index 0000000000000000000000000000000000000000..c30a95349a296c6d2d708d6edc45d482
 +// kernel, then down's product. The same bytes as the four nodes one by one; the swiglu node's dst is not written.
 +void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes);
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index b3b6aa48d3aca345f209a4fb0958fdd67052246f..f0123d4fdb87b426cd8a0bc35ce8cdddab2898ab 100644
+index 260b90e0..df741e12 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
-@@ -761,6 +761,32 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
+@@ -777,6 +777,32 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
      }
  }
  
@@ -4872,7 +4880,7 @@ index b3b6aa48d3aca345f209a4fb0958fdd67052246f..f0123d4fdb87b426cd8a0bc35ce8cddd
  
  void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
 diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
-index c6ffdb9d63e774d6421ded74de860a0cc208e551..0bd7d569b7204c69d59286e1cea5903e1dea2f88 100644
+index c6ffdb9d..0bd7d569 100644
 --- a/ggml/src/ggml-cuda/unary.cuh
 +++ b/ggml/src/ggml-cuda/unary.cuh
 @@ -93,6 +93,8 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -4885,10 +4893,10 @@ index c6ffdb9d63e774d6421ded74de860a0cc208e551..0bd7d569b7204c69d59286e1cea5903e
  
  __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 3a7e98a08cc3f1cbde37d5caa0e5d670beecb026..0b2638c026fdf6886300756639cf332313f018a4 100644
+index 7d6d8dc8..d0695e51 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -5728,6 +5728,17 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+@@ -5835,6 +5835,17 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                  GGML_UNUSED(data);
                  GGML_UNUSED(nb);
              } break;
@@ -4908,7 +4916,7 @@ index 3a7e98a08cc3f1cbde37d5caa0e5d670beecb026..0b2638c026fdf6886300756639cf3323
                  const ggml_fp8_e4m3_t * q = (const ggml_fp8_e4m3_t *) data;
 diff --git a/ggml/src/ggml-trellis.cpp b/ggml/src/ggml-trellis.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f75756edc91a7ef771dc09da080d475555c63b29
+index 00000000..f75756ed
 --- /dev/null
 +++ b/ggml/src/ggml-trellis.cpp
 @@ -0,0 +1,340 @@
@@ -5253,10 +5261,10 @@ index 0000000000000000000000000000000000000000..f75756edc91a7ef771dc09da080d4755
 +    return true;
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 5456063d0bedef333614efa379b081af8bb50281..eaec61d01b568f39a053c7a75e96fc7ac25c074f 100644
+index 6e66e39e..3fdb88f8 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -974,6 +974,13 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+@@ -976,6 +976,13 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
          .type_size                = 0,
          .is_quantized             = false,
      },
@@ -5270,33 +5278,33 @@ index 5456063d0bedef333614efa379b081af8bb50281..eaec61d01b568f39a053c7a75e96fc7a
  };
  
  const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
-@@ -1129,9 +1136,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1135,9 +1142,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
  
-     "GLU",
+     "SIGMOID_BACK",
      "GATED_DELTA_NET_RECORD",
 +    "TRELLIS",
 +    "TRELLIS_GET_ROWS",
  };
  
--static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
-+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1243,9 +1252,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1253,9 +1262,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
  
-     "glu(x)",
+     "sigmoid_back(x)",
      "gated_delta_net_record(q, k, v, g, beta, s)",
 +    "trellis(w,x)",
 +    "trellis_get_rows(w,ids)",
  };
  
--static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
-+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -4000,6 +4011,121 @@ struct ggml_tensor * ggml_get_rows(
+@@ -4115,6 +4126,121 @@ struct ggml_tensor * ggml_get_rows(
      return result;
  }
  
@@ -5420,7 +5428,7 @@ index 5456063d0bedef333614efa379b081af8bb50281..eaec61d01b568f39a053c7a75e96fc7a
  struct ggml_tensor * ggml_get_rows_back(
 diff --git a/licenses/LICENSE-exllamav3 b/licenses/LICENSE-exllamav3
 new file mode 100644
-index 0000000000000000000000000000000000000000..b40e3294c2cd30839e56636a3d2ccfaaa2c0f6e6
+index 00000000..b40e3294
 --- /dev/null
 +++ b/licenses/LICENSE-exllamav3
 @@ -0,0 +1,21 @@
@@ -5448,7 +5456,7 @@ index 0000000000000000000000000000000000000000..b40e3294c2cd30839e56636a3d2ccfaa
 \ No newline at end of file
 diff --git a/nariq/FORMAT.md b/nariq/FORMAT.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..19a0c329cbb5c99418b036d78470c25e535eb83f
+index 00000000..19a0c329
 --- /dev/null
 +++ b/nariq/FORMAT.md
 @@ -0,0 +1,51 @@
@@ -5505,7 +5513,7 @@ index 0000000000000000000000000000000000000000..19a0c329cbb5c99418b036d78470c25e
 +These types have no ordinary per-row `to_float` conversion. Only the custom operations and K-aware host helpers understand the tile layout and side tensors. `llama-quantize` cannot directly requantize a NariQ file. LoRA adapters are currently rejected. Metal implements coded products on GPU and keeps coded embedding lookups on CPU. Vulkan and HIP do not implement these operations on GPU.
 diff --git a/nariq/NOTICE b/nariq/NOTICE
 new file mode 100644
-index 0000000000000000000000000000000000000000..816583c9782e3c21fe84df7194c5b1523ee223d6
+index 00000000..816583c9
 --- /dev/null
 +++ b/nariq/NOTICE
 @@ -0,0 +1,13 @@
@@ -5523,7 +5531,7 @@ index 0000000000000000000000000000000000000000..816583c9782e3c21fe84df7194c5b152
 +
 +This notice does not claim that upstream llama.cpp or exllamav3 implements or endorses NariQ.
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
-index 824601ed6f6a0b6f75d7ca429090fd17bc58c65a..acf9143ebef96e2ffb534bf302ce6b5b4171e20d 100644
+index 824601ed..acf9143e 100644
 --- a/src/llama-adapter.cpp
 +++ b/src/llama-adapter.cpp
 @@ -149,6 +149,9 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
@@ -5537,10 +5545,10 @@ index 824601ed6f6a0b6f75d7ca429090fd17bc58c65a..acf9143ebef96e2ffb534bf302ce6b5b
      gguf_init_params meta_gguf_params = {
          /* .no_alloc = */ true,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index f7b1e80e08d6f40383e920d70de7a7a7d6859586..7740e4d1df45136ab19f25c226b0a95f64157cd6 100644
+index b3408135..af113232 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -251,6 +251,16 @@ llama_context::llama_context(
+@@ -253,6 +253,16 @@ llama_context::llama_context(
                  throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
              }
              cparams.ctx_other = params.ctx_other;
@@ -5558,11 +5566,11 @@ index f7b1e80e08d6f40383e920d70de7a7a7d6859586..7740e4d1df45136ab19f25c226b0a95f
              // used to read the target's layer input device buffer
              cparams.ctx_other = params.ctx_other;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 5650839a5c90c34204bef42836219e502eab3db3..dfc2b89c10fd02dd45b2b42d8ae9adc20e1d3096 100644
+index 06cc50d4..0dc6bd06 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1765,10 +1765,59 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
-     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
+@@ -1994,9 +1994,58 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+     return s;
  }
  
 +// trellis fork: the logits of a coded lm_head in frequency bands: every band's coded linear, concatenated in band order,
@@ -5601,8 +5609,7 @@ index 5650839a5c90c34204bef42836219e502eab3db3..dfc2b89c10fd02dd45b2b42d8ae9adc2
 +
  ggml_tensor * llm_graph_context::build_lora_mm(
            ggml_tensor * w,
-           ggml_tensor * cur,
-           ggml_tensor * w_s) const {
+           ggml_tensor * cur) const {
 +    // trellis fork: a trellis-coded weight runs as one coded linear (its rotations, scales and gathers included)
 +    if (const llama_trellis_weight * tw = model.trellis_weight(w)) {
 +        ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
@@ -5613,15 +5620,15 @@ index 5650839a5c90c34204bef42836219e502eab3db3..dfc2b89c10fd02dd45b2b42d8ae9adc2
 +        if (gf) {
 +            ggml_build_forward_expand(gf, res);
 +        }
-+        if (w_s) {
++        if (ggml_tensor * w_s = get_weight_scale(w)) {
 +            res = ggml_mul(ctx0, res, w_s);
 +        }
 +        return res;
 +    }
      // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
-@@ -2796,13 +2845,33 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+@@ -2959,13 +3008,33 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
      // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
      // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
      {
@@ -5658,21 +5665,21 @@ index 5650839a5c90c34204bef42836219e502eab3db3..dfc2b89c10fd02dd45b2b42d8ae9adc2
          }
      }
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index c07d43ce282e460fb71b9e707b7d4ecff4c83f84..3238452068c1b0040b4135487235b4f693b8e87c 100644
+index fbe4204b..7c52f5ce 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1139,6 +1139,9 @@ struct llm_graph_context {
-               ggml_tensor * cur,
-               ggml_tensor * w_s = nullptr) const;
+@@ -1232,6 +1232,9 @@ struct llm_graph_context {
+               ggml_tensor * w,
+               ggml_tensor * cur) const;
  
 +    // trellis fork: the logits of a coded lm_head in frequency bands (llama_trellis::bands)
 +    ggml_tensor * build_trellis_bands(ggml_tensor * cur) const;
 +
-     // do mat_mul_id, while optionally apply lora and per-expert scale
+     // do mat_mul_id, while optionally apply lora and the weight scale
      // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
      ggml_tensor * build_lora_mm_id(
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 9417d4cd9d5e1ec9109dbda61a5636ce16bd165c..a8c5b6398526a9bc177600a24c4695ebad9c0d69 100644
+index dc47b61d..89d79a51 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -450,6 +450,10 @@ namespace GGUFMeta {
@@ -5705,9 +5712,9 @@ index 9417d4cd9d5e1ec9109dbda61a5636ce16bd165c..a8c5b6398526a9bc177600a24c4695eb
      fver = (enum llama_fver) gguf_get_version(metadata);
  
      LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
-@@ -1055,6 +1071,31 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
-                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
-                 op_tensor = ggml_mul_mat(ctx, w, b);
+@@ -1056,6 +1072,31 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
+                 ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
+                 op_tensor = ggml_mul_mat_ext(ctx, w, b, s, nullptr);
              } break;
 +        case GGML_OP_TRELLIS:
 +            {
@@ -5737,10 +5744,10 @@ index 9417d4cd9d5e1ec9109dbda61a5636ce16bd165c..a8c5b6398526a9bc177600a24c4695eb
          case GGML_OP_MUL_MAT_ID:
              {
                  // Used for either MoE expert routing or embedded adapter routing
-@@ -1165,6 +1206,31 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
+@@ -1167,6 +1208,31 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
  
  // find the first buffer type in the list that can use the tensor
- static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, ggml_op op, const buft_list_t * buft_list) {
+ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
 +    // trellis fork: a coded weight's side tensors (<w>.trellis_s16 / pre / post / pin / pout) go where the weight goes,
 +    // so they are placed by the same probe, on a stand-in coded weight
 +    if (!ggml_is_trellis_type(tensor->type) && strstr(tensor->name, ".trellis_") != nullptr &&
@@ -5749,7 +5756,7 @@ index 9417d4cd9d5e1ec9109dbda61a5636ce16bd165c..a8c5b6398526a9bc177600a24c4695eb
 +        ggml_context_ptr ctx { ggml_init(params) };
 +        ggml_tensor * probe = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_TRL2, 256, 256);
 +        ggml_set_name(probe, tensor->name);
-+        return select_weight_buft(hparams, probe, op, buft_list);
++        return select_weight_buft(hparams, probe, nullptr, op, buft_list);
 +    }
 +    // trellis fork: a banded lm_head's output.vocab_gather is an index vector read by get_rows: placing it by MUL_MAT
 +    // support would put it in host memory and split the graph after the logits (the sides took the branch above)
@@ -5769,7 +5776,7 @@ index 9417d4cd9d5e1ec9109dbda61a5636ce16bd165c..a8c5b6398526a9bc177600a24c4695eb
      GGML_ASSERT(!buft_list->empty());
      for (const auto & cur : *buft_list) {
          ggml_backend_dev_t cur_dev = cur.first;
-@@ -1364,6 +1430,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1423,6 +1489,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              if (!buft) {
                  throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
              }
@@ -5786,10 +5793,10 @@ index 9417d4cd9d5e1ec9109dbda61a5636ce16bd165c..a8c5b6398526a9bc177600a24c4695eb
  
          // avoid using a host buffer when using mmap
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index ed59079a4eadd8a310c013de20a87d782d490377..551ff0cbecec1e705a5f90aea1f0164540261afa 100644
+index e2db7395..0f128e75 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
-@@ -82,6 +82,8 @@ struct llama_model_loader {
+@@ -83,6 +83,8 @@ struct llama_model_loader {
      bool no_alloc;
      bool load_mtp;
  
@@ -5799,11 +5806,11 @@ index ed59079a4eadd8a310c013de20a87d782d490377..551ff0cbecec1e705a5f90aea1f01645
      // use case: keep PLE / engrams embd tensors on disk, read them on demand
      struct lazy_read {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 97dabe6574768b9113e9b66d38de63d330360707..76728236e0b19b073dcaaea3b8d3db16c307cfd2 100644
+index 2ddcfcd0..46f7da05 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1692,6 +1692,63 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
-     vocab.load(ml, kv);
+@@ -1837,6 +1837,63 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+     prec_policy.load(ml, *this);
  }
  
 +// the trellis gathers index activations and logits without bounds checks in every backend, so a file whose gathers
@@ -5866,7 +5873,7 @@ index 97dabe6574768b9113e9b66d38de63d330360707..76728236e0b19b073dcaaea3b8d3db16
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
-@@ -2174,6 +2231,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2167,6 +2224,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -5876,11 +5883,10 @@ index 97dabe6574768b9113e9b66d38de63d330360707..76728236e0b19b073dcaaea3b8d3db16
      return true;
  }
  
-@@ -2514,9 +2574,125 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2515,9 +2575,31 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
          // blocks that are not model layers (e.g. the blocks of a head) go with the output
          buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
      }
--    return ml.create_tensor(
 +    // a coded weight is read only by the trellis ops that build_lora_mm and build_inp_embd emit, with the sides
 +    // created below; any other use would reach a plain op that no backend runs on a coded type
 +    const ggml_tensor * meta = ml.get_tensor_meta(tn.str().c_str());
@@ -5900,15 +5906,46 @@ index 97dabe6574768b9113e9b66d38de63d330360707..76728236e0b19b073dcaaea3b8d3db16
 +                    "(this tensor is used by %s)", tn.str().c_str(), ggml_op_name(op)));
 +        }
 +    }
-+    ggml_tensor * t = ml.create_tensor(
+     ggml_tensor * t = ml.create_tensor(
          hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
          tn, ne, flags);
 +    if (t != nullptr && ggml_is_trellis_type(t->type)) {
 +        create_trellis_sides(ml, tn, t);
 +    }
-+    return t;
-+}
-+
+ 
+     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
+         return t;
+@@ -2538,20 +2620,20 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+     for (const auto & [suffix, map] : scale_suffixes) {
+         const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
+         const std::string name = tn_s.str();
+-        const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+-        const int64_t * ne = nullptr;
+-        if (meta != nullptr) {
+-            ne = meta->ne;
++        const ggml_tensor * smeta = ml.get_tensor_meta(name.c_str());
++        const int64_t * sne = nullptr;
++        if (smeta != nullptr) {
++            sne = smeta->ne;
+         } else {
+             const int64_t tid = gguf_find_tensor(ml.metadata, name.c_str());
+             if (tid == -1) {
+                 continue;
+             }
+-            ne = gguf_get_tensor_ne(ml.metadata, tid);
++            sne = gguf_get_tensor_ne(ml.metadata, tid);
+         }
+         ggml_tensor * s = ml.create_tensor(
+             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+-            tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
++            tn_s, {sne[0], sne[1], sne[2], sne[3]}, scale_flags);
+         if (t != nullptr && s != nullptr) {
+             if (s->type != GGML_TYPE_F32) {
+                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+@@ -2567,6 +2649,99 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+     return t;
+ }
+ 
 +// the trellis ops assert their inputs' types; a file with other types is refused here, naming the tensor
 +static void check_trellis_type(const ggml_tensor * t, ggml_type type) {
 +    if (t != nullptr && t->type != type) {
@@ -6000,14 +6037,16 @@ index 97dabe6574768b9113e9b66d38de63d330360707..76728236e0b19b073dcaaea3b8d3db16
 +        }
 +    }
 +    return true;
- }
- 
++}
++
  std::string llama_model::arch_name() const {
+     return llm_arch_name(arch);
+ }
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 67250b78907d997c8091e65af862bd3c577c5d65..307a0d9b80814b158770d3a48bc3c5ea21d7ebc7 100644
+index 768e513b..7d922802 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -766,6 +766,24 @@ struct llama_hadamard {
+@@ -797,6 +797,24 @@ struct llama_hadamard {
      llama_hadamard_rotations inv; // latent lookup table -> inverse transform
  };
  
@@ -6032,9 +6071,9 @@ index 67250b78907d997c8091e65af862bd3c577c5d65..307a0d9b80814b158770d3a48bc3c5ea
  struct llama_rope_params {
      int32_t n_rot      = 0; // 0 if the layer has no RoPE
      int32_t n_offs     = 0; // first rotated dim in a cached K head
-@@ -797,6 +815,14 @@ struct llama_model {
+@@ -830,6 +848,14 @@ struct llama_model {
  
-     llama_hadamard hdmd;
+     llama_weight_scales w_scales;
  
 +    // trellis fork: the trellis-coded weights (empty for other models)
 +    llama_trellis trellis;
@@ -6047,7 +6086,7 @@ index 67250b78907d997c8091e65af862bd3c577c5d65..307a0d9b80814b158770d3a48bc3c5ea
      // see llama_model_set_attn_rot
      bool attn_rot = true;
  
-@@ -1084,6 +1110,20 @@ struct llama_model_base : public llama_model {
+@@ -1133,6 +1159,20 @@ struct llama_model_base : public llama_model {
      };
      nextn_flags_t nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe = LLM_TENSOR_ATTN_NORM) const;
  
@@ -6069,7 +6108,7 @@ index 67250b78907d997c8091e65af862bd3c577c5d65..307a0d9b80814b158770d3a48bc3c5ea
      void load_hparams_hadamard(llama_model_loader & ml);
  
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index b4ab13574eb71ef86b76ea0622236fe4936311bf..9f40c6ea9d7465c9aa56103528eee3b7081b8d24 100644
+index ab9f3a2b..2956da67 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -38,7 +38,10 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -6084,23 +6123,31 @@ index b4ab13574eb71ef86b76ea0622236fe4936311bf..9f40c6ea9d7465c9aa56103528eee3b7
  
      // output
      output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-@@ -48,8 +51,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+@@ -46,8 +49,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+     if (has_lm_head()) {
+         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+ 
++        // trellis fork: a coded lm_head in frequency bands replaces output.weight
+         // if output is NULL, init from the input tok embed
+-        if (output == NULL) {
++        if (output == NULL && !create_trellis_bands(n_embd, n_vocab)) {
+             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+         }
+     }
+@@ -55,7 +59,6 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+     // optional projection of the embeddings output
      cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
      cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
+-
+     auto load_block_trunk = [&](int il, int flags) {
+         auto & layer = layers[il];
  
-+    // trellis fork: a coded lm_head in frequency bands replaces output.weight
-     // if output is NULL, init from the input tok embed
--    if (output == NULL) {
-+    if (output == NULL && !create_trellis_bands(n_embd, n_vocab)) {
-         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
-     }
- 
-@@ -235,7 +239,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+@@ -238,7 +241,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
      }
  
      // LM head
--    cur = build_lora_mm(model.output, cur, model.output_s);
-+    cur = model.trellis.bands.empty() ? build_lora_mm(model.output, cur, model.output_s) : build_trellis_bands(cur);
+-    cur = build_lora_mm(model.output, cur);
++    cur = model.trellis.bands.empty() ? build_lora_mm(model.output, cur) : build_trellis_bands(cur);
  
      cb(cur, "result_output", -1);
      res->t_logits = cur;

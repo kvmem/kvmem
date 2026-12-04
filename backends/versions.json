@@ -3,52 +3,52 @@
   "llamacpp": {
     "path": "backends/llamacpp",
     "upstream": "https://github.com/ggml-org/llama.cpp.git",
-    "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
+    "base_commit": "59b716523f1ba73be12a9f0f51eb4c072b7fa523",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
+    "patched_tree": "604e3871089dce2480de5f80467546febdf7c5d5",
     "patches": [
       {
         "id": "kvmem",
         "path": "backends/patches/llamacpp-kvmem.patch",
-        "sha256": "5708ea01227c04c65073ef222f9f9f1df8981c9e1f7f6f18cb56dcb038c45966",
+        "sha256": "b51b017815aaab1d59c9ad52df3875a07e75f3d648ebf66bc9f7302db194c2a4",
         "requires": [],
-        "after_tree": "0f5f02b750198245da75d9ab02e9339e82f07e0f"
+        "after_tree": "c8996f7b7f73f6f61f15fa956b97d53b25599fca"
       },
       {
         "id": "pq2",
         "path": "backends/patches/llamacpp-pq2.patch",
-        "sha256": "b53a5517274065a03c317c2c54a4d8ebacc946b0989cae188c60432627f5f05f",
+        "sha256": "5e73927954c2589d70c2e3388a79ff2ea6a823fefd34b9dfe9e8cf0199dd61f4",
         "requires": [
           "kvmem"
         ],
-        "after_tree": "0baebc693762503b19f0901baec7f6b9dc1a1057",
+        "after_tree": "0ffa0fef3cdf38b48205a502a14e202c244b0655",
         "source": "Prism llama.cpp 9a9394a895b96003ca842a6041cb28ac49a108f7: isolated PQ2 format/CPU/CUDA support"
       },
       {
         "id": "ptq1",
         "path": "backends/patches/llamacpp-ptq1.patch",
-        "sha256": "0cf833adcfa53f5155438ca30ad0c6fb20a155d36e5e80d8772a339faaa0cf58",
+        "sha256": "fc209263110853b187de6e9631ee99c9a836919d855b5d91104c796f03372fbb",
         "requires": [
           "pq2"
         ],
-        "after_tree": "127031198a2c5f9ea861b4fc4326f0c3bbf95080",
+        "after_tree": "c009e892862f205b8522a8a5787d115f89a13f9c",
         "source": "Prism llama.cpp 9a9394a895b96003ca842a6041cb28ac49a108f7: isolated PTQ1 format/CPU/CUDA support"
       },
       {
         "id": "ptq1-performance",
         "path": "backends/patches/llamacpp-ptq1-performance.patch",
-        "sha256": "4683259184596fafbcc4dc98a220001b56727c9606251216516c227c5e834adf",
+        "sha256": "61d77d85f1efb63a560c1b8a5549bb7c5b2e63ad86281d022c70513392178e61",
         "requires": [
           "ptq1"
         ],
-        "after_tree": "662472d4dbad5fae49008b0eba396313f8697b68",
+        "after_tree": "44e3d0e84c4d6e82dd05ef4b9a964311f04322ed",
         "source": "Prism PR218 PTQ1 planar matvec with the PDL consumer sync fix; scoped to dense CUDA 2D calls, current upstream fusion API retained"
       },
       {
         "path": "backends/patches/llamacpp-checkpoint-policy.patch",
-        "sha256": "48f7814ea2efce4ba1acbb0d2ea0b2fe3ea2e93fdd237faa49c24d0048abc281",
-        "after_tree": "cd7f6ae3f6d5d72c7835b2b47d1aa1f82190d853",
+        "sha256": "aac42e12cad119a5b87b4df82a3388055c3f90ca74582e596a1af7ed133243a2",
+        "after_tree": "a3bc604ee32153c731587f95cd127ff15f313fdf",
         "id": "checkpoint-policy",
         "requires": [
           "ptq1-performance"
@@ -57,41 +57,51 @@
       {
         "id": "gemma4-retrieval",
         "path": "backends/patches/llamacpp-gemma4-retrieval.patch",
-        "sha256": "f0b5b0a6a4f7ad881fb57e507fe184726544b69f7fa07878674005c869990722",
+        "sha256": "4323c7d28cfb69b9bae4e56e5013ddb523fbdd96305efd7dd1f40352a34a1154",
         "requires": [
           "checkpoint-policy"
         ],
-        "after_tree": "dacd4311874860c45cbb6ebf95161fbe61733149"
+        "after_tree": "a8800343c8ae0fa6166ecda0e748292536571a6b"
       },
       {
         "id": "nariq",
         "path": "backends/patches/llamacpp-nariq.patch",
-        "sha256": "a471759b2376bc8035e852e96a5774aeb936b75a8c82547f351410bf07edef5b",
+        "sha256": "d016e01a528447b52daf96120d93167e6039e5a40ffe99a779fe6108ac1b9626",
         "requires": [
           "gemma4-retrieval"
         ],
-        "after_tree": "9f5aa0cca3e61068d7d43d1cf8b9715b141354fd",
+        "after_tree": "efefea4ba53668a0c3373a114f6a33f8a6efdd75",
         "source": "nari-labs/nari-llama.cpp b12431-nariv0 CPU/CUDA runtime and Qwen3.8 banded GGUF support"
       },
       {
         "id": "mtp-logical-position",
         "path": "backends/patches/llamacpp-mtp-logical-position.patch",
-        "sha256": "aace890bb2e8a42148ddad1aef23a0bb0991ae8565c00656e5d7bd7d331c6f96",
+        "sha256": "924f0c06cee8bbefb29c10129a2864d0b2ae21988932e0e0eef974590b67dd83",
         "requires": [
           "nariq"
         ],
-        "after_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
+        "after_tree": "4cff498a6b33892f0e6f1cddb94c8bbbd5f3d505",
         "source": "Preserve KVMem logical rows for multimodal MTP with device-backed hidden states."
       },
       {
         "id": "nariq-mtp-shared-output",
         "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
-        "sha256": "5e71e37b918d90777d8fa97e314a58662b79f2e63c4f9d3c5ffa4ad3e96d6f95",
+        "sha256": "6b5b5e70b176e54f8c007f74c8290f2892bebde93e079e78f60ac67e7e271b0c",
         "requires": [
           "mtp-logical-position"
         ],
-        "after_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
+        "after_tree": "cf46a4caccf5508368baa3e45bef201c5a63cb79",
         "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path."
+      },
+      {
+        "id": "qwen4-kvmem",
+        "path": "backends/patches/llamacpp-qwen4-kvmem.patch",
+        "sha256": "2dcf34e3c3fd1bb023b627f44c57bee1f9aa6d8bab70caf2cd9f0e504c8b69f2",
+        "requires": [
+          "nariq-mtp-shared-output"
+        ],
+        "after_tree": "604e3871089dce2480de5f80467546febdf7c5d5",
+        "source": "Expose llama_memory_hybrid_idx::mem_idx_stale_set, wire KVMem Q/K/V capture in qwen4exp, and build llama-memory-kvmem-hybrid-idx.cpp."
       }
     ]
   },
