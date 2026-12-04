@@ -20,7 +20,7 @@
 
 ## How KVMem Works
 
-KVMem preserves complete native KV history in system RAM (with optional SSD tiering) while keeping the active GPU working set strictly bounded. A local browser console, chat workspace, live telemetry monitor, and OpenAI-compatible APIs unify four inference backends (**PolyStrata, NInfer, Radiance, and llama.cpp**) across NVIDIA and AMD GPUs.
+KVMem keeps full native KV history in system RAM (and optional SSD) while bounding the active GPU working set, unifying **PolyStrata, NInfer, Radiance, and llama.cpp** behind one console and OpenAI-compatible API.
 
 <div align="center">
 
@@ -28,10 +28,10 @@ KVMem preserves complete native KV history in system RAM (with optional SSD tier
 
 </div>
 
-- **Bounded GPU Working Set, Full Native History:** Recall only the relevant historical KV blocks into a fixed GPU budget alongside RAM and optional SSD tiering, avoiding silent WDDM spillovers into shared system memory.
-- **Sustained `xhigh` Deep Reasoning:** KVMem recycles GPU generation space as tokens stream—so **Gen Reserve is reusable workspace, not a cumulative output cap**, keeping long reasoning chains responsive on 8–16 GB VRAM.
-- **Unified Console & Live Monitor:** Standalone one-click Windows launchers (`START-HERE-EN.bat` / `START-HERE-CN.bat`), in-page local file browser, template-driven reasoning effort presets, and real-time GPU VRAM, prefill ETA, cache recall, and speculative acceptance telemetry.
-- **Agent-Ready State Reuse & OpenAI APIs:** Local `/v1/chat/completions` and `/v1/responses` endpoints with multi-session prefix caching and tool-continuation checkpoints for OpenCode, Cline, and local coding agents.
+- **Bounded VRAM, Full History:** Recalls only relevant KV blocks into GPU memory, avoiding slow WDDM RAM spillovers.
+- **Sustained `xhigh` Reasoning:** Recycles GPU generation space as tokens stream—**Gen Reserve is reusable workspace, not an output cap**.
+- **One-Click Console & Monitor:** Bundles Windows runtime (`START-HERE-EN.bat`), live VRAM/prefill ETA, recall hits, and speculative stats.
+- **Agent-Ready APIs:** Exposes `/v1/chat/completions` & `/v1/responses` with prefix reuse for **OpenCode**, **Cline**, and coding agents.
 
 ---
 
@@ -39,12 +39,9 @@ KVMem preserves complete native KV history in system RAM (with optional SSD tier
 
 <!-- Maintenance: Keep both News sections in sync. Use Beijing time for release dates and link to the release pages. Keep package URLs, sizes, and checksums on Releases. -->
 
-- **2026-12-04 · PolyStrata · NVIDIA RTX 20 / 30 / 40 / 50, Tesla V100 & AMD Radeon RX 7000 / 9000 · Windows**\
-  Standalone Windows packages for PolyStrata now cover both NVIDIA CUDA and AMD Radeon HIP GPUs (including Strix Halo), adding **Inkling 2 Mini** (with optional dSpark graph-replay acceleration) and **Gemma 4 26B-A4B** alongside Qwen3.6 MoE, `Q8_0` KV cache, WDDM VRAM budget guardrails, live prefill progress & ETA, and NVIDIA / AMD multimodal vision input. [v0.19.poly2 downloads and notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
-- **2026-11-14 · Radiance · AMD Radeon RX 9060 XT / 9070 / 9070 XT · Windows**\
-  The Radiance pre-release adds a 256K context preset for 16 GB GPUs with DFlash2 speculative decoding, multimodal image input, and live GPU utilization, VRAM, temperature, and power monitoring (`gfx1200` for RX 9060 XT; `gfx1201` for RX 9070 / 9070 XT). [v0.19.rad1 downloads and notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
-- **2026-10-31 · NInfer & PolyStrata · NVIDIA RTX 20 / 30 / 40 / 50 & Tesla V100 · Windows**\
-  Stable dual-backend release uniting NInfer and PolyStrata behind one console and chat UI with automatic VRAM budget estimation and multi-GPU DFlash2 layer splitting on NInfer (experimental PolyStrata support on V100). [v0.19.1 downloads and notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
+- **2026-12-04 · PolyStrata · NVIDIA & AMD Windows:** Unified CUDA & Radeon HIP packages with **Inkling 2 Mini** (optional dSpark), **Gemma 4 26B-A4B**, `Q8_0` KV, WDDM budget guardrails, live prefill ETA, and vision input. [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
+- **2026-11-14 · Radiance · AMD RX 9060 / 9070 XT Windows:** 256K 16 GB preset with DFlash2, multimodal vision, and live GPU telemetry (`gfx1200` / `gfx1201`). [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
+- **2026-10-31 · NInfer & PolyStrata · NVIDIA Windows:** Shared console UI, auto VRAM sizing, multi-GPU NInfer DFlash2 splitting, and experimental V100 support. [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
 
 [All releases](https://github.com/kvmem/kvmem/releases)
 
@@ -55,20 +52,17 @@ KVMem preserves complete native KV history in system RAM (with optional SSD tier
 
 ## Choose Your Backend & Download
 
-**[Latest Release (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/latest)** · **[All Releases (previews & older versions)](https://github.com/kvmem/kvmem/releases)**
+**[Latest Release (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/latest)** · **[All Releases](https://github.com/kvmem/kvmem/releases)**
 
-Pick the backend and package matching your GPU, OS, and target model family:
-
-| Backend | Models (KVMem-enabled) | Format | GPUs | Prebuilt Release |
+| Backend | Supported Models | Format | GPUs | Release |
 | --- | --- | --- | --- | --- |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Inkling 2 Mini**, **Qwen3.6-35B-A3B** (Ornith 1.5, Tiel / Cyber-Tiel Coder, `qwen35moe`), **Gemma 4 26B-A4B** | `.gguf` (+ `mmproj` for vision) | NVIDIA RTX 20 / 30 / 40 / 50, Tesla V100 (CUDA); AMD RX 7000 / 9000, Strix Halo (HIP/ROCm) | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) (NVIDIA & AMD) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) (NVIDIA) |
-| **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5 Dense** (0.8B / 2B / 4B / 9B / 27B), **Qwen3.6 / Qwen3.8 27B**, **Ternary Bonsai 2 27B** & compatible fine-tunes | `.ninfer` | NVIDIA RTX 20 / 30 / 40 / 50, TITAN RTX, Tesla V100 (CUDA) | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) (Windows) · [Docker](docs/docker-image.md) (Linux) |
-| **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / Qwen3.8 Dense** (`IQ3R-S`, `MXFP4`) | `.rad` | AMD Radeon RX 9060 XT (`gfx1200`), RX 9070 / 9070 XT / R9700 (`gfx1201`) | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) (Windows preview) · Source (Linux) |
-| **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5 Dense**, **Qwen3.6 / Qwen3.8 27B**, **Ternary Bonsai 2 27B**, other compatible full-attention GGUF models | `.gguf` | NVIDIA RTX 20–50 (CUDA); AMD RX 6800–9070 XT (HIP/ROCm) | Source build / older releases |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Inkling 2 Mini**, **Qwen3.6-35B-A3B** (`qwen35moe`), **Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50, V100 (CUDA); AMD RX 7000 / 9000, Strix Halo (HIP) | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) |
+| **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5–3.8 Dense** (0.8B–27B), **Bonsai 2 27B** | `.ninfer` | NVIDIA RTX 20–50, TITAN RTX, V100 (CUDA) | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) · [Docker](docs/docker-image.md) |
+| **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / 3.8 Dense** (`IQ3R-S`, `MXFP4`) | `.rad` | AMD RX 9060 XT (`gfx1200`), RX 9070 / XT / R9700 (`gfx1201`) | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) · Source (Linux) |
+| **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5–3.8 Dense**, **Bonsai 2 27B**, full-attention GGUF | `.gguf` | NVIDIA RTX 20–50 (CUDA); AMD RX 6800–9070 XT (HIP/ROCm) | Source / older releases |
 
 > [!NOTE]
-> **Hardware & Qualification Scope:** Architecture support does not guarantee every card tier, quantization, or feature combination has been hardware-qualified; compiled targets remain constrained by available VRAM and host RAM. Check each release page for SHA-256 checksums, driver requirements (for example CUDA 13 NVIDIA driver `>= 580` for RTX 50 `v0.19.poly2`, `sm_70` / CUDA 12 builds for V100), and validation scope. **Model weights are supplied separately.** Releases marked **Pre-release** are for testing.
-> See [Qwen3.5 Dense family](docs/qwen35-dense-family.md), [Bonsai integration](docs/bonsai-integration.md), [PolyStrata integration](docs/polystrata-integration.md), [Radiance integration](docs/radiance-integration.md), and the [ROCm guide](docs/rocm.md).
+> **Scope & Checksums:** Actual max context depends on available VRAM and host RAM; verify SHA-256 hashes, driver minimums (e.g., driver `>= 580` for CUDA 13 RTX 50 `v0.19.poly2`, CUDA 12 / `sm_70` for V100), and test scope on each release page (**Pre-release** = preview; **model weights supplied separately**). Guides: [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md).
 
 ---
 
@@ -76,13 +70,11 @@ Pick the backend and package matching your GPU, OS, and target model family:
 
 ## Quick Start
 
-Standalone Windows packages bundle Python and runtime dependencies—no external Python, Node.js, CUDA Toolkit, or ROCm SDK installation is required:
+1. **Extract to ASCII Path:** Unzip the [Release](https://github.com/kvmem/kvmem/releases) package to a short English path (e.g., `D:\KVMem`; keep model paths ASCII-only too).
+2. **Launch Console:** Run **`START-HERE-EN.bat`** (or **`START-HERE-CN.bat`**), press Enter for the port, select your local model and GPU/preset.
+3. **Start & Monitor:** Click **Check configuration → Start service**, then open **Chat** or **Monitor** (keep the console window open while serving).
 
-1. **Extract to an ASCII Path:** Download the matching package from [Releases](https://github.com/kvmem/kvmem/releases) and extract it to a short **English (ASCII-only) directory** such as `D:\KVMem`. Keep both the package and model paths free of non-ASCII / Chinese characters.
-2. **Launch the Console:** Double-click **`START-HERE-EN.bat`** (or **`START-HERE-CN.bat`** for Chinese), press Enter to confirm the port, pick your local model file via the in-page browser, apply a preset (or choose your GPU and budgets manually), and adapt reasoning effort from the model template.
-3. **Start & Monitor:** Click **Check configuration → Start service**. Once ready, open **Chat** from the top bar, connect an OpenAI client, or inspect live VRAM, prefill progress & ETA, cache recall, and speculative throughput in **Monitor**. *(Keep the startup console window open while the service is running; closing it stops inference cleanly.)*
-
-Use `.gguf` models for **PolyStrata / llama.cpp**, `.ninfer` for **NInfer**, and `.rad` for **Radiance**. See [Windows one-click startup](docs/windows-one-click.md), the [Linux launcher](docs/linux-launcher.md), and the [Console guide](docs/unified-console.md).
+Model formats: `.gguf` (**PolyStrata / llama.cpp**), `.ninfer` (**NInfer**), `.rad` (**Radiance**). Docs: [Windows](docs/windows-one-click.md) · [Linux](docs/linux-launcher.md) · [Console](docs/unified-console.md).
 
 ---
 
@@ -93,24 +85,18 @@ Use `.gguf` models for **PolyStrata / llama.cpp**, `.ninfer` for **NInfer**, and
 
 ### 256K on 16 GB VRAM: Without KVMem vs. With KVMem (Same GPU, Same Model)
 
-Why KVMem matters at **256K context** on a 16 GB GPU (single-stream, greedy, controlled same-GPU & same-model runs):
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-256k-ab-en-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-256k-ab-en-light.svg">
   <img alt="256K Context on 16 GB VRAM: Without KVMem vs. With KVMem" src="docs/assets/benchmarks/bench-256k-ab-en-light.svg" width="100%">
 </picture>
 
-- **Dense 27B (`NInfer v0.19.1` · RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S`):** Native 256K **OOMs at startup** (`3.86 GiB` left after weights vs. `8.51–9.80 GiB` required). With KVMem (`B=32K, R=4K`), all three configurations fit inside 16 GB and pass **3/3 recall**—and with `--ngram-draft-tokens 0` to compare pure neural drafting on the identical 27B base, **Adaptive MTP wins at `52.2 tok/s`** at 254K (`49.4` avg, `78.6` recall, **`13.50 GiB`** VRAM, **`1.82×`** over Solo `28.7 tok/s`), beating `Q3_K_M` **DFlash2-5** (`49.4 tok/s` at 254K, `43.1` avg, `14.40 GiB` VRAM).
-- **MoE 26.4B (`PolyStrata v0.19.poly2` · RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S`):** Without KVMem, 16 GB VRAM fills by 128K and evicts routed experts (`3,072 -> 2,737`), dropping 256K decode to `18.16 tok/s`; KVMem pins **100% (`3,072/3,072`) experts** in VRAM for **`48.94 tok/s`** decode (**`2.70×` faster**) and **`677.2 tok/s`** inc. prefill (**`2.72×` faster**).
-- **Verified Long-Range Accuracy:** Every KVMem 256K run achieves **3/3 (100%)** needle recall spanning early (32K), mid (128K), and late (256K) turns.
-
 <details>
-<summary>Raw 256K A/B Tables: NInfer 5060 Ti (OOM / Solo / MTP / DFlash2) &amp; PolyStrata 32K → 256K Scaling</summary>
+<summary>Raw 256K A/B Tables · NInfer 5060 Ti (OOM / Solo / MTP / DFlash2) &amp; PolyStrata 32K → 256K</summary>
 
 #### RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S` (`NInfer v0.19.1`, `INT8` KV, `--ngram-draft-tokens 0`)
 
-| Configuration | Peak VRAM | Turns 1–5 Avg Decode | Turn 5 (254K) Prefill / Decode | Speedup vs. Solo | Draft Accept (T1–T5 / Recall) | Turn 6 Recall (254K) |
+| Configuration | Peak VRAM | Turns 1–5 Avg | Turn 5 (254K) Prefill / Decode | Speedup vs. Solo | Draft Accept (T1–T5 / Recall) | Turn 6 Recall (254K) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **Without KVMem** (`--no-kvmem`) | `15.64 GiB` (OOM) | — | **Startup OOM (`rc=1`)** | — | — | Cannot launch |
 | **KVMem · Solo** (`--spec none`) | **`12.73 GiB`** | `28.7 tok/s` | `573.6` / `28.7 tok/s` | `1.00×` | — | TTFT `2.86 s` · `28.8 tok/s` · **3/3** |
@@ -130,7 +116,7 @@ Why KVMem matters at **256K context** on a 16 GB GPU (single-stream, greedy, con
 
 </details>
 
-*Full commands, OOM logs, and per-turn raw data: [256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) ([JSON](docs/benchmarks/kvmem-on-vs-off-256k-20261204.json)).*
+[Full 256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [Raw JSON](docs/benchmarks/kvmem-on-vs-off-256k-20261204.json)
 
 ### 256K Across All Four Backends on 12–16 GB GPUs (With KVMem)
 
@@ -141,7 +127,7 @@ Why KVMem matters at **256K context** on a 16 GB GPU (single-stream, greedy, con
 </picture>
 
 <details>
-<summary>Full Cross-Backend Benchmark Table &amp; Source Reports</summary>
+<summary>Full Cross-Backend Table &amp; Source Reports</summary>
 
 | Backend | Qualified GPU & Model | 256K Prefill / Decode | Peak VRAM | Report |
 | --- | --- | ---: | ---: | --- |
@@ -152,17 +138,15 @@ Why KVMem matters at **256K context** on a 16 GB GPU (single-stream, greedy, con
 
 </details>
 
-*These measurements reflect each report's specific hardware, quantization, speculative mode, and launch settings and do not imply identical performance on other cards or configurations.*
+*Metrics reflect each report's exact hardware, quantization, speculative mode, and workload.*
 
-### `xhigh` Deep Reasoning on a 16 GB GPU (Pelican Cycling Demo)
-
-**RTX 5060 Ti 16 GB · 27B IQ3 model · real local runs.** Original HTML outputs from the release video comparing `medium` vs. `xhigh` reasoning settings under bounded Gen Reserve:
+### `xhigh` Deep Reasoning on 16 GB VRAM (Pelican Cycling Demo)
 
 | `medium` | `xhigh` |
 | :---: | :---: |
 | ![Pelican cycling HTML output with medium reasoning](docs/assets/pelican-reasoning/medium.gif) | ![Pelican cycling HTML output with xhigh reasoning](docs/assets/pelican-reasoning/xhigh.gif) |
 
-Context limits, request caps, and model stop conditions still apply. See [demo notes](docs/demos/pelican-reasoning.md) for provenance and scope.
+RTX 5060 Ti 16 GB · 27B IQ3 local runs under bounded Gen Reserve ([demo notes](docs/demos/pelican-reasoning.md)).
 
 ---
 
@@ -170,9 +154,7 @@ Context limits, request caps, and model stop conditions still apply. See [demo n
 
 ## OpenAI-Compatible APIs & Agent Integration
 
-KVMem exposes streaming OpenAI-compatible `/v1/chat/completions` and `/v1/responses` endpoints (default base URL `http://127.0.0.1:18200/v1`, query `/v1/models` for the loaded model ID), ready for **OpenCode**, **Cline**, and custom coding agents. Tool calling and multimodal image support vary by backend and model.
-
-For LAN access, switch the console listen host to `0.0.0.0` and set an API key. See the [Runtime guide](docs/multi-backend.md) and [Backend differences](docs/multi-backend-differences.md) for parameters, defaults, and supported combinations.
+Streaming `/v1/chat/completions` and `/v1/responses` at `http://127.0.0.1:18200/v1` (model IDs via `/v1/models`) for **OpenCode**, **Cline**, and local agents; set listen host `0.0.0.0` + API key for LAN access. See [Runtime guide](docs/multi-backend.md) and [Backend differences](docs/multi-backend-differences.md).
 
 ---
 
@@ -187,7 +169,7 @@ python scripts/prepare-backends.py
 python scripts/prepare-backends.py --check
 ```
 
-Engines use pinned submodules and ordered local patches (`backends/versions.json`); GitHub-generated source ZIPs omit submodule contents. See [source preparation and builds](docs/multi-backend-repository.md), the [ROCm guide](docs/rocm.md) for AMD builds, and [Docker image](docs/docker-image.md) (`scripts/docker/build.sh` for building the NInfer Linux worker container).
+Uses pinned submodules and ordered patches (`backends/versions.json`; GitHub ZIPs omit submodules). See [Build guide](docs/multi-backend-repository.md), [ROCm guide](docs/rocm.md), and [Docker image](docs/docker-image.md).
 
 ---
 
@@ -197,35 +179,19 @@ Engines use pinned submodules and ordered local patches (`backends/versions.json
 
 | Topic | Guides |
 | --- | --- |
-| Startup & Console | [Windows one-click startup](docs/windows-one-click.md) · [Linux launcher](docs/linux-launcher.md) · [Console guide](docs/unified-console.md) |
-| Backends & Settings | [Runtime guide](docs/multi-backend.md) · [Backend differences](docs/multi-backend-differences.md) · [PolyStrata integration](docs/polystrata-integration.md) · [Qwen3.5 Dense family](docs/qwen35-dense-family.md) · [Bonsai integration](docs/bonsai-integration.md) · [ROCm guide](docs/rocm.md) |
-| Radiance on AMD | [Windows & Linux integration guide](docs/radiance-integration.md) · [Benchmark comparisons](docs/radiance/PERFORMANCE-COMPARISON.md) · [Execution overhead notes](docs/radiance-execution-overhead-20261107.md) |
-| KV Retrieval & Memory | [Architecture](docs/architecture.md) · [Graph recall](docs/graph-recall.md) · [RAM / SSD tiering](docs/active-kv-tiering.md) · [Memory backend contract](docs/memory-backend-contract.md) |
-| Builds & Validation | [Development workflow](docs/multi-backend-repository.md) · [Backend versions & licenses](backends/versions.json) · [Docker image](docs/docker-image.md) · [256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [Validation records](docs/multi-backend-validation.md) · [Performance report](docs/recommended-config-performance.md) · [Benchmark data](docs/benchmarks/) |
-
-Reports retain their original versions, hardware, and settings. Browse [docs/](docs/) for all topics.
+| Startup & Console | [Windows](docs/windows-one-click.md) · [Linux](docs/linux-launcher.md) · [Console](docs/unified-console.md) |
+| Backends & Tuning | [Runtime](docs/multi-backend.md) · [Differences](docs/multi-backend-differences.md) · [PolyStrata](docs/polystrata-integration.md) · [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [ROCm](docs/rocm.md) |
+| AMD Radiance | [Integration](docs/radiance-integration.md) · [Comparisons](docs/radiance/PERFORMANCE-COMPARISON.md) · [Overhead](docs/radiance-execution-overhead-20261107.md) |
+| KV Memory Design | [Architecture](docs/architecture.md) · [Graph recall](docs/graph-recall.md) · [RAM / SSD tiering](docs/active-kv-tiering.md) · [Contract](docs/memory-backend-contract.md) |
+| Validation & Data | [Workflow](docs/multi-backend-repository.md) · [Versions](backends/versions.json) · [Docker](docs/docker-image.md) · [256K A/B](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [Records](docs/multi-backend-validation.md) · [Performance](docs/recommended-config-performance.md) · [Benchmarks](docs/benchmarks/) |
 
 ---
 
 ## Community, Privacy, Credits & Citation
 
-### Community & Feedback
-
-**QQ group: 1040777853** · [GitHub Issues](https://github.com/kvmem/kvmem/issues)
-
-When reporting an issue, please include your KVMem version, GPU, driver version, model, launch configuration, and logs (with any private conversation content removed).
-
-### Update Checks & Privacy
-
-By default, the local console checks `updates.kvmem.ai` at most once every 24 hours for new KVMem releases (sending only the KVMem version, release package channel, OS platform, check mode, and boolean `first_install` / `first_version` flags—**no device/install ID, hardware details, model paths, or prompts**; client IPs are stripped at the edge and the server only returns release metadata and aggregates version distribution; updates are never downloaded or installed automatically). Disable automatic checks in the console UI or set `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`. See [Automatic update checks](scripts/windows/README.md#automatic-update-checks--自动检查更新) and [update_check.py](scripts/launcher/update_check.py).
-
-### Credits & Licenses
-
-KVMem's own source code and documentation are licensed under the [Apache License, Version 2.0](LICENSE).
-
-Thanks to [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata), [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), [Neroued/ninfer](https://github.com/Neroued/ninfer), [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all), and community contributors—including Ryan-gsq and contributors to 3090/4090 adaptations, adaptive MTP, fast prefill, and n-gram drafting. LRFU / GQA max references [melis2023/kvmem-actkv](https://github.com/melis2023/kvmem-actkv). Thanks to testers including melis and redsnow23.
-
-Each backend retains its upstream license and third-party notices; see [backends/versions.json](backends/versions.json) and bundled package licenses. cuBLAS follows the NVIDIA CUDA EULA. Model weights are distributed separately under their own licenses.
+- **Community:** **QQ group `1040777853`** · [GitHub Issues](https://github.com/kvmem/kvmem/issues) (include KVMem version, GPU, driver, model, flags, and sanitized logs).
+- **Update Checks & Privacy:** The console checks `updates.kvmem.ai` at most once every 24h using only version, channel, OS, mode, and `first_install` / `first_version` flags (**no device ID, hardware, paths, or prompts**; IPs stripped at edge; never auto-downloads). Opt out via UI or `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1` ([details](scripts/windows/README.md#automatic-update-checks--自动检查更新), [source](scripts/launcher/update_check.py)).
+- **Credits & Licenses:** KVMem code & docs are [Apache License 2.0](LICENSE). Thanks to [PolyStrata](https://github.com/simplexai-labs/PolyStrata), [llama.cpp](https://github.com/ggml-org/llama.cpp), [Neroued/ninfer](https://github.com/Neroued/ninfer), [ninfer-all](https://github.com/iamwavecut/ninfer-all), Ryan-gsq, [kvmem-actkv](https://github.com/melis2023/kvmem-actkv), and community contributors & testers (including melis and redsnow23). Backends, cuBLAS, and weights follow their own licenses ([backends/versions.json](backends/versions.json)).
 
 <a id="paper"></a>
 
