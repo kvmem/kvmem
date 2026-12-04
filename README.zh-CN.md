@@ -91,20 +91,41 @@ Windows 独立运行包已内置 Python 与运行时依赖，无需提前安装 
 
 ## 实测性能与效果演示
 
-### 12–16 GB 显存上的 256K 长上下文吞吐与召回（`v0.19.poly2`）
+### 16 GB 显存跑 256K：不用 KVMem vs 开启 KVMem（同卡、同模型实测）
 
-*测试模型：Inkling 2 Mini `IQ3_S`（12.76 GiB GGUF），配置：Context 256K / Budget 32K / Gen Reserve 4K，关闭投机解码（纯基线生成）。*
+在 16 GB 消费级显卡上跑满 **256K 长上下文**（单并发、贪婪解码、关闭投机草稿）时，KVMem 决定了“**直接 OOM 爆显存 / 速度雪崩**”与“**显存稳锁预算内、全程不掉速**”的区别：
 
-| 上下文阶段 | RTX 3080 Ti Laptop 16 GB (`FP8` KV, 106–116 W)<br>Prefill / Decode | RX 7800M 12 GB (`Q8_0` KV, HIP, ~85–123 W)<br>Prefill / Decode | 核心亮点 |
-| --- | ---: | ---: | --- |
-| **32K** (32,527 tok) | **886.0 / 43.3** tok/s | 89.8 / 32.2 tok/s | 3080 Ti 全专家 100% 驻留；7800M 首轮冷预热 |
-| **64K** (64,427 tok) | **644.1 / 42.7** tok/s | 250.2 / 42.3 tok/s | KVMem 换页激活，前缀复用全命中 |
-| **128K** (128,850 tok) | **636.5 / 42.4** tok/s | 248.1 / 44.2 tok/s | 超过 32K 预算 4 倍，吞吐不衰减 |
-| **192K** (192,853 tok) | **636.3 / 42.4** tok/s | 208.2 / 43.7 tok/s | 双平台稳守 42–44 tok/s |
-| **256K** (256,381 tok) | **638.4 / 43.0** tok/s | 205.8 / 43.7 tok/s | 满 256K 上下文持续稳定无降速 |
-| **256K 纯召回** (256,620 tok) | TTFT **1.43 s** / **41.3** tok/s | TTFT **3.14 s** / **38.4** tok/s | 早/中/晚三段大海捞针双双 **3/3 (100%)** 命中 |
+| 架构与测试平台 | 关闭 KVMem（原生 256K 上下文） | 开启 KVMem（`B=32K, R=4K`，256K 上下文） | 实测对比 |
+| --- | --- | --- | --- |
+| **稠密 27B（`NInfer v0.19.1`）**<br>RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S`（`int8` KV） | **启动即 OOM 崩溃（无法运行）**<br>加载权重后仅余 `3.86 GiB`（`4,148 MiB`），而原生 256K 需要 `8.51 GiB`（显式容量）或 `9.80 GiB`（自动容量+余量） | **稳锁预算内完整跑通 256K**<br>**573.6 tok/s** prefill · **28.7 tok/s** 纯生成（32K→254K 零衰减）· 峰值显存 **12.73 GiB** · **3/3 (100%)** 精准召回（TTFT **2.90 s**） | 原生 256K 无法启动；KVMem 峰值仅 **12.73 GiB**，还剩 **>3.2 GiB** 显存余量 |
+| **MoE 26.4B（`PolyStrata v0.19.poly2`）**<br>RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S`（`fp8` KV） | **专家被迫驱逐，速度雪崩 2.7 倍**<br>常驻专家掉出显存（动态模式 `3,072 -> 2,737`，全量模式 `2,269 -> 2,154`）；256K 跌至 **249.4 tok/s** prefill · **18.16 tok/s** 生成（单轮 `262.1 s`） | **3,072/3,072 专家 100% 常驻显存**<br>**677.2 tok/s** 增量 prefill · **48.94 tok/s** 纯生成（单轮 `96.5 s`）· 峰值显存 **14.72 GiB** · **3/3 (100%)** 召回（TTFT **1.36 s**） | 256K **生成提速 2.70×**、**Prefill 提速 2.72×**，全程零专家驱逐 |
 
-*上述数据基于特定硬件、量化与参数配置实测得到，不代表所有设备或配置的表现。详见 [性能报告](docs/recommended-config-performance.md)、[验证记录](docs/multi-backend-validation.md) 和 [测试数据](docs/benchmarks/)。*
+<details>
+<summary>展开 32K → 256K 逐阶段衰减对照与三段大海捞针实测明细</summary>
+
+| 上下文阶段 | NInfer RTX 5060 Ti 16 GB（开启 KVMem）<br>Prefill / Decode / 显存 | PolyStrata RTX 3080 Ti 16 GB（**关闭** KVMem）<br>增量 Prefill / Decode / 专家命中 | PolyStrata RTX 3080 Ti 16 GB（**开启** KVMem）<br>增量 Prefill / Decode / 专家命中 |
+| --- | ---: | ---: | ---: |
+| **32K** | 708.6 / 28.8 tok/s | 1133.5 / 48.27 tok/s (`100.0%`) | 949.7 / **49.50 tok/s** (`100.0%`) |
+| **64K** | 566.2 / 28.7 tok/s | 840.7 / 39.97 tok/s (`100.0%`) | 706.2 / **46.27 tok/s** (`100.0%`) |
+| **128K** | 577.4 / 28.7 tok/s | 399.0 / 26.20 tok/s (`97.6%`) | 698.5 / **43.34 tok/s** (`100.0%`) |
+| **192K** | 574.6 / 28.7 tok/s | 310.3 / 21.62 tok/s (`97.4%`) | 699.8 / **44.89 tok/s** (`100.0%`) |
+| **256K** | **573.6 / 28.7 tok/s** (`12.73 GiB`) | 249.4 / 18.16 tok/s (`95.0%`) | **677.2 / 48.94 tok/s** (`100.0%`, `14.72 GiB`) |
+| **256K 召回** | TTFT **2.90 s** / **28.8** tok/s · **3/3 (100%)** | 墙钟 `7.80 s` / 19.55 tok/s · `3/3` | 读入 **1.36 s** / **47.26** tok/s · **3/3 (100%)** |
+
+</details>
+
+*完整启动命令、OOM 报错原文及逐轮原始记录：[256K 同卡 A/B 实测报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)（[JSON 原始数据](docs/benchmarks/kvmem-on-vs-off-256k-20261204.json)）。*
+
+### 四大后端 12–16 GB 显卡 256K 实测总览（开启 KVMem）
+
+| 后端 | 测试平台、模型与 KV 格式 | 256K Prefill / Decode | 峰值显存 | 详细报告 |
+| --- | --- | ---: | ---: | --- |
+| **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7（`FP8` KV） | **764.9 / 103.9** tok/s（终轮 **109.2**） | **14.31 GiB** | [Task 2 日志](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) |
+| **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2（`INT8` KV）<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S`，无草稿（`INT8` KV） | — / **62.1** tok/s（终轮 **67.5–84.3**）<br>**573.6 / 28.7** tok/s（**3/3** 召回） | **14.83 GiB**<br>**12.73 GiB** | [DFlash2 报告](docs/dflash2-kvmem-integration.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.72 GiB**<br>< 12 GB | [256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3（`Q5_0` KV） | **253.4 / 33.3** tok/s（终轮 **38.2**） | **15.23 GiB** | [性能报告](docs/recommended-config-performance.md) |
+
+*以上每行均对应各自报告中的特定硬件、量化精度与启动配置，不代表跨显卡或不同配置下的通用表现。*
 
 ### 16 GB 显卡上的 `xhigh` 深度推理演示（鹈鹕骑行）
 
@@ -153,7 +174,7 @@ python scripts/prepare-backends.py --check
 | 后端与参数 | [运行指南](docs/multi-backend.md) · [后端差异](docs/multi-backend-differences.md) · [PolyStrata 接入](docs/polystrata-integration.md) · [Qwen3.5 Dense 家族](docs/qwen35-dense-family.md) · [Bonsai 接入](docs/bonsai-integration.md) · [ROCm 指南](docs/rocm.md) |
 | AMD Radiance | [Windows 与 Linux 接入指南](docs/radiance-integration.md) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) · [Radiance 1.17 执行开销测量](docs/radiance-execution-overhead-20261107.md) |
 | KV 召回与内存设计 | [系统架构](docs/architecture.md) · [图召回](docs/graph-recall.md) · [RAM / SSD 分层](docs/active-kv-tiering.md) · [内存后端契约](docs/memory-backend-contract.md) |
-| 构建与测试报告 | [开发工作流](docs/multi-backend-repository.md) · [后端版本与许可证](backends/versions.json) · [Docker 镜像](docs/docker-image.md) · [验证记录](docs/multi-backend-validation.md) · [性能报告](docs/recommended-config-performance.md) · [测试数据](docs/benchmarks/) |
+| 构建与测试报告 | [开发工作流](docs/multi-backend-repository.md) · [后端版本与许可证](backends/versions.json) · [Docker 镜像](docs/docker-image.md) · [256K A/B 实测报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [验证记录](docs/multi-backend-validation.md) · [性能报告](docs/recommended-config-performance.md) · [测试数据](docs/benchmarks/) |
 
 各报告保留其原始版本、硬件和参数条件；完整目录见 [docs/](docs/)。
 

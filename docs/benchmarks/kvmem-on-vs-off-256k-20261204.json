@@ -1,0 +1,409 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "title": "256K Long-Context A/B Comparison on 16 GB Consumer GPUs: Without KVMem vs. With KVMem",
+  "benchmarks": {
+    "dense_27b_ninfer_rtx5060ti": {
+      "gpu": "NVIDIA GeForce RTX 5060 Ti 16 GB (16,311 MiB)",
+      "driver": "617.42",
+      "backend": "NInfer (kvmem-v0.19.1-windows-x64-nvidia-50-unified)",
+      "exe_sha256": "433b5ee5a2f636ce443b8e1aaa49210e5167d3d9c971b615d0740609e3adf60e",
+      "model": "Qwen3.8-27B-GSQ-RCO-IQ3_S-vision-mtp.ninfer (11.91 GiB)",
+      "kv_dtype": "int8",
+      "decode_mode": "solo (--spec none)",
+      "without_kvmem_256k_cap": {
+        "startup_ok": false,
+        "peak_vram_gib": 15.64,
+        "peak_vram_mib": 16015,
+        "error": "2026-12-04 18:01:38.036  FATAL server failed during startup | requested Engine runtime reservation requires 9136384256 bytes, but only 4148166656 bytes are available for runtime capacity"
+      },
+      "without_kvmem_256k_auto": {
+        "startup_ok": false,
+        "peak_vram_gib": 15.61,
+        "peak_vram_mib": 15989,
+        "error": "2026-12-04 18:01:55.144  FATAL server failed during startup | minimum Engine runtime reservation requires 9444292864 bytes in addition to 1073741824 bytes of automatic headroom, but only 4148166656 bytes are available after weights"
+      },
+      "with_kvmem_256k": {
+        "startup_ok": true,
+        "budget_tokens": 32768,
+        "gen_reserve_tokens": 4096,
+        "host_mib": 10240,
+        "peak_vram_gib": 12.73,
+        "peak_vram_mib": 13038,
+        "wall_s": 466.94,
+        "turns": [
+          {
+            "turn": "Turn1_32K",
+            "prompt_tokens": 32004,
+            "cached_tokens": 0,
+            "new_tokens": 32004,
+            "gen_tokens": 128,
+            "ttft_s": 45.195,
+            "decode_s": 4.534,
+            "wall_s": 49.729,
+            "prefill_toks": 708.6,
+            "decode_toks": 28.8,
+            "needle_hits": {},
+            "recall_answer": null
+          },
+          {
+            "turn": "Turn2_64K",
+            "prompt_tokens": 64110,
+            "cached_tokens": 32131,
+            "new_tokens": 31979,
+            "gen_tokens": 128,
+            "ttft_s": 56.537,
+            "decode_s": 4.537,
+            "wall_s": 61.074,
+            "prefill_toks": 566.2,
+            "decode_toks": 28.7,
+            "needle_hits": {},
+            "recall_answer": null
+          },
+          {
+            "turn": "Turn3_128K",
+            "prompt_tokens": 127359,
+            "cached_tokens": 64237,
+            "new_tokens": 63122,
+            "gen_tokens": 128,
+            "ttft_s": 109.421,
+            "decode_s": 4.579,
+            "wall_s": 113.999,
+            "prefill_toks": 577.4,
+            "decode_toks": 28.7,
+            "needle_hits": {},
+            "recall_answer": null
+          },
+          {
+            "turn": "Turn4_192K",
+            "prompt_tokens": 190592,
+            "cached_tokens": 127486,
+            "new_tokens": 63106,
+            "gen_tokens": 128,
+            "ttft_s": 109.975,
+            "decode_s": 4.608,
+            "wall_s": 114.583,
+            "prefill_toks": 574.6,
+            "decode_toks": 28.7,
+            "needle_hits": {},
+            "recall_answer": null
+          },
+          {
+            "turn": "Turn5_256K",
+            "prompt_tokens": 253855,
+            "cached_tokens": 190719,
+            "new_tokens": 63136,
+            "gen_tokens": 128,
+            "ttft_s": 110.319,
+            "decode_s": 4.621,
+            "wall_s": 114.939,
+            "prefill_toks": 573.6,
+            "decode_toks": 28.7,
+            "needle_hits": {},
+            "recall_answer": null
+          },
+          {
+            "turn": "Turn6_256K_Recall",
+            "prompt_tokens": 254044,
+            "cached_tokens": 253982,
+            "new_tokens": 62,
+            "gen_tokens": 39,
+            "ttft_s": 2.9,
+            "decode_s": 1.413,
+            "wall_s": 4.314,
+            "prefill_toks": 22.3,
+            "decode_toks": 28.8,
+            "needle_hits": {
+              "ALPHA-31415": true,
+              "BETA-88219": true,
+              "GAMMA-50947": true
+            },
+            "recall_answer": "PRIMARY_CODE: ALPHA-31415\nSECONDARY_CODE: BETA-88219\nTERTIARY_CODE: GAMMA-50947"
+          }
+        ]
+      }
+    },
+    "moe_26b_polystrata_rtx3080ti": {
+      "gpu": "NVIDIA GeForce RTX 3080 Ti Laptop GPU 16 GB (16,384 MiB)",
+      "driver": "555.97",
+      "backend": "PolyStrata (kvmem-v0.19.poly2 strata-poly.exe)",
+      "exe_sha256": "561f04571d9331da9e792e484b0bd303c14d195d6c71bf82484298c4d11c1559",
+      "model": "Inkling-2-Mini-abliterated-FIT-REFERENCE-13G-IQ3_S.gguf (12.76 GiB)",
+      "kv_dtype": "fp8",
+      "decode_mode": "solo (--no-draft)",
+      "without_kvmem_whole": {
+        "expert_slots_init": "2269/3072",
+        "peak_vram_gib": 14.7,
+        "peak_vram_mib": 15055,
+        "wall_s": 802.11,
+        "turns": [
+          {
+            "turn": "Turn1_32K",
+            "prompt_tokens": 31835,
+            "cached_tokens": 0,
+            "new_tokens": 31835,
+            "prefill_ms": 41356.2,
+            "incremental_prefill_toks": 769.8,
+            "gen_tokens": 128,
+            "decode_toks": 37.14,
+            "expert_hit_pct": 95.4,
+            "wall_s": 44.79,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn2_64K",
+            "prompt_tokens": 63766,
+            "cached_tokens": 31962,
+            "new_tokens": 31804,
+            "prefill_ms": 47298.1,
+            "incremental_prefill_toks": 672.4,
+            "gen_tokens": 128,
+            "decode_toks": 33.67,
+            "expert_hit_pct": 97.5,
+            "wall_s": 51.56,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn3_128K",
+            "prompt_tokens": 127450,
+            "cached_tokens": 63893,
+            "new_tokens": 63557,
+            "prefill_ms": 181424.6,
+            "incremental_prefill_toks": 350.3,
+            "gen_tokens": 128,
+            "decode_toks": 25.84,
+            "expert_hit_pct": 96.1,
+            "wall_s": 186.5,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn4_192K",
+            "prompt_tokens": 191123,
+            "cached_tokens": 127577,
+            "new_tokens": 63546,
+            "prefill_ms": 215384.2,
+            "incremental_prefill_toks": 295.0,
+            "gen_tokens": 128,
+            "decode_toks": 20.57,
+            "expert_hit_pct": 96.0,
+            "wall_s": 221.8,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn5_256K",
+            "prompt_tokens": 254811,
+            "cached_tokens": 191250,
+            "new_tokens": 63561,
+            "prefill_ms": 257536.1,
+            "incremental_prefill_toks": 246.8,
+            "gen_tokens": 128,
+            "decode_toks": 18.47,
+            "expert_hit_pct": 96.1,
+            "wall_s": 264.64,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn6_256K_Recall",
+            "prompt_tokens": 254994,
+            "cached_tokens": 254938,
+            "new_tokens": 56,
+            "prefill_ms": 1009.4,
+            "incremental_prefill_toks": 55.5,
+            "gen_tokens": 128,
+            "decode_toks": 19.48,
+            "expert_hit_pct": 95.9,
+            "wall_s": 7.9,
+            "needle_hits": {
+              "ALPHA-31415": true,
+              "BETA-88219": true,
+              "GAMMA-50947": true
+            }
+          }
+        ]
+      },
+      "without_kvmem_dynamic": {
+        "expert_slots_init": "3072/3072 (dropped to 2737/3072 at 128K-256K)",
+        "peak_vram_gib": 14.71,
+        "peak_vram_mib": 15061,
+        "wall_s": 740.02,
+        "turns": [
+          {
+            "turn": "Turn1_32K",
+            "prompt_tokens": 31835,
+            "cached_tokens": 0,
+            "new_tokens": 31835,
+            "prefill_ms": 28085.5,
+            "incremental_prefill_toks": 1133.5,
+            "gen_tokens": 128,
+            "decode_toks": 48.27,
+            "expert_hit_pct": 100.0,
+            "wall_s": 30.72,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn2_64K",
+            "prompt_tokens": 63766,
+            "cached_tokens": 31962,
+            "new_tokens": 31804,
+            "prefill_ms": 37832.0,
+            "incremental_prefill_toks": 840.7,
+            "gen_tokens": 128,
+            "decode_toks": 39.97,
+            "expert_hit_pct": 100.0,
+            "wall_s": 41.02,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn3_128K",
+            "prompt_tokens": 127450,
+            "cached_tokens": 63893,
+            "new_tokens": 63557,
+            "prefill_ms": 159310.6,
+            "incremental_prefill_toks": 399.0,
+            "gen_tokens": 128,
+            "decode_toks": 26.2,
+            "expert_hit_pct": 97.6,
+            "wall_s": 164.18,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn4_192K",
+            "prompt_tokens": 191123,
+            "cached_tokens": 127577,
+            "new_tokens": 63546,
+            "prefill_ms": 204762.2,
+            "incremental_prefill_toks": 310.3,
+            "gen_tokens": 128,
+            "decode_toks": 21.62,
+            "expert_hit_pct": 97.4,
+            "wall_s": 210.93,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn5_256K",
+            "prompt_tokens": 254811,
+            "cached_tokens": 191250,
+            "new_tokens": 63561,
+            "prefill_ms": 254901.0,
+            "incremental_prefill_toks": 249.4,
+            "gen_tokens": 128,
+            "decode_toks": 18.16,
+            "expert_hit_pct": 95.0,
+            "wall_s": 262.08,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn6_256K_Recall",
+            "prompt_tokens": 254994,
+            "cached_tokens": 254938,
+            "new_tokens": 56,
+            "prefill_ms": 971.8,
+            "incremental_prefill_toks": 57.6,
+            "gen_tokens": 128,
+            "decode_toks": 19.55,
+            "expert_hit_pct": 95.7,
+            "wall_s": 7.8,
+            "needle_hits": {
+              "ALPHA-31415": true,
+              "BETA-88219": true,
+              "GAMMA-50947": true
+            }
+          }
+        ]
+      },
+      "with_kvmem_256k": {
+        "expert_slots_init": "3072/3072 (100% resident across all turns)",
+        "budget_tokens": 32768,
+        "gen_reserve_tokens": 4096,
+        "host_mib": 8192,
+        "peak_vram_gib": 14.72,
+        "peak_vram_mib": 15074,
+        "wall_s": 407.47,
+        "turns": [
+          {
+            "turn": "Turn1_32K",
+            "prompt_tokens": 31835,
+            "cached_tokens": 0,
+            "new_tokens": 31835,
+            "prefill_ms": 33521.2,
+            "incremental_prefill_toks": 949.7,
+            "gen_tokens": 128,
+            "decode_toks": 49.5,
+            "expert_hit_pct": 100.0,
+            "wall_s": 36.1,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn2_64K",
+            "prompt_tokens": 63766,
+            "cached_tokens": 31962,
+            "new_tokens": 31804,
+            "prefill_ms": 45037.1,
+            "incremental_prefill_toks": 706.2,
+            "gen_tokens": 128,
+            "decode_toks": 46.27,
+            "expert_hit_pct": 100.0,
+            "wall_s": 47.79,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn3_128K",
+            "prompt_tokens": 127450,
+            "cached_tokens": 63893,
+            "new_tokens": 63557,
+            "prefill_ms": 90989.4,
+            "incremental_prefill_toks": 698.5,
+            "gen_tokens": 128,
+            "decode_toks": 43.34,
+            "expert_hit_pct": 100.0,
+            "wall_s": 93.94,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn4_192K",
+            "prompt_tokens": 191123,
+            "cached_tokens": 127577,
+            "new_tokens": 63546,
+            "prefill_ms": 90811.7,
+            "incremental_prefill_toks": 699.8,
+            "gen_tokens": 128,
+            "decode_toks": 44.89,
+            "expert_hit_pct": 100.0,
+            "wall_s": 93.68,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn5_256K",
+            "prompt_tokens": 254811,
+            "cached_tokens": 191250,
+            "new_tokens": 63561,
+            "prefill_ms": 93862.5,
+            "incremental_prefill_toks": 677.2,
+            "gen_tokens": 128,
+            "decode_toks": 48.94,
+            "expert_hit_pct": 100.0,
+            "wall_s": 96.52,
+            "needle_hits": {}
+          },
+          {
+            "turn": "Turn6_256K_Recall",
+            "prompt_tokens": 254994,
+            "cached_tokens": 254938,
+            "new_tokens": 56,
+            "prefill_ms": 1357.2,
+            "incremental_prefill_toks": 41.3,
+            "gen_tokens": 512,
+            "decode_toks": 47.26,
+            "expert_hit_pct": 100.0,
+            "wall_s": 12.24,
+            "needle_hits": {
+              "ALPHA-31415": true,
+              "BETA-88219": true,
+              "GAMMA-50947": true
+            }
+          }
+        ]
+      }
+    }
+  }
+}

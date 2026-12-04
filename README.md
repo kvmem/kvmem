@@ -91,20 +91,41 @@ Use `.gguf` models for **PolyStrata / llama.cpp**, `.ninfer` for **NInfer**, and
 
 ## Benchmarks & Demos
 
-### 256K Long-Context Throughput & Recall on 12–16 GB GPUs (`v0.19.poly2`)
+### 256K on 16 GB VRAM: Without KVMem vs. With KVMem (Same GPU, Same Model)
 
-*Model: Inkling 2 Mini `IQ3_S` (12.76 GiB GGUF), Context 256K / Budget 32K / Gen Reserve 4K, solo decode without speculative drafting.*
+Why KVMem matters at **256K context** on a 16 GB GPU (single-stream, greedy, without speculative drafting):
 
-| Context Checkpoint | RTX 3080 Ti Laptop 16 GB (`FP8` KV, 106–116 W)<br>Prefill / Decode | RX 7800M 12 GB (`Q8_0` KV, HIP, ~85–123 W)<br>Prefill / Decode | Observed Behavior |
-| --- | ---: | ---: | --- |
-| **32K** (32,527 tok) | **886.0 / 43.3** tok/s | 89.8 / 32.2 tok/s | 3080 Ti 100% resident; 7800M cold warmup |
-| **64K** (64,427 tok) | **644.1 / 42.7** tok/s | 250.2 / 42.3 tok/s | KVMem paging active, prefix reuse hit |
-| **128K** (128,850 tok) | **636.5 / 42.4** tok/s | 248.1 / 44.2 tok/s | 4x budget without throughput drop |
-| **192K** (192,853 tok) | **636.3 / 42.4** tok/s | 208.2 / 43.7 tok/s | Sustained 42–44 tok/s on both GPUs |
-| **256K** (256,381 tok) | **638.4 / 43.0** tok/s | 205.8 / 43.7 tok/s | Full 256K steady, zero slowdown |
-| **256K Pure Recall** (256,620 tok) | TTFT **1.43 s** / **41.3** tok/s | TTFT **3.14 s** / **38.4** tok/s | **3/3 (100%)** exact needle recall on both |
+| Architecture & GPU | Without KVMem (`262,144` ctx) | With KVMem (`B=32K, R=4K`, `262,144` ctx) | Verified Gain |
+| --- | --- | --- | --- |
+| **Dense 27B (`NInfer v0.19.1`)**<br>RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S` (`int8` KV) | **OOM at startup (fails to launch)**<br>Weights leave `3.86 GiB` (`4,148 MiB`), while native 256K requires `8.51 GiB` (explicit cap) or `9.80 GiB` (auto + headroom) | **Sustains full 256K inside 16 GB**<br>**573.6 tok/s** prefill · **28.7 tok/s** solo decode (flat 32K->254K) · **12.73 GiB** peak VRAM · **3/3 (100%)** recall (TTFT **2.90 s**) | Native 256K cannot start; KVMem leaves **>3.2 GiB VRAM headroom** |
+| **MoE 26.4B (`PolyStrata v0.19.poly2`)**<br>RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S` (`fp8` KV) | **Expert eviction & 2.7× slowdown**<br>Resident experts drop (`3,072 -> 2,737` dynamic, or `2,269 -> 2,154` whole-KV); 256K drops to **249.4 tok/s** prefill · **18.16 tok/s** decode (`262.1 s` turn wall) | **100% experts resident (`3,072/3,072`)**<br>**677.2 tok/s** inc. prefill · **48.94 tok/s** solo decode (`96.5 s` turn wall) · **14.72 GiB** peak VRAM · **3/3 (100%)** recall (TTFT **1.36 s**) | **2.70× faster decode** & **2.72× faster prefill** at 256K, zero expert eviction |
 
-*These measurements reflect specific hardware, quantization, and launch settings and do not imply identical performance on other cards or configurations. See the [Performance report](docs/recommended-config-performance.md), [Validation records](docs/multi-backend-validation.md), and [Benchmark data](docs/benchmarks/).*
+<details>
+<summary>256K Scaling Breakdown: 32K -> 256K Checkpoints & 3/3 Needle Recall</summary>
+
+| Checkpoint | NInfer RTX 5060 Ti 16 GB (KVMem ON)<br>Prefill / Decode / VRAM | PolyStrata RTX 3080 Ti 16 GB (**Without** KVMem)<br>Inc. Prefill / Decode / Experts | PolyStrata RTX 3080 Ti 16 GB (**With** KVMem)<br>Inc. Prefill / Decode / Experts |
+| --- | ---: | ---: | ---: |
+| **32K** | 708.6 / 28.8 tok/s | 1133.5 / 48.27 tok/s (`100.0%`) | 949.7 / **49.50 tok/s** (`100.0%`) |
+| **64K** | 566.2 / 28.7 tok/s | 840.7 / 39.97 tok/s (`100.0%`) | 706.2 / **46.27 tok/s** (`100.0%`) |
+| **128K** | 577.4 / 28.7 tok/s | 399.0 / 26.20 tok/s (`97.6%`) | 698.5 / **43.34 tok/s** (`100.0%`) |
+| **192K** | 574.6 / 28.7 tok/s | 310.3 / 21.62 tok/s (`97.4%`) | 699.8 / **44.89 tok/s** (`100.0%`) |
+| **256K** | **573.6 / 28.7 tok/s** (`12.73 GiB`) | 249.4 / 18.16 tok/s (`95.0%`) | **677.2 / 48.94 tok/s** (`100.0%`, `14.72 GiB`) |
+| **256K Recall** | TTFT **2.90 s** / **28.8** tok/s · **3/3 (100%)** | Wall `7.80 s` / 19.55 tok/s · `3/3` | Prompt **1.36 s** / **47.26** tok/s · **3/3 (100%)** |
+
+</details>
+
+*Full commands, OOM logs, and per-turn raw data: [256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) ([JSON](docs/benchmarks/kvmem-on-vs-off-256k-20261204.json)).*
+
+### 256K Across All Four Backends on 12–16 GB GPUs (With KVMem)
+
+| Backend | Qualified GPU & Model | 256K Prefill / Decode | Peak VRAM | Report |
+| --- | --- | ---: | ---: | --- |
+| **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7 (`FP8` KV) | **764.9 / 103.9** tok/s (final **109.2**) | **14.31 GiB** | [Task 2 JSON](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [Comparison](docs/radiance/PERFORMANCE-COMPARISON.md) |
+| **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2 (`INT8` KV)<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S`, solo (`INT8` KV) | — / **62.1** tok/s (final **67.5–84.3**)<br>**573.6 / 28.7** tok/s (**3/3** recall) | **14.83 GiB**<br>**12.73 GiB** | [DFlash2 report](docs/dflash2-kvmem-integration.md)<br>[256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`, solo (`FP8` KV)<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`, solo (`Q8_0` KV) | **677.2 / 48.9** tok/s (**3/3** recall)<br>**205.8 / 43.7** tok/s (**3/3** recall) | **14.72 GiB**<br>< 12 GB | [256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3 (`Q5_0` KV) | **253.4 / 33.3** tok/s (final **38.2**) | **15.23 GiB** | [Performance report](docs/recommended-config-performance.md) |
+
+*These measurements reflect each report's specific hardware, quantization, and launch settings and do not imply identical performance on other cards or configurations.*
 
 ### `xhigh` Deep Reasoning on a 16 GB GPU (Pelican Cycling Demo)
 
@@ -153,7 +174,7 @@ Engines use pinned submodules and ordered local patches (`backends/versions.json
 | Backends & Settings | [Runtime guide](docs/multi-backend.md) · [Backend differences](docs/multi-backend-differences.md) · [PolyStrata integration](docs/polystrata-integration.md) · [Qwen3.5 Dense family](docs/qwen35-dense-family.md) · [Bonsai integration](docs/bonsai-integration.md) · [ROCm guide](docs/rocm.md) |
 | Radiance on AMD | [Windows & Linux integration guide](docs/radiance-integration.md) · [Benchmark comparisons](docs/radiance/PERFORMANCE-COMPARISON.md) · [Execution overhead notes](docs/radiance-execution-overhead-20261107.md) |
 | KV Retrieval & Memory | [Architecture](docs/architecture.md) · [Graph recall](docs/graph-recall.md) · [RAM / SSD tiering](docs/active-kv-tiering.md) · [Memory backend contract](docs/memory-backend-contract.md) |
-| Builds & Validation | [Development workflow](docs/multi-backend-repository.md) · [Backend versions & licenses](backends/versions.json) · [Docker image](docs/docker-image.md) · [Validation records](docs/multi-backend-validation.md) · [Performance report](docs/recommended-config-performance.md) · [Benchmark data](docs/benchmarks/) |
+| Builds & Validation | [Development workflow](docs/multi-backend-repository.md) · [Backend versions & licenses](backends/versions.json) · [Docker image](docs/docker-image.md) · [256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [Validation records](docs/multi-backend-validation.md) · [Performance report](docs/recommended-config-performance.md) · [Benchmark data](docs/benchmarks/) |
 
 Reports retain their original versions, hardware, and settings. Browse [docs/](docs/) for all topics.
 
