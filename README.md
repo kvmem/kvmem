@@ -6,6 +6,8 @@
 
 ## News
 
+- **2026-12-04 · PolyStrata · NVIDIA RTX 20 / 30 / 40 / 50, Tesla V100 & AMD Radeon RX 7000 / 9000 · Windows**\
+  Standalone Windows packages for PolyStrata now cover both NVIDIA CUDA and AMD Radeon HIP GPUs (including Strix Halo), adding **Inkling 2 Mini** (with optional dSpark graph-replay acceleration) and **Gemma 4 26B-A4B** alongside Qwen3.6 MoE, `Q8_0` KV cache, WDDM VRAM budget guardrails, live prefill progress, and multimodal vision input. [v0.19.poly2 downloads and notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
 - **2026-11-14 · AMD Radeon RX 9060 XT / 9070 / 9070 XT · Windows**\
   The Radiance pre-release includes a 256K context preset for 16 GB GPUs, with DFlash2 and text and image input. A same-day package update added monitoring for GPU utilization, VRAM, temperature, and power. Choose `gfx1200` for the **RX 9060 XT** or `gfx1201` for the **RX 9070 / 9070 XT**. [v0.19.rad1 downloads and notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
 - **2026-10-31 · NVIDIA GeForce RTX 20 / 30 / 40 / 50 and Tesla V100 · Windows**\
