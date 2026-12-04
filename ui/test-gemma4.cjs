@@ -19,6 +19,8 @@ module.exports=async({browser,base,info})=>{
   await page.locator('[data-param=Backend]').waitFor();
   await page.locator('[data-preset=polystrata-default]').click();
   const f=name=>page.locator(`[data-param=${name}]`);
+  assert.equal(await f('Budget').inputValue(),'16384');
+  assert.equal(await f('Reserve').inputValue(),'2048');
   assert.equal(await f('KvType').inputValue(),'q8_0');
   assert.equal(await f('ThinkingMode').inputValue(),'on');
   assert.equal(await f('SpeculativeMode').inputValue(),'none');
