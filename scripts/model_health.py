@@ -519,7 +519,7 @@ class Inspection:
                 pm = part['metadata']
                 if (pm.get('split.no') != index or pm.get('split.count') != count
                         or pm.get('split.tensors.count') != meta.get('split.tensors.count')
-                        or pm.get('general.architecture') != meta.get('general.architecture')):
+                        or ('general.architecture' in pm and pm.get('general.architecture') != meta.get('general.architecture'))):
                     raise Invalid('Inconsistent GGUF shard metadata')
                 if names & part['names']:
                     raise Invalid('Duplicate tensors across GGUF shards')

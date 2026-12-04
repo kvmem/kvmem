@@ -119,6 +119,30 @@ class ChatDefaultsTests(unittest.TestCase):
         self.assertEqual(res_bin['capabilities']['efforts'],[])
         self.assertNotIn('reasoning_effort',res_bin['effective'])
 
+    def test_llamacpp_low_memory_and_moe_native_args(self):
+        from launcher.config import normalize
+        base = {'Backend': 'llamacpp', 'Model': 'qwen4.gguf', 'Gpu': 'GPU-11111111-1111-1111-1111-111111111111',
+                'Context': 32768, 'Budget': 16384, 'Reserve': 2048, 'Prefill': 512, 'HostMiB': 4096}
+        good = normalize({'schema_version': 1, 'parameters': {
+            **base, 'WorkerArgs': [
+                '--load-mode', 'dio', '--lazy-mode', 'auto', '--no-host', '--n-cpu-moe', '21',
+                '--cpu-moe', '--override-tensor', 'blk\\.0\\.ffn_.*_exps=CPU',
+                '--moe-cache-mib', '512', '--moe-cache-cpu-share', '0.5',
+            ]}}, ['llamacpp'])
+        self.assertEqual(good['parameters']['WorkerArgs'][0:7],
+                         ['--load-mode', 'dio', '--lazy-mode', 'auto', '--no-host', '--n-cpu-moe', '21'])
+        for bad_args in (
+            ['--load-mode', 'invalid'],
+            ['--lazy-mode', 'always'],
+            ['--n-cpu-moe', '-1'],
+            ['--override-tensor', 'missing_equals'],
+            ['--override-tensor', '=CPU'],
+            ['--moe-cache-cpu-share', '1.5'],
+            ['--moe-cache-cpu-share', 'nan'],
+        ):
+            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
+                normalize({'schema_version': 1, 'parameters': {**base, 'WorkerArgs': bad_args}}, ['llamacpp'])
+
 
 if __name__ == '__main__':
     unittest.main()

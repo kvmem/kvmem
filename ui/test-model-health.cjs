@@ -201,6 +201,14 @@ async function until(fn){for(let i=0;i<100;i++){try{if(await fn())return;}catch{
    await llamaModel.fill(ggufModels.gemma4);
    await until(async()=>await card.getAttribute('data-state')==='ready'&&await llamaSpec.inputValue()==='none'&&await llamaEffort.getAttribute('data-effort-unsupported')==='true');
    assert.equal(await llamaEffort.isDisabled(),true);
+   await page.locator('[data-preset="llamacpp-qwen4-16gb-fast"]').click();
+   assert.equal(await page.locator('[data-param=Context]').inputValue(),'262144');
+   assert.equal(await page.locator('[data-param=HostMiB]').inputValue(),'4096');
+   assert.equal(await page.locator('[data-param=RetainedSessions]').inputValue(),'1');
+   assert.deepEqual(JSON.parse(await page.locator('[data-native]').inputValue()),['--load-mode','dio','--n-cpu-moe','20','--moe-cache-mib','2048']);
+   await llamaModel.fill(ggufModels.qwen4exp);
+   await until(async()=>await card.getAttribute('data-state')==='ready'&&await llamaSpec.inputValue()==='none');
+   assert.deepEqual(await effortOpts(),['','low','high','xhigh']);
  }
  // A backend switch clears the previous report and checks the new backend's file format.
  for(const backend of info.backends){

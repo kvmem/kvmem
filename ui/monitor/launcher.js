@@ -117,11 +117,15 @@
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],
-      parameters:{...commonPreset,Backend:'llamacpp',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2},
+      parameters:{...commonPreset,Backend:'llamacpp',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,WorkerArgs:[]},
       note:['Qwen4 / Qwen3.8 / Qwen3.6 / Gemma 4 通用 · 256K 上下文 · 16K 驻留 · 2K 预留 · 12 GiB 历史缓存 · 选模型后自动适配内置 MTP 与思考强度',
         'Shared for Qwen4 / Qwen3.8 / Qwen3.6 / Gemma 4 · 256K context · 16K resident · 2K reserve · 12 GiB host cache · auto-adapts built-in MTP and reasoning effort on model selection']},
+    {id:'llamacpp-qwen4-16gb-fast',title:['llama.cpp · Qwen4 35B · 16GB 极速版','llama.cpp · Qwen4 35B · 16GB Fast (MoE Cache)'],
+      parameters:{...commonPreset,Backend:'llamacpp',Context:262144,Budget:16384,Reserve:2048,HostMiB:4096,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:1,WorkerArgs:['--load-mode','dio','--n-cpu-moe','20','--moe-cache-mib','2048']},
+      note:['16GB 显存 + 32GB 内存 · 256K 上下文 · 16K 驻留 · 2K 预留 · 4 GiB 历史缓存 · Direct I/O + 20 层 CPU MoE + 2 GiB GPU 热专家缓存（约 9.7 GiB 内存，PLE 自动留在 SSD，不强开 MTP）',
+        '16GB GPU + 32GB RAM · 256K context · 16K resident · 2K reserve · 4 GiB host cache · Direct I/O + 20 CPU MoE layers + 2 GiB GPU MoE cache (~9.7 GiB RAM, PLE lazy on SSD, keeps MTP off)']},
     {id:'llamacpp-high-vram',title:['llama.cpp · 大显存高驻留 (32K)','llama.cpp · High VRAM (32K)'],
-      parameters:{...commonPreset,Backend:'llamacpp',Budget:32768,Reserve:4096,HostMiB:16384,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2},
+      parameters:{...commonPreset,Backend:'llamacpp',Budget:32768,Reserve:4096,HostMiB:16384,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,WorkerArgs:[]},
       note:['24 GB+ 显存或小量化模型 · 256K 上下文 · 32K 驻留 · 4K 预留 · 16 GiB 历史缓存 · 选模型后自动适配内置 MTP 与思考强度',
         '24 GB+ VRAM or compact quants · 256K context · 32K resident · 4K reserve · 16 GiB host cache · auto-adapts built-in MTP and reasoning effort on model selection']},
     {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
@@ -404,9 +408,14 @@
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     const hasDraftModel=Boolean(draftModel?.value?.trim());
+    let cpuMoeOffload=false;
+    try{
+      const rawArgs=JSON.parse(root.querySelector('[data-native]')?.value||'[]');
+      cpuMoeOffload=Array.isArray(rawArgs)&&rawArgs.some(a=>a==='--cpu-moe'||a==='--n-cpu-moe'||a==='--moe-cache-mib');
+    }catch{}
     let changed=false;
     if(!hasDraftModel){
-      if(result.features?.mtp==='present'&&spec.value==='none'){
+      if(result.features?.mtp==='present'&&spec.value==='none'&&!cpuMoeOffload){
         spec.value='mtp';
         if(draftTokens)draftTokens.value='3';
         if(draftPolicy)draftPolicy.value='fixed';

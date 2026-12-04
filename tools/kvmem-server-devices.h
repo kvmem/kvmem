@@ -2,11 +2,15 @@
 
 #include "kvmem-server-options.h"
 #include "ggml-backend.h"
+#include <list>
+#include <map>
 
 // Own the lists borrowed by llama_model_params until model/context teardown.
 struct kvmem_server_devices {
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float> split;
+    std::list<std::string> override_patterns;
+    std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 
     void apply(const kvmem_server_options & options, llama_model_params & params) {
         if (options.split_mode_set && options.split_mode == LLAMA_SPLIT_MODE_ROW)
@@ -88,5 +92,49 @@ struct kvmem_server_devices {
             throw std::invalid_argument("select multi-GPU explicitly with --device CUDA0,CUDA1 --split-mode layer|tensor --gpu-layers all");
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && count < 2)
             throw std::invalid_argument("--split-mode tensor requires at least two explicit CUDA devices");
+        override_patterns.clear();
+        tensor_buft_overrides.clear();
+        if (!options.tensor_overrides.empty()) {
+            std::map<std::string, ggml_backend_buffer_type_t> buft_list;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                auto * dev = ggml_backend_dev_get(i);
+                auto * buft = ggml_backend_dev_buffer_type(dev);
+                if (buft) {
+                    buft_list[ggml_backend_buft_name(buft)] = buft;
+                }
+            }
+            if (auto * cpu_buft = ggml_backend_cpu_buffer_type()) {
+                buft_list.try_emplace(ggml_backend_buft_name(cpu_buft), cpu_buft);
+            }
+            for (const auto & item : options.tensor_overrides) {
+                const auto it = buft_list.find(item.second);
+                if (it == buft_list.end()) {
+                    std::string avail;
+                    for (const auto & kv : buft_list) {
+                        if (!avail.empty()) avail += ", ";
+                        avail += kv.first;
+                    }
+                    throw std::invalid_argument("unknown --override-tensor buffer type: " + item.second +
+                                                (avail.empty() ? "" : " (available: " + avail + ")"));
+                }
+                override_patterns.push_back(item.first);
+                tensor_buft_overrides.push_back({override_patterns.back().c_str(), it->second});
+            }
+        }
+        if (options.n_cpu_moe > 0) {
+            auto * cpu_buft = ggml_backend_cpu_buffer_type();
+            for (int i = 0; i < options.n_cpu_moe; ++i) {
+                override_patterns.push_back("blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_(ch|)exps");
+                tensor_buft_overrides.push_back({override_patterns.back().c_str(), cpu_buft});
+            }
+        }
+        if (options.cpu_moe) {
+            override_patterns.emplace_back("\\.ffn_(up|down|gate|gate_up)_(ch|)exps");
+            tensor_buft_overrides.push_back({override_patterns.back().c_str(), ggml_backend_cpu_buffer_type()});
+        }
+        if (!tensor_buft_overrides.empty()) {
+            tensor_buft_overrides.push_back({nullptr, nullptr});
+            params.tensor_buft_overrides = tensor_buft_overrides.data();
+        }
     }
 };

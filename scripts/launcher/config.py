@@ -128,11 +128,14 @@ BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
-NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPTIONS['llamacpp']},
+NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers',
+                       '--load-mode', '--lazy-mode', '--n-cpu-moe', '--override-tensor',
+                       '--moe-cache-mib', '--moe-cache-cpu-share', MCP_OPTIONS['llamacpp']},
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
                         '--attn-requant', '--expert-swaps', MCP_OPTIONS['polystrata']}}
-NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
+NATIVE_SWITCHES = {'llamacpp': {'--cpu-moe', '--no-host'},
+                   'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
 
 
 def without_secrets(data):
@@ -347,6 +350,35 @@ def normalize(data, backends, *, path_root=None):
         if flag == '--attn-requant':
             if args[index] not in ('q5_0', 'q4_0', 'iq4_nl'):
                 raise ValueError('Attention requantization must use q5_0, q4_0 or iq4_nl')
+            index += 1
+            continue
+        if flag == '--load-mode':
+            if args[index] not in ('auto', 'none', 'mmap', 'mlock', 'mmap+mlock', 'dio'):
+                raise ValueError('Load mode must be auto, none, mmap, mlock, mmap+mlock or dio')
+            index += 1
+            continue
+        if flag == '--lazy-mode':
+            if args[index] not in ('auto', 'on', 'off'):
+                raise ValueError('Lazy mode must be auto, on or off')
+            index += 1
+            continue
+        if flag == '--override-tensor':
+            raw = args[index]
+            if not raw.strip() or any(c in raw for c in '\x00\r\n'):
+                raise ValueError('--override-tensor requires <pattern>=<buffer type>')
+            for part in raw.split(','):
+                pat, sep, buft = part.partition('=')
+                if not sep or not pat.strip() or not buft.strip():
+                    raise ValueError('--override-tensor requires <pattern>=<buffer type>')
+            index += 1
+            continue
+        if flag == '--moe-cache-cpu-share':
+            try:
+                share = float(args[index])
+            except ValueError:
+                raise ValueError('--moe-cache-cpu-share must be a number between 0 and 1') from None
+            if not (0.0 <= share <= 1.0):
+                raise ValueError('--moe-cache-cpu-share must be a number between 0 and 1')
             index += 1
             continue
         if not re.fullmatch(r'\d{1,6}', args[index]):

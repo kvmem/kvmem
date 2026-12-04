@@ -117,6 +117,13 @@ static void print_usage(const char * argv0) {
             "  -lm, --load-mode MODE      auto | none | mmap | mlock | mmap+mlock | dio\n"
             "  --mmap / --no-mmap         legacy aliases for load-mode mmap / none\n"
             "  --mlock                   legacy alias for load-mode mlock\n"
+            "  -lzm, --lazy-mode MODE    auto | on | off (on-demand PLE/embedding mmap, default auto)\n"
+            "  --no-host                 bypass pinned GPU host buffer so CPU weights use pageable CPU_REPACK\n"
+            "  -ot, --override-tensor P  <pattern>=<buffer type>[,...] tensor placement override\n"
+            "  -cmoe, --cpu-moe          keep all MoE routed expert weights on CPU\n"
+            "  -ncmoe, --n-cpu-moe N     keep the first N layers' MoE routed expert weights on CPU\n"
+            "  --moe-cache-mib N         GPU LRU cache in MiB for CPU-resident MoE experts (0 = off)\n"
+            "  --moe-cache-cpu-share F   fraction [0,1] of MoE cache misses computed on CPU\n"
             "  --timeout, -to N          HTTP read/write timeout seconds (default 1800)\n"
             "  --threads-http N          HTTP worker threads; <=0 = automatic\n"
             "  --device, -dev NAMES      offload devices, e.g. CUDA0,CUDA1; none = CPU\n"
@@ -1387,6 +1394,8 @@ int main(int argc, char ** argv) {
     mparams.n_gpu_layers = ngl;
     mparams.load_mtp = st.spec_algorithm == kvmem::SpeculativeAlgorithm::Mtp;
     mparams.load_mode = options.load_mode;
+    mparams.lazy_mode = options.lazy_mode;
+    mparams.no_host = options.no_host;
     try {
         device_config.apply(options, mparams);
     } catch (const std::exception & e) {
@@ -1505,6 +1514,8 @@ int main(int argc, char ** argv) {
     if (options.threads_batch > 0) cparams.n_threads_batch = options.threads_batch;
     else if (options.threads > 0) cparams.n_threads_batch = options.threads;
     if (options.flash_attn_set) cparams.flash_attn_type = options.flash_attn;
+    cparams.moe_cache_size = options.moe_cache_size;
+    cparams.moe_cache_cpu_share = options.moe_cache_cpu_share;
     cparams.n_seq_max = 1;
     cparams.type_k = st.cache_type_k;
     cparams.type_v = st.cache_type_v;

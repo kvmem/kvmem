@@ -17,7 +17,7 @@ import model_health as health
 def gguf(path, *, meta=None, tensor='weight', kind=0, offset=0, payload=b'\0'*4, columns=1):
     def string(s):
         raw = s.encode('utf-8'); return struct.pack('<Q', len(raw)) + raw
-    metadata = {'general.architecture':'qwen35', **(meta or {})}
+    metadata = {k: v for k, v in {'general.architecture':'qwen35', **(meta or {})}.items() if v is not None}
     raw = struct.pack('<4sIQQ', b'GGUF', 3, 1, len(metadata))
     for key, value in metadata.items():
         raw += string(key)
@@ -368,7 +368,7 @@ class HealthTests(unittest.TestCase):
         meta={'split.count':2,'split.no':0,'split.tensors.count':2}
         gguf(path,meta=meta,tensor='first')
         self.assertFalse(self.inspect(path)['can_start'])
-        gguf(second,meta={**meta,'split.no':1},tensor='second')
+        gguf(second,meta={**meta,'split.no':1,'general.architecture':None},tensor='second'); self.assertTrue(self.inspect(path)['can_start']); gguf(second,meta={**meta,'split.no':1,'general.architecture':'other'},tensor='second'); self.assertFalse(self.inspect(path)['can_start']); gguf(second,meta={**meta,'split.no':1},tensor='second')
         self.assertEqual(self.inspect(path)['model']['files'],2)
         self.assertFalse(self.inspect(second)['can_start'])
         gguf(second,meta={**meta,'split.no':1},tensor='first')

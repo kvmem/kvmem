@@ -10,9 +10,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 inline const char * kvmem_server_arg_alias(const char * arg) {
@@ -84,6 +86,13 @@ struct kvmem_server_options : kvmem::CliOptions {
     llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool flash_attn_set = false;
     llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO;
+    llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO;
+    bool no_host = false;
+    bool cpu_moe = false;
+    int n_cpu_moe = 0;
+    std::vector<std::pair<std::string, std::string>> tensor_overrides;
+    size_t moe_cache_size = 0;
+    float moe_cache_cpu_share = 0.0f;
     std::string alias;
     std::vector<std::string> api_keys;
     int timeout = 1800; // Preserve KVMem's long-request default.
@@ -115,6 +124,29 @@ struct kvmem_server_options : kvmem::CliOptions {
         for (float part : tensor_split) total += part;
         if (total > std::numeric_limits<float>::max())
             throw std::invalid_argument("--tensor-split sum exceeds float range");
+    }
+
+    void parse_tensor_overrides(const std::string & value) {
+        if (value.empty()) throw std::invalid_argument("--override-tensor requires <pattern>=<buffer type>");
+        size_t start = 0;
+        while (start <= value.size()) {
+            const size_t end = value.find(',', start);
+            const std::string entry = value.substr(start, end == std::string::npos ? end : end - start);
+            const size_t eq = entry.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= entry.size()) {
+                throw std::invalid_argument("--override-tensor requires <pattern>=<buffer type>");
+            }
+            const std::string pattern = entry.substr(0, eq);
+            const std::string buft = entry.substr(eq + 1);
+            try {
+                (void) std::regex(pattern);
+            } catch (const std::regex_error & e) {
+                throw std::invalid_argument("invalid --override-tensor regex '" + pattern + "': " + e.what());
+            }
+            tensor_overrides.emplace_back(pattern, buft);
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
     }
 
     void add_key(const std::string & key) {
@@ -240,6 +272,25 @@ struct kvmem_server_options : kvmem::CliOptions {
             else if (value == "mmap+mlock") load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
             else if (value == "dio") load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
             else throw std::invalid_argument("--load-mode requires auto, none, mmap, mlock, mmap+mlock or dio");
+        } else if (arg == "-lzm" || arg == "--lazy-mode") {
+            const std::string value = need(arg.c_str());
+            if (value == "auto") lazy_mode = LLAMA_LAZY_MODE_AUTO;
+            else if (value == "on") lazy_mode = LLAMA_LAZY_MODE_ON;
+            else if (value == "off") lazy_mode = LLAMA_LAZY_MODE_OFF;
+            else throw std::invalid_argument("--lazy-mode requires auto, on or off");
+        } else if (arg == "--no-host") {
+            no_host = true;
+        } else if (arg == "-cmoe" || arg == "--cpu-moe") {
+            cpu_moe = true;
+        } else if (arg == "-ncmoe" || arg == "--n-cpu-moe") {
+            n_cpu_moe = kvmem_cli_int(arg.c_str(), need(arg.c_str()), 0);
+        } else if (arg == "-ot" || arg == "--override-tensor") {
+            parse_tensor_overrides(need(arg.c_str()));
+        } else if (arg == "--moe-cache-mib") {
+            const int mib = kvmem_cli_int(arg.c_str(), need(arg.c_str()), 0);
+            moe_cache_size = static_cast<size_t>(mib) * 1024ull * 1024ull;
+        } else if (arg == "--moe-cache-cpu-share") {
+            moe_cache_cpu_share = static_cast<float>(kvmem_cli_real(arg.c_str(), need(arg.c_str()), 0.0, 1.0));
         } else {
             return false;
         }
