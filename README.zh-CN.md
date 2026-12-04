@@ -1,98 +1,166 @@
+<div align="center">
+
 [English](README.md) | **简体中文**
 
 # KVMem
 
-**在有限显存上运行长上下文对话和本地 AI Agent。**
+**在 8–16 GB 消费级显存上，虚拟化百万级长上下文与持续深度推理。**
+
+[![Release](https://img.shields.io/github/v/release/kvmem/kvmem?label=Release&color=2563eb)](https://github.com/kvmem/kvmem/releases/latest)
+[![License](https://img.shields.io/badge/License-Apache--2.0-16a34a)](LICENSE)
+[![Paper](https://img.shields.io/badge/arXiv-2609.04852-b31b1b)](https://arxiv.org/abs/2609.04852)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-475569)
+![GPU](https://img.shields.io/badge/GPU-NVIDIA%20CUDA%20%7C%20AMD%20ROCm%2FHIP-0f766e)
+
+[最新版本 (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [快速开始](#quick-start) · [后端与下载](#backends) · [实测性能](#performance) · [文档索引](#documentation) · [论文引用](#paper)
+
+</div>
+
+---
+
+## 工作原理与核心能力
+
+KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活跃 GPU 工作集锁定在固定显存预算内，以统一控制台和 OpenAI API 串联 **PolyStrata、NInfer、Radiance、llama.cpp** 四大引擎。
+
+<div align="center">
+
+![KVMem 架构图：有界显存工作集承载超长历史](docs/assets/kvmem-flow.svg)
+
+</div>
+
+- **有界显存，完整历史：** 仅按需召回相关 KV 块进入 GPU，避免 Windows WDDM 静默溢入共享内存导致骤降。
+- **支持 `xhigh` 持续推理：** 生成空间循环回收，**Gen Reserve 是可复用工作区而非输出上限**。
+- **一键启动与实时监控：** 内置 Windows 独立环境（`START-HERE-CN.bat`），实时监控显存、Prefill ETA、召回与投机率。
+- **Agent 友好 API：** 提供 `/v1/chat/completions` 与 `/v1/responses`，支持前缀复用，直连 **OpenCode**、**Cline** 等工具。
+
+---
 
 ## News · 最新发布
 
-- **2026-12-04 · PolyStrata · NVIDIA RTX 20 / 30 / 40 / 50、Tesla V100 与 AMD Radeon RX 7000 / 9000 · Windows**\
-  PolyStrata Windows 独立预编译包首次同时覆盖 NVIDIA CUDA 与 AMD Radeon HIP 显卡（含 Strix Halo），在 Qwen3.6 MoE 基础上新增 **Inkling 2 Mini**（支持可选 dSpark Graph Replay 加速）与 **Gemma 4 26B-A4B**，并带来 `Q8_0` KV 缓存、Windows 显存预算保护、Prefill 实时进度监控及 NVIDIA / AMD 图文视觉输入。[v0.19.poly2 下载与说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
-- **2026-11-14 · AMD Radeon RX 9060 XT / 9070 / 9070 XT · Windows**\
-  Radiance 预发布版为 16 GB 显卡提供 256K 上下文预设，支持 DFlash2 和图文输入。同日更新了 GPU 利用率、显存、温度和功耗监控。**RX 9060 XT** 选 `gfx1200`，**RX 9070 / 9070 XT** 选 `gfx1201`。[v0.19.rad1 下载与说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
-- **2026-10-31 · NVIDIA GeForce RTX 20 / 30 / 40 / 50、Tesla V100 · Windows**\
-  双后端稳定版，NInfer 与 PolyStrata 共用控制台和聊天界面，新增显存预算自动测算，NInfer 支持 DFlash2 多卡按层拆分。按显卡选择对应安装包，V100 上的 PolyStrata 为实验支持。[v0.19.1 下载与说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
+<!-- 维护约定：中英文 News 同步更新。发布日期使用北京时间，并链接到对应发布页。下载直链、包大小和校验值放在 Releases。 -->
 
-[所有 Release](https://github.com/kvmem/kvmem/releases) · [快速开始](#quick-start)
+- **2026-12-04 · PolyStrata · NVIDIA & AMD Windows：** 同时覆盖 CUDA 与 Radeon HIP（含 Strix Halo），新增 **Inkling 2 Mini**（可选 dSpark）、**Gemma 4 26B-A4B**、`Q8_0` KV、显存防溢出、Prefill ETA 与视觉输入。[v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
+- **2026-11-14 · Radiance · AMD RX 9060 / 9070 XT Windows：** 新增 16 GB 256K 预设、DFlash2、图文输入与 GPU 实时遥测（`gfx1200` / `gfx1201`）。[v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
+- **2026-10-31 · NInfer & PolyStrata · NVIDIA Windows：** 统一双后端控制台、显存自动预算与 NInfer 多卡 DFlash2 拆分（V100 PolyStrata 为实验支持）。[v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
 
-## 支持哪些模型？按后端选择
+[查看全部 Release](https://github.com/kvmem/kvmem/releases)
 
-以下是**启用 KVMem 历史管理时**支持的主要模型范围。选择模型时，请同时确认后端和文件格式。
+---
 
-| 后端 | 模型 | 模型格式 |
-|---|---|---|
-| **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5 Dense**（0.8B / 2B / 4B / 9B / 27B）、**Qwen3.6 / Qwen3.8 27B**，以及兼容的微调模型，包括 **Ternary Bonsai 2 27B** | `.ninfer`，需使用兼容的模型文件或先转换权重 |
-| **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5 Dense**、**Qwen3.6 / Qwen3.8 27B**、**Ternary Bonsai 2 27B**，以及其他兼容的全注意力 GGUF 模型 | `.gguf` |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen3.6-35B-A3B**、**Ornith 1.5**、**Tiel Coder / Cyber-Tiel 35B-A3B** 等兼容的 `qwen35moe` 模型，以及 **Gemma 4 26B-A4B**、**Inkling 2 Mini** | `.gguf`；图片输入还需匹配的 `mmproj` |
-
-NInfer 的 KVMem 接入目前覆盖 **Dense** 模型；PolyStrata 覆盖 **`qwen35moe` MoE**、**Gemma 4 26B-A4B** 与 **Inkling 2 Mini**。这两个上游引擎支持的其他模型尚不在上述 KVMem 范围内。llama.cpp 的 KVMem 适配器会跳过滑动窗口注意力（SWA）及纯循环架构模型。
-
-架构支持不代表每个尺寸、量化和功能组合都已实测。具体范围见 [Qwen3.5 Dense 家族验收](docs/qwen35-dense-family.md)、[Bonsai 接入](docs/bonsai-integration.md) 和 [PolyStrata 接入](docs/polystrata-integration.md)。实际可用模型、视觉与 MTP 能力还取决于模型组件及所选[运行包](https://github.com/kvmem/kvmem/releases)。
-
-## 支持哪些显卡？按后端选择
-
-下表列出 **KVMem** 的主要显卡系列，并说明运行包与源码构建的区别。
-
-| 后端 | 显卡系列 / 代表型号 | 支持范围 |
-|---|---|---|
-| **NInfer** | **NVIDIA RTX 20 / 30 / 40 / 50 系**、**TITAN RTX**、**Tesla V100** | 仅 CUDA。V100 需 `sm_70` / CUDA 12 构建或匹配的历史运行包。A100 类 `sm_80` 有源码兼容目标，尚无 KVMem 实卡验收。 |
-| **llama.cpp** | **NVIDIA RTX 20 / 30 / 40 / 50 系**（CUDA）；**AMD Radeon RX 6800 / 6900**、**RX 7700 XT / 7800 XT / 7900 XT / XTX**、**RX 9060 XT / 9070 / 9070 XT**（HIP/ROCm） | AMD 可用范围取决于 SDK、操作系统与编译目标，见 [ROCm 指南](docs/rocm.md)。RX 9060 XT 已有 KVMem 长上下文实测记录。 |
-| **PolyStrata** | **NVIDIA RTX 20 / 30 / 40 / 50 系**（CUDA）；**AMD Radeon RX 7000 / 9000 系**（HIP/ROCm） | KVMem 当前使用单卡 CUDA 或 AMD HIP。Windows AMD HIP 控制台启动、ADLX 遥测与 ROCm 打包取决于编译目标 `gfx` 架构及实卡范围，见[接入状态](docs/polystrata-integration.md)。 |
-
-RTX 代表型号包括 **2060 / 2080 Ti**、**3060 / 3090**、**4060 Ti / 4090**，以及 **5050 Laptop / 5060 Ti / 5090**。显卡系列符合要求后，仍需确认显存足够容纳所选模型和配置。
-
-请在[发布页](https://github.com/kvmem/kvmem/releases)选择与显卡、系统和后端匹配的运行包。Windows 双后端统一包覆盖 RTX 20 / 30 / 40 / 50 系，包含 NInfer 和 PolyStrata；llama.cpp 与 AMD 使用独立运行包或源码构建。编译目标覆盖不等于每个型号都已实卡测试，驱动要求与实际验收范围以随包说明和验证报告为准。
-
-## KVMem 能做什么
-
-KVMem 将完整原生 KV 历史保存在内存中，可选下沉到 SSD；GPU 只保留当前请求需要的历史和生成工作空间。项目支持 **NInfer、llama.cpp、PolyStrata** 等多种推理后端，并持续接入更多后端，提供本地 Web UI 和兼容 OpenAI 的 API。
-
-- **长上下文**：按查询召回历史 KV，在固定显存预算内管理长对话和工具历史。
-- **Extra-long / xhigh 长推理**：循环复用 GPU 生成空间，在有限显存下持续生成长推理与回答，支持 `xhigh` 推理档位。
-- **状态复用**：支持多轮对话、工具续接和会话管理，按后端规则复用前缀与检查点。
-- **内存分层**：统一管理 RAM / SSD 中的 KV 历史，按需调入 GPU。
-
-## Demo：16GB 显卡上的 xhigh 推理
-
-**RTX 5060 Ti 16GB · 27B IQ3 模型 · 本地实测。** 下图是发布视频中使用的两份鹈鹕骑行 HTML 动画，分别由 `medium` 与 `xhigh` 推理档位生成。
-
-| `medium` | `xhigh` |
-|:---:|:---:|
-| ![medium 推理档位生成的鹈鹕骑行 HTML](docs/assets/pelican-reasoning/medium.gif) | ![xhigh 推理档位生成的鹈鹕骑行 HTML](docs/assets/pelican-reasoning/xhigh.gif) |
-
-KVMem 在生成过程中持续腾出空间，**Gen reserve 是可循环使用的工作空间，不是累计输出上限**；仍遵循上下文、请求限制与模型停止条件。这里展示的是单次生成实例，来源与范围见 [示例说明](docs/demos/pelican-reasoning.md)。
-
+<a id="backends"></a>
 <a id="downloads"></a>
 
-## 下载
+## 后端矩阵与运行包下载
 
-**[稳定版](https://github.com/kvmem/kvmem/releases/latest)** · **[全部发布（含预发布与历史版本）](https://github.com/kvmem/kvmem/releases)**
+**[最新正式版 (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/latest)** · **[全部发布](https://github.com/kvmem/kvmem/releases)**
 
-在发布页选择匹配操作系统、GPU 和后端的运行包。安装包、校验文件、驱动要求、模型支持及实测范围统一放在对应发布说明中；模型需另行准备。标记为 **Pre-release** 的版本用于试用。
+| 后端 | 支持模型 | 格式 | 支持显卡 | 下载 / 获取 |
+| --- | --- | --- | --- | --- |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Inkling 2 Mini**、**Qwen3.6-35B-A3B**（`qwen35moe`）、**Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50、V100（CUDA）；AMD RX 7000 / 9000、Strix Halo（HIP） | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) |
+| **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5–3.8 Dense**（0.8B–27B）、**Bonsai 2 27B** | `.ninfer` | NVIDIA RTX 20–50、TITAN RTX、V100（CUDA） | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) · [Docker](docs/docker-image.md) |
+| **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / 3.8 Dense**（`IQ3R-S`、`MXFP4`） | `.rad` | AMD RX 9060 XT（`gfx1200`）、RX 9070 / XT / R9700（`gfx1201`） | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) · 源码（Linux） |
+| **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5–3.8 Dense**、**Bonsai 2 27B** 等全注意力 GGUF | `.gguf` | NVIDIA RTX 20–50（CUDA）；AMD RX 6800–9070 XT（HIP/ROCm） | 源码编译 / 历史发布 |
 
-<!-- 维护约定：中英文 News 同步更新。发布日期使用北京时间，并链接到对应发布页。下载直链、包大小和校验值放在 Releases。 -->
+> [!NOTE]
+> **范围与校验说明：** 可用上下文仍受显存与系统内存容量限制；下载前请在 Release 页面核对 SHA-256、驱动要求（如 RTX 50 `v0.19.poly2` 需 CUDA 13 驱动 `>= 580`，V100 需 CUDA 12 / `sm_70`）及验证范围（**Pre-release** 为预览版；**模型权重需自行下载**）。详见 [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md)。
+
+---
 
 <a id="quick-start"></a>
 
 ## 快速开始
 
-1. 下载运行包并完整解压。**运行包和模型的完整路径须使用英文路径，不能含中文。**
-2. Windows 控制台运行包双击 `START-HERE-CN.bat`，选择后端、模型和 GPU；英文入口为 `START-HERE-EN.bat`。
-3. 启动服务，待就绪后打开控制台中的聊天入口，或将客户端接入控制台显示的 API 地址。
+1. **解压至纯英文路径：** 从 [发布页](https://github.com/kvmem/kvmem/releases) 下载对应运行包，解压到简短纯英文目录（如 `D:\KVMem`；模型路径同样勿含中文）。
+2. **启动控制台：** 双击 **`START-HERE-CN.bat`**（英文 **`START-HERE-EN.bat`**），回车确认端口，在页面内选定模型、预设与显卡。
+3. **启动与监控：** 点击 **检查配置 → 启动服务**，随后进入 **聊天** 或 **监控** 查看实时遥测（运行期间请勿关闭启动窗口）。
 
-NInfer 通常使用 `.ninfer` 模型，llama.cpp 使用 GGUF；具体模型、量化与视觉支持以所选后端和发布说明为准。旧包没有一键入口时，按随包说明启动。
+模型格式：`.gguf`（**PolyStrata / llama.cpp**）、`.ninfer`（**NInfer**）、`.rad`（**Radiance**）。详见 [Windows 指南](docs/windows-one-click.md) · [Linux 启动](docs/linux-launcher.md) · [控制台](docs/unified-console.md)。
 
-详见 [Windows 一键启动](docs/windows-one-click.md)、[Linux 启动](docs/linux-launcher.md) 和 [控制台指南](docs/unified-console.md)。
+---
 
-## API 与配置
+<a id="performance"></a>
+<a id="defaults"></a>
 
-服务提供兼容 OpenAI 的 `/v1/chat/completions` 和 `/v1/responses` 接口，支持流式输出；工具调用与多模态能力按后端区分。API 基础地址为 `http://127.0.0.1:<服务端口>/v1`，模型标识可从 `/v1/models` 查询。
+## 实测性能与效果演示
 
-上下文上限、GPU 历史预算、生成预留和内存配额可在控制台或启动参数中配置。长上下文仍需足够的系统内存；模型权重与推理工作空间另占显存。参数、默认值及支持组合见 [运行指南](docs/multi-backend.md) 和 [后端差异](docs/multi-backend-differences.md)。
+### 16 GB 显存跑 256K：不用 KVMem vs. 开启 KVMem（同卡、同模型实测）
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-256k-ab-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-256k-ab-zh-light.svg">
+  <img alt="16 GB 显存跑满 256K：关闭 vs 开启 KVMem（NInfer RTX 5060 Ti 与 PolyStrata RTX 3080 Ti）" src="docs/assets/benchmarks/bench-256k-ab-zh-light.svg" width="100%">
+</picture>
+
+<details>
+<summary>展开 256K 原始对照表 · NInfer 5060 Ti（OOM / 无草稿 / MTP / DFlash2）与 PolyStrata 32K → 256K</summary>
+
+#### RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S`（`NInfer v0.19.1`，`INT8` KV，`--ngram-draft-tokens 0`）
+
+| 测试模式 | 峰值显存 | 32K–254K 均值生成 | 254K 终轮 Prefill / Decode | 相对无草稿提速 | 草稿接受率（T1–T5 / 召回） | 254K 召回表现 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **关闭 KVMem**（`--no-kvmem`） | `15.64 GiB`（OOM） | — | **启动即 OOM (`rc=1`)** | — | — | 无法启动 |
+| **KVMem · 无草稿**（`--spec none`） | **`12.73 GiB`** | `28.7 tok/s` | `573.6` / `28.7 tok/s` | `1.00×` | — | TTFT `2.86 s` · `28.8 tok/s` · **3/3** |
+| **KVMem · 自适应 MTP（★ 最快）** | **`13.50 GiB`** | **`49.4 tok/s`** | `568.8` / **`52.2 tok/s`** | **`1.82×`**（均值 `1.72×`） | **`52.5%`** / **`96.7%`** | TTFT `3.00 s` · **`78.6 tok/s`** · **3/3** |
+| **KVMem · DFlash2-5（`Q3_K_M`）** | `14.40 GiB` | `43.1 tok/s` | `569.6` / `49.4 tok/s` | `1.72×`（均值 `1.50×`） | `29.7%` / `40.0%` | TTFT **`2.61 s`** · `51.2 tok/s` · **3/3** |
+
+#### RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S`（`PolyStrata v0.19.poly2`，`FP8` KV，关闭草稿）
+
+| 上下文阶段 | 关闭 KVMem（动态模式，`3,072 -> 2,737` 专家） | 开启 KVMem（`B=32K, R=4K`，`3,072/3,072` 专家） |
+| --- | ---: | ---: |
+| **32K** | 1133.5 / 48.27 tok/s (`100.0%`) | 949.7 / **49.50 tok/s** (`100.0%`) |
+| **64K** | 840.7 / 39.97 tok/s (`100.0%`) | 706.2 / **46.27 tok/s** (`100.0%`) |
+| **128K** | 399.0 / 26.20 tok/s (`97.6%`) | 698.5 / **43.34 tok/s** (`100.0%`) |
+| **192K** | 310.3 / 21.62 tok/s (`97.4%`) | 699.8 / **44.89 tok/s** (`100.0%`) |
+| **256K** | 249.4 / 18.16 tok/s (`95.0%`) | **677.2 / 48.94 tok/s** (`100.0%`, `14.72 GiB`) |
+| **256K 召回** | 墙钟 `7.80 s` / 19.55 tok/s · `3/3` | 读入 **1.36 s** / **47.26** tok/s · **3/3 (100%)** |
+
+</details>
+
+[完整 256K 同卡 A/B 实测报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [原始 JSON 数据](docs/benchmarks/kvmem-on-vs-off-256k-20261204.json)
+
+### 四大后端 12–16 GB 显卡 256K 实测总览（开启 KVMem）
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-4backends-256k-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-4backends-256k-zh-light.svg">
+  <img alt="四大原生后端 256K 长上下文实测总览（12-16 GB 消费级显卡）" src="docs/assets/benchmarks/bench-4backends-256k-zh-light.svg" width="100%">
+</picture>
+
+<details>
+<summary>展开四大后端完整配置表与原始报告链接</summary>
+
+| 后端 | 测试平台、模型与 KV 格式 | 256K Prefill / Decode | 峰值显存 | 详细报告 |
+| --- | --- | ---: | ---: | --- |
+| **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7（`FP8` KV · Task 2） | **764.9 / 103.9** tok/s（终轮 **109.2**） | **14.31 GiB** | [Task 2 日志](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) |
+| **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2-5 `Q4_K_M`（`INT8` KV · Task 2）<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S` + 自适应 MTP（`INT8` KV · 256K 对比） | — / **62.1** tok/s（终轮 **67.5–84.3**）<br>**568.8 / 52.2** tok/s（**3/3** 召回，召回 **78.6**） | **14.83 GiB**<br>**13.50 GiB** | [DFlash2 报告](docs/dflash2-kvmem-integration.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV · 256K 对比）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.72 GiB**<br>< 12 GB | [256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3（`Q5_0` KV · Task 2） | **253.4 / 33.3** tok/s（终轮 **38.2**） | **15.23 GiB** | [性能报告](docs/recommended-config-performance.md) |
+
+</details>
+
+*以上数值均保留各自报告中的硬件、量化精度、投机模式与测试负载条件。*
+
+### 16 GB 显卡上的 `xhigh` 深度推理演示（鹈鹕骑行）
+
+| `medium` | `xhigh` |
+| :---: | :---: |
+| ![medium 推理档位生成的鹈鹕骑行 HTML](docs/assets/pelican-reasoning/medium.gif) | ![xhigh 推理档位生成的鹈鹕骑行 HTML](docs/assets/pelican-reasoning/xhigh.gif) |
+
+RTX 5060 Ti 16 GB · 27B IQ3 模型在有界 Gen Reserve 下的本地实测对比（[示例说明](docs/demos/pelican-reasoning.md)）。
+
+---
+
+<a id="apis"></a>
+
+## OpenAI 兼容 API 与 Agent 接入
+
+默认在 `http://127.0.0.1:18200/v1` 提供流式 `/v1/chat/completions` 与 `/v1/responses`（通过 `/v1/models` 查询模型 ID），直连 **OpenCode**、**Cline** 等工具；局域网访问可切换监听 `0.0.0.0` 并配置 API 密钥。详见 [运行指南](docs/multi-backend.md) 与 [后端差异](docs/multi-backend-differences.md)。
+
+---
 
 <a id="source"></a>
 
-## 从源码构建
+## 从源码构建与 Docker
 
 ```sh
 git clone --recurse-submodules https://github.com/kvmem/kvmem.git
@@ -101,46 +169,33 @@ python scripts/prepare-backends.py
 python scripts/prepare-backends.py --check
 ```
 
-引擎使用固定版本的子模块和集成补丁，GitHub 自动生成的 Source ZIP 不含完整子模块。构建要求与命令见 [源码准备与构建](docs/multi-backend-repository.md)；AMD 用户另见 [ROCm 指南](docs/rocm.md)。源码主线与已发布运行包的功能可能不同。
+使用固定子模块与补丁清单（[backends/versions.json](backends/versions.json)，Source ZIP 不含子模块）。详见 [源码构建](docs/multi-backend-repository.md) · [ROCm 指南](docs/rocm.md) · [Docker 镜像](docs/docker-image.md)。
 
-NInfer worker 也可以构建成容器镜像：`scripts/docker/build.sh` 先准备引擎再执行 `docker build`，说明见 [Docker 镜像](docs/docker-image.md)。
+---
 
-<a id="defaults"></a>
-<a id="performance"></a>
 <a id="documentation"></a>
 
-## 文档
+## 文档索引
 
-| 内容 | 入口 |
-|---|---|
-| 启动、参数与支持范围 | [运行指南](docs/multi-backend.md) · [后端差异](docs/multi-backend-differences.md) |
-| KV 召回与内存管理 | [图召回](docs/graph-recall.md) · [RAM / SSD 分层](docs/active-kv-tiering.md) |
-| 设计与后端接入 | [架构](docs/architecture.md) · [内存后端契约](docs/memory-backend-contract.md) |
-| AMD Radiance | [Windows 与 Linux 接入指南](docs/radiance-integration.md) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) · [Radiance 1.17 执行与传输测量](docs/radiance-execution-overhead-20261107.md) |
-| 构建与发布 | [开发工作流](docs/multi-backend-repository.md) · [后端版本与许可证](backends/versions.json) · [Docker 镜像](docs/docker-image.md) |
-| 测试与性能 | [验证记录](docs/multi-backend-validation.md) · [性能报告](docs/recommended-config-performance.md) · [测试数据](docs/benchmarks/) |
+| 主题 | 文档入口 |
+| --- | --- |
+| 启动与控制台 | [Windows](docs/windows-one-click.md) · [Linux](docs/linux-launcher.md) · [控制台](docs/unified-console.md) |
+| 后端与调优 | [运行指南](docs/multi-backend.md) · [后端差异](docs/multi-backend-differences.md) · [PolyStrata](docs/polystrata-integration.md) · [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [ROCm](docs/rocm.md) |
+| AMD Radiance | [接入指南](docs/radiance-integration.md) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) · [执行开销](docs/radiance-execution-overhead-20261107.md) |
+| KV 内存架构 | [系统架构](docs/architecture.md) · [图召回](docs/graph-recall.md) · [RAM / SSD 分层](docs/active-kv-tiering.md) · [内存契约](docs/memory-backend-contract.md) |
+| 构建与测试数据 | [开发流程](docs/multi-backend-repository.md) · [版本清单](backends/versions.json) · [Docker](docs/docker-image.md) · [256K 对比](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [验证记录](docs/multi-backend-validation.md) · [性能报告](docs/recommended-config-performance.md) · [测试数据](docs/benchmarks/) |
 
-测试报告保留各自的版本、硬件与参数条件，不代表所有运行包或设备的表现。更多专题见 [docs/](docs/)。
+---
 
-## 交流与反馈
+## 社区、隐私、致谢与论文引用
 
-**QQ 交流群：1040777853** · [GitHub Issues](https://github.com/kvmem/kvmem/issues)
+- **社区反馈：** **QQ 交流群 `1040777853`** · [GitHub Issues](https://github.com/kvmem/kvmem/issues)（请附版本、GPU、驱动、模型、启动参数与脱敏日志）。
+- **检查更新与隐私：** 控制台每 24 小时最多向 `updates.kvmem.ai` 查询一次更新，仅上传版本号、渠道、系统、检查模式及 `first_install` / `first_version` 去重标记（**不含设备标识、硬件、模型路径或对话内容**；边缘剥离 IP，不自动下载）。可在界面关闭或设 `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`（[说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) · [源码](scripts/launcher/update_check.py)）。
+- **致谢与协议：** KVMem 自有代码与文档采用 [Apache License 2.0](LICENSE)。感谢 [PolyStrata](https://github.com/simplexai-labs/PolyStrata)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[Neroued/ninfer](https://github.com/Neroued/ninfer)、[ninfer-all](https://github.com/iamwavecut/ninfer-all)、Ryan-gsq、[kvmem-actkv](https://github.com/melis2023/kvmem-actkv) 及各位社区贡献者与测试者（含 melis、redsnow23 等）。各后端、cuBLAS 与模型权重分别遵循各自许可（[backends/versions.json](backends/versions.json)）。
 
-反馈请附版本、GPU、驱动、模型、启动参数和错误日志，并移除日志中的私有对话。
+<a id="paper"></a>
 
-## 自动检查更新与隐私
-
-本地控制台默认每 24 小时最多向 `updates.kvmem.ai` 检查一次新版本（仅发送当前版本号、安装包类型、操作系统、检查方式以及用于首次去重的布尔标记 `first_install` / `first_version`，**不含设备标识、硬件信息、模型路径或对话内容**，边缘节点剥离 IP，服务端仅用于返回新版提示与聚合版本分布；不会自动下载或安装）。可在控制台界面关闭，或设置 `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`。详见 [自动检查更新说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) 与源码 [update_check.py](scripts/launcher/update_check.py)。
-
-## 致谢与许可证
-
-KVMem 的自有源代码和文档采用 [Apache License 2.0](LICENSE) 授权。
-
-感谢 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)、[Neroued/ninfer](https://github.com/Neroued/ninfer)、[iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) 及社区贡献者，包括 Ryan-gsq、3090/4090 适配、自适应 MTP、快速 prefill 和 ngram 的贡献者。LRFU/GQA max 参考 [melis2023/kvmem-actkv](https://github.com/melis2023/kvmem-actkv)。感谢 melis、redsnow23 等测试者。
-
-各后端保留原许可证和第三方声明，详见 [后端清单](backends/versions.json) 与随包许可证。cuBLAS 遵循 CUDA EULA；模型另行分发并遵循各自条款。
-
-## 论文与引用
+### 论文与引用
 
 [KVMem: Virtualizing Million-Token Agent Workspaces on a Consumer GPU](https://arxiv.org/abs/2609.04852)
 
