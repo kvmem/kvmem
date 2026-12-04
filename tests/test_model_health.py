@@ -1040,6 +1040,45 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertEqual(override_report['model']['reasoning_efforts'], ['low', 'medium'])
         self.assertEqual(override_report['model']['reasoning_effort_source'], 'template')
 
+    def test_llamacpp_extracts_qwen4_qwen38_binary_efforts_and_mtp_check(self):
+        qwen4_tpl = (
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+            "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+            "{{ raise_exception('bad') }}{%- endif -%}"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        )
+        qwen4 = self.root / 'qwen4.gguf'
+        gguf(qwen4, meta={'general.architecture': 'qwen4exp', 'qwen4exp.nextn_predict_layers': 1, 'tokenizer.chat_template': qwen4_tpl})
+        r4 = self.inspect(qwen4, 'llamacpp', SpeculativeMode='mtp', DraftTokens=3)
+        self.assertTrue(r4['can_start'])
+        self.assertEqual(r4['features']['mtp'], 'present')
+        self.assertEqual(r4['model']['reasoning_efforts'], ['low', 'high', 'xhigh'])
+        self.assertEqual(r4['model']['default_reasoning_effort'], 'high')
+
+        qwen38_tpl = (
+            "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
+            "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+            "{{ raise_exception('bad') }}{%- endif %}"
+        )
+        qwen38 = self.root / 'qwen38.gguf'
+        gguf(qwen38, meta={'general.architecture': 'qwen35', 'tokenizer.chat_template': qwen38_tpl})
+        r38_none = self.inspect(qwen38, 'llamacpp', SpeculativeMode='none')
+        self.assertTrue(r38_none['can_start'])
+        self.assertEqual(r38_none['features']['mtp'], 'absent')
+        self.assertEqual(r38_none['model']['reasoning_efforts'], ['low', 'medium', 'xhigh'])
+        self.assertEqual(r38_none['model']['default_reasoning_effort'], 'xhigh')
+
+        r38_mtp = self.inspect(qwen38, 'llamacpp', SpeculativeMode='mtp', DraftTokens=3)
+        self.assertFalse(r38_mtp['can_start'])
+        self.assertEqual(next(c for c in r38_mtp['checks'] if c['code'] == 'llama_mtp_missing')['fix'], 'disable_speculative')
+
+        binary_tpl = '{%- if enable_thinking is defined and enable_thinking is false -%}off{%- endif -%}'
+        qwen36 = self.root / 'qwen36.gguf'
+        gguf(qwen36, meta={'general.architecture': 'qwen35moe', 'tokenizer.chat_template': binary_tpl})
+        r36 = self.inspect(qwen36, 'llamacpp', SpeculativeMode='none')
+        self.assertEqual(r36['model']['reasoning_efforts'], [])
+        self.assertEqual(r36['model']['default_reasoning_effort'], '')
+
 
 if __name__ == '__main__':
     unittest.main()

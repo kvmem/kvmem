@@ -12,14 +12,20 @@ assert.equal(prepare.status,0,prepare.stderr);
 const ggufModels={
   qwen35moe:path.join(state,'moe.gguf'),
   gemma4:path.join(state,'gemma.gguf'),
-  inkling2_loop:path.join(state,'inkling.gguf')
+  inkling2_loop:path.join(state,'inkling.gguf'),
+  qwen4exp:path.join(state,'qwen4.gguf'),
+  qwen38:path.join(state,'qwen38.gguf')
 };
 const prepareGguf=spawnSync(python,['-c',[
   'import sys',
   'from pathlib import Path',
   "sys.path.insert(0,'tests')",
   'from test_model_health import gguf',
-  "for arch, path in zip(sys.argv[1::2], sys.argv[2::2]): gguf(Path(path), meta={'general.architecture':arch})"
+  'q4_tpl = "{%- set reasoning_effort = reasoning_effort | default(none) -%}{%- if reasoning_effort is not none and reasoning_effort not in (\'xhigh\', \'high\', \'low\', \'off\') -%}{%- endif -%}{%- set effort = reasoning_effort if reasoning_effort is not none else \'high\' -%}"',
+  'q38_tpl = "{%- set resolved_reasoning_effort = reasoning_effort|default(\'xhigh\') %}{%- if resolved_reasoning_effort not in (\'xhigh\', \'medium\', \'low\') %}{%- endif %}"',
+  'bin_tpl = "{%- if enable_thinking is defined and enable_thinking is false -%}off{%- endif -%}"',
+  'extras = {"qwen4exp": {"qwen4exp.nextn_predict_layers": 1, "tokenizer.chat_template": q4_tpl}, "qwen38": {"general.architecture": "qwen35", "tokenizer.chat_template": q38_tpl}, "gemma4": {"tokenizer.chat_template": bin_tpl}}',
+  "for arch, path in zip(sys.argv[1::2], sys.argv[2::2]): meta = {'general.architecture': arch}; meta.update(extras.get(arch, {})); gguf(Path(path), meta=meta)"
 ].join('\n'),...Object.entries(ggufModels).flat()],{cwd:root,encoding:'utf8',windowsHide:true});
 assert.equal(prepareGguf.status,0,prepareGguf.stderr);
 fs.writeFileSync(path.join(state,'worker-paths.json'),JSON.stringify({llamacpp:worker,ninfer:worker,polystrata:worker,radiance:worker}));
@@ -176,6 +182,26 @@ async function until(fn){for(let i=0;i<100;i++){try{if(await fn())return;}catch{
  await until(async()=>await card.getAttribute('data-state')==='ready');
  assert.equal(await draftFeature.getAttribute('data-state'),'present','turning speculation off does not hide embedded weights');
  if(process.env.HEALTH_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.HEALTH_SCREENSHOT_DIR,'health-radiance.png'),fullPage:true});
+ if(info.backends.includes('llamacpp')){
+   // llama.cpp auto-adapts MTP and template reasoning effort levels per GGUF model.
+   await page.locator('[data-param=Backend]').selectOption('llamacpp');
+   const llamaModel=page.locator('[data-param=Model]'),llamaSpec=page.locator('[data-param=SpeculativeMode]'),llamaEffort=page.locator('[data-param=ReasoningEffort]');
+   const effortOpts=()=>llamaEffort.locator('option').evaluateAll(items=>items.map(item=>item.value));
+   await llamaModel.fill(ggufModels.qwen4exp);
+   await until(async()=>await card.getAttribute('data-state')==='ready'&&await llamaSpec.inputValue()==='mtp');
+   assert.equal(await page.locator('[data-param=DraftTokens]').inputValue(),'3');
+   assert.deepEqual(await effortOpts(),['','low','high','xhigh']);
+   await llamaModel.fill(ggufModels.qwen38);
+   await until(async()=>await card.getAttribute('data-state')==='ready'&&await llamaSpec.inputValue()==='none');
+   assert.deepEqual(await effortOpts(),['','low','medium','xhigh']);
+   await page.getByRole('tab',{name:/Thinking settings|思考设置/}).click();
+   await llamaEffort.selectOption('medium');
+   await llamaModel.fill(ggufModels.qwen4exp);
+   await until(async()=>await card.getAttribute('data-state')==='ready'&&await llamaEffort.inputValue()==='high');
+   await llamaModel.fill(ggufModels.gemma4);
+   await until(async()=>await card.getAttribute('data-state')==='ready'&&await llamaSpec.inputValue()==='none'&&await llamaEffort.getAttribute('data-effort-unsupported')==='true');
+   assert.equal(await llamaEffort.isDisabled(),true);
+ }
  // A backend switch clears the previous report and checks the new backend's file format.
  for(const backend of info.backends){
    await page.locator('[data-param=Backend]').selectOption(backend);

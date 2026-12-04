@@ -189,6 +189,9 @@ LLAMA_API void llama_kvmem_set_replay(bool replay);
 LLAMA_API void llama_kvmem_trace_cells(struct llama_context * ctx, const char * tag);
 // True when the active KVMem memory is hybrid (attn slot-pool + stock GDN).
 LLAMA_API bool llama_kvmem_has_recurrent(void);
+LLAMA_API bool llama_kvmem_gdn_replay_supported(
+        const struct llama_model * model,
+        const struct llama_context_params * cparams);
 LLAMA_API bool llama_kvmem_gdn_replay_enabled(void);
 LLAMA_API bool llama_kvmem_gdn_replay_begin(llama_pos start, uint32_t width);
 LLAMA_API bool llama_kvmem_gdn_replay_commit(struct llama_context * ctx, uint32_t n_keep);

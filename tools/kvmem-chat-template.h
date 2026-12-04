@@ -40,7 +40,7 @@ inline bool kvmem_chat_template_override(const nlohmann::json & body, bool & thi
             return false;
         }
         const auto & level = effort->get_ref<const std::string &>();
-        if (level == "none") {
+        if (level == "none" || level == "off") {
             enabled = false;
             merged.erase("reasoning_effort");
         } else if (level == "default") {
@@ -48,6 +48,11 @@ inline bool kvmem_chat_template_override(const nlohmann::json & body, bool & thi
         } else {
             merged["reasoning_effort"] = effort->dump();
         }
+    } else if (!enabled) {
+        // Clear any inherited startup reasoning_effort when a request turns
+        // thinking off; strict templates (e.g. Qwen4-35B-A3B) reject
+        // enable_thinking=false paired with a stale non-off reasoning_effort.
+        merged.erase("reasoning_effort");
     }
     // Avoid a stale default kwarg overriding a request's explicit switch during rendering.
     merged["enable_thinking"] = json(enabled).dump();

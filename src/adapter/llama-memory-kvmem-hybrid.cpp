@@ -11,12 +11,15 @@
 #include <cstring>
 #include <stdexcept>
 
-static bool use_gdn_replay(const llama_model & model, const llama_cparams & cp) {
-    const int mode = llama_kvmem_get_params()->mtp_state;
-    if (mode == 0) return false;
+static bool gdn_replay_supported(
+        const llama_model & model,
+        uint32_t n_seq_max,
+        uint32_t n_rs_seq,
+        uint32_t n_ubatch,
+        bool offload_kqv) {
     const auto & h = model.hparams;
-    bool supported = model.arch == LLM_ARCH_QWEN35 && cp.n_seq_max == 1 &&
-        cp.n_rs_seq > 0 && cp.n_rs_seq <= 5 && cp.n_ubatch >= cp.n_rs_seq + 1 && cp.offload_kqv &&
+    bool supported = model.arch == LLM_ARCH_QWEN35 && n_seq_max == 1 &&
+        n_rs_seq > 0 && n_rs_seq <= 5 && n_ubatch >= n_rs_seq + 1 && offload_kqv &&
         h.ssm_d_state == 128 && h.ssm_d_conv == 4 && h.ssm_n_group > 0 && h.ssm_dt_rank > 0 &&
         h.ssm_dt_rank % h.ssm_n_group == 0 && h.ssm_d_inner == h.ssm_dt_rank * h.ssm_d_state;
     ggml_backend_dev_t device = nullptr;
@@ -34,6 +37,23 @@ static bool use_gdn_replay(const llama_model & model, const llama_cparams & cp) 
             (allow_multi_device || !device || device == dev);
         device = dev;
     }
+    return supported;
+}
+
+bool llama_kvmem_gdn_replay_supported(
+        const struct llama_model * model,
+        const struct llama_context_params * cparams) {
+    if (!model || !cparams) return false;
+    const uint32_t n_batch = cparams->n_batch ? cparams->n_batch : 512;
+    const uint32_t n_ubatch = std::min(n_batch, cparams->n_ubatch == 0 ? n_batch : cparams->n_ubatch);
+    return gdn_replay_supported(*model, cparams->n_seq_max, cparams->n_rs_seq,
+            n_ubatch, cparams->offload_kqv);
+}
+
+static bool use_gdn_replay(const llama_model & model, const llama_cparams & cp) {
+    const int mode = llama_kvmem_get_params()->mtp_state;
+    if (mode == 0) return false;
+    const bool supported = gdn_replay_supported(model, cp.n_seq_max, cp.n_rs_seq, cp.n_ubatch, cp.offload_kqv);
     if (!supported && mode == 2) throw std::runtime_error("GDN replay requires single-sequence GPU dense Qwen3.5 (128-wide GDN heads, conv width 4) with MTP 1-5 and CUDA recurrent layers, or ROCm recurrent layers on one GPU");
     // Keep automatic selection on snapshots until the replay regression suite passes.
     return supported && mode == 2;

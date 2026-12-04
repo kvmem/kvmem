@@ -1354,6 +1354,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state == 2 &&
+            config_sources.contains("--kvmem-mtp-state") &&
             (st.spec_n_max < 1 || st.spec_n_max > 5)) {
         fprintf(stderr, "KVMEM_STARTUP_ERROR ReplaySSM requires --spec-draft-n-max in 1..5\n");
         return 1;
@@ -1476,16 +1477,6 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "failed to load model\n");
         return 1;
     }
-    if (st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state == 2 &&
-            !config_sources.contains("--kvmem-mtp-state")) {
-        char arch[64] = {};
-        if (llama_model_meta_val_str(st.model, "general.architecture", arch, sizeof(arch)) >= 0 &&
-                std::strcmp(arch, "qwen4exp") == 0) {
-            st.kparams.mtp_state = 0;
-            llama_kvmem_set_params(&st.kparams);
-            LOG_INF("srv    KVMEM qwen4exp uses upstream rs_replay for GDN+PLE rollback; auto-selecting --kvmem-mtp-state snapshots\n");
-        }
-    }
     if (st.spec_algorithm == kvmem::SpeculativeAlgorithm::DFlash2 && llama_model_n_devices(st.model) > 1) {
         fprintf(stderr, "KVMEM_STARTUP_ERROR DFlash2 requires a single target GPU; select one device\n");
         return 1;
@@ -1524,6 +1515,22 @@ int main(int argc, char ** argv) {
         cparams.n_outputs_max = n_out;
         cparams.n_outputs_max_per_seq = n_out;
         cparams.n_rs_seq = (uint32_t) std::max(0, st.spec_n_max);
+    }
+    if (st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state == 2 &&
+            !config_sources.contains("--kvmem-mtp-state") &&
+            !llama_kvmem_gdn_replay_supported(st.model, &cparams)) {
+        st.kparams.mtp_state = 0;
+        llama_kvmem_set_params(&st.kparams);
+        if (llama_model_is_hybrid(st.model)) {
+            char arch[64] = {};
+            const bool has_arch = llama_model_meta_val_str(st.model, "general.architecture", arch, sizeof(arch)) >= 0;
+            if (has_arch && std::strcmp(arch, "qwen4exp") == 0) {
+                LOG_INF("srv    KVMEM qwen4exp uses upstream rs_replay for GDN+PLE rollback; auto-selecting --kvmem-mtp-state snapshots\n");
+            } else {
+                LOG_INF("srv    KVMEM GDN replay is unavailable for this model/device configuration (arch=%s, ngl=%d); auto-selecting --kvmem-mtp-state snapshots\n",
+                        has_arch ? arch : "unknown", ngl);
+            }
+        }
     }
     std::shared_ptr<kvmem::HostKvStorage> shared_payload_storage;
     auto shared_graph_budget=std::make_shared<kvmem::GraphStatisticsBudget>(256u<<20);

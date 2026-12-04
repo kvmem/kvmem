@@ -1,4 +1,4 @@
-import { splitSseRecords, extractSseDataPayload } from "$lib/utils/sse";
+import { splitSseRecords, extractSseDataPayload } from "#lib/utils/sse.ts";
 
 export function errorText(value: unknown): string {
   if (typeof value === "string") return value;

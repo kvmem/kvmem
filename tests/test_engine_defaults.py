@@ -108,6 +108,17 @@ class ChatDefaultsTests(unittest.TestCase):
         self.assertEqual(res_gemma['capabilities']['efforts'],[])
         self.assertNotIn('reasoning_effort',res_gemma['effective'])
 
+    def test_llamacpp_dynamic_model_efforts(self):
+        qwen4_efforts={'efforts':['low','high','xhigh'],'default':'high'}
+        res_q4=context_payload(self.state('llamacpp',ReasoningEffort='medium'),{},model_efforts=qwen4_efforts)
+        self.assertEqual(res_q4['capabilities']['efforts'],['low','high','xhigh'])
+        self.assertEqual(res_q4['effective']['reasoning_effort'],'high')
+
+        res_bin=context_payload(self.state('llamacpp',ReasoningEffort='xhigh'),{
+            'kvmem':{'defaults':{'enable_thinking':True,'chat_template_kwargs':{'reasoning_effort':'xhigh'}}}},model_efforts={'efforts':[]})
+        self.assertEqual(res_bin['capabilities']['efforts'],[])
+        self.assertNotIn('reasoning_effort',res_bin['effective'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -22,6 +22,16 @@ static void test_options() {
     CHECK(!thinking && kwargs["enable_thinking"] == "false" && !kwargs.count("reasoning_effort"));
     CHECK(kvmem_chat_template_override({{"enable_thinking", true}}, thinking, kwargs, err));
     CHECK(thinking && kwargs["enable_thinking"] == "true");
+    // Startup reasoning_effort must be dropped when a per-request switch turns thinking off.
+    CHECK(kvmem_chat_template_override({{"reasoning_effort", "high"}}, thinking, kwargs, err));
+    CHECK(thinking && kwargs["reasoning_effort"] == "\"high\"");
+    CHECK(kvmem_chat_template_override({{"chat_template_kwargs", {{"enable_thinking", false}}}}, thinking, kwargs, err));
+    CHECK(!thinking && kwargs["enable_thinking"] == "false" && !kwargs.count("reasoning_effort"));
+    CHECK(kvmem_chat_template_override({{"enable_thinking", true}, {"reasoning_effort", "xhigh"}}, thinking, kwargs, err));
+    CHECK(kvmem_chat_template_override({{"reasoning_effort", "off"}}, thinking, kwargs, err));
+    CHECK(!thinking && kwargs["enable_thinking"] == "false" && !kwargs.count("reasoning_effort"));
+    CHECK(kvmem_chat_template_override({{"enable_thinking", true}}, thinking, kwargs, err));
+    CHECK(thinking && kwargs["enable_thinking"] == "true");
     for (const auto & body : {json{{"chat_template_kwargs", "{}"}}, json{{"chat_template_kwargs", json::array()}},
                              json{{"enable_thinking", "false"}}, json{{"reasoning_effort", 2}},
                              json{{"chat_template_kwargs", {{"enable_thinking", "false"}}}},

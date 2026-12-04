@@ -121,6 +121,9 @@ def context_payload(state, props, settings=None, model_efforts=None):
     poly_efforts = (list(model_efforts['efforts'])
                     if backend == 'polystrata' and isinstance(model_efforts, dict) and 'efforts' in model_efforts
                     else ['low', 'medium', 'xhigh'])
+    llama_efforts = (list(model_efforts['efforts'])
+                     if backend == 'llamacpp' and isinstance(model_efforts, dict) and 'efforts' in model_efforts
+                     else None)
     if backend == 'polystrata':
         eff_val = effective.get('reasoning_effort')
         if isinstance(eff_val, (int, float)) and not isinstance(eff_val, bool):
@@ -132,9 +135,17 @@ def context_payload(state, props, settings=None, model_efforts=None):
         if poly_efforts == []:
             effective.pop('reasoning_effort', None)
             sources.pop('reasoning_effort', None)
+    elif backend == 'llamacpp' and llama_efforts is not None:
+        if llama_efforts == []:
+            effective.pop('reasoning_effort', None)
+            sources.pop('reasoning_effort', None)
+        elif effective.get('reasoning_effort') not in (None, 'none', 'default') and effective.get('reasoning_effort') not in llama_efforts:
+            default_lv = (model_efforts or {}).get('default') or llama_efforts[0]
+            effective['reasoning_effort'] = default_lv
     capabilities = {'thinking': True, 'budget': True,
                     'preserve': backend in ('ninfer','polystrata','llamacpp'),
                     'efforts': poly_efforts if backend == 'polystrata' else
+                               llama_efforts if llama_efforts is not None else
                                ['minimal','low','medium','high','xhigh','max'],
                     'vision': bool(props.get('modalities', {}).get('vision', native.get('vision', False))),
                     'tools': False}
@@ -205,14 +216,14 @@ class ChatBridge:
         backend = params.get('Backend')
         settings = self.get_json(state, '/settings' if backend=='polystrata' else '/server_info') if backend in ('polystrata','radiance') else None
         model_efforts = None
-        if backend == 'polystrata':
-            cache_key = (state.get('instance'), params.get('Model'), params.get('ChatTemplateFile', ''))
+        if backend in ('polystrata', 'llamacpp'):
+            cache_key = (state.get('instance'), backend, params.get('Model'), params.get('ChatTemplateFile', ''))
             with self.lock:
                 cached_key, cached_val = self._effort_cache
             if cached_key == cache_key:
                 model_efforts = cached_val
             else:
-                model_efforts = inspect_gguf_efforts(params.get('Model', ''), 'polystrata', params.get('ChatTemplateFile', ''))
+                model_efforts = inspect_gguf_efforts(params.get('Model', ''), backend, params.get('ChatTemplateFile', ''))
                 with self.lock:
                     self._effort_cache = (cache_key, model_efforts)
         if state.get('instance') != self.control.status().get('instance'):

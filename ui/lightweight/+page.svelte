@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import MarkdownContent from "$lib/components/app/content/MarkdownContent/MarkdownContent.svelte";
-  import { DatabaseService as DB } from "$lib/services/database.service";
-  import { settingsStore } from "$lib/stores/settings/index.svelte";
+  import MarkdownContent from "#lib/components/app/content/MarkdownContent/MarkdownContent.svelte";
+  import { DatabaseService as DB } from "#lib/services/database.service.ts";
+  import { settingsStore } from "#lib/stores/settings/index.svelte.ts";
   import { context, streamChat, requestRecord, cancelRequest } from "./api";
   import { activeBranch, normalizeHistory } from "./history";
   import { english } from "./labels";

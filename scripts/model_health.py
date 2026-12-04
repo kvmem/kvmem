@@ -25,12 +25,16 @@ FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResi
 ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
 _EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
-_EFFORT_COND_RE = re.compile(r'\breasoning_effort\s*(?:==|in)\s*([^\n%}]+)')
+_EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
+_EFFORT_DEFAULT_RE = re.compile(
+    r'\breasoning_effort\s*(?:\|\s*default\s*\(\s*["\']([a-zA-Z0-9_-]+)["\']\s*\)'
+    r'|\s+if\s+reasoning_effort\s+is\s+(?:defined|not\s+none)\s+else\s+["\']([a-zA-Z0-9_-]+)["\'])'
+)
 
 
 def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
     """Extract supported active reasoning effort levels from a Jinja chat template,
-    falling back cleanly to PolyStrata model-family defaults when templates use binary thinking only."""
+    falling back cleanly to backend/model-family defaults when templates use binary thinking only."""
     arch = str(architecture or '').strip().lower()
     if isinstance(template_text, str) and template_text:
         m = _EFFORT_MAP_RE.search(template_text)
@@ -56,10 +60,18 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
                         found.add(tok)
             ordered = [name for name in ACTIVE_EFFORTS if name in found]
             if len(ordered) >= 2:
+                default_effort = ''
+                dm = _EFFORT_DEFAULT_RE.search(template_text)
+                if dm:
+                    cand = dm.group(1) or dm.group(2) or ''
+                    if cand in ordered:
+                        default_effort = cand
+                if not default_effort:
+                    default_effort = 'medium' if 'medium' in ordered else ('high' if 'high' in ordered else ordered[0])
                 return {
                     'efforts': ordered,
                     'source': 'template',
-                    'default': 'medium' if 'medium' in ordered else ordered[0],
+                    'default': default_effort,
                     'coeffs': {},
                 }
     if backend == 'polystrata':
@@ -73,6 +85,8 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
         if arch == 'gemma4':
             return {'efforts': [], 'source': 'template', 'default': '', 'coeffs': {}}
         return {'efforts': ['low', 'medium', 'xhigh'], 'source': 'backend', 'default': 'medium', 'coeffs': {}}
+    if backend == 'llamacpp':
+        return {'efforts': [], 'source': 'template', 'default': '', 'coeffs': {}}
     return None
 
 
@@ -526,8 +540,9 @@ class Inspection:
             tensors=len(names), files=count, bytes=total,
             context=meta.get(arch + '.context_length'), layers=meta.get(arch + '.block_count'))
         mtp = meta.get(arch + '.nextn_predict_layers')
+        has_mtp = (isinstance(mtp, int) and mtp > 0) or any('nextn' in n for n in names)
         self.report['features'] = dict(text='present', vision='external',
-            mtp='present' if isinstance(mtp, int) and mtp > 0 or any('nextn' in n for n in names) else 'unknown',
+            mtp='present' if has_mtp else 'absent',
             tokenizer='present' if tokenizer.get('count', 0) else 'unknown',
             template='present' if meta.get('tokenizer.chat_template') else 'unknown')
         self.check('gguf_directory', 'pass', 'GGUF 目录与分片检查通过', 'GGUF directory and shards checked', f'{len(names)} tensors / {count} files')
@@ -593,6 +608,17 @@ class Inspection:
                         asset = self.gguf(self.path(draft))
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
+        if self.p['Backend'] == 'llamacpp':
+            drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
+            mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
+            draft = self.p.get('DraftModel')
+            if mode == 'mtp' and not draft and not has_mtp:
+                self.check(
+                    'llama_mtp_missing', 'error',
+                    '模型未包含内置 MTP 预测层，请关闭投机解码或指定外部草稿模型',
+                    'Model does not contain embedded MTP layers; disable speculative decoding or select an external draft model',
+                    'SpeculativeMode', 'config', 'disable_speculative',
+                )
         if self.p.get('Vision'):
             if self.p['Backend'] == 'polystrata':
                 explicit = self.p.get('Mmproj')
