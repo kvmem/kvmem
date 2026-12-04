@@ -91,26 +91,42 @@ Windows 独立运行包已内置 Python 与运行时依赖，无需提前安装 
 
 ## 实测性能与效果演示
 
-### 16 GB 显存跑 256K：不用 KVMem vs 开启 KVMem（同卡、同模型实测）
+### 16 GB 显存跑 256K：不用 KVMem vs. 开启 KVMem（同卡、同模型实测）
 
-在 16 GB 消费级显卡上跑满 **256K 长上下文**（单并发、贪婪解码、关闭投机草稿）时，KVMem 决定了“**直接 OOM 爆显存 / 速度雪崩**”与“**显存稳锁预算内、全程不掉速**”的区别：
+在 16 GB 消费级显卡上跑满 **256K 长上下文**（单并发、贪婪解码、严格同卡同模型对照），KVMem 决定了“**直接 OOM 爆显存 / 速度雪崩**”与“**显存稳锁预算内、全程高效推理**”的区别：
 
-| 架构与测试平台 | 关闭 KVMem（原生 256K 上下文） | 开启 KVMem（`B=32K, R=4K`，256K 上下文） | 实测对比 |
-| --- | --- | --- | --- |
-| **稠密 27B（`NInfer v0.19.1`）**<br>RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S`（`int8` KV） | **启动即 OOM 崩溃（无法运行）**<br>加载权重后仅余 `3.86 GiB`（`4,148 MiB`），而原生 256K 需要 `8.51 GiB`（显式容量）或 `9.80 GiB`（自动容量+余量） | **稳锁预算内完整跑通 256K**<br>**573.6 tok/s** prefill · **28.7 tok/s** 纯生成（32K→254K 零衰减）· 峰值显存 **12.73 GiB** · **3/3 (100%)** 精准召回（TTFT **2.90 s**） | 原生 256K 无法启动；KVMem 峰值仅 **12.73 GiB**，还剩 **>3.2 GiB** 显存余量 |
-| **MoE 26.4B（`PolyStrata v0.19.poly2`）**<br>RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S`（`fp8` KV） | **专家被迫驱逐，速度雪崩 2.7 倍**<br>常驻专家掉出显存（动态模式 `3,072 -> 2,737`，全量模式 `2,269 -> 2,154`）；256K 跌至 **249.4 tok/s** prefill · **18.16 tok/s** 生成（单轮 `262.1 s`） | **3,072/3,072 专家 100% 常驻显存**<br>**677.2 tok/s** 增量 prefill · **48.94 tok/s** 纯生成（单轮 `96.5 s`）· 峰值显存 **14.72 GiB** · **3/3 (100%)** 召回（TTFT **1.36 s**） | 256K **生成提速 2.70×**、**Prefill 提速 2.72×**，全程零专家驱逐 |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-256k-ab-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-256k-ab-zh-light.svg">
+  <img alt="16 GB 显存跑满 256K：关闭 vs 开启 KVMem（NInfer RTX 5060 Ti 与 PolyStrata RTX 3080 Ti）" src="docs/assets/benchmarks/bench-256k-ab-zh-light.svg" width="100%">
+</picture>
+
+- **稠密 27B（`NInfer v0.19.1` · RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S`）：** 不用 KVMem 时加载完权重仅余 `3.86 GiB`，原生 256K 所需 `8.51–9.80 GiB` **启动即 OOM 无法运行**；开启 KVMem（`B=32K, R=4K`）后三组配置均稳锁 16 GB 内通过 **3/3 召回**。在同一 27B 基座下关闭 n-gram（`--ngram-draft-tokens 0`）对比纯神经网络投机解码，**自适应 MTP 以 254K `52.2 tok/s` 胜出**（五轮均值 `49.4`、召回 `78.6`、峰值显存 **`13.50 GiB`**、相对无草稿 `28.7 tok/s` 提速 **`1.82×`**），领先 `Q3_K_M` 版 **DFlash2-5**（`49.4 tok/s`、五轮均值 `43.1`、峰值显存 `14.40 GiB`）。
+- **MoE 26.4B（`PolyStrata v0.19.poly2` · RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S`）：** 不用 KVMem 时到 128K 显存即吃紧并被迫驱逐专家（`3,072 -> 2,737`），256K 跌至 `18.16 tok/s`；开启 KVMem 后 **3,072/3,072 专家 100% 常驻显存**，256K 保持 **`48.94 tok/s`** 生成（**`2.70×` 提速**）与 **`677.2 tok/s`** 增量 Prefill（**`2.72×` 提速**）。
+- **长程召回零失真：** 所有开启 KVMem 的 256K 实测在 32K、128K、256K 三段大海捞针提问中全部取得 **3/3 (100%)** 精准命中。
 
 <details>
-<summary>展开 32K → 256K 逐阶段衰减对照与三段大海捞针实测明细</summary>
+<summary>展开 256K 详细对照表：NInfer 5060 Ti（OOM / 无草稿 / MTP / DFlash2）与 PolyStrata 32K → 256K 逐段曲线</summary>
 
-| 上下文阶段 | NInfer RTX 5060 Ti 16 GB（开启 KVMem）<br>Prefill / Decode / 显存 | PolyStrata RTX 3080 Ti 16 GB（**关闭** KVMem）<br>增量 Prefill / Decode / 专家命中 | PolyStrata RTX 3080 Ti 16 GB（**开启** KVMem）<br>增量 Prefill / Decode / 专家命中 |
-| --- | ---: | ---: | ---: |
-| **32K** | 708.6 / 28.8 tok/s | 1133.5 / 48.27 tok/s (`100.0%`) | 949.7 / **49.50 tok/s** (`100.0%`) |
-| **64K** | 566.2 / 28.7 tok/s | 840.7 / 39.97 tok/s (`100.0%`) | 706.2 / **46.27 tok/s** (`100.0%`) |
-| **128K** | 577.4 / 28.7 tok/s | 399.0 / 26.20 tok/s (`97.6%`) | 698.5 / **43.34 tok/s** (`100.0%`) |
-| **192K** | 574.6 / 28.7 tok/s | 310.3 / 21.62 tok/s (`97.4%`) | 699.8 / **44.89 tok/s** (`100.0%`) |
-| **256K** | **573.6 / 28.7 tok/s** (`12.73 GiB`) | 249.4 / 18.16 tok/s (`95.0%`) | **677.2 / 48.94 tok/s** (`100.0%`, `14.72 GiB`) |
-| **256K 召回** | TTFT **2.90 s** / **28.8** tok/s · **3/3 (100%)** | 墙钟 `7.80 s` / 19.55 tok/s · `3/3` | 读入 **1.36 s** / **47.26** tok/s · **3/3 (100%)** |
+#### RTX 5060 Ti 16 GB · `Qwen3.8-27B GSQ-RCO IQ3_S`（`NInfer v0.19.1`，`INT8` KV，`--ngram-draft-tokens 0`）
+
+| 测试模式 | 峰值显存 | 32K–254K 均值生成 | 254K 终轮 Prefill / Decode | 相对无草稿提速 | 草稿接受率（T1–T5 / 召回） | 254K 召回表现 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **关闭 KVMem**（`--no-kvmem`） | `15.64 GiB`（OOM） | — | **启动即 OOM (`rc=1`)** | — | — | 无法启动 |
+| **KVMem · 无草稿**（`--spec none`） | **`12.73 GiB`** | `28.7 tok/s` | `573.6` / `28.7 tok/s` | `1.00×` | — | TTFT `2.86 s` · `28.8 tok/s` · **3/3** |
+| **KVMem · 自适应 MTP（★ 最快）** | **`13.50 GiB`** | **`49.4 tok/s`** | `568.8` / **`52.2 tok/s`** | **`1.82×`**（均值 `1.72×`） | **`52.5%`** / **`96.7%`** | TTFT `3.00 s` · **`78.6 tok/s`** · **3/3** |
+| **KVMem · DFlash2-5（`Q3_K_M`）** | `14.40 GiB` | `43.1 tok/s` | `569.6` / `49.4 tok/s` | `1.72×`（均值 `1.50×`） | `29.7%` / `40.0%` | TTFT **`2.61 s`** · `51.2 tok/s` · **3/3** |
+
+#### RTX 3080 Ti Laptop 16 GB · `Inkling 2 Mini IQ3_S`（`PolyStrata v0.19.poly2`，`FP8` KV，关闭草稿）
+
+| 上下文阶段 | 关闭 KVMem（动态模式，`3,072 -> 2,737` 专家） | 开启 KVMem（`B=32K, R=4K`，`3,072/3,072` 专家） |
+| --- | ---: | ---: |
+| **32K** | 1133.5 / 48.27 tok/s (`100.0%`) | 949.7 / **49.50 tok/s** (`100.0%`) |
+| **64K** | 840.7 / 39.97 tok/s (`100.0%`) | 706.2 / **46.27 tok/s** (`100.0%`) |
+| **128K** | 399.0 / 26.20 tok/s (`97.6%`) | 698.5 / **43.34 tok/s** (`100.0%`) |
+| **192K** | 310.3 / 21.62 tok/s (`97.4%`) | 699.8 / **44.89 tok/s** (`100.0%`) |
+| **256K** | 249.4 / 18.16 tok/s (`95.0%`) | **677.2 / 48.94 tok/s** (`100.0%`, `14.72 GiB`) |
+| **256K 召回** | 墙钟 `7.80 s` / 19.55 tok/s · `3/3` | 读入 **1.36 s** / **47.26** tok/s · **3/3 (100%)** |
 
 </details>
 
@@ -118,14 +134,25 @@ Windows 独立运行包已内置 Python 与运行时依赖，无需提前安装 
 
 ### 四大后端 12–16 GB 显卡 256K 实测总览（开启 KVMem）
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-4backends-256k-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-4backends-256k-zh-light.svg">
+  <img alt="四大原生后端 256K 长上下文实测总览（12-16 GB 消费级显卡）" src="docs/assets/benchmarks/bench-4backends-256k-zh-light.svg" width="100%">
+</picture>
+
+<details>
+<summary>展开四大后端 256K 详细配置表与原始报告链接</summary>
+
 | 后端 | 测试平台、模型与 KV 格式 | 256K Prefill / Decode | 峰值显存 | 详细报告 |
 | --- | --- | ---: | ---: | --- |
-| **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7（`FP8` KV） | **764.9 / 103.9** tok/s（终轮 **109.2**） | **14.31 GiB** | [Task 2 日志](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) |
-| **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2（`INT8` KV）<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S`，无草稿（`INT8` KV） | — / **62.1** tok/s（终轮 **67.5–84.3**）<br>**573.6 / 28.7** tok/s（**3/3** 召回） | **14.83 GiB**<br>**12.73 GiB** | [DFlash2 报告](docs/dflash2-kvmem-integration.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
-| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.72 GiB**<br>< 12 GB | [256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
-| **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3（`Q5_0` KV） | **253.4 / 33.3** tok/s（终轮 **38.2**） | **15.23 GiB** | [性能报告](docs/recommended-config-performance.md) |
+| **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7（`FP8` KV · Task 2） | **764.9 / 103.9** tok/s（终轮 **109.2**） | **14.31 GiB** | [Task 2 日志](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) |
+| **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2-5 `Q4_K_M`（`INT8` KV · Task 2）<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S` + 自适应 MTP（`INT8` KV · 256K 对比） | — / **62.1** tok/s（终轮 **67.5–84.3**）<br>**568.8 / 52.2** tok/s（**3/3** 召回，召回 **78.6**） | **14.83 GiB**<br>**13.50 GiB** | [DFlash2 报告](docs/dflash2-kvmem-integration.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV · 256K 对比）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.72 GiB**<br>< 12 GB | [256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3（`Q5_0` KV · Task 2） | **253.4 / 33.3** tok/s（终轮 **38.2**） | **15.23 GiB** | [性能报告](docs/recommended-config-performance.md) |
 
-*以上每行均对应各自报告中的特定硬件、量化精度与启动配置，不代表跨显卡或不同配置下的通用表现。*
+</details>
+
+*以上每行均对应各自报告中的特定硬件、量化精度、投机模式与测试负载，不代表跨显卡或不同配置下的通用表现。*
 
 ### 16 GB 显卡上的 `xhigh` 深度推理演示（鹈鹕骑行）
 
