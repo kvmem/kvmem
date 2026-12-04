@@ -177,6 +177,20 @@ llama_memory_kvmem_mtp::llama_memory_kvmem_mtp(
         if (!ikt || ikt->ne[1] != kv_size_ || ikt->nb[1] != ggml_row_size(ikt->type, ikt->ne[0])) {
             throw std::runtime_error("KVMem MTP indexer cache layout does not match packed K transfers");
         }
+        if (target_->multi_gpu()) {
+            auto * buffer = ikt->buffer ? ikt->buffer : ikt->view_src ? ikt->view_src->buffer : nullptr;
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                if (!buffer || !ggml_backend_buffer_is_meta(buffer)) {
+                    throw std::runtime_error("tensor MTP follower requires Meta indexer KV buffers");
+                }
+            } else {
+                auto * expected = model.dev_layer(static_cast<int>(il_graph_));
+                auto * actual = buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer)) : nullptr;
+                if (actual != expected) {
+                    throw std::runtime_error("multi-GPU MTP follower indexer KV is not on its nextn layer GPU");
+                }
+            }
+        }
         idx_type_k_ = ikt->type;
         idx_n_embd_k_ = static_cast<uint32_t>(ikt->ne[0]);
         idx_raw_cfg_ = {};

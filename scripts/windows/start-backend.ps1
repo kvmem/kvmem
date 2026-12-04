@@ -123,6 +123,15 @@ if ($Backend -eq 'ninfer') {
         throw 'KVMem disables legacy --lookup-ngram; use -NgramDrafts and -NgramMinMatch'
     }
 }
+if ($Backend -eq 'llamacpp') {
+    $capabilities.supported_combinations = @{
+        multi_gpu = @{
+            host_history = 'shared'; mode = 'layer'; modes = @('layer', 'tensor');
+            tensor_split = $true; multi_gpu_min_revision = 1; max_devices = 8;
+            max_concurrency = 1; cuda_only = $true
+        }
+    }
+}
 if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
@@ -276,32 +285,81 @@ if ([IO.Path]::GetExtension($Model) -ne $capabilities.model_format) {
     throw "$Backend requires a $($capabilities.model_format) model"
 }
 if (!$Gpu -or $Gpu.Trim() -eq '-1') { throw 'Select a GPU UUID with -Gpu or CUDA_VISIBLE_DEVICES' }
-if ($Backend -eq 'ninfer') {
+if ($Backend -in @('ninfer', 'llamacpp')) {
     $gpuIds = @($Gpu.Split(',') | ForEach-Object { $_.Trim() })
     if ($gpuIds.Count -gt 8 -or @($gpuIds | Where-Object { !$_ -or $_ -eq '-1' }).Count -or
         @($gpuIds | Select-Object -Unique).Count -ne $gpuIds.Count) {
-        throw 'ninfer requires 1..8 distinct GPU UUIDs in -Gpu, in stage order'
+        throw "$Backend requires 1..8 distinct GPU UUIDs in -Gpu, in stage order"
     }
     $Gpu = $gpuIds -join ','
-    if ($StageLayers.Count -and ($gpuIds.Count -lt 2 -or $StageLayers.Count -ne $gpuIds.Count -or
-        @($StageLayers | Where-Object { $_ -eq 0 }).Count)) {
-        throw 'StageLayers requires one positive layer count per GPU and at least two GPUs'
-    }
-    if ($TensorParallel -and ($gpuIds.Count -lt 2 -or $StageLayers.Count)) {
-        throw 'TensorParallel requires at least two GPUs and cannot be combined with StageLayers'
-    }
-    if ($TensorSplit.Count -and (!$TensorParallel -or $TensorSplit.Count -ne $gpuIds.Count -or
-        @($TensorSplit | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) -or $_ -le 0 }).Count)) {
-        throw 'TensorSplit requires TensorParallel and one finite positive weight per GPU in UUID order'
-    }
-    $totalTensorWeight = [double]0
-    foreach ($weight in $TensorSplit) { $totalTensorWeight += $weight }
-    if ([double]::IsInfinity($totalTensorWeight)) { throw 'TensorSplit total weight must be finite' }
-    if (@($WorkerArgs | Where-Object { $_ -match '^--(device|devices|stage-layers|tensor-parallel|tensor-split|tensor-attention)(=|$)' }).Count) {
-        throw 'Use -Gpu, -StageLayers, -TensorParallel and -TensorSplit to configure ninfer devices'
-    }
-    if (@($WorkerArgs | Where-Object { $_ -match '^--default-thinking-budget(=|$)' }).Count) {
-        throw 'Use -ThinkingBudget to configure the ninfer thinking budget'
+    if ($Backend -eq 'ninfer') {
+        if ($StageLayers.Count -and ($gpuIds.Count -lt 2 -or $StageLayers.Count -ne $gpuIds.Count -or
+            @($StageLayers | Where-Object { $_ -eq 0 }).Count)) {
+            throw 'StageLayers requires one positive layer count per GPU and at least two GPUs'
+        }
+        if ($TensorParallel -and ($gpuIds.Count -lt 2 -or $StageLayers.Count)) {
+            throw 'TensorParallel requires at least two GPUs and cannot be combined with StageLayers'
+        }
+        if ($TensorSplit.Count -and (!$TensorParallel -or $TensorSplit.Count -ne $gpuIds.Count -or
+            @($TensorSplit | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) -or $_ -le 0 }).Count)) {
+            throw 'TensorSplit requires TensorParallel and one finite positive weight per GPU in UUID order'
+        }
+        $totalTensorWeight = [double]0
+        foreach ($weight in $TensorSplit) { $totalTensorWeight += $weight }
+        if ([double]::IsInfinity($totalTensorWeight)) { throw 'TensorSplit total weight must be finite' }
+        if (@($WorkerArgs | Where-Object { $_ -match '^--(device|devices|stage-layers|tensor-parallel|tensor-split|tensor-attention)(=|$)' }).Count) {
+            throw 'Use -Gpu, -StageLayers, -TensorParallel and -TensorSplit to configure ninfer devices'
+        }
+        if (@($WorkerArgs | Where-Object { $_ -match '^--default-thinking-budget(=|$)' }).Count) {
+            throw 'Use -ThinkingBudget to configure the ninfer thinking budget'
+        }
+    } else {
+        if ($TensorParallel -and $gpuIds.Count -lt 2) {
+            throw 'TensorParallel requires 2..8 distinct GPU UUIDs'
+        }
+        if ($TensorSplit.Count -and ($gpuIds.Count -lt 2 -or $TensorSplit.Count -ne $gpuIds.Count -or
+            @($TensorSplit | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) -or $_ -le 0 }).Count)) {
+            throw 'TensorSplit requires at least two GPUs and one finite positive weight per GPU in UUID order'
+        }
+        $totalTensorWeight = [double]0
+        foreach ($weight in $TensorSplit) { $totalTensorWeight += $weight }
+        if ([double]::IsInfinity($totalTensorWeight)) { throw 'TensorSplit total weight must be finite' }
+        if ($gpuIds.Count -gt 1) {
+            if ($Concurrency -gt 1) {
+                throw 'llama.cpp multi-GPU currently supports single concurrency (Concurrency=1)'
+            }
+            if (@($WorkerArgs | Where-Object { $_ -match '^(--device|-dev|--split-mode|-sm|--tensor-split|-ts)(=|$)' }).Count) {
+                throw 'Use -Gpu, -TensorParallel and -TensorSplit to configure llama.cpp multi-GPU'
+            }
+            $nglOverride = $null
+            $hasMoeCache = $false
+            for ($idxArg = 0; $idxArg -lt $WorkerArgs.Count; $idxArg++) {
+                $tok = $WorkerArgs[$idxArg]
+                if (($tok -eq '--n-gpu-layers' -or $tok -eq '-ngl') -and $idxArg + 1 -lt $WorkerArgs.Count) {
+                    $nglOverride = $WorkerArgs[$idxArg + 1]
+                } elseif ($tok -match '^(?:--n-gpu-layers|-ngl)=(.+)$') {
+                    $nglOverride = $Matches[1]
+                } elseif ($tok -eq '--moe-cache-mib' -and $idxArg + 1 -lt $WorkerArgs.Count) {
+                    $mibVal = [double]0
+                    if (![double]::TryParse($WorkerArgs[$idxArg + 1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$mibVal) -or $mibVal -gt 0) {
+                        $hasMoeCache = $true
+                    }
+                } elseif ($tok -match '^--moe-cache-mib=(.+)$') {
+                    $mibVal = [double]0
+                    if (![double]::TryParse($Matches[1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$mibVal) -or $mibVal -gt 0) {
+                        $hasMoeCache = $true
+                    }
+                } elseif ($tok -match '^--moe-cache-cpu-share(=|$)') {
+                    $hasMoeCache = $true
+                }
+            }
+            if ($null -ne $nglOverride -and $nglOverride -notin @('all', '-2')) {
+                throw 'llama.cpp multi-GPU requires --n-gpu-layers all'
+            }
+            if ($TensorParallel -and $hasMoeCache) {
+                throw 'Tensor parallelism does not support --moe-cache-mib; use layer split or disable MoE cache'
+            }
+        }
     }
 }
 if (!$KvType) { $KvType = if ($Backend -eq 'ninfer') { 'int8' } else { 'q8_0' } }
@@ -376,12 +434,15 @@ if ($Backend -eq 'ninfer') {
     if (($effectiveK -in $quantized) -ne ($effectiveV -in $quantized)) {
         throw 'llama.cpp cannot mix floating-point and quantized K/V; choose q8_0/q5_0/q4_0 for both, or f16/f32 for both'
     }
-    foreach ($name in @('StageLayers', 'TensorParallel', 'TensorSplit', 'FastPrefill', 'NgramDrafts', 'NgramMinMatch', 'DeviceProfile', 'CpuVisionIdleSeconds')) {
+    foreach ($name in @('StageLayers', 'FastPrefill', 'NgramDrafts', 'NgramMinMatch', 'DeviceProfile', 'CpuVisionIdleSeconds')) {
         if ($PSBoundParameters.ContainsKey($name)) { throw "-$name configures ninfer; use llama native options in -WorkerArgs" }
     }
     if ($SpeculativeMode -ne 'none') {
         $nativeArgsSpec = @('--spec-type', $(if ($SpeculativeMode -eq 'mtp') { 'draft-mtp' } else { 'draft-dflash' }), '--spec-draft-n-max', "$MtpDrafts")
         if ($DraftModel) { $nativeArgsSpec += @('--spec-draft-model', $DraftModel) }
+        if ($gpuIds.Count -gt 1 -and !@($WorkerArgs | Where-Object { $_ -match '^--kvmem-mtp-state(=|$)' }).Count) {
+            $nativeArgsSpec += @('--kvmem-mtp-state', 'snapshots')
+        }
     } else { $nativeArgsSpec = @() }
     $nativeArgs = @('-m', $Model, '--host', $ListenHost, '--port', "$Port", '-c', "$resolvedContext",
         '-n', $(if ($MaxTokens -eq 0) { '-1' } else { "$MaxTokens" }), '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve",
@@ -414,6 +475,17 @@ if ($Backend -eq 'ninfer') {
         if (!(Test-Path -LiteralPath $Mmproj -PathType Leaf) -or [IO.Path]::GetExtension($Mmproj) -ne '.gguf') { throw 'Mmproj must be an existing matching GGUF file' }
         $nativeArgs += @('--mmproj', (Resolve-Path -LiteralPath $Mmproj).Path,
             $(if ($VisionResidency -eq 'cpu') { '--no-mmproj-offload' } else { '--mmproj-offload' }), '--image-max-tokens', "$VisionTokens")
+    }
+    if ($gpuIds.Count -gt 1) {
+        $cudaDevices = @((0..($gpuIds.Count - 1)) | ForEach-Object { "CUDA$_" }) -join ','
+        $nativeArgs += @('--device', $cudaDevices, '--split-mode', $(if ($TensorParallel) { 'tensor' } else { 'layer' }))
+        if (!@($WorkerArgs | Where-Object { $_ -match '^(--n-gpu-layers|-ngl)(=|$)' }).Count) {
+            $nativeArgs += @('--n-gpu-layers', 'all')
+        }
+        if ($TensorSplit.Count) {
+            $weights = @($TensorSplit | ForEach-Object { $_.ToString('G17', [Globalization.CultureInfo]::InvariantCulture) })
+            $nativeArgs += @('--tensor-split', ($weights -join ','))
+        }
     }
 }
 if ($ApiKey) { $nativeArgs += @('--api-key', $ApiKey) }
@@ -479,7 +551,8 @@ $fullQueryReplay = $Backend -eq 'ninfer' -and $RecallStrategy -ne 'layerwise' -a
     ($scoringParameters.QueryMaxTokens -eq 0 -or $scoringParameters.QueryReplayMaxTokens -eq 0)
 $legacyOverlay = $VisionResidency -eq 'overlay' -and $RecallStrategy -eq 'legacy'
 $autoKeepBands = ($tokenPlan.sources.SinkTokens -eq 'auto') -or ($tokenPlan.sources.RecentTokens -eq 'auto')
-$strictProbe = $fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0
+$llamaMultiGpu = $Backend -eq 'llamacpp' -and ($gpuIds.Count -gt 1 -or $TensorParallel -or $TensorSplit.Count -gt 0)
+$strictProbe = $fullQueryReplay -or $legacyOverlay -or $Lora -or ($Backend -eq 'ninfer' -and $TensorParallel) -or $llamaMultiGpu -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0
 if ($strictProbe -or $autoKeepBands) {
     $probeInfo = New-KVMemProcessInfo $Worker @('--kvmem-capabilities')
     $probeInfo.RedirectStandardOutput = $true
@@ -524,7 +597,12 @@ if ($strictProbe -or $autoKeepBands) {
         if ($Lora -and (!$loraCapability -or $loraCapability.Value -isnot [bool] -or !$loraCapability.Value)) {
             throw 'Worker does not support fixed LoRA; update the llama.cpp worker'
         }
-        if ($TensorParallel -and (!$revision -or
+        if ($Backend -eq 'llamacpp' -and $llamaMultiGpu) {
+            $mgpuRev = if ($contract) { $contract.PSObject.Properties['multi_gpu_revision'] } else { $null }
+            if (!$mgpuRev -or ($mgpuRev.Value -isnot [int] -and $mgpuRev.Value -isnot [long]) -or $mgpuRev.Value -lt 1) {
+                throw 'This llama.cpp worker does not support KVMem CUDA multi-GPU; update the llama.cpp worker'
+            }
+        } elseif ($TensorParallel -and (!$revision -or
             ($revision.Value -isnot [int] -and $revision.Value -isnot [long]) -or $revision.Value -lt 1)) {
             throw 'Worker does not support KVMem heads tensor parallelism; update the complete NInfer package'
         }

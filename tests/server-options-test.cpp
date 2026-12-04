@@ -188,6 +188,10 @@ int main() {
     rejects([&] { parse("--threads-http", "3x"); });
     parse("--device", "CUDA1"); parse("-mg", "0"); parse("-sm", "none");
     check(o.device_names == "CUDA1" && o.main_gpu == 0 && o.split_mode == LLAMA_SPLIT_MODE_NONE);
+    parse("--device", "CUDA0,CUDA1"); parse("--split-mode", "tensor");
+    check(o.device_names == "CUDA0,CUDA1" && o.split_mode == LLAMA_SPLIT_MODE_TENSOR && o.split_mode_set);
+    parse("--split-mode", "layer");
+    check(o.split_mode == LLAMA_SPLIT_MODE_LAYER && o.split_mode_set);
     parse("-ts", "3/1"); check(o.tensor_split == std::vector<float>({3, 1}));
     parse("-ts", "0,0"); check(o.tensor_split == std::vector<float>({0, 0}));
     for (const char * bad : {"", "1,", "-1,1", "nan,1", "1x,2", "3e38,3e38"})

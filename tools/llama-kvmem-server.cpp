@@ -940,6 +940,16 @@ int main(int argc, char ** argv) {
     if (argc == 2 && std::string(argv[1]) == "--kvmem-capabilities") {
         auto contract = json::parse(kvmem::launch_capabilities("llamacpp"));
         contract["fixed_lora"] = true;
+#if defined(GGML_USE_CUDA) && !defined(GGML_USE_HIP)
+        contract["multi_gpu_revision"] = 1;
+        contract["multi_gpu"] = {
+            {"modes", {"layer", "tensor"}},
+            {"tensor_split", true},
+            {"max_devices", 8},
+            {"max_concurrency", 1},
+            {"cuda_only", true},
+        };
+#endif
 #ifdef LLAMA_SUBPROCESS
         contract["mcp_stdio"] = true;
 #endif
@@ -1408,9 +1418,21 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "KVMEM_STARTUP_ERROR DFlash2 requires --spec-draft-model and one GPU\n");
         return 1;
     }
-    if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR && st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state != 0) {
-        fprintf(stderr, "KVMEM_STARTUP_ERROR tensor KVMem currently supports MTP snapshots only; use --kvmem-mtp-state snapshots\n");
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+            (options.moe_cache_size > 0 || options.moe_cache_cpu_share > 0.0f ||
+             config_sources.contains("--moe-cache-cpu-share"))) {
+        fprintf(stderr, "KVMEM_STARTUP_ERROR --moe-cache-mib / --moe-cache-cpu-share is not supported with --split-mode tensor; use --split-mode layer or omit MoE cache options\n");
         return 1;
+    }
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR && st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state != 0) {
+        if (st.kparams.mtp_state == 2 && !config_sources.contains("--kvmem-mtp-state")) {
+            st.kparams.mtp_state = 0;
+            llama_kvmem_set_params(&st.kparams);
+            LOG_INF("srv    KVMEM tensor split supports MTP snapshots; auto-selecting --kvmem-mtp-state snapshots\n");
+        } else {
+            fprintf(stderr, "KVMEM_STARTUP_ERROR tensor KVMem currently supports MTP snapshots only; use --kvmem-mtp-state snapshots\n");
+            return 1;
+        }
     }
     if (device_config.devices.size() > 2 && st.spec_enabled && mparams.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
             (!st.kparams.enabled || st.kparams.mtp_state == 1 ||
@@ -1878,14 +1900,24 @@ int main(int argc, char ** argv) {
             {"pci_bus_id", info.device_id ? json(info.device_id) : json(nullptr)}});
     };
     if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-        for (int i = 0; i < llama_model_n_devices(st.model); ++i)
-            add_monitor_device(llama_model_get_device(st.model, i));
+        for (int i = 0; i < llama_model_n_devices(st.model); ++i) {
+            auto * dev = llama_model_get_device(st.model, i);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+                for (size_t j = 0; j < ggml_backend_meta_device_count(dev); ++j)
+                    add_monitor_device(ggml_backend_meta_device_get(dev, j));
+            } else {
+                add_monitor_device(dev);
+            }
+        }
     } else {
         for (int i = 0; i < llama_model_n_layer(st.model); ++i) add_monitor_device(kvmem_model_layer_device(st.model, i));
         add_monitor_device(kvmem_model_layer_device(st.model, -1));
     }
     props["execution"] = {{"monitor_devices", monitor_devices},
         {"mode", monitor_devices.size() < 2 ? "single" : mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR ? "tensor" : "layer"}};
+    if (monitor_devices.size() >= 2 && !options.tensor_split.empty()) {
+        props["execution"]["tensor_split"] = options.tensor_split;
+    }
     props["kvmem"]["vision"] = startup["vision"];
     props["kvmem"]["parallel"] = options.parallel;
     props["kvmem"]["enabled"] = options.enabled;

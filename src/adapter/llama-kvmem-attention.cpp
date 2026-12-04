@@ -41,11 +41,8 @@ struct llama_memory_kvmem::AttentionSampler {
         ~Device() { if(allocator) ggml_gallocr_free(allocator); if(backend) ggml_backend_free(backend); }
     };
     std::map<ggml_backend_dev_t,std::unique_ptr<Device>> devices;
-    void qualify(const AttentionCapture& capture,const std::vector<uint32_t>& rows,uint32_t block,
-        const std::vector<std::vector<float>>& actual,double tolerance=2e-3) {
-        const auto* enabled=std::getenv("KVMEM_ATTENTION_VERIFY");
-        if(!enabled || enabled[0]!='1') return;
-        if(capture.max_bias!=0) throw std::runtime_error("attention oracle requires zero ALiBi bias");
+    std::vector<std::vector<double>> oracle_single(const AttentionCapture& capture,
+        const std::vector<uint32_t>& rows,uint32_t block) {
         auto* q=capture.query;auto* k=capture.key;auto* mask=capture.mask;
         std::vector<uint8_t> query_bytes(ggml_nbytes(q)),key_bytes(ggml_nbytes(k));
         ggml_backend_tensor_get(q,query_bytes.data(),0,query_bytes.size());
@@ -55,14 +52,15 @@ struct llama_memory_kvmem::AttentionSampler {
             else ggml_get_type_traits(type)->to_float(data,output,count);
         };
         const auto dim=size_t(q->ne[0]),heads=size_t(q->ne[2]),tokens=size_t(k->ne[1]);
-        std::vector<float> query(dim),key(dim),causal(tokens);
+        const auto blocks=tokens/block;
+        std::vector<float> query(dim),key(dim);
         std::vector<uint8_t> mask_bytes(ggml_row_size(mask->type,mask->ne[0]));
-        double worst=0;
+        std::vector<std::vector<double>> out(rows.size(),std::vector<double>(blocks));
         for(size_t sample=0;sample<rows.size();++sample) {
             ggml_backend_tensor_get(mask,mask_bytes.data(),size_t(rows[sample])*mask->nb[1],mask_bytes.size());
             std::vector<float> mask_row(size_t(mask->ne[0]));
             decode(mask->type,mask_bytes.data(),mask_row.data(),mask->ne[0]);
-            std::vector<double> expected(actual[sample].size());
+            auto& expected=out[sample];
             for(size_t head=0;head<heads;++head) {
                 decode(q->type,query_bytes.data()+size_t(rows[sample])*q->nb[1]+head*q->nb[2],query.data(),dim);
                 std::vector<double> logits(tokens);
@@ -80,14 +78,52 @@ struct llama_memory_kvmem::AttentionSampler {
                 for(auto& value:logits) denominator+=value=std::exp(value-maximum);
                 for(size_t token=0;token<tokens;++token) expected[token/block]+=logits[token]/denominator/heads;
             }
-            for(size_t page=0;page<expected.size();++page) {
-                if(!std::isfinite(expected[page]) || !std::isfinite(actual[sample][page])) {
+        }
+        return out;
+    }
+    void qualify(const AttentionCapture& capture,const std::vector<uint32_t>& rows,uint32_t block,
+        const std::vector<std::vector<float>>& actual,double tolerance=2e-3) {
+        const auto* enabled=std::getenv("KVMEM_ATTENTION_VERIFY");
+        if(!enabled || enabled[0]!='1') return;
+        if(capture.max_bias!=0) throw std::runtime_error("attention oracle requires zero ALiBi bias");
+        auto* q=capture.query;auto* k=capture.key;
+        const auto blocks=size_t(k->ne[1])/block;
+        std::vector<std::vector<double>> expected;
+        const size_t key_shards=ggml_backend_meta_buffer_n_simple(k->buffer);
+        if(key_shards>0) {
+            const auto total_heads=size_t(q->ne[2]);
+            expected.assign(rows.size(),std::vector<double>(blocks,0.0));
+            const bool meta_mask=capture.mask->buffer && ggml_backend_meta_buffer_n_simple(capture.mask->buffer)>0;
+            size_t seen_heads=0;
+            for(size_t j=0;j<key_shards;++j) {
+                ggml_tensor* q_j=ggml_backend_meta_buffer_get_simple_tensor(q,j);
+                ggml_tensor* k_j=ggml_backend_meta_buffer_get_simple_tensor(k,j);
+                ggml_tensor* mask_j=meta_mask ? ggml_backend_meta_buffer_get_simple_tensor(capture.mask,j) : capture.mask;
+                if(!q_j || q_j->ne[2]==0) continue;
+                if(!k_j || k_j->ne[2]<=0 || !mask_j)
+                    throw std::runtime_error("attention oracle Meta shard mismatch");
+                AttentionCapture shard{q_j,k_j,mask_j,capture.scale,capture.max_bias,capture.softcap,capture.layer};
+                const auto part=oracle_single(shard,rows,block);
+                const double weight=double(q_j->ne[2])/double(total_heads);
+                for(size_t sample=0;sample<rows.size();++sample)
+                    for(size_t page=0;page<blocks;++page)
+                        expected[sample][page]+=part[sample][page]*weight;
+                seen_heads+=size_t(q_j->ne[2]);
+            }
+            if(seen_heads!=total_heads) throw std::runtime_error("attention oracle Meta head mismatch");
+        } else {
+            expected=oracle_single(capture,rows,block);
+        }
+        double worst=0;
+        for(size_t sample=0;sample<rows.size();++sample) {
+            for(size_t page=0;page<expected[sample].size();++page) {
+                if(!std::isfinite(expected[sample][page]) || !std::isfinite(actual[sample][page])) {
                     kvmem_diag("KVMEM_ATTENTION_ORACLE_INVALID layer=%d row=%u page=%zu expected=%g actual=%g q=%s k=%s\n",
-                        capture.layer,rows[sample],page,expected[page],actual[sample][page],
+                        capture.layer,rows[sample],page,expected[sample][page],actual[sample][page],
                         ggml_type_name(q->type),ggml_type_name(k->type));
                     throw std::runtime_error("attention oracle found a non-finite probability");
                 }
-                worst=std::max(worst,std::abs(expected[page]-actual[sample][page]));
+                worst=std::max(worst,std::abs(expected[sample][page]-actual[sample][page]));
             }
         }
         kvmem_diag("KVMEM_ATTENTION_ORACLE layer=%d rows=%zu max_abs=%.8g\n",capture.layer,rows.size(),worst);
@@ -95,12 +131,10 @@ struct llama_memory_kvmem::AttentionSampler {
         // route against dense represented Q/K rather than another GPU kernel.
         if(worst>tolerance) throw std::runtime_error("attention sampler differs from dense FP64 oracle");
     }
-    std::vector<std::vector<float>> run(const AttentionCapture& capture,
-                                        const std::vector<uint32_t>& rows,uint32_t block_tokens) {
-        if(!capture.query->buffer || !capture.key->buffer || !capture.mask ||
-           capture.query->ne[3]!=1 || capture.key->ne[3]!=1 || capture.mask->ne[2]!=1 ||
-           capture.mask->ne[3]!=1 || capture.key->ne[1]%block_tokens)
-            throw std::runtime_error("KVMem attention sampling requires aligned single-sequence causal KV");
+    std::vector<std::vector<float>> run_single(const AttentionCapture& capture,
+                                               const std::vector<uint32_t>& rows,uint32_t block_tokens,
+                                               bool* used_cuda=nullptr) {
+        if(used_cuda) *used_cuda=false;
         const auto blocks=size_t(capture.key->ne[1])/block_tokens;
         const auto heads=size_t(capture.query->ne[2]);
         const size_t batch=std::max<size_t>(1,std::min<size_t>(64,(32u<<20)/
@@ -124,7 +158,7 @@ struct llama_memory_kvmem::AttentionSampler {
 #ifdef KVMEM_PAGE_SOFTMAX_CUDA
         if(capture.max_bias==0 && owner->cuda.score(capture.query,capture.key,capture.mask,
             capture.scale,capture.softcap,block_tokens,rows,result)) {
-            qualify(capture,rows,block_tokens,result,2e-6);
+            if(used_cuda) *used_cuda=true;
             return result;
         }
 #endif
@@ -182,7 +216,60 @@ struct llama_memory_kvmem::AttentionSampler {
             for(size_t i=0;i<count;++i)
                 ggml_backend_tensor_get(mass,result[first+i].data(),i*blocks*sizeof(float),blocks*sizeof(float));
         }
-        qualify(capture,rows,block_tokens,result);
+        return result;
+    }
+    std::vector<std::vector<float>> run(const AttentionCapture& capture,
+                                        const std::vector<uint32_t>& rows,uint32_t block_tokens) {
+        if(!capture.query->buffer || !capture.key->buffer || !capture.mask ||
+           capture.query->ne[3]!=1 || capture.key->ne[3]!=1 || capture.mask->ne[2]!=1 ||
+           capture.mask->ne[3]!=1 || capture.key->ne[1]%block_tokens)
+            throw std::runtime_error("KVMem attention sampling requires aligned single-sequence causal KV");
+        const size_t key_shards=ggml_backend_meta_buffer_n_simple(capture.key->buffer);
+        const size_t query_shards=ggml_backend_meta_buffer_n_simple(capture.query->buffer);
+        if(key_shards>0 || query_shards>0) {
+            if(key_shards==0 || query_shards==0)
+                throw std::runtime_error("KVMem attention sampling requires matching Meta Q/K buffers");
+            if(query_shards!=key_shards)
+                throw std::runtime_error("KVMem Meta attention shard count mismatch");
+            const size_t n_simple=key_shards;
+            const auto k_split=ggml_backend_meta_tensor_get_split_state(capture.key);
+            if(k_split.axis==GGML_BACKEND_SPLIT_AXIS_MIRRORED && capture.key->ne[2]>1)
+                throw std::runtime_error("KVMem attention sampling does not support mirrored multi-head K with split Q");
+            const auto blocks=size_t(capture.key->ne[1])/block_tokens;
+            const auto total_heads=size_t(capture.query->ne[2]);
+            std::vector<std::vector<double>> accum(rows.size(),std::vector<double>(blocks,0.0));
+            size_t seen_heads=0;
+            bool all_cuda=true;
+            const bool meta_mask=capture.mask->buffer && ggml_backend_meta_buffer_n_simple(capture.mask->buffer)>0;
+            for(size_t j=0;j<n_simple;++j) {
+                ggml_tensor* q_j=ggml_backend_meta_buffer_get_simple_tensor(capture.query,j);
+                ggml_tensor* k_j=ggml_backend_meta_buffer_get_simple_tensor(capture.key,j);
+                ggml_tensor* mask_j=meta_mask ? ggml_backend_meta_buffer_get_simple_tensor(capture.mask,j) : capture.mask;
+                if(!q_j || q_j->ne[2]==0) continue;
+                if(!k_j || k_j->ne[2]<=0 || !mask_j || size_t(q_j->ne[2])%size_t(k_j->ne[2])!=0)
+                    throw std::runtime_error("KVMem Meta attention shard geometry mismatch");
+                AttentionCapture shard{q_j,k_j,mask_j,capture.scale,capture.max_bias,capture.softcap,capture.layer};
+                bool shard_cuda=false;
+                const auto part=run_single(shard,rows,block_tokens,&shard_cuda);
+                all_cuda=all_cuda && shard_cuda;
+                const double weight=double(q_j->ne[2])/double(total_heads);
+                for(size_t s=0;s<rows.size();++s)
+                    for(size_t p=0;p<blocks;++p)
+                        accum[s][p]+=double(part[s][p])*weight;
+                seen_heads+=size_t(q_j->ne[2]);
+            }
+            if(seen_heads!=total_heads)
+                throw std::runtime_error("KVMem Meta attention shard head count mismatch");
+            std::vector<std::vector<float>> result(rows.size(),std::vector<float>(blocks));
+            for(size_t s=0;s<rows.size();++s)
+                for(size_t p=0;p<blocks;++p)
+                    result[s][p]=float(accum[s][p]);
+            qualify(capture,rows,block_tokens,result,all_cuda ? 2e-6 : 2e-3);
+            return result;
+        }
+        bool used_cuda=false;
+        auto result=run_single(capture,rows,block_tokens,&used_cuda);
+        qualify(capture,rows,block_tokens,result,used_cuda ? 2e-6 : 2e-3);
         return result;
     }
 };

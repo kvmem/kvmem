@@ -144,8 +144,19 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
    assert.equal(await page.locator('[data-param=TensorParallel]').isChecked(),true);
    assert.equal(await page.locator('[data-param=TensorSplit]').inputValue(),'1,3');
    await page.locator('[data-param=Backend]').selectOption('llamacpp');
-   assert.equal(await page.locator('[data-param=TensorParallel]').isDisabled(),true);
-   assert.equal(await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').isDisabled(),true);
+   await page.getByRole('tab',{name:'Multi-GPU',exact:true}).click();
+   assert.equal(await page.locator('[data-param=TensorParallel]').isDisabled(),false,'llamacpp enables tensor parallelism on multi-GPU');
+   assert.equal(await page.locator('[data-param=TensorSplit]').isDisabled(),false,'llamacpp enables TensorSplit on layer mode too');
+   assert.equal(await page.locator('[data-param=StageLayers]').isHidden(),true,'llamacpp hides NInfer-only StageLayers');
+   assert.equal(await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').isDisabled(),false);
+   await page.locator('[data-param=TensorSplit]').fill('3,1');
+   await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').click();
+   assert.equal(await page.locator('[data-param=TensorSplit]').inputValue(),'1,3','llamacpp GPU reorder updates TensorSplit');
+   if(info.backends.includes('polystrata')){
+    await page.locator('[data-param=Backend]').selectOption('polystrata');
+    assert.equal(await page.locator('[data-param=TensorParallel]').isDisabled(),true);
+    assert.equal(await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').isDisabled(),true);
+   }
    await page.locator('[data-param=Backend]').selectOption('ninfer');
    assert.equal(await page.locator('[data-param=TensorParallel]').isChecked(),true,'backend switch restores NInfer TP choice');
    assert.equal(await page.locator('[data-param=TensorSplit]').inputValue(),'1,3','backend switch preserves weights for the same UUIDs');

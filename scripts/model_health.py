@@ -450,7 +450,8 @@ class Inspection:
                 keys.add(key)
                 kind = number('I')
                 keep = (key == 'tokenizer.chat_template'
-                        or key.startswith(('general.', 'split.'))
+                        or key == 'prism.hadamard'
+                        or key.startswith(('general.', 'split.', 'prism.hadamard.'))
                         or key.endswith(('.block_count', '.context_length', '.expert_count',
                                          '.nextn_predict_layers', '.embedding_length'))
                         or key in {'clip.has_vision_encoder', 'clip.projector_type',
@@ -618,6 +619,21 @@ class Inspection:
                     '模型未包含内置 MTP 预测层，请关闭投机解码或指定外部草稿模型',
                     'Model does not contain embedded MTP layers; disable speculative decoding or select an external draft model',
                     'SpeculativeMode', 'config', 'disable_speculative',
+                )
+            gpu_ids = [x for x in self.p.get('Gpu', '').split(',') if x]
+            if len(gpu_ids) > 1 and self.p.get('Concurrency', 1) > 1:
+                self.check(
+                    'llama_multigpu_concurrency', 'error',
+                    'llama.cpp 多卡模式当前仅支持单并发（请将并发数设为 1）',
+                    'llama.cpp multi-GPU currently supports single concurrency (set Concurrency to 1)',
+                    'Concurrency', 'config',
+                )
+            if self.p.get('TensorParallel') and any(k == 'prism.hadamard' or k.startswith('prism.hadamard.') for k in meta):
+                self.check(
+                    'llama_tensor_hadamard', 'error',
+                    '该 GGUF 包含 Hadamard 折叠权重（prism.hadamard），不支持张量并行，请改用按层切分（关闭张量并行）',
+                    'This GGUF uses Hadamard-folded weights (prism.hadamard), which does not support tensor parallelism; switch to layer split (disable TensorParallel)',
+                    'TensorParallel', 'config',
                 )
         if self.p.get('Vision'):
             if self.p['Backend'] == 'polystrata':

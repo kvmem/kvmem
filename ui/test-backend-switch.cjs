@@ -44,8 +44,8 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await field('Context').inputValue(),'262144','first switch uses engine default');
   assert.equal(await field('Budget').inputValue(),'16384');assert.equal(await field('MaxTokens').inputValue(),'0');
   assert.equal(await field('Port').inputValue(),shared.Port);assert.deepEqual(await page.locator('[data-preset]').evaluateAll(nodes=>nodes.map(n=>n.dataset.preset).sort()),['llamacpp-default','llamacpp-high-vram','llamacpp-layerwise','llamacpp-qwen4-16gb-fast']);
-  assert.ok((await page.locator('[data-gpu-limit]').textContent()).includes('已保留原选择'));
-  assert.equal(await page.locator('[data-gpu-choice]').first().evaluate(el=>el.checkValidity()),false);
+  assert.equal(await page.locator('[data-gpu-limit]').isVisible(),false,'llamacpp supports NVIDIA multi-GPU');
+  assert.equal(await page.locator('[data-gpu-choice]').first().evaluate(el=>el.checkValidity()),true);
   assert.equal(await field('Model').inputValue(),'','model assets are backend-specific');
   assert.equal(await field('Worker').inputValue(),'');
   assert.equal(await field('KvTypeK').inputValue(),'q8_0','native KV names are backend-specific');
@@ -57,15 +57,23 @@ module.exports=async({browser,base,info})=>{
   await group(4);await field('Port').fill('18521');
   await page.locator('.l-service-fields').locator('..').locator('summary').click();await field('LogLevel').selectOption('trace');
   const changed=await values();
-  // A selection incompatible with the current integration stays visible and blocks launch.
-  await page.locator('[data-action=preview]').click();
-  await page.locator('[data-check-summary]').waitFor();
-  assert.equal(previews.length,0,'multi-GPU llama preview is blocked until the user chooses a single GPU');
-  assert.ok((await page.locator('[data-check-summary]').textContent()).includes('需要补全'));
-  await closeCheck();
+  // Switching to single-GPU-only polystrata blocks preview and retains GPU order.
+  if(info.backends.includes('polystrata')){
+   await field('Backend').selectOption('polystrata');
+   assert.ok((await page.locator('[data-gpu-limit]').textContent()).includes('已保留原选择'));
+   assert.equal(await page.locator('[data-gpu-choice]').first().evaluate(el=>el.checkValidity()),false);
+   await page.locator('[data-action=preview]').click();
+   await page.locator('[data-check-summary]').waitFor();
+   assert.equal(previews.length,0,'multi-GPU polystrata preview is blocked until the user chooses a single GPU');
+   assert.ok((await page.locator('[data-check-summary]').textContent()).includes('需要补全'));
+   await closeCheck();
+   await field('Backend').selectOption('llamacpp');
+  }
   // Reordering keeps counts attached to their original physical GPU when returning.
   await page.getByRole('tab',{name:'多卡设置',exact:true}).click();
-  assert.equal(await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').isDisabled(),true);
+  const multiText=await page.locator('.l-multi-gpu').textContent();
+  assert.ok(multiText.includes('--split-mode tensor')&&!multiText.includes('请选择一张显卡'),'llamacpp multi-GPU tab describes layer/tensor modes');
+  assert.equal(await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').isDisabled(),false);
   await field('Backend').selectOption('ninfer');
   await page.locator('[data-ordered-gpu]').nth(1).locator('[data-gpu-move="-1"]').click();
   assert.deepEqual(await order(),[gpus[0].uuid,gpus[1].uuid]);
@@ -117,6 +125,13 @@ module.exports=async({browser,base,info})=>{
   await field('Backend').selectOption('llamacpp');await page.setViewportSize({width:390,height:900});
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'GPU cards fit a narrow screen');
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'backend-switch-mobile.png'),fullPage:true});
+  await page.locator('[data-gpu-choice]').nth(0).check();await page.locator('[data-gpu-choice]').nth(1).check();
+  await page.locator('[data-preset=llamacpp-qwen4-16gb-fast]').click();
+  await page.getByRole('tab',{name:'多卡设置',exact:true}).click();
+  await field('TensorParallel').check();
+  assert.equal(await field('TensorParallel').evaluate(el=>el.checkValidity()),false,'--moe-cache-mib conflicts with TensorParallel');
+  await page.locator('[data-native]').evaluate(el=>{el.value='[]';el.dispatchEvent(new Event('input',{bubbles:true}));});
+  assert.equal(await field('TensorParallel').evaluate(el=>el.checkValidity()),true,'clearing --moe-cache-mib clears conflict');
   // Preview, model inspection and capability probes are read-only POSTs; start/stop and every other
   // mutation must remain absent while switching backends.
   assert.ok(posts.every(url=>['/api/launcher/preview','/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(url)),

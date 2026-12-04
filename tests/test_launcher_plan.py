@@ -320,6 +320,53 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan('llamacpp', KvTypeK='q8', KvTypeV='f16')
 
+    def test_llamacpp_multigpu_layer_tensor_split_and_rejections(self):
+        ids = [GPU, 'GPU-00000000-0000-0000-0000-000000000002']
+        def llama_plan(**overrides):
+            data = self.config('llamacpp')
+            data['parameters'].update(overrides)
+            return build_plan(data)
+        layer_plan = llama_plan(Gpu=','.join(ids))
+        self.assertEqual(layer_plan['environment']['CUDA_VISIBLE_DEVICES'], ','.join(ids))
+        self.assertEqual(layer_plan['argv'][layer_plan['argv'].index('--device') + 1], 'CUDA0,CUDA1')
+        self.assertEqual(layer_plan['argv'][layer_plan['argv'].index('--split-mode') + 1], 'layer')
+        self.assertEqual(layer_plan['argv'][layer_plan['argv'].index('--n-gpu-layers') + 1], 'all')
+        self.assertNotIn('--tensor-split', layer_plan['argv'])
+
+        layer_weighted = llama_plan(Gpu=','.join(ids), TensorSplit=[3, 1])
+        self.assertEqual(layer_weighted['argv'][layer_weighted['argv'].index('--split-mode') + 1], 'layer')
+        self.assertEqual(layer_weighted['argv'][layer_weighted['argv'].index('--tensor-split') + 1], '3,1')
+
+        tensor_plan = llama_plan(Gpu=','.join(ids), TensorParallel=True, TensorSplit=[3, 1])
+        self.assertEqual(tensor_plan['argv'][tensor_plan['argv'].index('--device') + 1], 'CUDA0,CUDA1')
+        self.assertEqual(tensor_plan['argv'][tensor_plan['argv'].index('--split-mode') + 1], 'tensor')
+        self.assertEqual(tensor_plan['argv'][tensor_plan['argv'].index('--n-gpu-layers') + 1], 'all')
+        self.assertEqual(tensor_plan['argv'][tensor_plan['argv'].index('--tensor-split') + 1], '3,1')
+
+        mtp_plan = llama_plan(Gpu=','.join(ids), TensorParallel=True,
+                              SpeculativeMode='mtp', DraftTokens=3)
+        self.assertEqual(mtp_plan['argv'][mtp_plan['argv'].index('--kvmem-mtp-state') + 1], 'snapshots')
+
+        moe_zero_plan = llama_plan(Gpu=','.join(ids), TensorParallel=True,
+                                   WorkerArgs=['--moe-cache-mib', '0'])
+        self.assertIn('tensor', moe_zero_plan['argv'])
+
+        # Worker capability gate for llama.cpp multi-GPU.
+        for bad_contract in [{}, {'multi_gpu_revision': 0}, {'heads_tensor_parallel_revision': 1}]:
+            with self.subTest(bad_contract=bad_contract), self.assertRaisesRegex(ValueError, 'multi-GPU'):
+                require_launch_features(bad_contract, {'Backend': 'llamacpp', 'Gpu': ','.join(ids)})
+        require_launch_features({'multi_gpu_revision': 1}, {'Backend': 'llamacpp', 'Gpu': ','.join(ids), 'TensorParallel': True})
+
+        for invalid in [dict(Gpu=','.join(ids), Concurrency=2),
+                        dict(Gpu=','.join(ids), TensorParallel=True, WorkerArgs=['--moe-cache-mib', '2048']),
+                        dict(Gpu=','.join(ids), TensorParallel=True, WorkerArgs=['--moe-cache-cpu-share', '0.5']),
+                        dict(Gpu=','.join(ids), WorkerArgs=['--n-gpu-layers', '20']),
+                        dict(Gpu=GPU, TensorParallel=True),
+                        dict(Gpu=GPU, TensorSplit=[3, 1]),
+                        dict(Gpu=','.join(ids), TensorSplit=[3])]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                llama_plan(**invalid)
+
     def test_heads_tensor_parallel_preserves_uuid_order_and_auto_weights(self):
         data = self.config()
         ids = [GPU, 'GPU-00000000-0000-0000-0000-000000000002']
@@ -482,6 +529,16 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'heads tensor parallelism'):
             require_launch_features(portable, {'TensorParallel': True})
 
+        llama_portable = capabilities()['backends']['llamacpp']['supported_combinations']['multi_gpu']
+        llama_run = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive',
+            '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'scripts/windows/start-backend.ps1'),
+            '-Backend', 'llamacpp', '-Describe'], capture_output=True, timeout=30)
+        self.assertEqual(llama_run.returncode, 0, llama_run.stderr.decode('utf-8', 'replace'))
+        llama_windows = json.loads(llama_run.stdout.decode('utf-8-sig'))['supported_combinations']['multi_gpu']
+        self.assertEqual(llama_windows, llama_portable)
+        self.assertEqual(llama_portable['modes'], ['layer', 'tensor'])
+        self.assertTrue(llama_portable['tensor_split'])
+
     @unittest.skipUnless(os.name == 'nt', 'PowerShell regression comparison')
     def test_windows_canonical_cli_equivalence(self):
         cases = [('ninfer', {}), ('llamacpp', {}),
@@ -491,6 +548,12 @@ class PlanTest(unittest.TestCase):
                  ('ninfer', dict(CheckpointExtraRecomputeTokens=16)),
                  ('ninfer', dict(CacheMinTokens=4096)),
                  ('ninfer', dict(TensorParallel=True, TensorSplit=[3.5, 1],
+                     Gpu=GPU+',GPU-00000000-0000-0000-0000-000000000002')),
+                 ('llamacpp', dict(TensorSplit=[3, 1],
+                     Gpu=GPU+',GPU-00000000-0000-0000-0000-000000000002')),
+                 ('llamacpp', dict(TensorParallel=True, TensorSplit=[3, 1],
+                     SpeculativeMode='mtp', DraftTokens=3,
+                     WorkerArgs=['--moe-cache-mib', '0'],
                      Gpu=GPU+',GPU-00000000-0000-0000-0000-000000000002')),
                  ('ninfer', dict(SpeculativeMode='mtp', DraftTokens=4, DraftPolicy='adaptive',
                                  NgramDrafts=31, Concurrency=2, MaxTokens=0)),
@@ -517,6 +580,18 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(new['argv'], old['argv'])
                 self.assertEqual(new['token_settings'], old['token_settings'])
                 self.assertEqual(new['environment'], old['environment'])
+
+        ids = GPU + ',GPU-00000000-0000-0000-0000-000000000002'
+        for bad_args in (['--split-mode', 'tensor'], ['--device', 'CUDA0'], ['-ngl', '20']):
+            with self.subTest(bad_args=bad_args):
+                data = self.config('llamacpp')
+                data['parameters'].update(Gpu=ids, WorkerArgs=bad_args)
+                path = self.directory / 'bad-config.json'
+                path.write_text(json.dumps(data['parameters']), encoding='utf-8')
+                run = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive',
+                    '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'scripts/windows/describe-launch-json.ps1'),
+                    '-BackendRoot', str(ROOT), '-ConfigFile', str(path)], capture_output=True, timeout=30)
+                self.assertNotEqual(run.returncode, 0)
 
 
 if __name__ == '__main__':

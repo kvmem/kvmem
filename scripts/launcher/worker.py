@@ -170,6 +170,13 @@ def require_launch_features(capabilities, parameters):
     if parameters.get('CheckpointExtraRecomputeTokens', 0) and (
             type(checkpoint_revision) is not int or checkpoint_revision < 1):
         raise ValueError('This worker does not support checkpoint recompute limits; update the complete NInfer package')
-    revision = capabilities.get('heads_tensor_parallel_revision')
-    if parameters.get('TensorParallel') and (type(revision) is not int or revision < 1):
-        raise ValueError('This worker does not support KVMem heads tensor parallelism; update the complete NInfer package')
+    if parameters.get('Backend') == 'llamacpp':
+        gpu_ids = [x for x in parameters.get('Gpu', '').split(',') if x]
+        if len(gpu_ids) > 1 or parameters.get('TensorParallel') or parameters.get('TensorSplit'):
+            mgpu_rev = capabilities.get('multi_gpu_revision')
+            if type(mgpu_rev) is not int or mgpu_rev < 1:
+                raise ValueError('This llama.cpp worker does not support KVMem CUDA multi-GPU; update the llama.cpp worker')
+    else:
+        revision = capabilities.get('heads_tensor_parallel_revision')
+        if parameters.get('TensorParallel') and (type(revision) is not int or revision < 1):
+            raise ValueError('This worker does not support KVMem heads tensor parallelism; update the complete NInfer package')

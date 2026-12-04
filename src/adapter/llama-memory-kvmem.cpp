@@ -322,6 +322,8 @@ void llama_memory_kvmem::set_recurrent(llama_memory_recurrent * recr) {
     gdn_replay_ = std::move(replay);
 }
 
+static bool kvmem_tensor_multi_gpu(const llama_model & model);
+
 void llama_memory_kvmem::set_indexer(
         llama_kv_cache * idx_kv,
         std::function<void(llama_seq_id, llama_pos)> stale_cb) {
@@ -336,6 +338,24 @@ void llama_memory_kvmem::set_indexer(
     const ggml_tensor * kt = idx_kv_->get_k_storage(static_cast<int32_t>(il0));
     if (!kt || kt->ne[1] != kv_size_ || kt->nb[1] != ggml_row_size(kt->type, kt->ne[0])) {
         throw std::runtime_error("KVMem indexer cache layout does not match packed K transfers");
+    }
+    if (multi_gpu_) {
+        for (uint32_t il : idx_kv_->get_layer_ids()) {
+            const ggml_tensor * t = idx_kv_->get_k_storage(static_cast<int32_t>(il));
+            if (!t) continue;
+            auto * buffer = t->buffer ? t->buffer : t->view_src ? t->view_src->buffer : nullptr;
+            if (kvmem_tensor_multi_gpu(model_)) {
+                if (!buffer || !ggml_backend_buffer_is_meta(buffer)) {
+                    throw std::runtime_error("tensor split requires Meta indexer KV buffers");
+                }
+            } else if (model_.n_devices() > 1) {
+                auto * expected = model_.dev_layer(static_cast<int>(il));
+                auto * actual = buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer)) : nullptr;
+                if (actual != expected) {
+                    throw std::runtime_error("multi-GPU layer requires every indexer KV tensor on its model layer's GPU");
+                }
+            }
+        }
     }
     idx_type_k_ = kt->type;
     idx_n_embd_k_ = static_cast<uint32_t>(kt->ne[0]);
@@ -732,10 +752,19 @@ static std::vector<uint64_t> kvmem_tensor_kv_row_bytes(
     };
     ggml_context_ptr ctx{ggml_init(ip)};
     if (!ctx) throw std::runtime_error("cannot allocate tensor KV split metadata");
+    const uint32_t idx_dim = (model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_head_size > 0)
+            ? (model.hparams.indexer_head_size *
+                    (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1))
+            : 0;
     for (uint32_t il = 0; il < n_layers; ++il) {
         if (model.hparams.is_recr(il) || !model.hparams.has_kv(il)) continue;
         if (attn_layers && il < model.hparams.n_layer() &&
                 !std::binary_search(attn_layers->begin(), attn_layers->end(), il)) continue;
+        if (idx_dim > 0) {
+            const ggml_type idx_type = il >= model.hparams.n_layer() ? GGML_TYPE_F32 : type_k;
+            const uint64_t idx_k_row = ggml_row_size(idx_type, idx_dim);
+            for (size_t j = 0; j < n_devices; ++j) bytes[j] += idx_k_row;
+        }
         for (bool is_k : {true, false}) {
             // The draft context can choose a wider cache type than the target.
             const ggml_type type = il >= model.hparams.n_layer() ? GGML_TYPE_F32 : is_k ? type_k : type_v;
@@ -831,9 +860,14 @@ static kvmem_pool_plan kvmem_compute_pool(
     if (cparams.n_rs_seq > 0 && model.hparams.n_layer_nextn > 0) {
         const uint32_t il = model.hparams.n_layer();
         mtp_owner = model.dev_layer(static_cast<int>(il));
+        const uint64_t mtp_idx_row = (model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_head_size > 0)
+                ? ggml_row_size(GGML_TYPE_F32, model.hparams.indexer_head_size *
+                        (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1))
+                : 0;
         mtp_row_bytes = static_cast<uint64_t>(model.hparams.n_layer_nextn) *
                 (ggml_row_size(GGML_TYPE_F32, model.hparams.n_embd_k_gqa(il)) +
-                 ggml_row_size(GGML_TYPE_F32, model.hparams.n_embd_v_gqa(il)));
+                 ggml_row_size(GGML_TYPE_F32, model.hparams.n_embd_v_gqa(il)) +
+                 mtp_idx_row);
         if (mtp_owner && ggml_backend_dev_type(mtp_owner) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             bytes_per_token.try_emplace(mtp_owner, 0);
         }

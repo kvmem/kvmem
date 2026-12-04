@@ -385,6 +385,41 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             pair('--mmproj', projector)
             argv.append('--no-mmproj-offload' if p['VisionResidency'] == 'cpu' else '--mmproj-offload')
             pair('--image-max-tokens', p['VisionTokens'])
+        if len(gpu_ids) > 1:
+            if p['Concurrency'] > 1:
+                raise ValueError('llama.cpp multi-GPU currently supports single concurrency (Concurrency=1)')
+            worker_args = p.get('WorkerArgs', [])
+            ngl_override = None
+            has_moe_cache = False
+            for idx_arg, tok in enumerate(worker_args):
+                if tok == '--n-gpu-layers' and idx_arg + 1 < len(worker_args):
+                    ngl_override = worker_args[idx_arg + 1]
+                elif tok.startswith('--n-gpu-layers='):
+                    ngl_override = tok.split('=', 1)[1]
+                elif tok == '--moe-cache-mib' and idx_arg + 1 < len(worker_args):
+                    try:
+                        if float(worker_args[idx_arg + 1]) > 0:
+                            has_moe_cache = True
+                    except ValueError:
+                        has_moe_cache = True
+                elif tok.startswith('--moe-cache-mib='):
+                    try:
+                        if float(tok.split('=', 1)[1]) > 0:
+                            has_moe_cache = True
+                    except ValueError:
+                        has_moe_cache = True
+                elif tok == '--moe-cache-cpu-share' or tok.startswith('--moe-cache-cpu-share='):
+                    has_moe_cache = True
+            if ngl_override is not None and ngl_override not in ('all', '-2'):
+                raise ValueError('llama.cpp multi-GPU requires --n-gpu-layers all')
+            if p.get('TensorParallel') and has_moe_cache:
+                raise ValueError('Tensor parallelism does not support --moe-cache-mib; use layer split or disable MoE cache')
+            pair('--device', ','.join(f'CUDA{i}' for i in range(len(gpu_ids))))
+            pair('--split-mode', 'tensor' if p.get('TensorParallel') else 'layer')
+            if ngl_override is None:
+                pair('--n-gpu-layers', 'all')
+            if p.get('TensorSplit'):
+                pair('--tensor-split', ','.join(format(x, '.17g') for x in p['TensorSplit']))
     if p.get('ApiKey'):
         pair('--api-key', p['ApiKey'] if reveal_secrets else '<redacted>')
     for key, flag in [('ModelAlias', '--model-id' if backend == 'ninfer' else '--alias'),
@@ -408,6 +443,9 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             pair('--spec-draft-n-max', p['MtpDrafts'])
             if p.get('DraftModel'):
                 pair('--spec-draft-model', p['DraftModel'])
+            worker_args = p.get('WorkerArgs', [])
+            if len(gpu_ids) > 1 and strategy(p) != 'layerwise' and not any(a == '--kvmem-mtp-state' or a.startswith('--kvmem-mtp-state=') for a in worker_args):
+                pair('--kvmem-mtp-state', 'snapshots')
     if p.get('DiskPath'):
         pair('--kvmem-disk-path', p['DiskPath'])
         pair('--kvmem-disk-mib', p['DiskMiB'])

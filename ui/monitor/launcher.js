@@ -172,6 +172,7 @@
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
     if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath');
     if(backend==='ninfer')keys.push('Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
+    if(backend==='llamacpp')keys.push('TensorParallel','Gpu','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
       if(!el||el.disabled)continue;
@@ -710,8 +711,8 @@
     draftStatus();
   }
   function markResourceEdit(event){if(Object.hasOwn(layerwiseResources,event.target.dataset.param)){delete event.target.dataset.workerDefault;delete event.target.dataset.defaultWorker;delete event.target.dataset.uiOnly;}}
-  root.addEventListener('input',event=>{if(!configurationLocked()&&event.target.matches('[data-param], [data-native]')){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
-  root.addEventListener('change',event=>{if(!configurationLocked()&&event.target.matches('[data-param], [data-native]')){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
+  root.addEventListener('input',event=>{if(!configurationLocked()&&event.target.matches('[data-param], [data-native]')&&event.target.dataset.param!=='Backend'){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
+  root.addEventListener('change',event=>{if(!configurationLocked()&&event.target.matches('[data-param], [data-native]')&&event.target.dataset.param!=='Backend'){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
   window.addEventListener('pagehide',saveEditing);
   function readTemplates(){
     const values=JSON.parse(localStorage.getItem(TEMPLATE_KEY)||'[]');
@@ -1122,7 +1123,7 @@
     dependency('FastPrefill',['int8','rk8v4','rk4v4','rk4v4-e8','rk2v4-e8'].includes(get('KvType')?.value),tr('当前 KV 格式不支持快速预填充。','The current KV format does not support fast prefill.'));
     const gpu=get('Gpu'),gpuCount=gpu?.multiple?gpu.selectedOptions.length:(gpu?.value||'').split(',').filter(Boolean).length;
     const gpuLimit=root.querySelector('[data-gpu-limit]'),selectionError=gpuLimit&&!gpuLimit.hidden?gpuLimit.textContent:'';
-    const supportsMulti=backend==='ninfer'||backend==='radiance'&&(info.backend_capabilities?.radiance?.supported_combinations?.text?.max_devices||1)>1;
+    const supportsMulti=backend==='ninfer'||backend==='llamacpp'||backend==='radiance'&&(info.backend_capabilities?.radiance?.supported_combinations?.text?.max_devices||1)>1;
     const multiGpu=supportsMulti&&gpuCount>1&&!selectionError;
     const multiStatus=root.querySelector('[data-multi-gpu-status]');
     if(multiStatus){
@@ -1136,12 +1137,36 @@
     }
     const tensor=get('TensorParallel');
     const multiReason=selectionError||tr('请先在上方选择至少两张兼容显卡。','Select at least two compatible GPUs above first.');
-    dependency('TensorParallel',backend==='ninfer'&&multiGpu,multiReason);
+    dependency('TensorParallel',(backend==='ninfer'||backend==='llamacpp')&&multiGpu,multiReason);
     const heads=!!tensor?.checked&&!tensor.disabled;
-    dependency('StageLayers',multiGpu&&!heads,multiGpu?tr('张量并行已开启，改用下方 TP 权重分配。','Tensor parallelism is on; configure TP weights instead.'):multiReason);
-    dependency('TensorSplit',multiGpu&&heads,multiGpu?tr('先启用张量并行。','Enable tensor parallelism first.'):multiReason);
+    let moeCacheConflict=false;
+    if(backend==='llamacpp'&&heads){
+      try{
+        const rawArgs=JSON.parse(root.querySelector('[data-native]')?.value||'[]');
+        if(Array.isArray(rawArgs)){
+          for(let i=0;i<rawArgs.length;i++){
+            const tok=rawArgs[i];
+            if(tok==='--moe-cache-mib'&&i+1<rawArgs.length){
+              const val=Number(rawArgs[i+1]);
+              if(!Number.isFinite(val)||val>0)moeCacheConflict=true;
+            }else if(typeof tok==='string'&&tok.startsWith('--moe-cache-mib=')){
+              const val=Number(tok.slice('--moe-cache-mib='.length));
+              if(!Number.isFinite(val)||val>0)moeCacheConflict=true;
+            }else if(tok==='--moe-cache-cpu-share'||(typeof tok==='string'&&tok.startsWith('--moe-cache-cpu-share='))){
+              moeCacheConflict=true;
+            }
+          }
+        }
+      }catch{}
+    }
+    tensor?.setCustomValidity(moeCacheConflict?tr('张量并行不兼容原生参数中的 --moe-cache-mib / --moe-cache-cpu-share；请关闭张量并行（改用按层切分）或从原生启动参数中移除 MoE 缓存选项。','Tensor parallelism is incompatible with --moe-cache-mib / --moe-cache-cpu-share in native arguments; disable tensor parallelism (use layer split) or remove MoE cache flags.'):'');
+    dependency('StageLayers',backend==='ninfer'&&multiGpu&&!heads,multiGpu?tr('张量并行已开启，改用下方 TP 权重分配。','Tensor parallelism is on; configure TP weights instead.'):multiReason);
+    const splitActive=multiGpu&&(backend==='llamacpp'||heads);
+    dependency('TensorSplit',splitActive,multiGpu?tr('先启用张量并行。','Enable tensor parallelism first.'):multiReason);
     const weights=get('TensorSplit');
-    if(weights){const parts=weights.value.split(',');weights.setCustomValidity(heads&&weights.value.trim()&&(parts.length!==gpuCount||parts.some(x=>!x.trim()||!Number.isFinite(Number(x))||Number(x)<=0)||!Number.isFinite(parts.reduce((total,x)=>total+Number(x),0)))?tr('请按显卡顺序填写等量的正数权重，或留空自动分配。','Enter one positive weight per GPU in order, or leave empty for automatic allocation.'):'');}
+    if(weights){const parts=weights.value.split(',');weights.setCustomValidity(splitActive&&weights.value.trim()&&(parts.length!==gpuCount||parts.some(x=>!x.trim()||!Number.isFinite(Number(x))||Number(x)<=0)||!Number.isFinite(parts.reduce((total,x)=>total+Number(x),0)))?tr('请按显卡顺序填写等量的正数权重，或留空自动分配。','Enter one positive weight per GPU in order, or leave empty for automatic allocation.'):'');}
+    const conc=get('Concurrency');
+    if(conc){conc.setCustomValidity(backend==='llamacpp'&&multiGpu&&Number(conc.value)>1?tr('llama.cpp 多卡模式当前仅支持单并发，请将并发数设为 1（或留空）。','llama.cpp multi-GPU currently supports single concurrency; set Concurrency to 1 (or leave empty).'):'');}
     const keyType=get('KvTypeK'),valueType=get('KvTypeV'),pairStatus=root.querySelector('[data-kv-pair-status]');
     if(keyType&&valueType){
       const quantized=['q8_0','q5_0','q4_0'],mixed=keyType.value&&valueType.value&&quantized.includes(keyType.value)!==quantized.includes(valueType.value);
@@ -1957,7 +1982,7 @@
         const validWeights=weights.length===order.length&&weights.every(x=>x&&Number.isFinite(Number(x))&&Number(x)>0)&&Number.isFinite(weights.reduce((total,x)=>total+Number(x),0));
         order.forEach((id,i)=>{
           const device=info.gpus.find(g=>g.uuid===id),row=make('div',{class:'l-gpu-order-row','data-ordered-gpu':id,tabindex:'-1'});
-          const allocation=rad?tr('张量并行','Tensor parallel'):heads?(validWeights?tr('权重 '+weights[i],'Weight '+weights[i]):split?.value.trim()?tr('待校验','Needs validation'):tr('自动分配','Automatic')):(valid?tr(layers[i]+' 层',layers[i]+' layers'):input?.value.trim()?tr('待校验','Needs validation'):tr('自动分配','Automatic'));
+          const allocation=rad?tr('张量并行','Tensor parallel'):l?(validWeights?tr('权重 '+weights[i],'Weight '+weights[i]):split?.value.trim()?tr('待校验','Needs validation'):heads?tr('张量并行 · 自动','Tensor parallel · auto'):tr('按层切分 · 自动','Layer split · auto')):heads?(validWeights?tr('权重 '+weights[i],'Weight '+weights[i]):split?.value.trim()?tr('待校验','Needs validation'):tr('自动分配','Automatic')):(valid?tr(layers[i]+' 层',layers[i]+' layers'):input?.value.trim()?tr('待校验','Needs validation'):tr('自动分配','Automatic'));
           row.append(make('span',{class:'l-gpu-position'},String(i+1)),make('span',{class:'l-gpu-order-name'},device.name.replace(/^NVIDIA GeForce /,'')+' · '+id.slice(-8)),make('small',{'data-gpu-layers':''},allocation));
           for(const [delta,zh,en] of [[-1,'前移','Move earlier'],[1,'后移','Move later']]){
             const move=make('button',{type:'button',class:'s-button','data-gpu-move':String(delta),'aria-label':tr(zh,en)+' · '+device.name+' · '+id.slice(-8)},tr(zh,en));
@@ -1981,11 +2006,12 @@
       function sync(){
         for(const id of [...order,...info.gpus.map(g=>g.uuid).filter(id=>!order.includes(id))]){const option=options.get(id);gpu.append(option);option.selected=order.includes(id);}
         checks.forEach(check=>{check.checked=order.includes(check.dataset.gpuChoice);check.closest('label').classList.toggle('is-selected',check.checked);});
-        const maxDevices=rad?(info.backend_capabilities?.[b]?.supported_combinations?.text?.max_devices||1):(l||poly)?1:8;
+        const maxDevices=rad?(info.backend_capabilities?.[b]?.supported_combinations?.text?.max_devices||1):poly?1:8;
         const tooMany=order.length>maxDevices;
         const foreignGpu=rad&&order.some(id=>{const vendor=info.gpus.find(g=>g.uuid===id)?.vendor;return vendor&&vendor.toLowerCase()!=='amd';});
-        const reason=tooMany?(rad?tr(`当前后端最多支持 ${maxDevices} 张显卡。请调整选择后启动。`,`This backend supports up to ${maxDevices} GPUs. Adjust the selection before starting.`):tr('当前后端仅接入单卡。已保留原选择，请只勾选一张显卡后再启动。','This backend currently exposes one GPU. Your selection is retained; select just one GPU before starting.')):foreignGpu?tr('Radiance 需要 AMD 显卡，请更改当前选择。','Radiance requires an AMD GPU; change the selected device.'):!order.length?tr('请至少选择一张显卡','Select at least one GPU'):'';
-        gpuLimit.textContent=reason;gpuLimit.hidden=!reason;gpuLimit.classList.toggle('l-error',tooMany||foreignGpu);
+        const foreignNvidia=l&&order.length>1&&order.some(id=>{const vendor=info.gpus.find(g=>g.uuid===id)?.vendor;return vendor&&vendor.toLowerCase()!=='nvidia';});
+        const reason=tooMany?(rad?tr(`当前后端最多支持 ${maxDevices} 张显卡。请调整选择后启动。`,`This backend supports up to ${maxDevices} GPUs. Adjust the selection before starting.`):tr('当前后端仅接入单卡。已保留原选择，请只勾选一张显卡后再启动。','This backend currently exposes one GPU. Your selection is retained; select just one GPU before starting.')):foreignGpu?tr('Radiance 需要 AMD 显卡，请更改当前选择。','Radiance requires an AMD GPU; change the selected device.'):foreignNvidia?tr('llama.cpp 多卡当前仅支持 NVIDIA CUDA 显卡。','llama.cpp multi-GPU currently supports NVIDIA CUDA GPUs only.'):!order.length?tr('请至少选择一张显卡','Select at least one GPU'):'';
+        gpuLimit.textContent=reason;gpuLimit.hidden=!reason;gpuLimit.classList.toggle('l-error',tooMany||foreignGpu||foreignNvidia);
         checks[0].setCustomValidity(reason);choices.setAttribute('aria-invalid',String(!!reason));drawOrder();
       }
       gpu.addEventListener('change',()=>{order=Array.from(gpu.selectedOptions).map(option=>option.value);sync();});sync();gpu.after(choices);box.append(ordered,gpuLimit);
@@ -2023,7 +2049,8 @@
     multi.append(make('p',{class:'l-multi-status l-wide','data-multi-gpu-status':'',role:'status','aria-live':'polite'}));
     const orderView=root.querySelector('[data-gpu-order]');if(orderView)multi.append(orderView);
     multi.append(make('p',{class:'l-muted l-wide'},n
-      ?tr('默认由后端自动分配。关闭张量并行时可指定每卡层数；开启后可指定 TP 权重。更换显卡会清空原分配，调整顺序会同步调整分配。','Allocation is automatic by default. Specify layers per GPU with tensor parallelism off, or TP weights with it on. Changing devices clears allocation; reordering also reorders allocation.')
+      ?tr('默认由后端自动分配。关闭张量并行时可指定每卡层数；开启后可指定 TP 权重。更换显卡会清空原分配，调整顺序会同步调整权重。','Allocation is automatic by default. Specify layers per GPU with tensor parallelism off, or TP weights with it on. Changing devices clears allocation; reordering also reorders allocation.')
+      :l?tr('选择多张 NVIDIA 显卡后默认按层切分（--split-mode layer）；勾选张量并行后使用 --split-mode tensor。比例权重同时适用于两种模式；更换显卡会清空原权重，调整顺序会同步调整权重。','Multiple NVIDIA GPUs default to layer split (--split-mode layer); enable tensor parallelism for --split-mode tensor. Split weights apply to both modes; changing devices clears weights and reordering updates them.')
       :rad&&(info.backend_capabilities?.radiance?.supported_combinations?.text?.max_devices||1)>1?tr('Radiance 选择多张兼容显卡后自动使用张量并行，无需手动设置层数或 TP 权重。可用显卡数量以当前后端支持范围为准。','Radiance automatically uses tensor parallelism with multiple compatible GPUs. No manual layer split or TP weights are needed. The GPU count is limited by the current backend.')
       :tr('请在上方“推理显卡”中选择一张显卡。','Select one GPU under Inference GPUs above.')));
     const hostMibInput=field(panels[0],p,'HostMiB','RAM 历史缓存 · MiB','RAM history cache · MiB','number',null,['活动与空闲历史共享的原生 KV 数据硬预算；不含模型、统计索引等其他内存；1024 MiB = 1 GiB','Shared hard budget for active and idle native KV data; excludes model weights, statistics and other memory; 1024 MiB = 1 GiB']);
@@ -2125,13 +2152,14 @@
     for(const key of ['ScoreAggregation','LrfuLambda','LrfuTopFraction','QueryMaxTokens','QueryReplayMaxTokens'])scoringAdvanced.append(scoring.querySelector(`[data-param=${key}]`).closest('label'));
     field(panels[1],p,'Prefill','预填充块大小 · tokens','Prefill chunk · tokens','number');
     if(poly||rad){const vram=field(panels[1],p,'VramReserveMiB','显存预留 · MiB','VRAM reserve · MiB','number',null,['原生引擎最低为 256 MiB；与生成追加空间的 token 预算分别设置。','Worker minimum: 256 MiB. Separate from the generation workspace measured in tokens.']);vram.min='256';vram.max='65536';}
-    const tensor=field(multi,p,'TensorParallel','张量并行 · heads','Tensor parallelism · heads','checkbox',null,
-      ['将每层计算分配到多张显卡。默认关闭；启用后只使用 heads 注意力。','Distribute each layer across GPUs. Off by default; uses heads attention.'],!n);
-    const tensorSplit=field(multi,{...p,TensorSplit:(p.TensorSplit||[]).join(',')},'TensorSplit','TP 权重（可选）','TP weights (optional)','text',null,
-      ['依次对应上方显卡，例如 3,1；留空由后端根据可用显存和连接情况分配。实际比例受 head 和量化分块约束。','In GPU order, e.g. 3,1. Empty lets the backend allocate using available memory and links. Heads and quantization constrain the actual split.'],!n);
+    const tensor=field(multi,p,'TensorParallel',l?'张量并行 · tensor':'张量并行 · heads',l?'Tensor parallelism · tensor':'Tensor parallelism · heads','checkbox',null,
+      l?['启用后使用 --split-mode tensor 进行张量并行；关闭则默认按层切分（--split-mode layer）。多卡需单并发（Concurrency=1），且 tensor 模式不兼容 --moe-cache-mib 与 prism.hadamard 模型。','Uses --split-mode tensor for tensor parallelism; when off, uses --split-mode layer. Multi-GPU requires single concurrency (Concurrency=1), and tensor mode is incompatible with --moe-cache-mib and prism.hadamard models.']:['将每层计算分配到多张显卡。默认关闭；启用后只使用 heads 注意力。','Distribute each layer across GPUs. Off by default; uses heads attention.'],!n&&!l);
+    const tensorSplit=field(multi,{...p,TensorSplit:(p.TensorSplit||[]).join(',')},'TensorSplit',l?'多卡比例权重（可选）':'TP 权重（可选）',l?'Multi-GPU split weights (optional)':'TP weights (optional)','text',null,
+      l?['依次对应上方显卡，例如 3,1；同时适用于按层切分和张量并行。留空由后端按可用显存自动分配。','In GPU order, e.g. 3,1. Applies to both layer split and tensor parallelism. Empty lets the backend allocate using available VRAM.']:['依次对应上方显卡，例如 3,1；留空由后端根据可用显存和连接情况分配。实际比例受 head 和量化分块约束。','In GPU order, e.g. 3,1. Empty lets the backend allocate using available memory and links. Heads and quantization constrain the actual split.'],!n&&!l);
     tensor.addEventListener('change',refreshGpuOrder);tensorSplit.addEventListener('input',refreshGpuOrder);
     const layerSplit=field(multi,{...p,StageLayers:(p.StageLayers||[]).join(',')},'StageLayers','多卡层数分配（可选）','Layer split (optional)','text',null,[n?'依次对应上方第 1、2…张显卡，用逗号分隔；留空由后端分配':'当前接入暂不支持设置多卡层数',n?'Comma-separated counts for GPU 1, 2, … above; empty uses backend allocation':'Layer assignment is unavailable in this integration'],!n);
-    for(const input of [tensor,tensorSplit,layerSplit])input.closest('label').hidden=!n;
+    for(const input of [tensor,tensorSplit])input.closest('label').hidden=!n&&!l;
+    layerSplit.closest('label').hidden=!n;
     layerSplit.addEventListener('input',refreshGpuOrder);refreshGpuOrder();
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
@@ -2195,7 +2223,7 @@
       ['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
-    const concurrency=field(panels[5],p,'Concurrency','同时处理的请求数（可选）','Simultaneous requests (optional)','number',null,(n||rad)?['范围 1–8；留空为 1。并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. More concurrent requests require more KV and VRAM.']:['范围 1–8；留空为 1。当前控制台使用单卡；并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. This console uses one GPU; more concurrent requests require more KV and VRAM.']);concurrency.min='1';concurrency.max='8';
+    const concurrency=field(panels[5],p,'Concurrency','同时处理的请求数（可选）','Simultaneous requests (optional)','number',null,(n||rad)?['范围 1–8；留空为 1。并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. More concurrent requests require more KV and VRAM.']:l?['范围 1–8；留空为 1。单卡支持并发，多卡模式当前仅支持并发 1。','Range 1–8; empty uses 1. Single GPU supports concurrency; multi-GPU currently requires Concurrency 1.']:['范围 1–8；留空为 1。当前控制台使用单卡；并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. This console uses one GPU; more concurrent requests require more KV and VRAM.']);concurrency.min='1';concurrency.max='8';
     credentialField(panels[5],p);
     const serviceAdvanced=make('details',{class:'l-advanced l-wide'});serviceAdvanced.append(make('summary',{},tr('高级 · 服务标识与日志','Advanced · Service identity & logs')));const serviceFields=make('div',{class:'l-fields l-service-fields'});serviceAdvanced.append(serviceFields);panels[5].append(serviceAdvanced);
     const alias=field(serviceFields,p,'ModelAlias','API 模型别名（可选）','API model alias (optional)','text',null,['填写客户端要使用的固定名称。留空时，启动后在监控里查看服务名称。','Enter a stable name for API clients. When blank, see the served name in the monitor after startup.']);
@@ -2333,6 +2361,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
+        if(!budgetPending)budgetAdjustment=null;
         selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}

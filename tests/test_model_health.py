@@ -1079,6 +1079,18 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertEqual(r36['model']['reasoning_efforts'], [])
         self.assertEqual(r36['model']['default_reasoning_effort'], '')
 
+    def test_llamacpp_tensor_hadamard_and_multigpu_concurrency(self):
+        hadamard = self.root / 'hadamard.gguf'
+        gguf(hadamard, meta={'general.architecture': 'qwen35moe', 'prism.hadamard.version': 2})
+        r_tp = self.inspect(hadamard, 'llamacpp', TensorParallel=True, Gpu='GPU-a,GPU-b')
+        self.assertFalse(r_tp['can_start'])
+        self.assertIn('llama_tensor_hadamard', {c['code'] for c in r_tp['checks']})
+        r_layer = self.inspect(hadamard, 'llamacpp', TensorParallel=False, Gpu='GPU-a,GPU-b', Concurrency=1)
+        self.assertTrue(r_layer['can_start'])
+        r_conc = self.inspect(hadamard, 'llamacpp', TensorParallel=False, Gpu='GPU-a,GPU-b', Concurrency=2)
+        self.assertFalse(r_conc['can_start'])
+        self.assertIn('llama_multigpu_concurrency', {c['code'] for c in r_conc['checks']})
+
 
 if __name__ == '__main__':
     unittest.main()

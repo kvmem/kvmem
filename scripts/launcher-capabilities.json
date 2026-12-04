@@ -194,6 +194,21 @@
       "streaming": true,
       "multimodal": true,
       "disk_restore": true,
+      "supported_combinations": {
+        "multi_gpu": {
+          "host_history": "shared",
+          "mode": "layer",
+          "modes": [
+            "layer",
+            "tensor"
+          ],
+          "tensor_split": true,
+          "multi_gpu_min_revision": 1,
+          "max_devices": 8,
+          "max_concurrency": 1,
+          "cuda_only": true
+        }
+      },
       "speculative": {
         "modes": {
           "none": {

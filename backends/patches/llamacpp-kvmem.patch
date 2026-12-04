@@ -446,12 +446,15 @@ index 4f639990..b437e13c 100644
      // Set a callback to be called for each resulting node during graph compute
      GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
  
-@@ -453,6 +457,8 @@ extern "C" {
+@@ -453,6 +457,11 @@ extern "C" {
      //       express this as a backend registry functionality instead
      GGML_API ggml_backend_dev_t ggml_backend_meta_device(
          ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 +    GGML_API size_t ggml_backend_meta_device_count(ggml_backend_dev_t meta_dev);
 +    GGML_API ggml_backend_dev_t ggml_backend_meta_device_get(ggml_backend_dev_t meta_dev, size_t index);
++    GGML_API size_t ggml_backend_meta_buffer_n_simple(ggml_backend_buffer_t buffer);
++    GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index);
++    GGML_API struct ggml_backend_meta_split_state ggml_backend_meta_tensor_get_split_state(const struct ggml_tensor * tensor);
  
      //
      // Utils
@@ -622,6 +625,29 @@ index 815488f8..4e556f31 100644
              if (i > 0) {
                  name += ",";
              }
+@@ -2763,3 +2763,22 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
+     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
+     return backend_ctx->backend_configs[index].backend;
+ }
++
++size_t ggml_backend_meta_buffer_n_simple(ggml_backend_buffer_t buffer) {
++    return buffer && ggml_backend_buffer_is_meta(buffer) ? ggml_backend_meta_buffer_n_bufs(buffer) : 0;
++}
++
++struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
++    if (!tensor || !tensor->buffer || !ggml_backend_buffer_is_meta(tensor->buffer)) {
++        return nullptr;
++    }
++    if (index >= ggml_backend_meta_buffer_n_bufs(tensor->buffer)) {
++        return nullptr;
++    }
++    return ggml_backend_meta_buffer_simple_tensor(tensor, index);
++}
++
++struct ggml_backend_meta_split_state ggml_backend_meta_tensor_get_split_state(const struct ggml_tensor * tensor) {
++    GGML_ASSERT(tensor && tensor->buffer && ggml_backend_buffer_is_meta(tensor->buffer));
++    return ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
++}
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index 88def150..c89cb587 100644
 --- a/ggml/src/ggml-backend.cpp
