@@ -104,7 +104,8 @@ struct AcceptedAttentionRow {
 struct OutputSampleState { bool thinking = false; uint64_t eligible_tokens = 0; };
 struct OutputSamplePlan { OutputSampleState state; std::vector<uint32_t> rows; };
 OutputSamplePlan accepted_output_samples(OutputSampleState, const int32_t* tokens,
-    uint32_t accepted, int32_t think_open, int32_t think_close, uint32_t interval = 16);
+    uint32_t accepted, int32_t think_open, int32_t think_close, uint32_t interval = 16,
+    bool sample_thinking = false);
 std::vector<uint32_t> prefill_sample_rows(uint64_t begin, uint32_t count, uint64_t last_end,
     uint64_t visible, uint64_t capacity, uint32_t interval = 1024, uint32_t stride = 32,
     uint32_t block_tokens = 64);
@@ -154,4 +155,11 @@ private:
 std::vector<uint32_t> pressure_selection(const std::vector<uint32_t>& candidates,
     const std::vector<double>& scores, const std::vector<uint32_t>& mandatory,
     uint32_t budget_blocks);
+
+// Extends mandatory resident pages with active-query pages (during output) and
+// trailing resident pages exceeding budget_blocks (newly appended gen/tail),
+// capped to budget_blocks so pressure_selection stays within budget.
+std::vector<uint32_t> pressure_protected_blocks(const std::vector<uint32_t>& resident,
+    const std::vector<uint32_t>& mandatory, uint32_t budget_blocks, uint32_t block_tokens,
+    int64_t active_query_begin = -1, int64_t active_query_end = -1, bool output_phase = false);
 } // namespace kvmem

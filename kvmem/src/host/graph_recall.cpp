@@ -421,14 +421,16 @@ size_t GraphSnapshot::bytes() const {
 }
 
 OutputSamplePlan accepted_output_samples(OutputSampleState state, const int32_t* tokens,
-    uint32_t accepted, int32_t think_open, int32_t think_close, uint32_t interval) {
+    uint32_t accepted, int32_t think_open, int32_t think_close, uint32_t interval,
+    bool sample_thinking) {
     check(interval && (tokens || !accepted), "invalid accepted output sampling input");
     OutputSamplePlan plan{state,{}};
     for(uint32_t row=0;row<accepted;++row) {
         const auto token=tokens[row];
         if(token==think_open && think_open>=0) { plan.state.thinking=true; continue; }
         if(token==think_close && think_close>=0) { plan.state.thinking=false; continue; }
-        if(!plan.state.thinking && ++plan.state.eligible_tokens%interval==0) plan.rows.push_back(row);
+        if((sample_thinking || !plan.state.thinking) && ++plan.state.eligible_tokens%interval==0)
+            plan.rows.push_back(row);
     }
     return plan;
 }
@@ -646,5 +648,36 @@ std::vector<uint32_t> pressure_selection(const std::vector<uint32_t>& candidates
     }
     std::sort(selected.begin(), selected.end());
     return selected;
+}
+
+std::vector<uint32_t> pressure_protected_blocks(const std::vector<uint32_t>& resident,
+    const std::vector<uint32_t>& mandatory, uint32_t budget_blocks, uint32_t block_tokens,
+    int64_t active_query_begin, int64_t active_query_end, bool output_phase) {
+    check(budget_blocks && block_tokens, "invalid pressure protection geometry");
+    check(std::is_sorted(resident.begin(), resident.end()), "pressure resident blocks must be sorted");
+    std::vector<uint32_t> required;
+    std::unordered_set<uint32_t> pinned;
+    for (auto id : mandatory) {
+        if (std::binary_search(resident.begin(), resident.end(), id) && pinned.insert(id).second)
+            required.push_back(id);
+    }
+    const auto pin_if_room = [&](uint32_t id) {
+        if (required.size() >= budget_blocks) return;
+        if (std::binary_search(resident.begin(), resident.end(), id) && pinned.insert(id).second)
+            required.push_back(id);
+    };
+    if (output_phase && active_query_begin >= 0 && active_query_end > active_query_begin) {
+        const uint64_t first_page = uint64_t(active_query_begin) / block_tokens;
+        const uint64_t end_page = (uint64_t(active_query_end) + block_tokens - 1) / block_tokens;
+        for (uint64_t page = first_page; page < end_page && required.size() < budget_blocks; ++page)
+            pin_if_room(uint32_t(page));
+    }
+    if (resident.size() > budget_blocks) {
+        const size_t excess = resident.size() - budget_blocks;
+        for (size_t i = 0; i < excess && required.size() < budget_blocks; ++i)
+            pin_if_room(resident[resident.size() - 1 - i]);
+    }
+    std::sort(required.begin(), required.end());
+    return required;
 }
 } // namespace kvmem

@@ -234,6 +234,20 @@ void accepted_sampling() {
     auto suffix=kvmem::accepted_output_samples(prefix.state,tokens.data()+26,9,10,11);
     require(prefix.rows==plan.rows && suffix.rows.empty() && suffix.state.eligible_tokens==plan.state.eligible_tokens,
         "output sampling depends on GPU batch boundaries");
+    std::vector<int32_t> thought(40,42);
+    thought[0]=10;
+    auto skip_think=kvmem::accepted_output_samples({},thought.data(),40,10,11,16,false);
+    require(skip_think.rows.empty() && skip_think.state.thinking && skip_think.state.eligible_tokens==0,
+        "default output sampling must still skip thinking tokens");
+    auto sample_think=kvmem::accepted_output_samples({},thought.data(),40,10,11,16,true);
+    require(sample_think.rows==std::vector<uint32_t>({16,32}) && sample_think.state.thinking &&
+            sample_think.state.eligible_tokens==39,
+        "thinking-enabled output sampling must sample body tokens while skipping think markers");
+    auto think_pre=kvmem::accepted_output_samples({},thought.data(),20,10,11,16,true);
+    auto think_suf=kvmem::accepted_output_samples(think_pre.state,thought.data()+20,20,10,11,16,true);
+    require(think_pre.rows==std::vector<uint32_t>({16}) && think_suf.rows==std::vector<uint32_t>({12}) &&
+            think_suf.state.eligible_tokens==sample_think.state.eligible_tokens && think_suf.state.thinking,
+        "thinking-enabled output sampling depends on GPU batch boundaries");
     require(kvmem::prefill_sample_rows(0,128,0,0,1024)==std::vector<uint32_t>({31,63,95,127}),
         "prefill sample stride differs from reference");
     require(kvmem::prefill_sample_rows(128,128,128,128,4096).empty(),"prefill interval ignored");
@@ -320,10 +334,33 @@ void message_locality() {
     const auto same=kvmem::propagate_query_scores({1,0,0},frame,graph);
     close(same[0],.95);close(same[1],.05);
 }
+void pressure_protection() {
+    const std::vector<uint32_t> resident{0,1,2,3,4,5,6,7,8,9,10,11};
+    const std::vector<uint32_t> base_mandatory{0,11};
+    const auto decode_req=kvmem::pressure_protected_blocks(resident,base_mandatory,8,32,160,224,true);
+    require(decode_req==std::vector<uint32_t>({0,5,6,8,9,10,11}),
+        "decode pressure protection must retain mandatory, active query, and trailing excess blocks");
+    // Even with zero score on query and generated blocks (stale prefill fallback), protected pages survive.
+    const std::vector<double> scores{0.1,0.5,0.4,0.9,0.3,0.0,0.0,0.2,0.0,0.0,0.0,0.0};
+    const auto chosen=kvmem::pressure_selection(resident,scores,decode_req,8);
+    require(chosen==std::vector<uint32_t>({0,3,5,6,8,9,10,11}),
+        "pressure selection failed to retain protected query/tail blocks alongside top-scoring prefill");
+    // Prefill phase does not pin active_query, but still protects trailing excess pages.
+    const auto prefill_req=kvmem::pressure_protected_blocks(resident,base_mandatory,8,32,160,224,false);
+    require(prefill_req==std::vector<uint32_t>({0,8,9,10,11}),
+        "prefill pressure protection should pin mandatory and trailing excess blocks only");
+    // Tiny budget strictly clamps added protections in priority order: mandatory > active_query > tail.
+    const std::vector<uint32_t> small_resident{0,1,2,3,4,5,6,7,8,9};
+    const auto clamped=kvmem::pressure_protected_blocks(small_resident,{0,9},4,32,64,160,true);
+    require(clamped==std::vector<uint32_t>({0,2,3,9}),
+        "tight budget pressure protection must clamp cleanly in priority order");
+    const auto clamped_chosen=kvmem::pressure_selection(small_resident,std::vector<double>(10,0.0),clamped,4);
+    require(clamped_chosen==clamped,"clamped pressure protection must satisfy pressure_selection budget");
+}
 } // namespace
 int main() {
     try {
-        frames_and_scores(); gqa_and_large_domain(); scorer_variants(); graph_lifecycle(); orthogonal_query_scoring(); feedback_and_pressure(); accepted_sampling(); fixed_picker(); statistics_budget(); forked_graph_budget(); message_locality();
+        frames_and_scores(); gqa_and_large_domain(); scorer_variants(); graph_lifecycle(); orthogonal_query_scoring(); feedback_and_pressure(); accepted_sampling(); fixed_picker(); statistics_budget(); forked_graph_budget(); message_locality(); pressure_protection();
         std::cout << "graph recall numerical and accepted-state checks passed\n";
         return 0;
     } catch (const std::exception& e) {
