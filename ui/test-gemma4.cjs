@@ -64,8 +64,10 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await f('DraftModel').inputValue(),'','quality preset also drops stale DraftModel');
   assert.equal(await f('Budget').inputValue(),'32768');
   assert.equal(await f('Reserve').inputValue(),'4096');
+  assert.equal(await f('SinkTokens').inputValue(),'10240');
   assert.equal(await f('Prefill').inputValue(),'512');
   await page.locator('[data-preset=polystrata-default]').click();
+  assert.equal(await f('SinkTokens').inputValue(),'');
   await f('Model').fill('C:/fixture/qwen4-slow.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-model-health]')?.dataset.state==='checking');
   assert.equal(await page.locator('[data-action=start]').isDisabled(),true,'start waits while unadapted PolyStrata model is inspecting');
