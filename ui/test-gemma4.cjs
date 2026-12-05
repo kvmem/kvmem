@@ -32,7 +32,7 @@ module.exports=async({browser,base,info})=>{
   const f=name=>page.locator(`[data-param=${name}]`);
   assert.equal(await f('Budget').inputValue(),'16384');
   assert.equal(await f('Reserve').inputValue(),'2048');
-  assert.equal(await f('Prefill').inputValue(),'256');
+  assert.equal(await f('Prefill').inputValue(),'512');
   assert.equal(await f('HostMiB').inputValue(),'12288');
   assert.equal(await f('KvType').inputValue(),'q8_0');
   assert.equal(await f('ThinkingMode').inputValue(),'on');
