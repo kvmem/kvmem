@@ -281,7 +281,7 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('DraftModel must be an existing GGUF file')
     if p['Backend']=='polystrata':
         if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8'}:
-            raise ValueError('PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0')
+            raise ValueError('PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0')
         if ',' in p.get('Gpu',''): raise ValueError('PolyStrata currently supports one GPU')
         if p.get('ReasoningEffort') not in (None,'none','minimal','low','medium','high','xhigh','max'): raise ValueError('PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max')
     gpu = p.get('Gpu', '')

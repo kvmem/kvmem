@@ -79,7 +79,7 @@ def main():
     parser.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     parser.add_argument("--gpu", required=True, help="CUDA GPU UUID, or HIP device ordinal with --backend hip")
     parser.add_argument("--log", type=Path)
-    parser.add_argument("--model-alias", default="kvmem-polystrata-qwen35")
+    parser.add_argument("--model-alias", default=None)
     parser.add_argument("--chat-template-file", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18200)
@@ -372,10 +372,18 @@ def main():
         if any(uuid not in found for uuid in gpu_uuids):
             parser.error("one or more GPU UUIDs were not found")
         indices = [found[uuid] for uuid in gpu_uuids]
+    default_aliases = {
+        "qwen4exp": "kvmem-polystrata-qwen4",
+        "gemma4": "kvmem-polystrata-gemma4",
+        "inkling2_loop": "kvmem-polystrata-inkling2",
+        "inkling2": "kvmem-polystrata-inkling2",
+        "qwen35moe": "kvmem-polystrata-qwen35",
+    }
+    model_alias = args.model_alias or default_aliases.get(model_arch or "", "kvmem-polystrata-qwen35")
     config = {
         "token_adjustments": token_adjustments,
         "exe": str(args.worker), "args": worker_args, "cwd": str(args.source),
-        "tokenizer": str(args.tokenizer), "model_name": args.model_alias,
+        "tokenizer": str(args.tokenizer), "model_name": model_alias,
         "backend": args.backend, "gpu": indices[0],
         "env": {"KVMEM_POLY_STORAGE_METRICS": "1",
                 "KVMEM_POLY_SESSION_METRICS": "1",
@@ -393,14 +401,16 @@ def main():
     effort = args.reasoning_effort
     if args.thinking_mode == "off": effort = "none"
     elif args.thinking_mode == "on" and effort is None: effort = "high" if model_arch == "qwen4exp" else "medium"
-    if effort in ("xhigh", "minimal", "max"):
+    if effort in ("medium", "xhigh", "minimal", "max"):
         arch = model_arch or ""
         if arch == "qwen4exp":
             if effort == "max":
                 effort = "xhigh"
+            elif effort == "medium":
+                effort = "high"
             elif effort == "minimal":
                 effort = "low"
-        elif arch not in ("inkling2_loop", "inkling2"):
+        elif effort in ("xhigh", "minimal", "max") and arch not in ("inkling2_loop", "inkling2"):
             effort = "high" if effort in ("xhigh", "max") else "low"
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget

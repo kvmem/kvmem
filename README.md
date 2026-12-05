@@ -56,7 +56,7 @@ KVMem keeps full native KV history in system RAM (and optional SSD) while boundi
 
 | Backend | Supported Models | Format | GPUs | Release |
 | --- | --- | --- | --- | --- |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Inkling 2 Mini**, **Qwen3.6-35B-A3B** (`qwen35moe`), **Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50, V100 (CUDA); AMD RX 7000 / 9000, Strix Halo (HIP) | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen4-35B-A3B** (`qwen4exp`), **Inkling 2 Mini**, **Qwen3.6-35B-A3B** (`qwen35moe`), **Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50, V100 (CUDA); AMD RX 7000 / 9000, Strix Halo (HIP) | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) |
 | **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5–3.8 Dense** (0.8B–27B), **Bonsai 2 27B** | `.ninfer` | NVIDIA RTX 20–50, TITAN RTX, V100 (CUDA) | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) · [Docker](docs/docker-image.md) |
 | **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / 3.8 Dense** (`IQ3R-S`, `MXFP4`) | `.rad` | AMD RX 9060 XT (`gfx1200`), RX 9070 / XT / R9700 (`gfx1201`) | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) · Source (Linux) |
 | **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5–3.8 Dense**, **Bonsai 2 27B**, full-attention GGUF | `.gguf` | NVIDIA RTX 20–50 (CUDA); AMD RX 6800–9070 XT (HIP/ROCm) | Source / older releases |

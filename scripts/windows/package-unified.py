@@ -171,7 +171,7 @@ def prepare(args):
 
 1. 将完整 ZIP 解压到新目录。安装兼容 CUDA 13.2 的 NVIDIA 驱动和 Microsoft Visual C++ x64 运行库。
 2. 双击 START-HERE-CN.bat，确认控制台 IP 和端口（回车保留默认；0.0.0.0 允许局域网访问），然后选择后端、本地模型和显卡，检查配置后启动。
-3. NInfer 使用转换后的 .ninfer 模型；PolyStrata 使用 qwen35moe GGUF 模型，首次启动在本机导出 tokenizer。
+3. NInfer 使用转换后的 .ninfer 模型；PolyStrata 使用 Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 等 GGUF 模型，首次启动在本机导出 tokenizer。
 4. 同一个控制台切换后端前，先停止当前模型服务，再选择另一后端并启动。
 
 组件：NInfer {ninfer.version}；PolyStrata {poly.version}。两个引擎程序保持原发布包字节不变。
@@ -187,7 +187,7 @@ Python、聊天界面及 CUDA 运行库离线随包提供；不含模型，无�
 
 Extract into a new directory and run START-HERE-EN.bat. Confirm the console IP and
 port (Enter keeps defaults; 0.0.0.0 allows LAN access). Select NInfer for supported
-dense .ninfer models, or PolyStrata for qwen35moe GGUF models. Supply models separately.
+dense .ninfer models, or PolyStrata for Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 GGUF models. Supply models separately.
 Stop the current model service before changing backend. One console manages one
 active backend at a time; switching unloads the model and its process-local KV cache.
 The complete portable Python runtime, Chat and shared CUDA libraries are bundled.

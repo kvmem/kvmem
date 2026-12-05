@@ -177,15 +177,26 @@ class BackendLaunch(unittest.TestCase):
     def test_qwen4_preserves_xhigh_sets_arch_and_enforces_guards(self):
         import struct
         model = Path(self.directory.name) / 'model.gguf'
-        key = b'general.architecture'
-        val = b'qwen4exp'
-        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
-               + struct.pack('<Q', len(key)) + key
-               + struct.pack('<IQ', 8, len(val)) + val)
-        model.write_bytes(raw)
-        for requested, expected in (('xhigh', 'xhigh'), ('max', 'xhigh'), ('minimal', 'low')):
+        def write_arch(arch):
+            key = b'general.architecture'
+            val = arch.encode('utf-8')
+            raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+                   + struct.pack('<Q', len(key)) + key
+                   + struct.pack('<IQ', 8, len(val)) + val)
+            model.write_bytes(raw)
+        for arch, expected_alias in (('qwen4exp', 'kvmem-polystrata-qwen4'),
+                                     ('gemma4', 'kvmem-polystrata-gemma4'),
+                                     ('inkling2_loop', 'kvmem-polystrata-inkling2'),
+                                     ('qwen35moe', 'kvmem-polystrata-qwen35')):
+            write_arch(arch)
+            cfg_alias = self.invoke(['--backend', 'hip', '--gpu', '0'])
+            self.assertEqual(cfg_alias['model_name'], expected_alias)
+        write_arch('qwen4exp')
+        self.assertEqual(self.invoke(['--backend', 'hip', '--gpu', '0', '--model-alias', 'custom-q4'])['model_name'], 'custom-q4')
+        for requested, expected in (('xhigh', 'xhigh'), ('max', 'xhigh'), ('medium', 'high'), ('minimal', 'low')):
             cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--reasoning-effort', requested])
             self.assertEqual(cfg['arch'], 'qwen4exp')
+            self.assertEqual(cfg['model_name'], 'kvmem-polystrata-qwen4')
             self.assertEqual(cfg['reasoning_effort'], expected)
         cfg_on = self.invoke(['--backend', 'hip', '--gpu', '0', '--thinking-mode', 'on'])
         self.assertEqual(cfg_on['arch'], 'qwen4exp')

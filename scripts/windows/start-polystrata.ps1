@@ -115,7 +115,7 @@ foreach($key in $map.Keys) {
     elseif($defaults.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$defaults[$name]) }
 }
 $kv=Setting 'KvType' 'f16'
-if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
+if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
 if($layerwise){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''
@@ -167,7 +167,7 @@ $effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$effectiv
 $effective.Backend='polystrata';$effective.Model=$model;$effective.Worker=$worker;$effective.Gpu=$gpu
 $effective.SpeculativeMode=$mode;$effective.DraftTokens=$count;$effective.DraftPolicy=if($count -and !($draft -and (Setting 'Concurrency' 1) -gt 1)){'adaptive'}else{'fixed'}
 $effective.KvType=$kv;$effective.Concurrency=[int](Setting 'Concurrency' 1);$effective.BlockTokens=[int](Setting 'BlockTokens' 32)
-$effective.Reserve=[int](Setting 'Reserve' 1024);$effective.Vision=[bool](Setting 'Vision' $false)
+$effective.Reserve=[int](Setting 'Reserve' 2048);$effective.Vision=[bool](Setting 'Vision' $false)
 $effective.CacheMinTokens=[int](Setting 'CacheMinTokens' 0)
 $environment=if($useHip){@{}}else{@{CUDA_DEVICE_ORDER='PCI_BUS_ID'}}
 if($useHip -and $rocmRoot) {

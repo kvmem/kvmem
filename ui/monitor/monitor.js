@@ -1055,7 +1055,7 @@
     const model = props.model_name || props.model_alias || t("本地模型");
     text(
       "model",
-      `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp"}[state.backend] || state.backend}`,
+      `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp", radiance: "Radiance"}[state.backend] || state.backend}`,
     );
     const activeStates = new Set(state.active.map(displayState));
     const serviceStatus = !state.active.length ? "idle" :
