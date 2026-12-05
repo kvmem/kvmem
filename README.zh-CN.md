@@ -39,7 +39,7 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 <!-- 维护约定：中英文 News 同步更新。发布日期使用北京时间，并链接到对应发布页。下载直链、包大小和校验值放在 Releases。 -->
 
-- **2026-12-05 · PolyStrata · Qwen4-35B-A3B Windows：** 升级至 `v0.2.20-poly.10`，原生接入 **Qwen4-35B-A3B**（`qwen4exp`，含 QSA 索引器、GDN+PLE 检查点、内置 MTP 与 SSD 溢出）、统一 6 GB+ 默认模板（`Prefill=256`），6 / 8 / 16 GB 实测 256K 三段召回均达 **3/3**（8 GB 对比原版 Prefill **2.24×**、Decode **1.89×**）。[v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
+- **2026-12-05 · PolyStrata · Qwen4-35B-A3B Windows：** 升级至 `v0.2.20-poly.10`，原生接入 **Qwen4-35B-A3B**（`qwen4exp`，含 QSA 索引器、GDN+PLE 检查点、内置 MTP 与 SSD 溢出）、提供 6 GB+ 极速档（`16K/2K`、`Prefill=512`）与质量档（`32K/4K`）及按需 GPU Overlay 视觉，6 / 8 / 16 GB 实测 256K 三段召回均达 **3/3**（8 GB 对比原版 Prefill **2.24×**、Decode **1.89×**）。[v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
 - **2026-12-04 · PolyStrata · NVIDIA & AMD Windows：** 同时覆盖 CUDA 与 Radeon HIP（含 Strix Halo），新增 **Inkling 2 Mini**（可选 dSpark）、**Gemma 4 26B-A4B**、`Q8_0` KV、显存防溢出、Prefill ETA 与视觉输入。[v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
 - **2026-11-14 · Radiance · AMD RX 9060 / 9070 XT Windows：** 新增 16 GB 256K 预设、DFlash2、图文输入与 GPU 实时遥测（`gfx1200` / `gfx1201`）。[v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
 - **2026-10-31 · NInfer & PolyStrata · NVIDIA Windows：** 统一双后端控制台、显存自动预算与 NInfer 多卡 DFlash2 拆分（V100 PolyStrata 为实验支持）。[v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
