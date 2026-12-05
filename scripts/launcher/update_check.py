@@ -343,12 +343,18 @@ def _format_iso_utc(value):
     return value.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
-def _read_last_check(root, current_version):
+def _read_last_check(root, current_version, channel=None):
     if root is None:
         return None
     data = _read_json(root / 'last_check.json')
     if not data or data.get('schema_version') != SCHEMA_VERSION:
         return None
+    request = data.get('request') if isinstance(data.get('request'), dict) else None
+    if channel is not None:
+        params = request.get('params') if isinstance(request, dict) else None
+        cached_channel = params.get('channel') if isinstance(params, dict) else None
+        if isinstance(cached_channel, str) and cached_channel and cached_channel != channel:
+            return None
     result = data.get('result')
     if isinstance(result, dict):
         latest = result.get('latest_version')
@@ -460,7 +466,7 @@ class UpdateChecker:
             enabled, source = True, 'default_on'
 
         endpoint_host = urlsplit(endpoint).netloc if endpoint else ''
-        last = _read_last_check(root, version) if supported else None
+        last = _read_last_check(root, version, channel=channel) if supported else None
         result = last['result'] if last else None
         return {
             'supported': supported,
@@ -675,7 +681,7 @@ class UpdateChecker:
             except (OSError, sqlite3.Error):
                 pass
 
-        previous = _read_last_check(self.state_root, version)
+        previous = _read_last_check(self.state_root, version, channel=channel)
         # Preserve the last known valid release info on transient offline errors.
         persisted_result = result if result is not None else (previous['result'] if previous else None)
         record = {

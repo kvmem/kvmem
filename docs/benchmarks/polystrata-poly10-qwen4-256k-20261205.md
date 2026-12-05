@@ -10,9 +10,11 @@ Structured, sanitized raw metrics are stored in [`polystrata-poly10-qwen4-256k-2
 
 | Configuration (Qwen4-35B-A3B `UD-Q4_K_M`, `Q8_0` KV, Embedded MTP 2, Thinking `high`) | Steady 64K→256K Prefill | Steady 64K→256K Decode | 256K 3-Needle Recall | Peak VRAM | Initial GPU Experts |
 | --- | ---: | ---: | --- | ---: | ---: |
-| **6 GB VRAM Tier** (RTX 5050 35 W + `--vram-reserve-mib 2304`, `Prefill=256`, `HostMiB=8192`) | **323.6–325.5 tok/s** | **33.5–37.9 tok/s** | **3/3 (100%)** · TTFT `5.28 s` · `37.3 tok/s` | **5.13 GiB** (`5.03` steady) | `763 / 10,496` (`1.4 GiB`) |
-| **8 GB VRAM Tier** (RTX 5050 Laptop 35 W, DXGI `7.03 GiB`, `Prefill=512`, `HostMiB=12288`) | **375.5–379.2 tok/s** | **39.0–42.9 tok/s** | **3/3 (100%)** · TTFT `3.97 s` · `40.4 tok/s` | **6.66 GiB** (`6.32` steady) | `1,771 / 10,496` (`3.3 GiB`) |
-| **16 GB VRAM Tier** (RTX 3080 Ti Laptop, DXGI `15.05 GiB`, `Prefill=512`, `HostMiB=12288`) | **567.5–677.5 tok/s** | **49.6–60.9 tok/s** | **3/3 (100%)** · TTFT `3.20 s` · `55.3 tok/s` | **14.70 GiB** (`14.33` steady) | `6,102 / 10,496` (`11.2 GiB`) |
+| **6 GB VRAM Tier (`16K/2K`, `Prefill=256`)** (RTX 5050 35 W + `--vram-reserve-mib 2304`, `HostMiB=8192`) | **323.6–325.5 tok/s** | **33.5–37.9 tok/s** | **3/3 (100%)** · TTFT `5.28 s` · `37.3 tok/s` | **5.13 GiB** (`5.03` steady) | `763 / 10,496` (`1.4 GiB`) |
+| **6 GB VRAM Tier (`32K/4K`, `Prefill=256`)** (RTX 5050 35 W + `--vram-reserve-mib 2304`, `HostMiB=12288`) | **319.9–324.8 tok/s** | **33.1–34.7 tok/s** | **3/3 (100%)** · TTFT `5.82 s` · `37.8 tok/s` | **5.18 GiB** (`5.03–5.05` steady) | `745 / 10,496` (`1.4 GiB`) |
+| **8 GB VRAM Tier (`16K/2K`, `Prefill=512`)** (RTX 5050 Laptop 35 W, DXGI `7.03 GiB`, `HostMiB=12288`) | **375.5–379.2 tok/s** | **39.0–42.9 tok/s** | **3/3 (100%)** · TTFT `3.97 s` · `40.4 tok/s` | **6.66 GiB** (`6.32` steady) | `1,771 / 10,496` (`3.3 GiB`) |
+| **8 GB VRAM Tier (`32K/4K`, `Prefill=256`)** (RTX 5050 Laptop 35 W, DXGI `7.03 GiB`, `HostMiB=12288`) | **323.1–327.2 tok/s** | **33.3–44.2 tok/s** | **3/3 (100%)** · TTFT `5.16 s` · `37.5 tok/s` | **6.66 GiB** (`6.28–6.30` steady) | `1,834 / 10,496` (`3.4 GiB`) |
+| **16 GB VRAM Tier (`16K/2K`, `Prefill=512`)** (RTX 3080 Ti Laptop, DXGI `15.05 GiB`, `HostMiB=12288`) | **567.5–677.5 tok/s** | **49.6–60.9 tok/s** | **3/3 (100%)** · TTFT `3.20 s` · `55.3 tok/s` | **14.70 GiB** (`14.33` steady) | `6,102 / 10,496` (`11.2 GiB`) |
 
 * **Unified 6 GB+ Console Default & Quality Preset:** Following these measurements, `PolyStrata · Speed` (`polystrata-default`, initial default) uses `Context=262144, Budget=16384, Reserve=2048, Prefill=512, HostMiB=12288, KvType=q8_0` with elastic experts headroom enabled and automatic Qwen4 model adaptation (`Q8_0` KV, embedded MTP 2 drafts, `high` reasoning effort, default alias `kvmem-polystrata-qwen4`), serving 6 GB through 16 GB+ GPUs (6 GB GPUs can lower `Prefill` to `256` if desktop VRAM is tight). `PolyStrata · Quality` (`polystrata-quality`) offers `Budget=32768, Reserve=4096, SinkTokens=10240` for broader recall and long Agent system prompts on 8 GB+ GPUs.
 * **Controlled 8 GB A/B vs. Native PolyStrata (Same RTX 5050, Same Binary):**
@@ -66,6 +68,15 @@ All three arms execute the same 6-turn archive workload (`32K -> 64K -> 128K -> 
 | **Turn 4 (192K)** | 192,053 / 127,733 | **677.5 tok/s** | **52.5 tok/s** | 83.9% (`78/93`) | 96.29 s | 99.42 s | 14.33 GiB | — |
 | **Turn 5 (256K)** | 255,298 / 191,535 | **670.2 tok/s** | **60.9 tok/s** | 72.4% (`76/105`) | 96.97 s | 99.67 s | 14.33 GiB | `GAMMA-50947` planted |
 | **Turn 6 (256K Recall)** | 255,367 / 254,780 | 277.4 tok/s | **55.3 tok/s** | 77.0% (`197/256`) | **3.20 s** | 9.84 s | 13.94 GiB | **3/3 (100%)** |
+
+### 1D. Quality Budget Validation (`32K / 4K`, `Prefill=256` on RTX 5050 6 GB Sim & 8 GB Native)
+
+Doubling the active GPU KV window from `16K / 2K` to `32K / 4K` adds only ~`192 MiB` of `q8_0` KV on Qwen4 (`544 bytes/row` across 10 full-attention layers), absorbed cleanly by the VRAM pressure guard (`arena` trims from `768 -> 576 MiB` on simulated 6 GB and `1,920 -> 1,856 MiB` on native 8 GB). Conversations within `32K` stay 100% resident with zero eviction (Turn 1 prefill improves to `364.7–369.9 tok/s`), and steady 128K–256K throughput stays within ~1% of `16K/2K` at the same `Prefill=256`.
+
+| Arm (`Budget=32768, Reserve=4096, Prefill=256, HostMiB=12288`) | Steady 128K→256K Prefill | Steady 128K→256K Decode | Turn 6 256K Recall | Peak / Steady VRAM | Steady Expert Arena |
+| --- | ---: | ---: | --- | ---: | ---: |
+| **RTX 5050 6 GB Sim** (`--vram-reserve-mib 2304`, `745` initial experts) | **319.9–324.8 tok/s** | **33.1–34.7 tok/s** | **3/3** · TTFT `5.82 s` · `37.8 tok/s` (`88.9%` MTP) | **5.18 / 5.03–5.05 GiB** | `576 MiB` |
+| **RTX 5050 8 GB Native** (`--vram-reserve-mib 256`, `1,834` initial experts) | **323.1–327.2 tok/s** | **33.3–44.2 tok/s** | **3/3** · TTFT `5.16 s` · `37.5 tok/s` (`88.3%` MTP) | **6.66 / 6.28–6.30 GiB** | `1,856 MiB` |
 
 ---
 

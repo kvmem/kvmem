@@ -1086,7 +1086,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         cuda_vision = cuda_dir / 'strata-vision.exe'
         cuda_worker.write_bytes(b'fixture')
         cuda_vision.write_bytes(b'fixture')
-        nvidia_gpu = 'GPU-14f08a8c-8d62-4338-8ae4-c669889cdb29'
+        nvidia_gpu = 'GPU-00000000-0000-0000-0000-000000000001'
 
         # Single NVIDIA CUDA GPU passes with poly_vision_overlay
         ok = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
@@ -1096,7 +1096,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
 
         # Multi-GPU blocked
         multi = self.inspect(model, 'polystrata', Worker=str(cuda_worker),
-                             Gpu=nvidia_gpu + ',GPU-5847813c-9e6e-bb43-cc5e-621aac091b6c', KvType='q8_0',
+                             Gpu=nvidia_gpu + ',GPU-00000000-0000-0000-0000-000000000002', KvType='q8_0',
                              Vision=True, VisionResidency='overlay', Mmproj=str(projector))
         self.assertFalse(multi['can_start'])
         self.assertIn('poly_vision_overlay_multigpu', {c['code'] for c in multi['checks'] if c['status'] == 'error'})

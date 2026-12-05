@@ -8,6 +8,7 @@ param([Parameter(Mandatory)][string]$Worker,[string]$VisionWorker,[string]$Visio
       [string]$ValidationReport,[string]$GgmlSource,
       [string]$PolystrataSource,
       [string]$ChatUiDir,
+      [string]$Version,
       [switch]$ComponentOnly)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -309,7 +310,13 @@ if($PythonRuntime) {
 }
 if($ValidationReport) { Copy-Item -LiteralPath $ValidationReport -Destination (Join-Path $out $(if($ComponentOnly){'provenance/polystrata-validation.json'}else{'provenance/validation.json'})) }
 if($ComponentOnly) { Write-Output "Added PolyStrata component: $out";return }
-Copy-Item -LiteralPath (Join-Path $root 'VERSION') -Destination (Join-Path $out 'VERSION')
+if($Version) {
+    $trimmedVersion = $Version.Trim()
+    if(-not $trimmedVersion -or $trimmedVersion -notmatch '^[0-9][A-Za-z0-9.+_-]{0,63}$') { throw "Invalid -Version value: $Version" }
+    [IO.File]::WriteAllText((Join-Path $out 'VERSION'), $trimmedVersion + "`n", [Text.UTF8Encoding]::new($false))
+} else {
+    Copy-Item -LiteralPath (Join-Path $root 'VERSION') -Destination (Join-Path $out 'VERSION')
+}
 Copy-LongTree $ChatUiDir (Join-Path $out 'ui/dist')
 $inklingConcurrency = 1
 $inklingRetained = 1

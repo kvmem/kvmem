@@ -79,7 +79,7 @@ class EngineSettingsTests(unittest.TestCase):
         for p in (poly_worker, poly_vision, poly_model, poly_mmproj):
             p.write_bytes(b'fixture')
 
-        def run_poly(shell, extra, gpu='GPU-12345678-1234-1234-1234-1234567890ab'):
+        def run_poly(shell, extra, gpu='GPU-00000000-0000-0000-0000-000000000001'):
             return subprocess.run([shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                 '-File', str(ROOT / 'scripts/windows/start-backend.ps1'), '-Backend', 'polystrata',
                 '-PolystrataSource', str(source), '-Python', sys.executable,
