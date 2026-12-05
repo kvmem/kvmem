@@ -127,6 +127,7 @@ if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
         text=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;max_devices=1}
+        images=@{residency=@('resident','overlay','cpu');overlay_backend='cuda'}
         inkling2=@{platform='windows-cuda-or-hip';kv=@('f16','fp8','q8_0');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$false;batch_fallback='ordinary_decode'}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}
@@ -359,7 +360,7 @@ if ($Backend -eq 'ninfer') {
         $nativeArgs += $(if ($PreserveThinking) { '--preserve-thinking' } else { '--no-preserve-thinking' })
     }
 } else {
-    if ($VisionResidency -eq 'overlay') { throw 'GPU Vision overlay is only supported by NInfer' }
+    if ($VisionResidency -eq 'overlay') { throw 'GPU Vision overlay is only supported by NInfer and PolyStrata' }
     # Legacy KvType still sets both sides. Explicit K/V values override that base;
     # emit separate native flags when either independent value was requested.
     $separateKv = $PSBoundParameters.ContainsKey('KvTypeK') -or $PSBoundParameters.ContainsKey('KvTypeV')

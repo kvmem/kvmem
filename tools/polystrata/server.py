@@ -19,6 +19,28 @@ from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_fea
 from launcher.worker import probe_worker
 
 
+def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
+    """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
+
+    Measured strata-vision (Qwen4 mmproj-F16.gguf, 858 MiB) holds a flat 1,284 MiB at
+    1,024 image tokens (1,054 MiB weights/buffers + ~230 MiB CUDA context). PolyStrata's
+    reader_room formula estimates 1,536 MiB at 1,024 tokens and scales linearly to
+    3,674 MiB at 16,384 tokens (0 = unlimited). Using that curve alongside mmproj file
+    size + 640 MiB safety margin (64 MiB aligned) avoids the hardcoded 2,048 MiB floor
+    over-shrinking MoE expert caches on 6-8 GB GPUs while staying safe for larger
+    projectors or higher --vision-tokens limits.
+    """
+    limit = 16384 if vision_tokens <= 0 else min(max(vision_tokens, 1024), 16384)
+    tokens_need = 1536.0 + (limit - 1024) * (3674.0 - 1536.0) / (16384.0 - 1024.0)
+    try:
+        mmproj_mib = mmproj.stat().st_size / (1024.0 * 1024.0)
+    except OSError:
+        mmproj_mib = 0.0
+    size_need = mmproj_mib + 640.0
+    raw = math.ceil(max(1536.0, tokens_need, size_need))
+    return ((raw + 63) // 64) * 64
+
+
 def normalize_tokens(args, parser):
     block = args.kvmem_block_tokens
     changes = []
@@ -138,6 +160,12 @@ def main():
     parser.add_argument("--vision-worker", type=Path, help="strata-vision executable; requires --mmproj")
     parser.add_argument("--mmproj", type=Path, help="matching multimodal projection GGUF; requires --vision-worker")
     parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--vision-elastic", action="store_true",
+                        help="on-demand GPU vision encoder with idle unload and expert-cache VRAM handoff (CUDA only)")
+    parser.add_argument("--vision-idle-s", type=float, default=None,
+                        help="idle seconds before unloading an elastic vision encoder (default: 120)")
+    parser.add_argument("--vision-elastic-mib", type=int, default=None,
+                        help="VRAM MiB kept free by expert cache before spawning elastic GPU vision encoder")
     parser.add_argument("--vision-tokens", type=int, default=1024,
                         help="maximum merged image tokens per image")
     parser.add_argument("--vision-threads", type=int, default=max(1, (os.cpu_count() or 8) // 2))
@@ -151,11 +179,12 @@ def main():
     draft_method = args.draft_method or ('mtp' if args.mtp_drafts else 'none')
     if (draft_method == 'none') != (args.mtp_drafts == 0):
         parser.error('draft method and physical draft count disagree')
+    vision_residency = 'cpu' if args.vision_device == 'cpu' else ('overlay' if args.vision_elastic else 'resident')
     recall_parameters = dict(Backend='polystrata', RecallStrategy=args.recall_strategy,
         Model=str(args.model), Gpu=args.gpu, Concurrency=args.concurrency,
         SpeculativeMode=draft_method, DraftTokens=args.mtp_drafts, DraftPolicy='adaptive',
         KvType=args.kv_type, BlockTokens=args.kvmem_block_tokens, Reserve=args.reserve,
-        Vision=bool(args.vision_worker), VisionResidency='cpu' if args.vision_device == 'cpu' else 'resident')
+        Vision=bool(args.vision_worker), VisionResidency=vision_residency)
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
@@ -177,6 +206,23 @@ def main():
         parser.error("retained sessions must be 1..16 and multiple histories require --history-reuse")
     if bool(args.vision_worker) != bool(args.mmproj):
         parser.error("vision requires both --vision-worker and --mmproj")
+    if args.vision_elastic:
+        if not args.vision_worker:
+            parser.error("--vision-elastic requires --vision-worker and --mmproj")
+        if args.vision_device != "gpu":
+            parser.error("--vision-elastic requires --vision-device gpu")
+        if args.backend == "hip":
+            parser.error("--vision-elastic is not supported with --backend hip")
+    if args.vision_elastic_mib is not None:
+        if not args.vision_elastic:
+            parser.error("--vision-elastic-mib requires --vision-elastic")
+        if not 256 <= args.vision_elastic_mib <= 32768:
+            parser.error("--vision-elastic-mib must be between 256 and 32768")
+    if args.vision_idle_s is not None:
+        if not args.vision_worker or (args.vision_device == "gpu" and not args.vision_elastic):
+            parser.error("--vision-idle-s requires CPU vision or --vision-elastic")
+        if not (math.isfinite(args.vision_idle_s) and 1 <= args.vision_idle_s <= 86400):
+            parser.error("--vision-idle-s must be between 1 and 86400 seconds")
     if not 1 <= args.vision_tokens <= 16384 or not 1 <= args.vision_threads <= 1024:
         parser.error("invalid vision token or thread limit")
     block = args.kvmem_block_tokens
@@ -452,6 +498,15 @@ def main():
             config["vision"]["cpu_exe"] = str(vision_cpu_exe)
         if args.vision_device == "gpu":
             config["vision"]["cuda_device"] = indices[0]
+            config["vision"]["elastic"] = bool(args.vision_elastic)
+            if args.vision_elastic:
+                config["vision"]["elastic_mib"] = (
+                    args.vision_elastic_mib
+                    if args.vision_elastic_mib is not None
+                    else default_vision_elastic_mib(args.mmproj, args.vision_tokens)
+                )
+        if args.vision_idle_s is not None:
+            config["vision"]["elastic_idle_s"] = args.vision_idle_s
     if args.dry_run:
         config["kvmem_batch_mtp"] = bool(args.draft_model and args.concurrency > 1)
         config["tokenizer_preparation"] = "automatic_from_model_on_start" if automatic_tokenizer else "explicit_export"

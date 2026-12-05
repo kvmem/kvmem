@@ -206,8 +206,22 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('EmbeddingPlacement configures NInfer and Radiance only')
         if p['EmbeddingPlacement'] not in ('vram', 'ram'):
             raise ValueError('EmbeddingPlacement must be vram or ram')
-    if p.get('VisionResidency') == 'overlay' and p['Backend'] != 'ninfer':
-        raise ValueError('GPU Vision overlay is only supported by NInfer')
+    if 'VisionResidency' in p and p['VisionResidency'] not in ('resident', 'overlay', 'cpu'):
+        raise ValueError('VisionResidency must be resident, overlay or cpu')
+    if p.get('VisionResidency') == 'overlay':
+        if p['Backend'] not in ('ninfer', 'polystrata'):
+            raise ValueError('GPU Vision overlay is only supported by NInfer and PolyStrata')
+        if p['Backend'] == 'polystrata':
+            poly_gpu = p.get('Gpu', '')
+            if ',' in poly_gpu:
+                raise ValueError('PolyStrata GPU Vision overlay requires a single NVIDIA GPU')
+            if p.get('RocmPath') or re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', poly_gpu):
+                raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
+            poly_worker = p.get('Worker', '')
+            if poly_worker:
+                wdir = Path(poly_worker).parent
+                if (wdir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file() or (wdir / 'amdhip64_7.dll').is_file():
+                    raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
     if 'CheckpointExtraRecomputeTokens' in p and p['Backend'] != 'ninfer':
         raise ValueError('CheckpointExtraRecomputeTokens configures NInfer only')
     history = p.get('Lrfu', p.get('QueryScorer') == 'meanq-cosine')

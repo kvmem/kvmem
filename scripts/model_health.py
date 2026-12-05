@@ -628,18 +628,22 @@ class Inspection:
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
                 worker = self.path(self.p.get('Worker', ''))
+                gpu = self.p.get('Gpu', '')
+                worker_dir = worker.parent if self.p.get('Worker') else None
+                worker_is_hip = (
+                    (worker_dir is not None and (
+                        (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                        or (worker_dir / 'amdhip64_7.dll').is_file()))
+                    or bool(self.p.get('RocmPath'))
+                    or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
+                )
                 if self.p.get('VisionWorker'):
                     vision_worker = self.path(self.p['VisionWorker'])
+                    if vision_worker.stem.lower() == 'strata-vision-hip':
+                        worker_is_hip = True
                 else:
                     cpu_vision = worker.parent / 'strata-vision.exe'
                     hip_vision = worker.parent / 'strata-vision-hip.exe'
-                    gpu = self.p.get('Gpu', '')
-                    worker_is_hip = (
-                        (worker.parent / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
-                        or (worker.parent / 'amdhip64_7.dll').is_file()
-                        or bool(self.p.get('RocmPath'))
-                        or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
-                    )
                     if worker_is_hip:
                         if self.p.get('VisionResidency') == 'cpu':
                             vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
@@ -648,6 +652,27 @@ class Inspection:
                     else:
                         vision_worker = cpu_vision
                 self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
+                if self.p.get('VisionResidency') == 'overlay':
+                    if worker_is_hip:
+                        self.check('poly_vision_overlay_hip', 'error',
+                                   'PolyStrata AMD HIP 暂不支持 GPU Overlay（GPU 按需加载与自动卸载），请改选 GPU 常驻或 CPU',
+                                   'PolyStrata GPU Overlay (on-demand GPU load/unload) is not supported on AMD HIP; select GPU resident or CPU',
+                                   'VisionResidency=overlay', 'config')
+                    elif ',' in gpu:
+                        self.check('poly_vision_overlay_multigpu', 'error',
+                                   'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
+                                   'PolyStrata GPU Overlay requires a single NVIDIA GPU',
+                                   f'Gpu={gpu}', 'config')
+                    elif self.p.get('RecallStrategy', 'legacy') == 'layerwise':
+                        self.check('poly_vision_overlay_layerwise', 'error',
+                                   'PolyStrata 分层召回暂不支持 GPU Overlay',
+                                   'PolyStrata layerwise recall does not support GPU Overlay',
+                                   'RecallStrategy=layerwise', 'config')
+                    else:
+                        self.check('poly_vision_overlay', 'pass',
+                                   '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',
+                                   'GPU Overlay enabled (loads vision encoder on demand and returns expert VRAM when idle)',
+                                   'VisionResidency=overlay', 'config')
                 if proj_info is not None:
                     self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
             else:

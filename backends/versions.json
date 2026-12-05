@@ -264,7 +264,7 @@
     "base_commit": "df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching).",
-    "patched_tree": "7fe37705386c235b58ec28c61cab502f81cea285",
+    "patched_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
     "patches": [
       {
         "id": "kvmem",
@@ -303,6 +303,16 @@
         ],
         "after_tree": "7fe37705386c235b58ec28c61cab502f81cea285",
         "source": "Index <...> special tokens across full GGUF vocabularies in gguf_reader.hpp, enable KVMem attention sampling inside <think> (--[no-]kvmem-sample-thinking, default on), protect active user query and trailing gen/tail blocks during decode pressure eviction, align ChatML default EOS with <|endoftext|> for zero-re-prefill #1053 reasoning_close_retry, and detect --kvmem-mtp/INFO mtp=1 in Service.has_mtp without forcing greedy sampling on PolyStrata KVMem."
+      },
+      {
+        "id": "polystrata-vision-overlay",
+        "path": "backends/patches/polystrata-vision-overlay.patch",
+        "sha256": "06c1b049526424726ea7d30e6ec161c48de5eeb0553b0f923497880ec26beecc",
+        "requires": [
+          "polystrata-kvmem-thinking-pressure"
+        ],
+        "after_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
+        "source": "Unlock GPU elastic (on-demand) vision on CUDA strata-poly (restricting the stale non-elastic guard to HIP), guard PolyStrata tight-VRAM headroom with 16 MiB floor-rounding tolerance and clean CPU fallback + expert restore, add a 200 ms WDDM settle delay before expert refill on idle unload, report vision_residency/vision_elastic in /props, and add PolyElasticVision unit tests."
       }
     ]
   }

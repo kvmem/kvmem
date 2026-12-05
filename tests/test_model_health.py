@@ -1074,6 +1074,59 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertFalse(blocked['can_start'])
         self.assertIn('qwen4_draft_model_unsupported', {c['code'] for c in blocked['checks'] if c['status'] == 'error'})
 
+    def test_polystrata_vision_overlay_health_checks(self):
+        model = self.root / 'qwen4.gguf'
+        projector = self.root / 'mmproj-F16.gguf'
+        gguf(model, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048})
+        gguf(projector, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                              'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 2048})
+        cuda_dir = self.root / 'cuda_worker'
+        cuda_dir.mkdir()
+        cuda_worker = cuda_dir / 'strata-poly.exe'
+        cuda_vision = cuda_dir / 'strata-vision.exe'
+        cuda_worker.write_bytes(b'fixture')
+        cuda_vision.write_bytes(b'fixture')
+        nvidia_gpu = 'GPU-14f08a8c-8d62-4338-8ae4-c669889cdb29'
+
+        # Single NVIDIA CUDA GPU passes with poly_vision_overlay
+        ok = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
+                          Vision=True, VisionResidency='overlay', Mmproj=str(projector))
+        self.assertTrue(ok['can_start'], ok)
+        self.assertIn('poly_vision_overlay', {c['code'] for c in ok['checks'] if c['status'] == 'pass'})
+
+        # Multi-GPU blocked
+        multi = self.inspect(model, 'polystrata', Worker=str(cuda_worker),
+                             Gpu=nvidia_gpu + ',GPU-5847813c-9e6e-bb43-cc5e-621aac091b6c', KvType='q8_0',
+                             Vision=True, VisionResidency='overlay', Mmproj=str(projector))
+        self.assertFalse(multi['can_start'])
+        self.assertIn('poly_vision_overlay_multigpu', {c['code'] for c in multi['checks'] if c['status'] == 'error'})
+
+        # Layerwise blocked
+        lw = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
+                          RecallStrategy='layerwise', Vision=True, VisionResidency='overlay', Mmproj=str(projector))
+        self.assertFalse(lw['can_start'])
+        self.assertIn('poly_vision_overlay_layerwise', {c['code'] for c in lw['checks'] if c['status'] == 'error'})
+
+        # AMD HIP (via DLL, RocmPath, HIP UUID, or strata-vision-hip.exe) blocked
+        hip_dir = self.root / 'hip_worker_overlay'
+        (hip_dir / 'rocm' / 'bin').mkdir(parents=True)
+        (hip_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').write_bytes(b'fixture')
+        hip_worker = hip_dir / 'strata-poly.exe'
+        hip_vision = hip_dir / 'strata-vision-hip.exe'
+        hip_worker.write_bytes(b'fixture')
+        hip_vision.write_bytes(b'fixture')
+        for label, extra in (
+            ('hip_dll', {'Worker': str(hip_worker), 'Gpu': nvidia_gpu}),
+            ('rocm_path', {'Worker': str(cuda_worker), 'Gpu': nvidia_gpu, 'RocmPath': str(hip_dir / 'rocm')}),
+            ('hip_uuid', {'Worker': str(cuda_worker), 'Gpu': 'GPU-' + 'a' * 32}),
+            ('hip_vision_exe', {'Worker': str(cuda_worker), 'Gpu': nvidia_gpu, 'VisionWorker': str(hip_vision)}),
+        ):
+            with self.subTest(label=label):
+                bad = self.inspect(model, 'polystrata', KvType='q8_0', Vision=True, VisionResidency='overlay',
+                                   Mmproj=str(projector), **extra)
+                self.assertFalse(bad['can_start'], bad)
+                self.assertIn('poly_vision_overlay_hip', {c['code'] for c in bad['checks'] if c['status'] == 'error'})
+
 
 if __name__ == '__main__':
     unittest.main()

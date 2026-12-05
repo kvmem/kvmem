@@ -1052,11 +1052,28 @@
     dependency('NgramMinMatch',enabled&&!!cap.ngram&&Number(get('NgramDrafts')?.value)>0,tr('先启用 N-gram 草稿。','Enable N-gram drafts first.'));
     dependency('DraftModel',enabled&&['llamacpp','polystrata'].includes(backend),tr('NInfer 使用模型内置草稿组件；llama.cpp 需先选择草稿方式。','NInfer uses an embedded draft component. Select a draft method for llama.cpp first.'));
     if(get('DraftModel'))get('DraftModel').required=enabled&&cap.draft_asset==='required_gguf';
-    const selectedGpu=get('Gpu'),selectedCount=selectedGpu?.multiple?selectedGpu.selectedOptions.length:(selectedGpu?.value||'').split(',').filter(Boolean).length;
+    const selectedGpu=get('Gpu');
+    const selectedGpuIds=selectedGpu?.multiple?Array.from(selectedGpu.selectedOptions,o=>o.value):(selectedGpu?.value||'').split(',').filter(Boolean);
+    const selectedCount=selectedGpuIds.length;
     const placement=get('VisionResidency'),overlay=placement?.querySelector('option[value=overlay]');
     if(overlay){
-      const reason=selectedCount>1?tr('GPU Overlay 仅支持单卡。','GPU Overlay requires a single GPU.'):
-        workerContract?.worker?.vision_overlay===false?tr('所选 NInfer 后端不支持 GPU Overlay。','The selected NInfer worker does not support GPU Overlay.'):'';
+      let reason='';
+      if(selectedCount>1){
+        reason=tr('GPU Overlay 仅支持单卡。','GPU Overlay requires a single GPU.');
+      }else if(backend==='polystrata'){
+        const hasHipGpu=selectedGpuIds.some(id=>{
+          const vendor=info.gpus.find(g=>g.uuid===id)?.vendor;
+          return (vendor&&vendor.toLowerCase()==='amd')||/^GPU-[0-9a-fA-F]{32}$|^[0-9]{1,10}$/.test(id);
+        });
+        const hasRocm=!!get('RocmPath')?.value?.trim();
+        if(hasHipGpu||hasRocm||workerContract?.worker?.vision_overlay===false){
+          reason=tr('PolyStrata GPU Overlay 仅支持 NVIDIA CUDA 单卡，暂不支持 AMD HIP。','PolyStrata GPU Overlay requires a single NVIDIA CUDA GPU and is not supported on AMD HIP.');
+        }else if(layerwise){
+          reason=tr('PolyStrata 分层召回暂不支持 GPU Overlay。','PolyStrata layerwise recall does not support GPU Overlay.');
+        }
+      }else if(workerContract?.worker?.vision_overlay===false){
+        reason=tr('所选 NInfer 后端不支持 GPU Overlay。','The selected NInfer worker does not support GPU Overlay.');
+      }
       overlay.disabled=!!reason;
       placement.setCustomValidity(vision&&placement.value==='overlay'?reason:'');
     }
@@ -2154,10 +2171,13 @@
     }
     field(panels[4],p,'Vision','启用图像输入','Enable vision','checkbox',null,['需要模型及配套资源支持','Requires compatible model and resources']);
     field(panels[4],p,'VisionTokens','图像 token 上限（可选）','Image token limit (optional)','number',null,['开启图像输入时生效。','Applies when vision input is enabled.']);
-    const placements=[['resident',n?tr('GPU 常驻','GPU resident'):'GPU'],['cpu','CPU']];
+    const placements=[['resident',(n||poly)?tr('GPU 常驻','GPU resident'):'GPU'],['cpu','CPU']];
     if(n)placements.splice(1,0,['overlay','GPU Overlay']);
+    else if(poly)placements.splice(1,0,['overlay',tr('GPU Overlay · 按需加载与自动卸载','GPU Overlay · On-demand load & idle unload')]);
     field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',placements,
       n?['GPU Overlay 在处理图片时临时借用模型显存，需要支持该模式的 NInfer 和单张 GPU。','GPU Overlay temporarily borrows model VRAM for image encoding. Requires a compatible NInfer worker and one GPU.']:
+      poly?['GPU 常驻：启动即占用显存；GPU Overlay：来图时收缩专家缓存按需加载视觉头，空闲自动卸载并归还显存（仅支持单张 NVIDIA 显卡，显存不足时自动回退 CPU）；CPU：纯 CPU 按需编码。',
+            'GPU resident keeps the encoder in VRAM; GPU Overlay shrinks expert cache on image arrival, loads the GPU vision encoder on demand, and unloads it when idle to return expert VRAM (single NVIDIA GPU only, with automatic CPU fallback when VRAM is tight); CPU runs on-demand CPU encoding.']:
       ['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');

@@ -279,6 +279,15 @@ class Controller:
         if backend == 'ninfer':
             identity['vision_overlay'] = supports_vision_overlay(value)
             identity['host_embedding'] = value.get('host_embedding') is True
+        elif backend == 'polystrata':
+            worker_dir = Path(value['path']).parent
+            is_hip = (
+                bool(str(parameters.get('RocmPath') or '').strip())
+                or ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file())
+                if os.name == 'nt' else (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+            )
+            identity['gpu_backend'] = 'hip' if is_hip else 'cuda'
+            identity['vision_overlay'] = not is_hip
         if 'explicit_thinking_switches' in value:
             identity['explicit_thinking_switches'] = value['explicit_thinking_switches']
         return dict(schema_version=1, backend=backend, strategy=selected,
