@@ -108,6 +108,15 @@ class ChatDefaultsTests(unittest.TestCase):
         self.assertEqual(res_gemma['capabilities']['efforts'],[])
         self.assertNotIn('reasoning_effort',res_gemma['effective'])
 
+        qwen4_efforts={'efforts':['low','high','xhigh'],'default':'high'}
+        res_qwen4_med=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'medium'}},model_efforts=qwen4_efforts)
+        self.assertEqual(res_qwen4_med['capabilities']['efforts'],['low','high','xhigh'])
+        self.assertEqual(res_qwen4_med['effective']['reasoning_effort'],'high')
+        res_qwen4_none=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'none'}},model_efforts=qwen4_efforts)
+        self.assertEqual(res_qwen4_none['effective']['reasoning_effort'],'none')
+        res_qwen4_fallback=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'medium'}},model_efforts={'efforts':['low','high','xhigh']})
+        self.assertEqual(res_qwen4_fallback['effective']['reasoning_effort'],'low')
+
 
 if __name__ == '__main__':
     unittest.main()
