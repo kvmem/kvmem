@@ -63,6 +63,55 @@ class EngineSettingsTests(unittest.TestCase):
             limited = self.plan(self.run_launcher(shell,'start-backend.ps1',['-MaxTokens','123']))['argv']
             self.assertEqual(limited[limited.index('--default-max-tokens')+1],'123')
 
+    def test_polystrata_vision_residency_mapping_and_guards(self):
+        source = self.folder / 'poly-src'
+        (source / 'serve').mkdir(parents=True)
+        for name in ('server.py', 'kvmem.py'):
+            (source / 'serve' / name).touch()
+        tok = self.folder / 'poly-tok'
+        tok.mkdir()
+        for name in ('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja'):
+            (tok / name).touch()
+        poly_worker = self.folder / 'strata-poly.exe'
+        poly_vision = self.folder / 'strata-vision.exe'
+        poly_model = self.folder / 'poly-model.gguf'
+        poly_mmproj = self.folder / 'poly-model-mmproj.gguf'
+        for p in (poly_worker, poly_vision, poly_model, poly_mmproj):
+            p.write_bytes(b'fixture')
+
+        def run_poly(shell, extra, gpu='GPU-00000000-0000-0000-0000-000000000001'):
+            return subprocess.run([shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', str(ROOT / 'scripts/windows/start-backend.ps1'), '-Backend', 'polystrata',
+                '-PolystrataSource', str(source), '-Python', sys.executable,
+                '-Worker', str(poly_worker), '-Model', str(poly_model), '-Tokenizer', str(tok),
+                '-Gpu', gpu, '-DryRun', *extra],
+                capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                ov = self.plan(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
+                                                '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]))
+                self.assertEqual(ov['argv'][ov['argv'].index('--vision-device') + 1], 'gpu')
+                self.assertIn('--vision-elastic', ov['argv'])
+                self.assertEqual(ov['effective_parameters']['VisionResidency'], 'overlay')
+
+                res = self.plan(run_poly(shell, ['-Vision', '-VisionResidency', 'resident',
+                                                 '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]))
+                self.assertEqual(res['argv'][res['argv'].index('--vision-device') + 1], 'gpu')
+                self.assertNotIn('--vision-elastic', res['argv'])
+
+                cpu = self.plan(run_poly(shell, ['-Vision', '-VisionResidency', 'cpu',
+                                                 '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]))
+                self.assertEqual(cpu['argv'][cpu['argv'].index('--vision-device') + 1], 'cpu')
+                self.assertNotIn('--vision-elastic', cpu['argv'])
+
+                # Reject overlay without -Vision, on AMD HIP, or with layerwise recall
+                self.assertNotEqual(run_poly(shell, ['-VisionResidency', 'overlay']).returncode, 0)
+                self.assertNotEqual(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
+                    '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)], gpu='0').returncode, 0)
+                self.assertNotEqual(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
+                    '-RecallStrategy', 'layerwise', '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]).returncode, 0)
+
 
 del WorkerArgsTests
 
@@ -107,6 +156,15 @@ class ChatDefaultsTests(unittest.TestCase):
         res_gemma=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'high'}},model_efforts={'efforts':[]})
         self.assertEqual(res_gemma['capabilities']['efforts'],[])
         self.assertNotIn('reasoning_effort',res_gemma['effective'])
+
+        qwen4_efforts={'efforts':['low','high','xhigh'],'default':'high'}
+        res_qwen4_med=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'medium'}},model_efforts=qwen4_efforts)
+        self.assertEqual(res_qwen4_med['capabilities']['efforts'],['low','high','xhigh'])
+        self.assertEqual(res_qwen4_med['effective']['reasoning_effort'],'high')
+        res_qwen4_none=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'none'}},model_efforts=qwen4_efforts)
+        self.assertEqual(res_qwen4_none['effective']['reasoning_effort'],'none')
+        res_qwen4_fallback=context_payload(self.state('polystrata'),{},{'effective':{'reasoning_effort':'medium'}},model_efforts={'efforts':['low','high','xhigh']})
+        self.assertEqual(res_qwen4_fallback['effective']['reasoning_effort'],'low')
 
 
 if __name__ == '__main__':

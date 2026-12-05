@@ -4,7 +4,7 @@
 
 # KVMem
 
-**在 8–16 GB 消费级显存上，虚拟化百万级长上下文与持续深度推理。**
+**在 6–16 GB 消费级显存上，虚拟化百万级长上下文与持续深度推理。**
 
 [![Release](https://img.shields.io/github/v/release/kvmem/kvmem?label=Release&color=2563eb)](https://github.com/kvmem/kvmem/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache--2.0-16a34a)](LICENSE)
@@ -12,7 +12,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-475569)
 ![GPU](https://img.shields.io/badge/GPU-NVIDIA%20CUDA%20%7C%20AMD%20ROCm%2FHIP-0f766e)
 
-[最新版本 (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [快速开始](#quick-start) · [后端与下载](#backends) · [实测性能](#performance) · [文档索引](#documentation) · [论文引用](#paper)
+[最新版本 (v0.20.poly1)](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [快速开始](#quick-start) · [后端与下载](#backends) · [实测性能](#performance) · [文档索引](#documentation) · [论文引用](#paper)
 
 </div>
 
@@ -39,6 +39,7 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 <!-- 维护约定：中英文 News 同步更新。发布日期使用北京时间，并链接到对应发布页。下载直链、包大小和校验值放在 Releases。 -->
 
+- **2026-12-05 · PolyStrata · Qwen4-35B-A3B Windows：** 升级至 `v0.2.20-poly.10`，原生接入 **Qwen4-35B-A3B**（`qwen4exp`，含 QSA 索引器、GDN+PLE 检查点、内置 MTP 与 SSD 溢出）、提供 6 GB+ 极速档（`16K/2K`、`Prefill=512`）与质量档（`32K/4K`、`10K Sink`）及按需 GPU Overlay 视觉，6 / 8 / 16 GB 实测 256K 三段召回均达 **3/3**（8 GB 对比原版 Prefill **2.24×**、Decode **1.89×**）。[v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
 - **2026-12-04 · PolyStrata · NVIDIA & AMD Windows：** 同时覆盖 CUDA 与 Radeon HIP（含 Strix Halo），新增 **Inkling 2 Mini**（可选 dSpark）、**Gemma 4 26B-A4B**、`Q8_0` KV、显存防溢出、Prefill ETA 与视觉输入。[v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
 - **2026-11-14 · Radiance · AMD RX 9060 / 9070 XT Windows：** 新增 16 GB 256K 预设、DFlash2、图文输入与 GPU 实时遥测（`gfx1200` / `gfx1201`）。[v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
 - **2026-10-31 · NInfer & PolyStrata · NVIDIA Windows：** 统一双后端控制台、显存自动预算与 NInfer 多卡 DFlash2 拆分（V100 PolyStrata 为实验支持）。[v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
@@ -52,17 +53,17 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 ## 后端矩阵与运行包下载
 
-**[最新正式版 (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/latest)** · **[全部发布](https://github.com/kvmem/kvmem/releases)**
+**[最新正式版 (v0.20.poly1)](https://github.com/kvmem/kvmem/releases/latest)** · **[全部发布](https://github.com/kvmem/kvmem/releases)**
 
 | 后端 | 支持模型 | 格式 | 支持显卡 | 下载 / 获取 |
 | --- | --- | --- | --- | --- |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Inkling 2 Mini**、**Qwen3.6-35B-A3B**（`qwen35moe`）、**Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50、V100（CUDA）；AMD RX 7000 / 9000、Strix Halo（HIP） | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen4-35B-A3B**（`qwen4exp`）、**Inkling 2 Mini**、**Qwen3.6-35B-A3B**（`qwen35moe`）、**Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50、V100（CUDA）；AMD RX 7000 / 9000、Strix Halo（HIP） | [v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
 | **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5–3.8 Dense**（0.8B–27B）、**Bonsai 2 27B** | `.ninfer` | NVIDIA RTX 20–50、TITAN RTX、V100（CUDA） | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) · [Docker](docs/docker-image.md) |
 | **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / 3.8 Dense**（`IQ3R-S`、`MXFP4`） | `.rad` | AMD RX 9060 XT（`gfx1200`）、RX 9070 / XT / R9700（`gfx1201`） | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) · 源码（Linux） |
 | **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5–3.8 Dense**、**Bonsai 2 27B** 等全注意力 GGUF | `.gguf` | NVIDIA RTX 20–50（CUDA）；AMD RX 6800–9070 XT（HIP/ROCm） | 源码编译 / 历史发布 |
 
 > [!NOTE]
-> **范围与校验说明：** 可用上下文仍受显存与系统内存容量限制；下载前请在 Release 页面核对 SHA-256、驱动要求（如 RTX 50 `v0.19.poly2` 需 CUDA 13 驱动 `>= 580`，V100 需 CUDA 12 / `sm_70`）及验证范围（**Pre-release** 为预览版；**模型权重需自行下载**）。详见 [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md)。
+> **范围与校验说明：** 可用上下文仍受显存与系统内存容量限制；下载前请在 Release 页面核对 SHA-256、驱动要求（如 RTX 50 `v0.20.poly1` 需 CUDA 13 驱动 `>= 580`，V100 需 CUDA 12 / `sm_70`）及验证范围（**Pre-release** 为预览版；**模型权重需自行下载**）。详见 [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md)。
 
 ---
 
@@ -133,7 +134,7 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 | --- | --- | ---: | ---: | --- |
 | **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7（`FP8` KV · Task 2） | **764.9 / 103.9** tok/s（终轮 **109.2**） | **14.31 GiB** | [Task 2 日志](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) |
 | **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2-5 `Q4_K_M`（`INT8` KV · Task 2）<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S` + 自适应 MTP（`INT8` KV · 256K 对比） | — / **62.1** tok/s（终轮 **67.5–84.3**）<br>**568.8 / 52.2** tok/s（**3/3** 召回，召回 **78.6**） | **14.83 GiB**<br>**13.50 GiB** | [DFlash2 报告](docs/dflash2-kvmem-integration.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
-| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV · 256K 对比）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.72 GiB**<br>< 12 GB | [256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV · `v0.20.poly1`）<br>RTX 5050 Laptop 8 GB (35 W) · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV · `v0.20.poly1`）<br>RTX 5050 模拟 6 GB（`Prefill=256`）· Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV）<br>RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV · 256K 对比）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **670.2 / 60.9** tok/s（**3/3** 召回）<br>**375.5 / 39.1** tok/s（**3/3** 召回）<br>**323.6 / 33.5** tok/s（**3/3** 召回）<br>**677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.70 GiB**<br>**6.66 GiB**<br>**5.13 GiB**<br>**14.72 GiB**<br>< 12 GB | [Qwen4 256K 报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)<br>[Qwen4 256K JSON](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)<br>[v0.20.poly1 说明](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
 | **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3（`Q5_0` KV · Task 2） | **253.4 / 33.3** tok/s（终轮 **38.2**） | **15.23 GiB** | [性能报告](docs/recommended-config-performance.md) |
 
 </details>

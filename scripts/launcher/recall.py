@@ -78,6 +78,12 @@ def validate_recall(parameters):
     selected = strategy(parameters)
     if selected not in ('legacy', 'layerwise'):
         raise ValueError('RecallStrategy must be legacy or layerwise')
+    residency = parameters.get('VisionResidency')
+    if residency is not None and residency not in ('resident', 'overlay', 'cpu'):
+        raise ValueError('VisionResidency must be resident, overlay or cpu')
+    if (selected == 'layerwise' and parameters.get('Backend') == 'polystrata'
+            and parameters.get('Vision') and residency == 'overlay'):
+        raise ValueError('PolyStrata layerwise recall does not support GPU Vision overlay')
     if 'LayerwiseCheckpointTarget' in parameters:
         target = parameters['LayerwiseCheckpointTarget']
         if selected != 'layerwise' or type(target) is not int or not 1 <= target <= 2147483647:
@@ -270,5 +276,5 @@ def require_recall_features(capabilities, parameters):
         from model_health import Inspection
         from pathlib import Path
         inspected = Inspection(parameters, Path.cwd()).run()
-        if inspected.get('model', {}).get('architecture') != 'qwen35moe' or not inspected.get('can_start'):
+        if inspected.get('model', {}).get('architecture') not in ('qwen35moe', 'qwen4exp') or not inspected.get('can_start'):
             raise ValueError('PolyStrata OWN MTP requires a trusted Qwen GGUF; Gemma uses shared-target Guess')

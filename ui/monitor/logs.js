@@ -50,7 +50,7 @@
   const root = document.querySelector('[data-view="logs"]');
   if (!root) return;
   const $ = selector => root.querySelector(selector);
-  const names = {ninfer:'NInfer', llamacpp:'llama.cpp', polystrata:'PolyStrata'};
+  const names = {ninfer:'NInfer', llamacpp:'llama.cpp', polystrata:'PolyStrata', radiance:'Radiance'};
   const words = {
     title:['后台日志','Backend logs'], subtitle:['当前引擎的运行输出','Output from the running engine'],
     export:['导出日志','Export logs'], started:['本次启动','Started'], all:['全部','All'],
@@ -105,7 +105,7 @@
       state.textContent = tr('进程已退出 · 退出码 ','Process exited · Code ') + meta.exit_code;
     }
     $('[data-log-backend]').textContent = names[meta?.backend] || t('previous');
-    $('[data-log-monogram]').textContent = {ninfer:'N',llamacpp:'L',polystrata:'P'}[meta?.backend] || '—';
+    $('[data-log-monogram]').textContent = {ninfer:'N',llamacpp:'L',polystrata:'P',radiance:'R'}[meta?.backend] || '—';
     $('[data-log-model]').textContent = meta?.model || (meta?.available ? t('unknown') : t('waiting'));
     $('[data-log-started]').textContent = localTime(meta?.started_at);
     $('[data-log-pause]').textContent = t(paused ? 'resume' : 'pause');

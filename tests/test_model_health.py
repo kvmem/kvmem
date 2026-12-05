@@ -965,9 +965,10 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         worker = self.root / 'strata-poly.exe'
         worker.write_bytes(b'fixture')
         caps = {
-            'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop'],
+            'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop', 'qwen4exp'],
             'model_kv_formats': {
                 'qwen35moe': ['f16', 'q8_0'],
+                'qwen4exp': ['f16', 'q8_0'],
                 'gemma4': ['f16', 'int8', 'int8k'],
                 'inkling2_loop': ['f16', 'fp8', 'q8_0'],
             },
@@ -976,7 +977,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             'inkling2_dspark': True,
             'inkling2_dspark_batch': True,
         }
-        for arch, kv in (('qwen35moe', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
+        for arch, kv in (('qwen35moe', 'q8_0'), ('qwen4exp', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
             model = self.root / f'{arch}.gguf'
             gguf(model, meta={'general.architecture': arch})
             report = self.inspect(model, 'polystrata', KvType=kv)
@@ -1039,6 +1040,92 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         override_report = self.inspect(qwen_model, 'polystrata', KvType='q8_0', ChatTemplateFile=str(override))
         self.assertEqual(override_report['model']['reasoning_efforts'], ['low', 'medium'])
         self.assertEqual(override_report['model']['reasoning_effort_source'], 'template')
+
+    def test_qwen4exp_shards_types_efforts_and_draft_guard(self):
+        def s(text):
+            raw = text.encode('utf-8')
+            return struct.pack('<Q', len(raw)) + raw
+        qwen4_tpl = '{{ reasoning_effort | default("high") }} {% if reasoning_effort == "xhigh" %}X{% elif reasoning_effort == "high" %}H{% elif reasoning_effort == "low" %}L{% endif %}'
+        p1 = self.root / 'qwen4-00001-of-00002.gguf'
+        p2 = self.root / 'qwen4-00002-of-00002.gguf'
+        # Shard 1: Q2_0 (kind=42, 64 elems = 18 B), carries general.architecture
+        gguf(p1, meta={'general.architecture': 'qwen4exp', 'split.no': 0, 'split.count': 2,
+                       'split.tensors.count': 2, 'tokenizer.chat_template': qwen4_tpl},
+             tensor='t1', kind=42, columns=64, payload=b'\0' * 18)
+        # Shard 2: U8 (kind=43, 1 elem = 1 B), omits general.architecture intentionally
+        raw2 = (struct.pack('<4sIQQ', b'GGUF', 3, 1, 3)
+                + s('split.no') + struct.pack('<IQ', 10, 1)
+                + s('split.count') + struct.pack('<IQ', 10, 2)
+                + s('split.tensors.count') + struct.pack('<IQ', 10, 2)
+                + s('t2') + struct.pack('<IQIQ', 1, 1, 43, 0))
+        raw2 += b'\0' * (-len(raw2) % 32) + b'\0'
+        p2.write_bytes(raw2)
+        report = self.inspect(p1, 'polystrata', KvType='q8_0')
+        self.assertTrue(report['can_start'], report)
+        self.assertEqual(report['model']['architecture'], 'qwen4exp')
+        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0'])
+        self.assertEqual(report['model']['reasoning_efforts'], ['low', 'high', 'xhigh'])
+        self.assertEqual(report['model']['default_reasoning_effort'], 'high')
+        self.assertNotIn('gguf_types', {c['code'] for c in report['checks']})
+
+        draft = self.root / 'draft.gguf'
+        gguf(draft, meta={'general.architecture': 'dflash'})
+        blocked = self.inspect(p1, 'polystrata', KvType='q8_0', DraftModel=str(draft))
+        self.assertFalse(blocked['can_start'])
+        self.assertIn('qwen4_draft_model_unsupported', {c['code'] for c in blocked['checks'] if c['status'] == 'error'})
+
+    def test_polystrata_vision_overlay_health_checks(self):
+        model = self.root / 'qwen4.gguf'
+        projector = self.root / 'mmproj-F16.gguf'
+        gguf(model, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048})
+        gguf(projector, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                              'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 2048})
+        cuda_dir = self.root / 'cuda_worker'
+        cuda_dir.mkdir()
+        cuda_worker = cuda_dir / 'strata-poly.exe'
+        cuda_vision = cuda_dir / 'strata-vision.exe'
+        cuda_worker.write_bytes(b'fixture')
+        cuda_vision.write_bytes(b'fixture')
+        nvidia_gpu = 'GPU-00000000-0000-0000-0000-000000000001'
+
+        # Single NVIDIA CUDA GPU passes with poly_vision_overlay
+        ok = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
+                          Vision=True, VisionResidency='overlay', Mmproj=str(projector))
+        self.assertTrue(ok['can_start'], ok)
+        self.assertIn('poly_vision_overlay', {c['code'] for c in ok['checks'] if c['status'] == 'pass'})
+
+        # Multi-GPU blocked
+        multi = self.inspect(model, 'polystrata', Worker=str(cuda_worker),
+                             Gpu=nvidia_gpu + ',GPU-00000000-0000-0000-0000-000000000002', KvType='q8_0',
+                             Vision=True, VisionResidency='overlay', Mmproj=str(projector))
+        self.assertFalse(multi['can_start'])
+        self.assertIn('poly_vision_overlay_multigpu', {c['code'] for c in multi['checks'] if c['status'] == 'error'})
+
+        # Layerwise blocked
+        lw = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
+                          RecallStrategy='layerwise', Vision=True, VisionResidency='overlay', Mmproj=str(projector))
+        self.assertFalse(lw['can_start'])
+        self.assertIn('poly_vision_overlay_layerwise', {c['code'] for c in lw['checks'] if c['status'] == 'error'})
+
+        # AMD HIP (via DLL, RocmPath, HIP UUID, or strata-vision-hip.exe) blocked
+        hip_dir = self.root / 'hip_worker_overlay'
+        (hip_dir / 'rocm' / 'bin').mkdir(parents=True)
+        (hip_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').write_bytes(b'fixture')
+        hip_worker = hip_dir / 'strata-poly.exe'
+        hip_vision = hip_dir / 'strata-vision-hip.exe'
+        hip_worker.write_bytes(b'fixture')
+        hip_vision.write_bytes(b'fixture')
+        for label, extra in (
+            ('hip_dll', {'Worker': str(hip_worker), 'Gpu': nvidia_gpu}),
+            ('rocm_path', {'Worker': str(cuda_worker), 'Gpu': nvidia_gpu, 'RocmPath': str(hip_dir / 'rocm')}),
+            ('hip_uuid', {'Worker': str(cuda_worker), 'Gpu': 'GPU-' + 'a' * 32}),
+            ('hip_vision_exe', {'Worker': str(cuda_worker), 'Gpu': nvidia_gpu, 'VisionWorker': str(hip_vision)}),
+        ):
+            with self.subTest(label=label):
+                bad = self.inspect(model, 'polystrata', KvType='q8_0', Vision=True, VisionResidency='overlay',
+                                   Mmproj=str(projector), **extra)
+                self.assertFalse(bad['can_start'], bad)
+                self.assertIn('poly_vision_overlay_hip', {c['code'] for c in bad['checks'] if c['status'] == 'error'})
 
 
 if __name__ == '__main__':

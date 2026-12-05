@@ -87,12 +87,17 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertTrue(update_check.is_newer_version('0.20.0-rc1', '0.20.0-rc2'))
         self.assertTrue(update_check.is_newer_version('0.20.0-beta.1', '0.20.0-beta.2'))
         self.assertTrue(update_check.is_newer_version('0.19.ninfer2', '0.20.0'))
+        self.assertTrue(update_check.is_newer_version('0.20.0', '0.20.poly1'))
+        self.assertTrue(update_check.is_newer_version('0.20.poly1', '0.20.poly2'))
+        self.assertTrue(update_check.is_newer_version('0.20.poly2', '0.20.poly10'))
 
         self.assertFalse(update_check.is_newer_version('0.19.1', '0.19.1'))
         self.assertFalse(update_check.is_newer_version('0.19.1', '0.19.0'))
         self.assertFalse(update_check.is_newer_version('0.20.0', '0.20.0-rc1'))
         self.assertFalse(update_check.is_newer_version('0.19.ninfer2', '0.19.1'))
         self.assertFalse(update_check.is_newer_version('0.19.rad2', '0.19.rad1'))
+        self.assertFalse(update_check.is_newer_version('0.20.poly1', '0.20.rad2'))
+        self.assertFalse(update_check.is_newer_version('0.20.poly1', '0.20.ninfer3'))
 
     def test_default_on_and_opt_out_precedence(self):
         package = self.make_package('0.19.1')
@@ -478,6 +483,42 @@ class UpdateCheckTests(unittest.TestCase):
             ('0', '1'),
             ('0', '0'),
         ])
+
+    def test_last_check_cache_is_isolated_by_channel(self):
+        poly_pkg = self.make_package('0.20.poly1', build_info={'backend': 'polystrata'})
+        ninfer_pkg = self.make_package('0.19.ninfer1', build_info={'backend': 'ninfer'})
+
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(update_check, 'current_platform', return_value='windows'):
+            root = update_check._updates_root()
+            update_check._atomic_write_json(root / 'last_check.json', {
+                'schema_version': 1,
+                'checked_at': '2026-12-05T10:00:00Z',
+                'mode': 'manual',
+                'ok': True,
+                'error': None,
+                'request': {
+                    'method': 'GET',
+                    'url': 'https://updates.kvmem.ai/v1/kvmem/latest?v=0.20.poly1&channel=windows-x64-nvidia-polystrata',
+                    'params': {'v': '0.20.poly1', 'channel': 'windows-x64-nvidia-polystrata'},
+                },
+                'result': {
+                    'latest_version': '0.20.poly2',
+                    'update_available': True,
+                    'release_url': 'https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2',
+                },
+            })
+
+            poly_status = update_check.UpdateChecker.status(poly_pkg)
+            self.assertEqual(poly_status['channel'], 'windows-x64-nvidia-polystrata')
+            self.assertTrue(poly_status['update_available'])
+            self.assertEqual(poly_status['latest_version'], '0.20.poly2')
+
+            # Different backend channel on an older minor line must not inherit PolyStrata's cached result.
+            ninfer_status = update_check.UpdateChecker.status(ninfer_pkg)
+            self.assertEqual(ninfer_status['channel'], 'windows-x64-nvidia-ninfer')
+            self.assertFalse(ninfer_status['update_available'])
+            self.assertIsNone(ninfer_status['latest_version'])
 
 
 if __name__ == '__main__':

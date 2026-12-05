@@ -121,6 +121,11 @@ def supports_inkling_q8(capabilities):
     return isinstance(formats, list) and 'q8_0' in formats
 
 
+def supports_qwen4(capabilities):
+    arches = capabilities.get('model_architectures')
+    return isinstance(arches, list) and 'qwen4exp' in arches
+
+
 def supports_vision_overlay(capabilities):
     # The KVMem Vision overlay patch advertises this mode in the layerwise
     # profile and enables it on the legacy path as well.
@@ -154,6 +159,10 @@ def require_launch_features(capabilities, parameters):
             and parameters.get('ModelArchitecture') in ('inkling2_loop', 'inkling2')
             and not supports_inkling_q8(capabilities)):
         raise ValueError('This worker does not support Inkling Q8_0 KV with KVMem')
+    if (parameters.get('Backend') == 'polystrata' and parameters.get('ModelArchitecture') == 'qwen4exp'
+            and not supports_qwen4(capabilities)):
+        raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 (qwen4exp)，请更新后端程序。 / '
+                         'This PolyStrata worker does not support Qwen4 (qwen4exp); update the worker.')
     require_recall_features(capabilities, parameters)
     if (parameters.get('Backend') == 'ninfer' and parameters.get('RecallStrategy', 'legacy') == 'legacy'
             and any(parameters.get(key, 0) == 0 for key in ('QueryMaxTokens', 'QueryReplayMaxTokens'))):

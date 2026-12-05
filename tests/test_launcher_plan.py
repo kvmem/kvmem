@@ -81,6 +81,23 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'only supported by NInfer'):
             self.plan('llamacpp', Vision=True, VisionResidency='overlay')
 
+    def test_polystrata_gpu_vision_overlay_config_validation(self):
+        base = dict(Backend='polystrata', Model=str(self.models['llamacpp']), Worker=str(self.worker),
+                    Gpu=GPU, Vision=True, VisionResidency='overlay')
+        poly_cfg = lambda **kw: {'schema_version': 1, 'parameters': {**base, **kw}}
+        ok = normalize(poly_cfg(), ['polystrata'])
+        self.assertEqual(ok['parameters']['VisionResidency'], 'overlay')
+        with self.assertRaisesRegex(ValueError, 'single NVIDIA GPU'):
+            normalize(poly_cfg(Gpu=GPU + ',GPU-00000000-0000-0000-0000-000000000002'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'AMD HIP'):
+            normalize(poly_cfg(RocmPath='C:/rocm'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'AMD HIP'):
+            normalize(poly_cfg(Gpu='GPU-' + 'a' * 32), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'layerwise'):
+            normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'resident, overlay or cpu'):
+            normalize(poly_cfg(VisionResidency='invalid'), ['polystrata'])
+
     def test_ninfer_embedding_placement(self):
         caps = {'legacy_query_replay_revision': 1}
         for values in ({}, {'EmbeddingPlacement': 'vram'}):

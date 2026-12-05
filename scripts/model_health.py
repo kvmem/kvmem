@@ -25,7 +25,8 @@ FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResi
 ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
 _EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
-_EFFORT_COND_RE = re.compile(r'\breasoning_effort\s*(?:==|in)\s*([^\n%}]+)')
+_EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
+_EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\']\s*\)')
 
 
 def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
@@ -56,10 +57,14 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
                         found.add(tok)
             ordered = [name for name in ACTIVE_EFFORTS if name in found]
             if len(ordered) >= 2:
+                default_m = _EFFORT_DEFAULT_RE.search(template_text)
+                default_val = default_m.group(1) if default_m and default_m.group(1) in ordered else (
+                    'medium' if 'medium' in ordered else ('high' if 'high' in ordered else ordered[0])
+                )
                 return {
                     'efforts': ordered,
                     'source': 'template',
-                    'default': 'medium' if 'medium' in ordered else ordered[0],
+                    'default': default_val,
                     'coeffs': {},
                 }
     if backend == 'polystrata':
@@ -70,6 +75,8 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
                 'default': 'medium',
                 'coeffs': {'minimal': 0.1, 'low': 0.2, 'medium': 0.4, 'high': 0.9, 'xhigh': 0.99, 'max': 0.99},
             }
+        if arch == 'qwen4exp':
+            return {'efforts': ['low', 'high', 'xhigh'], 'source': 'architecture', 'default': 'high', 'coeffs': {}}
         if arch == 'gemma4':
             return {'efforts': [], 'source': 'template', 'default': '', 'coeffs': {}}
         return {'efforts': ['low', 'medium', 'xhigh'], 'source': 'backend', 'default': 'medium', 'coeffs': {}}
@@ -282,6 +289,7 @@ def unchecked(reason):
 class Inspection:
     POLY_PROJECTORS = {
         'qwen35moe': ('qwen3vl_merger', 'qwen2.5vl_merger'),
+        'qwen4exp': ('qwen3vl_merger', 'qwen2.5vl_merger'),
         'gemma4': ('gemma4v',),
         'inkling2_loop': ('inkling2v',),
         'inkling2': ('inkling2v',),
@@ -451,6 +459,7 @@ class Inspection:
             blocks.update({0:(1,4), 1:(1,2), 3:(32,20), 7:(32,24), 9:(32,40), 15:(256,292),
                            24:(1,1), 25:(1,2), 26:(1,4), 27:(1,8), 28:(1,8), 30:(1,2),
                            34:(256,54), 35:(256,66), 39:(32,17), 40:(64,36), 41:(128,18),
+                           42:(64,18), 43:(1,1),
                            44:(16,2), 45:(16,4), 46:(16,6), 47:(16,8), 48:(16,10), 49:(16,12),
                            142:(128,34), 143:(128,28), 144:(128,34), 145:(128,26),
                            146:(128,30), 147:(128,42), 148:(128,50), 149:(128,58)})
@@ -505,7 +514,7 @@ class Inspection:
                 pm = part['metadata']
                 if (pm.get('split.no') != index or pm.get('split.count') != count
                         or pm.get('split.tensors.count') != meta.get('split.tensors.count')
-                        or pm.get('general.architecture') != meta.get('general.architecture')):
+                        or ('general.architecture' in pm and pm.get('general.architecture') != meta.get('general.architecture'))):
                     raise Invalid('Inconsistent GGUF shard metadata')
                 if names & part['names']:
                     raise Invalid('Duplicate tensors across GGUF shards')
@@ -548,7 +557,7 @@ class Inspection:
             self.report['model']['default_reasoning_effort'] = effort_info['default']
             if effort_info.get('coeffs'):
                 self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
-        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
+        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and arch in poly_kv:
@@ -557,6 +566,11 @@ class Inspection:
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
+            if arch == 'qwen4exp' and self.p.get('DraftModel'):
+                self.check('qwen4_draft_model_unsupported', 'error',
+                           'PolyStrata KVMem 下的 Qwen4 使用内嵌 MTP，不支持外部草稿模型',
+                           'Qwen4 under PolyStrata KVMem uses embedded MTP only and does not support an external DraftModel',
+                           'DraftModel', 'config', 'disable_speculative')
             if arch=='gemma4':
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
@@ -614,18 +628,22 @@ class Inspection:
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
                 worker = self.path(self.p.get('Worker', ''))
+                gpu = self.p.get('Gpu', '')
+                worker_dir = worker.parent if self.p.get('Worker') else None
+                worker_is_hip = (
+                    (worker_dir is not None and (
+                        (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                        or (worker_dir / 'amdhip64_7.dll').is_file()))
+                    or bool(self.p.get('RocmPath'))
+                    or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
+                )
                 if self.p.get('VisionWorker'):
                     vision_worker = self.path(self.p['VisionWorker'])
+                    if vision_worker.stem.lower() == 'strata-vision-hip':
+                        worker_is_hip = True
                 else:
                     cpu_vision = worker.parent / 'strata-vision.exe'
                     hip_vision = worker.parent / 'strata-vision-hip.exe'
-                    gpu = self.p.get('Gpu', '')
-                    worker_is_hip = (
-                        (worker.parent / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
-                        or (worker.parent / 'amdhip64_7.dll').is_file()
-                        or bool(self.p.get('RocmPath'))
-                        or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
-                    )
                     if worker_is_hip:
                         if self.p.get('VisionResidency') == 'cpu':
                             vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
@@ -634,6 +652,27 @@ class Inspection:
                     else:
                         vision_worker = cpu_vision
                 self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
+                if self.p.get('VisionResidency') == 'overlay':
+                    if worker_is_hip:
+                        self.check('poly_vision_overlay_hip', 'error',
+                                   'PolyStrata AMD HIP 暂不支持 GPU Overlay（GPU 按需加载与自动卸载），请改选 GPU 常驻或 CPU',
+                                   'PolyStrata GPU Overlay (on-demand GPU load/unload) is not supported on AMD HIP; select GPU resident or CPU',
+                                   'VisionResidency=overlay', 'config')
+                    elif ',' in gpu:
+                        self.check('poly_vision_overlay_multigpu', 'error',
+                                   'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
+                                   'PolyStrata GPU Overlay requires a single NVIDIA GPU',
+                                   f'Gpu={gpu}', 'config')
+                    elif self.p.get('RecallStrategy', 'legacy') == 'layerwise':
+                        self.check('poly_vision_overlay_layerwise', 'error',
+                                   'PolyStrata 分层召回暂不支持 GPU Overlay',
+                                   'PolyStrata layerwise recall does not support GPU Overlay',
+                                   'RecallStrategy=layerwise', 'config')
+                    else:
+                        self.check('poly_vision_overlay', 'pass',
+                                   '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',
+                                   'GPU Overlay enabled (loads vision encoder on demand and returns expert VRAM when idle)',
+                                   'VisionResidency=overlay', 'config')
                 if proj_info is not None:
                     self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
             else:

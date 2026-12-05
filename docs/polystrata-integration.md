@@ -1,9 +1,9 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.8` at
-`6864a41cbb95146577f2d53c49c2542239256c46`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.10` at
+`df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
-Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
+Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
 `Gemma4::twin_cover()`, spill-only chunked D2H with in-place GPU D2D compaction,
 Inkling 2 Mini vision and default sampling, and the corresponding Terminal
@@ -13,19 +13,33 @@ frontend with multimodal `GeneratedHistory`). Prepare the source with
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
-Qwen35MoE uses F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
+Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) use F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
 Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
 and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
-`--kv-resident` uses its own host-backed cache. Windows AMD HIP console
+`--kv-resident` uses its own host-backed cache.
+
+`qwen4exp` under KVMem preserves its QSA sparse indexer (`idx_pool` managed as a
+KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE
+recurrent state (`qwen4-gdn-ple-f32-v1`), embedded MTP (`blk.40`), and multi-session
+batching (`Concurrency > 1`). `--kvmem-budget` rejects incompatible `qwen4exp`
+combinations at startup (`--basinkv`, `--kv-resident`, `--kv q4_0`, and external
+`--draft-model` / `--dflash2`). Windows AMD HIP console
 launching, ADLX telemetry and ROCm packaging are available for compatible
 RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
 targets and local validation.
 
-Windows CUDA qualification on `v0.2.20-poly.8` covered Qwen35MoE, Gemma 4 26B-A4B
-and Inkling 2 Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M
-(HIP `gfx1101`, 12 GB). External Gemma 4 assistant MTP remains disabled by the
-KVMem startup check and health inspection on this revision.
+Windows CUDA qualification on `v0.2.20-poly.10` (`v0.20.poly1`) verified
+Qwen4-35B-A3B (`qwen4exp`) 256K multi-turn ladders and 3-needle recall across
+6 GB (simulated on RTX 5050), 8 GB (RTX 5050 Laptop), and 16 GB (RTX 3080 Ti
+Laptop), alongside incompatible-flag guards, `F16` `Concurrency=2` isolation,
+NVMe SSD tiering, and Qwen3.6 regression; see the
+[poly.10 Qwen4 256K report](benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
+([JSON](benchmarks/polystrata-poly10-qwen4-256k-20261205.json)). Earlier
+`v0.2.20-poly.8` qualification covered Qwen35MoE, Gemma 4 26B-A4B and Inkling 2
+Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M (HIP `gfx1101`,
+12 GB). External Gemma 4 assistant MTP remains disabled by the KVMem startup
+check and health inspection on this revision.
 
 For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in the
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE

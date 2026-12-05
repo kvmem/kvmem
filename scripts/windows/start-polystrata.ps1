@@ -115,7 +115,7 @@ foreach($key in $map.Keys) {
     elseif($defaults.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$defaults[$name]) }
 }
 $kv=Setting 'KvType' 'f16'
-if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
+if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
 if($layerwise){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''
@@ -131,8 +131,15 @@ foreach($value in $scoring) {
     elseif($value -like '--kvmem-*') { $arguments+=($value -replace '^--kvmem-','--') }
     else { $arguments+=$value }
 }
+$visionResidency=Setting 'VisionResidency' 'resident'
+if($visionResidency -notin @('resident','overlay','cpu')) { throw "Unsupported PolyStrata VisionResidency: $visionResidency" }
+if($visionResidency -eq 'overlay') {
+    if(!(Setting 'Vision' $false)) { throw 'GPU Vision overlay requires -Vision and a single NVIDIA GPU' }
+    if($useHip) { throw '[KVMEM_CONFIG] PolyStrata GPU Vision overlay is not supported on AMD HIP' }
+    if($layerwise) { throw '[KVMEM_CONFIG] PolyStrata GPU Vision overlay is not supported with layerwise recall' }
+}
 if(Setting 'Vision' $false) {
-    $visionDevice=if((Setting 'VisionResidency' 'resident') -eq 'cpu'){'cpu'}else{'gpu'}
+    $visionDevice=if($visionResidency -eq 'cpu'){'cpu'}else{'gpu'}
     $visionWorker=Setting 'VisionWorker' ''
     $mmproj=Setting 'Mmproj' ''
     if(!$visionWorker) {
@@ -161,13 +168,14 @@ if(Setting 'Vision' $false) {
     $visionWorker=(Resolve-Path -LiteralPath $visionWorker).Path
     $mmproj=(Resolve-Path -LiteralPath $mmproj).Path
     $arguments+=@('--vision-worker',$visionWorker,'--mmproj',$mmproj,'--vision-tokens',[string](Setting 'VisionTokens' 1024),'--vision-device',$visionDevice)
+    if($visionResidency -eq 'overlay') { $arguments+='--vision-elastic' }
 }
 if($WorkerArgs.Count) { $arguments+=@('--')+$WorkerArgs }
 $effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$effective[$key]=$Parameters[$key]}}
 $effective.Backend='polystrata';$effective.Model=$model;$effective.Worker=$worker;$effective.Gpu=$gpu
 $effective.SpeculativeMode=$mode;$effective.DraftTokens=$count;$effective.DraftPolicy=if($count -and !($draft -and (Setting 'Concurrency' 1) -gt 1)){'adaptive'}else{'fixed'}
 $effective.KvType=$kv;$effective.Concurrency=[int](Setting 'Concurrency' 1);$effective.BlockTokens=[int](Setting 'BlockTokens' 32)
-$effective.Reserve=[int](Setting 'Reserve' 1024);$effective.Vision=[bool](Setting 'Vision' $false)
+$effective.Reserve=[int](Setting 'Reserve' 2048);$effective.Vision=[bool](Setting 'Vision' $false);$effective.VisionResidency=$visionResidency
 $effective.CacheMinTokens=[int](Setting 'CacheMinTokens' 0)
 $environment=if($useHip){@{}}else{@{CUDA_DEVICE_ORDER='PCI_BUS_ID'}}
 if($useHip -and $rocmRoot) {
@@ -195,7 +203,7 @@ if(Setting 'DryRun' $false) {
         $safeEnv.STRATA_FATTN=$resolved.env.STRATA_FATTN
         $safeEnv.STRATA_FDEC=$resolved.env.STRATA_FDEC
     } finally { $check.Dispose() }
-    $plan=@{token_settings=$TokenPlan;effective_parameters=$effective;effective_settings=@{block_tokens=[int](Setting 'BlockTokens' 32);draft_policy=$effective.DraftPolicy;draft_tokens=$count;model_alias=$resolved.model_name;max_tokens=$resolved.kvmem_default_max_tokens;preserve_thinking=$resolved.preserve_thinking;vram_reserve_mib=$resolved.kvmem_vram_reserve_mib};backend='polystrata';gpu_backend=$polyBackend;native_argv=@($resolved.exe)+@($resolved.args);argv=@($python)+$arguments;environment=$safeEnv;capabilities=@{architectures=@('qwen35moe','gemma4','inkling2_loop');gpu_count=1;batch_mtp=[bool]$resolved.kvmem_batch_mtp;solo_mtp=($count -gt 0);concurrency=(Setting 'Concurrency' 1);kv_type=$kv;storage_quota='process'}}
+    $plan=@{token_settings=$TokenPlan;effective_parameters=$effective;effective_settings=@{block_tokens=[int](Setting 'BlockTokens' 32);draft_policy=$effective.DraftPolicy;draft_tokens=$count;model_alias=$resolved.model_name;max_tokens=$resolved.kvmem_default_max_tokens;preserve_thinking=$resolved.preserve_thinking;vram_reserve_mib=$resolved.kvmem_vram_reserve_mib};backend='polystrata';gpu_backend=$polyBackend;native_argv=@($resolved.exe)+@($resolved.args);argv=@($python)+$arguments;environment=$safeEnv;capabilities=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');gpu_count=1;batch_mtp=[bool]$resolved.kvmem_batch_mtp;solo_mtp=($count -gt 0);concurrency=(Setting 'Concurrency' 1);kv_type=$kv;storage_quota='process'}}
     if($monitorDevices.Count) { $plan.monitor_devices=$monitorDevices }
     $plan | ConvertTo-Json -Depth 8
     return

@@ -1,0 +1,452 @@
+diff --git a/engine/include/strata/artifact/gguf_reader.hpp b/engine/include/strata/artifact/gguf_reader.hpp
+index 53546bc..1fa8e86 100644
+--- a/engine/include/strata/artifact/gguf_reader.hpp
++++ b/engine/include/strata/artifact/gguf_reader.hpp
+@@ -337,11 +337,12 @@ struct MetaValue {
+     MetaType elem = MetaType::U32; // arrays
+     uint64_t count = 0;
+     std::vector<MetaValue> items;
++    std::map<std::string, int32_t> token_ids; // indexed <...> special tokens for large vocab arrays
+     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
+     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
+ };
+ 
+-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
++inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool index_special_tokens = false) {
+     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+     MetaValue v;
+     v.type = t;
+@@ -393,6 +394,10 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+         v.items.reserve((size_t)std::min<uint64_t>(v.count, keep));
+         for (uint64_t i = 0; i < v.count; ++i) {
+             MetaValue e = read_value(c, v.elem, depth + 1);
++            if (index_special_tokens && v.elem == MetaType::STRING &&
++                e.s.size() >= 3 && e.s.front() == '<' && e.s.back() == '>') {
++                v.token_ids.emplace(e.s, (int32_t) i);
++            }
+             if (i < keep) v.items.push_back(std::move(e)); // keep full per-layer numeric arrays; sample huge arrays
+         }
+         break;
+@@ -510,7 +515,8 @@ private:
+         for (uint64_t i = 0; i < n_kv; ++i) {
+             std::string key = c.str();
+             MetaType t = (MetaType)c.read<uint32_t>();
+-            meta_.emplace(std::move(key), read_value(c, t));
++            const bool index_tokens = (key == "tokenizer.ggml.tokens");
++            meta_.emplace(std::move(key), read_value(c, t, 0, index_tokens));
+         }
+         tensors_.reserve((size_t)n_tensors);
+         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 4e014a8..269e19d 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2584,6 +2584,15 @@ int64_t Engine::meta_u(const char* key, int64_t fallback) const {
+     return v && v->is_num() ? (int64_t) v->u : fallback;
+ }
+ 
++int32_t Engine::token_id(const char* text) const {
++    const MetaValue* vocab = gg_ ? gg_->get("tokenizer.ggml.tokens") : nullptr;
++    if (!vocab || !text) return -1;
++    if (const auto it = vocab->token_ids.find(text); it != vocab->token_ids.end()) return it->second;
++    for (size_t i = 0; i < vocab->items.size(); ++i)
++        if (vocab->items[i].s == text) return (int32_t) i;
++    return -1;
++}
++
+ // A layer's tensor, under any of its names.  The draft block's are in the file it comes from.
+ const TensorInfo* Engine::tensor(int il, const char* name) const {
+     const Shards& g = block_ && il >= n_layer_ ? *block_ : *gg_;
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 33ccebc..b18bead 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -320,6 +320,7 @@ public:
+     double numa_share() const { return node_share_; }
+     int64_t pos() const { return pos_; }
+     int64_t meta_u(const char* key, int64_t fallback) const;
++    int32_t token_id(const char* text) const;
+     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
+     /// without tensors.
+     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 920e7ac..065e231 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -167,11 +167,10 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+     // Pre-pinning both B+R buffers needlessly evicts mmap'ed model pages.
+     if (options_.disk_mib) io_queue_ = std::make_unique<kvmem::StorageIoQueue>(1,2*staging,1);
+     query_sum_.resize(planes_.size() * query_width_);
+-    if(const auto* vocabulary=engine_.gg_->get("tokenizer.ggml.tokens"))
+-        for(size_t i=0;i<vocabulary->items.size();++i) {
+-            if(vocabulary->items[i].s==(inkling ? "<|content_thinking|>" : "<think>"))think_open_=int32_t(i);
+-            if(vocabulary->items[i].s==(inkling ? "<|end_message|>" : "</think>"))think_close_=int32_t(i);
+-        }
++    think_open_ = engine_.token_id(inkling ? "<|content_thinking|>" : "<think>");
++    think_close_ = engine_.token_id(inkling ? "<|end_message|>" : "</think>");
++    std::fprintf(stderr, "KVMEM_THINK_TOKENS open=%d close=%d sample_thinking=%d\n",
++        think_open_, think_close_, int(options_.sample_thinking));
+     if (options_.scorer==kvmem::QueryScorer::PageSoftmax) {
+         if (!engine_.shared_recall_) {
+             const auto bytes=kvmem::PageSoftmaxCuda::workspace_bytes(pages(engine.max_context()),heads_,kv_heads_,dim_);
+@@ -257,6 +256,7 @@ void KvmemMemory::reset() {
+     query_rows_.clear();replaying_=output_phase_=false;
+     visible_ = 0;
+     query_begin_ = query_end_ = -1;
++    active_query_begin_ = active_query_end_ = -1;
+     query_capture_ = query_frozen_ = false;
+     query_tokens_ = 0;
+     std::fill(query_sum_.begin(), query_sum_.end(), 0.f);
+@@ -320,12 +320,15 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+     }
+     // Pressure can only retain current accepted resident pages. It never
+     // imports a cached Query or reselects a cold historical page.
+-    std::vector<uint32_t> candidates(resident_.begin(),resident_.end()),required;
++    std::vector<uint32_t> candidates(resident_.begin(),resident_.end()),base_required;
+     for (auto id:mandatory())
+-        if (std::binary_search(resident_.begin(),resident_.end(),id)) required.push_back(uint32_t(id));
++        if (std::binary_search(resident_.begin(),resident_.end(),id)) base_required.push_back(uint32_t(id));
++    const uint32_t budget_blocks=options_.budget/block_tokens;
++    const auto required=kvmem::pressure_protected_blocks(candidates,base_required,budget_blocks,block_tokens,
++        active_query_begin_,active_query_end_,output_phase_);
+     std::vector<uint64_t> starts;
+     for (auto id:resident_) starts.push_back(id*block_tokens);
+-    auto chosen=kvmem::pressure_selection(candidates,feedback_.pressure_scores(starts),required,options_.budget/block_tokens);
++    auto chosen=kvmem::pressure_selection(candidates,feedback_.pressure_scores(starts),required,budget_blocks);
+     return {chosen.begin(),chosen.end()};
+ }
+ void KvmemMemory::before(int n) {
+@@ -917,12 +920,18 @@ void KvmemMemory::begin_query(int64_t first, int64_t last) {
+     std::fprintf(stderr,"KVMEM_QUERY query_begin=%lld query_end=%lld prefix=%llu scorer=%s\n",
+         (long long)first,(long long)last,(unsigned long long)stamp_.frontier,kvmem::query_scorer_name(options_.scorer));
+ }
+-void KvmemMemory::start_request() {
+-    feedback_.finish_output();
++void KvmemMemory::set_active_query(int64_t first, int64_t last) {
++    require(first >= 0 && last > first && last <= engine_.max_context(), "invalid active KVMem query boundary");
++    active_query_begin_ = first;
++    active_query_end_ = last;
++}
++void KvmemMemory::start_request(bool preserve_output) {
++    if (!preserve_output) feedback_.finish_output();
+     replaying_=output_phase_=false;
+     query_rows_.clear();
+     require(stamp_.valid && !transaction_, "cannot start a query in an invalid KVMem session");
+     query_begin_ = query_end_ = -1;
++    active_query_begin_ = active_query_end_ = -1;
+     query_capture_ = query_frozen_ = false;
+     query_tokens_ = 0;
+     std::fill(query_sum_.begin(), query_sum_.end(), 0.f);
+@@ -1228,7 +1237,7 @@ void KvmemMemory::prepare_capture(const int32_t* tokens,int n) {
+         capture_pages_.push_back(uint64_t(id)*block_tokens);
+     require(capture_pages_.size()==pages(visible_+uint64_t(n)),"native statistics physical page geometry differs");
+     if(!replaying_) {
+-        if(output_phase_)capture_samples_=kvmem::accepted_output_samples(output_samples_,tokens,uint32_t(n),think_open_,think_close_).rows;
++        if(output_phase_)capture_samples_=kvmem::accepted_output_samples(output_samples_,tokens,uint32_t(n),think_open_,think_close_,16,options_.sample_thinking).rows;
+         else capture_samples_=kvmem::prefill_sample_rows(stamp_.frontier,uint32_t(n),feedback_.snapshot().prefill_end,
+             visible_,uint64_t(capacity()));
+     }
+@@ -1253,7 +1262,7 @@ void KvmemMemory::accept_capture(int n,const float* mass,uint32_t stride) {
+         if(!row.mass.empty())accepted_attention_.push_back(std::move(row));
+     }
+     if(output_phase_) {
+-        const auto accepted=kvmem::accepted_output_samples(output_samples_,capture_tokens_.data(),uint32_t(n),think_open_,think_close_);
++        const auto accepted=kvmem::accepted_output_samples(output_samples_,capture_tokens_.data(),uint32_t(n),think_open_,think_close_,16,options_.sample_thinking);
+         output_samples_=accepted.state;
+         for(const auto& row:accepted_attention_)feedback_.observe_output(row.mass);
+     } else {
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index f18e161..309e70a 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -35,7 +35,7 @@ struct KvmemOptions {
+     uint64_t host_mib = 4096;
+     uint64_t disk_mib = 0;
+     std::string disk_path;
+-    bool verify = false, lrfu = false, history_reuse = false, mtp = false;
++    bool verify = false, lrfu = false, history_reuse = false, mtp = false, sample_thinking = true;
+     double lrfu_lambda = 0.5, lrfu_top_fraction = 0.9;
+     kvmem::GqaScoreAggregation aggregation = kvmem::GqaScoreAggregation::Mean;
+     kvmem::QueryScorer scorer = kvmem::QueryScorer::PageSoftmax;
+@@ -141,8 +141,10 @@ public:
+     int query_last(int64_t first, int n) const;
+     bool capture_query() const noexcept { return query_capture_; }
+     void begin_query(int64_t first, int64_t last);
++    void set_active_query(int64_t first, int64_t last);
++    void clear_active_query() noexcept { active_query_begin_ = active_query_end_ = -1; }
+     KvmemCheckpoint checkpoint();
+-    void start_request();
++    void start_request(bool preserve_output = false);
+     void restore_prefix(const KvmemCheckpoint&);
+     KvmemParked park(const KvmemCheckpoint&);
+     void enter(KvmemParked&&, const KvmemCheckpoint&);
+@@ -232,6 +234,7 @@ private:
+     size_t restore_slice_bytes_=8u << 20;
+     void ensure_staging(uint64_t out_rows,uint64_t in_rows);
+     int64_t query_begin_ = -1, query_end_ = -1;
++    int64_t active_query_begin_ = -1, active_query_end_ = -1;
+     bool query_capture_ = false, query_frozen_ = false, transaction_ = false;
+     int query_tokens_ = 0;
+     std::vector<float> query_sum_;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 76e8241..5ce9392 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -771,8 +771,12 @@ struct Session {
+                     groups.push_back({uint64_t(image.at), uint64_t(image.at + image.n)});
+                 reuse_anchor = int64_t(kvmem::prefix_anchor(r.resume, observed,
+                     std::max(r.resume, history_bound), groups));
+-                engine.memory().start_request();
++                const bool live_follow_up = follow_up && r.resume == history_bound
++                    && engine.memory().stamp().session == prev_session;
++                engine.memory().start_request(live_follow_up);
+             }
++            if (has_query) engine.memory().set_active_query(query_begin, query_end);
++            else engine.memory().clear_active_query();
+             const int workspace = engine.memory_options().mtp ? engine.max_window() : 0;
+             full_prefix = n + workspace <= engine.memory().capacity() && engine.memory().complete_prefix();
+             query_replayed = !has_query || full_prefix;
+@@ -1663,7 +1667,7 @@ int serve(Session& ss) {
+         std::fprintf(stderr, "KVMEM_BLOCKS block_tokens=%u\n", m.block_tokens);
+         std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+                     "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
+-                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d vision=%d ssd=%d kvmem_disk_mib=%llu query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
++                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d vision=%d ssd=%d kvmem_disk_mib=%llu query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+@@ -1672,7 +1676,8 @@ int serve(Session& ss) {
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+                     m.mtp ? engine.max_window() - 1 : 0,
+                     int(engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+-                    kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens, int(dspark_slots));
++                    kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens,
++                    int(m.sample_thinking), int(dspark_slots));
+     }
+ #endif
+     std::printf("READY %d stop\n", engine.max_context());
+@@ -2824,6 +2829,7 @@ void usage() {
+         "  --kvmem-query-scorer page-softmax|meanq-cosine --kvmem-graph-alpha X\n"
+         "  --kvmem-score-agg mean|max --kvmem-lrfu\n"
+         "  --kvmem-lrfu-lambda X --kvmem-lrfu-top-frac X\n"
++        "  --kvmem-sample-thinking / --no-kvmem-sample-thinking (sample attention feedback inside <think>; default on)\n"
+         "  --kvmem-verify-transfers (native byte checks and diagnostics)\n"
+         "  --kvmem-history-reuse (opt-in current conversation prefix and state reuse)\n"
+         "  --kvmem-mtp (opt-in drafting; Inkling DSpark requires --draft-model; --window 2..4, no --no-draft)\n"
+@@ -3265,6 +3271,8 @@ int main(int argc, char** argv) {
+         }
+         else if (a == "--no-kvmem-lrfu") o.memory.lrfu = false;
+         else if (a == "--kvmem-lrfu") o.memory.lrfu = true;
++        else if (a == "--no-kvmem-sample-thinking") o.memory.sample_thinking = false;
++        else if (a == "--kvmem-sample-thinking") o.memory.sample_thinking = true;
+         else if (a == "--kvmem-lrfu-lambda") o.memory.lrfu_lambda = std::strtod(val(), nullptr);
+         else if (a == "--kvmem-lrfu-top-frac") o.memory.lrfu_top_fraction = std::strtod(val(), nullptr);
+         else if (a == "--kvmem-score-agg") {
+@@ -3394,10 +3402,10 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_KVMEM
+         if (o.memory.budget) {
+             const auto& m = engine.memory_options();
+-            std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g\n",
++            std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g sample_thinking=%d\n",
+                 m.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
+                 m.aggregation==kvmem::GqaScoreAggregation::Mean?"mean":"max",
+-                int(m.lrfu),m.lrfu_lambda,m.lrfu_top_fraction,m.graph_alpha);
++                int(m.lrfu),m.lrfu_lambda,m.lrfu_top_fraction,m.graph_alpha,int(m.sample_thinking));
+             std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",m.query_max_tokens,m.replay_max_tokens);
+             std::fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
+                 m.sink,m.recent,kvmem::keep_source_name(m.sink_source),kvmem::keep_source_name(m.recent_source));
+@@ -3448,12 +3456,29 @@ int main(int argc, char** argv) {
+         else if (far)
+             std::fprintf(stderr, "strata-poly: the experts' pages are on several NUMA nodes, %.0f%% on the fullest; "
+                                  "the CPU reads the ones far from it more slowly\n", 100.0 * engine.numa_share());
+-        if (eos.empty())
++        if (eos.empty()) {
+             for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
+                                     "tokenizer.ggml.eom_token_id"}) {
+                 const int64_t id = engine.meta_u(key, -1);
+                 if (id >= 0 && std::find(eos.begin(), eos.end(), (int32_t) id) == eos.end()) eos.push_back((int32_t) id);
+             }
++            // Match serve/server.py ChatML defaults so <|endoftext|> stops on the engine
++            // before being fed into live KVMem history, enabling zero-re-prefill #1053 retry.
++            const int32_t im_end = engine.token_id("<|im_end|>");
++            const int32_t eot = engine.token_id("<|endoftext|>");
++            const bool has_im_end = im_end >= 0 && std::find(eos.begin(), eos.end(), im_end) != eos.end();
++            const bool has_eot = eot >= 0 && std::find(eos.begin(), eos.end(), eot) != eos.end();
++            if (im_end >= 0 && eot >= 0 && (has_im_end || has_eot)) {
++                if (!has_im_end) eos.push_back(im_end);
++                if (!has_eot) eos.push_back(eot);
++            }
++        }
++        if (!eos.empty()) {
++            std::fprintf(stderr, "strata-poly: eos_ids=");
++            for (size_t i = 0; i < eos.size(); ++i)
++                std::fprintf(stderr, "%s%d", i ? "," : "", eos[i]);
++            std::fprintf(stderr, "\n");
++        }
+         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
+         // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
+         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 33edb23..a47202a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -5696,6 +5696,8 @@ class Service:
+         spawn = getattr(self.engine, "spawn", None)
+         if spawn and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
+             args = spawn[1]
++            if "--kvmem-mtp" in args:
++                return True
+             if "--mtp" in args:
+                 idx = args.index("--mtp")
+                 if idx + 1 < len(args):
+@@ -5705,10 +5707,15 @@ class Service:
+                 else:
+                     return True
+         info = getattr(self.engine, "info", None)
+-        if isinstance(info, dict) and info.get("has_mtp"):
++        if isinstance(info, dict) and (info.get("has_mtp") or info.get("mtp") in (1, "1", True)):
+             return True
+         return False
+ 
++    def mtp_forces_greedy(self) -> bool:
++        """Flash-Next disables MTP drafts under sampling (#3354); PolyStrata KVMem runs MTP with sampling."""
++        from serve import kvmem
++        return self.has_mtp and not kvmem.enabled(self.engine)
++
+     @has_mtp.setter
+     def has_mtp(self, val: bool | None) -> None:
+         self._has_mtp = val
+@@ -7809,9 +7816,9 @@ class Service:
+         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
+         # apps; the request's own fields win over all of them
+-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
++        # #3354: when MTP drafting is active (has_mtp) on an engine that disables drafts under sampling,
+         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
+-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
++        mtp_greedy = self.mtp_forces_greedy() and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
+         card = {} if mtp_greedy else model_card_sampling(
+             self.model_arch, thinking,
+             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
+@@ -10072,7 +10079,7 @@ def make_handler(svc: Service):
+             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+                 self._json(503, {"error": {"message": "the engine is not running"}})
+                 return
+-            card_defaults = {} if (svc.has_mtp and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
++            card_defaults = {} if (svc.mtp_forces_greedy() and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
+                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
+             defaults = {**card_defaults,
+                         **svc.sampling_defaults, **svc.shared}
+diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
+index 6ca0ca5..8ef8c9e 100644
+--- a/terminal/serve/test_kvmem.py
++++ b/terminal/serve/test_kvmem.py
+@@ -192,6 +192,78 @@ class KvmemQwen4Frontend(unittest.TestCase):
+         finally:
+             frontend.use_family(None)
+ 
++    def test_qwen4_reasoning_close_retry_on_endoftext_preserves_kvmem_prompt(self):
++        import json
++        import urllib.request
++        from serve.server import serve
++        frontend, tok, svc = self._qwen4_service()
++        eot_id = tok.encode("<|endoftext|>", parse_special=True)[0]
++        im_end_id = tok.encode("<|im_end|>", parse_special=True)[0]
++        recorded = []
++
++        class EndsOnEndoftextEngine(MockEngine):
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                recorded.append(ids)
++                if len(recorded) == 1:
++                    out = tok.encode("analyzing the request", parse_special=False) + [eot_id]
++                else:
++                    out = tok.encode("Final answer.", parse_special=False) + [im_end_id]
++                for t in out[:max_new]:
++                    if cancel.is_set():
++                        return
++                    yield t
++
++        svc.engine = EndsOnEndoftextEngine(tok, "", max_context=8192)
++        svc.engine.info = {"kvmem": 1, "mtp": 1}
++        svc.engine.eos_ids = frozenset(svc.stop_ids)
++        svc.reasoning_close_retry = True
++        httpd = serve(svc, port=0)
++        try:
++            body = {"model": svc.model, "messages": [{"role": "user", "content": "build it"}], "max_tokens": 200}
++            req = urllib.request.Request(
++                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
++                data=json.dumps(body).encode(),
++                headers={"Content-Type": "application/json"},
++            )
++            with urllib.request.urlopen(req, timeout=15) as r:
++                choice = json.loads(r.read().decode())["choices"][0]
++            self.assertEqual(len(recorded), 2)
++            self.assertIsInstance(recorded[0], Prompt)
++            self.assertIsInstance(recorded[1], Prompt)
++            self.assertEqual(recorded[1].kvmem_query, recorded[0].kvmem_query)
++            self.assertNotIn(eot_id, recorded[1])
++            self.assertTrue(tok.decode(recorded[1]).rstrip().endswith("</think>"))
++            self.assertEqual(choice["message"]["content"], "Final answer.")
++            self.assertIn("analyzing the request", choice["message"]["reasoning_content"])
++            self.assertEqual(choice["finish_reason"], "stop")
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++            frontend.use_family(None)
++
++    def test_qwen4_kvmem_has_mtp_and_props_keep_card_sampling(self):
++        import json
++        import urllib.request
++        from serve.server import serve
++        frontend, _, svc = self._qwen4_service()
++        svc.model_arch = "qwen4exp"
++        svc.engine.info = {"kvmem": 1, "mtp": 1}
++        svc.engine.spawn = ("strata-poly", ["--kvmem-budget", "4096", "--kvmem-mtp"])
++        httpd = serve(svc, port=0)
++        try:
++            self.assertTrue(svc.has_mtp)
++            self.assertFalse(svc.mtp_forces_greedy())
++            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/props", timeout=15) as r:
++                props = json.loads(r.read().decode())
++            params = props["default_generation_settings"]["params"]
++            self.assertEqual(params["temperature"], 1.0)
++            self.assertEqual(params["top_p"], 0.95)
++            self.assertEqual(params["top_k"], 20)
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++            frontend.use_family(None)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/terminal/serve/test_model_card_sampling.py b/terminal/serve/test_model_card_sampling.py
+index fc87a8e..978a46d 100644
+--- a/terminal/serve/test_model_card_sampling.py
++++ b/terminal/serve/test_model_card_sampling.py
+@@ -168,6 +168,25 @@ class ModelCardSampling(unittest.TestCase):
+         self.assertNotIn("temperature", k)
+         self.assertNotIn("penalty_present", k)
+ 
++    def test_kvmem_mtp_detected_and_keeps_model_card_sampling(self):
++        # PolyStrata KVMem runs MTP drafts natively under sampling, so --kvmem-mtp / INFO mtp=1
++        # sets has_mtp=True for observability without forcing Qwen4 thinking back to greedy.
++        self.svc.model_arch = "qwen4exp"
++        self.svc.has_mtp = None
++        self.engine.spawn = ("strata-poly", ["--kvmem-budget", "4096", "--kvmem-mtp"])
++        self.engine.info = {"kvmem": 1, "mtp": 1}
++        try:
++            self.assertTrue(self.svc.has_mtp)
++            self.assertFalse(self.svc.mtp_forces_greedy())
++            k = self.keys()
++            self.assertIn("temperature=1.0", k)
++            self.assertIn("top_p=0.95", k)
++            self.assertIn("top_k=20", k)
++        finally:
++            self.engine.spawn = None
++            self.engine.info = {}
++            self.svc.has_mtp = False
++
+     def test_request_asks_sampling(self):
+         self.assertFalse(request_asks_sampling())
+         self.assertFalse(request_asks_sampling({}))

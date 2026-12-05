@@ -127,11 +127,16 @@ def context_payload(state, props, settings=None, model_efforts=None):
             normalized = _normalize_numeric_poly_effort(eff_val, poly_efforts) if poly_efforts else 'none'
             effective['reasoning_effort'] = normalized
             effective['enable_thinking'] = normalized != 'none'
-        elif eff_val == 'high' and 'high' not in poly_efforts:
+        elif eff_val == 'high' and 'high' not in poly_efforts and 'xhigh' in poly_efforts:
             effective['reasoning_effort'] = 'xhigh'
         if poly_efforts == []:
             effective.pop('reasoning_effort', None)
             sources.pop('reasoning_effort', None)
+        else:
+            eff_val = effective.get('reasoning_effort')
+            if eff_val not in (None, 'none', 'default') and eff_val not in poly_efforts:
+                default_lv = (model_efforts or {}).get('default') if isinstance(model_efforts, dict) else None
+                effective['reasoning_effort'] = default_lv if default_lv in poly_efforts else poly_efforts[0]
     capabilities = {'thinking': True, 'budget': True,
                     'preserve': backend in ('ninfer','polystrata','llamacpp'),
                     'efforts': poly_efforts if backend == 'polystrata' else

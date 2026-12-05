@@ -944,7 +944,7 @@
     row('engine','Vision',['图像输入','Image input'],first(boolean(service.modalities?.vision),boolean(k.vision?.enabled),boolean(k.vision)),boolean(config.Vision),{optional:true});
     if (first(service.modalities?.vision,k.vision?.enabled,boolean(k.vision),config.Vision) === true) {
       row('engine','VisionTokens',['图像 token 上限','Image token limit'],undefined,config.VisionTokens,{optional:true,format:tokens});
-      const residency=first(k.vision?.residency,k.vision?.gpu===false?'cpu':k.vision?.gpu===true?
+      const residency=first(k.vision?.residency,k.vision_residency,k.vision?.gpu===false?'cpu':k.vision?.gpu===true?
         (config.VisionResidency==='overlay'?'overlay':'resident'):undefined);
       row('engine','VisionResidency',['图像编码器位置','Vision encoder placement'],residency,
         config.VisionResidency,{optional:true,format:value=>({resident:'GPU',overlay:'GPU Overlay',cpu:'CPU'})[value]||String(value)});
@@ -1055,7 +1055,7 @@
     const model = props.model_name || props.model_alias || t("本地模型");
     text(
       "model",
-      `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp"}[state.backend] || state.backend}`,
+      `${model} · ${{ninfer: "NInfer", polystrata: "PolyStrata", llamacpp: "llama.cpp", radiance: "Radiance"}[state.backend] || state.backend}`,
     );
     const activeStates = new Set(state.active.map(displayState));
     const serviceStatus = !state.active.length ? "idle" :

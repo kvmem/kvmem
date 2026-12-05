@@ -19,6 +19,28 @@ from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_fea
 from launcher.worker import probe_worker
 
 
+def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
+    """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
+
+    Measured strata-vision (Qwen4 mmproj-F16.gguf, 858 MiB) holds a flat 1,284 MiB at
+    1,024 image tokens (1,054 MiB weights/buffers + ~230 MiB CUDA context). PolyStrata's
+    reader_room formula estimates 1,536 MiB at 1,024 tokens and scales linearly to
+    3,674 MiB at 16,384 tokens (0 = unlimited). Using that curve alongside mmproj file
+    size + 640 MiB safety margin (64 MiB aligned) avoids the hardcoded 2,048 MiB floor
+    over-shrinking MoE expert caches on 6-8 GB GPUs while staying safe for larger
+    projectors or higher --vision-tokens limits.
+    """
+    limit = 16384 if vision_tokens <= 0 else min(max(vision_tokens, 1024), 16384)
+    tokens_need = 1536.0 + (limit - 1024) * (3674.0 - 1536.0) / (16384.0 - 1024.0)
+    try:
+        mmproj_mib = mmproj.stat().st_size / (1024.0 * 1024.0)
+    except OSError:
+        mmproj_mib = 0.0
+    size_need = mmproj_mib + 640.0
+    raw = math.ceil(max(1536.0, tokens_need, size_need))
+    return ((raw + 63) // 64) * 64
+
+
 def normalize_tokens(args, parser):
     block = args.kvmem_block_tokens
     changes = []
@@ -79,7 +101,7 @@ def main():
     parser.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     parser.add_argument("--gpu", required=True, help="CUDA GPU UUID, or HIP device ordinal with --backend hip")
     parser.add_argument("--log", type=Path)
-    parser.add_argument("--model-alias", default="kvmem-polystrata-qwen35")
+    parser.add_argument("--model-alias", default=None)
     parser.add_argument("--chat-template-file", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18200)
@@ -98,6 +120,10 @@ def main():
     parser.add_argument("--thinking-budget", type=int)
     parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--sample-thinking", action=argparse.BooleanOptionalAction, default=True,
+                        help="sample attention feedback inside <think> for decode pressure eviction")
+    parser.add_argument("--reasoning-close-retry", action=argparse.BooleanOptionalAction, default=True,
+                        help="close thinking once and continue when a reply stops inside <think> with no answer")
     parser.add_argument("--vram-reserve-mib", type=int, default=256)
     def keep_tokens_arg(raw):
         text = str(raw).strip().lower()
@@ -134,6 +160,12 @@ def main():
     parser.add_argument("--vision-worker", type=Path, help="strata-vision executable; requires --mmproj")
     parser.add_argument("--mmproj", type=Path, help="matching multimodal projection GGUF; requires --vision-worker")
     parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--vision-elastic", action="store_true",
+                        help="on-demand GPU vision encoder with idle unload and expert-cache VRAM handoff (CUDA only)")
+    parser.add_argument("--vision-idle-s", type=float, default=None,
+                        help="idle seconds before unloading an elastic vision encoder (default: 120)")
+    parser.add_argument("--vision-elastic-mib", type=int, default=None,
+                        help="VRAM MiB kept free by expert cache before spawning elastic GPU vision encoder")
     parser.add_argument("--vision-tokens", type=int, default=1024,
                         help="maximum merged image tokens per image")
     parser.add_argument("--vision-threads", type=int, default=max(1, (os.cpu_count() or 8) // 2))
@@ -147,11 +179,12 @@ def main():
     draft_method = args.draft_method or ('mtp' if args.mtp_drafts else 'none')
     if (draft_method == 'none') != (args.mtp_drafts == 0):
         parser.error('draft method and physical draft count disagree')
+    vision_residency = 'cpu' if args.vision_device == 'cpu' else ('overlay' if args.vision_elastic else 'resident')
     recall_parameters = dict(Backend='polystrata', RecallStrategy=args.recall_strategy,
         Model=str(args.model), Gpu=args.gpu, Concurrency=args.concurrency,
         SpeculativeMode=draft_method, DraftTokens=args.mtp_drafts, DraftPolicy='adaptive',
         KvType=args.kv_type, BlockTokens=args.kvmem_block_tokens, Reserve=args.reserve,
-        Vision=bool(args.vision_worker), VisionResidency='cpu' if args.vision_device == 'cpu' else 'resident')
+        Vision=bool(args.vision_worker), VisionResidency=vision_residency)
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
@@ -173,6 +206,23 @@ def main():
         parser.error("retained sessions must be 1..16 and multiple histories require --history-reuse")
     if bool(args.vision_worker) != bool(args.mmproj):
         parser.error("vision requires both --vision-worker and --mmproj")
+    if args.vision_elastic:
+        if not args.vision_worker:
+            parser.error("--vision-elastic requires --vision-worker and --mmproj")
+        if args.vision_device != "gpu":
+            parser.error("--vision-elastic requires --vision-device gpu")
+        if args.backend == "hip":
+            parser.error("--vision-elastic is not supported with --backend hip")
+    if args.vision_elastic_mib is not None:
+        if not args.vision_elastic:
+            parser.error("--vision-elastic-mib requires --vision-elastic")
+        if not 256 <= args.vision_elastic_mib <= 32768:
+            parser.error("--vision-elastic-mib must be between 256 and 32768")
+    if args.vision_idle_s is not None:
+        if not args.vision_worker or (args.vision_device == "gpu" and not args.vision_elastic):
+            parser.error("--vision-idle-s requires CPU vision or --vision-elastic")
+        if not (math.isfinite(args.vision_idle_s) and 1 <= args.vision_idle_s <= 86400):
+            parser.error("--vision-idle-s must be between 1 and 86400 seconds")
     if not 1 <= args.vision_tokens <= 16384 or not 1 <= args.vision_threads <= 1024:
         parser.error("invalid vision token or thread limit")
     block = args.kvmem_block_tokens
@@ -250,7 +300,7 @@ def main():
             parser.error("--mcp-config requires an existing configuration file")
         frontend_args = ["--mcp-config", str(path.resolve())]
         del extra[index:index + 2]
-    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
+    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
     if any(re.match(reserved, option) for option in extra):
         parser.error("worker arguments may not override the wrapper's model, memory or M1 capability settings")
     if args.mtp_drafts and "--no-draft" in extra:
@@ -308,11 +358,13 @@ def main():
         worker_args += ["--kvmem-disk-path",str(args.disk_path.resolve()),"--kvmem-disk-mib",str(args.disk_mib)]
     if args.recall_strategy == 'layerwise':
         pass
-    elif args.lrfu or (args.query_scorer=="meanq-cosine" and not args.no_lrfu):
-        worker_args += ["--kvmem-lrfu", "--kvmem-lrfu-lambda", str(args.lrfu_lambda),
-                        "--kvmem-lrfu-top-frac", str(args.lrfu_top_frac)]
     else:
-        worker_args += ["--no-kvmem-lrfu"]
+        if args.lrfu or (args.query_scorer=="meanq-cosine" and not args.no_lrfu):
+            worker_args += ["--kvmem-lrfu", "--kvmem-lrfu-lambda", str(args.lrfu_lambda),
+                            "--kvmem-lrfu-top-frac", str(args.lrfu_top_frac)]
+        else:
+            worker_args += ["--no-kvmem-lrfu"]
+        worker_args += ["--kvmem-sample-thinking"] if args.sample_thinking else ["--no-kvmem-sample-thinking"]
     if args.history_reuse:
         worker_args += ["--kvmem-history-reuse"]
     if args.retained_sessions != 1:
@@ -320,15 +372,19 @@ def main():
     if args.cache_min_tokens:
         worker_args += ["--kvmem-cache-min-tokens", str(args.cache_min_tokens)]
     model_arch = None
-    if not args.dry_run and args.kv_type == "q8_0" and args.model.is_file():
+    if args.model.is_file():
         try:
             import model_health
-            model_arch = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, Path('.')).gguf(args.model)['metadata'].get('general.architecture')
+            arch_val = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, args.model.parent).gguf(args.model)['metadata'].get('general.architecture')
+            model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
+    if model_arch == "qwen4exp" and args.draft_model:
+        parser.error('KVMem for qwen4exp uses embedded MTP only and does not support external --draft-model')
     needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
     inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
-    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or args.draft_model)
+    qwen4_probe = model_arch == "qwen4exp"
+    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or qwen4_probe or args.draft_model)
     if not args.dry_run and (strict_probe or needs_auto_keep):
         from launcher.worker import require_launch_features
         try:
@@ -368,10 +424,18 @@ def main():
         if any(uuid not in found for uuid in gpu_uuids):
             parser.error("one or more GPU UUIDs were not found")
         indices = [found[uuid] for uuid in gpu_uuids]
+    default_aliases = {
+        "qwen4exp": "kvmem-polystrata-qwen4",
+        "gemma4": "kvmem-polystrata-gemma4",
+        "inkling2_loop": "kvmem-polystrata-inkling2",
+        "inkling2": "kvmem-polystrata-inkling2",
+        "qwen35moe": "kvmem-polystrata-qwen35",
+    }
+    model_alias = args.model_alias or default_aliases.get(model_arch or "", "kvmem-polystrata-qwen35")
     config = {
         "token_adjustments": token_adjustments,
         "exe": str(args.worker), "args": worker_args, "cwd": str(args.source),
-        "tokenizer": str(args.tokenizer), "model_name": args.model_alias,
+        "tokenizer": str(args.tokenizer), "model_name": model_alias,
         "backend": args.backend, "gpu": indices[0],
         "env": {"KVMEM_POLY_STORAGE_METRICS": "1",
                 "KVMEM_POLY_SESSION_METRICS": "1",
@@ -382,23 +446,28 @@ def main():
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
+    if model_arch == "qwen4exp":
+        config["arch"] = "qwen4exp"
     if args.log:
         config["log"]=str(args.log.resolve())
     effort = args.reasoning_effort
     if args.thinking_mode == "off": effort = "none"
-    elif args.thinking_mode == "on" and effort is None: effort = "medium"
-    if effort in ("xhigh", "minimal", "max"):
-        arch = ""
-        try:
-            from model_health import Inspection
-            arch = str(Inspection({"Backend": "polystrata"}, args.model.parent).gguf(args.model)["metadata"].get("general.architecture", "")).lower()
-        except Exception:
-            arch = ""
-        if arch not in ("inkling2_loop", "inkling2"):
+    elif args.thinking_mode == "on" and effort is None: effort = "high" if model_arch == "qwen4exp" else "medium"
+    if effort in ("medium", "xhigh", "minimal", "max"):
+        arch = model_arch or ""
+        if arch == "qwen4exp":
+            if effort == "max":
+                effort = "xhigh"
+            elif effort == "medium":
+                effort = "high"
+            elif effort == "minimal":
+                effort = "low"
+        elif effort in ("xhigh", "minimal", "max") and arch not in ("inkling2_loop", "inkling2"):
             effort = "high" if effort in ("xhigh", "max") else "low"
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
     config["preserve_thinking"] = args.preserve_thinking
+    config["reasoning_close_retry"] = args.reasoning_close_retry
     config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
     config["kvmem_mtp_drafts_max"] = args.mtp_drafts
     config["client_reasoning_history"] = True
@@ -429,6 +498,15 @@ def main():
             config["vision"]["cpu_exe"] = str(vision_cpu_exe)
         if args.vision_device == "gpu":
             config["vision"]["cuda_device"] = indices[0]
+            config["vision"]["elastic"] = bool(args.vision_elastic)
+            if args.vision_elastic:
+                config["vision"]["elastic_mib"] = (
+                    args.vision_elastic_mib
+                    if args.vision_elastic_mib is not None
+                    else default_vision_elastic_mib(args.mmproj, args.vision_tokens)
+                )
+        if args.vision_idle_s is not None:
+            config["vision"]["elastic_idle_s"] = args.vision_idle_s
     if args.dry_run:
         config["kvmem_batch_mtp"] = bool(args.draft_model and args.concurrency > 1)
         config["tokenizer_preparation"] = "automatic_from_model_on_start" if automatic_tokenizer else "explicit_export"

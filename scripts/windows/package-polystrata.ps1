@@ -8,6 +8,7 @@ param([Parameter(Mandatory)][string]$Worker,[string]$VisionWorker,[string]$Visio
       [string]$ValidationReport,[string]$GgmlSource,
       [string]$PolystrataSource,
       [string]$ChatUiDir,
+      [string]$Version,
       [switch]$ComponentOnly)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -309,7 +310,13 @@ if($PythonRuntime) {
 }
 if($ValidationReport) { Copy-Item -LiteralPath $ValidationReport -Destination (Join-Path $out $(if($ComponentOnly){'provenance/polystrata-validation.json'}else{'provenance/validation.json'})) }
 if($ComponentOnly) { Write-Output "Added PolyStrata component: $out";return }
-Copy-Item -LiteralPath (Join-Path $root 'VERSION') -Destination (Join-Path $out 'VERSION')
+if($Version) {
+    $trimmedVersion = $Version.Trim()
+    if(-not $trimmedVersion -or $trimmedVersion -notmatch '^[0-9][A-Za-z0-9.+_-]{0,63}$') { throw "Invalid -Version value: $Version" }
+    [IO.File]::WriteAllText((Join-Path $out 'VERSION'), $trimmedVersion + "`n", [Text.UTF8Encoding]::new($false))
+} else {
+    Copy-Item -LiteralPath (Join-Path $root 'VERSION') -Destination (Join-Path $out 'VERSION')
+}
 Copy-LongTree $ChatUiDir (Join-Path $out 'ui/dist')
 $inklingConcurrency = 1
 $inklingRetained = 1
@@ -335,7 +342,7 @@ $resolvedTarget=if($Target){$Target}elseif($Backend -eq 'hip'){'windows-x64-amd-
 $inklingPlatform=if($Backend -eq 'hip'){'windows-hip'}else{'windows-cuda'}
 $inklingKv=if($Backend -eq 'hip'){@('f16','q8_0')}else{@('f16','fp8','q8_0')}
 $visionWorkers=@(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWorker){'strata-vision-hip.exe'})) | Where-Object {$_})
-$manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2');models_included=$false;offline_python_included=[bool]$PythonRuntime;
+$manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2','qwen4exp');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
     capability_scope=@{gpu_count=1;kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=$false;
         inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};

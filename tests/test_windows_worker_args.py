@@ -321,7 +321,7 @@ class Worker {
     def test_package_polystrata_ps51_quoting_long_paths_and_inkling2_metadata(self):
         script = ROOT / 'scripts/windows/package-polystrata.ps1'
         text = script.read_text(encoding='utf-8')
-        self.assertIn("architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2')", text)
+        self.assertIn("architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2','qwen4exp')", text)
         self.assertIn(
             '''-c "import numpy,jinja2,regex,yaml,PIL,psutil,sqlite3; print('frontend dependencies available')"''',
             text,

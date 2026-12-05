@@ -261,108 +261,58 @@
   "polystrata": {
     "path": "backends/polystrata",
     "upstream": "https://github.com/simplexai-labs/PolyStrata.git",
-    "base_commit": "6864a41cbb95146577f2d53c49c2542239256c46",
+    "base_commit": "df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.8 (6864a41c) with KVMem native memory integration for Qwen35MoE, Gemma 4 and Inkling 2 Mini (FP16/FP8/Q8_0 KV, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill for HIP/CUDA, Terminal frontend with multimodal GeneratedHistory and Windows non-elevated CreatePipe fix, monitor and chat contracts, and multi-session Inkling DSpark).",
-    "patched_tree": "cb3a26b7f77bb17a48edd3469432d09a22bf34ef",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching).",
+    "patched_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
     "patches": [
       {
         "id": "kvmem",
-        "path": "backends/patches/polystrata-v0220-poly8-kvmem-engine.patch",
-        "sha256": "2e35a915da80d48c29c607dd44c24eef30539886ff64bfc0f381233cbf0ebbe2",
+        "path": "backends/patches/polystrata-v0220-poly10-kvmem-engine.patch",
+        "sha256": "e016308eabed4507ca48f28408cfc6fa6fa62284b0738bf49514dd5176c9ab6f",
         "requires": [],
-        "after_tree": "d447010ccefc3bf5f00d23cc3a7f2aeae7e40e97",
-        "source": "KVMem engine integration rebased onto PolyStrata v0.2.20-poly.8 with Inkling 2 Q8_0 KVMem, unified auto keep bands (PR #374), and MSVC /Z7 support."
+        "after_tree": "7aeddf5db5ab7156b745cec352cf683d90f9b5f4",
+        "source": "KVMem engine integration rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3), preserving Qwen35MoE, Gemma 4, Inkling 2 Mini (FP16/FP8/Q8_0, Tier-2 attend_batch, dSpark graph replay), elastic experts, in-place D2D compaction, and live prefill progress."
       },
       {
         "id": "kvmem-frontend",
-        "path": "backends/patches/polystrata-v0220-poly8-kvmem-frontend.patch",
-        "sha256": "29cb63fa2c8d9bdd15f0b93608d32d435569e00a7a3efa17b3e194a235997daf",
+        "path": "backends/patches/polystrata-v0220-poly10-kvmem-frontend.patch",
+        "sha256": "68a49b32a5ae3ab35898e6d44f184beb49cca8aeb5f10db149a46ea30029f101",
         "requires": [
           "kvmem"
         ],
-        "after_tree": "7fb7d4d52f746f459902005250cbf9d9bb0458a5",
-        "source": "KVMem Terminal frontend, monitor, unified auto keep /props (PR #374), multimodal GeneratedHistory (PR #375), and Windows non-elevated private_files CreatePipe fix."
+        "after_tree": "84a8a852761e0cfbe2c97ed06dbccc35deaa2c99",
+        "source": "KVMem Terminal frontend, monitor, live prefill progress, unified auto keep /props, multimodal GeneratedHistory, binary token IPC compatibility, and Windows non-elevated CreatePipe fix."
       },
       {
-        "id": "inkling-attend-batch-kvmem",
-        "path": "backends/patches/polystrata-inkling-attend-batch-kvmem.patch",
-        "sha256": "1d529f80132a36424f736b6a11cc61a49281e0aa9eb9965acd0017761ba312c1",
+        "id": "polystrata-qwen4-kvmem",
+        "path": "backends/patches/polystrata-qwen4-kvmem.patch",
+        "sha256": "f203e92b3fd2ec5f6ca79082e1a23185996d9534b7c0ad136fe02b13a4f3926a",
         "requires": [
           "kvmem-frontend"
         ],
-        "after_tree": "425ed02087956923ae2d50a5f9efa60259af4671",
-        "source": "Wire KVMem compact page_starts logical distance into Tier-2 attend_batch() / attn_softmax_block_kernel for Inkling 2 FP16/Q8_0 batched prefill (HIP gfx1101 + CUDA) with dual-GPU unit tests."
+        "after_tree": "f554d16cc626436f1e87af00aa8cf18b85c74ca8",
+        "source": "Native KVMem support for Qwen4-35B-A3B (qwen4exp): F16/Q8_0 KV, QSA indexer idx_pool/idx_raw_ring compaction and restore, GDN+PLE state checkpointing, embedded MTP (blk.40), multi-session attn_rows, launch capabilities, and mutual-exclusion guards with --basinkv / --dflash2."
       },
       {
-        "id": "polystrata-gemma4-wddm-twin-cover",
-        "path": "backends/patches/polystrata-gemma4-wddm-twin-cover.patch",
-        "sha256": "52296c09f83e2b8839d9243b2c992940910f94e470bd2b7e4108029cd79b054a",
+        "id": "polystrata-kvmem-thinking-pressure",
+        "path": "backends/patches/polystrata-kvmem-thinking-pressure.patch",
+        "sha256": "a0dd93f87d39e6366badd503268ff3b17265243d8818b83c4501ec26a3d6c4d9",
         "requires": [
-          "inkling-attend-batch-kvmem"
+          "polystrata-qwen4-kvmem"
         ],
-        "after_tree": "b1ebbc424407e4ce5fe90d2c77d7167d2d86ea58",
-        "source": "Use Engine::available_vram_bytes() in Gemma4::twin_cover() so --kv int8 / int8k FP16 twin growth respects Windows CUDA DXGI WDDM budget."
+        "after_tree": "7fe37705386c235b58ec28c61cab502f81cea285",
+        "source": "Index <...> special tokens across full GGUF vocabularies in gguf_reader.hpp, enable KVMem attention sampling inside <think> (--[no-]kvmem-sample-thinking, default on), protect active user query and trailing gen/tail blocks during decode pressure eviction, align ChatML default EOS with <|endoftext|> for zero-re-prefill #1053 reasoning_close_retry, and detect --kvmem-mtp/INFO mtp=1 in Service.has_mtp without forcing greedy sampling on PolyStrata KVMem."
       },
       {
-        "id": "polystrata-test-gemma-canonical-end",
-        "path": "backends/patches/polystrata-test-gemma-canonical-end.patch",
-        "sha256": "ac8b32d2611bc9d50714fa067886e814f18e82ff0d735d3ece2b38241617c80c",
+        "id": "polystrata-vision-overlay",
+        "path": "backends/patches/polystrata-vision-overlay.patch",
+        "sha256": "06c1b049526424726ea7d30e6ec161c48de5eeb0553b0f923497880ec26beecc",
         "requires": [
-          "polystrata-gemma4-wddm-twin-cover"
+          "polystrata-kvmem-thinking-pressure"
         ],
-        "after_tree": "b58998da962c10487e6e29d6ed9bfea3a7c7aa21",
-        "source": "Update ManagedTurnBoundary assertion in serve/test_gemma.py to include canonical_end=-1 emitted by turn_key() since PR #375."
-      },
-      {
-        "id": "polystrata-inkling2-vision-and-sampling",
-        "path": "backends/patches/polystrata-inkling2-vision-and-sampling.patch",
-        "sha256": "3feab15408b7eb73a28133d00fb45ee9c0c0ba16aaefab5f036b904c4097929a",
-        "requires": [
-          "polystrata-test-gemma-canonical-end"
-        ],
-        "after_tree": "18adb283745ba8813acff8dbb4149b0929d2a829",
-        "source": "Enable Inkling 2 Mini vision under KVMem (causal pure-picture chunking, CUDA/HIP capability contract, inkling2 arch alias) and Inkling 2 default sampling (temperature=0.7, top_p=1.0, top_k=0)."
-      },
-      {
-        "id": "kvmem-inplace-d2d-compaction",
-        "path": "backends/patches/polystrata-kvmem-inplace-d2d-compaction.patch",
-        "sha256": "5a63a2b26a0a0873b55f95021bc1842d23eeb57a0ae047421418c048dc793db4",
-        "requires": [
-          "polystrata-inkling2-vision-and-sampling"
-        ],
-        "after_tree": "ec480d52b1beb2c5e1ccfc693b37048f2d6a27f9",
-        "source": "Spill-only coalesced chunked D2H archiving (4096-row pinned staging cap) and in-place GPU D2D compaction (kvmem_compact_planes) for pure pressure eviction, with CUDA/HIP unit test."
-      },
-      {
-        "id": "polystrata-pre-release-fixes",
-        "path": "backends/patches/polystrata-pre-release-fixes.patch",
-        "sha256": "a6dbde335eecade94acbff3e0029b5a29c7bda0abb5b670aaa6de9f098f40f44",
-        "requires": [
-          "kvmem-inplace-d2d-compaction"
-        ],
-        "after_tree": "f1ae4c1e354330cfd0e18ea9cf01ce09223bd916",
-        "source": "Fix Inkling2::init_memory() multi-slot capture buffer reallocation/uninitialized memory_pages_ bug, restore elastic_enabled_ with v0.2.20-poly.8 default stage_read_mib=-1, align elastic_admit/workspace/tick with WDDM DXGI available_vram_bytes() and disable competing prompt_lends_ under elastic_enabled_, accept Unsloth inkling2 arch in Engine/KvmemMemory::rebind, and make poly_kvmem_mtp_test deterministic under RAM expert pool."
-      },
-      {
-        "id": "polystrata-live-prefill-progress",
-        "path": "backends/patches/polystrata-live-prefill-progress.patch",
-        "sha256": "5c81f49f34c78ec31bd8e5226e092a5b09ef2b7b7a9782c689e6bb1551a479ef",
-        "requires": [
-          "polystrata-pre-release-fixes"
-        ],
-        "after_tree": "1ec11716ff78a02655e1e65a3cb6d71443dd3462",
-        "source": "Report per-request live prefill progress (prompt_processed_tokens, prefill_elapsed_ms, prefill_reused_tokens) from PolyStrata PP/RESUME protocol lines into kvmem_monitor snapshots for solo and batch execution."
-      },
-      {
-        "id": "polystrata-inkling-dspark-graph-replay",
-        "path": "backends/patches/polystrata-inkling-dspark-graph-replay.patch",
-        "sha256": "e8d350b98623fba6bf89212d60a6d4954f61050a1cc8e5a19984d18a24421d56",
-        "requires": [
-          "polystrata-live-prefill-progress"
-        ],
-        "after_tree": "cb3a26b7f77bb17a48edd3469432d09a22bf34ef",
-        "source": "Enable CUDA/HIP graph replay for KVMem + Inkling 2 dSpark speculative verification windows (windowed_ && !memory_reaccept_ && n >= 2 && pos_ == memory_batch_start_), read logical position at_ + 1 in Inkling2::ds_commit/ds_commit2 under KVMem graph replay so post-eviction draft ring/KV tags remain aligned, and pass n recorded sample rows to kvmem_inkling_page_mass."
+        "after_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
+        "source": "Unlock GPU elastic (on-demand) vision on CUDA strata-poly (restricting the stale non-elastic guard to HIP), guard PolyStrata tight-VRAM headroom with 16 MiB floor-rounding tolerance and clean CPU fallback + expert restore, add a 200 ms WDDM settle delay before expert refill on idle unload, report vision_residency/vision_elastic in /props, and add PolyElasticVision unit tests."
       }
     ]
   }

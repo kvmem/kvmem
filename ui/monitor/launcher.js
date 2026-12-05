@@ -5,8 +5,8 @@
   const tr = (zh,en) => window.monitorI18n.language === 'en' ? en : zh;
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
-  let health=null, healthKey='', healthTimer=null, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, modelEffort=null, polyAdaptedModel='';
+  let health=null, healthKey='', healthTimer=null, healthRetryTimer=null, healthRetries=0, healthAbort=null, healthSequence=0, healthState='idle';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='', healthModelKey='';
   let workerContract=null, workerKey='', workerTimer=null, workerAbort=null, workerSequence=0, workerError='';
   // A running process owns the displayed configuration; browser drafts cannot replace it.
   let configLocked=false, configUncertain=false, runningParameters=null, pendingParameters=null, runningView='';
@@ -117,8 +117,10 @@
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
-    {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
-      note:['Qwen / Gemma 4 / Inkling 2 通用 · 256K 上下文 · 16K 驻留 · 2K 预留 · 12 GiB 历史缓存 · 选模型后自动适配 KV 与内置 MTP','Shared for Qwen / Gemma 4 / Inkling 2 · 256K context · 16K resident · 2K reserve · 12 GiB host cache · auto-adapts KV and built-in MTP on model selection']},
+    {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+      note:['Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 通用 · 6 GB+ 显存 · 256K 上下文 · 16K 驻留 · 2K 预留 · 512 批处理（6 GB 显存紧张时可改 256） · 12 GiB 历史缓存 · 选模型后自动适配 KV 与内置 MTP','Shared for Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 · 6 GB+ VRAM · 256K context · 16K resident · 2K reserve · 512 prefill batch (set to 256 if 6 GB VRAM is tight) · 12 GiB host cache · auto-adapts KV and built-in MTP on model selection']},
+    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:10240,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+      note:['Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 通用 · 建议 8 GB+ 显存 · 256K 上下文 · 32K 驻留 · 4K 预留 · 10K 保留前缀（Agent 长系统提示词友好） · 512 批处理 · 12 GiB 历史缓存 · 更多历史召回（速度略慢），选模型后自动适配 KV 与内置 MTP','Shared for Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 · 8 GB+ VRAM recommended · 256K context · 32K resident · 4K reserve · 10K pinned prefix (Agent system-prompt friendly) · 512 prefill batch · 12 GiB host cache · broader history recall (slightly slower), auto-adapts KV and built-in MTP on model selection']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:16384,Reserve:2048,HostMiB:12288,
         KvType:'q8_0',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
@@ -174,7 +176,17 @@
     if(parameters.RetainedSessions!==undefined)parameters.RetainedSessions+=1;
     return parameters;
   }
-  function healthBlocks(){return health?.can_start===false;}
+  function healthBlocks(){
+    if(health?.can_start===false)return true;
+    if(healthState==='checking'&&info?.model_inspection_version===1){
+      const p=healthParameters();
+      if(p.Backend==='polystrata'&&p.Model?.trim()&&p.RecallStrategy!=='layerwise'){
+        const key=JSON.stringify([p.Backend,p.Model,p.Worker,p.RocmPath||'',p.ChatTemplateFile||'']);
+        if(polyAdaptedModel!==key)return true;
+      }
+    }
+    return false;
+  }
   function workerSelection(){const backend=root.querySelector('[data-param=Backend]')?.value;
     const rocm=backend==='polystrata'?root.querySelector('[data-param=RocmPath]')?.value||'':'';
     return {Backend:backend,
@@ -288,7 +300,7 @@
   }
   function preferredKvType(backend,arch,types,previous){
     if(types.includes(previous))return previous;
-    if(backend==='polystrata'&&(arch==='qwen35moe'||arch==='inkling2_loop'||arch==='inkling2')&&types.includes('q8_0'))return 'q8_0';
+    if(backend==='polystrata'&&(arch==='qwen35moe'||arch==='qwen4exp'||arch==='inkling2_loop'||arch==='inkling2')&&types.includes('q8_0'))return 'q8_0';
     return types[0];
   }
   function syncKvTypes(backend,modelKey){
@@ -355,7 +367,7 @@
     const draftModel=root.querySelector('[data-param=DraftModel]');
     const arch=result.model.architecture,hasDraftModel=Boolean(draftModel?.value?.trim());
     let changed=false;
-    if(arch==='qwen35moe'){
+    if(arch==='qwen35moe'||arch==='qwen4exp'){
       if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
         spec.value='mtp';
         if(draftTokens)draftTokens.value='2';
@@ -388,6 +400,7 @@
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
     const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']);
+    if(healthModelKey!==modelKey){healthModelKey=modelKey;healthRetries=0;}
     if(modelKv?.key!==modelKey)modelKv=null;
     if(modelEffort?.key!==modelKey)modelEffort=null;
     if(!parameters.Model?.trim())polyAdaptedModel='';
@@ -404,11 +417,11 @@
     }
     const key=JSON.stringify(parameters);
     if(!force&&key===healthKey)return;
-    healthKey=key;health=null;clearTimeout(healthTimer);healthAbort?.abort();
+    healthKey=key;health=null;clearTimeout(healthTimer);clearTimeout(healthRetryTimer);healthAbort?.abort();
     const sequence=++healthSequence;
     healthState=parameters.Model?.trim()?'checking':'idle';renderHealth();updateStatus(runtime);
     if(healthState==='idle')return;
-    if(info.model_inspection_version!==1){healthState='unavailable';renderHealth();return;}
+    if(info.model_inspection_version!==1){healthState='unavailable';renderHealth();updateStatus(runtime);return;}
     healthTimer=setTimeout(async()=>{
       const controller=new AbortController();healthAbort=controller;
       const timeout=setTimeout(()=>controller.abort(),12000);
@@ -418,6 +431,10 @@
         if(!response.ok||result.schema_version!==1||typeof result.can_start!=='boolean')throw Error('Inspection unavailable');
         if(sequence!==healthSequence)return;
         health=result;healthState=result.status;
+        if(result.status==='unchecked'&&parameters.Backend==='polystrata'&&!result.model?.architecture&&parameters.Model?.trim()&&healthRetries<2){
+          healthRetries++;
+          healthRetryTimer=setTimeout(()=>{if(sequence===healthSequence&&!configurationLocked())scheduleHealth(true);},1000);
+        }
         let effortChanged=false;
         if(Array.isArray(result.model?.reasoning_efforts)){
           modelEffort={
@@ -431,6 +448,7 @@
           effortChanged=syncReasoningEfforts(parameters.Backend,modelKey)!==null;
         }
         if(result.model?.architecture){
+          healthRetries=0;
           modelKv={key:modelKey,arch:result.model.architecture,types:result.model.kv_types};
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
           const specChanged=adaptPolyModelDefaults(parameters,modelKey,result);
@@ -760,6 +778,10 @@
         row(tr('历史池容量核算','History pool capacity'),text,'HostMiB',true);
       }
       row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`:p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
+      const specSummary=p.SpeculativeMode&&p.SpeculativeMode!=='none'
+        ?`${p.SpeculativeMode.toUpperCase()} · ${p.DraftTokens??'—'} tokens${p.DraftPolicy==='adaptive'?tr(' · 自动调整',' · Adaptive'):''}`
+        :tr('关闭','Off');
+      row(tr('草稿加速','Speculative decoding'),specSummary,'SpeculativeMode');
       if(p.Backend==='radiance')row(tr('循环状态缓存格式','Recurrent state cache format'),p.StateCacheType||'f32','StateCacheType');
       for(const input of root.querySelectorAll('form [data-param]'))if(input.dataset.param!=='Gpu'&&input.willValidate&&!input.checkValidity())row(input.getAttribute('aria-label')||input.dataset.param,input.validationMessage,input.dataset.param,false);
       if(errors.length){summary.textContent=tr('需要补全或修改配置','Some settings need attention');return;}
@@ -1032,11 +1054,28 @@
     dependency('NgramMinMatch',enabled&&!!cap.ngram&&Number(get('NgramDrafts')?.value)>0,tr('先启用 N-gram 草稿。','Enable N-gram drafts first.'));
     dependency('DraftModel',enabled&&['llamacpp','polystrata'].includes(backend),tr('NInfer 使用模型内置草稿组件；llama.cpp 需先选择草稿方式。','NInfer uses an embedded draft component. Select a draft method for llama.cpp first.'));
     if(get('DraftModel'))get('DraftModel').required=enabled&&cap.draft_asset==='required_gguf';
-    const selectedGpu=get('Gpu'),selectedCount=selectedGpu?.multiple?selectedGpu.selectedOptions.length:(selectedGpu?.value||'').split(',').filter(Boolean).length;
+    const selectedGpu=get('Gpu');
+    const selectedGpuIds=selectedGpu?.multiple?Array.from(selectedGpu.selectedOptions,o=>o.value):(selectedGpu?.value||'').split(',').filter(Boolean);
+    const selectedCount=selectedGpuIds.length;
     const placement=get('VisionResidency'),overlay=placement?.querySelector('option[value=overlay]');
     if(overlay){
-      const reason=selectedCount>1?tr('GPU Overlay 仅支持单卡。','GPU Overlay requires a single GPU.'):
-        workerContract?.worker?.vision_overlay===false?tr('所选 NInfer 后端不支持 GPU Overlay。','The selected NInfer worker does not support GPU Overlay.'):'';
+      let reason='';
+      if(selectedCount>1){
+        reason=tr('GPU Overlay 仅支持单卡。','GPU Overlay requires a single GPU.');
+      }else if(backend==='polystrata'){
+        const hasHipGpu=selectedGpuIds.some(id=>{
+          const vendor=info.gpus.find(g=>g.uuid===id)?.vendor;
+          return (vendor&&vendor.toLowerCase()==='amd')||/^GPU-[0-9a-fA-F]{32}$|^[0-9]{1,10}$/.test(id);
+        });
+        const hasRocm=!!get('RocmPath')?.value?.trim();
+        if(hasHipGpu||hasRocm||workerContract?.worker?.vision_overlay===false){
+          reason=tr('PolyStrata GPU Overlay 仅支持 NVIDIA CUDA 单卡，暂不支持 AMD HIP。','PolyStrata GPU Overlay requires a single NVIDIA CUDA GPU and is not supported on AMD HIP.');
+        }else if(layerwise){
+          reason=tr('PolyStrata 分层召回暂不支持 GPU Overlay。','PolyStrata layerwise recall does not support GPU Overlay.');
+        }
+      }else if(workerContract?.worker?.vision_overlay===false){
+        reason=tr('所选 NInfer 后端不支持 GPU Overlay。','The selected NInfer worker does not support GPU Overlay.');
+      }
       overlay.disabled=!!reason;
       placement.setCustomValidity(vision&&placement.value==='overlay'?reason:'');
     }
@@ -1558,6 +1597,7 @@
       const assets = perBackend[preset.parameters.Backend]?.parameters || {};
       const next = {...defaults, ...structuredClone(preset.parameters)};
       for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DiskPath']) {
+        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality')) continue;
         if (assets[key]) next[key] = assets[key];
       }
       if (assets.Lora && Object.hasOwn(assets,'LoraScale')) next.LoraScale = assets.LoraScale;
@@ -1861,7 +1901,7 @@
     const layout=make('div',{class:'l-layout'}),main=make('div',{class:'l-main'}),side=make('aside',{class:'l-side'});layout.append(main,side);root.append(layout);
     const form=make('form',{'aria-label':tr('启动配置','Launch configuration')});form.style.display='contents';main.append(form);form.addEventListener('submit',e=>e.preventDefault());
     const core=make('section',{class:'s-card l-essential'});core.append(make('h2',{class:'s-title'},tr('模型与资源','Model & resources')));const fields=make('div',{class:'l-fields l-core'});core.append(fields);form.append(core);
-    const backend=field(fields,p,'Backend','推理引擎','Backend','text',Object.entries(names).filter(([v])=>info.backends.length!==1||info.backends.includes(v)).map(([v,t])=>[v,t]),['按 KVMem 当前支持范围区分：Dense 为稠密模型，MoE 为混合专家模型。PolyStrata 支持 Qwen3.5 MoE（包括 Tiel）、Gemma 4 26B-A4B 和 Inkling 2 Mini。','Labels describe current KVMem support: Dense for dense models, MoE for mixture-of-experts models. PolyStrata supports Qwen3.5 MoE (including Tiel), Gemma 4 26B-A4B and Inkling 2 Mini.']);Array.from(backend.options).forEach(o=>{o.disabled=!info.backends.includes(o.value);if(o.disabled)o.textContent+=' · '+tr('未安装','not installed');});
+    const backend=field(fields,p,'Backend','推理引擎','Backend','text',Object.entries(names).filter(([v])=>info.backends.length!==1||info.backends.includes(v)).map(([v,t])=>[v,t]),['按 KVMem 当前支持范围区分：Dense 为稠密模型，MoE 为混合专家模型。PolyStrata 支持 Qwen4-35B-A3B、Qwen3.5 MoE（包括 Tiel）、Gemma 4 26B-A4B 和 Inkling 2 Mini。','Labels describe current KVMem support: Dense for dense models, MoE for mixture-of-experts models. PolyStrata supports Qwen4-35B-A3B, Qwen3.5 MoE (including Tiel), Gemma 4 26B-A4B and Inkling 2 Mini.']);Array.from(backend.options).forEach(o=>{o.disabled=!info.backends.includes(o.value);if(o.disabled)o.textContent+=' · '+tr('未安装','not installed');});
     modelPicker(fields,p);
     fields.append(make('section',{class:'l-model-health l-wide','data-model-health':'','aria-label':tr('模型体检','Model inspection')}));
     const gpu=field(fields,p,'Gpu','推理显卡','Inference GPUs','text',info.gpus.map(g=>[g.uuid,g.name+' · '+g.uuid.slice(-8)]),['选择要使用的显卡。勾选至少两张兼容显卡后，在“多卡设置”页签调整执行顺序与分配；切换引擎保留当前选择。','Choose the GPUs to use. Select at least two compatible GPUs, then adjust their order and allocation in Multi-GPU. Switching engines retains your selection.']);
@@ -2081,7 +2121,7 @@
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
       ['none',tr('关闭','Off')],['mtp','MTP'],['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
-    ],poly?['Inkling 2 Mini 可用配套 dSpark GGUF 并发生成，需要支持该功能的 worker。','Inkling 2 Mini can use a matching dSpark GGUF for concurrent requests on a compatible worker.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
+    ],poly?['Qwen4 / Qwen3.5 MoE 使用内置 MTP；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成，需要支持该功能的 worker。','Qwen4 / Qwen3.5 MoE use embedded MTP. Inkling 2 Mini can use a matching dSpark GGUF for concurrent requests on a compatible worker.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
     for(const option of specMode.options)option.disabled=!specModes[option.value];
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
@@ -2091,7 +2131,7 @@
       ['fixed',tr('固定','Fixed')],['adaptive',tr('自动调整','Adaptive')]
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
     const draftModel=field(panels[1],p,'DraftModel','草稿模型 GGUF','Draft model GGUF','text',null,
-      ['Inkling 2 Mini dSpark、Gemma 4 MTP 和 llama.cpp DFlash2 需要配套草稿 GGUF。Qwen MTP 和 NInfer 使用内置草稿。','Inkling 2 Mini dSpark, Gemma 4 MTP and llama.cpp DFlash2 require matching draft GGUFs. Qwen MTP and NInfer use embedded drafts.'],n||rad);
+      ['Inkling 2 Mini dSpark、Gemma 4 MTP 和 llama.cpp DFlash2 需要配套草稿 GGUF。Qwen4 / Qwen3.5 MoE MTP 和 NInfer 使用内置草稿。','Inkling 2 Mini dSpark, Gemma 4 MTP and llama.cpp DFlash2 require matching draft GGUFs. Qwen4 / Qwen3.5 MoE MTP and NInfer use embedded drafts.'],n||rad);
     if(!n&&!rad&&hasPickerButton()){
       const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-draft':''},tr('选择文件','Choose file'));row.append(choose);
       choose.onclick=async()=>{
@@ -2133,10 +2173,13 @@
     }
     field(panels[4],p,'Vision','启用图像输入','Enable vision','checkbox',null,['需要模型及配套资源支持','Requires compatible model and resources']);
     field(panels[4],p,'VisionTokens','图像 token 上限（可选）','Image token limit (optional)','number',null,['开启图像输入时生效。','Applies when vision input is enabled.']);
-    const placements=[['resident',n?tr('GPU 常驻','GPU resident'):'GPU'],['cpu','CPU']];
+    const placements=[['resident',(n||poly)?tr('GPU 常驻','GPU resident'):'GPU'],['cpu','CPU']];
     if(n)placements.splice(1,0,['overlay','GPU Overlay']);
+    else if(poly)placements.splice(1,0,['overlay',tr('GPU Overlay · 按需加载与自动卸载','GPU Overlay · On-demand load & idle unload')]);
     field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',placements,
       n?['GPU Overlay 在处理图片时临时借用模型显存，需要支持该模式的 NInfer 和单张 GPU。','GPU Overlay temporarily borrows model VRAM for image encoding. Requires a compatible NInfer worker and one GPU.']:
+      poly?['GPU 常驻：启动即占用显存；GPU Overlay：来图时收缩专家缓存按需加载视觉头，空闲自动卸载并归还显存（仅支持单张 NVIDIA 显卡，显存不足时自动回退 CPU）；CPU：纯 CPU 按需编码。',
+            'GPU resident keeps the encoder in VRAM; GPU Overlay shrinks expert cache on image arrival, loads the GPU vision encoder on demand, and unloads it when idle to return expert VRAM (single NVIDIA GPU only, with automatic CPU fallback when VRAM is tight); CPU runs on-demand CPU encoding.']:
       ['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
@@ -2278,7 +2321,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
-        selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
+        polyAdaptedModel='';selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}
     };

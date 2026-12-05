@@ -199,7 +199,7 @@ H 必须容纳所有并发 lane 的基本工作区，H+D 还需为换页预留�
 
 ## PolyStrata qwen35moe 接入（2026-10-22 源码）
 
-当前源码固定 PolyStrata `v0.2.20-poly.8` / `6864a41cbb95`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
+当前源码固定 PolyStrata `v0.2.20-poly.10` / `df2c3ff3002c`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、`Qwen4-35B-A3B`（`qwen4exp`，F16/Q8_0 KV，QSA indexer + PLE 状态归档与内嵌 MTP）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
 
 统一启动器和直接 Python 入口均可省略 Tokenizer：第一次启动从所选 GGUF 本地导出完整 tokenizer 与 chat template，缓存在用户本地 KVMem 目录中，不下载模型或修改模型目录。缓存按模型绝对路径、大小、修改时间、头部摘要及导出器版本隔离，并校验导出文件；显式 Tokenizer 仍要求完整的同模型导出。DryRun 只展示计划，不创建缓存。控制台的 Python、frontend、图像 worker、ROCm 运行库目录等可选路径留空时自动解析运行包内默认位置。
 
