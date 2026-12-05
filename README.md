@@ -4,7 +4,7 @@
 
 # KVMem
 
-**Virtualizing Million-Token Long Context & Deep Reasoning on Consumer GPUs (8–16 GB VRAM).**
+**Virtualizing Million-Token Long Context & Deep Reasoning on Consumer GPUs (6–16 GB VRAM).**
 
 [![Release](https://img.shields.io/github/v/release/kvmem/kvmem?label=Release&color=2563eb)](https://github.com/kvmem/kvmem/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache--2.0-16a34a)](LICENSE)
@@ -12,7 +12,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-475569)
 ![GPU](https://img.shields.io/badge/GPU-NVIDIA%20CUDA%20%7C%20AMD%20ROCm%2FHIP-0f766e)
 
-[Latest Release (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [Quick Start](#quick-start) · [Choose a Backend](#backends) · [Benchmarks](#performance) · [Docs](#documentation) · [Paper](#paper)
+[Latest Release (v0.20.poly1)](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [Quick Start](#quick-start) · [Choose a Backend](#backends) · [Benchmarks](#performance) · [Docs](#documentation) · [Paper](#paper)
 
 </div>
 
@@ -39,6 +39,7 @@ KVMem keeps full native KV history in system RAM (and optional SSD) while boundi
 
 <!-- Maintenance: Keep both News sections in sync. Use Beijing time for release dates and link to the release pages. Keep package URLs, sizes, and checksums on Releases. -->
 
+- **2026-12-05 · PolyStrata · Qwen4-35B-A3B Windows:** Rebased onto `v0.2.20-poly.10` with native **Qwen4-35B-A3B** (`qwen4exp`) KVMem (QSA indexer, GDN+PLE checkpoints, embedded MTP, SSD tier), unified 6 GB+ default template (`Prefill=256`), and 256K **3/3** recall across 6 GB / 8 GB / 16 GB GPUs (`2.24×` prefill / `1.89×` decode vs. native on 8 GB). [v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [Qwen4 256K Report](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
 - **2026-12-04 · PolyStrata · NVIDIA & AMD Windows:** Unified CUDA & Radeon HIP packages with **Inkling 2 Mini** (optional dSpark), **Gemma 4 26B-A4B**, `Q8_0` KV, WDDM budget guardrails, live prefill ETA, and vision input. [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
 - **2026-11-14 · Radiance · AMD RX 9060 / 9070 XT Windows:** 256K 16 GB preset with DFlash2, multimodal vision, and live GPU telemetry (`gfx1200` / `gfx1201`). [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
 - **2026-10-31 · NInfer & PolyStrata · NVIDIA Windows:** Shared console UI, auto VRAM sizing, multi-GPU NInfer DFlash2 splitting, and experimental V100 support. [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1)
@@ -52,17 +53,17 @@ KVMem keeps full native KV history in system RAM (and optional SSD) while boundi
 
 ## Choose Your Backend & Download
 
-**[Latest Release (v0.19.poly2)](https://github.com/kvmem/kvmem/releases/latest)** · **[All Releases](https://github.com/kvmem/kvmem/releases)**
+**[Latest Release (v0.20.poly1)](https://github.com/kvmem/kvmem/releases/latest)** · **[All Releases](https://github.com/kvmem/kvmem/releases)**
 
 | Backend | Supported Models | Format | GPUs | Release |
 | --- | --- | --- | --- | --- |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen4-35B-A3B** (`qwen4exp`), **Inkling 2 Mini**, **Qwen3.6-35B-A3B** (`qwen35moe`), **Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50, V100 (CUDA); AMD RX 7000 / 9000, Strix Halo (HIP) | [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) · [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen4-35B-A3B** (`qwen4exp`), **Inkling 2 Mini**, **Qwen3.6-35B-A3B** (`qwen35moe`), **Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50, V100 (CUDA); AMD RX 7000 / 9000, Strix Halo (HIP) | [v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
 | **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5–3.8 Dense** (0.8B–27B), **Bonsai 2 27B** | `.ninfer` | NVIDIA RTX 20–50, TITAN RTX, V100 (CUDA) | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) · [Docker](docs/docker-image.md) |
 | **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / 3.8 Dense** (`IQ3R-S`, `MXFP4`) | `.rad` | AMD RX 9060 XT (`gfx1200`), RX 9070 / XT / R9700 (`gfx1201`) | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) · Source (Linux) |
 | **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5–3.8 Dense**, **Bonsai 2 27B**, full-attention GGUF | `.gguf` | NVIDIA RTX 20–50 (CUDA); AMD RX 6800–9070 XT (HIP/ROCm) | Source / older releases |
 
 > [!NOTE]
-> **Scope & Checksums:** Actual max context depends on available VRAM and host RAM; verify SHA-256 hashes, driver minimums (e.g., driver `>= 580` for CUDA 13 RTX 50 `v0.19.poly2`, CUDA 12 / `sm_70` for V100), and test scope on each release page (**Pre-release** = preview; **model weights supplied separately**). Guides: [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md).
+> **Scope & Checksums:** Actual max context depends on available VRAM and host RAM; verify SHA-256 hashes, driver minimums (e.g., driver `>= 580` for CUDA 13 RTX 50 `v0.20.poly1`, CUDA 12 / `sm_70` for V100), and test scope on each release page (**Pre-release** = preview; **model weights supplied separately**). Guides: [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md).
 
 ---
 
@@ -133,7 +134,7 @@ Model formats: `.gguf` (**PolyStrata / llama.cpp**), `.ninfer` (**NInfer**), `.r
 | --- | --- | ---: | ---: | --- |
 | **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7 (`FP8` KV · Task 2) | **764.9 / 103.9** tok/s (final **109.2**) | **14.31 GiB** | [Task 2 JSON](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [Comparison](docs/radiance/PERFORMANCE-COMPARISON.md) |
 | **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2-5 `Q4_K_M` (`INT8` KV · Task 2)<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S` + Adaptive MTP (`INT8` KV · 256K A/B) | — / **62.1** tok/s (final **67.5–84.3**)<br>**568.8 / 52.2** tok/s (**3/3** recall, `78.6` recall dec.) | **14.83 GiB**<br>**13.50 GiB** | [DFlash2 report](docs/dflash2-kvmem-integration.md)<br>[256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
-| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`, solo (`FP8` KV · 256K A/B)<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`, solo (`Q8_0` KV) | **677.2 / 48.9** tok/s (**3/3** recall)<br>**205.8 / 43.7** tok/s (**3/3** recall) | **14.72 GiB**<br>< 12 GB | [256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2 (`Q8_0` KV · `v0.20.poly1`)<br>RTX 5050 Laptop 8 GB (35 W) · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2 (`Q8_0` KV · `v0.20.poly1`)<br>RTX 5050 6 GB sim (`Prefill=256`) · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2 (`Q8_0` KV)<br>RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`, solo (`FP8` KV · 256K A/B)<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`, solo (`Q8_0` KV) | **670.2 / 60.9** tok/s (**3/3** recall)<br>**375.5 / 39.1** tok/s (**3/3** recall)<br>**323.6 / 33.5** tok/s (**3/3** recall)<br>**677.2 / 48.9** tok/s (**3/3** recall)<br>**205.8 / 43.7** tok/s (**3/3** recall) | **14.70 GiB**<br>**6.66 GiB**<br>**5.13 GiB**<br>**14.72 GiB**<br>< 12 GB | [Qwen4 256K report](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)<br>[Qwen4 256K JSON](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)<br>[v0.20.poly1 notes](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1)<br>[256K A/B report](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 notes](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
 | **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3 (`Q5_0` KV · Task 2) | **253.4 / 33.3** tok/s (final **38.2**) | **15.23 GiB** | [Performance report](docs/recommended-config-performance.md) |
 
 </details>

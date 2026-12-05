@@ -29,10 +29,17 @@ launching, ADLX telemetry and ROCm packaging are available for compatible
 RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
 targets and local validation.
 
-Windows CUDA qualification on `v0.2.20-poly.8` covered Qwen35MoE, Gemma 4 26B-A4B
-and Inkling 2 Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M
-(HIP `gfx1101`, 12 GB). External Gemma 4 assistant MTP remains disabled by the
-KVMem startup check and health inspection on this revision.
+Windows CUDA qualification on `v0.2.20-poly.10` (`v0.20.poly1`) verified
+Qwen4-35B-A3B (`qwen4exp`) 256K multi-turn ladders and 3-needle recall across
+6 GB (simulated on RTX 5050), 8 GB (RTX 5050 Laptop), and 16 GB (RTX 3080 Ti
+Laptop), alongside incompatible-flag guards, `F16` `Concurrency=2` isolation,
+NVMe SSD tiering, and Qwen3.6 regression; see the
+[poly.10 Qwen4 256K report](benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
+([JSON](benchmarks/polystrata-poly10-qwen4-256k-20261205.json)). Earlier
+`v0.2.20-poly.8` qualification covered Qwen35MoE, Gemma 4 26B-A4B and Inkling 2
+Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M (HIP `gfx1101`,
+12 GB). External Gemma 4 assistant MTP remains disabled by the KVMem startup
+check and health inspection on this revision.
 
 For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in the
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE
