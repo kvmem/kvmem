@@ -151,7 +151,7 @@ if ($Backend -eq 'ninfer' -and $CheckpointExtraRecomputeTokens -gt 0 -and
 if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('BlockTokens')) {
     throw '-BlockTokens configures PolyStrata in this launcher'
 }
-if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Prefill')) { $Prefill=512 }
+if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Prefill')) { $Prefill=256 }
 if ($Prefill -eq 0 -and $Backend -ne 'ninfer') { throw "Prefill must be positive for $Backend" }
 $resolvedBlock = if ($Backend -eq 'llamacpp') { 32 } else { $BlockTokens }
 # A native logical-batch override must not change the independently emitted ubatch.
