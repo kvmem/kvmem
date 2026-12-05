@@ -98,6 +98,10 @@ def main():
     parser.add_argument("--thinking-budget", type=int)
     parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--sample-thinking", action=argparse.BooleanOptionalAction, default=True,
+                        help="sample attention feedback inside <think> for decode pressure eviction")
+    parser.add_argument("--reasoning-close-retry", action=argparse.BooleanOptionalAction, default=True,
+                        help="close thinking once and continue when a reply stops inside <think> with no answer")
     parser.add_argument("--vram-reserve-mib", type=int, default=256)
     def keep_tokens_arg(raw):
         text = str(raw).strip().lower()
@@ -308,11 +312,13 @@ def main():
         worker_args += ["--kvmem-disk-path",str(args.disk_path.resolve()),"--kvmem-disk-mib",str(args.disk_mib)]
     if args.recall_strategy == 'layerwise':
         pass
-    elif args.lrfu or (args.query_scorer=="meanq-cosine" and not args.no_lrfu):
-        worker_args += ["--kvmem-lrfu", "--kvmem-lrfu-lambda", str(args.lrfu_lambda),
-                        "--kvmem-lrfu-top-frac", str(args.lrfu_top_frac)]
     else:
-        worker_args += ["--no-kvmem-lrfu"]
+        if args.lrfu or (args.query_scorer=="meanq-cosine" and not args.no_lrfu):
+            worker_args += ["--kvmem-lrfu", "--kvmem-lrfu-lambda", str(args.lrfu_lambda),
+                            "--kvmem-lrfu-top-frac", str(args.lrfu_top_frac)]
+        else:
+            worker_args += ["--no-kvmem-lrfu"]
+        worker_args += ["--kvmem-sample-thinking"] if args.sample_thinking else ["--no-kvmem-sample-thinking"]
     if args.history_reuse:
         worker_args += ["--kvmem-history-reuse"]
     if args.retained_sessions != 1:
@@ -415,6 +421,7 @@ def main():
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
     config["preserve_thinking"] = args.preserve_thinking
+    config["reasoning_close_retry"] = args.reasoning_close_retry
     config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
     config["kvmem_mtp_drafts_max"] = args.mtp_drafts
     config["client_reasoning_history"] = True

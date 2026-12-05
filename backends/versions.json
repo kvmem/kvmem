@@ -264,7 +264,7 @@
     "base_commit": "df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching).",
-    "patched_tree": "f554d16cc626436f1e87af00aa8cf18b85c74ca8",
+    "patched_tree": "7fe37705386c235b58ec28c61cab502f81cea285",
     "patches": [
       {
         "id": "kvmem",
@@ -293,6 +293,16 @@
         ],
         "after_tree": "f554d16cc626436f1e87af00aa8cf18b85c74ca8",
         "source": "Native KVMem support for Qwen4-35B-A3B (qwen4exp): F16/Q8_0 KV, QSA indexer idx_pool/idx_raw_ring compaction and restore, GDN+PLE state checkpointing, embedded MTP (blk.40), multi-session attn_rows, launch capabilities, and mutual-exclusion guards with --basinkv / --dflash2."
+      },
+      {
+        "id": "polystrata-kvmem-thinking-pressure",
+        "path": "backends/patches/polystrata-kvmem-thinking-pressure.patch",
+        "sha256": "a0dd93f87d39e6366badd503268ff3b17265243d8818b83c4501ec26a3d6c4d9",
+        "requires": [
+          "polystrata-qwen4-kvmem"
+        ],
+        "after_tree": "7fe37705386c235b58ec28c61cab502f81cea285",
+        "source": "Index <...> special tokens across full GGUF vocabularies in gguf_reader.hpp, enable KVMem attention sampling inside <think> (--[no-]kvmem-sample-thinking, default on), protect active user query and trailing gen/tail blocks during decode pressure eviction, align ChatML default EOS with <|endoftext|> for zero-re-prefill #1053 reasoning_close_retry, and detect --kvmem-mtp/INFO mtp=1 in Service.has_mtp without forcing greedy sampling on PolyStrata KVMem."
       }
     ]
   }
