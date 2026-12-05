@@ -178,7 +178,7 @@ class Controller:
             self.launcher_query_contract = all(name in source for name in ('QueryScorer', 'GraphAlpha', 'QueryMaxTokens', 'QueryReplayMaxTokens'))
         else:
             manifest = launcher_capabilities(self.backend_root)
-            self.backends = [name for name in manifest['backends'] if name in ('ninfer', 'llamacpp', 'radiance')]
+            self.backends = [name for name in manifest['backends'] if name in ('ninfer', 'llamacpp', 'radiance', 'polystrata')]
             self.launcher_query_contract = True
         build_info=self.backend_root/'BUILD-INFO.json'
         if build_info.is_file():
@@ -482,12 +482,13 @@ class Controller:
                 params['ApiKey'] = api_key
             result = build_plan({'schema_version': 1, 'parameters': params}, self.backend_root,
                                 reveal_secrets=reveal_secrets)
-            result['worker'] = self.worker_capabilities(result['argv'][0], params['Backend'], result['environment'])
+            result['worker'] = self.worker_capabilities(result.get('native_worker') or result['argv'][0], params['Backend'], result['environment'])
             if params['Backend']=='radiance' and params.get('Vision') and not result['worker'].get('multimodal'):
                 raise ValueError('该 Radiance worker 未编入图片解码支持，请使用带 FFmpeg 的视觉构建。 This Radiance worker has no image decoder; use a vision build with FFmpeg.')
             require_launch_features(result['worker'], result['effective_parameters'])
             apply_worker_keep_compat(result, result['worker'])
-            result['resolved_scoring'] = self.scoring_from_argv(result['argv'])
+            if not result.get('resolved_scoring'):
+                result['resolved_scoring'] = self.scoring_from_argv(result.get('native_argv') or result['argv'])
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
@@ -1109,7 +1110,7 @@ class Controller:
                 state = manager.status(profile, scope)
                 _, _, plan, config = self.revision_config(profile, state['revision'])
                 if action != 'select':
-                    native = self.worker_capabilities(plan['argv'][0], plan['backend'], plan['environment'])
+                    native = self.worker_capabilities(plan.get('native_worker') or plan['argv'][0], plan['backend'], plan['environment'])
                     require_launch_features(native, plan.get('effective_parameters', config['parameters']))
                     if native.get('executable_sha256') != plan.get('worker', {}).get('executable_sha256'):
                         raise ValueError('Worker changed; generate and register a new version')
@@ -1462,7 +1463,7 @@ class Controller:
             raise ValueError('Expected profile_id and revision')
         from launcher.process_linux import OwnedProcess
         directory, _, plan, clean = self.revision_config(data['profile_id'], data['revision'])
-        native = self.worker_capabilities(plan['argv'][0], plan['backend'], plan['environment'])
+        native = self.worker_capabilities(plan.get('native_worker') or plan['argv'][0], plan['backend'], plan['environment'])
         require_launch_features(native, plan.get('effective_parameters', clean['parameters']))
         if native.get('executable_sha256') != plan.get('worker', {}).get('executable_sha256'):
             raise ValueError('Worker changed after script generation; check the configuration and generate a new version')
@@ -1887,11 +1888,13 @@ class Handler(BaseHTTPRequestHandler):
                                 raise ValueError('Service changed while reading runtime data')
                             snap = json.loads(body)
                             hw = snap.get('hardware')
-                            if isinstance(hw, dict) and not hw.get('gpus'):
+                            if not isinstance(hw, dict): hw = {}
+                            if not hw.get('gpus'):
                                 console_hw = self.server.hardware.snapshot()
                                 for key in ('gpus', 'gpu_status', 'gpu_sampled_at_ms'):
                                     if key in console_hw:
                                         hw[key] = copy.deepcopy(console_hw[key])
+                                snap['hardware'] = hw
                             body = snap
                         self.reply(response.status, body)
                 except urllib.error.HTTPError as error:
