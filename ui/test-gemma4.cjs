@@ -59,6 +59,9 @@ module.exports=async({browser,base,info})=>{
   await f('DraftModel').fill('C:/fixture/dspark.gguf');
   await page.locator('[data-preset=polystrata-default]').click();
   assert.equal(await f('DraftModel').inputValue(),'','default preset drops stale DraftModel so embedded MTP can auto-enable');
+  await page.locator('#launch-tab-1').click();
+  await f('SpeculativeMode').selectOption('mtp');
+  assert.equal(await f('DraftModel').isEnabled(),true);
   await f('DraftModel').fill('C:/fixture/dspark.gguf');
   await page.locator('[data-preset=polystrata-quality]').click();
   assert.equal(await f('DraftModel').inputValue(),'','quality preset also drops stale DraftModel');

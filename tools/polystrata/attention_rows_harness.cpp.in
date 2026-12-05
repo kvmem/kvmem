@@ -121,6 +121,9 @@ struct Qwen35 : Engine {
         struct { int block_tokens=32, budget=0; } memory;
     } opt_;
     size_t kv_rs_ = 0;
+    struct BasinKv { int64_t resident_tokens() const { return 0; } };
+    BasinKv* basinkv_ = nullptr;
+    bool basinkv_on() const { return false; }
     int kv_ring() const { return 0; }
     template<class... A> void store_ring(A...) { throw std::logic_error("unexpected streaming cache"); }
     template<class... A> void attn_stream(A...) { throw std::logic_error("unexpected streaming cache"); }
