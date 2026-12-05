@@ -288,7 +288,7 @@
   }
   function preferredKvType(backend,arch,types,previous){
     if(types.includes(previous))return previous;
-    if(backend==='polystrata'&&(arch==='qwen35moe'||arch==='inkling2_loop'||arch==='inkling2')&&types.includes('q8_0'))return 'q8_0';
+    if(backend==='polystrata'&&(arch==='qwen35moe'||arch==='qwen4exp'||arch==='inkling2_loop'||arch==='inkling2')&&types.includes('q8_0'))return 'q8_0';
     return types[0];
   }
   function syncKvTypes(backend,modelKey){
@@ -355,7 +355,7 @@
     const draftModel=root.querySelector('[data-param=DraftModel]');
     const arch=result.model.architecture,hasDraftModel=Boolean(draftModel?.value?.trim());
     let changed=false;
-    if(arch==='qwen35moe'){
+    if(arch==='qwen35moe'||arch==='qwen4exp'){
       if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
         spec.value='mtp';
         if(draftTokens)draftTokens.value='2';

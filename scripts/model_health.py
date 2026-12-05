@@ -25,7 +25,8 @@ FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResi
 ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
 _EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
-_EFFORT_COND_RE = re.compile(r'\breasoning_effort\s*(?:==|in)\s*([^\n%}]+)')
+_EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
+_EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\']\s*\)')
 
 
 def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
@@ -56,10 +57,14 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
                         found.add(tok)
             ordered = [name for name in ACTIVE_EFFORTS if name in found]
             if len(ordered) >= 2:
+                default_m = _EFFORT_DEFAULT_RE.search(template_text)
+                default_val = default_m.group(1) if default_m and default_m.group(1) in ordered else (
+                    'medium' if 'medium' in ordered else ('high' if 'high' in ordered else ordered[0])
+                )
                 return {
                     'efforts': ordered,
                     'source': 'template',
-                    'default': 'medium' if 'medium' in ordered else ordered[0],
+                    'default': default_val,
                     'coeffs': {},
                 }
     if backend == 'polystrata':
@@ -70,6 +75,8 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
                 'default': 'medium',
                 'coeffs': {'minimal': 0.1, 'low': 0.2, 'medium': 0.4, 'high': 0.9, 'xhigh': 0.99, 'max': 0.99},
             }
+        if arch == 'qwen4exp':
+            return {'efforts': ['low', 'high', 'xhigh'], 'source': 'architecture', 'default': 'high', 'coeffs': {}}
         if arch == 'gemma4':
             return {'efforts': [], 'source': 'template', 'default': '', 'coeffs': {}}
         return {'efforts': ['low', 'medium', 'xhigh'], 'source': 'backend', 'default': 'medium', 'coeffs': {}}
@@ -282,6 +289,7 @@ def unchecked(reason):
 class Inspection:
     POLY_PROJECTORS = {
         'qwen35moe': ('qwen3vl_merger', 'qwen2.5vl_merger'),
+        'qwen4exp': ('qwen3vl_merger', 'qwen2.5vl_merger'),
         'gemma4': ('gemma4v',),
         'inkling2_loop': ('inkling2v',),
         'inkling2': ('inkling2v',),
@@ -451,6 +459,7 @@ class Inspection:
             blocks.update({0:(1,4), 1:(1,2), 3:(32,20), 7:(32,24), 9:(32,40), 15:(256,292),
                            24:(1,1), 25:(1,2), 26:(1,4), 27:(1,8), 28:(1,8), 30:(1,2),
                            34:(256,54), 35:(256,66), 39:(32,17), 40:(64,36), 41:(128,18),
+                           42:(64,18), 43:(1,1),
                            44:(16,2), 45:(16,4), 46:(16,6), 47:(16,8), 48:(16,10), 49:(16,12),
                            142:(128,34), 143:(128,28), 144:(128,34), 145:(128,26),
                            146:(128,30), 147:(128,42), 148:(128,50), 149:(128,58)})
@@ -505,7 +514,7 @@ class Inspection:
                 pm = part['metadata']
                 if (pm.get('split.no') != index or pm.get('split.count') != count
                         or pm.get('split.tensors.count') != meta.get('split.tensors.count')
-                        or pm.get('general.architecture') != meta.get('general.architecture')):
+                        or ('general.architecture' in pm and pm.get('general.architecture') != meta.get('general.architecture'))):
                     raise Invalid('Inconsistent GGUF shard metadata')
                 if names & part['names']:
                     raise Invalid('Duplicate tensors across GGUF shards')
@@ -548,7 +557,7 @@ class Inspection:
             self.report['model']['default_reasoning_effort'] = effort_info['default']
             if effort_info.get('coeffs'):
                 self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
-        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
+        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and arch in poly_kv:
@@ -557,6 +566,11 @@ class Inspection:
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
+            if arch == 'qwen4exp' and self.p.get('DraftModel'):
+                self.check('qwen4_draft_model_unsupported', 'error',
+                           'PolyStrata KVMem 下的 Qwen4 使用内嵌 MTP，不支持外部草稿模型',
+                           'Qwen4 under PolyStrata KVMem uses embedded MTP only and does not support an external DraftModel',
+                           'DraftModel', 'config', 'disable_speculative')
             if arch=='gemma4':
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')

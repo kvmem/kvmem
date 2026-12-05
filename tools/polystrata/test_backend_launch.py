@@ -174,6 +174,41 @@ class BackendLaunch(unittest.TestCase):
         self.assertNotIn('cpu_exe', cfg_hip_only['vision'])
         self.assertTrue(cfg_hip_only['vision']['gpu'])
 
+    def test_qwen4_preserves_xhigh_sets_arch_and_enforces_guards(self):
+        import struct
+        model = Path(self.directory.name) / 'model.gguf'
+        key = b'general.architecture'
+        val = b'qwen4exp'
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+               + struct.pack('<Q', len(key)) + key
+               + struct.pack('<IQ', 8, len(val)) + val)
+        model.write_bytes(raw)
+        for requested, expected in (('xhigh', 'xhigh'), ('max', 'xhigh'), ('minimal', 'low')):
+            cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--reasoning-effort', requested])
+            self.assertEqual(cfg['arch'], 'qwen4exp')
+            self.assertEqual(cfg['reasoning_effort'], expected)
+        cfg_on = self.invoke(['--backend', 'hip', '--gpu', '0', '--thinking-mode', 'on'])
+        self.assertEqual(cfg_on['arch'], 'qwen4exp')
+        self.assertEqual(cfg_on['reasoning_effort'], 'high')
+        draft = Path(self.directory.name) / 'draft.gguf'
+        draft.write_bytes(b'GGUF')
+        with self.assertRaises(SystemExit):
+            self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(draft)])
+        for forbidden in ('--dflash2', '--basinkv', '--kv-sparse', '--kv-resident'):
+            with self.assertRaises(SystemExit):
+                self.invoke(['--backend', 'hip', '--gpu', '0', '--', forbidden])
+        uuid = 'GPU-12345678'
+        devices = '0, ' + uuid + '\n'
+        for supported in (False, True):
+            caps = {'model_architectures': ['qwen35moe', 'gemma4', 'qwen4exp'] if supported else ['qwen35moe', 'gemma4']}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                if not supported:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(['--gpu', uuid, '--kv-type', 'q8_0'], dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(['--gpu', uuid, '--kv-type', 'q8_0'], dry=False, devices=devices)
+                self.assertEqual(cfg['arch'], 'qwen4exp')
+
 
 if __name__ == "__main__":
     unittest.main()

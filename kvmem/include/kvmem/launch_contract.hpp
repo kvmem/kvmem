@@ -6,7 +6,7 @@ namespace kvmem {
 inline std::string launch_capabilities(const char* backend, bool inkling2 = false, bool inkling2_fp8 = false,
                                        bool inkling2_dspark = false, bool inkling2_multi_session = false,
                                        bool inkling2_dspark_batch = false, bool inkling2_q8 = false,
-                                       bool inkling2_vision = false) {
+                                       bool inkling2_vision = false, bool qwen4 = false) {
     const auto query_limits = std::string(backend) == "ninfer"
         ? "\"legacy_query_replay_revision\":1,\"query_limits\":{\"query_max_tokens\":0,\"query_replay_max_tokens\":0}}"
         : "\"query_limits\":{\"query_max_tokens\":512,\"query_replay_max_tokens\":2048}}";
@@ -16,6 +16,7 @@ inline std::string launch_capabilities(const char* backend, bool inkling2 = fals
     if (std::string(backend) == "polystrata") {
         models = "\"model_architectures\":[\"qwen35moe\",\"gemma4\"";
         if (inkling2) models += ",\"inkling2_loop\"";
+        if (qwen4) models += ",\"qwen4exp\"";
         models += "],\"model_kv_formats\":{\"qwen35moe\":[\"f16\",\"q8_0\"],\"gemma4\":[\"f16\",\"int8\",\"int8k\"]";
         if (inkling2) {
             models += ",\"inkling2_loop\":[\"f16\"";
@@ -23,6 +24,7 @@ inline std::string launch_capabilities(const char* backend, bool inkling2 = fals
             if (inkling2_q8) models += ",\"q8_0\"";
             models += "]";
         }
+        if (qwen4) models += ",\"qwen4exp\":[\"f16\",\"q8_0\"]";
         models += "},";
         if (inkling2 && inkling2_dspark) models += "\"inkling2_dspark\":true,";
         if (inkling2 && inkling2_multi_session) models += "\"inkling2_multi_session\":true,";

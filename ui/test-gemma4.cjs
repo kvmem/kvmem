@@ -11,6 +11,7 @@ module.exports=async({browser,base,info})=>{
   await page.route('**/api/launcher/inspect-model',r=>{
    const p=r.request().postDataJSON().parameters;inspections.push(p);
    const m=String(p.Model||'').toLowerCase();
+   if(m.includes('qwen4'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
    if(m.includes('qwen'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen35moe',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
    if(m.includes('inkling'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'inkling2_loop',kv_types:['f16','fp8','q8_0']},features:{mtp:'external'}}});
    return r.fulfill({json:{schema_version:1,can_start:p.KvType!=='q8_0',status:p.KvType==='q8_0'?'blocked':'ready',model:{architecture:'gemma4',kv_types:['f16','int8','int8k']},features:{mtp:'unsupported'}}});
@@ -32,6 +33,9 @@ module.exports=async({browser,base,info})=>{
   await f('KvType').selectOption('int8k');
   await health('ready');assert.equal(inspections.at(-1).KvType,'int8k');
   await f('Model').fill('C:/fixture/qwen.gguf');
+  await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
+  assert.equal(await f('DraftTokens').inputValue(),'2');
+  await f('Model').fill('C:/fixture/qwen4.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('DraftTokens').inputValue(),'2');
   await f('Model').fill('C:/fixture/inkling.gguf');

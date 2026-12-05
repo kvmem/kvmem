@@ -335,7 +335,7 @@ $resolvedTarget=if($Target){$Target}elseif($Backend -eq 'hip'){'windows-x64-amd-
 $inklingPlatform=if($Backend -eq 'hip'){'windows-hip'}else{'windows-cuda'}
 $inklingKv=if($Backend -eq 'hip'){@('f16','q8_0')}else{@('f16','fp8','q8_0')}
 $visionWorkers=@(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWorker){'strata-vision-hip.exe'})) | Where-Object {$_})
-$manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2');models_included=$false;offline_python_included=[bool]$PythonRuntime;
+$manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2','qwen4exp');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
     capability_scope=@{gpu_count=1;kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=$false;
         inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};

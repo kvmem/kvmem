@@ -126,7 +126,7 @@ if ($Backend -eq 'ninfer') {
 if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
-        text=@{architectures=@('qwen35moe','gemma4','inkling2_loop');kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;max_devices=1}
+        text=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;max_devices=1}
         inkling2=@{platform='windows-cuda-or-hip';kv=@('f16','fp8','q8_0');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$false;batch_fallback='ordinary_decode'}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}

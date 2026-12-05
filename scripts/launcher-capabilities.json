@@ -254,12 +254,14 @@
           "batch_fallback": "ordinary_decode",
           "draft_asset_by_architecture": {
             "qwen35moe": "embedded",
+            "qwen4exp": "embedded",
             "gemma4": "required_gguf"
           }
         },
         "text": {
           "architectures": [
             "qwen35moe",
+            "qwen4exp",
             "gemma4"
           ],
           "max_concurrency": 8,
@@ -272,6 +274,10 @@
           "max_devices": 1,
           "kv_by_architecture": {
             "qwen35moe": [
+              "f16",
+              "q8_0"
+            ],
+            "qwen4exp": [
               "f16",
               "q8_0"
             ],

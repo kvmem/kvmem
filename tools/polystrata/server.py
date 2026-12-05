@@ -250,7 +250,7 @@ def main():
             parser.error("--mcp-config requires an existing configuration file")
         frontend_args = ["--mcp-config", str(path.resolve())]
         del extra[index:index + 2]
-    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
+    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
     if any(re.match(reserved, option) for option in extra):
         parser.error("worker arguments may not override the wrapper's model, memory or M1 capability settings")
     if args.mtp_drafts and "--no-draft" in extra:
@@ -320,15 +320,19 @@ def main():
     if args.cache_min_tokens:
         worker_args += ["--kvmem-cache-min-tokens", str(args.cache_min_tokens)]
     model_arch = None
-    if not args.dry_run and args.kv_type == "q8_0" and args.model.is_file():
+    if args.model.is_file():
         try:
             import model_health
-            model_arch = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, Path('.')).gguf(args.model)['metadata'].get('general.architecture')
+            arch_val = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, args.model.parent).gguf(args.model)['metadata'].get('general.architecture')
+            model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
+    if model_arch == "qwen4exp" and args.draft_model:
+        parser.error('KVMem for qwen4exp uses embedded MTP only and does not support external --draft-model')
     needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
     inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
-    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or args.draft_model)
+    qwen4_probe = model_arch == "qwen4exp"
+    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or qwen4_probe or args.draft_model)
     if not args.dry_run and (strict_probe or needs_auto_keep):
         from launcher.worker import require_launch_features
         try:
@@ -382,19 +386,21 @@ def main():
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
+    if model_arch == "qwen4exp":
+        config["arch"] = "qwen4exp"
     if args.log:
         config["log"]=str(args.log.resolve())
     effort = args.reasoning_effort
     if args.thinking_mode == "off": effort = "none"
-    elif args.thinking_mode == "on" and effort is None: effort = "medium"
+    elif args.thinking_mode == "on" and effort is None: effort = "high" if model_arch == "qwen4exp" else "medium"
     if effort in ("xhigh", "minimal", "max"):
-        arch = ""
-        try:
-            from model_health import Inspection
-            arch = str(Inspection({"Backend": "polystrata"}, args.model.parent).gguf(args.model)["metadata"].get("general.architecture", "")).lower()
-        except Exception:
-            arch = ""
-        if arch not in ("inkling2_loop", "inkling2"):
+        arch = model_arch or ""
+        if arch == "qwen4exp":
+            if effort == "max":
+                effort = "xhigh"
+            elif effort == "minimal":
+                effort = "low"
+        elif arch not in ("inkling2_loop", "inkling2"):
             effort = "high" if effort in ("xhigh", "max") else "low"
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget

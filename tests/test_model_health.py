@@ -965,9 +965,10 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         worker = self.root / 'strata-poly.exe'
         worker.write_bytes(b'fixture')
         caps = {
-            'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop'],
+            'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop', 'qwen4exp'],
             'model_kv_formats': {
                 'qwen35moe': ['f16', 'q8_0'],
+                'qwen4exp': ['f16', 'q8_0'],
                 'gemma4': ['f16', 'int8', 'int8k'],
                 'inkling2_loop': ['f16', 'fp8', 'q8_0'],
             },
@@ -976,7 +977,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             'inkling2_dspark': True,
             'inkling2_dspark_batch': True,
         }
-        for arch, kv in (('qwen35moe', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
+        for arch, kv in (('qwen35moe', 'q8_0'), ('qwen4exp', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
             model = self.root / f'{arch}.gguf'
             gguf(model, meta={'general.architecture': arch})
             report = self.inspect(model, 'polystrata', KvType=kv)
@@ -1039,6 +1040,39 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         override_report = self.inspect(qwen_model, 'polystrata', KvType='q8_0', ChatTemplateFile=str(override))
         self.assertEqual(override_report['model']['reasoning_efforts'], ['low', 'medium'])
         self.assertEqual(override_report['model']['reasoning_effort_source'], 'template')
+
+    def test_qwen4exp_shards_types_efforts_and_draft_guard(self):
+        def s(text):
+            raw = text.encode('utf-8')
+            return struct.pack('<Q', len(raw)) + raw
+        qwen4_tpl = '{{ reasoning_effort | default("high") }} {% if reasoning_effort == "xhigh" %}X{% elif reasoning_effort == "high" %}H{% elif reasoning_effort == "low" %}L{% endif %}'
+        p1 = self.root / 'qwen4-00001-of-00002.gguf'
+        p2 = self.root / 'qwen4-00002-of-00002.gguf'
+        # Shard 1: Q2_0 (kind=42, 64 elems = 18 B), carries general.architecture
+        gguf(p1, meta={'general.architecture': 'qwen4exp', 'split.no': 0, 'split.count': 2,
+                       'split.tensors.count': 2, 'tokenizer.chat_template': qwen4_tpl},
+             tensor='t1', kind=42, columns=64, payload=b'\0' * 18)
+        # Shard 2: U8 (kind=43, 1 elem = 1 B), omits general.architecture intentionally
+        raw2 = (struct.pack('<4sIQQ', b'GGUF', 3, 1, 3)
+                + s('split.no') + struct.pack('<IQ', 10, 1)
+                + s('split.count') + struct.pack('<IQ', 10, 2)
+                + s('split.tensors.count') + struct.pack('<IQ', 10, 2)
+                + s('t2') + struct.pack('<IQIQ', 1, 1, 43, 0))
+        raw2 += b'\0' * (-len(raw2) % 32) + b'\0'
+        p2.write_bytes(raw2)
+        report = self.inspect(p1, 'polystrata', KvType='q8_0')
+        self.assertTrue(report['can_start'], report)
+        self.assertEqual(report['model']['architecture'], 'qwen4exp')
+        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0'])
+        self.assertEqual(report['model']['reasoning_efforts'], ['low', 'high', 'xhigh'])
+        self.assertEqual(report['model']['default_reasoning_effort'], 'high')
+        self.assertNotIn('gguf_types', {c['code'] for c in report['checks']})
+
+        draft = self.root / 'draft.gguf'
+        gguf(draft, meta={'general.architecture': 'dflash'})
+        blocked = self.inspect(p1, 'polystrata', KvType='q8_0', DraftModel=str(draft))
+        self.assertFalse(blocked['can_start'])
+        self.assertIn('qwen4_draft_model_unsupported', {c['code'] for c in blocked['checks'] if c['status'] == 'error'})
 
 
 if __name__ == '__main__':

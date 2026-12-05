@@ -270,5 +270,5 @@ def require_recall_features(capabilities, parameters):
         from model_health import Inspection
         from pathlib import Path
         inspected = Inspection(parameters, Path.cwd()).run()
-        if inspected.get('model', {}).get('architecture') != 'qwen35moe' or not inspected.get('can_start'):
+        if inspected.get('model', {}).get('architecture') not in ('qwen35moe', 'qwen4exp') or not inspected.get('can_start'):
             raise ValueError('PolyStrata OWN MTP requires a trusted Qwen GGUF; Gemma uses shared-target Guess')
