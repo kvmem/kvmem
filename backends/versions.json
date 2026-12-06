@@ -325,44 +325,14 @@
         "source": "KVMem owns the KV budget: upstream KV growth and --vram-pool stay out under KVMem (STRATA_KVMEM_LAZY_KV=1 remains an explicit opt-in whose VRAM is not in the KVMem ledger)."
       },
       {
-        "id": "kvmem-host-guard",
-        "path": "backends/patches/polystrata-poly11-kvmem-host-guard.patch",
-        "sha256": "84dbb67d373b60cf14cfc59397cc9db7d61bd9043fe3ac355c2c7f134bca4194",
+        "id": "kvmem-ledger",
+        "path": "backends/patches/polystrata-poly11-kvmem-ledger.patch",
+        "sha256": "3fd514a74f1fbfac27c0e1072f106675f5f5df2d54bd66da73a17d8accf10368",
         "requires": [
           "kvmem-kv-ownership"
         ],
-        "after_tree": "4ccf53dbca581ed84b3bc05f31ff0eee38f4bb71",
-        "source": "Report KVMem's host tier and SSD spill against the RAM left after the tiered load (KVMEM_HOST), and warn when they exceed it."
-      },
-      {
-        "id": "kvmem-aux-ledger",
-        "path": "backends/patches/polystrata-poly11-kvmem-aux-ledger.patch",
-        "sha256": "5365ea743eec604fd9854f4c63745b7e1078c291c6fef18b28cc426e0b846bd0",
-        "requires": [
-          "kvmem-host-guard"
-        ],
-        "after_tree": "d748d03f0237e690def3c337928ff0c6c565b841",
-        "source": "Account what init_memory() itself takes (KVMem statistics, capture and scoring buffers, outside budget+reserve and the host tier): KVMEM_AUX, and warn when it exceeds the VRAM margin upstream keeps."
-      },
-      {
-        "id": "kvmem-arch-guards",
-        "path": "backends/patches/polystrata-poly11-kvmem-arch-guards.patch",
-        "sha256": "fadf580536f09c4634cc80dd81089f2b02142aa8b2f8eff04e68403da1a4445d",
-        "requires": [
-          "kvmem-aux-ledger"
-        ],
-        "after_tree": "bf50d5082ff107b5545b72e095b19ea4b996fd2e",
-        "source": "KVMem Inkling 2 reaches its HIP path (the non-Windows guard no longer rejects a HIP build), and the base init_memory() default names the real condition instead of qwen35moe."
-      },
-      {
-        "id": "kvmem-ledger",
-        "path": "backends/patches/polystrata-poly11-kvmem-ledger.patch",
-        "sha256": "28c857623979baaea80e3430d21e59bab1b375e133024f7804bee1d6ea9ce357",
-        "requires": [
-          "kvmem-arch-guards"
-        ],
         "after_tree": "980a637848ddf8013a1cda972a33f97c3e02ffdc",
-        "source": "KVMem's KV payload and its own buffers are in the ledger before the expert arena is sized: the batch outputs join the aux accounting, and the arena leaves the payload free when STRATA_KVMEM_LAZY_KV keeps upstream's lazy mapping."
+        "source": "KVMem's memory ledger in one layer: the host tier and the SSD spill are reported against the RAM the load left, init_memory()'s own device/host buffers are accounted (KVMEM_AUX) and warned against upstream's margin, the base init_memory() states its real condition and Inkling 2's guard accepts HIP, and the whole KV payload plus those buffers are reserved before the expert arena is sized (KVMEM_LEDGER)."
       },
       {
         "id": "kvmem-budget-plan",

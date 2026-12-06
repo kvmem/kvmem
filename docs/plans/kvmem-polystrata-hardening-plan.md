@@ -225,6 +225,8 @@ P1.1/P1.3/P1.4/P1.5/P2.1/P2.2/P2.3/P3.2/P3.3/P4.1 全部落在 A 类（本机可
 | 13 `kvmem-admit` | P2.3 | 请求边界输出 `KVMEM_ADMIT device=resident|pressure …`；host 超限异常带 token/字节数 | resident（24/40960）与 pressure（2008/1280）各一档 rc=0；host 超限 rc=1 且报 `needs 91077640 payload bytes, over the 8388608` |
 | 14 `kvmem-isolation` | P3.1 | `KvmemMemory` 构造期断言 BasinKV / `--kv-resident` / Q4_0 / layer split；KVMem 下不再静默清掉 `kv_resident` | 临时移除 5 处选项守卫后：三者分别被断言拦下（rc=1）；还原后 `--check` rc=0、正常路径 ids 不变 |
 
+本表按合并前逐层记录证据；poly.11 链上这四层已并为单层 `kvmem-ledger`（见 §8），`after_tree` 不变。
+
 未做 / 未验证（见 §6 与本节）：`layer_split` 断言（本机单卡，未触发）、`--kvmem-plan-budget` 在未启用 KVMem 时的 rc=2 分支、
 非 KVMem 构建的 `main.cpp`（仅 `-fsyntax-only` 通过）、P3.2 ABI rev（poly.10 无 `kPolyEngineAbiRev`，随 poly.11）、
 P3.4 elastic（CUDA 宿主，HIP 编译期禁用）、长上下文 C≥294912 动态验证、Inkling 长上下文召回。
@@ -253,11 +255,23 @@ P5 冻结契约：`tools/polystrata/kvmem_invariants.py`（串行、日志断言
 
 两处裁决后修正并入所属层：engine.hpp 残留冲突标记（层 1）、Qwen4 plane/page-mass 绑槽 + loop 拒绝（层 3）。
 
+合并（同一文件同一位置）：层 7–10（`kvmem-host-guard` / `kvmem-aux-ledger` / `kvmem-arch-guards` /
+`kvmem-ledger`）改的是同一批行——`aux-ledger` 加的 `kvmem_aux_accounting_ = false; memory_ready_ = true;`
+被 `ledger` 挪到 batch outputs 之后，`KVMEM_AUX` 与 `KVMEM_LEDGER` 两段打印相邻，engine.hpp 上三者落在同一个
+`#ifdef STRATA_KVMEM` 成员块里——合并为单层 `kvmem-ledger`，链由 17 层变 14 层。合并后的 patch 由
+`git diff <层6 after_tree> <层10 after_tree>` 生成并回环校验，`patched_tree` 仍是 `a27c167dd6a1`：
+提交 `c4fb50a8`（17 层）与合并后（14 层）各自从 base 重放，`diff -r` 逐字节相同。
+未合并的两组同位置补丁（层 6 `kv-ownership` 与 `kvmem-isolation` 的 engine.cpp 相距 5 行；
+`kvmem-budget-plan` 与 `kvmem-inkling-hip-capability` 的 main.cpp capabilities 块）在链上不相邻，
+合并需重排后续各层，未做。逐层丢弃试验：17 层中任去一层，要么后续补丁打不上，要么 `patched_tree` 改变，
+故没有可放弃的层。
+
 验收（本机 HIP gfx1100，串行）：
 
-- `scripts/prepare-backends.py --backend polystrata --check` → `polystrata: 7cef9524a6e9 + 17 patches ready`，rc=0；
+- `scripts/prepare-backends.py --backend polystrata --check` → `polystrata: 7cef9524a6e9 + 14 patches ready`，rc=0；
   每层 patch 均做 read-tree + apply + write-tree 回环校验，工作树 == `patched_tree` `a27c167dd6a1`。
-- `build-poly11-hip-linux/strata-poly` 链接通过；`tools/polystrata/kvmem_invariants.py` 13/13（rc=0）。
+- `build-poly11-hip-linux/strata-poly`（22:38 构建，含层 16）链接通过；`tools/polystrata/kvmem_invariants.py`
+  13/13（rc=0，`gate-poly11-16.log`，22:39，跑的就是这份构建）。
 - P1-4：`poly_regression_test` 在 **tests=OFF**（CI 的配置）下也能构建并链接；本机执行 22 项中 20 项通过，
   失败的 2 项是上游 poly.11 自身在 HIP 上丢弃 `--batch`（`inkling2.cpp:139`
   `#if defined(STRATA_USE_HIP) one_sequence(false, "on AMD")`），与本链无关。CI 两个 runner 无 GPU，
@@ -267,8 +281,11 @@ P5 冻结契约：`tools/polystrata/kvmem_invariants.py`（串行、日志断言
   Inkling 2 + KVMem + `--loopcd-hidden 0.5` + dSpark MTP 仍 rc=0（峰值 VRAM 18951.8 MiB，1/3 猜中）。
 - 长上下文（Qwen4，budget 65536+8192，context 262144）：236,125 token 提示、中段 needle **命中**，
   168.4 s，**peak VRAM 20233.8 MiB**（与短请求同量级——长历史在 Host tier，不占显存），worker RSS 39.82 GiB。
+  **这份证据跑在 poly.10 二进制上**（`build-poly10-hip-linux`，22:15；poly.11 构建目录 22:19 才创建），
+  poly.11 上尚未重跑。
 - Inkling 2 长上下文（budget 32768+4096，context 131072，dSpark MTP）：117,840 token 提示、中段 needle **命中**，
-  265.7 s，peak VRAM 19404.4 MiB / RSS 24.14 GiB。
+  265.7 s，peak VRAM 19404.4 MiB / RSS 24.14 GiB。跑在**较早的 poly.11 构建**上（22:32，早于层 16；
+  `--kvmem-capabilities` 报 `inkling2_loop` / `inkling2_dspark` 证明不是 poly.10），当前 22:38 构建未重跑。
 - poly.10 链完整保留：`tmp/poly10-chain-backup/versions-polystrata.json` + `backends/patches/polystrata-*.patch`
   （不含 `poly11-` 前缀），回滚 = `git -C backends/polystrata checkout -f df2c3ff3` 后按该文件重放。
 

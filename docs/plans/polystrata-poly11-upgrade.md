@@ -1,12 +1,13 @@
 # PolyStrata 上游升级计划：v0.2.20-poly.10 → v0.2.20-poly.11
 
 状态：**已实施（2026-12-06）**。基线日期 2026-12-06。
-实施结果见 `docs/plans/kvmem-polystrata-hardening-plan.md` §8：补丁链 15 层、
-`prepare-backends --check` → `7cef9524a6e9 + 15 patches ready`（rc=0）、不变量门 12/12、
+实施结果见 `docs/plans/kvmem-polystrata-hardening-plan.md` §8：补丁链 14 层（合并前 17 层）、
+`prepare-backends --check` → `7cef9524a6e9 + 14 patches ready`（rc=0）、不变量门 13/13、
 Qwen4 236K 与 Inkling 118K 长上下文 needle 均命中。审核报告
 `docs/plans/polystrata-poly11-upgrade-audit.md` 的 P0-1/P0-2/P1-2/P1-3 已在裁决中落实
 （层 1 非机械合并、inkling2.cu 语义合并 + 互斥断言、`widen_stage` 签名级合并、层 3/4 在本机可重放）；
-P0-3（loop 守卫两点落点）与 P1-4（`STRATA_BUILD_TESTS=OFF`）仍未落地，见该文档 §3。
+P0-3（loop 守卫两点落点）由 `kvmem-loop-refusal` 落地，P1-4（`STRATA_BUILD_TESTS=OFF`）由
+`kvmem-regression-target` 落地（构建/链接进两个 CI job，执行覆盖需 GPU runner）。
 
 ## 1. 目标
 
