@@ -313,6 +313,16 @@
         ],
         "after_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
         "source": "Unlock GPU elastic (on-demand) vision on CUDA strata-poly (restricting the stale non-elastic guard to HIP), guard PolyStrata tight-VRAM headroom with 16 MiB floor-rounding tolerance and clean CPU fallback + expert restore, add a 200 ms WDDM settle delay before expert refill on idle unload, report vision_residency/vision_elastic in /props, and add PolyElasticVision unit tests."
+      },
+      {
+        "id": "ple-io-direct",
+        "path": "backends/patches/polystrata-ple-io-direct.patch",
+        "sha256": "8aca5604ebccef643b92625fc00e8df09d3c44b62e1f248df06757ebef5603d0",
+        "requires": [
+          "kvmem"
+        ],
+        "after_tree": null,
+        "source": "PLE n-gram table DirectFile I/O (--ple-io direct): reads the table from SSD with unbuffered 4 KiB reads + bounded 1M-row cache instead of mmap; the table pages never enter the process working set or file cache, saving significant RAM for large tables."
       }
     ]
   }
