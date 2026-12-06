@@ -1,0 +1,196 @@
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index c36a571ca..efac4ce7c 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -168,6 +168,9 @@ struct Options {
+                                   ///< step()); 0: one sequence
+     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
++    bool ple_io_direct = false;   ///< --ple-io direct: the PLE n-gram table is read from the SSD with DirectFile
++                                  ///< (unbuffered 4 KiB reads + bounded row cache) instead of the mmap'd file
++                                  ///< pages; the table's pages never enter the process working set or file cache
+ };
+ 
+ /// A thing a model's file may call by other names than the engine does: converters differ.
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index d3fbff614..152589041 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -2371,6 +2371,10 @@ void usage() {
+                  "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
+                  "                         next token and the step checks it, a guess right gives two tokens\n"
+                  "                         (Qwen3.6's family; STRATA_BATCH_MTP=1 does the same)\n"
++                 "  --ple-io direct        the PLE n-gram table is read from the SSD with DirectFile (unbuffered\n"
++                 "                         4 KiB reads + a bounded 1M-row cache); its pages never enter the process\n"
++                 "                         working set or file cache, and the background warmer is off (default\n"
++                 "                         mmap: the table stays in the mapped file, warmed to the page cache)\n"
+                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
+                  "                         then together, compared token by token (takes --kv-whole and\n"
+                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
+@@ -2598,6 +2602,16 @@ int main(int argc, char** argv) {
+         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
+         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
+         else if (a == "--batch-mtp") o.batch_mtp = true;
++        else if (a == "--ple-io") {
++            const std::string mode = val();
++            if (mode == "direct") o.ple_io_direct = true;
++            else if (mode == "mmap") o.ple_io_direct = false;
++            else {
++                std::fprintf(stderr, "strata-poly: --ple-io takes direct or mmap, not %s\n", mode.c_str());
++                usage();
++                return 2;
++            }
++        }
+         else if (a == "--check-batch") check = std::atoi(val());
+         else if (a == "--check-stagger") stagger = true;
+         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index db716189a..260c58fce 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -26,6 +26,7 @@
+ #include <numeric>
+ #include <stdexcept>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ #if defined(_WIN32)
+ #ifndef NOMINMAX
+@@ -243,6 +244,29 @@ void Qwen4::load_geometry() {
+             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
+                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
+         has_ple_ = true;
++
++        // --ple-io direct: open the PleReader on the SSD file.  The table's file offset is where the mmap
++        // pointer sits within the file (Shards::place), and the path is that file's path.  The mmap pointer
++        // is kept for the mmap path; in direct mode the rows are fetched with DirectFile and the table's
++        // pages never enter the process working set or the file cache.
++        ple_io_direct_ = opt_.ple_io_direct;
++        if (ple_io_direct_) {
++            const auto [file_idx, file_off] = gg_->place(ple_table_);
++            need(file_idx >= 0, "PLE table not found in any model file (--ple-io direct)");
++            const std::string path = gg_->path_at(file_idx);
++            std::string err;
++            ple_reader_ = std::make_unique<strata::ngram::PleReader>();
++            if (!ple_reader_->open(path, file_off, ple_table_rows_, 256, 1048576, err, true,
++                                   (uint32_t) ple_row_bytes_)) {
++                std::fprintf(stderr, "strata-poly: --ple-io direct: %s (falling back to mmap)\n", err.c_str());
++                ple_reader_.reset();
++                ple_io_direct_ = false;
++            } else {
++                std::fprintf(stderr, "strata-poly: PLE table on SSD via DirectFile (%s, %llu rows x %zu B, "
++                                     "1M-row cache); warmer off\n",
++                             path.c_str(), (unsigned long long) ple_table_rows_, ple_row_bytes_);
++            }
++        }
+     }
+ 
+     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
+@@ -1049,11 +1073,58 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+     float* direct_dst = nullptr;
+ #endif
+     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
++
++    // --ple-io direct: fetch the needed rows from the SSD with DirectFile before dequantizing.  The rows
++    // are deduplicated (a token's 16 heads can hash to the same row, and tokens share rows), and the
++    // PleReader's bounded row cache serves recurrences within the batch.
++    std::vector<const uint8_t*> direct_srcs_;   ///< [t * n_heads + h] -> raw bytes in ple_direct_buf_
++    if (ple_io_direct_ && ple_reader_) {
++        // Collect all (token, head) -> row index pairs and deduplicate the row indices.
++        ple_direct_rows_.clear();
++        std::vector<std::pair<int, int>> row_to_pos_;   ///< row index -> first position in ple_direct_rows_
++        std::unordered_map<uint32_t, size_t> seen_;
++        seen_.reserve((size_t) n * (size_t) ple_n_heads_);
++        for (int t = 0; t < n; ++t) {
++            const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
++            for (int h = 0; h < ple_n_heads_; ++h) {
++                const uint32_t row = (uint32_t) idx[h];
++                auto it = seen_.find(row);
++                if (it == seen_.end()) {
++                    it = seen_.emplace(row, ple_direct_rows_.size()).first;
++                    ple_direct_rows_.push_back(row);
++                }
++            }
++        }
++        if (!ple_direct_rows_.empty()) {
++            ple_direct_buf_.resize(ple_direct_rows_.size() * ple_row_bytes_);
++            auto ticket = ple_reader_->issue(ple_direct_rows_.data(), ple_direct_rows_.size(),
++                                             ple_direct_buf_.data());
++            std::string ple_err;
++            ple_reader_->collect(ticket, ple_err);
++            if (!ple_err.empty()) {
++                fprintf(stderr, "[strata-poly] PLE direct I/O error: %s\n", ple_err.c_str());
++            }
++            // Map each (token, head) to its position in the fetched buffer.
++            direct_srcs_.resize((size_t) n * (size_t) ple_n_heads_);
++            for (int t = 0; t < n; ++t) {
++                const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
++                for (int h = 0; h < ple_n_heads_; ++h) {
++                    const uint32_t row = (uint32_t) idx[h];
++                    const size_t pos = seen_.at(row);
++                    direct_srcs_[(size_t) t * (size_t) ple_n_heads_ + (size_t) h] =
++                        ple_direct_buf_.data() + pos * ple_row_bytes_;
++                }
++            }
++        }
++    }
++
+     auto dequant_tok = [&](int t) {
+         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+         for (int h = 0; h < ple_n_heads_; ++h) {
+-            const uint8_t* src = ple_table_ + (size_t) idx[h] * ple_row_bytes_;
++            const uint8_t* src = ple_io_direct_ && ple_reader_
++                                     ? direct_srcs_[(size_t) t * (size_t) ple_n_heads_ + (size_t) h]
++                                     : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
+             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+         }
+     };
+@@ -1135,6 +1206,7 @@ void Qwen4::ple(Block& B, int n) {
+ 
+ void Qwen4::start_ple_warmer() {
+     if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
++    if (ple_io_direct_) return;   ///< DirectFile reads bypass the page cache; warming it would only fill it
+     const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
+     size_t avail = 0;
+ #if defined(_WIN32)
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 08a198982..2d35e2010 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -11,6 +11,7 @@
+ #include "dflash2_poly.hpp"
+ #include "engine.hpp"
+ #include "gdn_mma_control.hpp"
++#include "strata/ngram/ple_reader.hpp"
+ 
+ #include <array>
+ #include <atomic>
+@@ -258,6 +259,12 @@ private:
+     uint32_t ple_type_ = 0;
+     size_t ple_row_bytes_ = 0;
+     uint64_t ple_table_rows_ = 0;
++    // --ple-io direct: the table is read from the SSD with DirectFile (PleReader); the mmap pointer is kept
++    // only for the mmap path and as the source of the file offset for the Direct path.
++    bool ple_io_direct_ = false;
++    std::unique_ptr<strata::ngram::PleReader> ple_reader_;
++    std::vector<uint32_t> ple_direct_rows_;   ///< deduplicated row indices for a direct-I/O fetch
++    std::vector<uint8_t> ple_direct_buf_;     ///< raw bytes fetched by PleReader (row_bytes * n_rows)
+     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
+     std::vector<int64_t> ple_idx_;
+     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
+diff --git a/engine/src/poly/runtime.hpp b/engine/src/poly/runtime.hpp
+index 0eb4c18b7..9f605c95b 100644
+--- a/engine/src/poly/runtime.hpp
++++ b/engine/src/poly/runtime.hpp
+@@ -191,6 +191,10 @@ public:
+         for (const auto& f : files_) n += f->file_size();
+         return n;
+     }
++    /// The path of the i-th file (as in paths() / place()).
++    std::string path_at(int i) const {
++        return (i >= 0 && (size_t) i < paths_.size()) ? paths_[(size_t) i] : std::string();
++    }
+     /// f(tensor) for every tensor of the model, in no order.
+     template <class F>
+     void each(F&& f) const {
