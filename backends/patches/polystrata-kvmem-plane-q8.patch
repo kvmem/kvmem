@@ -1,0 +1,80 @@
+diff --git a/engine/src/poly/qwen35.cpp b/engine/src/poly/qwen35.cpp
+index bb18cacdac5aca36217937648902dba2050033c9..05462d77abc90dc4376d3f14f68e2bbcbdb394c2 100644
+--- a/engine/src/poly/qwen35.cpp
++++ b/engine/src/poly/qwen35.cpp
+@@ -1329,7 +1329,7 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
+ // sum) pairs, an exact online softmax.  The hot rows, the ring's, come last.  whole: each token sees the call's rows.
+ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out) {
+     const int ring = kv_ring();
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const float scale = 1.f / std::sqrt((float) head_dim_);
+     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
+     const bool fd = fdec_ && pos >= fdec_from_;   // HEAD's rule for the decode kernels: from fdec_from_ positions
+@@ -1445,7 +1445,7 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
+ void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
+                         bool whole, float* out, float* ml_out, bool fd) {
+     const float scale = 1.f / std::sqrt((float) head_dim_);
+-    const bool q8 = codes_read();
++    const bool q8 = kq8.codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
+     if (n >= kStageRows) {
+         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
+@@ -1747,7 +1747,7 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
+ #ifdef STRATA_KVMEM
+     if (memory_) compact = memory_->compact_position(pos);
+ #endif
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
+     if (n >= kStageRows) {
+         // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under q8);
+@@ -1800,7 +1800,7 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
+     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+     attn_store(B, pos, n);
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_,
+            1.f / std::sqrt((float) head_dim_), st_, 0, 0, true, at, at ? room(n) : 0, 0,
+            q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{});
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 03c3d9b996d1483c9a876a356a84505251a4d7e8..97ffeb75cdc692974e9fc1517dd7f8ec8754fc68 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -1864,7 +1864,7 @@ void Qwen4::prefetch_layer(int il, int n) {
+ 
+ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
+                        bool whole, float* out, float* ml_out, bool fd) {
+-    const bool q8 = codes_read();
++    const bool q8 = kq8.codes != nullptr;   // the plane this call reads, not the option that asked for it
+     if (n >= kStageRows) {
+         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
+         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
+@@ -1882,7 +1882,7 @@ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, K
+ 
+ void Qwen4::attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out) {
+     const int ring = kv_ring();
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const bool fd = fdec_ && pos >= fdec_from_;
+     if (pos + n <= ring) {
+         const Kvq8 kq8{B.k_codes, B.k_scales}, vq8{B.v_codes, B.v_scales};
+@@ -1982,7 +1982,7 @@ void Qwen4::attn_stream_dense(Block& B, int il, int64_t pos, int n, const float*
+ void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, float* out,
+                             const float* idx_q, const float* idx_pool) {
+     const int ring = kv_ring();
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const int top_blocks = qsa_top_blocks(B.idx_block);
+     const int max_blocks = (int) ((pos + n) / B.idx_block);
+     const int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+@@ -2292,7 +2292,7 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
+     int64_t first;
+     const int32_t* axes = turns(pos, n, &first);
+     const long long* at = recording_ ? at_ : nullptr;
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     int64_t compact = pos;
+ #ifdef STRATA_KVMEM
+     if (memory_) compact = memory_->compact_position(pos);
