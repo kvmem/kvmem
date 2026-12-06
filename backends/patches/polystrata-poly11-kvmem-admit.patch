@@ -1,0 +1,39 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 065e231c6da65ca77904fc74bc3981de44244fa7..a8a63f0db696371b5fbd55ef7aff2d5622e0e6b7 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -361,9 +361,12 @@ void KvmemMemory::admit(uint64_t tokens) const {
+     // One extra tail record covers atomic replacement of a versioned Host copy.
+     const auto state = checkpoint_charge();
+     const auto resident = disk_limit() ? (uint64_t(pages(capacity())) + 1) * descriptor_.layout.record_bytes : 0;
+-    if (state > host_limit() || resident > host_limit() - state || request_payload(tokens) > payload_limit())
++    const auto payload = request_payload(tokens);
++    if (state > host_limit() || resident > host_limit() - state || payload > payload_limit())
+         throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded,
+-                                 "KVMem request exceeds Host payload capacity including state and replacement margin");
++                                 "KVMem request of " + std::to_string(tokens) + " tokens needs " +
++                                 std::to_string(payload) + " payload bytes, over the " +
++                                 std::to_string(payload_limit()) + " the Host tier holds");
+ }
+ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* query, const float* query_rows, size_t query_stride) {
+     if (engine_.memory_window_) check_fault("accept");
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index ded9b3798189043167d68c5a811182c07b550807..ea612e68b61d800bfc3ce1cfb60f557286295f40 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -631,6 +631,15 @@ struct Session {
+             // prefix wins ties and cannot be replaced by a longer parked branch.
+             if (follow_up) history_bound = int64_t(managed_history.size());
+             engine.memory().admit(uint64_t(n) + uint64_t(max_new));
++            // The card's cache holds capacity() tokens.  A larger request is not refused: before() keeps the selected
++            // view within the budget and the Host tier keeps the history, so name which of the two this request takes
++            // here, at its admission, rather than at the append that first has to exchange.
++            std::fprintf(stderr, "KVMEM_ADMIT device=%s request_tokens=%llu capacity=%llu payload_bytes=%llu payload_limit=%llu\n",
++                         uint64_t(n) + uint64_t(max_new) > uint64_t(engine.memory().capacity()) ? "pressure" : "resident",
++                         (unsigned long long) (uint64_t(n) + uint64_t(max_new)),
++                         (unsigned long long) engine.memory().capacity(),
++                         (unsigned long long) engine.memory().request_payload(uint64_t(n) + uint64_t(max_new)),
++                         (unsigned long long) engine.memory().payload_limit());
+             if (!history_reuse) engine.reset();
+         }
+ #else

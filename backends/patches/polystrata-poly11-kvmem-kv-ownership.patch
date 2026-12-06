@@ -1,0 +1,38 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index a0e24642e351654c7537ea48f28e5b2353826755..6d97a1c4924009172f911952aeb702f85a29235c 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4508,10 +4508,18 @@ void Engine::load(const Options& o) {
+     opt_.memory.normalize(opt_.prompt_batch);
+     if (opt_.memory.budget && opt_.kv_resident > 0)
+         throw std::invalid_argument("--kv-resident cannot be combined with KVMem");
+-    const char* kvmem_lazy_kv = std::getenv("STRATA_KVMEM_LAZY_KV");
+-    if (opt_.memory.budget && !opt_.vram_pool && !opt_.elastic_experts &&
+-        !(kvmem_lazy_kv && std::atoi(kvmem_lazy_kv) == 1))
+-        opt_.kv_grow = false;
++    if (opt_.memory.budget) {
++        // KVMem owns the KV budget (cache_capacity()), so upstream's growth and pool policies stay out of it:
++        // the caches never grow, and --vram-pool never claims VRAM beside a fixed KVMem budget.
++        const char* kvmem_lazy_kv = std::getenv("STRATA_KVMEM_LAZY_KV");
++        opt_.kv_grow = kvmem_lazy_kv && std::atoi(kvmem_lazy_kv) == 1;
++        if (opt_.kv_grow)
++            std::fprintf(stderr, "strata-poly: STRATA_KVMEM_LAZY_KV: upstream KV growth stays on under KVMem; "
++                                 "its VRAM is not in the KVMem ledger\n");
++        if (opt_.vram_pool)
++            std::fprintf(stderr, "strata-poly: --vram-pool is off under KVMem: the pool would claim VRAM beside the "
++                                 "KVMem budget\n");
++    }
+ #endif
+     if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = 0;
+     asked_reserve_mib_ = o.vram_reserve_mib;
+@@ -4693,6 +4701,10 @@ void Engine::load(const Options& o) {
+                grain_ > 0;
+     }
+     pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
++#ifdef STRATA_KVMEM
++    // A pool would claim and release VRAM beside the fixed KVMem budget; KVMem's ledger never sees it.
++    if (opt_.memory.budget) pool_on_ = false;
++#endif
+     if (opt_.vram_pool && !pool_on_)
+         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
+     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);

@@ -1,0 +1,17 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index ea612e68b61d800bfc3ce1cfb60f557286295f40..8c6fe80487cc3994a0f70eaf31e42032358f48cd 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -3026,6 +3026,12 @@ int main(int argc, char** argv) {
+         constexpr bool inkling2 = true, inkling2_fp8 = false, inkling2_dspark = true,
+                        inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = true,
+                        inkling2_vision = true;
++#elif defined(STRATA_USE_HIP)
++        // The Inkling 2 KVMem path is open on HIP with FP16/Q8_0 KV and the dSpark draft (measured on gfx1100);
++        // what has not been qualified here stays off, so the console does not launch it.
++        constexpr bool inkling2 = true, inkling2_fp8 = false, inkling2_dspark = true,
++                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = true,
++                       inkling2_vision = false;
+ #else
+         constexpr bool inkling2 = false, inkling2_fp8 = false, inkling2_dspark = false,
+                        inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = false,
