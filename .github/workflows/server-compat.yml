@@ -559,11 +559,12 @@ jobs:
           python3 .github/scripts/inspect_ninja.py --build build-polystrata --resolve-regeneration \
             --target strata-poly --target poly_gdn_mma_state_test --target poly_kvmem_kernel_test \
             --target poly_kvmem_mtp_test --target poly_kvmem_history_test \
-            --target poly_kvmem_sessions_test --target poly_elastic_test --output polystrata-plan.json
+            --target poly_kvmem_sessions_test --target poly_elastic_test \
+            --target poly_regression_test --output polystrata-plan.json
           ccache --zero-stats
           /usr/bin/time -v cmake --build build-polystrata --parallel 8 --target \
             strata-poly poly_gdn_mma_state_test poly_kvmem_kernel_test poly_kvmem_mtp_test \
-            poly_kvmem_history_test poly_kvmem_sessions_test poly_elastic_test \
+            poly_kvmem_history_test poly_kvmem_sessions_test poly_elastic_test poly_regression_test \
             2>&1 | tee polystrata-build.log
       - name: Run model-free host policy tests
         # Do not run kernel/MTP tests on a runner without an NVIDIA GPU/model.
@@ -658,7 +659,7 @@ jobs:
       - name: Inspect, compile and link all KVMem consumers
         run: |
           set -o pipefail
-          targets=(strata-poly poly_kvmem_kernel_test poly_kvmem_mtp_test poly_elastic_test poly_kvmem_history_test poly_kvmem_sessions_test)
+          targets=(strata-poly poly_kvmem_kernel_test poly_kvmem_mtp_test poly_elastic_test poly_kvmem_history_test poly_kvmem_sessions_test poly_regression_test)
           plan_targets=(); for target in "${targets[@]}"; do plan_targets+=(--target "$target"); done
           python3 .github/scripts/inspect_ninja.py --build build-polystrata-hip "${plan_targets[@]}" --resolve-regeneration --output polystrata-hip-plan.json
           free -h

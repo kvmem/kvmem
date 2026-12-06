@@ -220,7 +220,11 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
                     raise ValueError(f'{key} requires a Linux path')
                 if '\x00' in value or '\n' in value or '\r' in value:
                     raise ValueError(f'{key} contains an unsupported control character')
-                params[key] = str((root / value).resolve())
+                if key == 'Python':
+                    # Keep a virtualenv symlink instead of resolving it to the base interpreter.
+                    params[key] = os.path.abspath(os.path.join(str(root), value))
+                else:
+                    params[key] = str((root / value).resolve())
     caps = capabilities(root)['backends']
     supplied = normalize(data, tuple(caps), path_root=root)['parameters']
     p = dict(LAUNCH_DEFAULTS, **supplied)
@@ -232,7 +236,11 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             apply_worker_keep_compat(plan, worker_capabilities)
         return plan
     if backend == 'polystrata':
-        raise ValueError('Portable PolyStrata plan generation is not available yet; use the Windows launcher')
+        from .polystrata import build_polystrata_plan
+        plan = build_polystrata_plan(supplied, root, platform, reveal_secrets, caps[backend])
+        if worker_capabilities is not None:
+            apply_worker_keep_compat(plan, worker_capabilities)
+        return plan
     for key, (low, high) in RANGES.items():
         if strategy(p) == 'layerwise' and key == 'Budget':
             low = 1  # The strategy-specific token check enforces native block alignment.

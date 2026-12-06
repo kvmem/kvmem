@@ -1,0 +1,17 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index bd48cc629a7d285f35b3488283bb062c170af2bf..a8b2863a4cab67b225ddffe009925b3271609e55 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2850,6 +2850,12 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+         throw std::runtime_error("KVMem requires qwen35moe, qwen4exp, gemma4, inkling2_loop or inkling2; this file declares '" + name + "'");
+     if (o.memory.budget && o.basinkv)
+         throw std::runtime_error("--kvmem-budget cannot be combined with --basinkv");
++    // The looped Qwen4 keeps one KV cache per pass, and KVMem's planes are a layer's: refuse it outright rather
++    // than run a model whose caches it cannot describe.  --loopcd-hidden stays Inkling 2's own feature.
++    if (o.memory.budget && (!o.loop_adapter.empty() || o.loop_passes > 0 || !o.loopcd_ref.empty() ||
++                            (qwen4 && (o.loopcd_hidden != 0.f || o.loopcd_set))))
++        throw std::runtime_error("KVMem does not support the looped Qwen4 model: --loop-adapter, --loop-passes, "
++                                 "--loopcd-ref and (for qwen4exp) --loopcd-hidden cannot be combined with --kvmem-budget");
+     if (o.memory.budget && o.kv_resident > 0)
+         throw std::runtime_error("--kvmem-budget cannot be combined with --kv-resident");
+     if (o.memory.budget && qwen4 && !o.draft_model.empty())

@@ -1,0 +1,22 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index f2f258c5435efd32b043f94de49c958f75242292..3089b88a3e6115f843b5372a21823a51753738ae 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -586,7 +586,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     set_tests_properties(poly_iq_slot_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
+   endif()
+   # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
+-  if(STRATA_BUILD_TESTS)
++  if(STRATA_BUILD_TESTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     add_executable(poly_kv_q8_test src/poly/kv_q8_test.cpp src/poly/kernels.cu)
+     target_include_directories(poly_kv_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                        ${_strata_gpu_include_directories})
+@@ -607,6 +607,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+ 
+     # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
+     # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
++    # KVMem: built with a GPU backend whatever STRATA_BUILD_TESTS says, so the CI jobs that configure it OFF still
++    # compile and link the cross-TU ABI / Inkling 2 / route_rows regression (it skips itself without a device).
+     add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                         src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                         src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp

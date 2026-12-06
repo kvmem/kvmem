@@ -1,0 +1,144 @@
+"""PolyStrata Linux launch contracts: no GPU access, no model loading."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from launcher.plan import build_plan, scoring_settings
+from launcher.export import render_script
+from launcher import polystrata
+
+
+class PolyStrataPlanTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.worker = self.root / 'workers' / 'polystrata' / 'strata-poly'
+        self.worker.parent.mkdir(parents=True); self.worker.write_bytes(b'worker'); self.worker.chmod(0o755)
+        self.model = self.root / 'model.gguf'; self.model.write_bytes(b'model')
+        self.source = self.root / 'backends' / 'polystrata'
+        (self.source / 'terminal' / 'serve').mkdir(parents=True)
+        (self.source / 'terminal' / 'serve' / 'server.py').touch()
+        (self.source / 'terminal' / 'serve' / 'kvmem.py').touch()
+        (self.root / 'tools' / 'polystrata').mkdir(parents=True)
+        (self.root / 'tools' / 'polystrata' / 'server.py').touch()
+        (self.root / 'scripts').mkdir()
+        shutil.copyfile(ROOT / 'scripts/launcher-capabilities.json',
+                        self.root / 'scripts/launcher-capabilities.json')
+        self.ordinal = mock.patch.object(polystrata, 'hip_ordinal', return_value=0)
+        self.real_ordinal = polystrata.hip_ordinal
+        self.ordinal.start(); self.addCleanup(self.ordinal.stop)
+        self.inventory = mock.patch.object(polystrata, 'amd_gpu_inventory', return_value=[
+            dict(uuid='GPU-b3daa19c59249446', name='AMD Radeon RX 7900 XT',
+                 memory_mib='20464', vendor='amd')])
+        self.inventory.start(); self.addCleanup(self.inventory.stop)
+
+    def plan(self, **settings):
+        parameters = dict(Backend='polystrata', Model=str(self.model), Gpu='GPU-b3daa19c59249446')
+        parameters.update(settings)
+        return build_plan(dict(schema_version=1, parameters=parameters), self.root)
+
+    def test_default_argv_contract(self):
+        p = self.plan(ApiKey='local-secret')
+        args = p['argv']
+        self.assertEqual(p['native_worker'], str(self.worker.resolve()))
+        self.assertTrue(Path(args[0]).samefile(sys.executable))
+        self.assertEqual(args[1], str((self.root / 'tools/polystrata/server.py').resolve()))
+        for flag, value in [('--worker', str(self.worker.resolve())), ('--model', str(self.model.resolve())),
+                            ('--backend', 'hip'), ('--gpu', '0'), ('--kvmem-block-tokens', '32'),
+                            ('--host', '127.0.0.1'), ('--port', '18200'), ('--context', '262144'),
+                            ('--budget', '16384'), ('--reserve', '2048'), ('--mtp-drafts', '0'),
+                            ('--kv-type', 'q8_0'), ('--thinking-mode', 'on')]:
+            self.assertEqual(args.count(flag), 1); self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertIn('--preserve-thinking', args)
+        self.assertEqual(args[args.index('--') + 1:], ['--elastic-experts-headroom', '--elastic-headroom-mib',
+                                                       '128', '--elastic-physical-reserve-mib', '512'])
+        self.assertEqual(p['environment']['STRATA_API_KEY'], '<redacted>')
+        self.assertEqual(p['secret_env'], ['STRATA_API_KEY'])
+        self.assertEqual(p['monitor_devices'], [dict(rank=0, hip_ordinal=0, uuid='GPU-b3daa19c59249446',
+                                                      name='AMD Radeon RX 7900 XT', total_bytes=20464 * 1024 * 1024)])
+        self.assertNotIn('local-secret', json.dumps(p))
+
+    def test_scoring_flags_are_translated(self):
+        p = self.plan(QueryScorer='meanq-cosine')
+        args = p['argv']
+        self.assertEqual(args[args.index('--query-scorer') + 1], 'meanq-cosine')
+        self.assertEqual(args[args.index('--score-agg') + 1], 'max')
+        self.assertIn('--lrfu', args); self.assertNotIn('--no-lrfu', args)
+        self.assertEqual(p['resolved_scoring']['scorer'], 'meanq-cosine')
+        self.assertTrue(p['resolved_scoring']['lrfu'])
+        plain = self.plan()
+        self.assertIn('--no-lrfu', plain['argv'])
+        self.assertFalse(plain['resolved_scoring']['lrfu'])
+
+    def test_draft_none_and_mtp_limits(self):
+        p = self.plan(SpeculativeMode='none', DraftTokens=0)
+        self.assertEqual(p['argv'][p['argv'].index('--mtp-drafts') + 1], '0')
+        with self.assertRaises(ValueError):
+            self.plan(SpeculativeMode='mtp', DraftTokens=4)
+        with self.assertRaises(ValueError):
+            self.plan(StageLayers=[64])
+
+    def test_monitor_device_accepts_any_amd_gpu(self):
+        other = [dict(uuid='GPU-0123456789abcdef', name='AMD Radeon RX 6800',
+                      memory_mib='16384', vendor='amd')]
+        with mock.patch.object(polystrata, 'amd_gpu_inventory', return_value=other):
+            p = self.plan(Gpu='GPU-0123456789abcdef')
+        self.assertEqual(p['monitor_devices'], [dict(
+            rank=0, hip_ordinal=0, uuid='GPU-0123456789abcdef',
+            name='AMD Radeon RX 6800', total_bytes=16384 * 1024 * 1024)])
+
+    def test_monitor_device_without_inventory_keeps_identity(self):
+        with mock.patch.object(polystrata, 'amd_gpu_inventory', return_value=[]):
+            p = self.plan()
+        self.assertEqual(p['monitor_devices'], [dict(
+            rank=0, hip_ordinal=0, uuid='GPU-b3daa19c59249446')])
+
+    def test_vision_contract_and_projector_discovery(self):
+        vision = self.root / 'workers' / 'polystrata' / 'strata-vision'
+        vision.write_bytes(b'vision'); vision.chmod(0o755)
+        vision_hip = self.root / 'workers' / 'polystrata' / 'strata-vision-hip'
+        vision_hip.write_bytes(b'vision'); vision_hip.chmod(0o755)
+        mmproj = self.root / 'model-mmproj.gguf'; mmproj.write_bytes(b'mmproj')
+        p = self.plan(Vision=True)
+        args = p['argv']
+        self.assertEqual(args[args.index('--vision-worker') + 1], str(vision.resolve()))
+        self.assertEqual(args[args.index('--mmproj') + 1], str(mmproj.resolve()))
+        self.assertEqual(args[args.index('--vision-device') + 1], 'cpu')
+        self.assertEqual(args[args.index('--vision-tokens') + 1], '1024')
+        resident = self.plan(Vision=True, VisionResidency='resident')['argv']
+        self.assertEqual(resident[resident.index('--vision-worker') + 1], str(vision_hip.resolve()))
+        self.assertEqual(resident[resident.index('--vision-device') + 1], 'gpu')
+
+    def test_windows_plan_is_rejected(self):
+        with self.assertRaises(ValueError):
+            build_plan(dict(schema_version=1, parameters=dict(Backend='polystrata', Model=str(self.model),
+                                                              Gpu='GPU-b3daa19c59249446')), self.root, platform='windows')
+
+    def test_hip_uuid_is_strict(self):
+        with self.assertRaises(ValueError):
+            self.real_ordinal('GPU-xyz')
+
+    def test_script_binds_secret_and_native_worker(self):
+        plan = self.plan(ApiKey='local-secret')
+        plan['worker'] = {'executable_sha256': 'a' * 64}
+        key = self.root / 'key.txt'; key.write_text('local-secret\n')
+        script = render_script(plan, self.root / 'run.lock', dict(kind='file', path=str(key)))
+        self.assertIn('export STRATA_API_KEY="${kvmem_api_key}"', script)
+        self.assertNotIn('<redacted>', script)
+        self.assertIn('sha256sum', script)
+        self.assertIn(str(self.worker.resolve()), script)
+        self.assertIn('"${kvmem_api_key}"', script)
+        run = subprocess.run(['bash', '-n'], input=script, text=True)
+        self.assertEqual(run.returncode, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

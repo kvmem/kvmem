@@ -1,0 +1,33 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index b7f0000b31f37f9e3b1b648c1c5c226e505289e5..bd48cc629a7d285f35b3488283bb062c170af2bf 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4531,6 +4531,11 @@ void Engine::load(const Options& o) {
+             std::fprintf(stderr, "strata-poly: --vram-pool is off under KVMem: the pool would claim VRAM beside the "
+                                  "KVMem budget\n");
+     }
++#endif
++#ifdef STRATA_KVMEM
++    // KVMem maps its whole budget and refuses --kv-resident in its own constructor.  Dropping the option here would
++    // turn that refusal into a silent change of what the caller asked for.
++    if (!opt_.memory.budget)
+ #endif
+     if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = 0;
+     asked_reserve_mib_ = o.vram_reserve_mib;
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index a8a63f0db696371b5fbd55ef7aff2d5622e0e6b7..e152fd3d2434108e58f84f7f03acc11313847291 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -81,6 +81,12 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+       heads_(heads), kv_heads_(kv_heads), dim_(dim), key_width_(kv_heads * dim), query_width_(heads * dim),
+       storage_(engine.shared_storage_ ? engine.shared_storage_ : (engine.shared_storage_=storage(options_))) {
+     require(!planes_.empty(), "KVMem requires at least one full-attention layer");
++    // What open() refuses with KVMem, checked again where the caches are built: a change that sets one of these
++    // after the option pass must fail here rather than run a cache KVMem cannot read or map.
++    require(!engine.opt_.basinkv, "KVMem cannot run with BasinKV: its layers hold no KV planes");
++    require(engine.opt_.kv_resident <= 0, "KVMem cannot run with --kv-resident: it maps its whole budget");
++    require(engine.opt_.kv_format != KvFmt::kQ4_0, "KVMem has no Q4_0 payload layout");
++    require(engine.opt_.layer_split.empty() && !engine.split_, "KVMem requires a single GPU");
+     const auto& arch = engine.gg_->get("general.architecture")->s;
+     const bool gemma = arch == "gemma4", inkling = arch == "inkling2_loop" || arch == "inkling2", qwen4 = arch == "qwen4exp";
+     const bool fp8 = inkling && engine.opt_.kv_format == KvFmt::kFp8;
