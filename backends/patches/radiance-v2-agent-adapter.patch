@@ -1,0 +1,425 @@
+diff --git a/core/config.cpp b/core/config.cpp
+index 2a2b589..fd4945a 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -15,6 +15,7 @@
+ #include "place/planner.h"
+ 
+ #include "util/json.h"
++#include "kvmem/agent_adapter.hpp"
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -382,6 +383,7 @@ static const Flag g_flags[] = {
+     "                                    reasoning_effort here" },
+     { "--reasoning-format",   "MODE",   "auto (default): a reasoning block comes back as reasoning_content.\n"
+     "                                    none: it stays inline in content" },
++    { "--agent-adapter",      "MODE",   "auto (default) | off | workbuddy -- compact verbose tool descriptions for supported agent clients" },
+ 
+     { "--http-threads",       "N",      "HTTP workers kept while idle (default: one per core, at least 4)" },
+     { "--read-timeout",       "S",      "seconds a client may go silent while sending a request (default 30)" },
+@@ -1332,6 +1334,15 @@ int config_parse(int argc, char** argv, Config* c) {
+             }
+             c->reasoning_format = v;
+         }
++        else if (S("--agent-adapter")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            const auto mode = kvmem::parse_agent_adapter_mode(v);
++            if (!mode) {
++                RAD_ERR("--agent-adapter takes off, auto or workbuddy, not '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->agent_adapter = kvmem::agent_adapter_mode_name(*mode);
++        }
+         else if (S("--http-threads") || S("--read-timeout") || S("--write-timeout") ||
+                  S("--keep-alive-timeout") || S("--retry-after")) {
+             if (!(v = need(i))) return RAD_E_INVAL;
+@@ -1927,6 +1938,7 @@ const ShowRow kShow[] = {
+     { "--max-stop-bytes",     [](const Config& c) { return num(c.max_stop_bytes); } },
+     { "--chat-template-kwargs", [](const Config& c) { return joined(c.chat_template_kwargs, "="); } },
+     { "--reasoning-format",   [](const Config& c) { return c.reasoning_format; } },
++    { "--agent-adapter",      [](const Config& c) { return c.agent_adapter; } },
+     { "--http-threads",       [](const Config& c) {
+           return c.http_threads > 0 ? num(c.http_threads)
+                                     : std::string("auto (one a hardware thread, at least 4)"); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 5357978..6daadb9 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -3379,6 +3379,7 @@ std::string request_overrides(const Config& c) {
+             std::to_string(c.max_stop_bytes) + " bytes");
+     for (const auto& [k, v] : c.chat_template_kwargs) add("template " + k + "=" + v);
+     if (c.reasoning_format != "auto") add("reasoning_format " + c.reasoning_format);
++    if (c.agent_adapter != "auto") add("agent_adapter " + c.agent_adapter);
+     if (c.thinking_token_budget >= 0)
+         add("thinking_token_budget " + std::to_string(c.thinking_token_budget));
+     return out;
+@@ -3776,6 +3777,7 @@ int Engine::run_server() {
+         return observer_->validate_request(request);
+     };
+     o.reasoning_format = cfg_.reasoning_format;
++    o.agent_adapter = cfg_.agent_adapter;
+     o.n_threads       = server::idle_workers(cfg_.http_threads);
+     if (cfg_.http_threads <= 0)
+         decide("--http-threads", std::to_string(o.n_threads),
+diff --git a/core/kvmem/agent_adapter.hpp b/core/kvmem/agent_adapter.hpp
+new file mode 100644
+index 0000000..c7d7fb1
+--- /dev/null
++++ b/core/kvmem/agent_adapter.hpp
+@@ -0,0 +1,206 @@
++#pragma once
++
++#include <initializer_list>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace kvmem {
++
++enum class AgentAdapterMode { Off, Automatic, WorkBuddy };
++
++inline std::optional<AgentAdapterMode> parse_agent_adapter_mode(std::string_view value) {
++    if (value == "off") return AgentAdapterMode::Off;
++    if (value == "auto") return AgentAdapterMode::Automatic;
++    if (value == "workbuddy") return AgentAdapterMode::WorkBuddy;
++    return std::nullopt;
++}
++
++inline constexpr const char* agent_adapter_mode_name(AgentAdapterMode mode) {
++    switch (mode) {
++    case AgentAdapterMode::Off: return "off";
++    case AgentAdapterMode::Automatic: return "auto";
++    case AgentAdapterMode::WorkBuddy: return "workbuddy";
++    }
++    return "auto";
++}
++
++inline bool is_workbuddy_user_agent(std::string_view user_agent) {
++    std::size_t comment_depth = 0;
++    while (!user_agent.empty()) {
++        const char next = user_agent.front();
++        if (comment_depth) {
++            if (next == '(') ++comment_depth;
++            if (next == ')') --comment_depth;
++            user_agent.remove_prefix(next == '\\' && user_agent.size() > 1 ? 2 : 1);
++            continue;
++        }
++        if (next == '(' || next == ' ' || next == '\t') {
++            if (next == '(') ++comment_depth;
++            user_agent.remove_prefix(1);
++            continue;
++        }
++        const auto separator = user_agent.find_first_of(" \t(");
++        const auto product = user_agent.substr(0, separator);
++        constexpr std::string_view workbuddy = "WorkBuddy/";
++        if (product.size() > workbuddy.size() &&
++            product.compare(0, workbuddy.size(), workbuddy) == 0) {
++            const auto version = product.substr(workbuddy.size());
++            constexpr std::string_view token_chars =
++                "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++            if (version.find_first_not_of(token_chars) == std::string_view::npos) return true;
++        }
++        if (separator == std::string_view::npos) break;
++        user_agent.remove_prefix(separator);
++    }
++    return false;
++}
++
++namespace agent_adapter_detail {
++
++struct ToolDescription {
++    std::string_view name;
++    std::string_view summary;
++    std::string_view catalog_open = {};
++    std::string_view catalog_close = {};
++};
++
++inline constexpr ToolDescription workbuddy_descriptions[] = {
++    {"Bash", "Run Bash. Prefer file tools. Keep sandboxing on. Retrieve background results with TaskOutput."},
++    {"DeferExecuteTool", "Invoke the exact deferred tool with parameters from ToolSearch."},
++    {"Edit", "Replace exact text in a file. Read it first. Use replace_all deliberately."},
++    {"Glob", "Find paths matching a glob."},
++    {"Grep", "Find regex matches in files. Choose paths, count or content."},
++    {"MultiEdit", "Read the file first. Apply exact replacements in order."},
++    {"PowerShell", "Run Windows PowerShell. Prefer file tools. Keep sandboxing on."},
++    {"Read", "Read a file by absolute path. Use ViewImage for images."},
++    {"TaskCreate", "Create a task with a concrete subject and description."},
++    {"TaskGet", "Get a task and dependencies by ID."},
++    {"TaskOutput", "Retrieve output of a background task. Block only when needed."},
++    {"TaskUpdate", "Update a task by ID. Mark complete after verification."},
++    {"ViewImage", "Inspect an image file."},
++    {"WebFetch", "Fetch a known URL."},
++    {"WebSearch", "Search the web using focused queries. Cite sources used."},
++    {"Write", "Write or overwrite a file. Read existing files first. Prefer Edit for targeted changes."},
++    {"automation_update", "Manage scheduled automations. Supply schedule, time zone and prompt for recurring changes."},
++    {"present_files", "Present existing local deliverables to the user."},
++    {"show_widget", "Render a widget using widget_guidelines."},
++    {"widget_guidelines", "Get authoring rules for the requested widget modules."},
++    {"Agent", "Delegate an independent task. Match subagent_type to its access. Assign research only to read-only agents.",
++     "<avaliable_subagents>", "</avaliable_subagents>"},
++    {"Skill", "Load a matching skill before acting. Skip already-loaded skills. Use ToolSearch for names in the deferred directory.",
++     "<available_skills>", "</available_skills>"},
++    {"TaskList", "List tasks, IDs, states and dependencies."},
++    {"ToolSearch", "Discover deferred tools by exact tool_names or keyword queries. Load schema, then call DeferExecuteTool.",
++     "<available_deferred_tools>", "</available_deferred_tools>"},
++};
++
++inline std::optional<std::string> compact_description(const ToolDescription& tool,
++                                                       std::string_view original) {
++    std::string result(tool.summary);
++    if (tool.catalog_open.empty()) return result;
++    const auto start = original.find(tool.catalog_open);
++    const auto end = original.find(tool.catalog_close);
++    if (start == std::string_view::npos || end == std::string_view::npos ||
++        end < start + tool.catalog_open.size() ||
++        original.find(tool.catalog_open, start + tool.catalog_open.size()) != std::string_view::npos ||
++        original.find(tool.catalog_close, end + tool.catalog_close.size()) != std::string_view::npos) {
++        return std::nullopt;
++    }
++    result += '\n';
++    result += original.substr(start, end + tool.catalog_close.size() - start);
++    return result;
++}
++
++template<class Json>
++void remove_schema_descriptions(Json& schema) {
++    if (!schema.is_object()) return;
++    const auto description = schema.find("description");
++    if (description != schema.end() && description->is_string()) schema.erase(description);
++
++    // Visit schema-bearing keywords only. Literal defaults, examples, consts and enums
++    // may themselves contain an application field named "description".
++    for (const auto* key : {"properties", "patternProperties", "$defs", "definitions",
++                            "dependentSchemas", "dependencies"}) {
++        auto child = schema.find(key);
++        if (child != schema.end() && child->is_object()) {
++            for (auto& entry : *child) remove_schema_descriptions(entry);
++        }
++    }
++    for (const auto* key : {"allOf", "anyOf", "oneOf", "prefixItems", "items"}) {
++        auto child = schema.find(key);
++        if (child != schema.end() && child->is_array()) {
++            for (auto& entry : *child) remove_schema_descriptions(entry);
++        }
++    }
++    for (const auto* key : {"items", "additionalItems", "additionalProperties", "contains",
++                            "if", "then", "else", "not", "propertyNames", "unevaluatedItems",
++                            "unevaluatedProperties", "contentSchema"}) {
++        auto child = schema.find(key);
++        if (child != schema.end()) remove_schema_descriptions(*child);
++    }
++}
++
++} // namespace agent_adapter_detail
++
++// Apply once per request, before chat-template rendering. Uses the caller's
++// request JSON type across OpenAI Chat, OpenAI Responses, and Anthropic Messages
++// tool shapes, with no dependency on a backend, a tokenizer, or sessions.
++template<class Json>
++void adapt_agent_tools(Json& request, std::string_view user_agent,
++                       AgentAdapterMode mode = AgentAdapterMode::Automatic) {
++    if (mode == AgentAdapterMode::Off ||
++        (mode == AgentAdapterMode::Automatic && !is_workbuddy_user_agent(user_agent))) return;
++    if (!request.is_object()) return;
++    auto tools = request.find("tools");
++    if (tools == request.end() || !tools->is_array()) return;
++    for (auto& item : *tools) {
++        if (!item.is_object()) continue;
++        Json* target = nullptr;
++        const char* schema_key = nullptr;
++        auto function = item.find("function");
++        const auto type = item.find("type");
++        if (function != item.end()) {
++            if (type == item.end() || !type->is_string() ||
++                type->template get_ref<const std::string&>() != "function" ||
++                !function->is_object()) {
++                continue;
++            }
++            target = &(*function);
++            schema_key = "parameters";
++        } else if (type != item.end()) {
++            if (!type->is_string()) continue;
++            const std::string& kind = type->template get_ref<const std::string&>();
++            if (kind == "function") {
++                schema_key = "parameters";
++            } else if (kind == "custom") {
++                schema_key = "input_schema";
++            } else {
++                continue;
++            }
++            target = &item;
++        } else {
++            target = &item;
++            schema_key = "input_schema";
++        }
++
++        const auto name = target->find("name");
++        auto description = target->find("description");
++        auto schema = target->find(schema_key);
++        if (name == target->end() || !name->is_string() || description == target->end() ||
++            !description->is_string() || (schema != target->end() && !schema->is_object())) continue;
++        const std::string_view name_text = name->template get_ref<const std::string&>();
++        for (const auto& tool : agent_adapter_detail::workbuddy_descriptions) {
++            if (tool.name != name_text) continue;
++            auto summary = agent_adapter_detail::compact_description(
++                tool, description->template get_ref<const std::string&>());
++            if (summary) {
++                *description = std::string(*summary);
++                if (schema != target->end()) agent_adapter_detail::remove_schema_descriptions(*schema);
++            }
++            break;
++        }
++    }
++}
++
++} // namespace kvmem
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 3b2c129..67f4c02 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1294,6 +1294,9 @@ struct Config {
+     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
+      * leaves it inline in content for a client that reads it there. */
+     std::string reasoning_format = "auto";
++    /* --agent-adapter off|auto|workbuddy: `auto` compacts supported agent tool descriptions
++     * when User-Agent matches; `workbuddy` forces adaptation and `off` disables it. */
++    std::string agent_adapter = "auto";
+ 
+     /* ---------------- THE HTTP TRANSPORT ----------------
+      * See TransportOptions (server/http.h). */
+diff --git a/core/server/admin.cpp b/core/server/admin.cpp
+index ff9197e..d73f433 100644
+--- a/core/server/admin.cpp
++++ b/core/server/admin.cpp
+@@ -495,6 +495,7 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
+     }
+     defs["chat_template_kwargs"] = std::move(kw);
+     defs["reasoning_format"]     = opt_.reasoning_format;
++    defs["agent_adapter"]        = opt_.agent_adapter;
+ 
+     json o;
+     o["server"]           = std::move(srv);
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index 8cc7929..383f258 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -2054,10 +2054,11 @@ static std::string history_message(json msg,
+ }
+ 
+ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+-                       OaiRequest* out, ApiError* err) {
++                       OaiRequest* out, ApiError* err, std::string_view user_agent) {
+     json b;
+     RAD_TRY(parse_request_object(body, lim, &b, err));
+     RAD_TRY(vet_keys(b, Endpoint::Chat, err));
++    kvmem::adapt_agent_tools(b, user_agent, lim.agent_adapter);
+     bool reset_history = false;
+     if (!get_bool(b, "cache_reset", &reset_history, err)) return RAD_E_INVAL;
+ 
+diff --git a/core/server/oai.h b/core/server/oai.h
+index ea9b6d1..3774c0b 100644
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -13,11 +13,13 @@
+ #include "iface.h"
+ #include "rad_core.h"
+ #include "sink.h"
++#include "kvmem/agent_adapter.hpp"
+ 
+ #include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ namespace kvmem { class GeneratedHistory; }
+@@ -253,6 +255,7 @@ struct OaiLimits {
+     std::map<std::string, std::string> default_template_kwargs;
+     /* "auto" returns reasoning as reasoning_content; "none" leaves it inline in content. */
+     std::string reasoning_format = "auto";
++    kvmem::AgentAdapterMode agent_adapter = kvmem::AgentAdapterMode::Automatic;
+ };
+ 
+ /* What a request says about thinking, in any of its three spellings: `effort` when it names a
+@@ -311,7 +314,7 @@ KeyPolicy request_key_policy();
+ 
+ /* Parse. `body` is the raw request body; a malformed body is a 400 that says where. */
+ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+-                       OaiRequest* out, ApiError* err);
++                       OaiRequest* out, ApiError* err, std::string_view user_agent = {});
+ /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
+  * token ids mixed as one prompt, as llama-server reads it. */
+ int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index a8452db..4da68f0 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -55,6 +55,8 @@ Server::Server(const Deps& d, const ServerOptions& o)
+     lim_.default_template_kwargs = opt_.default_template_kwargs;
+     lim_.reasoning_effort_map = opt_.reasoning_effort_map;
+     lim_.reasoning_format = opt_.reasoning_format;
++    lim_.agent_adapter = kvmem::parse_agent_adapter_mode(opt_.agent_adapter)
++                             .value_or(kvmem::AgentAdapterMode::Automatic);
+ 
+     if (opt_.capture_query_span) odeps_.generated_history = std::make_shared<kvmem::GeneratedHistory>();
+     odeps_.tok = deps_.tok;
+@@ -1551,7 +1553,7 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
+     if (auto no = refuse_text(req.peer)) return *no;
+     OaiRequest r;
+     ApiError err;
+-    if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
++    if (parse_chat_request(req.body, odeps_, lim_, &r, &err, req.header("User-Agent")) < 0)
+         return error_response(err, req.peer);
+     return serve(req, r);
+ }
+@@ -1565,7 +1567,7 @@ HttpResponse Server::handle_apply_template(const HttpRequest& req) {
+                                                   "this model was loaded without one"), req.peer);
+     OaiRequest r;
+     ApiError err;
+-    if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
++    if (parse_chat_request(req.body, odeps_, lim_, &r, &err, req.header("User-Agent")) < 0)
+         return error_response(err, req.peer);
+     json o;
+     o["prompt"] = r.prompts.empty() ? std::string() : r.prompts[0].text;
+@@ -1586,7 +1588,8 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
+     ApiError err;
+     OaiRequest r;
+     if ((to_chat && to_chat(req.body, lim_, &chat, nullptr, &err) < 0) ||
+-        parse_chat_request(to_chat ? chat : req.body, odeps_, lim_, &r, &err) < 0)
++        parse_chat_request(to_chat ? chat : req.body, odeps_, lim_, &r, &err,
++                           req.header("User-Agent")) < 0)
+         return error_response(err, req.peer, shape);
+     json o;
+     if (object) o["object"] = object;
+@@ -1605,7 +1608,7 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
+     ApiError err;
+     OaiRequest r;
+     if (anthropic_to_chat(req.body, lim_, &chat, &label, &err, &cm) < 0 ||
+-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
++        parse_chat_request(chat, odeps_, lim_, &r, &err, req.header("User-Agent")) < 0)
+         return error_response(err, req.peer, ApiShape::Anthropic);
+     r.shape = ApiShape::Anthropic;
+     r.context_management = cm;
+@@ -1786,7 +1789,7 @@ HttpResponse Server::handle_responses(const HttpRequest& req) {
+     OaiRequest r;
+     std::map<std::string, std::pair<std::string, std::string>> ns;
+     if (responses_to_chat(req.body, lim_, &chat, &echo, &err, &ns) < 0 ||
+-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
++        parse_chat_request(chat, odeps_, lim_, &r, &err, req.header("User-Agent")) < 0)
+         return error_response(err, req.peer);
+     r.shape = ApiShape::Responses;
+     r.tool_namespace = std::move(ns);
+diff --git a/core/server/server.h b/core/server/server.h
+index d2c3e5a..04e055a 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -164,6 +164,7 @@ struct ServerOptions {
+     /* --reasoning-effort-map. See OaiLimits::reasoning_effort_map. */
+     std::map<std::string, std::string> reasoning_effort_map;
+     std::string reasoning_format = "auto";
++    std::string agent_adapter = "auto";
+     bool        allow_image = false;
+     bool        allow_video = false;
+     bool        allow_audio = false;

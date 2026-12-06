@@ -533,6 +533,10 @@ if (KVMEM_BUILD_SERVER_TESTS)
     target_include_directories(kvmem-server-options-test PRIVATE tools kvmem/include backends/llamacpp/include backends/llamacpp/ggml/include)
     add_test(NAME kvmem-server-options-test COMMAND kvmem-server-options-test)
 
+    add_executable(kvmem-agent-adapter-test tests/agent-adapter-nlohmann-test.cpp)
+    target_include_directories(kvmem-agent-adapter-test PRIVATE kvmem/include backends/llamacpp/vendor)
+    add_test(NAME kvmem-agent-adapter-test COMMAND kvmem-agent-adapter-test)
+
     find_package(Threads REQUIRED)
     add_executable(kvmem-monitor-test tests/monitor-test.cpp)
     target_include_directories(kvmem-monitor-test PRIVATE kvmem/include backends/llamacpp/vendor ${CUDAToolkit_INCLUDE_DIRS})

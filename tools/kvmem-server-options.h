@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "kvmem/agent_adapter.hpp"
 #include "kvmem/cli_options.h"
 #include <algorithm>
 #include <cctype>
@@ -84,6 +85,7 @@ struct kvmem_server_options : kvmem::CliOptions {
     llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool flash_attn_set = false;
     llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO;
+    kvmem::AgentAdapterMode agent_adapter = kvmem::AgentAdapterMode::Automatic;
     std::string alias;
     std::vector<std::string> api_keys;
     int timeout = 1800; // Preserve KVMem's long-request default.
@@ -240,6 +242,11 @@ struct kvmem_server_options : kvmem::CliOptions {
             else if (value == "mmap+mlock") load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
             else if (value == "dio") load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
             else throw std::invalid_argument("--load-mode requires auto, none, mmap, mlock, mmap+mlock or dio");
+        } else if (arg == "--agent-adapter") {
+            const std::string value = need(arg.c_str());
+            const auto mode = kvmem::parse_agent_adapter_mode(value);
+            if (!mode) throw std::invalid_argument("--agent-adapter requires off, auto or workbuddy");
+            agent_adapter = *mode;
         } else {
             return false;
         }

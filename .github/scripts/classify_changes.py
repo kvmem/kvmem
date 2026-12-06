@@ -108,6 +108,7 @@ HOST_CORE_EXACT_PATHS = {
 
 HOST_SERVER_TEST_PATHS = {
     'scripts/test_server_portable.sh',
+    'tests/agent-adapter-nlohmann-test.cpp',
     'tests/http-pool-test.cpp',
     'tests/http-host-memory-test.cpp',
     'tests/reasoning-budget-test.cpp',

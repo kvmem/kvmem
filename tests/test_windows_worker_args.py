@@ -110,6 +110,19 @@ class Worker {
                 '-CpuVisionIdleSeconds', '12', '-WorkerArgs', '--cpu-vision-idle-seconds', '2'])
             self.assertNotEqual(conflict.returncode, 0)
 
+    def test_agent_adapter_option_and_conflict(self):
+        for shell in SHELLS:
+            default_args = self.plan(self.run_launcher(shell, 'start-backend.ps1', []))['argv']
+            self.assertNotIn('--agent-adapter', default_args)
+            auto_args = self.plan(self.run_launcher(shell, 'start-backend.ps1', ['-AgentAdapter', 'auto']))['argv']
+            self.assertNotIn('--agent-adapter', auto_args)
+            for mode in ('off', 'workbuddy'):
+                args = self.plan(self.run_launcher(shell, 'start-backend.ps1', ['-AgentAdapter', mode]))['argv']
+                self.assertEqual(args[args.index('--agent-adapter') + 1], mode)
+            conflict = self.run_launcher(shell, 'start-backend.ps1',
+                ['-AgentAdapter', 'off', '-WorkerArgs', '--agent-adapter', 'workbuddy'])
+            self.assertNotEqual(conflict.returncode, 0)
+
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='kvmem-argv-')

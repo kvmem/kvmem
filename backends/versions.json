@@ -101,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218",
+    "patched_tree": "90c338f778a016a36c6dc2c6ce715467b2baec33",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -255,6 +255,15 @@
           "ninfer-generated-history-multimodal"
         ],
         "after_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218"
+      },
+      {
+        "id": "ninfer-shared-agent-adapter",
+        "path": "backends/patches/ninfer-shared-agent-adapter.patch",
+        "sha256": "15372c8323a9981e585ee3adb03a28a0eee1aed9392741039de85ac43a839e36",
+        "requires": [
+          "ninfer-startup-stats"
+        ],
+        "after_tree": "90c338f778a016a36c6dc2c6ce715467b2baec33"
       }
     ]
   },
@@ -264,7 +273,7 @@
     "base_commit": "df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching).",
-    "patched_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
+    "patched_tree": "6898aa709b33bb6e54e5baed4908c7e550db05f0",
     "patches": [
       {
         "id": "kvmem",
@@ -313,6 +322,16 @@
         ],
         "after_tree": "bff28457511ea759b632bda2af8d4a8abc51de71",
         "source": "Unlock GPU elastic (on-demand) vision on CUDA strata-poly (restricting the stale non-elastic guard to HIP), guard PolyStrata tight-VRAM headroom with 16 MiB floor-rounding tolerance and clean CPU fallback + expert restore, add a 200 ms WDDM settle delay before expert refill on idle unload, report vision_residency/vision_elastic in /props, and add PolyElasticVision unit tests."
+      },
+      {
+        "id": "polystrata-agent-adapter",
+        "path": "backends/patches/polystrata-agent-adapter.patch",
+        "sha256": "3dca79e80b85bb8f0a991de080047c6d992a733cff205986c914a43e625ebb48",
+        "requires": [
+          "polystrata-vision-overlay"
+        ],
+        "after_tree": "6898aa709b33bb6e54e5baed4908c7e550db05f0",
+        "source": "Shared WorkBuddy agent tool-description adapter across /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, and /v1/responses (--agent-adapter off|auto|workbuddy)."
       }
     ]
   }

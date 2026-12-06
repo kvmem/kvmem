@@ -517,7 +517,9 @@ class PlanTest(unittest.TestCase):
                                  RecentTokens=64, Context=2048)),
                  ('llamacpp', dict(KvTypeK='q8_0', KvTypeV='q4_0', MaxTokens=0,
                                    ThinkingBudget=0, PreserveThinking=False, Concurrency=2)),
-                 ('llamacpp', dict(SpeculativeMode='mtp', DraftTokens=3, ReasoningEffort='high'))]
+                 ('llamacpp', dict(SpeculativeMode='mtp', DraftTokens=3, ReasoningEffort='high',
+                                   AgentAdapter='workbuddy')),
+                 ('ninfer', dict(AgentAdapter='off'))]
         for backend, values in cases:
             with self.subTest(backend=backend, values=values):
                 data = self.config(backend)
@@ -534,6 +536,27 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(new['argv'], old['argv'])
                 self.assertEqual(new['token_settings'], old['token_settings'])
                 self.assertEqual(new['environment'], old['environment'])
+
+    def test_agent_adapter_contract(self):
+        for backend in ('ninfer', 'llamacpp'):
+            for mode in (None, '', 'auto'):
+                kw = {} if mode is None else {'AgentAdapter': mode}
+                argv = self.plan(backend, **kw)['argv']
+                self.assertNotIn('--agent-adapter', argv)
+            for mode in ('off', 'workbuddy'):
+                plan = self.plan(backend, AgentAdapter=mode)
+                argv = plan['argv']
+                self.assertEqual(argv[argv.index('--agent-adapter') + 1], mode)
+                self.assertEqual(plan['effective_parameters']['AgentAdapter'], mode)
+        self.assertEqual(
+            normalize({'schema_version': 1, 'parameters': dict(
+                Backend='polystrata', Model=str(self.models['llamacpp']),
+                Worker=str(self.worker), Gpu=GPU, AgentAdapter='workbuddy')},
+                ['polystrata'])['parameters']['AgentAdapter'],
+            'workbuddy',
+        )
+        with self.assertRaisesRegex(ValueError, 'AgentAdapter must be auto, workbuddy or off'):
+            self.plan('ninfer', AgentAdapter='invalid')
 
 
 if __name__ == '__main__':

@@ -335,5 +335,17 @@ Agent 2
         self.assertEqual(devices[0]['memory_mib'],'32624')
         self.assertEqual(devices[0]['vendor'],'amd')
 
+    def test_agent_adapter_contract(self):
+        for mode in (None, '', 'auto'):
+            kw = {} if mode is None else {'AgentAdapter': mode}
+            self.assertNotIn('--agent-adapter', self.plan(**kw)['argv'])
+        for mode in ('off', 'workbuddy'):
+            plan = self.plan(AgentAdapter=mode)
+            args = plan['argv']
+            self.assertEqual(args[args.index('--agent-adapter') + 1], mode)
+            self.assertEqual(plan['effective_parameters']['AgentAdapter'], mode)
+        with self.assertRaisesRegex(ValueError, 'AgentAdapter must be auto, workbuddy or off'):
+            self.plan(AgentAdapter='invalid')
+
 
 if __name__=='__main__':unittest.main()

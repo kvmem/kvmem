@@ -233,5 +233,25 @@ int main() {
     check(!o.metrics);
     parse("--metrics", "");
     check(o.metrics);
+    check(kvmem_server_options{}.agent_adapter == kvmem::AgentAdapterMode::Automatic);
+    check(o.agent_adapter == kvmem::AgentAdapterMode::Automatic);
+    parse("--agent-adapter", "off");
+    check(o.agent_adapter == kvmem::AgentAdapterMode::Off);
+    parse("--agent-adapter", "workbuddy");
+    check(o.agent_adapter == kvmem::AgentAdapterMode::WorkBuddy);
+    parse("--agent-adapter", "auto");
+    check(o.agent_adapter == kvmem::AgentAdapterMode::Automatic);
+    {
+        kvmem_server_options no_kvmem;
+        check(no_kvmem.parse("--no-kvmem", [](const char *) { return ""; }));
+        check(no_kvmem.parse("--agent-adapter", [](const char *) { return "workbuddy"; }));
+        no_kvmem.resolve();
+        check(!no_kvmem.enabled && no_kvmem.agent_adapter == kvmem::AgentAdapterMode::WorkBuddy);
+    }
+    for (const char * bad : {"", "disabled", "on", "WorkBuddy"})
+        rejects([&] { parse("--agent-adapter", bad); });
+    rejects([&] { o.parse("--agent-adapter", [](const char *) -> const char * {
+        throw std::invalid_argument("missing value");
+    }); });
     std::puts("server options: passed");
 }

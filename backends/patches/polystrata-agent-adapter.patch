@@ -1,0 +1,643 @@
+diff --git a/terminal/serve/agent_adapter.py b/terminal/serve/agent_adapter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..000fb16df624219e3da3fe598808312c702481d7
+--- /dev/null
++++ b/terminal/serve/agent_adapter.py
+@@ -0,0 +1,206 @@
++"""Shared WorkBuddy tool-description adapter for PolyStrata frontend routes."""
++from __future__ import annotations
++
++AGENT_ADAPTER_MODES = ("off", "auto", "workbuddy")
++
++_TOKEN_CHARS = frozenset(
++    "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
++)
++
++WORKBUDDY_DESCRIPTIONS = (
++    ("Bash", "Run Bash. Prefer file tools. Keep sandboxing on. Retrieve background results with TaskOutput.", "", ""),
++    ("DeferExecuteTool", "Invoke the exact deferred tool with parameters from ToolSearch.", "", ""),
++    ("Edit", "Replace exact text in a file. Read it first. Use replace_all deliberately.", "", ""),
++    ("Glob", "Find paths matching a glob.", "", ""),
++    ("Grep", "Find regex matches in files. Choose paths, count or content.", "", ""),
++    ("MultiEdit", "Read the file first. Apply exact replacements in order.", "", ""),
++    ("PowerShell", "Run Windows PowerShell. Prefer file tools. Keep sandboxing on.", "", ""),
++    ("Read", "Read a file by absolute path. Use ViewImage for images.", "", ""),
++    ("TaskCreate", "Create a task with a concrete subject and description.", "", ""),
++    ("TaskGet", "Get a task and dependencies by ID.", "", ""),
++    ("TaskOutput", "Retrieve output of a background task. Block only when needed.", "", ""),
++    ("TaskUpdate", "Update a task by ID. Mark complete after verification.", "", ""),
++    ("ViewImage", "Inspect an image file.", "", ""),
++    ("WebFetch", "Fetch a known URL.", "", ""),
++    ("WebSearch", "Search the web using focused queries. Cite sources used.", "", ""),
++    ("Write", "Write or overwrite a file. Read existing files first. Prefer Edit for targeted changes.", "", ""),
++    ("automation_update", "Manage scheduled automations. Supply schedule, time zone and prompt for recurring changes.", "", ""),
++    ("present_files", "Present existing local deliverables to the user.", "", ""),
++    ("show_widget", "Render a widget using widget_guidelines.", "", ""),
++    ("widget_guidelines", "Get authoring rules for the requested widget modules.", "", ""),
++    ("Agent", "Delegate an independent task. Match subagent_type to its access. Assign research only to read-only agents.",
++     "<avaliable_subagents>", "</avaliable_subagents>"),
++    ("Skill", "Load a matching skill before acting. Skip already-loaded skills. Use ToolSearch for names in the deferred directory.",
++     "<available_skills>", "</available_skills>"),
++    ("TaskList", "List tasks, IDs, states and dependencies.", "", ""),
++    ("ToolSearch", "Discover deferred tools by exact tool_names or keyword queries. Load schema, then call DeferExecuteTool.",
++     "<available_deferred_tools>", "</available_deferred_tools>"),
++)
++
++_WORKBUDDY_BY_NAME = {entry[0]: entry for entry in WORKBUDDY_DESCRIPTIONS}
++
++SCHEMA_OBJECT_MAP_KEYS = (
++    "properties",
++    "patternProperties",
++    "$defs",
++    "definitions",
++    "dependentSchemas",
++    "dependencies",
++)
++SCHEMA_ARRAY_KEYS = ("allOf", "anyOf", "oneOf", "prefixItems", "items")
++SCHEMA_CHILD_KEYS = (
++    "items",
++    "additionalItems",
++    "additionalProperties",
++    "contains",
++    "if",
++    "then",
++    "else",
++    "not",
++    "propertyNames",
++    "unevaluatedItems",
++    "unevaluatedProperties",
++    "contentSchema",
++)
++
++
++def parse_agent_adapter_mode(value) -> str:
++    if isinstance(value, str) and value in AGENT_ADAPTER_MODES:
++        return value
++    raise ValueError(f'agent_adapter must be "off", "auto" or "workbuddy", not {value!r}')
++
++
++def is_workbuddy_user_agent(user_agent: str) -> bool:
++    if not isinstance(user_agent, str) or not user_agent:
++        return False
++    comment_depth = 0
++    index = 0
++    length = len(user_agent)
++    while index < length:
++        ch = user_agent[index]
++        if comment_depth:
++            if ch == "(":
++                comment_depth += 1
++            elif ch == ")":
++                comment_depth -= 1
++            index += 2 if ch == "\\" and index + 1 < length else 1
++            continue
++        if ch in ("(", " ", "\t"):
++            if ch == "(":
++                comment_depth += 1
++            index += 1
++            continue
++        end = length
++        for sep in (" ", "\t", "("):
++            pos = user_agent.find(sep, index)
++            if pos != -1 and pos < end:
++                end = pos
++        product = user_agent[index:end]
++        if product.startswith("WorkBuddy/") and len(product) > len("WorkBuddy/"):
++            version = product[len("WorkBuddy/"):]
++            if all(c in _TOKEN_CHARS for c in version):
++                return True
++        if end == length:
++            break
++        index = end
++    return False
++
++
++def should_adapt_agent_tools(user_agent: str, mode: str = "auto") -> bool:
++    mode = parse_agent_adapter_mode(mode)
++    if mode == "off":
++        return False
++    if mode == "auto":
++        return is_workbuddy_user_agent(user_agent)
++    return True
++
++
++def compact_description(entry: tuple[str, str, str, str], original: str) -> str | None:
++    _, summary, catalog_open, catalog_close = entry
++    if not catalog_open:
++        return summary
++    start = original.find(catalog_open)
++    end = original.find(catalog_close)
++    if (
++        start == -1
++        or end == -1
++        or end < start + len(catalog_open)
++        or original.find(catalog_open, start + len(catalog_open)) != -1
++        or original.find(catalog_close, end + len(catalog_close)) != -1
++    ):
++        return None
++    return summary + "\n" + original[start : end + len(catalog_close)]
++
++
++def remove_schema_descriptions(schema) -> None:
++    if not isinstance(schema, dict):
++        return
++    if isinstance(schema.get("description"), str):
++        del schema["description"]
++
++    # Visit schema-bearing keywords only. Literal defaults, examples, consts and enums
++    # may themselves contain an application field named "description".
++    for key in SCHEMA_OBJECT_MAP_KEYS:
++        child = schema.get(key)
++        if isinstance(child, dict):
++            for entry in child.values():
++                remove_schema_descriptions(entry)
++    for key in SCHEMA_ARRAY_KEYS:
++        child = schema.get(key)
++        if isinstance(child, list):
++            for entry in child:
++                remove_schema_descriptions(entry)
++    for key in SCHEMA_CHILD_KEYS:
++        if key in schema:
++            remove_schema_descriptions(schema[key])
++
++
++def adapt_agent_tools(request, user_agent: str, mode: str = "auto") -> None:
++    if not should_adapt_agent_tools(user_agent, mode):
++        return
++    if not isinstance(request, dict):
++        return
++    tools = request.get("tools")
++    if not isinstance(tools, list):
++        return
++    for item in tools:
++        if not isinstance(item, dict):
++            continue
++        if "function" in item:
++            kind = item.get("type")
++            function = item.get("function")
++            if not isinstance(kind, str) or kind != "function" or not isinstance(function, dict):
++                continue
++            target = function
++            schema_key = "parameters"
++        elif "type" in item:
++            kind = item.get("type")
++            if not isinstance(kind, str):
++                continue
++            if kind == "function":
++                schema_key = "parameters"
++            elif kind == "custom":
++                schema_key = "input_schema"
++            else:
++                continue
++            target = item
++        else:
++            target = item
++            schema_key = "input_schema"
++
++        name = target.get("name")
++        description = target.get("description")
++        has_schema = schema_key in target
++        schema = target.get(schema_key)
++        if not isinstance(name, str) or not isinstance(description, str):
++            continue
++        if has_schema and not isinstance(schema, dict):
++            continue
++        entry = _WORKBUDDY_BY_NAME.get(name)
++        if entry is None:
++            continue
++        summary = compact_description(entry, description)
++        if summary is not None:
++            target["description"] = summary
++            if has_schema:
++                remove_schema_descriptions(schema)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 48a2d9f67c6676922e70cbdbbcbbc13e27f71274..2a7c94fcc5ad5577a3cad346995d3e10bafe6cf3 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -40,6 +40,7 @@ import base64
+ import hashlib
+ import hmac
+ import codecs
++import copy
+ import json
+ import math
+ import os
+@@ -70,6 +71,7 @@ from urllib.parse import parse_qs, urlsplit, unquote
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / "tools"))
+ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
++from serve.agent_adapter import adapt_agent_tools, parse_agent_adapter_mode, should_adapt_agent_tools
+ from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
+     anthropic_collect,
+ )
+@@ -5042,6 +5044,7 @@ class Service:
+         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+         self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
++        self.agent_adapter = "auto"                   # off | auto | workbuddy
+         self.shared = {}                              # sampling defaults for every client (POST /settings)
+         self.shared_path = None                       # where they are kept between starts (next to the config)
+         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
+@@ -9956,6 +9959,7 @@ def make_handler(svc: Service):
+                     self.cancel = threading.Event()
+                     self._watch_client(self.cancel)
+                     self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
++                user_agent = self.headers.get("User-Agent", "")
+                 if path == "/v1/responses":
+                     self._responses(req)
+                 elif path.startswith("/slots/"):
+@@ -9968,10 +9972,13 @@ def make_handler(svc: Service):
+                                                      "the engine again", "type": "server_error"}}
+                     self._json(code, body)
+                 elif path == "/v1/chat/completions":
++                    adapt_agent_tools(req, user_agent, svc.agent_adapter)
+                     self._openai(req)
+                 elif path == "/v1/messages":
++                    adapt_agent_tools(req, user_agent, svc.agent_adapter)
+                     self._anthropic(req)
+                 elif path == "/v1/messages/count_tokens":
++                    adapt_agent_tools(req, user_agent, svc.agent_adapter)
+                     self._count_tokens(req)
+                 elif path == "/v1/images/generations":
+                     self._images(req)
+@@ -10744,7 +10751,12 @@ def make_handler(svc: Service):
+                     and req.get('max_output_tokens') in (0, -1)):
+                 raise ResponsesError('max_output_tokens must be positive when specified', 'max_output_tokens')
+             messages = responses_api.input_messages(req)
+-            tools, names, skipped = responses_api.request_tools(req)
++            prompt_req = req
++            user_agent = self.headers.get("User-Agent", "") if hasattr(self, "headers") else ""
++            if should_adapt_agent_tools(user_agent, svc.agent_adapter) and isinstance(req.get("tools"), list):
++                prompt_req = {**req, "tools": copy.deepcopy(req["tools"])}
++                adapt_agent_tools(prompt_req, user_agent, svc.agent_adapter)
++            tools, names, skipped = responses_api.request_tools(prompt_req)
+             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
+             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+             try:
+@@ -10777,7 +10789,7 @@ def make_handler(svc: Service):
+             svc.load()
+             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
+             # starts as the cached one did; the parser and the response keep the request's own tools
+-            shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
++            shown = responses_api.prompt_tools(prompt_req, tools) if svc.codex_compaction_cache else tools
+             try:
+                 try:
+                     ids, thinking, max_new = svc.prepare(messages, shown, kw, svc.output_limit(req, "max_output_tokens"), force=force,
+@@ -11255,6 +11267,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+         loops = "recover"
+     if loops is not False and loops not in ("stop", "recover"):
+         raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
++    raw_agent_adapter = over["agent_adapter"] if "agent_adapter" in over else cfg.get("agent_adapter")
++    agent_adapter = "auto" if raw_agent_adapter is None else parse_agent_adapter_mode(raw_agent_adapter)
+     try:
+         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
+     except (TypeError, ValueError):
+@@ -11295,6 +11309,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+         # strata-poly models use their declared arch (e.g. qwen4exp, inkling2_loop) or keep their own defaults
+         "model_arch": cfg.get("arch") if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
+         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
++        "agent_adapter": agent_adapter,
+     }
+ 
+ 
+@@ -11611,6 +11626,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     ap.add_argument("--no-fit-max-tokens", action="store_true",
+                     help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
+                          "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
++    ap.add_argument("--agent-adapter", choices=["off", "auto", "workbuddy"], default=None,
++                    help="compact verbose tool descriptions for supported agent clients (off | auto | workbuddy; "
++                         "also \"agent_adapter\" in the config; default: auto)")
+     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
+                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
+                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
+@@ -11816,7 +11834,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
+     lazy = False
+     overrides = {"fit_max_tokens": True if a.fit_max_tokens else False if a.no_fit_max_tokens else None, "idle_unload_s": a.idle_unload,
+-                 "min_free_vram_mib": a.min_free_vram_mib, "before_load": a.before_load}
++                 "min_free_vram_mib": a.min_free_vram_mib, "before_load": a.before_load,
++                 "agent_adapter": a.agent_adapter}
+     if a.pin_dir is not None:
+         overrides["pin_dir"] = a.pin_dir
+     if a.cache_dir is not None:
+diff --git a/terminal/serve/test_agent_adapter.py b/terminal/serve/test_agent_adapter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..84eb38b97aaf1ebe467d1f757bb84cded378865b
+--- /dev/null
++++ b/terminal/serve/test_agent_adapter.py
+@@ -0,0 +1,315 @@
++"""Tests for the shared WorkBuddy agent tool-description adapter in PolyStrata."""
++from __future__ import annotations
++
++import copy
++import json
++import sys
++import unittest
++import urllib.error
++import urllib.request
++from pathlib import Path
++from unittest import mock
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from serve import server  # noqa: E402
++from serve.agent_adapter import (  # noqa: E402
++    adapt_agent_tools,
++    is_workbuddy_user_agent,
++    parse_agent_adapter_mode,
++)
++from serve.frontend import ChatTemplate  # noqa: E402
++
++
++ROOT = Path(__file__).resolve().parents[1]
++WORKBUDDY_UA = "CLI/2.176.0 WorkBuddy/2.176.0"
++
++
++class AgentAdapterUnitTest(unittest.TestCase):
++    def test_detection_and_modes(self):
++        self.assertTrue(is_workbuddy_user_agent(WORKBUDDY_UA))
++        self.assertTrue(is_workbuddy_user_agent("WorkBuddy/1.0"))
++        self.assertTrue(is_workbuddy_user_agent("CLI/2.176.0 (comment) WorkBuddy/2.176.0"))
++        for ua in (
++            "",
++            "OtherWorkBuddy/1.0",
++            "curl/8.0",
++            "CLI/2.176.0 WorkBuddy/",
++            "CLI/2.176.0 (like WorkBuddy/2.176.0)",
++            "CLI/2.176.0 (nested (product WorkBuddy/2.176.0) comment)",
++            r"CLI/2.176.0 (escaped \) WorkBuddy/2.176.0)",
++            "CLI/2.176.0 WorkBuddy/2.176.0)",
++        ):
++            with self.subTest(ua=ua):
++                self.assertFalse(is_workbuddy_user_agent(ua))
++
++        for mode in ("off", "auto", "workbuddy"):
++            self.assertEqual(parse_agent_adapter_mode(mode), mode)
++        for bad in ("", "on", "disabled", "WorkBuddy", None, True):
++            with self.subTest(bad=bad), self.assertRaises(ValueError):
++                parse_agent_adapter_mode(bad)
++
++    def test_adapts_three_shapes_and_preserves_catalogs_and_literals(self):
++        write_schema = {
++            "type": "object",
++            "description": "Root Write schema notes",
++            "additionalProperties": False,
++            "properties": {
++                "file_path": {"type": "string", "description": "Absolute file path"},
++                "description": {
++                    "type": "object",
++                    "description": "Field named description",
++                    "default": {"description": "Default literal"},
++                    "enum": [{"description": "Enum literal"}],
++                    "properties": {"description": {"const": {"description": "Const literal"}}},
++                },
++            },
++            "required": ["file_path"],
++        }
++        payload = {
++            "messages": [{"role": "user", "content": "Edit a file"}],
++            "tools": [
++                {
++                    "type": "function",
++                    "function": {
++                        "name": "Write",
++                        "description": "Long Write instructions",
++                        "parameters": copy.deepcopy(write_schema),
++                    },
++                },
++                {
++                    "type": "function",
++                    "name": "Edit",
++                    "description": "Long Edit instructions",
++                    "parameters": {
++                        "type": "object",
++                        "description": "Edit root notes",
++                        "properties": {"old_string": {"type": "string", "description": "Old string"}},
++                    },
++                },
++                {
++                    "name": "Read",
++                    "description": "Long Read instructions",
++                    "input_schema": {
++                        "type": "object",
++                        "description": "Read root notes",
++                        "properties": {"file_path": {"type": "string", "description": "Path"}},
++                    },
++                },
++                {
++                    "type": "function",
++                    "function": {
++                        "name": "ToolSearch",
++                        "description": "Preamble\n<available_deferred_tools>\nns__a: Desc\n</available_deferred_tools>\nTail",
++                    },
++                },
++                {
++                    "type": "function",
++                    "function": {
++                        "name": "Skill",
++                        "description": "Skill preamble\n<available_skills>\n- workbuddy-pptx\n</available_skills>",
++                    },
++                },
++                {
++                    "type": "function",
++                    "function": {
++                        "name": "Agent",
++                        "description": "Agent preamble\n<avaliable_subagents>\n- research\n</avaliable_subagents>",
++                    },
++                },
++                {
++                    "type": "function",
++                    "function": {
++                        "name": "UnknownMcpTool",
++                        "description": "Keep unknown",
++                        "parameters": {"description": "Keep unknown param"},
++                    },
++                },
++            ],
++        }
++
++        untouched = copy.deepcopy(payload)
++        adapt_agent_tools(untouched, "curl/8.0", "auto")
++        self.assertEqual(untouched, payload)
++        adapt_agent_tools(untouched, WORKBUDDY_UA, "off")
++        self.assertEqual(untouched, payload)
++
++        adapted = copy.deepcopy(payload)
++        adapt_agent_tools(adapted, WORKBUDDY_UA, "auto")
++        fn0 = adapted["tools"][0]["function"]
++        self.assertEqual(
++            fn0["description"],
++            "Write or overwrite a file. Read existing files first. Prefer Edit for targeted changes.",
++        )
++        self.assertNotIn("description", fn0["parameters"])
++        self.assertNotIn("description", fn0["parameters"]["properties"]["file_path"])
++        self.assertNotIn("description", fn0["parameters"]["properties"]["description"])
++        self.assertEqual(
++            fn0["parameters"]["properties"]["description"]["default"]["description"],
++            "Default literal",
++        )
++        self.assertEqual(
++            fn0["parameters"]["properties"]["description"]["enum"][0]["description"],
++            "Enum literal",
++        )
++        self.assertEqual(
++            fn0["parameters"]["properties"]["description"]["properties"]["description"]["const"]["description"],
++            "Const literal",
++        )
++
++        self.assertEqual(
++            adapted["tools"][1]["description"],
++            "Replace exact text in a file. Read it first. Use replace_all deliberately.",
++        )
++        self.assertNotIn("description", adapted["tools"][1]["parameters"])
++        self.assertEqual(
++            adapted["tools"][2]["description"],
++            "Read a file by absolute path. Use ViewImage for images.",
++        )
++        self.assertNotIn("description", adapted["tools"][2]["input_schema"])
++
++        self.assertIn("<available_deferred_tools>\nns__a: Desc\n</available_deferred_tools>", adapted["tools"][3]["function"]["description"])
++        self.assertIn("<available_skills>\n- workbuddy-pptx\n</available_skills>", adapted["tools"][4]["function"]["description"])
++        self.assertIn("<avaliable_subagents>\n- research\n</avaliable_subagents>", adapted["tools"][5]["function"]["description"])
++        self.assertEqual(adapted["tools"][6], payload["tools"][6])
++
++        # Idempotent and explicit workbuddy mode without UA
++        replay = copy.deepcopy(adapted)
++        adapt_agent_tools(replay, WORKBUDDY_UA, "auto")
++        self.assertEqual(replay, adapted)
++
++        forced = copy.deepcopy(payload)
++        adapt_agent_tools(forced, "", "workbuddy")
++        self.assertEqual(forced, adapted)
++
++    def test_malformed_catalog_is_preserved(self):
++        for bad in (
++            "Missing close <available_deferred_tools> catalog",
++            "</available_deferred_tools><available_deferred_tools>x</available_deferred_tools>",
++            "<available_deferred_tools>x</available_deferred_tools></available_deferred_tools>",
++        ):
++            req = {"tools": [{"type": "function", "function": {"name": "ToolSearch", "description": bad}}]}
++            orig = copy.deepcopy(req)
++            adapt_agent_tools(req, WORKBUDDY_UA, "auto")
++            self.assertEqual(req, orig)
++
++
++class AgentAdapterHTTPTest(unittest.TestCase):
++    def setUp(self):
++        self.tok = server.ByteTokenizer()
++        self.engine = server.MockEngine(self.tok, "ok", max_context=2048)
++        self.svc = server.Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        self.httpd = server.serve(self.svc, port=0)
++        self.addCleanup(self.httpd.server_close)
++        self.addCleanup(self.httpd.shutdown)
++        self.base = "http://127.0.0.1:" + str(self.httpd.server_address[1])
++
++    def post(self, path, body, user_agent):
++        req = urllib.request.Request(
++            self.base + path,
++            data=json.dumps(body).encode("utf-8"),
++            headers={"Content-Type": "application/json", "User-Agent": user_agent},
++        )
++        with urllib.request.urlopen(req, timeout=10) as response:
++            return response.code, json.load(response)
++
++    def test_routes_adapt_workbuddy_prompts_without_altering_responses_echo(self):
++        captured = []
++        original_prepare = self.svc.prepare
++        original_encode = self.svc.encode_prompt
++
++        def spy_prepare(messages, tools=None, template_kwargs=None, *args, **kwargs):
++            captured.append(copy.deepcopy(tools))
++            return original_prepare(messages, tools, template_kwargs, *args, **kwargs)
++
++        def spy_encode(messages, tools=None, template_kwargs=None, *args, **kwargs):
++            captured.append(copy.deepcopy(tools))
++            return original_encode(messages, tools, template_kwargs, *args, **kwargs)
++
++        verbose = "VERY_VERBOSE_WRITE_BODY_THAT_MUST_BE_COMPACTED"
++        chat_body = {
++            "messages": [{"role": "user", "content": "hi"}],
++            "tools": [{
++                "type": "function",
++                "function": {
++                    "name": "Write",
++                    "description": verbose,
++                    "parameters": {
++                        "type": "object",
++                        "description": "ROOT_SCHEMA_NOTE",
++                        "properties": {"file_path": {"type": "string", "description": "PROP_NOTE"}},
++                    },
++                },
++            }],
++        }
++        anthropic_body = {
++            "messages": [{"role": "user", "content": "hi"}],
++            "max_tokens": 16,
++            "tools": [{
++                "name": "Write",
++                "description": verbose,
++                "input_schema": {
++                    "type": "object",
++                    "description": "ROOT_SCHEMA_NOTE",
++                    "properties": {"file_path": {"type": "string", "description": "PROP_NOTE"}},
++                },
++            }],
++        }
++        responses_body = {
++            "input": "hi",
++            "store": False,
++            "tools": [{
++                "type": "function",
++                "name": "Write",
++                "description": verbose,
++                "parameters": {
++                    "type": "object",
++                    "description": "ROOT_SCHEMA_NOTE",
++                    "properties": {"file_path": {"type": "string", "description": "PROP_NOTE"}},
++                },
++            }],
++        }
++
++        with mock.patch.object(self.svc, "prepare", side_effect=spy_prepare), \
++                mock.patch.object(self.svc, "encode_prompt", side_effect=spy_encode):
++            for path, body in (
++                ("/v1/chat/completions", chat_body),
++                ("/v1/messages", anthropic_body),
++                ("/v1/messages/count_tokens", anthropic_body),
++                ("/v1/responses", responses_body),
++            ):
++                captured.clear()
++                status, reply = self.post(path, body, WORKBUDDY_UA)
++                self.assertEqual(status, 200)
++                rendered_tools = captured[-1]
++                self.assertEqual(len(rendered_tools), 1)
++                fn = rendered_tools[0].get("function", rendered_tools[0])
++                self.assertEqual(
++                    fn["description"],
++                    "Write or overwrite a file. Read existing files first. Prefer Edit for targeted changes.",
++                )
++                params = fn["parameters"]
++                self.assertNotIn("description", params)
++                self.assertNotIn("description", params["properties"]["file_path"])
++                if path == "/v1/responses":
++                    self.assertEqual(reply["tools"][0]["description"], verbose)
++                    self.assertEqual(reply["tools"][0]["parameters"]["description"], "ROOT_SCHEMA_NOTE")
++
++            # Non-WorkBuddy User-Agent stays untouched when mode == auto
++            captured.clear()
++            status, _ = self.post("/v1/chat/completions", chat_body, "curl/8.0")
++            self.assertEqual(status, 200)
++            fn = captured[-1][0].get("function", captured[-1][0])
++            self.assertEqual(fn["description"], verbose)
++
++            # mode == off leaves WorkBuddy untouched
++            self.svc.agent_adapter = "off"
++            captured.clear()
++            status, _ = self.post("/v1/chat/completions", chat_body, WORKBUDDY_UA)
++            self.assertEqual(status, 200)
++            fn = captured[-1][0].get("function", captured[-1][0])
++            self.assertEqual(fn["description"], verbose)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -192,6 +192,11 @@ class WrapperTest(unittest.TestCase):
             unlimited = run(["--max-tokens","0"])
             self.assertEqual(unlimited.returncode,0,unlimited.stderr)
             self.assertIsNone(json.loads(unlimited.stdout)["kvmem_default_max_tokens"])
+            self.assertEqual(cfg["agent_adapter"], "auto")
+            for mode in ("off", "workbuddy"):
+                adapted = run(["--agent-adapter", mode])
+                self.assertEqual(adapted.returncode, 0, adapted.stderr)
+                self.assertEqual(json.loads(adapted.stdout)["agent_adapter"], mode)
             for extra in (["--budget","0"], ["--budget","63"], ["--reserve","31"], ["--context","2147483648"],
                           ["--prefill","0"], ["--max-tokens","-1"], ["--recent","-1"], ["--recent","4096"], ["--sink","4096"],
                           ["--host-mib","0"], ["--port","65536"], ["--lrfu-lambda","nan"], ["--lrfu-top-frac","0"],
@@ -203,6 +208,7 @@ class WrapperTest(unittest.TestCase):
                           ["--no-history-reuse","--retained-sessions","2"], ["--history-reuse","--retained-sessions","0"],
                           ["--history-reuse","--retained-sessions","17"], ["--mtp-drafts","4"],
                           ["--mtp-drafts","1","--","--no-draft"], ["--disk-mib","64"],
+                          ["--agent-adapter","invalid"], ["--","--agent-adapter","off"],
                           ["--vision-worker",str(root/"vision worker.exe")], ["--mmproj",str(root/"mmproj with spaces.gguf")],
                           ["--vision-worker",str(root/"missing.exe"),"--mmproj",str(root/"mmproj with spaces.gguf")],
                           ["--vision-worker",str(root/"vision worker.exe"),"--mmproj",str(root/"missing.gguf")],

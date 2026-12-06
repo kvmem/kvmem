@@ -15,6 +15,7 @@ param(
     [string]$ApiKey,
     [string]$ModelAlias,
     [ValidateSet('off', 'error', 'warning', 'info', 'trace', 'debug')][string]$LogLevel,
+    [ValidateSet('off', 'auto', 'workbuddy')][string]$AgentAdapter,
     [string]$ChatTemplateFile,
     [ValidateSet('default', 'on', 'off')][string]$ThinkingMode = 'default',
     [ValidateSet('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')][string]$ReasoningEffort,

@@ -11,7 +11,7 @@ from unittest import mock
 
 SOURCE = Path(os.environ.get("POLYSTRATA_SOURCE", Path(__file__).resolve().parents[2] / "backends/polystrata/terminal"))
 sys.path.insert(0, str(SOURCE))
-from serve import runconfig, server
+from serve import agent_adapter, runconfig, server
 from serve.frontend import ChatTemplate
 from serve.kvmem import Prompt
 
@@ -128,6 +128,25 @@ class PromptPolicy(unittest.TestCase):
                 path.write_text(json.dumps({**cfg, "truncate_middle": True}))
                 with self.assertRaisesRegex(ValueError, "truncate_middle.*KVMem"):
                     server.model_settings(server.run_config(path))
+
+    def test_agent_adapter_rules_match_portable_cpp_header(self):
+        import re
+
+        header = (Path(__file__).resolve().parents[2] / "kvmem/include/kvmem/agent_adapter.hpp").read_text(encoding="utf-8")
+        table_src = header.split("inline constexpr ToolDescription workbuddy_descriptions[] = {", 1)[1].split("};", 1)[0]
+        cpp_entries = []
+        for block in re.findall(r"\{([^{}]+)\}", table_src):
+            strings = [bytes(s, "utf-8").decode("unicode_escape") for s in re.findall(r'"((?:\\.|[^"\\])*)"', block)]
+            self.assertIn(len(strings), (2, 4), block)
+            cpp_entries.append((strings[0], strings[1], strings[2] if len(strings) == 4 else "", strings[3] if len(strings) == 4 else ""))
+        self.assertEqual(list(agent_adapter.WORKBUDDY_DESCRIPTIONS), cpp_entries)
+
+        schema_src = header.split("void remove_schema_descriptions(Json& schema)", 1)[1].split("} // namespace agent_adapter_detail", 1)[0]
+        schema_lists = [re.findall(r'"([^"]+)"', m.group(1)) for m in re.finditer(r"for\s*\(const auto\* key\s*:\s*\{([^}]+)\}\)", schema_src)]
+        self.assertEqual(len(schema_lists), 3)
+        self.assertEqual(list(agent_adapter.SCHEMA_OBJECT_MAP_KEYS), schema_lists[0])
+        self.assertEqual(list(agent_adapter.SCHEMA_ARRAY_KEYS), schema_lists[1])
+        self.assertEqual(list(agent_adapter.SCHEMA_CHILD_KEYS), schema_lists[2])
 
 
 class PromptPolicyHTTP(unittest.TestCase):

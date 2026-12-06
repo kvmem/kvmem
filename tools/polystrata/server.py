@@ -124,6 +124,8 @@ def main():
                         help="sample attention feedback inside <think> for decode pressure eviction")
     parser.add_argument("--reasoning-close-retry", action=argparse.BooleanOptionalAction, default=True,
                         help="close thinking once and continue when a reply stops inside <think> with no answer")
+    parser.add_argument("--agent-adapter", choices=("off", "auto", "workbuddy"), default="auto",
+                        help="compact verbose tool descriptions for supported agent clients (default: auto)")
     parser.add_argument("--vram-reserve-mib", type=int, default=256)
     def keep_tokens_arg(raw):
         text = str(raw).strip().lower()
@@ -300,7 +302,7 @@ def main():
             parser.error("--mcp-config requires an existing configuration file")
         frontend_args = ["--mcp-config", str(path.resolve())]
         del extra[index:index + 2]
-    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
+    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad|agent-adapter(?:=|$))"
     if any(re.match(reserved, option) for option in extra):
         parser.error("worker arguments may not override the wrapper's model, memory or M1 capability settings")
     if args.mtp_drafts and "--no-draft" in extra:
@@ -473,6 +475,7 @@ def main():
     config["client_reasoning_history"] = True
     config["kvmem_console_only"] = True
     config["kvmem_vram_reserve_mib"] = args.vram_reserve_mib
+    config["agent_adapter"] = args.agent_adapter
     if args.chat_template_file:
         config["kvmem_chat_template"]=str(args.chat_template_file.resolve())
     if args.vision_worker:

@@ -125,6 +125,7 @@ static void print_usage(const char * argv0) {
             "  --split-mode, -sm MODE    none | layer | tensor (multi-GPU requires layer or tensor)\n"
             "  --tensor-split, -ts N,... proportions, one per selected GPU\n"
             "  --metrics                   enable native Prometheus metrics\n"
+            "  --agent-adapter MODE       off | auto | workbuddy (default auto)\n"
             "  Aliases: --usage, --predict, -s, -mm, --no-webui, --path\n"
             "  Environment: supported LLAMA_ARG_* settings apply before CLI; API keys append.\n"
             "  --ui / --webui            enable UI (overrides LLAMA_ARG_UI=0)\n"
@@ -2034,6 +2035,7 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"error", e.what()}}.dump(), "application/json");
             return;
         }
+        kvmem::adapt_agent_tools(body, req.get_header_value("User-Agent"), options.agent_adapter);
         ChatRequest cr;
         monitor.update(monitor_id, {{"has_media", !media_files.empty()}});
         cr.max_tokens = st.n_predict_default;

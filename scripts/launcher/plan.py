@@ -394,6 +394,8 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     if p.get('LogLevel'):
         pair('--log-level' if backend == 'ninfer' else '--verbosity', p['LogLevel'] if backend == 'ninfer'
              else ('off', 'error', 'warning', 'info', 'trace', 'debug').index(p['LogLevel']))
+    if p.get('AgentAdapter') in ('off', 'workbuddy'):
+        pair('--agent-adapter', p['AgentAdapter'])
     if p['ThinkingMode'] == 'off':
         argv.append('--no-thinking' if backend == 'ninfer' else '--no-think')
     if p['ThinkingMode'] == 'on':

@@ -10,7 +10,7 @@ mkdir -p "$out"
 includes=(-Itools -Ikvmem/include -Isrc/adapter -Ibackends/llamacpp/src -Ibackends/llamacpp/include -Ibackends/llamacpp/ggml/include
           -Ibackends/llamacpp/common -Ibackends/llamacpp/vendor -Ibackends/llamacpp/vendor/cpp-httplib
           -Ibackends/llamacpp/tools/server -Ibackends/llamacpp/tools/mtmd)
-for test in server-options-test server-progress-test output-limit-test lane-pool-test; do
+for test in agent-adapter-nlohmann-test server-options-test server-progress-test output-limit-test lane-pool-test; do
   "${CXX:-g++}" -std=c++17 -O2 -pthread "${includes[@]}" "tests/$test.cpp" -o "$out/$test"
   "$out/$test"
 done

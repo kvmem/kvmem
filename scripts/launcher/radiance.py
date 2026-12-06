@@ -146,6 +146,8 @@ def build_radiance_plan(supplied, root, platform, reveal_secrets, capability):
     level=p.get('LogLevel','info')
     if level in ('debug','trace'):argv.append('-v' if level=='debug' else '-vv')
     elif level!='info':raise ValueError('Radiance LogLevel currently supports info, debug or trace')
+    if p.get('AgentAdapter') in ('off', 'workbuddy'):
+        pair('--agent-adapter', p['AgentAdapter'])
     argv+=scoring_args(supplied)+p.get('WorkerArgs',[])
     monitor_devices = []
     env={'ROCR_VISIBLE_DEVICES':p['Gpu'],'HIP_VISIBLE_DEVICES':','.join(str(i) for i in range(len(gpu_ids))),

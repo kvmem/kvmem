@@ -20,6 +20,9 @@ foreach($name in @('StageLayers','TensorParallel','TensorSplit','FastPrefill','N
     if($Parameters.ContainsKey($name)) { throw "PolyStrata does not expose -$name in this integration" }
 }
 if((Setting 'ReasoningEffort' '') -notin @('','none','minimal','low','medium','high','xhigh','max')) { throw 'PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max' }
+$agentAdapter = [string](Setting 'AgentAdapter' '')
+if ($agentAdapter -notin @('', 'off', 'auto', 'workbuddy')) { throw 'AgentAdapter must be auto, workbuddy or off' }
+if ($agentAdapter -and @($WorkerArgs | Where-Object { $_ -match '^--agent-adapter(=|$)' }).Count) { throw 'Use -AgentAdapter without a conflicting native option in WorkerArgs' }
 if(((Setting 'ThinkingMode' 'default') -eq 'off' -and (Setting 'ReasoningEffort' '') -notin @('','none')) -or ((Setting 'ThinkingMode' 'default') -eq 'on' -and (Setting 'ReasoningEffort' '') -eq 'none')) { throw 'ThinkingMode conflicts with ReasoningEffort' }
 $mode=Setting 'SpeculativeMode' $(if((Setting 'MtpDrafts' 0) -gt 0){'mtp'}else{'none'})
 $count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -in @('mtp','guess')){2}else{0}))
@@ -99,6 +102,7 @@ if($useHip) {
 $arguments+=@('--kvmem-block-tokens',[string](Setting 'BlockTokens' 32))
 if ((Setting 'CacheMinTokens' 0) -gt 0) { $arguments+=@('--cache-min-tokens',[string]$Parameters.CacheMinTokens) }
 $arguments+=@('--thinking-mode',[string](Setting 'ThinkingMode' 'default'))
+if ($agentAdapter -in @('off', 'workbuddy')) { $arguments += @('--agent-adapter', $agentAdapter) }
 if($Parameters.ContainsKey('ThinkingBudget')) { $arguments+=@('--thinking-budget',[string]$Parameters.ThinkingBudget) }
 if(Setting 'ReasoningEffort' '') { $arguments+=@('--reasoning-effort',[string]$Parameters.ReasoningEffort) }
 if(Setting 'PreserveThinking' $true) { $arguments+='--preserve-thinking' } else { $arguments+='--no-preserve-thinking' }

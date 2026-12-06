@@ -23,6 +23,7 @@ param(
     [ValidateLength(1, 512)][ValidatePattern('^[A-Za-z0-9._~+/-]+=*$')][string]$ApiKey,
     [string]$ModelAlias,
     [ValidateSet('off', 'error', 'warning', 'info', 'trace', 'debug')][string]$LogLevel,
+    [ValidateSet('off', 'auto', 'workbuddy')][string]$AgentAdapter,
     [string]$ChatTemplateFile,
     [ValidateSet('default', 'on', 'off')][string]$ThinkingMode = 'default',
     [ValidateSet('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')][string]$ReasoningEffort,
@@ -217,6 +218,7 @@ if (@('KvType', 'KvTypeK', 'KvTypeV') | Where-Object { $PSBoundParameters.Contai
 }
 foreach ($setting in @(
     @('ApiKey', '^--api-key(-file)?(=|$)'),
+    @('AgentAdapter', '^--agent-adapter(=|$)'),
     @('ModelAlias', '^(-a|--alias|--model-id)(=|$)'),
     @('LogLevel', '^(-lv|--verbosity|--log-verbosity|--log-level)(=|$)'),
     @('ChatTemplateFile', '^--chat-template(-file)?(=|$)'),
@@ -424,6 +426,7 @@ if ($LogLevel) {
     if ($Backend -eq 'ninfer') { $nativeArgs += @('--log-level', $LogLevel) }
     else { $nativeArgs += @('--verbosity', "$(@{off=0; error=1; warning=2; info=3; trace=4; debug=5}[$LogLevel])") }
 }
+if ($AgentAdapter -in @('off', 'workbuddy')) { $nativeArgs += @('--agent-adapter', $AgentAdapter) }
 if ($ThinkingMode -eq 'off') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--no-thinking' } else { '--no-think' }) }
 if ($ThinkingMode -eq 'on') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--thinking' } else { '--enable-thinking' }) }
 $nativeArgs += '--kvmem'
