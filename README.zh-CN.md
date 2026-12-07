@@ -126,16 +126,16 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 [Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md) · [原始 JSON 数据](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)
 
-### 四大后端 6–16 GB 显卡 256K 实测总览（开启 KVMem）
+### 16 GB 显存跑满 256K：Qwen3.8-27B 稠密模型（AMD Radiance & NVIDIA NInfer）
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-4backends-256k-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-4backends-256k-zh-light.svg">
-  <img alt="四大原生后端 256K 长上下文实测总览（6–16 GB 消费级显卡）" src="docs/assets/benchmarks/bench-4backends-256k-zh-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-qwen38-27b-256k-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-qwen38-27b-256k-zh-light.svg">
+  <img alt="16 GB 显存跑满 256K：Qwen3.8-27B 稠密模型双平台实测（AMD RX 9070 XT Radiance 与 NVIDIA RTX 5060 Ti NInfer）" src="docs/assets/benchmarks/bench-qwen38-27b-256k-zh-light.svg" width="100%">
 </picture>
 
 <details>
-<summary>展开四大后端完整配置表与原始报告链接</summary>
+<summary>展开四大后端完整配置表与原始报告链接（Radiance / NInfer / PolyStrata / llama.cpp）</summary>
 
 | 后端 | 测试平台、模型与 KV 格式 | 256K Prefill / Decode | 峰值显存 | 详细报告 |
 | --- | --- | ---: | ---: | --- |

@@ -126,16 +126,16 @@ Model formats: `.gguf` (**PolyStrata / llama.cpp**), `.ninfer` (**NInfer**), `.r
 
 [Qwen4 256K Report](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md) · [Raw JSON](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)
 
-### 256K Across All Four Backends on 6–16 GB GPUs (With KVMem)
+### Qwen3.8-27B Dense at 256K on 16 GB VRAM (AMD Radiance & NVIDIA NInfer)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-4backends-256k-en-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-4backends-256k-en-light.svg">
-  <img alt="256K Long-Context Across All Four Backends on 6-16 GB GPUs" src="docs/assets/benchmarks/bench-4backends-256k-en-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-qwen38-27b-256k-en-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-qwen38-27b-256k-en-light.svg">
+  <img alt="Qwen3.8-27B Dense at 256K on 16 GB VRAM: AMD RX 9070 XT Radiance and NVIDIA RTX 5060 Ti NInfer" src="docs/assets/benchmarks/bench-qwen38-27b-256k-en-light.svg" width="100%">
 </picture>
 
 <details>
-<summary>Full Cross-Backend Table &amp; Source Reports</summary>
+<summary>Full Cross-Backend 256K Table &amp; Source Reports (Radiance / NInfer / PolyStrata / llama.cpp)</summary>
 
 | Backend | Qualified GPU & Model | 256K Prefill / Decode | Peak VRAM | Report |
 | --- | --- | ---: | ---: | --- |
