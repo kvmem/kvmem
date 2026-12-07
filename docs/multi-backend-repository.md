@@ -156,6 +156,10 @@ ctest --test-dir build-backends/core --output-on-failure
   -CMakeArgs @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake")
 ```
 
+For an `sm_86` (Ampere) build and a 262K run across two 20 GB cards without peer
+access, see [the Ampere dual-GPU runbook](ninfer-ampere-dual-gpu-262k.md); it records
+the build line, the KV budget ladder and the measured runs.
+
 The build wrapper prepares its selected backend automatically. `-Python` selects
 the Python executable. Compilation defaults to eight parallel jobs; `-Jobs` overrides it.
 `-DryRun` prints the resolved argument arrays without fetching
