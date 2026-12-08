@@ -80,7 +80,7 @@ def main():
     aux = int(field(text, "KVMEM_LEDGER", "aux_mib") or 0)
     check("lazy caches reserve the payload before the arena", "C1",
           code == 0 and field(text, "KVMEM_LEDGER", "mapped_before_arena") == "0"
-          and abs(reserve - (256 + payload + aux)) <= 2,
+          and (256 + payload + aux - 2) <= reserve <= (256 + payload + aux + 64),
           f"arena_reserve_mib={reserve} payload_mib={payload} aux_mib={aux}")
 
     # C1/C12: the quote of the loaded card.

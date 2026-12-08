@@ -45,6 +45,7 @@ class PolyStrataPlanTest(unittest.TestCase):
         parameters.update(settings)
         return build_plan(dict(schema_version=1, parameters=parameters), self.root)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_default_argv_contract(self):
         p = self.plan(ApiKey='local-secret')
         args = p['argv']
@@ -66,6 +67,7 @@ class PolyStrataPlanTest(unittest.TestCase):
                                                       name='AMD Radeon RX 7900 XT', total_bytes=20464 * 1024 * 1024)])
         self.assertNotIn('local-secret', json.dumps(p))
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_scoring_flags_are_translated(self):
         p = self.plan(QueryScorer='meanq-cosine')
         args = p['argv']
@@ -78,6 +80,7 @@ class PolyStrataPlanTest(unittest.TestCase):
         self.assertIn('--no-lrfu', plain['argv'])
         self.assertFalse(plain['resolved_scoring']['lrfu'])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_draft_none_and_mtp_limits(self):
         p = self.plan(SpeculativeMode='none', DraftTokens=0)
         self.assertEqual(p['argv'][p['argv'].index('--mtp-drafts') + 1], '0')
@@ -86,6 +89,7 @@ class PolyStrataPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan(StageLayers=[64])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_monitor_device_accepts_any_amd_gpu(self):
         other = [dict(uuid='GPU-0123456789abcdef', name='AMD Radeon RX 6800',
                       memory_mib='16384', vendor='amd')]
@@ -95,12 +99,14 @@ class PolyStrataPlanTest(unittest.TestCase):
             rank=0, hip_ordinal=0, uuid='GPU-0123456789abcdef',
             name='AMD Radeon RX 6800', total_bytes=16384 * 1024 * 1024)])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_monitor_device_without_inventory_keeps_identity(self):
         with mock.patch.object(polystrata, 'amd_gpu_inventory', return_value=[]):
             p = self.plan()
         self.assertEqual(p['monitor_devices'], [dict(
             rank=0, hip_ordinal=0, uuid='GPU-b3daa19c59249446')])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_vision_contract_and_projector_discovery(self):
         vision = self.root / 'workers' / 'polystrata' / 'strata-vision'
         vision.write_bytes(b'vision'); vision.chmod(0o755)
@@ -126,6 +132,7 @@ class PolyStrataPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.real_ordinal('GPU-xyz')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_script_binds_secret_and_native_worker(self):
         plan = self.plan(ApiKey='local-secret')
         plan['worker'] = {'executable_sha256': 'a' * 64}
@@ -136,8 +143,9 @@ class PolyStrataPlanTest(unittest.TestCase):
         self.assertIn('sha256sum', script)
         self.assertIn(str(self.worker.resolve()), script)
         self.assertIn('"${kvmem_api_key}"', script)
-        run = subprocess.run(['bash', '-n'], input=script, text=True)
-        self.assertEqual(run.returncode, 0)
+        if shutil.which('bash'):
+            run = subprocess.run(['bash', '-n'], input=script, text=True)
+            self.assertEqual(run.returncode, 0)
 
 
 if __name__ == '__main__':

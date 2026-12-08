@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "a27c167dd6a17ca8d634ac29a0d38ba0ee07fcf6",
+    "patched_tree": "0f6fd64e051eb54bcf3dc23aa350bfa656d18df9",
     "patches": [
       {
         "id": "kvmem",
@@ -403,6 +403,16 @@
         ],
         "after_tree": "a27c167dd6a17ca8d634ac29a0d38ba0ee07fcf6",
         "source": "poly_regression_test is built whenever a GPU backend is enabled, whatever STRATA_BUILD_TESTS says, so the CI jobs that configure it OFF still compile and link the cross-TU ABI / Inkling 2 / route_rows regression."
+      },
+      {
+        "id": "kvmem-cuda-fixes",
+        "path": "backends/patches/polystrata-poly11-kvmem-cuda-fixes.patch",
+        "sha256": "cf24e75860e34aad41c8f768bec591152e16fecfd071a32deb663791386fa1ea",
+        "requires": [
+          "kvmem-regression-target"
+        ],
+        "after_tree": "0f6fd64e051eb54bcf3dc23aa350bfa656d18df9",
+        "source": "Windows/CUDA fixes for poly.11: guard Qwen4::head_key KVMem branch against GDN layers to prevent 30-layer CUDA graph multiplication across buckets/MTP, keep kv_grow active only when CUDA elastic_enabled_ is true (preserving poly_elastic_test reclaim/headroom without affecting non-elastic archs), and let --kvmem-plan-budget borrow safety margin from the expert arena when DXGI/post-arena staging leaves free_b < safety."
       }
     ]
   }
