@@ -13,6 +13,7 @@ import sys
 import copy
 import queue
 import math
+import shutil
 from pathlib import Path
 from threading import Thread
 
@@ -87,18 +88,38 @@ def read_hip_devices(library):
 
 def amd_gpu_inventory():
     # The optional ROCm inventory tool initializes no model or inference queue.
-    # Runtime paths may be versioned; try the explicitly selected installation.
+    # Runtime paths may be versioned; try the explicitly selected installation,
+    # then the launcher environment, then the usual system installation.
     root=os.environ.get('ROCM_PATH') or os.environ.get('HIP_PATH')
     if os.name == 'nt':
         devices = windows_hip_inventory(root)
         if devices:
             return devices
-    executable=str(Path(root)/'bin'/('rocminfo.exe' if os.name=='nt' else 'rocminfo')) if root else 'rocminfo'
-    try:
-        result=subprocess.run([executable],capture_output=True,text=True,timeout=5,
-            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        return parse_rocr_agents(result.stdout) if result.returncode==0 else []
-    except (OSError,subprocess.TimeoutExpired):return []
+    tool = 'rocminfo.exe' if os.name == 'nt' else 'rocminfo'
+    candidates=[]
+    if root:
+        candidates.append(str(Path(root)/'bin'/tool))
+    found=shutil.which(tool)
+    if found:
+        candidates.append(found)
+    if os.name != 'nt':
+        candidates.append('/opt/rocm/bin/rocminfo')
+        candidates.extend(str(p) for p in sorted(Path('/opt').glob('rocm-*/bin/rocminfo'),reverse=True))
+    seen=set()
+    for executable in candidates:
+        if executable in seen:
+            continue
+        seen.add(executable)
+        try:
+            result=subprocess.run([executable],capture_output=True,text=True,timeout=5,
+                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        except (OSError,subprocess.TimeoutExpired):
+            continue
+        if result.returncode==0:
+            devices=parse_rocr_agents(result.stdout)
+            if devices:
+                return devices
+    return []
 
 
 def linux_disk_counters():
@@ -254,10 +275,158 @@ class WindowsGpuSampler:
         if self.thread: self.thread.join(timeout=6)
 
 
+class LinuxGpuSampler:
+    """AMD readings straight from KFD/amdgpu sysfs; no driver calls to block on."""
+    def __init__(self, root='/sys', names=None):
+        self.root = Path(root)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.value = {}
+        self.thread = None
+        self.names = None if names is None else {str(k).lower(): v for k, v in names.items()}
+
+    def snapshot(self):
+        with self.lock: value = copy.deepcopy(self.value)
+        stamp = value.get('sampled_at_ms')
+        if not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or not -1000 <= time.time()*1000-stamp < 5000:
+            return {'gpus': [], 'gpu_status': 'unavailable', 'gpu_sampled_at_ms': None}
+        return {'gpus': value.get('gpus', []), 'gpu_status': 'ready' if value.get('gpus') else 'unavailable',
+                'gpu_sampled_at_ms': stamp}
+
+    def start(self):
+        if self.thread is None:
+            self.thread = Thread(target=self._loop, name='console-gpu-linux', daemon=True)
+            self.thread.start()
+        return self
+
+    def _loop(self):
+        while not self.stop_event.is_set():
+            try: self.sample()
+            except (OSError, ValueError):
+                with self.lock: self.value = {}
+            self.stop_event.wait(1)
+
+    def sample(self):
+        gpus = self._read()
+        with self.lock:
+            self.value = {'sampled_at_ms': time.time()*1000, 'gpus': gpus}
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread: self.thread.join(timeout=6)
+
+    def _names(self):
+        if self.names is None:
+            try:
+                self.names = {str(row.get('uuid', '')).lower(): row.get('name')
+                              for row in amd_gpu_inventory() if row.get('uuid')}
+            except (OSError, ValueError):
+                self.names = {}
+        return self.names
+
+    def _read(self):
+        rows, names = [], self._names()
+        for ordinal, node in enumerate(_kfd_gpus(self.root)):
+            device = node['device']
+            uuid = node['uuid']
+            total = _sysfs_int(device / 'mem_info_vram_total') if device else None
+            used = _sysfs_int(device / 'mem_info_vram_used') if device else None
+            if used is not None and (used < 0 or (total is not None and used > total)): used = None
+            busy = _sysfs_int(device / 'gpu_busy_percent') if device else None
+            utilization = busy if busy is not None and 0 <= busy <= 100 else None
+            temperature = power = power_limit = None
+            generation = width = None
+            pci = None
+            if device:
+                for sensor in _hwmon_dirs(device):
+                    raw = _sysfs_int(sensor / 'temp1_input')
+                    if temperature is None and raw is not None and 0 < raw <= 150000: temperature = raw / 1000
+                    raw = _sysfs_int(sensor / 'power1_average')
+                    if raw is None: raw = _sysfs_int(sensor / 'power1_input')
+                    if power is None and raw is not None and raw >= 0: power = raw / 1e6
+                    raw = _sysfs_int(sensor / 'power1_cap')
+                    if power_limit is None and raw is not None and raw > 0: power_limit = raw / 1e6
+                speed = _sysfs_text(device / 'current_link_speed')
+                generation = _pcie_generation(speed) if speed else None
+                width = _sysfs_int(device / 'current_link_width')
+                uevent = _sysfs_text(device / 'uevent') or ''
+                match = re.search(r'^PCI_SLOT_NAME=(.+)$', uevent, re.MULTILINE)
+                pci = match.group(1).strip() if match else None
+                name = _sysfs_text(device / 'product_name')
+            else:
+                name = None
+            row = {'uuid': uuid, 'hip_ordinal': ordinal, 'name': names.get(uuid.lower()) or name or (f'AMD GPU {pci}' if pci else 'AMD GPU'),
+                   'vendor': 'amd', 'source': 'linux-amd-sysfs', 'pci_bus_id': pci,
+                   'total_bytes': total, 'used_bytes': used, 'utilization_percent': utilization,
+                   'temperature_c': temperature, 'power_w': power, 'power_limit_w': power_limit,
+                   'pcie_generation': generation, 'pcie_width': width,
+                   'pcie_rx_bytes_per_second': None}
+            row['unavailable_metrics'] = [key for key in ('used_bytes', 'utilization_percent', 'temperature_c', 'power_w')
+                                          if row.get(key) is None]
+            rows.append(row)
+        return rows
+
+
+def _kfd_gpus(root):
+    nodes = Path(root) / 'class/kfd/kfd/topology/nodes'
+    if not nodes.is_dir(): return []
+    result = []
+    for node in sorted((p for p in nodes.iterdir() if p.name.isdigit()), key=lambda p: int(p.name)):
+        props = {}
+        try:
+            for line in (node / 'properties').read_text().splitlines():
+                key, _, value = line.partition(' ')
+                props[key] = value.strip()
+            simd = int(props.get('simd_count', '0'))
+            unique = int(props.get('unique_id', '0'))
+        except (OSError, ValueError):
+            continue
+        if simd <= 0: continue
+        minor = props.get('drm_render_minor')
+        device = Path(root) / 'class/drm' / f'renderD{minor}' / 'device' if minor and minor.isdigit() else None
+        if device is None or not device.is_dir(): device = _device_by_unique_id(root, unique)
+        result.append({'uuid': f'GPU-{unique:016x}', 'device': device})
+    return result
+
+
+def _device_by_unique_id(root, unique):
+    wanted = f'{unique:x}'
+    for device in sorted((Path(root) / 'class/drm').glob('card*/device')):
+        if not re.fullmatch(r'card\d+', device.parent.name): continue
+        try:
+            if device.joinpath('unique_id').read_text().strip().lower() == wanted: return device
+        except OSError:
+            pass
+    return None
+
+
+def _sysfs_text(path):
+    try: return path.read_text().strip()
+    except (OSError, ValueError): return None
+
+
+def _sysfs_int(path):
+    value = _sysfs_text(path)
+    try: return int(value) if value is not None else None
+    except ValueError: return None
+
+
+def _hwmon_dirs(device):
+    try: return sorted((device / 'hwmon').glob('hwmon*'))
+    except OSError: return []
+
+
+def _pcie_generation(speed):
+    match = re.search(r'([0-9.]+)', speed or '')
+    try: value = float(match.group(1)) if match else None
+    except ValueError: return None
+    return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}.get(value)
+
+
 class SystemHardwareSampler(SystemDiskSampler):
     def __init__(self, gpu_sampler=None):
         super().__init__()
-        self.gpu_sampler = gpu_sampler if gpu_sampler is not None else (WindowsGpuSampler() if os.name == 'nt' else None)
+        self.gpu_sampler = gpu_sampler if gpu_sampler is not None else (WindowsGpuSampler() if os.name == 'nt' else LinuxGpuSampler())
 
     def sample(self):
         value = self._sample_disk()

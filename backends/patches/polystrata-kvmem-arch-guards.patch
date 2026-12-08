@@ -1,0 +1,26 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 6a4b87e1f4feeb6d56b028ae5c3325e6977dcfbf..b0b6848a09d2a2812a5b9ba96f27b8c787d9833a 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2796,7 +2796,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+     if (o.memory.budget && qwen4 && !o.draft_model.empty())
+         throw std::runtime_error("KVMem for qwen4exp does not yet support external --draft-model / --dflash2; use embedded MTP or --no-draft");
+     if (o.memory.budget && kvmem_inkling) {
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(STRATA_USE_HIP)
+         throw std::runtime_error("KVMem Inkling 2 requires Windows CUDA or HIP");
+ #endif
+ #if defined(STRATA_USE_HIP)
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index a5731abfb751174e06acb2d0b7a53046a8dfcecc..cfddd0d6ebd31b5dca4785b8ce14b14bc4643cb9 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -557,7 +557,7 @@ protected:
+ #ifdef STRATA_KVMEM
+     friend class KvmemMemory;
+     friend class KvmemTransfer;
+-    virtual void init_memory() { throw std::runtime_error("KVMem currently requires qwen35moe"); }
++    virtual void init_memory() { throw std::runtime_error("KVMem is not wired for this architecture"); }
+     virtual void clear_memory_capture() {}
+       virtual void prepare_memory_capture(const int32_t*,int) {}
+       virtual void memory_capture_call(int64_t,int) {}
