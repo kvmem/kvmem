@@ -1074,6 +1074,52 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertFalse(blocked['can_start'])
         self.assertIn('qwen4_draft_model_unsupported', {c['code'] for c in blocked['checks'] if c['status'] == 'error'})
 
+        # Valid external homogeneous Qwen4 MTP GGUF (both blk.<n_layer> and standalone blk.0) overrides embedded MTP
+        q4_with_mtp = self.root / 'qwen4-embedded.gguf'
+        gguf(q4_with_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 41,
+                                'qwen4exp.nextn_predict_layers': 1},
+             tensor='blk.40.nextn.eh_proj.weight')
+        for name, tensor_name in (('q4-mtp-blk40.gguf', 'blk.40.nextn.eh_proj.weight'),
+                                  ('q4-mtp-blk0.gguf', 'blk.0.nextn.eh_proj.weight')):
+            ext = self.root / name
+            gguf(ext, meta={'general.architecture': 'qwen4exp'}, tensor=tensor_name)
+            ok = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='mtp', DraftTokens=2,
+                              DraftModel=str(ext))
+            self.assertTrue(ok['can_start'], ok)
+            self.assertEqual(ok['features']['mtp'], 'external')
+            self.assertIn('poly_external_mtp', {c['code'] for c in ok['checks'] if c['status'] == 'pass'})
+
+        # External MTP GGUF missing nextn.eh_proj.weight or carrying private embed/head is rejected
+        no_nextn = self.root / 'q4-no-nextn.gguf'
+        gguf(no_nextn, meta={'general.architecture': 'qwen4exp'}, tensor='blk.0.attn_q.weight')
+        bad_missing = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', DraftModel=str(no_nextn))
+        self.assertFalse(bad_missing['can_start'])
+        self.assertIn('qwen4_draft_model_unsupported', {c['code'] for c in bad_missing['checks'] if c['status'] == 'error'})
+
+        priv_head = self.root / 'q4-priv-head.gguf'
+        raw_priv = (struct.pack('<4sIQQ', b'GGUF', 3, 2, 1)
+                    + s('general.architecture') + struct.pack('<I', 8) + s('qwen4exp')
+                    + s('blk.0.nextn.eh_proj.weight') + struct.pack('<IQIQ', 1, 4, 0, 0)
+                    + s('blk.0.nextn.embed_tokens.weight') + struct.pack('<IQIQ', 1, 4, 0, 32))
+        raw_priv += b'\0' * (-len(raw_priv) % 32) + b'\0' * 64
+        priv_head.write_bytes(raw_priv)
+        bad_priv = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', DraftModel=str(priv_head))
+        self.assertFalse(bad_priv['can_start'])
+        self.assertIn('poly_external_mtp_private_head', {c['code'] for c in bad_priv['checks'] if c['status'] == 'error'})
+
+        # Qwen3.5 MoE also accepts external homogeneous MTP GGUF overriding embedded MTP
+        q35_model = self.root / 'q35.gguf'
+        gguf(q35_model, meta={'general.architecture': 'qwen35moe', 'qwen35moe.block_count': 41,
+                              'qwen35moe.nextn_predict_layers': 1},
+             tensor='blk.40.nextn.eh_proj.weight')
+        q35_ext = self.root / 'q35-mtp.gguf'
+        gguf(q35_ext, meta={'general.architecture': 'qwen35moe'}, tensor='blk.0.nextn.eh_proj.weight')
+        ok_q35 = self.inspect(q35_model, 'polystrata', KvType='q8_0', SpeculativeMode='mtp', DraftTokens=2,
+                              DraftModel=str(q35_ext))
+        self.assertTrue(ok_q35['can_start'], ok_q35)
+        self.assertEqual(ok_q35['features']['mtp'], 'external')
+        self.assertIn('poly_external_mtp', {c['code'] for c in ok_q35['checks'] if c['status'] == 'pass'})
+
     def test_polystrata_vision_overlay_health_checks(self):
         model = self.root / 'qwen4.gguf'
         projector = self.root / 'mmproj-F16.gguf'

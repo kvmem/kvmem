@@ -154,9 +154,10 @@ def main():
     parser.add_argument("--cache-min-tokens", type=int, default=0, help="Minimum complete restorable history to retain; 0 disables filtering")
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=1,
                         help="1..8 active requests in one GPU worker; each slot owns B+R KV")
-    parser.add_argument("--draft-model", type=Path, help="matching Gemma 4 assistant GGUF for MTP")
+    parser.add_argument("--draft-model", type=Path,
+                        help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
     parser.add_argument("--mtp-drafts", type=int, choices=range(4), default=0,
-                        help="opt-in MTP draft tokens (1..3); Gemma requires --draft-model")
+                        help="opt-in MTP draft tokens (1..3); external --draft-model overrides embedded MTP when provided")
     parser.add_argument("--vision-worker", type=Path, help="strata-vision executable; requires --mmproj")
     parser.add_argument("--mmproj", type=Path, help="matching multimodal projection GGUF; requires --vision-worker")
     parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
@@ -372,15 +373,27 @@ def main():
     if args.cache_min_tokens:
         worker_args += ["--kvmem-cache-min-tokens", str(args.cache_min_tokens)]
     model_arch = None
+    model_info = None
     if args.model.is_file():
         try:
             import model_health
-            arch_val = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, args.model.parent).gguf(args.model)['metadata'].get('general.architecture')
+            model_info = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, args.model.parent).gguf(args.model)
+            arch_val = model_info['metadata'].get('general.architecture')
             model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
-    if model_arch == "qwen4exp" and args.draft_model:
-        parser.error('KVMem for qwen4exp uses embedded MTP only and does not support external --draft-model')
+    is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
+    if is_homogeneous_mtp_arch and args.draft_model:
+        try:
+            import model_health
+            draft_info = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.draft_model)}, args.draft_model.parent).gguf(args.draft_model)
+        except Exception as error:
+            parser.error(f'invalid external MTP --draft-model GGUF: {error}')
+        ok_mtp, _src_layer, err = model_health.validate_polystrata_external_mtp(
+            model_arch, model_info['metadata'] if model_info else {}, draft_info,
+        )
+        if not ok_mtp:
+            parser.error(f'{err[2]} ({err[3]})')
     needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
     inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
     qwen4_probe = model_arch == "qwen4exp"
@@ -402,11 +415,15 @@ def main():
                 if model_arch:
                     launch_params['ModelArchitecture'] = model_arch
                 require_launch_features(capabilities, launch_params)
-                if args.draft_model and capabilities.get('inkling2_dspark') is not True:
-                    raise ValueError('This worker does not support KVMem Inkling dSpark')
-                if (args.draft_model and max(args.concurrency, args.retained_sessions) > 1 and
-                        capabilities.get('inkling2_dspark_batch') is not True):
-                    raise ValueError('Update the worker to use Inkling dSpark with multiple active or retained sessions')
+                if args.draft_model and is_homogeneous_mtp_arch:
+                    if capabilities.get('external_mtp_gguf') is not True:
+                        raise ValueError(f'This worker does not support external MTP GGUF override for {model_arch}; update the worker')
+                elif args.draft_model:
+                    if capabilities.get('inkling2_dspark') is not True:
+                        raise ValueError('This worker does not support KVMem Inkling dSpark')
+                    if (max(args.concurrency, args.retained_sessions) > 1 and
+                            capabilities.get('inkling2_dspark_batch') is not True):
+                        raise ValueError('Update the worker to use Inkling dSpark with multiple active or retained sessions')
             if needs_auto_keep and not worker_supports_unified_keep(capabilities):
                 if args.sink_source == 'auto':
                     worker_args += ["--kvmem-sink-tokens", str(args.sink)]

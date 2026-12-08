@@ -272,6 +272,29 @@ class BackendLaunch(unittest.TestCase):
         draft.write_bytes(b'GGUF')
         with self.assertRaises(SystemExit):
             self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(draft)])
+
+        # Valid external homogeneous MTP GGUF (both blk.<n_layer> and blk.0 sidecar) is accepted and forwarded
+        def write_mtp_gguf(path, arch, tensor_name):
+            key = b'general.architecture'
+            val = arch.encode('utf-8')
+            tname = tensor_name.encode('utf-8')
+            raw = (struct.pack('<4sIQQ', b'GGUF', 3, 1, 1)
+                   + struct.pack('<Q', len(key)) + key + struct.pack('<IQ', 8, len(val)) + val
+                   + struct.pack('<Q', len(tname)) + tname + struct.pack('<IQIQ', 1, 4, 0, 0))
+            raw += b'\0' * (-len(raw) % 32) + b'\0' * 16
+            path.write_bytes(raw)
+
+        ext_mtp = Path(self.directory.name) / 'qwen4-mtp-blk0.gguf'
+        write_mtp_gguf(ext_mtp, 'qwen4exp', 'blk.0.nextn.eh_proj.weight')
+        cfg_ext = self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(ext_mtp)])
+        self.assertIn('--draft-model', cfg_ext['args'])
+        self.assertEqual(cfg_ext['args'][cfg_ext['args'].index('--draft-model') + 1], str(ext_mtp.resolve()))
+
+        bad_arch_mtp = Path(self.directory.name) / 'dflash-draft.gguf'
+        write_mtp_gguf(bad_arch_mtp, 'dflash', 'blk.0.nextn.eh_proj.weight')
+        with self.assertRaises(SystemExit):
+            self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(bad_arch_mtp)])
+
         for forbidden in ('--dflash2', '--basinkv', '--kv-sparse', '--kv-resident'):
             with self.assertRaises(SystemExit):
                 self.invoke(['--backend', 'hip', '--gpu', '0', '--', forbidden])
@@ -286,6 +309,17 @@ class BackendLaunch(unittest.TestCase):
                     continue
                 cfg = self.invoke(['--gpu', uuid, '--kv-type', 'q8_0'], dry=False, devices=devices)
                 self.assertEqual(cfg['arch'], 'qwen4exp')
+        for ext_ok in (False, True):
+            caps = {'model_architectures': ['qwen35moe', 'gemma4', 'qwen4exp'], 'external_mtp_gguf': ext_ok}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                if not ext_ok:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(['--gpu', uuid, '--kv-type', 'q8_0', '--mtp-drafts', '2', '--draft-model', str(ext_mtp)],
+                                    dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(['--gpu', uuid, '--kv-type', 'q8_0', '--mtp-drafts', '2', '--draft-model', str(ext_mtp)],
+                                  dry=False, devices=devices)
+                self.assertIn('--draft-model', cfg['args'])
 
 
 if __name__ == "__main__":
