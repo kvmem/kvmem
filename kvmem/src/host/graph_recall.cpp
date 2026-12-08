@@ -195,15 +195,23 @@ void decay_check(double decay) {
     check(std::isfinite(decay) && decay >= 0 && decay <= 1, "invalid attention decay");
 }
 std::vector<GraphEdge> normalized_mass(const std::vector<GraphEdge>& input) {
-    std::map<uint64_t, double> merged;
+    bool strictly_sorted = true;
     double total = 0;
-    for (const auto& edge : input) {
-        finite_mass(edge.mass);
-        merged[edge.target] += edge.mass;
-        total += edge.mass;
+    for (size_t i = 0; i < input.size(); ++i) {
+        finite_mass(input[i].mass);
+        total += input[i].mass;
+        if (i > 0 && input[i].target <= input[i - 1].target) strictly_sorted = false;
     }
     check(std::isfinite(total) && std::abs(total - 1) <= .005,
           "attention sample does not cover its complete visible window");
+    if (strictly_sorted) {
+        std::vector<GraphEdge> result;
+        result.reserve(input.size());
+        for (const auto& edge : input) result.push_back({edge.target, edge.mass / total});
+        return result;
+    }
+    std::map<uint64_t, double> merged;
+    for (const auto& edge : input) merged[edge.target] += edge.mass;
     std::vector<GraphEdge> result;
     result.reserve(merged.size());
     for (const auto& entry : merged) result.push_back({entry.first, entry.second / total});
