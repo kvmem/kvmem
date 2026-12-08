@@ -117,13 +117,13 @@
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
-    {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+    {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用（Qwen4 等）· 16K 驻留 · 2K 预留，侧重速度','6 GB+ (Qwen4, etc.) · 16K budget · 2K reserve, prioritizes speed']},
-    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:10240,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:10240,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用 · 32K 驻留 · 4K 预留 · 10K 前缀，侧重召回与 Agent 提示词','6 GB+ · 32K budget · 4K reserve · 10K sink, better recall & Agent prompts']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:16384,Reserve:2048,HostMiB:12288,
-        KvType:'q8_0',Prefill:512,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
+        KvType:'q8_0',Prefill:1024,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
         SpeculativeMode:'mtp',DraftTokens:3,DraftPolicy:'adaptive',ModelAlias:'kvmem-polystrata-inkling2',Vision:false,
         RetainedSessions:2,VramReserveMiB:256,WorkerArgs:[]},
       note:['16GB 显卡 · 16K 驻留 · 2K 预留 · dSpark 加速（需另选 dSpark GGUF）','16GB GPU · 16K budget · 2K reserve · dSpark MTP (select matching dSpark GGUF)']},
@@ -1883,7 +1883,7 @@
     if(n)p.CheckpointExtraRecomputeTokens??=0;
     p.CacheMinTokens??=0;
     // Resolve the launcher's omitted values before rendering; keep explicit 0/false.
-    const concreteDefaults={Prefill:rad?256:poly?512:defaults.Prefill,ThinkingBudget:0,Concurrency:1,VisionTokens:1024,NgramDrafts:0,NgramMinMatch:12,
+    const concreteDefaults={Prefill:rad?256:poly?1024:defaults.Prefill,ThinkingBudget:0,Concurrency:1,VisionTokens:1024,NgramDrafts:0,NgramMinMatch:12,
       DeviceProfile:'off',LogLevel:'info',QueryMaxTokens:n?0:512,ReplayMaxTokens:2048};
     for(const [key,value] of Object.entries(concreteDefaults))if(p[key]===undefined||p[key]===null||p[key]==='')p[key]=value;
     if(p.RetainedSessions===undefined||p.RetainedSessions===null||p.RetainedSessions==='')p.RetainedSessions=poly?Math.max(4,Number(p.Concurrency)+1):4;

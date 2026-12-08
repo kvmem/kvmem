@@ -107,7 +107,7 @@ if($tokenizer) {
     $arguments+=@('--tokenizer',(Resolve-Path -LiteralPath $tokenizer).Path)
 }
 $map=@{Host='ListenHost';Port='Port';Context='Context';Budget='Budget';Reserve='Reserve';'host-mib'='HostMiB';Prefill='Prefill';'max-tokens'='MaxTokens';'vram-reserve-mib'='VramReserveMiB';Sink='SinkTokens';Recent='RecentTokens';'retained-sessions'='RetainedSessions';Concurrency='Concurrency';'model-alias'='ModelAlias';'chat-template-file'='ChatTemplateFile';'disk-path'='DiskPath';'disk-mib'='DiskMiB'}
-$defaults=@{ListenHost='127.0.0.1';Port=18200;Context=262144;Budget=16384;Reserve=2048;HostMiB=16384;Prefill=512;MaxTokens=1024;VramReserveMiB=256;RetainedSessions=[Math]::Max(4,1+[int](Setting 'Concurrency' 1));Concurrency=1;QueryMaxTokens=512;ReplayMaxTokens=2048}
+$defaults=@{ListenHost='127.0.0.1';Port=18200;Context=262144;Budget=16384;Reserve=2048;HostMiB=16384;Prefill=1024;MaxTokens=1024;VramReserveMiB=256;RetainedSessions=[Math]::Max(4,1+[int](Setting 'Concurrency' 1));Concurrency=1;QueryMaxTokens=512;ReplayMaxTokens=2048}
 foreach($key in $map.Keys) {
     $name=$map[$key]
     if($name -in @('SinkTokens','RecentTokens') -and (($TokenPlan -and $TokenPlan.sources[$name] -eq 'auto') -or (!$TokenPlan -and (!$recallBound.ContainsKey($name) -or [long]$recallBound[$name] -eq 0L)))) {continue}
