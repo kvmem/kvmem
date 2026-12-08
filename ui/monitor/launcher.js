@@ -2121,7 +2121,7 @@
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
       ['none',tr('关闭','Off')],['mtp','MTP'],['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
-    ],poly?['Qwen4 / Qwen3.5 MoE 使用内置 MTP；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成，需要支持该功能的 worker。','Qwen4 / Qwen3.5 MoE use embedded MTP. Inkling 2 Mini can use a matching dSpark GGUF for concurrent requests on a compatible worker.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
+    ],poly?['Qwen4 / Qwen3.5 MoE 默认使用内置 MTP，也可显式指定外部同架构 MTP GGUF 覆盖内置头；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','Qwen4 / Qwen3.5 MoE use embedded MTP by default, or an optional external homogeneous MTP GGUF to override it. Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
     for(const option of specMode.options)option.disabled=!specModes[option.value];
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
@@ -2131,7 +2131,7 @@
       ['fixed',tr('固定','Fixed')],['adaptive',tr('自动调整','Adaptive')]
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
     const draftModel=field(panels[1],p,'DraftModel','草稿模型 GGUF','Draft model GGUF','text',null,
-      ['Inkling 2 Mini dSpark、Gemma 4 MTP 和 llama.cpp DFlash2 需要配套草稿 GGUF。Qwen4 / Qwen3.5 MoE MTP 和 NInfer 使用内置草稿。','Inkling 2 Mini dSpark, Gemma 4 MTP and llama.cpp DFlash2 require matching draft GGUFs. Qwen4 / Qwen3.5 MoE MTP and NInfer use embedded drafts.'],n||rad);
+      ['Inkling 2 Mini dSpark、Gemma 4 Guess 和 llama.cpp DFlash2 需要配套草稿 GGUF；Qwen4 / Qwen3.5 MoE 选填外部同架构 MTP GGUF 时将忽略模型自带 MTP 头。','Inkling 2 Mini dSpark, Gemma 4 Guess and llama.cpp DFlash2 require matching draft GGUFs; on Qwen4 / Qwen3.5 MoE an optional homogeneous MTP GGUF overrides the embedded MTP head.'],n||rad);
     if(!n&&!rad&&hasPickerButton()){
       const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-draft':''},tr('选择文件','Choose file'));row.append(choose);
       choose.onclick=async()=>{

@@ -27,6 +27,70 @@ _EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
 _EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
 _EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
 _EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\']\s*\)')
+_NEXTN_EH_PROJ_RE = re.compile(r'^blk\.(\d+)\.nextn\.eh_proj\.weight$')
+
+
+def same_polystrata_mtp_family(target_arch, draft_arch):
+    a = str(target_arch or '').strip().lower()
+    b = str(draft_arch or '').strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return {a, b} <= {'qwen35moe', 'clover_moe'}
+
+
+def validate_polystrata_external_mtp(target_arch, target_meta, draft_info):
+    """Validate an external homogeneous MTP GGUF overriding embedded MTP on PolyStrata.
+
+    Returns (True, src_layer_int, None) on success, or (False, None, (code, zh, en, detail)) on error.
+    """
+    arch = str(target_arch or '').strip().lower()
+    draft_meta = draft_info.get('metadata') or {}
+    draft_names = set(draft_info.get('names') or ())
+    draft_arch = str(draft_meta.get('general.architecture') or '').strip().lower()
+    err_code = 'qwen4_draft_model_unsupported' if arch == 'qwen4exp' else 'poly_external_mtp_incompatible'
+    if not same_polystrata_mtp_family(arch, draft_arch):
+        return False, None, (
+            err_code,
+            f'外部草稿 GGUF 架构不匹配（当前为 {draft_arch or "unknown"}，需要同架构 {arch} 的 MTP GGUF）',
+            f'External draft GGUF architecture mismatch (got {draft_arch or "unknown"}, expected homogeneous {arch} MTP GGUF)',
+            f'target={arch}, draft={draft_arch or "unknown"}',
+        )
+    bc = target_meta.get(arch + '.block_count') if isinstance(target_meta, dict) else None
+    npl = target_meta.get(arch + '.nextn_predict_layers') if isinstance(target_meta, dict) else None
+    if isinstance(bc, int) and bc > 0:
+        n_layer = bc - npl if (isinstance(npl, int) and 0 <= npl < bc) else bc
+    else:
+        n_layer = None
+    src_layer = None
+    if n_layer is not None and f'blk.{n_layer}.nextn.eh_proj.weight' in draft_names:
+        src_layer = n_layer
+    elif 'blk.0.nextn.eh_proj.weight' in draft_names:
+        src_layer = 0
+    elif n_layer is None:
+        for name in sorted(draft_names):
+            m = _NEXTN_EH_PROJ_RE.match(name)
+            if m:
+                src_layer = int(m.group(1))
+                break
+    if src_layer is None:
+        expected = f'blk.{n_layer}.nextn.eh_proj.weight / blk.0.nextn.eh_proj.weight' if n_layer is not None else 'blk.<N>.nextn.eh_proj.weight'
+        return False, None, (
+            err_code,
+            '外部草稿 GGUF 不包含匹配的 MTP 预测层（缺少 nextn.eh_proj.weight）',
+            'External draft GGUF has no matching MTP block (missing nextn.eh_proj.weight)',
+            f'expected {expected}',
+        )
+    if (f'blk.{src_layer}.nextn.embed_tokens.weight' in draft_names or
+            f'blk.{src_layer}.nextn.shared_head_head.weight' in draft_names):
+        return False, None, (
+            'poly_external_mtp_private_head',
+            '外部 MTP GGUF 包含独立的 nextn embed/lm_head，PolyStrata 暂不支持',
+            'External MTP GGUF carries private nextn.embed_tokens / nextn.shared_head_head tensors unsupported by PolyStrata',
+            f'blk.{src_layer}',
+        )
+    return True, src_layer, None
 
 
 def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
@@ -566,11 +630,29 @@ class Inspection:
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
-            if arch == 'qwen4exp' and self.p.get('DraftModel'):
-                self.check('qwen4_draft_model_unsupported', 'error',
-                           'PolyStrata KVMem 下的 Qwen4 使用内嵌 MTP，不支持外部草稿模型',
-                           'Qwen4 under PolyStrata KVMem uses embedded MTP only and does not support an external DraftModel',
-                           'DraftModel', 'config', 'disable_speculative')
+            if arch in ('qwen4exp', 'qwen35moe', 'clover_moe') and self.p.get('DraftModel'):
+                draft_path = self.path(self.p['DraftModel'])
+                if draft_path.suffix.lower() != '.gguf':
+                    err_code = 'qwen4_draft_model_unsupported' if arch == 'qwen4exp' else 'poly_external_mtp_incompatible'
+                    self.check(err_code, 'error',
+                               'PolyStrata KVMem 外部草稿仅支持同架构 MTP GGUF，不支持 DFlash2/safetensors',
+                               'External draft under PolyStrata KVMem supports homogeneous MTP GGUF only (not DFlash2/safetensors)',
+                               str(draft_path.name), 'config', 'disable_speculative')
+                elif self.required_file(draft_path, 'draft', '外部 MTP 草稿模型', 'External MTP draft model', 'disable_speculative'):
+                    draft_info = self.gguf(draft_path)
+                    ok_mtp, src_layer, err = validate_polystrata_external_mtp(arch, meta, draft_info)
+                    if not ok_mtp:
+                        code, zh, en, detail = err
+                        self.check(code, 'error', zh, en, detail, 'config', 'disable_speculative')
+                    else:
+                        had_embedded = self.report['features'].get('mtp') == 'present'
+                        self.report['features']['mtp'] = 'external'
+                        self.check(
+                            'poly_external_mtp', 'pass',
+                            '已配置外部 MTP GGUF，将覆盖并忽略模型自带 MTP 头' if had_embedded else '已配置外部 MTP GGUF',
+                            'External MTP GGUF configured; embedded MTP head will be ignored' if had_embedded else 'External MTP GGUF configured',
+                            f'blk.{src_layer} ({draft_path.name})', 'config',
+                        )
             if arch=='gemma4':
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
