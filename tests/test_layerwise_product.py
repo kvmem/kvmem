@@ -286,7 +286,7 @@ class LayerwiseProductTest(unittest.TestCase):
         self.assertNotIn('--kvmem-recent-tokens', args)
         self.assertNotIn('--kvmem-query-replay-max-tokens', args)
         self.assertEqual(args[args.index('--kvmem-host-mib') + 1], '16384')
-        self.assertEqual(args[args.index('--prompt-batch') + 1], '512')
+        self.assertEqual(args[args.index('--prompt-batch') + 1], '1024')
         run = self.poly('--recall-strategy', 'layerwise', '--sink', '0', '--recent', '0', '--host-mib', '8192')
         args = json.loads(run.stdout)['args']
         self.assertNotIn('--kvmem-sink-tokens', args)

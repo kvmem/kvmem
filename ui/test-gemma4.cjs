@@ -32,7 +32,7 @@ module.exports=async({browser,base,info})=>{
   const f=name=>page.locator(`[data-param=${name}]`);
   assert.equal(await f('Budget').inputValue(),'16384');
   assert.equal(await f('Reserve').inputValue(),'2048');
-  assert.equal(await f('Prefill').inputValue(),'512');
+  assert.equal(await f('Prefill').inputValue(),'1024');
   assert.equal(await f('HostMiB').inputValue(),'12288');
   assert.equal(await f('KvType').inputValue(),'q8_0');
   assert.equal(await f('ThinkingMode').inputValue(),'on');
@@ -68,7 +68,7 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await f('Budget').inputValue(),'32768');
   assert.equal(await f('Reserve').inputValue(),'4096');
   assert.equal(await f('SinkTokens').inputValue(),'10240');
-  assert.equal(await f('Prefill').inputValue(),'512');
+  assert.equal(await f('Prefill').inputValue(),'1024');
   await page.locator('[data-preset=polystrata-default]').click();
   assert.equal(await f('SinkTokens').inputValue(),'');
   await f('Model').fill('C:/fixture/qwen4-slow.gguf');
