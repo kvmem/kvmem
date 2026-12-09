@@ -22,7 +22,7 @@ foreach($name in @('StageLayers','TensorParallel','TensorSplit','FastPrefill','N
 if((Setting 'ReasoningEffort' '') -notin @('','none','minimal','low','medium','high','xhigh','max')) { throw 'PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max' }
 if(((Setting 'ThinkingMode' 'default') -eq 'off' -and (Setting 'ReasoningEffort' '') -notin @('','none')) -or ((Setting 'ThinkingMode' 'default') -eq 'on' -and (Setting 'ReasoningEffort' '') -eq 'none')) { throw 'ThinkingMode conflicts with ReasoningEffort' }
 $mode=Setting 'SpeculativeMode' $(if((Setting 'MtpDrafts' 0) -gt 0){'mtp'}else{'none'})
-$count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -in @('mtp','guess')){2}else{0}))
+$count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -eq 'mtp'){3}elseif($mode -eq 'guess'){2}else{0}))
 if($Parameters.ContainsKey('MtpDrafts') -and $Parameters.ContainsKey('DraftTokens') -and $Parameters.MtpDrafts -ne $count) { throw 'DraftTokens conflicts with MtpDrafts' }
 if($mode -notin @('none','mtp','guess') -or ($mode -eq 'none' -and $count) -or ($mode -in @('mtp','guess') -and ($count -lt 1 -or $count -gt 3)) -or (Setting 'DraftPolicy' 'adaptive') -notin @('fixed','adaptive')) { throw 'PolyStrata supports a draft ceiling from 1 to 3' }
 $worker=Setting 'Worker' (Join-Path $Root 'workers/polystrata/strata-poly.exe')
