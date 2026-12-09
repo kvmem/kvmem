@@ -83,7 +83,7 @@ let browser;
  await page.locator('[data-action=preview]').click();await page.locator('[data-check-summary]').filter({hasText:'检查通过'}).waitFor();
  const polyQual=previews.at(-1).parameters;
  assert.equal(polyQual.KvType,'q8_0');assert.equal(polyQual.Context,262144);assert.equal(polyQual.HostMiB,12288);
- assert.equal(polyQual.Budget,32768);assert.equal(polyQual.Reserve,4096);assert.equal(polyQual.Prefill,1024);assert.equal(polyQual.SinkTokens,10240);
+ assert.equal(polyQual.Budget,32768);assert.equal(polyQual.Reserve,4096);assert.equal(polyQual.Prefill,2048);assert.equal(polyQual.SinkTokens,10240);
  assert.equal(polyQual.RetainedSessions,2);assert.equal(polyQual.VramReserveMiB,256);
  assert.equal(polyQual.SpeculativeMode,'none');assert.equal(Object.hasOwn(polyQual,'DraftTokens'),false);
  assert.equal(polyQual.ThinkingMode,'on');assert.equal(polyQual.ThinkingBudget,0);

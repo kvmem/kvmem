@@ -1,0 +1,245 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 6be2823f54cc74a97dad155fd3643942aacff81d..a466ccb1d6f5c7a83aaa28db19c1c1a8e1eccf49 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -3853,6 +3853,15 @@ bool Engine::mind_card_vram() {
+ // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
+ // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
+ // the start, so the first prompt takes it here.
++size_t Engine::prompt_margin() const {
++    if (pool_on_) return 0;
++    const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
++    const VramBudgetConfig cfg = vram_budget_config();
++    const size_t floor = cfg.wddm_active ? (size_t) std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes)
++                                         : (reserve_mib_ > 256 ? (size_t) cfg.reserve_bytes : quarter);
++    return std::max(quarter, floor);
++}
++
+ void Engine::take_prompt() {
+     if (!prompt_lent_ && !work_lent_) {
+         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
+@@ -3865,18 +3874,19 @@ void Engine::take_prompt() {
+     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();
+-    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
++    const size_t margin = prompt_margin();
+     work_over_ = 0;
+-    if (exp_ && free_b < want + quarter) {
++    if (exp_ && free_b < want + margin) {
+         // shrink_cache() cuts whole pieces (kArenaPiece) from the cache's end, more than the need.  The part of that
+         // excess the prompt's buffers alone would not have cut is the work memory's, and lend_prompt() gives it back
+         // with the memory: Qwen3.6 UD-Q3_K_M at a prompt batch of 1,024 cut 242 MiB for a need of 184, where the
+         // buffers alone cut 114 for 88, and the 32 MiB more stayed free on the card.
+-        const size_t need = want + quarter - free_b, alone = mine + quarter > free_b ? mine + quarter - free_b : 0;
++        const size_t need = want + margin - free_b, alone = mine + margin > free_b ? mine + margin - free_b : 0;
+         size_t alone_cut = 0;
+         for (size_t i = arena_.pieces.size(); i > 0 && alone_cut < alone; --i) alone_cut += arena_.pieces[i - 1].second;
+         const size_t had = arena_.mapped;
+         shrink_cache(need);
++        held_is_budget();
+         const size_t over = had - arena_.mapped > need ? had - arena_.mapped - need : 0;
+         const size_t over_alone = alone_cut > alone ? alone_cut - alone : 0;
+         if (over > over_alone) work_over_ = over - over_alone;
+@@ -3936,10 +3946,10 @@ void Engine::widen_stage(bool two_layers) {
+     const size_t want = need_mapped - stage_map_.mapped;
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
+-    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+-    if (exp_ && free_b < want + quarter) {
++    const size_t margin = prompt_margin();
++    if (exp_ && free_b < want + margin) {
+         const size_t had = arena_.mapped;
+-        shrink_cache(want + quarter - free_b);
++        shrink_cache(want + margin - free_b);
+         held_is_budget();
+         stage_cut_ += had - arena_.mapped;
+     }
+@@ -5255,7 +5265,9 @@ void Engine::load_drafter() {
+ // Per-token buffers hold buf_rows_ tokens, row after row.
+ void Engine::shared_scratch() {
+     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
+-    const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
++    const size_t ff_w = (size_t) std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
++    const size_t ff = std::max(n * ff_w, (size_t) card_rows() * (size_t) (2 * n_ff_exp_));
++    const size_t ff_decode = std::max(size_t(kStageRows) * ff_w, (size_t) card_rows() * (size_t) (2 * n_ff_exp_));
+     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
+     r_ = elastic_fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_,
+                       size_t(kStageRows) * std::max(2 * streams(), draft_ ? 3 : 1) * n_embd_);
+@@ -5263,17 +5275,20 @@ void Engine::shared_scratch() {
+     xn_ = elastic_fbuf(e, size_t(kStageRows) * n_embd_);
+     ao_ = elastic_fbuf(e, size_t(kStageRows) * n_embd_);
+     fo_ = elastic_fbuf(e, size_t(kStageRows) * n_embd_);
+-    g_ = elastic_fbuf(ff, size_t(kStageRows) * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_}));   // a routed expert's gate and up rows come out of one launch, back to back
+-    u_ = elastic_fbuf(ff, size_t(kStageRows) * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_}));
+-    h_ = elastic_fbuf(ff, size_t(kStageRows) * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_}));
++    g_ = elastic_fbuf(ff, ff_decode);   // a routed expert's gate and up rows come out of one launch, back to back
++    u_ = elastic_fbuf(ff, ff_decode);
++    h_ = elastic_fbuf(ff, ff_decode);
+     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
+     rl_ = elastic_fbuf(n * n_expert_, size_t(kStageRows) * n_expert_);
+     logits_ = fbuf((size_t) n_vocab_);
+     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
++    else wf_ = nullptr;
+ }
+ 
+ void Engine::use_scratch(bool batch) {
+     scratch_ = batch ? scratch_batch_ : scratch_few_;
++    xq_ = batch ? xq_batch_ : xq_few_;
++    q8_ = batch ? q8_batch_ : q8_few_;
+     buf_rows_ = batch ? rows_ : kStageRows - 1;
+     scratch_at_ = 0;
+     shared_scratch();
+@@ -5405,12 +5420,14 @@ void Engine::alloc() {
+         two_scratch_ = false;
+ #else
+         // Use native small decode graphs for single managed sequences. An explicit elastic workspace
+-        // keeps its existing layout, and draft verification keeps its batch scratch addresses.
++        // keeps its existing layout; Qwen4 supports two_scratch_ across retained host sessions and
++        // embedded/external homogeneous MTP (window < kStageRows, no external block drafter).
+         const auto& arch = gg_->get("general.architecture")->s;
+         const bool qwen = arch == "qwen35moe" && !elastic_enabled_ && !draft_ && !block_guess_ && !opt_.memory.mtp;
++        const bool qwen4 = arch == "qwen4exp" && !elastic_enabled_ && !block_guess_;
+         const bool inkling_arch = arch == "inkling2_loop" || arch == "inkling2";
+-        two_scratch_ = two_scratch_ && opt_.batch == 0 && opt_.memory.sessions == 1 &&
+-                       ((inkling_arch && !opt_.memory.mtp) || qwen);
++        two_scratch_ = two_scratch_ && opt_.batch == 0 &&
++                       ((opt_.memory.sessions == 1 && ((inkling_arch && !opt_.memory.mtp) || qwen)) || qwen4);
+ #endif
+     }
+ #endif
+@@ -5428,8 +5445,22 @@ void Engine::alloc() {
+     }
+ 
+     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
+-    xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
+-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
++    const size_t xq_batch_bytes = n * kernels::native_q8_1_bytes(n_embd_);
++    const size_t q8_batch_bytes = std::max(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256),
++                                           (size_t) card_rows() * kernels::native_q8_1_bytes(n_ff_exp_));
++    if (two_scratch_) {
++        const size_t xq_few_bytes = size_t(kStageRows - 1) * kernels::native_q8_1_bytes(n_embd_);
++        const size_t q8_few_bytes = std::max(
++            size_t(kStageRows - 1) * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256),
++            (size_t) card_rows() * kernels::native_q8_1_bytes(n_ff_exp_));
++        xq_few_ = dmalloc(xq_few_bytes, "scratch");
++        q8_few_ = dmalloc(q8_few_bytes, "scratch");
++        xq_ = xq_few_;
++        q8_ = q8_few_;
++    } else {
++        xq_ = dmalloc(xq_batch_bytes, "scratch");
++        q8_ = dmalloc(q8_batch_bytes, "scratch");
++    }
+ 
+     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
+     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
+@@ -5501,9 +5532,10 @@ void Engine::alloc() {
+                                 rr * n_embd_ * sizeof(float), rr * sizeof(float),
+                                 Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+                                 mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
+-                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
+-        size_t at[10], total = 0;
+-        for (int i = 0; i < 10; ++i) {
++                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work,
++                                two_scratch_ ? xq_batch_bytes : 0, two_scratch_ ? q8_batch_bytes : 0};
++        size_t at[12], total = 0;
++        for (int i = 0; i < 12; ++i) {
+             at[i] = total;
+             total += (sizes[i] + 255) / 256 * 256;
+         }
+@@ -5527,6 +5559,8 @@ void Engine::alloc() {
+         mqx_bytes_ = sizes[7];
+         if (two_scratch_) {
+             scratch_batch_ = (float*) (base + at[8]);
++            xq_batch_ = base + at[10];
++            q8_batch_ = base + at[11];
+             use_scratch(false);
+         }
+ #if !defined(STRATA_GPU_METAL)
+@@ -12124,7 +12158,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
+     const int64_t pos0 = pos_;
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();
+-    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
++    const size_t margin = prompt_margin();
+     size_t uncached_bytes = 0;
+     for (const Layer& L : layers_) {
+         if (!L.moe) continue;
+@@ -12135,7 +12169,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
+     const size_t borrowable = uncached_bytes >= (size_t(128) << 20) && exp_ && arena_.mapped > kArenaPiece
+                                   ? arena_.mapped - kArenaPiece
+                                   : 0;
+-    const size_t room = (free_b > quarter ? free_b - quarter : 0) + borrowable;
++    const size_t room = (free_b > margin ? free_b - margin : 0) + borrowable;
+     int g = (int) std::min<size_t>((size_t) n_calls, room / (per * sizeof(float)));
+     if (borrowable == 0) {
+         const size_t c_grain = pool_on_ ? pg_ : grain_;
+@@ -12230,10 +12264,10 @@ float* Engine::carry_take(size_t bytes, size_t most) {
+     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();
+-    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+-    if (exp_ && free_b < want + quarter) {
++    const size_t margin = prompt_margin();
++    if (exp_ && free_b < want + margin) {
+         const size_t had = arena_.mapped;
+-        shrink_cache(want + quarter - free_b);
++        shrink_cache(want + margin - free_b);
+         held_is_budget();
+         carry_cut_ += had - arena_.mapped;
+     }
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index f2032ca73f132799271b90dbf2cd8b84bcd6d661..b5e024ad3d8878b39638be8c4dfd577642cfbf28 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -1134,6 +1134,7 @@ protected:
+     /// What take_prompt()'s cut of the expert cache gave up beyond the work memory's share (whole pieces).
+     size_t work_over_ = 0;
+     bool work_lent_ = false;
++    size_t prompt_margin() const;
+     void take_prompt();
+     void lend_prompt();
+     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
+@@ -1143,6 +1144,10 @@ protected:
+     bool two_scratch_ = false, prompt_scratch_ = false;
+     float* scratch_few_ = nullptr;
+     float* scratch_batch_ = nullptr;
++    void* xq_few_ = nullptr;
++    void* xq_batch_ = nullptr;
++    void* q8_few_ = nullptr;
++    void* q8_batch_ = nullptr;
+     void use_scratch(bool batch);
+     void fill_now();
+     void widen_stage(bool two_layers = false);
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index d04c55ba1bd24e8a5e104d888261ca8419ccb16a..405428745ffa191921ed771404a506031114cba6 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -1011,7 +1011,7 @@ void Qwen4::assign_scratch() {
+     k_ = at(layout.b[3]);
+     v_ = at(layout.b[4]);
+     att_ = at(layout.b[5]);
+-    if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
++    awork_ = buf_rows_ >= kStageRows ? at(layout.b[6]) : nullptr;
+     idx_qraw_ = at(layout.b[7]);
+     idx_q_ = at(layout.b[8]);
+     idx_kraw_ = at(layout.b[9]);
+@@ -1045,6 +1045,9 @@ void Qwen4::assign_scratch() {
+     if (buf_rows_ >= kStageRows && codes_read()) {
+         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
+         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
++    } else {
++        work_halves_ = 0;
++        q8w_ = nullptr;
+     }
+     if (kv_ring() > 0 || basinkv_on()) {
+         part_out_ = fbuf(heads);
+@@ -3268,7 +3271,7 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
+     // card), keep each lin() call strictly below kStageRows (chunked by <= 8, matching native_mmvq's 8-row tile).
+     q4_mtp_eh_concat(cur_, h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, n, rms_eps_, st_);
+     const int total_s = n * hc_;
+-    if (total_s <= rows_ && !(prompt_lent_ || work_lent_)) {
++    if (total_s <= buf_rows_ && !(prompt_lent_ || work_lent_)) {
+         lin(d_proj_, gr_xn_, r_, total_s);
+     } else {
+         const int chunk = std::max(1, std::min({8, kStageRows - 1, rows_}));

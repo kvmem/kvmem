@@ -68,7 +68,7 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await f('Budget').inputValue(),'32768');
   assert.equal(await f('Reserve').inputValue(),'4096');
   assert.equal(await f('SinkTokens').inputValue(),'10240');
-  assert.equal(await f('Prefill').inputValue(),'1024');
+  assert.equal(await f('Prefill').inputValue(),'2048');
   await page.locator('[data-preset=polystrata-default]').click();
   assert.equal(await f('SinkTokens').inputValue(),'');
   await f('Model').fill('C:/fixture/qwen4-slow.gguf');
