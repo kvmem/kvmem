@@ -152,6 +152,59 @@ void test_diff_and_subsample() {
     }
 }
 
+void test_user_anchor_update_policy() {
+    kvmem::ToolRefreshConfig cfg;
+    cfg.mode = kvmem::ToolRefreshMode::Off;
+    auto d = kvmem::decide_user_anchor_update(cfg, true, 64, 0);
+    check(d.action == kvmem::UserAnchorAction::Skip && std::string(d.reason) == "disabled", "off skips anchor");
+
+    cfg.mode = kvmem::ToolRefreshMode::Prefill;
+    cfg.user_max_tokens = 64;
+    cfg.user_short_keep_tokens = 8;
+    cfg.user_replace_min_tokens = 24;
+
+    // Synthetic notification (e.g. <task-notification> 219 tokens) must never overwrite existing anchor,
+    // and must not seed an empty anchor either.
+    d = kvmem::decide_user_anchor_update(cfg, false, 219, 64);
+    check(d.action == kvmem::UserAnchorAction::Keep && d.keep_old_rows == 64 && d.take_new_rows == 0 &&
+          std::string(d.reason) == "synthetic_user_message", "synthetic keeps existing anchor");
+    d = kvmem::decide_user_anchor_update(cfg, false, 219, 0);
+    check(d.action == kvmem::UserAnchorAction::Skip && d.keep_old_rows == 0 && d.take_new_rows == 0 &&
+          std::string(d.reason) == "synthetic_user_message", "synthetic skips empty anchor");
+
+    // Initial real user turn always seeds anchor even if short.
+    d = kvmem::decide_user_anchor_update(cfg, true, 4, 0);
+    check(d.action == kvmem::UserAnchorAction::Replace && d.take_new_rows == 4 &&
+          std::string(d.reason) == "initial_anchor", "initial short real user seeds anchor");
+
+    // Ultra-short confirmations ("继续", "ok", 1..8 tokens) preserve existing anchor intact.
+    for (uint32_t n : {1u, 4u, 8u}) {
+        d = kvmem::decide_user_anchor_update(cfg, true, n, 64);
+        check(d.action == kvmem::UserAnchorAction::Keep && d.keep_old_rows == 64 && d.take_new_rows == 0 &&
+              std::string(d.reason) == "short_user_turn", "short confirmation keeps existing anchor");
+    }
+
+    // Short follow-ups (9..23 tokens) merge with existing anchor, keeping >= 67% of original rows.
+    d = kvmem::decide_user_anchor_update(cfg, true, 16, 64);
+    check(d.action == kvmem::UserAnchorAction::Merge && d.keep_old_rows == 48 && d.take_new_rows == 16 &&
+          std::string(d.reason) == "short_followup_merge", "short follow-up merges 48+16");
+    d = kvmem::decide_user_anchor_update(cfg, true, 23, 64);
+    check(d.action == kvmem::UserAnchorAction::Merge && d.take_new_rows == 21 && d.keep_old_rows == 43 &&
+          d.keep_old_rows + d.take_new_rows == 64, "short follow-up caps new share to <= 1/3");
+
+    // Substantial new user task (>= 24 tokens) replaces anchor cleanly.
+    d = kvmem::decide_user_anchor_update(cfg, true, 24, 64);
+    check(d.action == kvmem::UserAnchorAction::Replace && d.take_new_rows == 24 &&
+          std::string(d.reason) == "new_user_task", "substantial task replaces anchor");
+    d = kvmem::decide_user_anchor_update(cfg, true, 512, 64);
+    check(d.action == kvmem::UserAnchorAction::Replace && d.take_new_rows == 64 &&
+          std::string(d.reason) == "new_user_task", "long task caps to user_max_tokens");
+
+    // Empty query never wipes existing anchor.
+    d = kvmem::decide_user_anchor_update(cfg, true, 0, 64);
+    check(d.action == kvmem::UserAnchorAction::Keep && d.keep_old_rows == 64, "empty query keeps anchor");
+}
+
 } // namespace
 
 int main() {
@@ -159,6 +212,7 @@ int main() {
     test_trigger_gating();
     test_score_blending_and_short_tool_downweight();
     test_diff_and_subsample();
+    test_user_anchor_update_policy();
     std::cout << "tool_refresh_policy_test: ok\n";
     return 0;
 }

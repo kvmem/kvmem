@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "3323403337ce5bc36d43dd5bb185d505f51a20b2",
+    "patched_tree": "711e689dc943ba4d5dd780c375b16b31ce8ab638",
     "patches": [
       {
         "id": "kvmem",
@@ -507,12 +507,12 @@
       {
         "id": "kvmem-tool-refresh",
         "path": "backends/patches/polystrata-poly11-kvmem-tool-refresh.patch",
-        "sha256": "9f98adf0222dfe4023b99c5a1f1087a8fcd09884f84d648679da0977dc8c6be5",
+        "sha256": "351c948be24b2a4fc4259a475499afb4d47c8d02b5cbb4187b74605e7e3e197a",
         "requires": [
           "kvmem-inkling2-cassert"
         ],
-        "after_tree": "3323403337ce5bc36d43dd5bb185d505f51a20b2",
-        "source": "Add PolyStrata KVMem tool-turn working-set refresh (prefill/full modes via KVMEM_POLY_TOOL_REFRESH, default prefill): passive UserTask/ToolTail query capture and optional Qwen4 sampled output-Q ring, multi-signal blended scoring with hysteresis and graph propagation, full checkpoint/park/fork/enter/restore persistence across KvmemMemory and KvmemHistory::fork(), trace diagnostics, and history/session/snapshot regression tests."
+        "after_tree": "711e689dc943ba4d5dd780c375b16b31ce8ab638",
+        "source": "Add PolyStrata KVMem tool-turn working-set refresh (prefill/full modes via KVMEM_POLY_TOOL_REFRESH, default prefill): passive UserTask/ToolTail query capture and optional Qwen4 sampled output-Q ring, multi-signal blended scoring with hysteresis and graph propagation, full checkpoint/park/fork/enter/restore persistence across KvmemMemory and KvmemHistory::fork(), user_anchor=0 frontend/protocol protection against synthetic agent notifications (<task-notification>/<system-reminder>), short-turn keep/merge/replace anchor policy, KVMEM_USER_ANCHOR/KVMEM_TOOL_REFRESH_RESTORE diagnostics, history/session/snapshot/serve unit tests, and real GPU E2E harness."
       }
     ]
   }

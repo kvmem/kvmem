@@ -45,6 +45,8 @@ struct ToolRefreshConfig {
     uint32_t max_skip_turns = 1;
     uint32_t tail_max_tokens = 96;
     uint32_t user_max_tokens = 64;
+    uint32_t user_short_keep_tokens = 8;
+    uint32_t user_replace_min_tokens = 24;
     uint32_t output_ring_max_rows = 32;
     uint32_t min_swap_pages = 4;
     uint32_t short_tool_threshold = 64;
@@ -82,6 +84,8 @@ struct ToolRefreshConfig {
         cfg.max_skip_turns = read_u32("KVMEM_POLY_TOOL_REFRESH_MAX_SKIP", cfg.max_skip_turns, 0, 1024);
         cfg.tail_max_tokens = read_u32("KVMEM_POLY_TOOL_REFRESH_TAIL", cfg.tail_max_tokens, 1, 2048);
         cfg.user_max_tokens = read_u32("KVMEM_POLY_TOOL_REFRESH_USER_ROWS", cfg.user_max_tokens, 1, 2048);
+        cfg.user_short_keep_tokens = read_u32("KVMEM_POLY_TOOL_REFRESH_USER_KEEP_SHORT", cfg.user_short_keep_tokens, 0, 2048);
+        cfg.user_replace_min_tokens = read_u32("KVMEM_POLY_TOOL_REFRESH_USER_REPLACE_MIN", cfg.user_replace_min_tokens, 0, 2048);
         cfg.output_ring_max_rows = read_u32("KVMEM_POLY_TOOL_REFRESH_ASST_ROWS", cfg.output_ring_max_rows, 1, 512);
         cfg.min_swap_pages = read_u32("KVMEM_POLY_TOOL_REFRESH_MIN_SWAP", cfg.min_swap_pages, 0, 1u << 20);
         cfg.short_tool_threshold = read_u32("KVMEM_POLY_TOOL_REFRESH_SHORT_TOOL", cfg.short_tool_threshold, 1, 2048);
@@ -251,6 +255,63 @@ inline std::vector<uint32_t> subsample_row_indices(uint32_t total_rows, uint32_t
         if (idx.empty() || pos > idx.back()) idx.push_back(pos);
     }
     return idx;
+}
+
+enum class UserAnchorAction : uint8_t {
+    Skip = 0,
+    Keep = 1,
+    Merge = 2,
+    Replace = 3,
+};
+
+inline const char* user_anchor_action_name(UserAnchorAction action) noexcept {
+    switch (action) {
+    case UserAnchorAction::Keep: return "keep";
+    case UserAnchorAction::Merge: return "merge";
+    case UserAnchorAction::Replace: return "replace";
+    case UserAnchorAction::Skip:
+    default: return "skip";
+    }
+}
+
+struct UserAnchorDecision {
+    UserAnchorAction action = UserAnchorAction::Skip;
+    const char* reason = "disabled";
+    uint32_t keep_old_rows = 0;
+    uint32_t take_new_rows = 0;
+};
+
+inline UserAnchorDecision decide_user_anchor_update(
+    const ToolRefreshConfig& cfg,
+    bool allow_anchor,
+    uint32_t new_total_rows,
+    uint32_t existing_rows) noexcept {
+    if (!cfg.enabled()) return {UserAnchorAction::Skip, "disabled", existing_rows, 0};
+    if (!allow_anchor) {
+        return {existing_rows > 0 ? UserAnchorAction::Keep : UserAnchorAction::Skip,
+                "synthetic_user_message", existing_rows, 0};
+    }
+    if (new_total_rows == 0) {
+        return {existing_rows > 0 ? UserAnchorAction::Keep : UserAnchorAction::Skip,
+                "empty_query", existing_rows, 0};
+    }
+    const uint32_t max_rows = std::max<uint32_t>(1u, cfg.user_max_tokens);
+    if (existing_rows == 0) {
+        return {UserAnchorAction::Replace, "initial_anchor", 0, std::min(new_total_rows, max_rows)};
+    }
+    if (cfg.user_short_keep_tokens > 0 && new_total_rows <= cfg.user_short_keep_tokens) {
+        return {UserAnchorAction::Keep, "short_user_turn", existing_rows, 0};
+    }
+    if (cfg.user_replace_min_tokens > 0 && new_total_rows < cfg.user_replace_min_tokens) {
+        const uint32_t max_new = std::max<uint32_t>(1u, max_rows / 3);
+        const uint32_t take_new = std::min(new_total_rows, max_new);
+        const uint32_t keep_old = std::min(existing_rows, max_rows > take_new ? max_rows - take_new : 0u);
+        if (keep_old == 0) {
+            return {UserAnchorAction::Replace, "short_followup_replace", 0, std::min(new_total_rows, max_rows)};
+        }
+        return {UserAnchorAction::Merge, "short_followup_merge", keep_old, take_new};
+    }
+    return {UserAnchorAction::Replace, "new_user_task", 0, std::min(new_total_rows, max_rows)};
 }
 
 } // namespace kvmem
