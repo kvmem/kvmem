@@ -1755,7 +1755,7 @@
     alertBox.append(alertTitle, alertNote, alertLink);
     const label = make('label', {style:'display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;margin:10px 0 8px'});
     const toggle = make('input', {type:'checkbox', 'data-update-check-toggle':'', style:'flex:none;margin:2px 0 0;width:16px;height:16px;accent-color:var(--s-info)'});
-    label.append(toggle, make('span', {}, tr('启动时自动检查更新（每 24 小时最多 1 次）','Check for updates on startup (at most once per 24 h)')));
+    label.append(toggle, make('span', {}, tr('自动检查更新（每 24 小时最多 1 次）','Check for updates automatically (at most once per 24 h)')));
     const actionRow = make('div', {style:'display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:wrap;margin:6px 0'});
     const checkBtn = make('button', {type:'button', class:'s-button', 'data-update-check-now':''}, tr('立即检查','Check now'));
     actionRow.append(checkBtn);

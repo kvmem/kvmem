@@ -37,6 +37,7 @@ from model_health import request_parameters, unchecked
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTO_BUDGET_SUPPORTED = os.name == 'nt'
+AUTO_UPDATE_POLL_INTERVAL_SECONDS = 3600.0
 # Product assets must not inherit OS MIME overrides (notably Windows .js=text/plain).
 # Route allowlists still decide which files may be served.
 CONTENT_TYPES = {
@@ -165,7 +166,12 @@ class Controller:
         from launcher.update_check import UpdateChecker
         self._update_checker_cls = UpdateChecker
         self._update_check_lock = threading.Lock()
+        self._update_pref_lock = threading.RLock()
+        self._update_scheduler_lock = threading.Lock()
         self._update_checking = False
+        self._update_stop_event = threading.Event()
+        self._update_thread = None
+        self._update_check_interval = AUTO_UPDATE_POLL_INTERVAL_SECONDS
         if os.name == 'nt':
             source = (self.backend_root / 'scripts/windows/start-backend.ps1').read_text(encoding='utf-8-sig')
             match = re.search(r"\[ValidateSet\(([^\n]+)\)\]\[string\]\$Backend", source)
@@ -1147,6 +1153,7 @@ class Controller:
         self.instance = secrets.token_hex(12)
 
     def close(self):
+        self.stop_auto_update_check()
         # Persistent services belong to systemd and survive closing the UI.
         with self.lock:
             self.chat.cancel_all()
@@ -1574,13 +1581,36 @@ class Controller:
             return self.status()
 
     def update_check_status(self):
-        return self._update_checker_cls.status(self.backend_root, checking=self._update_checking)
+        with self._update_pref_lock:
+            return self._update_checker_cls.status(self.backend_root, checking=self._update_checking)
+
+    def _set_update_preference_with_retry(self, enabled):
+        attempts = 5 if os.name == 'nt' else 1
+        for attempt in range(attempts):
+            try:
+                return self._update_checker_cls.set_preference(self.backend_root, enabled)
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
 
     def set_update_check(self, data):
         if not isinstance(data, dict) or not isinstance(data.get('enabled'), bool):
             raise ValueError('enabled must be a boolean')
-        self._update_checker_cls.set_preference(self.backend_root, data['enabled'])
-        return self.update_check_status()
+        thread_to_join = None
+        with self._update_pref_lock:
+            was_enabled = self._update_checker_cls.status(self.backend_root)['enabled']
+            self._set_update_preference_with_retry(data['enabled'])
+            if data['enabled']:
+                if not was_enabled:
+                    thread_to_join = self._detach_auto_update_check()
+                self.start_auto_update_check()
+            else:
+                thread_to_join = self._detach_auto_update_check()
+            status = self.update_check_status()
+        if thread_to_join is not None and thread_to_join is not threading.current_thread() and thread_to_join.is_alive():
+            thread_to_join.join(timeout=0.2)
+        return status
 
     def run_update_check(self, data=None):
         del data
@@ -1598,27 +1628,76 @@ class Controller:
                 self._update_checking = False
         return self.update_check_status()
 
-    def start_auto_update_check(self):
+    def _run_auto_update_check_once(self):
+        try:
+            with self._update_pref_lock:
+                checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=True)
+        except Exception:
+            return False
+        if checker is None:
+            return False
+        if not self._update_check_lock.acquire(blocking=False):
+            return False
+        self._update_checking = True
+        try:
+            checker.check(mode='auto')
+            return True
+        except Exception:
+            return False
+        finally:
+            self._update_checking = False
+            self._update_check_lock.release()
+
+    def start_auto_update_check(self, interval=None):
+        wait_interval = self._update_check_interval if interval is None else interval
+        if isinstance(wait_interval, bool) or not isinstance(wait_interval, (int, float)):
+            raise ValueError('interval must be a positive number')
+        wait_interval = float(wait_interval)
+        if not (wait_interval > 0) or wait_interval == float('inf'):
+            raise ValueError('interval must be a positive finite number')
+
         checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=True)
         if checker is None:
             return False
 
-        def worker():
-            if not self._update_check_lock.acquire(blocking=False):
-                return
-            self._update_checking = True
-            try:
-                checker.check(mode='auto')
-            finally:
-                self._update_checking = False
-                self._update_check_lock.release()
-
         from launcher.update_check import spawn_background_check
-        try:
-            spawn_background_check(worker)
+        with self._update_scheduler_lock:
+            if self._update_thread is not None and self._update_thread.is_alive():
+                return True
+            stop_event = threading.Event()
+
+            def worker():
+                try:
+                    while not stop_event.is_set():
+                        self._run_auto_update_check_once()
+                        if stop_event.wait(wait_interval):
+                            break
+                finally:
+                    with self._update_scheduler_lock:
+                        if self._update_thread is threading.current_thread():
+                            self._update_thread = None
+
+            try:
+                thread = spawn_background_check(worker)
+            except RuntimeError:
+                return False
+            self._update_stop_event = stop_event
+            self._update_thread = thread
             return True
-        except RuntimeError:
-            return False
+
+    def _detach_auto_update_check(self):
+        with self._update_scheduler_lock:
+            stop_event = self._update_stop_event
+            thread = self._update_thread
+            self._update_thread = None
+        stop_event.set()
+        return thread
+
+    def stop_auto_update_check(self, timeout=2.5):
+        thread = self._detach_auto_update_check()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=timeout)
+        return thread is None or not thread.is_alive()
 
     def stop(self):
         with self.lock:
@@ -2169,16 +2248,17 @@ def main():
               '  页面点击“停止服务”：只停止推理，控制台继续保留。\n'
               '  只关闭浏览器：服务继续运行。\n'
               '  另外单独启动的后端服务不受影响。\n', flush=True)
-    update_status = control.update_check_status()
-    if update_status['enabled']:
-        control.start_auto_update_check()
-    if args.open_browser:
-        threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
     try:
+        update_status = control.update_check_status()
+        if update_status['enabled']:
+            control.start_auto_update_check()
+        if args.open_browser:
+            threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        control.stop_auto_update_check()
         server.hardware.close()
         control.close(); server.server_close()
 
