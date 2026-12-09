@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "ad6cb0c1c5f60373195f750d33d31b1320e48dee",
+    "patched_tree": "9ba9d2cd681099dd59e458526aec447d377e964e",
     "patches": [
       {
         "id": "kvmem",
@@ -433,6 +433,56 @@
         ],
         "after_tree": "ad6cb0c1c5f60373195f750d33d31b1320e48dee",
         "source": "Relax KVMem prefill page_mass sampling stride from 32 to 128 and pass actual block_tokens in KvmemMemory::prepare_capture()."
+      },
+      {
+        "id": "kvmem-checkpoint-retention",
+        "path": "backends/patches/polystrata-poly11-kvmem-checkpoint-retention.patch",
+        "sha256": "12d0d96ab89852258d8ec57bc5c275770d48cc5e0d2f646d44ab34e3ec3e3759",
+        "requires": [
+          "kvmem-prefill-sampling"
+        ],
+        "after_tree": "92c562b8b5702371bacccde30474318c22e51437",
+        "source": "Raise PolyStrata KvmemHistory checkpoint slot limit from 3 to 5, clear stale QueryReplay flags on fork() and after freeze_and_rewind(), release non-Gemma query_checkpoint lease after rewind, guard optional captures with would_retain(), and add PolyStrata history/session fork+continuation regression tests."
+      },
+      {
+        "id": "kvmem-qwen4-two-scratch",
+        "path": "backends/patches/polystrata-poly11-kvmem-qwen4-two-scratch.patch",
+        "sha256": "8f0b8ecfe5bfb18a4529787a092a7ab3cdd32d5100532194a416ab01d57c7efe",
+        "requires": [
+          "kvmem-checkpoint-retention"
+        ],
+        "after_tree": "a70b76af37ec7a580967ee35decc0e628c6d60a7",
+        "source": "Enable two_scratch_ prefill scratch reclamation on qwen4exp under CUDA KVMem (including retained host sessions and homogeneous MTP), move xq_/q8_ batch buffers into prompt_map_, guard shared_scratch()/q8_few_ by card_rows() for 4-token MTP windows, and enforce WDDM/explicit vram-reserve headroom in take_prompt()/widen_stage()/carry_take()."
+      },
+      {
+        "id": "kvmem-prefill-cancel-recovery",
+        "path": "backends/patches/polystrata-poly11-kvmem-prefill-cancel-recovery.patch",
+        "sha256": "08b9ef6e8f27498d8c47016e57f970f9ab14a89f008b444f69c4cb2cd64c9039",
+        "requires": [
+          "kvmem-qwen4-two-scratch"
+        ],
+        "after_tree": "6fa38fb59739df2d06944675ac9366d1baeed2bd",
+        "source": "Periodic rolling PrefillProgress checkpoints (default 16384 tokens, env KVMEM_POLY_PREFILL_CHECKPOINT_INTERVAL), safe invalidated-session KvmemMemory::recover_checkpoint() without archiving half-written GPU rows, cancel-path recovery/preservation and engine.reset() host payload cleanup, plus history/session/snapshot cancel-recovery regression tests."
+      },
+      {
+        "id": "kvmem-thinking-hold",
+        "path": "backends/patches/polystrata-poly11-kvmem-thinking-hold.patch",
+        "sha256": "17f4eee052eacb0618888a5dbbd42830ab5b50d26662eee7ad0c7bbc1a64e6ad",
+        "requires": [
+          "kvmem-prefill-cancel-recovery"
+        ],
+        "after_tree": "66fe0074b63112d463de0f7b9ed18d883cda08a6",
+        "source": "Implement GEN/BGEN hold=N:ID and READY hold/holdb in strata-poly (solo decode + MTP window/fused-draft clamping + --batch slot SlotHold/dspark_step) so thinking-budget wrap-up stops at exact budget without overshooting managed_history and preserves zero-rollback live continuation and KVMEM_QUERY follow_up=1, with host unit tests, serve tests, and E2E verification harness."
+      },
+      {
+        "id": "kvmem-wddm-headroom-ram-guard",
+        "path": "backends/patches/polystrata-poly11-kvmem-wddm-headroom-ram-guard.patch",
+        "sha256": "c39cecf5ed19be7c637668b0ab4295fd8aead8b7f9ae6ed68544662975e59b50",
+        "requires": [
+          "kvmem-thinking-hold"
+        ],
+        "after_tree": "9ba9d2cd681099dd59e458526aec447d377e964e",
+        "source": "Preserve hot mapped cold-expert pages in shrink_host_ram() under default --ram-experts-mib -1 (guarding Windows KVMem h_res_ release by OS commit headroom >= 2 GiB), lower fixed-budget KVMem WDDM floor in vram_budget_config() from 1 GiB to 256 MiB (honoring larger explicit --vram-reserve-mib), and add bounded Windows steady-decode VRAM headroom borrowing for two_scratch_ under --elastic-experts-headroom with shared-memory spill and alloc backoff."
       }
     ]
   }

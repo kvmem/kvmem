@@ -964,7 +964,10 @@ template<class Source> static kvmem_conversation fork_conversation(const Source&
     result.mm_archive = source.mm_archive;
     result.mm_checkpoints.truncate(uint64_t(keep));
     result.mm_archive.truncate(uint64_t(keep));
+    result.mm_checkpoints.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
     auto cp = *selected;
+    cp.purposes = kvmem::CheckpointPurpose(
+        uint32_t(cp.purposes) & ~uint32_t(kvmem::CheckpointPurpose::QueryReplay));
     result.mm_checkpoints.remember(cp);
     result.mm_archive.remember(cp, kvmem::CoveragePurpose::Input);
     for (const auto & checkpoint : result.mm_checkpoints)
@@ -1543,6 +1546,7 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
                 if (rc != 0) throw std::runtime_error("multimodal query replay failed or cancelled");
             }
         }
+        st.mm_checkpoints.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
         if (continuation && same_query) st.mm_pending_query = cached_query;
         if (capture_query && capture_user && st.kparams.enabled && st.kparams.method == 1) {
             auto saved = std::make_shared<MultimodalQuery>();

@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0d1117"/><stop offset="100%" stop-color="#111824"/></linearGradient>
+    <linearGradient id="bar-or" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#f97316"/><stop offset="100%" stop-color="#fb923c"/></linearGradient>
+    <linearGradient id="bar-cy" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient>
+    <linearGradient id="bar-sl" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+    <linearGradient id="area-bl" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#60a5fa" stop-opacity="0.18"/><stop offset="100%" stop-color="#60a5fa" stop-opacity="0.01"/></linearGradient>
+  </defs>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+  <rect x="1" y="1" width="1198" height="628" rx="16" fill="url(#bg)" stroke="#283445" stroke-width="1.2"/>
+  <text x="36" y="42" fill="#f0f6fc" font-size="21" font-weight="800">16 GB 显存跑满 256K · Qwen3.8-27B 稠密模型双平台实测</text>
+  <text x="36" y="65" fill="#8b949e" font-size="12.6">33 轮 256K 编程轨迹（Task 2）· AMD Radiance 与 NVIDIA NInfer 全程稳守 16 GB 显存红线</text>
+
+  <g transform="translate(36, 84)">
+    <rect x="0" y="0" width="554" height="494" rx="12" fill="#131a24" stroke="#263244" stroke-width="1.2"/>
+    <text x="20" y="32" fill="#f0f6fc" font-size="17" font-weight="800">AMD RX 9070 XT 16 GB</text>
+    <rect x="394" y="14" width="140" height="22" rx="6" fill="#2b160a" stroke="#9a3412" stroke-width="1"/>
+    <text x="464" y="28.7" text-anchor="middle" fill="#fdba74" font-size="10.2" font-weight="700" class="mono">Radiance v0.19.rad1</text>
+    <text x="20" y="53" fill="#8b949e" font-size="11.0">Qwen3.8-27B IQ3R-v4 + DFlash2-7 · FP8 KV · 256K（33 轮）</text>
+    <line x1="20" y1="64" x2="534" y2="64" stroke="#232f40" stroke-width="1"/>
+
+    <rect x="20" y="76" width="514" height="66" rx="10" fill="#23150b" stroke="#7c2d12" stroke-width="1.1"/>
+    <text x="36" y="96" fill="#fdba74" font-size="10.6" font-weight="700">256K 32 轮聚合生成（RX 9070 XT）</text>
+    <text x="36" y="128" fill="#fb923c" font-size="26" font-weight="800" class="mono">103.9 tok/s</text>
+    <text x="518" y="100" text-anchor="end" fill="#f0f6fc" font-size="13.2" font-weight="800" class="mono">终轮 258K：109.2 tok/s</text>
+    <rect x="316" y="110" width="202" height="22" rx="6" fill="#131a24" stroke="#9a3412" stroke-width="1"/>
+    <text x="417" y="124.5" text-anchor="middle" fill="#fdba74" font-size="10.0" font-weight="750">较旧基线提速 2.57× · 33/33 一致</text>
+
+    <text x="20" y="168" fill="#d0d9e3" font-size="11.8" font-weight="750">AMD 16 GB 256K 生成速度对比（Task 2，tok/s）</text>
+    <text x="20" y="192" fill="#f0f6fc" font-size="11.4" font-weight="800">RX 9070 XT · 258K 终轮</text>
+    <text x="20" y="205" fill="#8b949e" font-size="9.5">DFlash2-7 单流图 · 14.31 GiB</text>
+    <rect x="198.0" y="186" width="224.0" height="15" rx="4.5" fill="#1e293b"/>
+    <rect x="198.0" y="186" width="203.8" height="15" rx="4.5" fill="url(#bar-or)"/>
+    <text x="534" y="198" text-anchor="end" fill="#fb923c" font-size="12.6" font-weight="800" class="mono">109.2 tok/s</text>
+    <text x="20" y="234" fill="#f0f6fc" font-size="11.4" font-weight="800">RX 9070 XT · 32 轮聚合</text>
+    <text x="20" y="247" fill="#8b949e" font-size="9.5">单流图优化 · 较旧基线 2.57×</text>
+    <rect x="198.0" y="228" width="224.0" height="15" rx="4.5" fill="#1e293b"/>
+    <rect x="198.0" y="228" width="193.9" height="15" rx="4.5" fill="url(#bar-or)"/>
+    <text x="534" y="240" text-anchor="end" fill="#fb923c" font-size="12.6" font-weight="800" class="mono">103.9 tok/s</text>
+    <text x="20" y="276" fill="#d0d9e3" font-size="11.4" font-weight="700">RX 9060 XT · 32 轮聚合</text>
+    <text x="20" y="289" fill="#8b949e" font-size="9.5">MXFP4 + MTP3 · WSL 48.0</text>
+    <rect x="198.0" y="270" width="224.0" height="15" rx="4.5" fill="#1e293b"/>
+    <rect x="198.0" y="270" width="84.4" height="15" rx="4.5" fill="url(#bar-cy)"/>
+    <text x="534" y="282" text-anchor="end" fill="#22d3ee" font-size="12.6" font-weight="800" class="mono">45.2 tok/s</text>
+    <text x="20" y="318" fill="#d0d9e3" font-size="11.4" font-weight="700">RX 9070 XT · 历史基线</text>
+    <text x="20" y="331" fill="#8b949e" font-size="9.5">优化前旧版 · 终轮 43.4</text>
+    <rect x="198.0" y="312" width="224.0" height="15" rx="4.5" fill="#1e293b"/>
+    <rect x="198.0" y="312" width="75.6" height="15" rx="4.5" fill="url(#bar-sl)"/>
+    <text x="534" y="324" text-anchor="end" fill="#94a3b8" font-size="12.6" font-weight="800" class="mono">40.5 tok/s</text>
+    <line x1="20" y1="356" x2="534" y2="356" stroke="#232f40" stroke-width="1"/>
+    <rect x="20" y="370" width="162" height="108" rx="10" fill="#151e2b" stroke="#233042" stroke-width="1.1"/>
+    <text x="101" y="391" text-anchor="middle" fill="#8b949e" font-size="10.8" font-weight="700">256K 有效读入</text>
+    <text x="101" y="421" text-anchor="middle" fill="#fb923c" font-size="22" font-weight="800" class="mono">764.9</text>
+    <text x="101" y="436" text-anchor="middle" fill="#6e7681" font-size="9.6" class="mono">tok/s (RX 9070 XT)</text>
+    <rect x="32" y="446" width="138" height="22" rx="6" fill="#2b160a" stroke="#9a3412" stroke-width="1"/>
+    <text x="101" y="460.5" text-anchor="middle" fill="#fdba74" font-size="9.8" font-weight="700">RX 9060 XT 792.9</text>
+    <rect x="196" y="370" width="162" height="108" rx="10" fill="#151e2b" stroke="#233042" stroke-width="1.1"/>
+    <text x="277" y="391" text-anchor="middle" fill="#8b949e" font-size="10.8" font-weight="700">峰值专用显存</text>
+    <text x="277" y="421" text-anchor="middle" fill="#34d399" font-size="22" font-weight="800" class="mono">14.31</text>
+    <text x="277" y="436" text-anchor="middle" fill="#6e7681" font-size="9.6" class="mono">GiB (&lt; 16 GB)</text>
+    <rect x="208" y="446" width="138" height="22" rx="6" fill="#0b2b22" stroke="#1d6f56" stroke-width="1"/>
+    <text x="277" y="460.5" text-anchor="middle" fill="#6ee7b7" font-size="9.8" font-weight="700">32/32 前缀命中</text>
+    <rect x="372" y="370" width="162" height="108" rx="10" fill="#151e2b" stroke="#233042" stroke-width="1.1"/>
+    <text x="453" y="391" text-anchor="middle" fill="#8b949e" font-size="10.8" font-weight="700">33 轮总耗时</text>
+    <text x="453" y="421" text-anchor="middle" fill="#60a5fa" font-size="22" font-weight="800" class="mono">472.2 s</text>
+    <text x="453" y="436" text-anchor="middle" fill="#6e7681" font-size="9.6" class="mono">7m 52s (258K)</text>
+    <rect x="384" y="446" width="138" height="22" rx="6" fill="#101d2e" stroke="#2b4c78" stroke-width="1"/>
+    <text x="453" y="460.5" text-anchor="middle" fill="#93c5fd" font-size="9.8" font-weight="700">较旧基线快 1.37×</text>
+  </g>
+
+  <g transform="translate(610, 84)">
+    <rect x="0" y="0" width="554" height="494" rx="12" fill="#131a24" stroke="#263244" stroke-width="1.2"/>
+    <text x="20" y="32" fill="#f0f6fc" font-size="17" font-weight="800">NVIDIA RTX 5060 Ti 16 GB</text>
+    <rect x="416" y="14" width="118" height="22" rx="6" fill="#101d2e" stroke="#2b4c78" stroke-width="1"/>
+    <text x="475" y="28.7" text-anchor="middle" fill="#93c5fd" font-size="10.2" font-weight="700" class="mono">NInfer v0.19.1</text>
+    <text x="20" y="53" fill="#8b949e" font-size="11.0">Qwen3.8-27B IQ3_S + DFlash2-5 (Q4_K_M) · INT8 KV · 256K（33 轮）</text>
+    <line x1="20" y1="64" x2="534" y2="64" stroke="#232f40" stroke-width="1"/>
+
+    <text x="20" y="86" fill="#d0d9e3" font-size="12.0" font-weight="750">0 → 256K 分段生成曲线（Task 2，tok/s）</text>
+    <circle cx="26" cy="105" r="3.8" fill="#60a5fa"/>
+    <text x="35" y="109" fill="#93c5fd" font-size="10.2" font-weight="700">DFlash2-5 (36K+10K)</text>
+    <circle cx="192" cy="105" r="3.8" fill="#94a3b8"/>
+    <text x="201" y="109" fill="#94a3b8" font-size="10.2" font-weight="700">RC3 MTP3 (36K+16K)</text>
+    <circle cx="366" cy="105" r="3.8" fill="#34d399"/>
+    <text x="375" y="109" fill="#6ee7b7" font-size="10.2" font-weight="700">32K+12K 终轮 84.3</text>
+
+    <line x1="60.0" y1="314.0" x2="518.0" y2="314.0" stroke="#243143" stroke-width="1"/>
+    <text x="54.0" y="318.0" text-anchor="end" fill="#6e7681" font-size="10.2" class="mono">0</text>
+    <line x1="60.0" y1="254.0" x2="518.0" y2="254.0" stroke="#243143" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="54.0" y="258.0" text-anchor="end" fill="#6e7681" font-size="10.2" class="mono">30</text>
+    <line x1="60.0" y1="194.0" x2="518.0" y2="194.0" stroke="#243143" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="54.0" y="198.0" text-anchor="end" fill="#6e7681" font-size="10.2" class="mono">60</text>
+    <line x1="60.0" y1="134.0" x2="518.0" y2="134.0" stroke="#243143" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="54.0" y="138.0" text-anchor="end" fill="#6e7681" font-size="10.2" class="mono">90</text>
+    <text x="98.0" y="335.0" text-anchor="middle" fill="#8b949e" font-size="10.4" font-weight="700" class="mono">0–64K</text>
+    <text x="196.0" y="335.0" text-anchor="middle" fill="#8b949e" font-size="10.4" font-weight="700" class="mono">64–128K</text>
+    <text x="294.0" y="335.0" text-anchor="middle" fill="#8b949e" font-size="10.4" font-weight="700" class="mono">128–192K</text>
+    <text x="392.0" y="335.0" text-anchor="middle" fill="#8b949e" font-size="10.4" font-weight="700" class="mono">192–256K</text>
+    <text x="490.0" y="335.0" text-anchor="middle" fill="#8b949e" font-size="10.4" font-weight="700" class="mono">256K 终轮</text>
+    <polygon points="98.0,177.8 196.0,187.8 294.0,187.6 392.0,201.8 490.0,179.0 490.0,314.0 98.0,314.0" fill="url(#area-bl)"/>
+    <polyline points="98.0,177.8 196.0,187.8 294.0,187.6 392.0,201.8 490.0,179.0" fill="none" stroke="#60a5fa" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+    <polyline points="98.0,212.2 196.0,207.8 294.0,210.0 392.0,201.0 490.0,224.2" fill="none" stroke="#94a3b8" stroke-width="2.4" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="98.0" cy="177.8" r="4.5" fill="#60a5fa" stroke="#131a24" stroke-width="1.8"/>
+    <text x="98.0" y="167.3" text-anchor="middle" fill="#93c5fd" font-size="11.0" font-weight="800" class="mono">68.1</text>
+    <circle cx="196.0" cy="187.8" r="4.5" fill="#60a5fa" stroke="#131a24" stroke-width="1.8"/>
+    <text x="196.0" y="177.3" text-anchor="middle" fill="#93c5fd" font-size="11.0" font-weight="800" class="mono">63.1</text>
+    <circle cx="294.0" cy="187.6" r="4.5" fill="#60a5fa" stroke="#131a24" stroke-width="1.8"/>
+    <text x="294.0" y="177.1" text-anchor="middle" fill="#93c5fd" font-size="11.0" font-weight="800" class="mono">63.2</text>
+    <circle cx="392.0" cy="201.8" r="4.5" fill="#60a5fa" stroke="#131a24" stroke-width="1.8"/>
+    <text x="392.0" y="219.8" text-anchor="middle" fill="#93c5fd" font-size="11.0" font-weight="800" class="mono">56.1</text>
+    <circle cx="490.0" cy="179.0" r="4.5" fill="#60a5fa" stroke="#131a24" stroke-width="1.8"/>
+    <text x="480.0" y="175.0" text-anchor="end" fill="#93c5fd" font-size="11.0" font-weight="800" class="mono">67.5</text>
+    <circle cx="98.0" cy="212.2" r="4.0" fill="#94a3b8" stroke="#131a24" stroke-width="1.8"/>
+    <text x="98.0" y="230.2" text-anchor="middle" fill="#94a3b8" font-size="10.6" font-weight="750" class="mono">50.9</text>
+    <circle cx="196.0" cy="207.8" r="4.0" fill="#94a3b8" stroke="#131a24" stroke-width="1.8"/>
+    <text x="196.0" y="225.8" text-anchor="middle" fill="#94a3b8" font-size="10.6" font-weight="750" class="mono">53.1</text>
+    <circle cx="294.0" cy="210.0" r="4.0" fill="#94a3b8" stroke="#131a24" stroke-width="1.8"/>
+    <text x="294.0" y="228.0" text-anchor="middle" fill="#94a3b8" font-size="10.6" font-weight="750" class="mono">52.0</text>
+    <circle cx="392.0" cy="201.0" r="4.0" fill="#94a3b8" stroke="#131a24" stroke-width="1.8"/>
+    <text x="392.0" y="190.5" text-anchor="middle" fill="#94a3b8" font-size="10.6" font-weight="750" class="mono">56.5</text>
+    <circle cx="490.0" cy="224.2" r="4.0" fill="#94a3b8" stroke="#131a24" stroke-width="1.8"/>
+    <text x="490.0" y="242.2" text-anchor="middle" fill="#94a3b8" font-size="10.6" font-weight="750" class="mono">44.9</text>
+    <line x1="490.0" y1="150.4" x2="490.0" y2="174.0" stroke="#34d399" stroke-width="1.6" stroke-dasharray="3 3"/>
+    <circle cx="490.0" cy="145.4" r="4.8" fill="#34d399" stroke="#131a24" stroke-width="1.8"/>
+    <text x="480.0" y="149.4" text-anchor="end" fill="#6ee7b7" font-size="11.0" font-weight="800" class="mono">84.3</text>
+
+    <line x1="20" y1="356" x2="534" y2="356" stroke="#232f40" stroke-width="1"/>
+    <rect x="20" y="370" width="162" height="108" rx="10" fill="#151e2b" stroke="#233042" stroke-width="1.1"/>
+    <text x="101" y="391" text-anchor="middle" fill="#8b949e" font-size="10.8" font-weight="700">DFlash2-5 聚合生成</text>
+    <text x="101" y="421" text-anchor="middle" fill="#60a5fa" font-size="22" font-weight="800" class="mono">62.1</text>
+    <text x="101" y="436" text-anchor="middle" fill="#6e7681" font-size="9.6" class="mono">tok/s (32 轮均值)</text>
+    <rect x="32" y="446" width="138" height="22" rx="6" fill="#101d2e" stroke="#2b4c78" stroke-width="1"/>
+    <text x="101" y="460.5" text-anchor="middle" fill="#93c5fd" font-size="9.8" font-weight="700">较 MTP3 +16.6%</text>
+    <rect x="196" y="370" width="162" height="108" rx="10" fill="#151e2b" stroke="#233042" stroke-width="1.1"/>
+    <text x="277" y="391" text-anchor="middle" fill="#8b949e" font-size="10.8" font-weight="700">256K 终轮生成</text>
+    <text x="277" y="421" text-anchor="middle" fill="#34d399" font-size="20" font-weight="800" class="mono">67.5–84.3</text>
+    <text x="277" y="436" text-anchor="middle" fill="#6e7681" font-size="9.6" class="mono">tok/s (36K / 32K)</text>
+    <rect x="208" y="446" width="138" height="22" rx="6" fill="#0b2b22" stroke="#1d6f56" stroke-width="1"/>
+    <text x="277" y="460.5" text-anchor="middle" fill="#6ee7b7" font-size="9.8" font-weight="700">32/32 前缀命中</text>
+    <rect x="372" y="370" width="162" height="108" rx="10" fill="#151e2b" stroke="#233042" stroke-width="1.1"/>
+    <text x="453" y="391" text-anchor="middle" fill="#8b949e" font-size="10.8" font-weight="700">峰值专用显存</text>
+    <text x="453" y="421" text-anchor="middle" fill="#c084fc" font-size="22" font-weight="800" class="mono">14.83</text>
+    <text x="453" y="436" text-anchor="middle" fill="#6e7681" font-size="9.6" class="mono">GiB (&lt; 16 GB)</text>
+    <rect x="384" y="446" width="138" height="22" rx="6" fill="#211235" stroke="#6b21a8" stroke-width="1"/>
+    <text x="453" y="460.5" text-anchor="middle" fill="#d8b4fe" font-size="9.8" font-weight="700">耗时 776–814 s</text>
+  </g>
+
+  <rect x="36" y="592" width="1128" height="24" rx="6" fill="#111822" stroke="#243040"/>
+  <text x="52" y="608" fill="#8b949e" font-size="10.8">均保留原报告硬件、量化与 Task 2（33 轮 / 261K 输入）实测条件；全量多后端报告（含 PolyStrata / llama.cpp）见下方折叠表。</text>
+</svg>

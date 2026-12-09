@@ -1,0 +1,442 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index a466ccb..03864bd 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -1388,6 +1388,15 @@ VramBudgetConfig Engine::vram_budget_config() const {
+     cfg.reserve_bytes = (uint64_t) std::max(shrink_reserve_mib + rec_room_mib_, 0) << 20;
+     cfg.grow_reserve_bytes = (uint64_t) std::max(full_reserve_mib + rec_room_mib_, 0) << 20;
+     cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
++#ifdef STRATA_KVMEM
++    // Fixed-budget KVMem eagerly maps its KV payload before the expert arena is sized, so decode
++    // cannot grow KV dynamically. On Windows WDDM, DXGI budget already deducts desktop/OS headroom
++    // (~900 MiB on 8 GB cards); stacking another 1 GiB floor caps an 8 GB card around 6.0 GiB.
++    // Lower the WDDM floor to 256 MiB here while still honoring any larger explicit --vram-reserve-mib.
++    if (opt_.memory.budget && !opt_.kv_grow) {
++        cfg.wddm_floor_bytes = uint64_t(256) << 20;
++    }
++#endif
+     cfg.arena_hysteresis_bytes = kArenaPiece;
+     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
+ #ifdef _WIN32
+@@ -3716,6 +3725,10 @@ void Engine::resize_card_cache(int mib) {
+ #if defined(STRATA_GPU_METAL)
+     metal_cache_bytes_ = 0;
+ #endif
++    prompt_headroom_ticks_ = 0;
++    prompt_headroom_extra_ = 0;
++    prompt_headroom_shared_base_ = -1;
++    prompt_headroom_steady_ = false;
+     opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
+     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
+         if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
+@@ -3757,9 +3770,9 @@ bool Engine::mind_card_vram() {
+ #if defined(STRATA_GPU_METAL)
+     if (opt_.metal_balanced) return metal_mind_memory();
+ #endif
+-    // Elastic decode owns cache admission. Filling its idle workspace here would upload experts only
+-    // to evict them again when the next prompt acquires the same workspace in run()/read().
+-    if (elastic_enabled_) return false;
++    // Elastic decode and two_scratch_ steady-decode headroom own cache admission while active.
++    // Filling or shrinking against the static DXGI floor here would fight their bounded borrowing.
++    if (elastic_enabled_ || prompt_headroom_active()) return false;
+     if (!exp_ || reserve_mib_ <= 0) return false;
+     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
+     if (freeze_experts_) return false;
+@@ -3862,6 +3875,175 @@ size_t Engine::prompt_margin() const {
+     return std::max(quarter, floor);
+ }
+ 
++#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
++static bool wddm_budget_disabled() {
++    static const bool off = [] {
++        const char* v = std::getenv("STRATA_WDDM_BUDGET");
++        return v != nullptr && std::atoi(v) == 0;
++    }();
++    return off;
++}
++#endif
++
++bool Engine::prompt_headroom_enabled() const {
++#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
++    return !wddm_budget_disabled() && !elastic_enabled_ && opt_.elastic_experts_headroom &&
++           two_scratch_ && prompt_lends_ && vmm_ && !split_ && !pool_on_ && exp_ &&
++           !freeze_experts_ && opt_.batch == 0 && opt_.vram_reserve_mib <= 256;
++#else
++    return false;
++#endif
++}
++
++bool Engine::prompt_headroom_active() const {
++    return prompt_headroom_enabled() && !prompt_headroom_blocked_ && prompt_lent_ && !prompt_scratch_;
++}
++
++void Engine::prompt_headroom_repay(size_t extra_need) {
++#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
++    if (!prompt_headroom_enabled() && prompt_headroom_extra_ == 0) return;
++    const size_t guard = prompt_margin();
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        int64_t dxgi_debt = 0;
++        const size_t free_b = available_vram_bytes(nullptr, &dxgi_debt);
++        const auto b = windows_vram(device_);
++        const int64_t raw_debt =
++            b.dxgi_valid ? std::max<int64_t>(0, std::max<int64_t>(dxgi_debt, b.local - b.budget))
++                         : std::max<int64_t>(0, dxgi_debt);
++        const size_t debt =
++            b.dxgi_valid ? (size_t) raw_debt : std::max((size_t) raw_debt, prompt_headroom_extra_);
++        if (free_b >= extra_need + guard && debt == 0) break;
++        const size_t cut = extra_need + guard + debt > free_b ? extra_need + guard + debt - free_b : 0;
++        if (!cut || !exp_ || arena_.mapped == 0) break;
++        const size_t before = arena_.mapped;
++        shrink_cache(cut);
++        held_is_budget();
++        if (arena_.mapped == before) break;
++        if (!b.dxgi_valid) prompt_headroom_extra_ = 0;
++    }
++    prompt_headroom_extra_ = 0;
++    prompt_headroom_ticks_ = 0;
++    prompt_headroom_steady_ = false;
++#else
++    (void) extra_need;
++#endif
++}
++
++void Engine::prompt_headroom_tick() {
++#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
++    if (!prompt_headroom_active() || all_cached()) return;
++    const int64_t tick = prompt_headroom_ticks_++;
++    if (tick == 0) {
++        const auto b0 = windows_vram(device_);
++        prompt_headroom_shared_base_ = b0.valid ? b0.shared : -1;
++        return;
++    }
++    const int64_t warmup = prompt_headroom_warmed_ ? 2 : 8;
++    if (tick < warmup) return;
++    const int64_t stride = prompt_headroom_steady_ ? 16 : 2;
++    if ((tick - warmup) % stride != 0) return;
++
++    const auto b = windows_vram(device_);
++    if (!b.valid || prompt_headroom_shared_base_ < 0 ||
++        b.shared > prompt_headroom_shared_base_ + (16LL << 20)) {
++        prompt_headroom_blocked_ = true;
++        prompt_headroom_repay(0);
++        std::fprintf(stderr,
++                     "strata-poly: prompt headroom fallback (valid=%d shared=%lld base=%lld MiB) -> arena=%zu MiB\n",
++                     int(b.valid), (long long) (b.shared >> 20),
++                     (long long) (prompt_headroom_shared_base_ >> 20), arena_.mapped >> 20);
++        return;
++    }
++    if (prompt_headroom_limit_mib_ < 0) prompt_headroom_limit_mib_ = opt_.elastic_headroom_mib;
++    const int64_t allowance = int64_t(prompt_headroom_limit_mib_) << 20;
++    const int64_t room = std::min(
++        b.budget + allowance - b.local,
++        b.physical_free - (int64_t(opt_.elastic_physical_reserve_mib) << 20));
++    const auto note_shrink = [&](size_t bytes) {
++        const size_t before_s = arena_.mapped;
++        shrink_cache(bytes);
++        held_is_budget();
++        const size_t shrunk = before_s > arena_.mapped ? before_s - arena_.mapped : 0;
++        prompt_headroom_extra_ = prompt_headroom_extra_ > shrunk ? prompt_headroom_extra_ - shrunk : 0;
++    };
++    if (room < 0) {
++        note_shrink((size_t) (-room));
++        prompt_headroom_steady_ = true;
++        std::fprintf(stderr,
++                     "strata-poly: prompt headroom shrink (dxgi=%lld/%lld MiB phys_free=%lld MiB) -> arena=%zu MiB\n",
++                     (long long) (b.local >> 20), (long long) (b.budget >> 20),
++                     (long long) (b.physical_free >> 20), arena_.mapped >> 20);
++        return;
++    }
++    if (room >= (int64_t) kArenaPiece && arena_.mapped < arena_.reserved) {
++        // Probe conservatively (128 MiB max step) on Turn 1; once warmed, ramp in up to 256 MiB
++        // steps so decode pays only 2-3 syncs instead of 10-15 while still checking shared spill
++        // immediately after every map.
++        const size_t max_step = prompt_headroom_warmed_ ? (size_t(4) * kArenaPiece) : (size_t(2) * kArenaPiece);
++        const size_t step_bytes = std::min(max_step, ((size_t) room / kArenaPiece) * kArenaPiece);
++        const size_t before = arena_.mapped;
++        const int added = grow_cache(step_bytes, /*later=*/true);
++        const size_t grew = arena_.mapped > before ? arena_.mapped - before : 0;
++        prompt_headroom_extra_ += grew;
++        if (grew == 0 || !added) {
++            const int safe = int((b.local - b.budget + (1LL << 20) - 1) / (1LL << 20)) - int(kArenaPiece >> 20);
++            if (safe < 0) {
++                prompt_headroom_blocked_ = true;
++                prompt_headroom_repay(0);
++            } else {
++                prompt_headroom_limit_mib_ = std::min(prompt_headroom_limit_mib_, safe);
++                note_shrink(std::max(grew, kArenaPiece));
++                prompt_headroom_warmed_ = true;
++            }
++            prompt_headroom_steady_ = true;
++            std::fprintf(stderr,
++                         "strata-poly: prompt headroom alloc backoff (limit=%d MiB blocked=%d) -> arena=%zu MiB\n",
++                         prompt_headroom_limit_mib_, int(prompt_headroom_blocked_), arena_.mapped >> 20);
++            return;
++        }
++        const auto after = windows_vram(device_);
++        if (after.valid && after.shared > prompt_headroom_shared_base_ + (16LL << 20)) {
++            const int safe = int((b.local - b.budget + (1LL << 20) - 1) / (1LL << 20)) - int(kArenaPiece >> 20);
++            if (safe < 0) {
++                prompt_headroom_blocked_ = true;
++                prompt_headroom_repay(0);
++            } else {
++                prompt_headroom_limit_mib_ = std::min(prompt_headroom_limit_mib_, safe);
++                note_shrink(grew + kArenaPiece);
++            }
++            prompt_headroom_steady_ = true;
++            std::fprintf(stderr,
++                         "strata-poly: prompt headroom spill backoff (shared=%lld/%lld MiB limit=%d MiB) -> arena=%zu MiB\n",
++                         (long long) (after.shared >> 20), (long long) (prompt_headroom_shared_base_ >> 20),
++                         prompt_headroom_limit_mib_, arena_.mapped >> 20);
++            return;
++        }
++        if (after.valid) {
++            const int64_t rem = std::min(
++                after.budget + allowance - after.local,
++                after.physical_free - (int64_t(opt_.elastic_physical_reserve_mib) << 20));
++            if (rem < (int64_t) kArenaPiece) {
++                prompt_headroom_warmed_ = true;
++                prompt_headroom_steady_ = true;
++                std::fprintf(stderr,
++                             "strata-poly: prompt headroom steady (dxgi=%lld/%lld MiB shared=%lld MiB phys_free=%lld MiB) -> arena=%zu MiB\n",
++                             (long long) (after.local >> 20), (long long) (after.budget >> 20),
++                             (long long) (after.shared >> 20), (long long) (after.physical_free >> 20),
++                             arena_.mapped >> 20);
++            }
++        }
++    } else if (!prompt_headroom_steady_) {
++        prompt_headroom_warmed_ = true;
++        prompt_headroom_steady_ = true;
++        std::fprintf(stderr,
++                     "strata-poly: prompt headroom steady (dxgi=%lld/%lld MiB shared=%lld MiB phys_free=%lld MiB) -> arena=%zu MiB\n",
++                     (long long) (b.local >> 20), (long long) (b.budget >> 20),
++                     (long long) (b.shared >> 20), (long long) (b.physical_free >> 20),
++                     arena_.mapped >> 20);
++    }
++#endif
++}
++
+ void Engine::take_prompt() {
+     if (!prompt_lent_ && !work_lent_) {
+         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
+@@ -3872,6 +4054,7 @@ void Engine::take_prompt() {
+     const size_t grain = pool_on_ ? pg_ : grain_;
+     const size_t mine = prompt_lent_ ? up_to(prompt_bytes_, grain) : 0;
+     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
++    prompt_headroom_repay(want);
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();
+     const size_t margin = prompt_margin();
+@@ -3923,6 +4106,12 @@ void Engine::lend_prompt() {
+     }
+     if (!pool_on_) budget_ += budget;
+     grow_cache(bytes, true);
++    if (prompt_headroom_enabled() && !prompt_headroom_blocked_) {
++        const auto b = windows_vram(device_);
++        prompt_headroom_shared_base_ = b.valid ? b.shared : -1;
++        prompt_headroom_ticks_ = 0;
++        prompt_headroom_steady_ = false;
++    }
+ }
+ 
+ void Engine::widen_stage(bool two_layers) {
+@@ -3944,6 +4133,7 @@ void Engine::widen_stage(bool two_layers) {
+     const size_t need_mapped = up_to(target_stage + 256 + kTail, pool_on_ ? pg_ : grain_);
+     if (need_mapped <= stage_map_.mapped) return;
+     const size_t want = need_mapped - stage_map_.mapped;
++    prompt_headroom_repay(want);
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
+     const size_t margin = prompt_margin();
+@@ -5562,6 +5752,16 @@ void Engine::alloc() {
+             xq_batch_ = base + at[10];
+             q8_batch_ = base + at[11];
+             use_scratch(false);
++#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
++            if (!wddm_budget_disabled() && !elastic_enabled_ && opt_.elastic_experts_headroom &&
++                prompt_lends_ && vmm_ && !split_ && !pool_on_ && !freeze_experts_ &&
++                opt_.batch == 0 && opt_.vram_reserve_mib <= 256) {
++                std::fprintf(stderr,
++                             "strata-poly: two_scratch_ steady-decode headroom active "
++                             "(headroom_mib=%d physical_reserve_mib=%d)\n",
++                             opt_.elastic_headroom_mib, opt_.elastic_physical_reserve_mib);
++            }
++#endif
+         }
+ #if !defined(STRATA_GPU_METAL)
+         uint8_t* w = base + at[9];
+@@ -6162,50 +6362,77 @@ size_t Engine::shrink_host_ram() {
+         h_marks_.clear();
+         marks_wanted_ = 0;
+         if (h_res_) {
++#ifdef _WIN32
++            // On Windows, unlocked GGUF file mappings in the working set depress ullAvailPhys without
++            // real RAM pressure. Under KVMem (which caps its own host tier), only release pinned h_res_
++            // when OS commit headroom (ullAvailPageFile) is genuinely low (< 2 GiB).
++            bool allow_hres_free = true;
++#ifdef STRATA_KVMEM
++            if (opt_.memory.budget) {
++                MEMORYSTATUSEX ms{};
++                ms.dwLength = sizeof(ms);
++                if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile >= (uint64_t(2048) << 20))
++                    allow_hres_free = false;
++            }
++#endif
++            if (allow_hres_free) {
++                freed += (size_t) h_res_rows_ * (size_t) streams() * (size_t) n_embd_ * sizeof(float);
++                hfree(h_res_);
++                h_res_ = nullptr;
++                h_res_rows_ = 0;
++            }
++#else
+             freed += (size_t) h_res_rows_ * (size_t) streams() * (size_t) n_embd_ * sizeof(float);
+             hfree(h_res_);
+             h_res_ = nullptr;
+             h_res_rows_ = 0;
++#endif
+         }
+     }
+-    const size_t ne = (size_t) n_expert_;
+-    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+-    if (!kept_.empty()) {
+-        std::lock_guard<std::mutex> l(swap_m_);
+-        for (size_t il = 0; il < layers_.size(); ++il) {
+-            const Layer& L = layers_[il];
+-            if (!L.moe) continue;
+-            for (int e = 0; e < n_expert_; ++e) {
+-                const size_t x = il * ne + (size_t) e;
+-                if (L.slot[(size_t) e] || !kept_[x]) continue;
+-                if (locks_ready && !locked_.empty() && locked_[x]) continue;
+-                if (has_cold_lut((int) il, e)) continue;
+-                expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
+-                    drop_pages(p, n);
+-                    freed += n;
+-                });
+-                if (pool_) kept_[x] = 0;
++    // Only actively drop mapped cold-expert pages when the user requested an explicit RAM cap
++    // (--ram-experts-mib >= 0). Under the default mapped-file mode (--ram-experts-mib -1),
++    // unlocked read-only GGUF pages are clean file-backed mappings that the OS reclaims via LRU
++    // on real demand; blanket VirtualUnlock / MADV_DONTNEED wipes hot experts right before decode.
++    if (opt_.ram_experts_mib >= 0) {
++        const size_t ne = (size_t) n_expert_;
++        const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
++        if (!kept_.empty()) {
++            std::lock_guard<std::mutex> l(swap_m_);
++            for (size_t il = 0; il < layers_.size(); ++il) {
++                const Layer& L = layers_[il];
++                if (!L.moe) continue;
++                for (int e = 0; e < n_expert_; ++e) {
++                    const size_t x = il * ne + (size_t) e;
++                    if (L.slot[(size_t) e] || !kept_[x]) continue;
++                    if (locks_ready && !locked_.empty() && locked_[x]) continue;
++                    if (has_cold_lut((int) il, e)) continue;
++                    expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
++                        drop_pages(p, n);
++                        freed += n;
++                    });
++                    if (pool_) kept_[x] = 0;
++                }
+             }
+-        }
+-    } else if (!bounded_pinned_ && !host_pages_dropped_) {
+-        size_t dropped = 0;
+-        for (size_t il = 0; il < layers_.size(); ++il) {
+-            const Layer& L = layers_[il];
+-            if (!L.moe) continue;
+-            for (int e = 0; e < n_expert_; ++e) {
+-                const size_t x = il * ne + (size_t) e;
+-                if (L.slot[(size_t) e]) continue;
+-                if (locks_ready && !locked_.empty() && locked_[x]) continue;
+-                if (has_cold_lut((int) il, e)) continue;
+-                expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
+-                    drop_pages(p, n);
+-                    dropped += n;
+-                });
++        } else if (!bounded_pinned_ && !host_pages_dropped_) {
++            size_t dropped = 0;
++            for (size_t il = 0; il < layers_.size(); ++il) {
++                const Layer& L = layers_[il];
++                if (!L.moe) continue;
++                for (int e = 0; e < n_expert_; ++e) {
++                    const size_t x = il * ne + (size_t) e;
++                    if (L.slot[(size_t) e]) continue;
++                    if (locks_ready && !locked_.empty() && locked_[x]) continue;
++                    if (has_cold_lut((int) il, e)) continue;
++                    expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
++                        drop_pages(p, n);
++                        dropped += n;
++                    });
++                }
++            }
++            if (dropped > 0) {
++                host_pages_dropped_ = true;
++                freed += dropped;
+             }
+-        }
+-        if (dropped > 0) {
+-            host_pages_dropped_ = true;
+-            freed += dropped;
+         }
+     }
+     if (next_) {
+@@ -10348,6 +10575,13 @@ void Engine::run(const int32_t* tokens, int n) {
+     elastic_workspace((n != 1 && !elastic_window) || !images_.empty());
+     cover(cache_position() + n);
+     if (!elastic_window) elastic_tick();
++    bool prompt_headroom_window = false;
++#ifdef STRATA_KVMEM
++    prompt_headroom_window = memory_window_;
++#endif
++    if (!prompt_headroom_window && n < kStageRows && !block_pass_ && images_.empty()) {
++        prompt_headroom_tick();
++    }
+     if (std::getenv("STRATA_ELASTIC_TRACE") && n == 1 && pos_ % 128 == 0) elastic_report(elastic_enabled_ ? "sample" : "static");
+ #ifdef STRATA_KVMEM
+     if (memory_ && !memory_drafting_) memory_capture_call(pos_, n);
+@@ -12156,6 +12390,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
+     const int n_calls = (int) calls_.size();
+     float* const r0 = r_;
+     const int64_t pos0 = pos_;
++    prompt_headroom_repay(0);
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();
+     const size_t margin = prompt_margin();
+@@ -12262,6 +12497,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
+     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+     sync_st("a read's rows");
+     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
++    prompt_headroom_repay(want);
+     size_t free_b = available_vram_bytes();
+     if (pool_on_) free_b = vpool_bytes();
+     const size_t margin = prompt_margin();
+@@ -12487,6 +12723,7 @@ void Engine::keep(int n) {
+         commit_memory_window(n);
+         memory_window_ = false;
+         elastic_tick();
++        if (images_.empty()) prompt_headroom_tick();
+     }
+     } catch (...) {
+         if (memory_) { memory_window_ = false; memory_->invalidate(); }
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index b5e024a..020dd73 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -1135,8 +1135,19 @@ protected:
+     size_t work_over_ = 0;
+     bool work_lent_ = false;
+     size_t prompt_margin() const;
++    bool prompt_headroom_enabled() const;
++    bool prompt_headroom_active() const;
++    void prompt_headroom_repay(size_t extra_need = 0);
++    void prompt_headroom_tick();
+     void take_prompt();
+     void lend_prompt();
++    int64_t prompt_headroom_shared_base_ = -1;
++    int64_t prompt_headroom_ticks_ = 0;
++    size_t prompt_headroom_extra_ = 0;
++    int prompt_headroom_limit_mib_ = -1;
++    bool prompt_headroom_blocked_ = false;
++    bool prompt_headroom_warmed_ = false;
++    bool prompt_headroom_steady_ = false;
+     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
+     /// and one for a prompt's batch, which is part of prompt_map_ and lent with it.  use_scratch(true) gives the
+     /// buffers their places in the prompt's, use_scratch(false) in the other.  Recordings are made and replayed
