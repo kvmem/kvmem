@@ -46,10 +46,10 @@ module.exports=async({browser,base,info})=>{
   await health('ready');assert.equal(inspections.at(-1).KvType,'int8k');
   await f('Model').fill('C:/fixture/qwen.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
-  assert.equal(await f('DraftTokens').inputValue(),'2');
+  assert.equal(await f('DraftTokens').inputValue(),'3');
   await f('Model').fill('C:/fixture/qwen4.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
-  assert.equal(await f('DraftTokens').inputValue(),'2');
+  assert.equal(await f('DraftTokens').inputValue(),'3');
   await f('Model').fill('C:/fixture/inkling.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('KvType').inputValue(),'q8_0');assert.equal(await f('DraftTokens').inputValue(),'0');
@@ -82,7 +82,10 @@ module.exports=async({browser,base,info})=>{
   await f('Model').fill('C:/fixture/qwen4-busy.gguf');
   await page.locator('[data-preset=polystrata-default]').click();
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
-  assert.equal(await f('DraftTokens').inputValue(),'2');
+  assert.equal(await f('DraftTokens').inputValue(),'3');
+  await page.locator('[data-preset=polystrata-quality]').click();
+  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  assert.equal(await f('DraftTokens').inputValue(),'3');
   assert.deepEqual(errors,[]);
   console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
  }finally{await context.close();}

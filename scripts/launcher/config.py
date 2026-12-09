@@ -99,7 +99,7 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'RetainedSessions': 2,
                 'WorkerArgs': ['--elastic-experts-headroom',
                                '--elastic-headroom-mib',
-                               '128',
+                               'auto',
                                '--elastic-physical-reserve-mib',
                                '512']}}
 # Backward-compatible fallback for partial requests; the UI sends its full recipe.
@@ -257,7 +257,7 @@ def normalize(data, backends, *, path_root=None):
         profile = SPECULATIVE_PROFILES[p['Backend']].get(mode)
         if profile is None:
             raise ValueError('Unsupported SpeculativeMode')
-        count = p.get('DraftTokens', p.get('MtpDrafts', 2 if mode == 'guess' else 5 if mode == 'dflash2' else (3 if p['Backend']=='radiance' else 4) if mode == 'mtp' else 0))
+        count = p.get('DraftTokens', p.get('MtpDrafts', 2 if mode == 'guess' else 5 if mode == 'dflash2' else (3 if p['Backend'] in ('radiance', 'polystrata') else 4) if mode == 'mtp' else 0))
         if (p.get('RecallStrategy') == 'layerwise' and mode != 'none'
                 and 'DraftTokens' not in p and 'MtpDrafts' not in p):
             raise ValueError('Layerwise speculative decoding requires an explicit draft width')
@@ -364,10 +364,13 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('Attention requantization must use q5_0, q4_0 or iq4_nl')
             index += 1
             continue
+        if flag == '--elastic-headroom-mib' and args[index] == 'auto':
+            index += 1
+            continue
         if not re.fullmatch(r'\d{1,6}', args[index]):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
         if flag == '--elastic-headroom-mib' and not 0 <= int(args[index]) <= 1024:
-            raise ValueError('Elastic headroom must be 0..1024 MiB')
+            raise ValueError('Elastic headroom must be 0..1024 MiB or auto')
         if flag == '--elastic-physical-reserve-mib' and not 256 <= int(args[index]) <= 4096:
             raise ValueError('Elastic physical reserve must be 256..4096 MiB')
         index += 1

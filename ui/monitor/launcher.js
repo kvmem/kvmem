@@ -117,9 +117,9 @@
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
-    {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+    {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用（Qwen4 等）· 16K 驻留 · 2K 预留，侧重速度','6 GB+ (Qwen4, etc.) · 16K budget · 2K reserve, prioritizes speed']},
-    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:10240,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
+    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:10240,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用 · 32K 驻留 · 4K 预留 · 10K 前缀，侧重召回与 Agent 提示词','6 GB+ · 32K budget · 4K reserve · 10K sink, better recall & Agent prompts']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:16384,Reserve:2048,HostMiB:12288,
@@ -370,7 +370,7 @@
     if(arch==='qwen35moe'||arch==='qwen4exp'){
       if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
         spec.value='mtp';
-        if(draftTokens)draftTokens.value='2';
+        if(draftTokens)draftTokens.value='3';
         if(draftPolicy)draftPolicy.value='adaptive';
         changed=true;
       }
@@ -865,8 +865,10 @@
     section.append(make('h3',{class:'s-title'},tr('专家缓存','Expert cache')));
     const grid=make('div',{class:'l-fields'});section.append(grid);parent.prepend(section);
     const mode=field(grid,{},'ElasticExpertsMode','弹性专家','Elastic experts','text',[
-      ['off',tr('关闭','Off')],['workspace',tr('弹性分配','Elastic allocation')],['headroom',tr('弹性分配 + 显存借用','Elastic allocation + VRAM borrowing')]
-    ],['生成阶段将空闲工作空间用于专家缓存；显存借用在 Windows 上进一步按显存余量扩大缓存，实际分配由引擎动态调整。','Reuse idle workspace for the expert cache during generation. On Windows, VRAM borrowing can expand the cache further; the engine adjusts actual allocations dynamically.']);
+      ['off',tr('关闭','Off')],['workspace',tr('弹性分配','Elastic allocation')],
+      ['headroom',tr('弹性分配 + 显存借用','Elastic allocation + VRAM borrowing')],
+      ['headroom-auto',tr('弹性分配 + 自适应显存借用','Elastic allocation + adaptive VRAM borrowing')]
+    ],['生成阶段将空闲工作空间用于专家缓存；显存借用在 Windows 上进一步按显存余量扩大缓存，自适应模式会随本机显存与前台负载动态调节上限。','Reuse idle workspace for the expert cache during generation. On Windows, VRAM borrowing expands the cache further; adaptive mode scales the ceiling dynamically from free VRAM and competing apps.']);
     mode.closest('label').classList.add('l-wide');
     const ceiling=field(grid,{ElasticHeadroomMiB:p.ElasticHeadroomMiB??128},'ElasticHeadroomMiB','额外借用上限 · MiB','Borrowing ceiling · MiB','number',null,
       ['可超出系统显存预算的上限，范围 0–1024 MiB；不是保证分配的数量。','Maximum excess above the system VRAM budget, 0–1024 MiB; not a guaranteed allocation.']);ceiling.max='1024';
@@ -886,26 +888,32 @@
           else if(flag==='--elastic-experts-headroom')headroom=true;
           else{
             const input=numbers.get(flag),value=args[++i];
+            if(flag==='--elastic-headroom-mib'&&value==='auto'){values[flag]='auto';continue;}
             if(!/^\d{1,6}$/.test(value??'')||Number(value)<Number(input.min)||Number(value)>Number(input.max))throw Error('range');
             values[flag]=value;
           }
         }else other.push(flag);
       }
-      return {other,values,mode:headroom?'headroom':workspace?'workspace':'off'};
+      return {other,values,mode:headroom?(values['--elastic-headroom-mib']==='auto'?'headroom-auto':'headroom'):workspace?'workspace':'off'};
     }
     function dependencies(valid){
       const reason=valid?tr('选择“弹性分配 + 显存借用”后可设置。','Select elastic allocation + VRAM borrowing first.'):tr('请先修正引擎专属参数中的原生 JSON。','Correct the native JSON in engine-specific settings first.');
+      const autoReason=valid?tr('自适应模式由引擎按本机显存余量动态计算上限。','Adaptive mode computes the borrowing ceiling dynamically.'):reason;
+      const borrows=mode.value==='headroom'||mode.value==='headroom-auto';
       dependency('ElasticExpertsMode',valid,reason);
-      for(const key of ['ElasticHeadroomMiB','ElasticPhysicalReserveMiB'])dependency(key,valid&&mode.value==='headroom',reason);
-      ceiling.required=reserve.required=valid&&mode.value==='headroom';
+      dependency('ElasticHeadroomMiB',valid&&mode.value==='headroom',mode.value==='headroom-auto'?autoReason:reason);
+      dependency('ElasticPhysicalReserveMiB',valid&&borrows,reason);
+      ceiling.required=valid&&mode.value==='headroom';
+      reserve.required=valid&&borrows;
       applyConfigurationLock();
     }
     function read(){
       try{
         const parsed=parse();mode.value=parsed.mode;
         for(const [flag,input] of numbers){
-          if(parsed.values[flag]!==undefined)input.value=parsed.values[flag];
-          else if(parsed.mode==='headroom')input.value=input===ceiling?'128':'512';
+          if(parsed.values[flag]!==undefined){
+            if(parsed.values[flag]!=='auto')input.value=parsed.values[flag];
+          }else if(parsed.mode==='headroom'||parsed.mode==='headroom-auto')input.value=input===ceiling?'128':'512';
         }
         raw.setCustomValidity('');dependencies(true);
       }catch{
@@ -924,6 +932,12 @@
             raw.setCustomValidity(tr('请检查弹性专家的借用上限与物理显存保留范围。','Check the elastic borrowing ceiling and physical VRAM reserve ranges.'));return;
           }
           args.push('--elastic-experts-headroom','--elastic-headroom-mib',ceiling.value,'--elastic-physical-reserve-mib',reserve.value);
+        }
+        if(mode.value==='headroom-auto'){
+          if(!reserve.checkValidity()){
+            raw.setCustomValidity(tr('请检查弹性专家的物理显存保留范围。','Check the elastic physical VRAM reserve range.'));return;
+          }
+          args.push('--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib',reserve.value);
         }
         raw.value=JSON.stringify(args);raw.setCustomValidity('');
       }catch{read();}
@@ -1872,7 +1886,7 @@
     if(configLocked&&runningParameters)p=runningParameters;
     // Migrate old templates in memory; only canonical fields are submitted.
     p={...p,SpeculativeMode:p.SpeculativeMode??(p.MtpEnabled===false?'none':Number(p.MtpDrafts)>0?'mtp':'none'),
-      DraftTokens:p.DraftTokens??p.MtpDrafts??(p.RecallStrategy==='layerwise'?undefined:p.Backend==='polystrata'?2:4),DraftPolicy:p.DraftPolicy??(p.AdaptiveMtp?'adaptive':'fixed')};
+      DraftTokens:p.DraftTokens??p.MtpDrafts??(p.RecallStrategy==='layerwise'?undefined:p.Backend==='polystrata'?3:4),DraftPolicy:p.DraftPolicy??(p.AdaptiveMtp?'adaptive':'fixed')};
     const legacyScoring=!p.QueryScorer&&('NoLrfu' in p||'LrfuLambda' in p||'LrfuTopFraction' in p);
     const scorer=p.QueryScorer||(legacyScoring&&(!p.NoLrfu||p.ScoreAggregation==='max'||'LrfuLambda' in p||'LrfuTopFraction' in p)?'meanq-cosine':'page-softmax');
     p={...p,QueryScorer:scorer,ScoreAggregation:p.ScoreAggregation??(scorer==='meanq-cosine'?'max':'mean'),
@@ -2126,7 +2140,7 @@
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
     draftTokens.min='1';
-    specMode.addEventListener('change',()=>{if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise')return;if(specMode.value==='dflash2')draftTokens.value=String(rad?7:5);else if(specMode.value!=='none'&&Number(draftTokens.value)<=0)draftTokens.value=String(rad?3:poly?2:4);});
+    specMode.addEventListener('change',()=>{if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise')return;if(specMode.value==='dflash2')draftTokens.value=String(rad?7:5);else if(specMode.value!=='none'&&Number(draftTokens.value)<=0)draftTokens.value=String(rad||poly?3:4);});
     field(panels[1],p,'DraftPolicy','草稿长度策略','Draft length policy','text',[
       ['fixed',tr('固定','Fixed')],['adaptive',tr('自动调整','Adaptive')]
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);

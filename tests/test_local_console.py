@@ -89,11 +89,13 @@ class ConsoleTests(unittest.TestCase):
         for args in ([], ['--elastic-experts'], ['--threads','8','--elastic-experts'],
                      ['--elastic-experts','--threads','8'], ['--elastic-experts-headroom'],
                      ['--elastic-experts','--elastic-experts-headroom'],
+                     ['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512'],
                      ['--elastic-experts-headroom','--elastic-headroom-mib','512','--elastic-physical-reserve-mib','256']):
             self.assertEqual(validate(args)['parameters']['WorkerArgs'],args)
         for args in (['--elastic-experts','--elastic-experts'], ['--elastic-experts','1'],
                      ['--elastic-experts-headroom','--elastic-experts-headroom'],
-                     ['--elastic-headroom-mib','1025'], ['--elastic-physical-reserve-mib','255'],
+                     ['--elastic-headroom-mib','1025'], ['--elastic-headroom-mib','foo'],
+                     ['--elastic-physical-reserve-mib','255'],
                      ['--elastic-headroom-mib','-1'], ['--elastic-physical-reserve-mib','4097'],
                      ['--elastic-headroom-mib','512','--elastic-headroom-mib','256'],
                      ['--threads'], ['--threads','--elastic-experts'], ['--unknown']):
@@ -386,6 +388,8 @@ class ConsoleTests(unittest.TestCase):
                'SpeculativeMode':'mtp','DraftTokens':3,'Concurrency':4}}
         self.assertEqual(console.normalize(value,['polystrata'])['parameters']['DraftTokens'],3)
         self.assertEqual(console.normalize(value,['polystrata'])['parameters']['DraftPolicy'],'adaptive')
+        mtp_default={'schema_version':1,'parameters':{'Backend':'polystrata','KvType':'q8_0','SpeculativeMode':'mtp'}}
+        self.assertEqual(console.normalize(mtp_default,['polystrata'])['parameters']['DraftPolicy'],'adaptive')
         thinking={**value['parameters'],'ThinkingMode':'on','ThinkingBudget':128,'ReasoningEffort':'xhigh','PreserveThinking':True}
         self.assertEqual(console.normalize({'schema_version':1,'parameters':thinking},['polystrata'])['parameters']['ThinkingBudget'],128)
         for level in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):

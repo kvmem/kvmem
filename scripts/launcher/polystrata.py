@@ -109,7 +109,7 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         if key not in supplied:
             p[key] = default
     if 'DraftTokens' not in supplied and 'MtpDrafts' not in supplied:
-        p['DraftTokens'] = 2 if p['SpeculativeMode'] == 'mtp' else 0
+        p['DraftTokens'] = 3 if p['SpeculativeMode'] == 'mtp' else 0
     if 'DraftPolicy' not in supplied:
         p['DraftPolicy'] = 'adaptive' if p['SpeculativeMode'] == 'mtp' else 'fixed'
     forbidden = {'StageLayers', 'TensorParallel', 'TensorSplit', 'FastPrefill', 'NgramDrafts',

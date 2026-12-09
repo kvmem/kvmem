@@ -60,7 +60,7 @@ class PolyStrataPlanTest(unittest.TestCase):
             self.assertEqual(args.count(flag), 1); self.assertEqual(args[args.index(flag) + 1], value)
         self.assertIn('--preserve-thinking', args)
         self.assertEqual(args[args.index('--') + 1:], ['--elastic-experts-headroom', '--elastic-headroom-mib',
-                                                       '128', '--elastic-physical-reserve-mib', '512'])
+                                                       'auto', '--elastic-physical-reserve-mib', '512'])
         self.assertEqual(p['environment']['STRATA_API_KEY'], '<redacted>')
         self.assertEqual(p['secret_env'], ['STRATA_API_KEY'])
         self.assertEqual(p['monitor_devices'], [dict(rank=0, hip_ordinal=0, uuid='GPU-b3daa19c59249446',
@@ -84,6 +84,8 @@ class PolyStrataPlanTest(unittest.TestCase):
     def test_draft_none_and_mtp_limits(self):
         p = self.plan(SpeculativeMode='none', DraftTokens=0)
         self.assertEqual(p['argv'][p['argv'].index('--mtp-drafts') + 1], '0')
+        p_mtp = self.plan(SpeculativeMode='mtp')
+        self.assertEqual(p_mtp['argv'][p_mtp['argv'].index('--mtp-drafts') + 1], '3')
         with self.assertRaises(ValueError):
             self.plan(SpeculativeMode='mtp', DraftTokens=4)
         with self.assertRaises(ValueError):
