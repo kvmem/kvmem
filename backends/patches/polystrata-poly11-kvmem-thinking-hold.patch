@@ -1,0 +1,1583 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 3089b88..3489f08 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -34,6 +34,9 @@ if(STRATA_BUILD_TESTS)
+   add_executable(sparse_logits_test src/poly/sparse_logits_test.cpp)
+   target_include_directories(sparse_logits_test PRIVATE src/poly)
+   add_test(NAME sparse_logits_test COMMAND sparse_logits_test)
++  add_executable(poly_serve_hold_test src/poly/serve_hold_test.cpp)
++  target_include_directories(poly_serve_hold_test PRIVATE include src/poly)
++  add_test(NAME poly_serve_hold_test COMMAND poly_serve_hold_test)
+ 
+ endif()
+ 
+@@ -274,6 +277,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     target_link_libraries(poly_kvmem_history_test PRIVATE kvmem)
+     add_executable(poly_kvmem_sessions_test tools/poly_kvmem_sessions_test.cpp)
+     target_link_libraries(poly_kvmem_sessions_test PRIVATE kvmem)
++    if(NOT TARGET poly_serve_hold_test)
++      add_executable(poly_serve_hold_test src/poly/serve_hold_test.cpp)
++      target_include_directories(poly_serve_hold_test PRIVATE include src/poly)
++      add_test(NAME poly_serve_hold_test COMMAND poly_serve_hold_test)
++    endif()
+     add_executable(poly_kvmem_kernel_test tools/poly_kvmem_kernel_test.cpp src/poly/kernels.cu src/poly/kvmem_capture.cu)
+     target_include_directories(poly_kvmem_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+     target_link_libraries(poly_kvmem_kernel_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index bb9da8a..d964828 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -16,6 +16,7 @@
+ #include "kvmem_sessions.hpp"
+ #endif
+ #include "guesses.hpp"
++#include "serve_hold.hpp"
+ #include "strata/core/conversation_file.hpp"
+ #include "strata/core/conversation_memory.hpp"
+ #include "strata/quant/tmac.hpp"
+@@ -592,7 +593,8 @@ struct Session {
+                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
+                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
+                     bool prefill_only = false, int64_t query_begin = -1, int64_t query_end = -1,
+-                    const std::string& cache_owner = {}, int64_t canonical_end = -1) {
++                    const std::string& cache_owner = {}, int64_t canonical_end = -1,
++                    int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1) {
+         Result r;
+         const int64_t n = (int64_t) ids.size();
+         if (canonical_end > n || canonical_end < -1)
+@@ -1041,16 +1043,18 @@ struct Session {
+             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
+             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
+         };
++        strata::poly::SoloHold hold = strata::poly::SoloHold::make(hold_budget, hold_end, max_new, hold_total_max);
+         // Shows a token.  False when the answer ends with it.
+         const auto show = [&](int32_t t) {
+             on_token(t);
+             ++r.produced;
+             history.push_back(t);
+             if (look) repeats.append(t);
+-            if (is_eos(t)) r.finish = "stop";
+-            else if (stop.load()) r.finish = "cancel";
+-            else return r.produced < max_new;
+-            return false;
++            if (const char* fin = hold.on_emit(t, r.produced, is_eos(t), stop.load())) {
++                r.finish = fin;
++                return false;
++            }
++            return true;
+         };
+         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
+         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
+@@ -1071,11 +1075,12 @@ struct Session {
+                 maybe_shrink_host_ram(false);
+                 // t goes into the model now, and with it guesses at what follows when there are any that pay
+                 const Clock::time_point round = Clock::now();
+-                const bool room = engine.pos() + most <= engine.max_context();
+-                const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
++                const int round_most = hold.window_limit(most, r.produced);
++                const bool room = round_most > 1 && engine.pos() + most <= engine.max_context();
++                const int offered = look && room ? repeats.propose(round_most - 1, w + 1) : 0;
+                 const int match = repeats.last_match();
+-                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
+-                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
++                const int repeat_widest = match >= kCopyMatch ? round_most : std::min(round_most, kBlockWindow);
++                const int widest = match >= kCopyMatch ? round_most : std::min(round_most, block_window);   // this round's window
+                 const int k = std::min(offered, repeat_widest - 1);
+                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
+                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
+@@ -1092,7 +1097,7 @@ struct Session {
+                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                 int dcut_sent = 0;
+                 if (ask) {
+-                    const int max_d = std::min(most, block_window) - 1;
++                    const int max_d = std::min(round_most, block_window) - 1;
+                     int n_d = 0;
+                     if (use_dcut && max_d > 0) {
+                         double ask_ms = 0.0;
+@@ -1132,6 +1137,7 @@ struct Session {
+                     }
+                     use = policy.choose(1 + n_d, k, match);
+                 }
++                if (use.t > round_most) use.t = round_most;
+                 if (use.t == 1) {
+                     engine.clear_fused_draft();
+                     if (card_picks) engine.eval_picks();
+@@ -1150,7 +1156,7 @@ struct Session {
+                     engine.eval_picks();
+                     if (engine.can_fuse_draft() && !use.lookup && k == 0 &&
+                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
+-                        r.produced + use.t < max_new)
++                        hold.allow_fuse_draft(r.produced, use.t))
+                         engine.fuse_draft_next();
+                 }
+                 engine.window(w, use.t);
+@@ -1225,7 +1231,7 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
+ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
+                std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only, std::vector<uint64_t>& img_keys,
+                int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end,
+-               const std::vector<int32_t>* bin_ids = nullptr) {
++               int64_t& hold_budget, int32_t& hold_end, const std::vector<int32_t>* bin_ids = nullptr) {
+     const bool geni = line.rfind("GENI ", 0) == 0;
+     prefill_only = false;
+     img_keys.clear();
+@@ -1236,6 +1242,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+     turn_at = -1;
+     query_begin = query_end = -1;
+     canonical_end = -1;
++    hold_budget = 0;
++    hold_end = -1;
+     cache_owner.clear();
+     for (;;) {   // key=value tokens, then the file and the ids
+         while (*p == ' ') ++p;
+@@ -1265,6 +1273,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+         } else if (key == "logit_bias") {
+             if (!parse_logit_bias(v, s.logit_bias)) return false;
++        } else if (key == "hold") {
++            if (!strata::poly::parse_hold(v, hold_budget, hold_end)) return false;
+         }
+         else if (key == "query_begin") query_begin = std::strtoll(v, nullptr, 10);
+         else if (key == "query_end") query_end = std::strtoll(v, nullptr, 10);
+@@ -1319,6 +1329,7 @@ struct Slot {
+     bool active = false, stop = false;
+     int32_t next = 0;               // picked and not fed yet
+     long long produced = 0, max_new = 0;
++    strata::core::SlotHold hold;
+     Sampling s;
+     std::mt19937_64 rng{std::random_device{}()};
+     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
+@@ -1759,7 +1770,7 @@ int serve(Session& ss) {
+                     int(m.sample_thinking), int(dspark_slots));
+     }
+ #endif
+-    std::printf("READY %d stop\n", engine.max_context());
++    std::printf("READY %d stop hold holdb\n", engine.max_context());
+     std::fflush(stdout);
+     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
+     // where the log of one that hangs before READY does (#195)
+@@ -1815,17 +1826,18 @@ int serve(Session& ss) {
+         }
+ #endif
+     };
+-    const auto finish_reason = [&](const Slot& sl, int32_t token, long long produced) -> const char* {
+-        if (ss.is_eos(token)) return "stop";
+-        if (sl.stop) return "cancel";
+-        if (produced >= sl.max_new || (long long) sl.held.size() + 2 > engine.max_context()) return "length";
+-        return nullptr;
++    const auto finish_reason = [&](const Slot& sl, int32_t token, long long produced,
++                                   const strata::core::SlotHold& hold) -> const char* {
++        return strata::poly::slot_finish_reason(
++            ss.is_eos(token), sl.stop, produced, sl.max_new,
++            (long long) sl.held.size(), engine.max_context(), hold);
+     };
+     const auto emit = [&](size_t b, int32_t token) {
+         Slot& sl = slots[b];
+         ++sl.produced;
++        strata::core::slot_hold_emitted(sl.hold, token);
+         std::printf("BT %zu %d\n", b, (int) token);
+-        const char* finish = finish_reason(sl, token, sl.produced);
++        const char* finish = finish_reason(sl, token, sl.produced, sl.hold);
+         if (finish) finish_slot(b, finish);
+         return finish == nullptr;
+     };
+@@ -1840,8 +1852,9 @@ int serve(Session& ss) {
+         window[0] = sl.next;
+         int rows = 1;
+         if (!sl.stop) {
++            const long long cap = strata::core::slot_cap(sl.max_new, sl.hold);
+             const int limit = int(std::min<long long>({engine.max_window(), (long long) window.size(),
+-                sl.max_new - sl.produced, engine.max_context() - engine.pos() - 1}));
++                cap - sl.produced, engine.max_context() - engine.pos() - 1}));
+             for (; rows < limit; ++rows) {
+                 float probability = 0.f;
+                 window[rows] = engine.draft(window[rows - 1], rows - 1, &probability);
+@@ -1859,9 +1872,11 @@ int serve(Session& ss) {
+             const size_t held = sl.held.size();
+             sl.held.push_back(window[0]);
+             sl.next = pick(engine.logits_of(0));
++            strata::core::SlotHold sim_hold = sl.hold;
+             while (committed < rows && sl.next == window[committed]) {
+                 ++sl.drafts_accepted;
+-                if (finish_reason(sl, sl.next, sl.produced + committed)) break;
++                strata::core::slot_hold_emitted(sim_hold, sl.next);
++                if (finish_reason(sl, sl.next, sl.produced + committed, sim_hold)) break;
+                 sl.held.push_back(sl.next);
+                 sl.next = pick(engine.logits_of(committed++));
+             }
+@@ -1933,9 +1948,12 @@ int serve(Session& ss) {
+                 guess.resize(seqs.size());
+                 engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+                 // a step of more rows reads them as a prompt batch, whose kernels round otherwise: the slots past
+-                // that many check no guess this step
+-                for (size_t i = 0, rows = seqs.size(); i < guess.size(); ++i)
+-                    if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;
++                // that many check no guess this step; also skip guessing when a slot is one token from its hold
++                for (size_t i = 0, rows = seqs.size(); i < guess.size(); ++i) {
++                    const Slot& sl = slots[which[i]];
++                    if (sl.hold.on && sl.produced + 1 >= sl.hold.n) guess[i] = -1;
++                    else if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;
++                }
+                 if (on_card) engine.step_picks();
+                 engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+             } else {
+@@ -1969,8 +1987,9 @@ int serve(Session& ss) {
+         }
+         // whether a slot's answer ends with t, its next token
+         const auto ends = [&](const Slot& sl, int32_t t) {
+-            return ss.is_eos(t) || sl.stop || sl.produced + 1 >= sl.max_new ||
+-                   (long long) sl.held.size() + 2 > engine.max_context();
++            strata::core::SlotHold next_hold = sl.hold;
++            strata::core::slot_hold_emitted(next_hold, t);
++            return finish_reason(sl, t, sl.produced + 1, next_hold) != nullptr;
+         };
+         // A slot's picks are its own (its sampler, history and generator), and a pick reads the whole vocabulary:
+         // the CPU's threads take a slot each, where one thread took 1.1 ms of a 16-slot step.  A guess that is what
+@@ -1999,6 +2018,9 @@ int serve(Session& ss) {
+             int32_t t = picked[2 * i];
+             if (emit(which[i], t) && picked[2 * i + 1] >= 0) {
+                 sl.held.push_back(t);
++#ifdef STRATA_KVMEM
++                if (engine.kvmem_enabled() && engine.memory_options().history_reuse) sl.managed_history.append(&t, 1);
++#endif
+                 kept[i] = 2;
+                 t = picked[2 * i + 1];
+                 emit(which[i], t);
+@@ -2428,8 +2450,10 @@ int serve(Session& ss) {
+             continue;
+         }
+         bool req_prefill_only = false;
++        int64_t hold_budget = 0;
++        int32_t hold_end = -1;
+         std::vector<uint64_t> img_keys;
+-        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids, req_prefill_only, img_keys, query_begin, query_end, cache_owner, canonical_end, &bin_ids)) {
++        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids, req_prefill_only, img_keys, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, &bin_ids)) {
+             std::printf("ERR bad request\n");
+             std::fflush(stdout);
+             continue;
+@@ -2481,7 +2505,9 @@ int serve(Session& ss) {
+                 std::printf("T %d\n", (int) first);
+                 std::fflush(stdout);
+                 r.produced = 1;
+-                r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
++                strata::poly::SoloHold adm_hold = strata::poly::SoloHold::make(hold_budget, hold_end, 1, admit_max);
++                const char* adm_fin = adm_hold.on_emit(first, 1, ss.is_eos(first), lines.stop.load());
++                r.finish = adm_fin ? adm_fin : "length";
+             } else {
+                 const bool read_in_slot = inkling_slots && admit >= 0;
+                 engine.bind(read_in_slot ? admit + 1 : 0);
+@@ -2554,7 +2580,8 @@ int serve(Session& ss) {
+                         std::fflush(stdout);
+                     },
+                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only,
+-                    query_begin, query_end, cache_owner, canonical_end);
++                    query_begin, query_end, cache_owner, canonical_end,
++                    hold_budget, hold_end, admit >= 0 ? admit_max : -1);
+                 co_ok = ss.co_done;
+                 ss.co_read.clear();
+                 pictures.release_views();
+@@ -2656,6 +2683,7 @@ int serve(Session& ss) {
+                 sl.next = first;
+                 sl.produced = 1;
+                 sl.max_new = admit_max;
++                sl.hold = strata::core::slot_hold_from(hold_budget, hold_end, first != hold_end);
+                 sl.s = s;
+                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
+                 sl.t0 = Clock::now();
+diff --git a/engine/src/poly/serve_hold.hpp b/engine/src/poly/serve_hold.hpp
+new file mode 100644
+index 0000000..244384a
+--- /dev/null
++++ b/engine/src/poly/serve_hold.hpp
+@@ -0,0 +1,96 @@
++// src/poly/serve_hold.hpp - GEN / BGEN hold=N:ID thinking-budget stop control for strata-poly.
++#pragma once
++
++#include "strata/core/serve_stop_bound.hpp"
++
++#include <algorithm>
++#include <cerrno>
++#include <climits>
++#include <cstdint>
++#include <cstdlib>
++
++namespace strata::poly {
++
++// Parses GEN/BGEN hold=<budget>:<end_id> strictly: budget > 0 (int64) and 0 <= end_id <= INT32_MAX,
++// with ASCII digits on both sides of ':' and no trailing characters.
++inline bool parse_hold(const char* v, int64_t& hold_budget, int32_t& hold_end) {
++    if (!v || *v < '0' || *v > '9') return false;
++    errno = 0;
++    char* colon = nullptr;
++    const long long budget = std::strtoll(v, &colon, 10);
++    if (errno || colon == v || *colon != ':' || budget <= 0) return false;
++    const char* id_str = colon + 1;
++    if (*id_str < '0' || *id_str > '9') return false;
++    errno = 0;
++    char* end = nullptr;
++    const long long id = std::strtoll(id_str, &end, 10);
++    if (errno || end == id_str || *end != '\0' || id < 0 || id > INT32_MAX) return false;
++    hold_budget = int64_t(budget);
++    hold_end = int32_t(id);
++    return true;
++}
++
++// Per-request hold state for solo decode (and BGEN admission where pass_max_new == 1 while total_max_new == admit_max).
++struct SoloHold {
++    bool active = false;
++    int64_t budget = 0;
++    int32_t end_id = -1;
++    int64_t pass_max_new = 0;
++    int64_t total_max_new = 0;
++
++    static SoloHold make(int64_t hold_budget, int32_t hold_end, int64_t max_new, int64_t total_max = -1) {
++        SoloHold h;
++        h.active = hold_budget > 0 && hold_end >= 0;
++        h.budget = hold_budget;
++        h.end_id = hold_end;
++        h.pass_max_new = max_new;
++        h.total_max_new = total_max > 0 ? total_max : max_new;
++        return h;
++    }
++
++    // Evaluates the stop reason after emitting token `t` as token #`produced` (1-based).
++    // Clears `active` first when `t == end_id` so natural closure on or before `budget` never stops as "hold".
++    // Priority: EOS ("stop") > STOP ("cancel") > total_max_new ("length") > hold ("hold") > pass_max_new ("length").
++    // Returns nullptr when generation should continue.
++    const char* on_emit(int32_t t, int64_t produced, bool is_eos, bool cancelled) {
++        if (active && t == end_id) active = false;
++        if (is_eos) return "stop";
++        if (cancelled) return "cancel";
++        if (produced >= total_max_new) return "length";
++        if (active && produced >= budget) return "hold";
++        if (produced >= pass_max_new) return "length";
++        return nullptr;
++    }
++
++    // Effective upper bound for the current speculative / lookup window (including w[0]).
++    // w[0] has already been emitted (`produced` includes it); at most `rem` more tokens remain before the cap.
++    // When rem <= 1, returns 1 so the caller takes the single-token eval() path without wasting drafts.
++    // When not holding, leaves `most` untouched.
++    int window_limit(int most, int64_t produced) const {
++        if (!active) return most;
++        const int64_t cap = std::min(pass_max_new, budget);
++        const int64_t rem = cap - produced;
++        if (rem <= 1) return 1;
++        return int(std::min<int64_t>(most, rem));
++    }
++
++    // Whether the current window of `window_t` rows may fuse the next round's draft block.
++    bool allow_fuse_draft(int64_t produced, int window_t) const {
++        if (produced + window_t >= pass_max_new) return false;
++        if (active && produced + window_t >= budget) return false;
++        return true;
++    }
++};
++
++// Batch slot finish decision with optional SlotHold.
++// Mirrors solo priority: EOS ("stop") > BSTOP ("cancel") > max_new/context ("length") > hold ("hold").
++inline const char* slot_finish_reason(bool is_eos, bool stopped, long long produced, long long max_new,
++                                      long long held_size, int max_context, const strata::core::SlotHold& hold) {
++    if (is_eos) return "stop";
++    if (stopped) return "cancel";
++    if (produced >= max_new || held_size + 2 > max_context) return "length";
++    if (strata::core::slot_hold_reached(hold, produced, max_new)) return "hold";
++    return nullptr;
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/serve_hold_test.cpp b/engine/src/poly/serve_hold_test.cpp
+new file mode 100644
+index 0000000..12889bb
+--- /dev/null
++++ b/engine/src/poly/serve_hold_test.cpp
+@@ -0,0 +1,371 @@
++// src/poly/serve_hold_test.cpp - Unit tests for strata-poly GEN/BGEN hold=N:ID protocol and MTP/batch stop control.
++#undef NDEBUG
++#include "serve_hold.hpp"
++
++#include <algorithm>
++#include <cassert>
++#include <climits>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <string>
++#include <vector>
++
++using strata::core::SlotHold;
++using strata::core::slot_cap;
++using strata::core::slot_hold_emitted;
++using strata::core::slot_hold_from;
++using strata::poly::SoloHold;
++using strata::poly::parse_hold;
++using strata::poly::slot_finish_reason;
++
++namespace {
++
++constexpr int32_t kEos = 2;
++constexpr int32_t kThinkEnd = 248069;
++
++enum class DraftMode {
++    AllHit,
++    PartialOne,
++    PartialTwo,
++    AllMiss,
++    Alternating,
++};
++
++struct SimOutcome {
++    std::vector<int32_t> emitted;
++    std::vector<int32_t> committed;
++    std::string finish;
++    int max_window_used = 0;
++    bool drafted_when_rem_one = false;
++    bool fused_at_or_past_cap = false;
++};
++
++// Mirrors main.cpp Session::generate() solo decode loop verbatim (with configurable MTP draft hit patterns).
++SimOutcome run_solo_sim(const std::vector<int32_t>& prompt, const std::vector<int32_t>& stream,
++                        int64_t max_new, int64_t hold_budget, int32_t hold_end,
++                        int most, DraftMode mode, int64_t cancel_at = -1, int64_t total_max = -1) {
++    SimOutcome out;
++    out.committed = prompt;
++    int64_t produced = 0;
++    SoloHold hold = SoloHold::make(hold_budget, hold_end, max_new, total_max);
++    out.finish = "length";
++
++    auto show = [&](int32_t tok) -> bool {
++        out.emitted.push_back(tok);
++        ++produced;
++        const bool cancelled = cancel_at > 0 && produced >= cancel_at;
++        if (const char* fin = hold.on_emit(tok, produced, tok == kEos, cancelled)) {
++            out.finish = fin;
++            return false;
++        }
++        return true;
++    };
++
++    if (max_new <= 0) return out;
++
++    size_t cursor = 0;  // index into `stream` of next token to pick
++    int32_t t = stream[cursor++];
++    int round_idx = 0;
++    while (show(t)) {
++        const int round_most = hold.window_limit(most, produced);
++        if (hold.active) {
++            const int64_t rem = std::min(max_new, hold_budget) - produced;
++            if (rem <= 1 && round_most != 1) out.drafted_when_rem_one = true;
++            assert(round_most <= std::max<int64_t>(1, rem));
++        }
++        const int use_t = round_most;
++        out.max_window_used = std::max(out.max_window_used, use_t);
++        ++round_idx;
++
++        if (use_t == 1) {
++            out.committed.push_back(t);
++            t = stream[cursor++];
++            continue;
++        }
++
++        // Build draft window w[0..use_t-1]
++        std::vector<int32_t> w(static_cast<size_t>(use_t));
++        w[0] = t;
++        for (int i = 1; i < use_t; ++i) {
++            const int32_t truth = stream[cursor + size_t(i - 1)];
++            bool hit = false;
++            switch (mode) {
++                case DraftMode::AllHit: hit = true; break;
++                case DraftMode::PartialOne: hit = (i == 1); break;
++                case DraftMode::PartialTwo: hit = (i <= 2); break;
++                case DraftMode::AllMiss: hit = false; break;
++                case DraftMode::Alternating: hit = ((round_idx % 2 == 1) ? true : (i == 1)); break;
++            }
++            w[size_t(i)] = hit ? truth : (truth + 77777);
++        }
++
++        const bool fused = hold.allow_fuse_draft(produced, use_t);
++        if (fused) {
++            if (produced + use_t >= max_new || (hold.active && produced + use_t >= hold_budget))
++                out.fused_at_or_past_cap = true;
++        }
++
++        int right = 0;
++        bool more = true;
++        t = stream[cursor++];
++        while (right < use_t - 1 && t == w[size_t(right + 1)] && (more = show(t))) {
++            ++right;
++            t = stream[cursor++];
++        }
++        for (int i = 0; i < right + 1; ++i) out.committed.push_back(w[size_t(i)]);
++        if (!more) break;
++    }
++    return out;
++}
++
++// Single-token reference implementation for exact equivalence checking.
++SimOutcome run_reference(const std::vector<int32_t>& prompt, const std::vector<int32_t>& stream,
++                         int64_t max_new, int64_t hold_budget, int32_t hold_end,
++                         int64_t cancel_at = -1, int64_t total_max = -1) {
++    return run_solo_sim(prompt, stream, max_new, hold_budget, hold_end, 1, DraftMode::AllMiss, cancel_at, total_max);
++}
++
++void test_parse_hold() {
++    int64_t budget = 123;
++    int32_t end_id = 456;
++
++    assert(parse_hold("1:0", budget, end_id) && budget == 1 && end_id == 0);
++    assert(parse_hold("6144:248069", budget, end_id) && budget == 6144 && end_id == 248069);
++    assert(parse_hold("16:151668", budget, end_id) && budget == 16 && end_id == 151668);
++    assert(parse_hold("5:2147483647", budget, end_id) && budget == 5 && end_id == INT32_MAX);
++    assert(parse_hold("9223372036854775807:10", budget, end_id) && budget == LLONG_MAX && end_id == 10);
++
++    const char* bad[] = {
++        nullptr, "", "0:10", "-1:10", "+5:10", "5:-1", "5:+1", "5:", ":10", "5",
++        "5:10:1", "5:10x", "5x:10", " 5:10", "5: 10", "abc:10", "5:abc",
++        "999999999999999999999999:10", "5:2147483648", "5:999999999999999999999999",
++    };
++    budget = 77;
++    end_id = 88;
++    for (const char* s : bad) {
++        assert(!parse_hold(s, budget, end_id));
++        assert(budget == 77 && end_id == 88);
++    }
++}
++
++void test_solo_exact_hold_and_mtp() {
++    const std::vector<int32_t> prompt = {10, 11, 12, 13, 14, 15, 16, 17};
++    std::vector<int32_t> stream(64);
++    for (size_t i = 0; i < stream.size(); ++i) stream[i] = int32_t(1000 + i);
++    stream[40] = kEos;
++
++    const DraftMode modes[] = {
++        DraftMode::AllHit, DraftMode::PartialOne, DraftMode::PartialTwo, DraftMode::AllMiss, DraftMode::Alternating
++    };
++
++    // Exact hold stop across K = 1, 2, 3, 4, 16 for serial (window=1) and MTP (window=4).
++    for (int64_t K : {int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(16)}) {
++        const auto ref = run_reference(prompt, stream, 32, K, kThinkEnd);
++        assert(ref.finish == "hold");
++        assert(int64_t(ref.emitted.size()) == K);
++        assert(int64_t(ref.committed.size()) == int64_t(prompt.size()) + K - 1);
++        for (int i = 0; i < K - 1; ++i)
++            assert(ref.committed[prompt.size() + size_t(i)] == ref.emitted[size_t(i)]);
++
++        for (int most : {1, 4}) {
++            for (DraftMode mode : modes) {
++                const auto got = run_solo_sim(prompt, stream, 32, K, kThinkEnd, most, mode);
++                assert(got.finish == "hold");
++                assert(got.emitted == ref.emitted);
++                assert(got.committed == ref.committed);
++                assert(!got.drafted_when_rem_one);
++                assert(!got.fused_at_or_past_cap);
++            }
++        }
++    }
++
++    // Natural closure: hold_end appears BEFORE K or AT EXACT K -> hold clears and continues until EOS.
++    for (int64_t K : {int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(16)}) {
++        std::vector<int64_t> positions = {K - 1};  // exact K-th token (0-based index K-1)
++        if (K >= 2) positions.push_back(0);
++        if (K >= 4) positions.push_back(K / 2);
++        for (int64_t pos : positions) {
++            auto s = stream;
++            s[size_t(pos)] = kThinkEnd;
++            const auto ref = run_reference(prompt, s, 60, K, kThinkEnd);
++            assert(ref.finish == "stop");
++            assert(ref.emitted.size() == 41);  // up to kEos at index 40 inclusive
++            assert(ref.committed.size() == prompt.size() + 40);
++            for (int most : {1, 4}) {
++                for (DraftMode mode : modes) {
++                    const auto got = run_solo_sim(prompt, s, 60, K, kThinkEnd, most, mode);
++                    assert(got.finish == "stop");
++                    assert(got.emitted == ref.emitted);
++                    assert(got.committed == ref.committed);
++                    assert(!got.fused_at_or_past_cap);
++                }
++            }
++        }
++    }
++
++    // Natural closure continuing until max_new ("length").
++    {
++        auto s = stream;
++        s[3] = kThinkEnd;   // exact 4th token
++        s[40] = 5000;       // remove EOS
++        const auto got = run_solo_sim(prompt, s, 20, 4, kThinkEnd, 4, DraftMode::AllHit);
++        assert(got.finish == "length");
++        assert(got.emitted.size() == 20);
++        assert(got.committed.size() == prompt.size() + 19);
++    }
++
++    // Priority: hold_budget >= max_new -> "length" wins over "hold".
++    for (int64_t max_new : {int64_t(1), int64_t(4), int64_t(8)}) {
++        for (int64_t hold_b : {max_new, max_new + 5}) {
++            for (int most : {1, 4}) {
++                for (DraftMode mode : modes) {
++                    const auto got = run_solo_sim(prompt, stream, max_new, hold_b, kThinkEnd, most, mode);
++                    assert(got.finish == "length");
++                    assert(int64_t(got.emitted.size()) == max_new);
++                    assert(int64_t(got.committed.size()) == int64_t(prompt.size()) + max_new - 1);
++                }
++            }
++        }
++    }
++
++    // Priority: EOS before hold and EOS at exact hold -> "stop" wins over "hold".
++    for (int64_t eos_idx : {int64_t(0), int64_t(2), int64_t(3)}) {
++        auto s = stream;
++        s[size_t(eos_idx)] = kEos;
++        for (int most : {1, 4}) {
++            for (DraftMode mode : modes) {
++                const auto got = run_solo_sim(prompt, s, 32, 4, kThinkEnd, most, mode);
++                assert(got.finish == "stop");
++                assert(int64_t(got.emitted.size()) == eos_idx + 1);
++                assert(int64_t(got.committed.size()) == int64_t(prompt.size()) + eos_idx);
++            }
++        }
++    }
++
++    // Priority: STOP (cancel) before hold and at exact hold -> "cancel" wins over "hold".
++    for (int64_t cancel_at : {int64_t(1), int64_t(2), int64_t(4)}) {
++        for (int most : {1, 4}) {
++            for (DraftMode mode : modes) {
++                const auto got = run_solo_sim(prompt, stream, 32, 4, kThinkEnd, most, mode, cancel_at);
++                assert(got.finish == "cancel");
++                assert(int64_t(got.emitted.size()) == cancel_at);
++                assert(int64_t(got.committed.size()) == int64_t(prompt.size()) + cancel_at - 1);
++            }
++        }
++    }
++}
++
++void test_batch_hold_and_bgen() {
++    // BGEN admission (pass_max_new=1, total_max_new=admit_max):
++    {
++        // hold=1 with admit_max=64 and first != hold_end -> "hold" (BADM slot 0)
++        SoloHold h = SoloHold::make(1, kThinkEnd, 1, 64);
++        const char* fin = h.on_emit(100, 1, false, false);
++        assert(fin && std::strcmp(fin, "hold") == 0);
++    }
++    {
++        // hold=1 with admit_max=1 -> "length" wins over "hold"
++        SoloHold h = SoloHold::make(1, kThinkEnd, 1, 1);
++        const char* fin = h.on_emit(100, 1, false, false);
++        assert(fin && std::strcmp(fin, "length") == 0);
++    }
++    {
++        // hold=1 with admit_max=64 and first == hold_end -> hold clears, returns "length" so slot continues with hold.on=false
++        SoloHold h = SoloHold::make(1, kThinkEnd, 1, 64);
++        const char* fin = h.on_emit(kThinkEnd, 1, false, false);
++        assert(!h.active);
++        assert(fin && std::strcmp(fin, "length") == 0);
++        assert(!slot_hold_from(1, kThinkEnd, false).on);
++    }
++    {
++        // hold=16 with admit_max=64 and first != hold_end -> returns "length" (pass_max_new=1), slot starts with hold.on=true
++        SoloHold h = SoloHold::make(16, kThinkEnd, 1, 64);
++        const char* fin = h.on_emit(100, 1, false, false);
++        assert(h.active);
++        assert(fin && std::strcmp(fin, "length") == 0);
++        const SlotHold sh = slot_hold_from(16, kThinkEnd, true);
++        assert(sh.on && sh.n == 16 && sh.id == kThinkEnd);
++    }
++
++    // Batch slot step simulation (1-row step, 2-row --batch-mtp, and 4-row dspark_step).
++    std::vector<int32_t> stream(48);
++    for (size_t i = 0; i < stream.size(); ++i) stream[i] = int32_t(2000 + i);
++    stream[30] = kEos;
++
++    for (int64_t K : {int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(16)}) {
++        for (int max_rows : {1, 2, 4}) {
++            for (int64_t id_pos : {int64_t(-1), int64_t(0), K - 1}) {
++                auto s = stream;
++                if (id_pos >= 0) s[size_t(id_pos)] = kThinkEnd;
++                const auto ref = run_reference({1, 2, 3}, s, 40, K, kThinkEnd);
++
++                // Admission (token 1)
++                std::vector<int32_t> emitted = {s[0]};
++                std::vector<int32_t> held = {1, 2, 3};
++                SoloHold adm = SoloHold::make(K, kThinkEnd, 1, 40);
++                const char* adm_fin = adm.on_emit(s[0], 1, s[0] == kEos, false);
++                assert(adm_fin != nullptr);
++                std::string fin = adm_fin;
++                bool active = (fin == "length" && 40 > 1);
++                SlotHold sh = slot_hold_from(K, kThinkEnd, s[0] != kThinkEnd);
++                long long produced = 1;
++                int32_t next = s[0];
++                size_t cursor = 1;
++
++                while (active) {
++                    const long long cap = slot_cap(40, sh);
++                    const int rows = int(std::min<long long>({max_rows, std::max<long long>(1, cap - produced)}));
++                    std::vector<int32_t> win(static_cast<size_t>(rows));
++                    win[0] = next;
++                    for (int r = 1; r < rows; ++r) win[size_t(r)] = s[cursor + size_t(r - 1)];
++
++                    int committed = 1;
++                    next = s[cursor++];
++                    SlotHold sim_hold = sh;
++                    while (committed < rows && next == win[size_t(committed)]) {
++                        slot_hold_emitted(sim_hold, next);
++                        if (slot_finish_reason(next == kEos, false, produced + committed, 40,
++                                               (long long) held.size() + committed, 4096, sim_hold))
++                            break;
++                        next = s[cursor++];
++                        ++committed;
++                    }
++                    for (int i = 0; i < committed; ++i) {
++                        held.push_back(win[size_t(i)]);
++                        if (i != 0) {
++                            ++produced;
++                            slot_hold_emitted(sh, win[size_t(i)]);
++                            emitted.push_back(win[size_t(i)]);
++                            const char* f = slot_finish_reason(win[size_t(i)] == kEos, false, produced, 40,
++                                                               (long long) held.size(), 4096, sh);
++                            assert(f == nullptr);
++                        }
++                    }
++                    ++produced;
++                    slot_hold_emitted(sh, next);
++                    emitted.push_back(next);
++                    if (const char* f = slot_finish_reason(next == kEos, false, produced, 40,
++                                                           (long long) held.size(), 4096, sh)) {
++                        fin = f;
++                        active = false;
++                    }
++                }
++
++                assert(fin == ref.finish);
++                assert(emitted == ref.emitted);
++                assert(held == ref.committed);
++            }
++        }
++    }
++}
++
++}  // namespace
++
++int main() {
++    test_parse_hold();
++    test_solo_exact_hold_and_mtp();
++    test_batch_hold_and_bgen();
++    std::cout << "poly_serve_hold_test PASS\n";
++    return 0;
++}
+diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
+index 6b33372..8703291 100644
+--- a/engine/tools/poly_kvmem_history_test.cpp
++++ b/engine/tools/poly_kvmem_history_test.cpp
+@@ -100,6 +100,70 @@ int main() {
+             check(child.reclaim_state(16),"private fork state could not be reclaimed after parent eviction");
+             check(quota.charged_bytes()==0,"private fork state reservation leaked");
+         }
++        {
++            // Thinking-budget hold=K:ID wrap-up live continuation (K = 1, 2, 3, 4, 16):
++            // Engine emits K tokens and commits K - 1 (last token unconsumed), so
++            // managed_history.size() == prompt_len + K - 1. Both wrap-up (prompt + seg + extra)
++            // and unclean-boundary continuation (prompt + seg, hold=1) must satisfy
++            // extends_live_prefix() and resume live without checkpoint rollback.
++            const size_t prompt_len = 256;
++            std::vector<int32_t> base_prompt(prompt_len);
++            std::iota(base_prompt.begin(), base_prompt.end(), 100);
++            const std::vector<int32_t> extra = {9001, 9002, 9003, 9004};
++            for (size_t k : {size_t(1), size_t(2), size_t(3), size_t(4), size_t(16)}) {
++                KvmemHistory h;
++                kvmem::MemoryStamp st{true, {900 + k, 1}, 1, 1, prompt_len + k - 1, 1};
++                h.bind(st);
++                h.append(base_prompt.data(), prompt_len);
++                auto cp = mark(st, prompt_len - 1);
++                cp->identity.stamp.frontier = prompt_len - 1;
++                // Record checkpoint at prompt_len - 1 (as Session::generate does before decoding).
++                {
++                    KvmemHistory tmp;
++                    kvmem::MemoryStamp cp_st = st;
++                    cp_st.frontier = prompt_len - 1;
++                    tmp.bind(cp_st);
++                    tmp.append(base_prompt.data(), prompt_len - 1);
++                    tmp.remember(cp);
++                    h = std::move(tmp);
++                    h.append(&base_prompt[prompt_len - 1], 1);
++                }
++                std::vector<int32_t> seg(k);
++                for (size_t i = 0; i < k; ++i) seg[i] = int32_t(5000 + i);
++                if (k > 1) h.append(seg.data(), k - 1);
++                check(h.size() == prompt_len + k - 1, "hold committed frontier mismatch");
++
++                // Pass 2a: wrap-up (prompt + seg + extra)
++                auto wrap_ids = base_prompt;
++                wrap_ids.insert(wrap_ids.end(), seg.begin(), seg.end());
++                wrap_ids.insert(wrap_ids.end(), extra.begin(), extra.end());
++                check(h.extends_live_prefix(wrap_ids, st, prompt_len),
++                      "hold wrap-up failed extends_live_prefix (follow_up)");
++                const auto wrap_resume = h.choose(wrap_ids, int64_t(h.size()), st);
++                check(wrap_resume.at == int64_t(prompt_len + k - 1) && !wrap_resume.checkpoint,
++                      "hold wrap-up did not hit zero-rollback live continuation");
++
++                // Pass 2b: unclean boundary continuation (prompt + seg, length prompt_len + k, hold=1)
++                auto boundary_ids = base_prompt;
++                boundary_ids.insert(boundary_ids.end(), seg.begin(), seg.end());
++                check(h.extends_live_prefix(boundary_ids, st, prompt_len),
++                      "hold unclean-boundary pass failed extends_live_prefix");
++                const auto boundary_resume = h.choose(boundary_ids, int64_t(h.size()), st);
++                check(boundary_resume.at == int64_t(prompt_len + k - 1) && !boundary_resume.checkpoint,
++                      "hold unclean-boundary pass did not hit zero-rollback live continuation");
++
++                // Overshoot regression: committing +2 extra tokens past budget breaks both
++                // extends_live_prefix and live continuation (falls back to prompt_len - 1 checkpoint).
++                std::vector<int32_t> overshoot = {7001, 7002};
++                h.append(overshoot.data(), overshoot.size());
++                st.frontier = h.size();
++                check(!h.extends_live_prefix(wrap_ids, st, prompt_len),
++                      "overshot history unexpectedly satisfied extends_live_prefix");
++                const auto fallback = h.choose(wrap_ids, int64_t(prompt_len), st);
++                check(fallback.at == int64_t(prompt_len - 1) && fallback.checkpoint != nullptr,
++                      "overshot history did not exhibit checkpoint rollback");
++            }
++        }
+         {
+             // Regression: fork from a parent holding a stale QueryReplay, then record
+             // ReuseAnchor + new QueryReplay + multiple consecutive Endpoint turns.
+diff --git a/engine/tools/test_poly_hold_e2e.py b/engine/tools/test_poly_hold_e2e.py
+new file mode 100644
+index 0000000..59bb423
+--- /dev/null
++++ b/engine/tools/test_poly_hold_e2e.py
+@@ -0,0 +1,575 @@
++#!/usr/bin/env python3
++"""End-to-end test for strata-poly GEN/BGEN hold=N:ID thinking-budget stop control.
++
++Verifies exact stop, zero-rollback live continuation, KVMEM_QUERY follow_up=1,
++natural hold_end closure, max_new/EOS/STOP priorities, invalid hold= rejection,
++and --batch slot holdb across KVMem+MTP, KVMem+serial, and non-KVMem+MTP modes.
++
++Usage:
++    python engine/tools/test_poly_hold_e2e.py --exe PATH/strata-poly.exe --model PATH/model.gguf
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import queue
++import re
++import subprocess
++import sys
++import threading
++import time
++from pathlib import Path
++
++
++class PolyClient:
++    """Thin line-protocol driver for strata-poly --serve."""
++
++    def __init__(self, exe: str, args: list[str], ready_timeout: float = 180.0, env_extra: dict[str, str] | None = None):
++        cmd = [exe, "--serve", *args]
++        self.cmd = cmd
++        env = dict(os.environ)
++        env["STRATA_FREEZE_EXPERTS"] = "1"
++        env["KVMEM_POLY_DECODE_METRICS"] = "1"
++        if env_extra:
++            env.update(env_extra)
++        self.proc = subprocess.Popen(
++            cmd,
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            encoding="utf-8",
++            errors="replace",
++            bufsize=1,
++            env=env,
++        )
++        self.out_q: queue.Queue[str | None] = queue.Queue()
++        self.stderr_lines: list[str] = []
++        self._stderr_lock = threading.Lock()
++        self._t_out = threading.Thread(target=self._pump_stdout, daemon=True)
++        self._t_err = threading.Thread(target=self._pump_stderr, daemon=True)
++        self._t_out.start()
++        self._t_err.start()
++        self.ready_tokens: list[str] = []
++        self.info_lines: list[str] = []
++        deadline = time.monotonic() + ready_timeout
++        while True:
++            rem = deadline - time.monotonic()
++            if rem <= 0:
++                self.close()
++                raise TimeoutError(f"Engine did not emit READY within {ready_timeout}s\nstderr:\n{self.stderr_tail()}")
++            line = self.out_q.get(timeout=rem)
++            if line is None:
++                self.close()
++                raise RuntimeError(f"Engine exited before READY (rc={self.proc.returncode})\nstderr:\n{self.stderr_tail()}")
++            if line.startswith("INFO "):
++                self.info_lines.append(line)
++            elif line.startswith("READY "):
++                self.ready_tokens = line.split()
++                break
++
++    def _pump_stdout(self):
++        assert self.proc.stdout is not None
++        for line in self.proc.stdout:
++            self.out_q.put(line.rstrip("\r\n"))
++        self.out_q.put(None)
++
++    def _pump_stderr(self):
++        assert self.proc.stderr is not None
++        for line in self.proc.stderr:
++            with self._stderr_lock:
++                self.stderr_lines.append(line.rstrip("\r\n"))
++
++    def stderr_mark(self) -> int:
++        with self._stderr_lock:
++            return len(self.stderr_lines)
++
++    def stderr_since(self, mark: int) -> list[str]:
++        with self._stderr_lock:
++            return list(self.stderr_lines[mark:])
++
++    def stderr_tail(self, n: int = 40) -> str:
++        with self._stderr_lock:
++            return "\n".join(self.stderr_lines[-n:])
++
++    def send(self, line: str) -> None:
++        assert self.proc.stdin is not None
++        self.proc.stdin.write(line + "\n")
++        self.proc.stdin.flush()
++
++    def gen(
++        self,
++        ids: list[int],
++        max_new: int,
++        keys: str = "",
++        *,
++        stop_after: int | None = None,
++        timeout: float = 120.0,
++    ) -> dict:
++        mark = self.stderr_mark()
++        csv = ",".join(str(x) for x in ids)
++        cmd = f"GEN {max_new} {keys} {csv}" if keys else f"GEN {max_new} {csv}"
++        self.send(cmd)
++        tokens: list[int] = []
++        cache_reuse: dict[str, str] = {}
++        resume: int | None = None
++        done: dict | None = None
++        err: str | None = None
++        stopped = False
++        deadline = time.monotonic() + timeout
++        while True:
++            rem = deadline - time.monotonic()
++            if rem <= 0:
++                raise TimeoutError(f"GEN timed out after {timeout}s\nstderr:\n{self.stderr_tail()}")
++            line = self.out_q.get(timeout=rem)
++            if line is None:
++                raise RuntimeError(f"Engine died during GEN\nstderr:\n{self.stderr_tail()}")
++            if line.startswith("ERR "):
++                err = line[4:]
++                break
++            if line.startswith("CACHE_REUSE "):
++                for kv in line.split()[1:]:
++                    k, _, v = kv.partition("=")
++                    cache_reuse[k] = v
++            elif line.startswith("RESUME "):
++                resume = int(line.split()[1])
++            elif line.startswith("T "):
++                tokens.append(int(line.split()[1]))
++                if stop_after is not None and not stopped and len(tokens) >= stop_after:
++                    self.send("STOP")
++                    stopped = True
++            elif line.startswith("DONE "):
++                f = line.split()
++                done = {
++                    "generated": int(f[1]),
++                    "prompt": int(f[2]),
++                    "prompt_ms": float(f[3]),
++                    "decode_ms": float(f[4]),
++                    "finish": f[5],
++                    "drafts_accepted": int(f[6]),
++                    "drafts_offered": int(f[7]),
++                    "reused": int(f[8]),
++                    "read": int(f[14]),
++                }
++                for kv in f[16:]:
++                    k, _, v = kv.partition("=")
++                    done[k] = v
++                break
++        # Let stderr reader catch up briefly.
++        time.sleep(0.05)
++        return {
++            "tokens": tokens,
++            "resume": resume,
++            "cache_reuse": cache_reuse,
++            "done": done,
++            "err": err,
++            "stderr": self.stderr_since(mark),
++        }
++
++    def bgen(
++        self,
++        slot: int,
++        ids: list[int],
++        max_new: int,
++        keys: str = "",
++        *,
++        timeout: float = 120.0,
++    ) -> dict:
++        mark = self.stderr_mark()
++        csv = ",".join(str(x) for x in ids)
++        cmd = f"BGEN {slot} {max_new} {keys} {csv}" if keys else f"BGEN {slot} {max_new} {csv}"
++        self.send(cmd)
++        tokens: list[int] = []
++        done: dict | None = None
++        badm: tuple[int, int] | None = None
++        bdone: dict | None = None
++        err: str | None = None
++        deadline = time.monotonic() + timeout
++        while True:
++            rem = deadline - time.monotonic()
++            if rem <= 0:
++                raise TimeoutError(f"BGEN timed out\nstderr:\n{self.stderr_tail()}")
++            line = self.out_q.get(timeout=rem)
++            if line is None:
++                raise RuntimeError(f"Engine died during BGEN\nstderr:\n{self.stderr_tail()}")
++            if line.startswith("ERR "):
++                err = line[4:]
++                break
++            if line.startswith("T "):
++                tokens.append(int(line.split()[1]))
++            elif line.startswith("DONE "):
++                f = line.split()
++                done = {"generated": int(f[1]), "finish": f[5], "reused": int(f[8]), "read": int(f[14])}
++            elif line.startswith("BADM "):
++                f = line.split()
++                badm = (int(f[1]), int(f[2]))
++                if badm[1] == 0:
++                    break
++            elif line.startswith("BT "):
++                f = line.split()
++                if int(f[1]) == slot:
++                    tokens.append(int(f[2]))
++            elif line.startswith("BDONE "):
++                f = line.split()
++                if int(f[1]) == slot:
++                    bdone = {"slot": int(f[1]), "produced": int(f[2]), "finish": f[3], "ms": float(f[4])}
++                    break
++        time.sleep(0.05)
++        return {
++            "tokens": tokens,
++            "done": done,
++            "badm": badm,
++            "bdone": bdone,
++            "err": err,
++            "stderr": self.stderr_since(mark),
++        }
++
++    def close(self) -> None:
++        try:
++            if self.proc.poll() is None and self.proc.stdin is not None:
++                self.proc.stdin.write("QUIT\n")
++                self.proc.stdin.flush()
++                self.proc.wait(timeout=10)
++        except Exception:
++            try:
++                self.proc.kill()
++                self.proc.wait(timeout=5)
++            except Exception:
++                pass
++
++
++def build_prompt(length: int, seed_offset: int = 0, tok=None) -> tuple[list[int], tuple[int, int]]:
++    if tok is not None:
++        # Build a coherent high-margin counting prompt padded with distinct prose before the user turn
++        # so greedy tokens ("21, 22, 23, ...") and MTP drafts are deterministic (>0.999 prob) across window sizes.
++        user_prefix = "<|im_start|>user\n"
++        user_body = (
++            f"Case {seed_offset}: continue counting up by one without commentary: "
++            "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,"
++        )
++        asst_tail = (
++            "<|im_end|>\n<|im_start|>assistant\n<think>\n"
++            "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, "
++        )
++        u_pre_ids = tok.encode(user_prefix, parse_special=True)
++        u_body_ids = tok.encode(user_body, parse_special=False)
++        a_tail_ids = tok.encode(asst_tail, parse_special=True)
++        tail = u_pre_ids + u_body_ids + a_tail_ids
++        if len(tail) >= length:
++            ids = tail[-length:]
++            q_end = max(2, len(ids) - len(a_tail_ids))
++            q_begin = max(0, q_end - min(len(u_body_ids), q_end - 1))
++            return ids, (q_begin, q_end)
++        pad_unit = tok.encode(
++            f"Background note {seed_offset}: each integer increases strictly by one in decimal notation. ",
++            parse_special=False,
++        )
++        prefix: list[int] = []
++        while len(prefix) + len(tail) < length:
++            prefix.extend(pad_unit)
++        prefix = prefix[: length - len(tail)]
++        ids = prefix + tail
++        q_begin = len(prefix) + len(u_pre_ids)
++        q_end = q_begin + len(u_body_ids)
++        return ids, (q_begin, q_end)
++    # Fallback: deterministic valid low-range token IDs
++    ids = [100 + ((i * 37 + seed_offset * 13) % 800) for i in range(length)]
++    return ids, (max(0, length - 48), max(1, length - 8))
++
++
++def load_tokenizer(model_path: str):
++    terminal_dir = Path(__file__).resolve().parents[2] / "terminal"
++    if terminal_dir.is_dir() and str(terminal_dir) not in sys.path:
++        sys.path.insert(0, str(terminal_dir))
++    try:
++        from tools.strata_tokenizer import Tokenizer
++        return Tokenizer.from_gguf(model_path)
++    except Exception:
++        return None
++
++
++def assert_eq(actual, expected, msg: str) -> None:
++    if actual != expected:
++        raise AssertionError(f"{msg}: expected {expected!r}, got {actual!r}")
++
++
++def verify_mode(
++    exe: str,
++    model: str,
++    *,
++    mode_name: str,
++    extra_args: list[str],
++    kvmem: bool,
++    prompt_len: int,
++    query_span: tuple[int, int] | None,
++    tok=None,
++) -> None:
++    print(f"\n=== E2E mode: {mode_name} ===", flush=True)
++    eng = PolyClient(exe, ["--model", model, *extra_args])
++    try:
++        assert "stop" in eng.ready_tokens[2:], f"READY missing stop: {eng.ready_tokens}"
++        assert "hold" in eng.ready_tokens[2:], f"READY missing hold: {eng.ready_tokens}"
++        assert "holdb" in eng.ready_tokens[2:], f"READY missing holdb: {eng.ready_tokens}"
++        print(f"  READY: {' '.join(eng.ready_tokens)}", flush=True)
++
++        # 1. Invalid hold= formats must be rejected with ERR bad request and keep engine alive.
++        base_prompt, base_q = build_prompt(prompt_len, seed_offset=1, tok=tok)
++        for bad_hold in ("0:10", "-1:10", "5:-1", "5:", ":10", "abc:10", "5:abc", "5:10:1"):
++            res = eng.gen(base_prompt[:16], 4, f"temperature=0 hold={bad_hold}")
++            assert res["err"] is not None, f"invalid hold={bad_hold} was not rejected"
++        print("  invalid hold= rejection: PASS", flush=True)
++
++        # 2. Discover deterministic greedy continuation of base_prompt (20 tokens) to pick real non-EOS tokens.
++        use_query = kvmem and query_span is not None
++        qkeys_for = lambda q: f"query_begin={q[0]} query_end={q[1]}" if use_query else ""
++        qkeys = qkeys_for(base_q)
++        probe = eng.gen(base_prompt, 20, f"temperature=0 {qkeys}".strip())
++        assert probe["err"] is None, f"probe failed: {probe['err']}"
++        assert_eq(len(probe["tokens"]), 20, "probe token count")
++        greedy = probe["tokens"]
++        no_id = max(greedy) + 999  # guaranteed not emitted during greedy decode
++        extra_wrap = [201, 202, 203, 204]
++
++        # 3. Exact stop at K = 1, 2, 3, 4, 16 + zero-rollback wrap-up + KVMEM_QUERY follow_up=1.
++        for idx, k in enumerate((1, 2, 3, 4, 16)):
++            prompt, pq = build_prompt(prompt_len, seed_offset=10 + idx, tok=tok)
++            pk = qkeys_for(pq)
++            # First pass: hold=K:no_id
++            r1 = eng.gen(prompt, 32, f"temperature=0 hold={k}:{no_id} {pk}".strip())
++            assert r1["err"] is None, f"K={k} pass1 err: {r1['err']}"
++            assert_eq(len(r1["tokens"]), k, f"K={k} pass1 emitted count")
++            assert_eq(r1["done"]["generated"], k, f"K={k} pass1 DONE generated")
++            assert_eq(r1["done"]["finish"], "hold", f"K={k} pass1 finish")
++            for ln in r1["stderr"]:
++                m = re.search(r"KVMEM_MTP .*frontier=(\d+)", ln)
++                if m:
++                    assert_eq(int(m.group(1)), prompt_len + k - 1, f"K={k} pass1 KVMEM_MTP frontier")
++
++            # Unclean-boundary intermediate pass for K=4: prompt + seg with hold=1:no_id
++            seg = r1["tokens"]
++            if k == 4:
++                mid_prompt = prompt + seg
++                r_mid = eng.gen(mid_prompt, 32, f"temperature=0 hold=1:{no_id} {pk}".strip())
++                assert r_mid["err"] is None, f"K={k} mid pass err: {r_mid['err']}"
++                assert_eq(len(r_mid["tokens"]), 1, f"K={k} mid pass emitted count")
++                assert_eq(r_mid["done"]["finish"], "hold", f"K={k} mid pass finish")
++                assert_eq(r_mid["done"]["reused"], prompt_len + k - 1, f"K={k} mid pass reused")
++                assert_eq(r_mid["done"]["read"], 1, f"K={k} mid pass read")
++                if kvmem:
++                    assert_eq(r_mid["done"].get("cache_source"), "own", f"K={k} mid pass cache_source")
++                    if use_query:
++                        assert any("KVMEM_QUERY follow_up=1" in ln for ln in r_mid["stderr"]), (
++                            f"K={k} mid pass missing follow_up=1:\n" + "\n".join(r_mid["stderr"])
++                        )
++                        assert not any("replay_token_limit" in ln for ln in r_mid["stderr"]), (
++                            f"K={k} mid pass hit replay_token_limit"
++                        )
++                seg = seg + r_mid["tokens"]
++
++            # Wrap-up continuation: prompt + seg + extra_wrap (no hold)
++            wrap_prompt = prompt + seg + extra_wrap
++            expected_reused = prompt_len + len(seg) - 1
++            r2 = eng.gen(wrap_prompt, 4, f"temperature=0 {pk}".strip())
++            assert r2["err"] is None, f"K={k} wrap pass err: {r2['err']}"
++            assert_eq(r2["done"]["reused"], expected_reused, f"K={k} wrap reused")
++            assert_eq(r2["done"]["read"], 1 + len(extra_wrap), f"K={k} wrap read")
++            if kvmem:
++                assert_eq(r2["done"].get("cache_source"), "own", f"K={k} wrap cache_source")
++                if use_query:
++                    assert any("KVMEM_QUERY follow_up=1" in ln for ln in r2["stderr"]), (
++                        f"K={k} wrap missing KVMEM_QUERY follow_up=1:\n" + "\n".join(r2["stderr"])
++                    )
++                    assert not any("replay_token_limit" in ln for ln in r2["stderr"]), (
++                        f"K={k} wrap hit replay_token_limit"
++                    )
++            print(
++                f"  K={k:2d}: pass1={r1['done']['generated']}({r1['done']['finish']}), "
++                f"wrap reused={r2['done']['reused']}/{len(wrap_prompt)} read={r2['done']['read']}"
++                + (f" source={r2['done'].get('cache_source')}" if kvmem else "")
++                + f" drafts={r1['done']['drafts_accepted']}/{r1['done']['drafts_offered']}",
++                flush=True,
++            )
++
++        # 4. Natural closure: hold_end appears BEFORE K (pos 1) and AT EXACT K (pos 3 for K=4, pos 0 for K=1).
++        nat_prompt, nat_q = build_prompt(prompt_len, seed_offset=50, tok=tok)
++        nat_qk = qkeys_for(nat_q)
++        nat_probe = eng.gen(nat_prompt, 12, f"temperature=0 {nat_qk}".strip())
++        assert nat_probe["err"] is None and len(nat_probe["tokens"]) == 12
++        nat_greedy = nat_probe["tokens"]
++        for pos, k, max_new in ((1, 4, 10), (3, 4, 10), (0, 1, 6)):
++            r_nat = eng.gen(nat_prompt, max_new, f"temperature=0 hold={k}:{nat_greedy[pos]} {nat_qk}".strip())
++            assert r_nat["err"] is None, f"natural closure pos={pos} K={k} err: {r_nat['err']}"
++            assert_eq(r_nat["done"]["finish"], "length", f"natural closure pos={pos} K={k} finish (emitted={r_nat['tokens']} want_id={nat_greedy[pos]})")
++            assert_eq(r_nat["done"]["generated"], max_new, f"natural closure pos={pos} K={k} generated")
++        print("  natural hold_end closure (<K and ==K): PASS", flush=True)
++
++        # 5. Priority: hold_budget >= max_new -> finish="length" wins over "hold".
++        for hold_b, max_new in ((4, 4), (10, 4), (1, 1)):
++            r_len = eng.gen(base_prompt, max_new, f"temperature=0 hold={hold_b}:{no_id} {qkeys}".strip())
++            assert r_len["err"] is None
++            assert_eq(r_len["done"]["finish"], "length", f"hold={hold_b} max_new={max_new} finish")
++            assert_eq(r_len["done"]["generated"], max_new, f"hold={hold_b} max_new={max_new} generated")
++        print("  hold_budget >= max_new -> length priority: PASS", flush=True)
++
++        # 6. Priority: STOP before hold -> finish="cancel".
++        r_can = eng.gen(base_prompt, 64, f"temperature=0 hold=48:{no_id} {qkeys}".strip(), stop_after=2)
++        assert r_can["err"] is None
++        assert_eq(r_can["done"]["finish"], "cancel", "STOP before hold finish")
++        assert r_can["done"]["generated"] < 48, f"STOP did not cancel before hold: {r_can['done']}"
++        print(f"  STOP before hold -> cancel (at {r_can['done']['generated']} tokens): PASS", flush=True)
++    finally:
++        eng.close()
++
++
++def verify_eos_priority(exe: str, model: str, extra_args: list[str], tok=None) -> None:
++    print("\n=== E2E mode: EOS before hold priority ===", flush=True)
++    # Probe greedy token #2 (0-based index 2) and restart with --eos-ids set to that token.
++    prompt, _ = build_prompt(160, seed_offset=55, tok=tok)
++    eng0 = PolyClient(exe, ["--model", model, *extra_args])
++    try:
++        r0 = eng0.gen(prompt, 8, "temperature=0")
++        eos_tok = r0["tokens"][2]
++        no_id = max(r0["tokens"]) + 999
++    finally:
++        eng0.close()
++
++    eng1 = PolyClient(exe, ["--model", model, "--eos-ids", str(eos_tok), *extra_args])
++    try:
++        # EOS at token 3 while hold=6 -> finish="stop" at 3 tokens
++        r1 = eng1.gen(prompt, 16, f"temperature=0 hold=6:{no_id}")
++        assert_eq(r1["done"]["finish"], "stop", f"EOS before hold finish (emitted={r1['tokens']} eos={eos_tok})")
++        assert_eq(r1["done"]["generated"], 3, "EOS before hold count")
++        # EOS at exact hold=3 -> finish="stop" wins over "hold"
++        r2 = eng1.gen(prompt, 16, f"temperature=0 hold=3:{no_id}")
++        assert_eq(r2["done"]["finish"], "stop", f"EOS at exact hold finish (emitted={r2['tokens']} eos={eos_tok})")
++        assert_eq(r2["done"]["generated"], 3, "EOS at exact hold count")
++        print(f"  EOS ({eos_tok}) before/at hold -> stop: PASS", flush=True)
++    finally:
++        eng1.close()
++
++
++def verify_batch_hold(exe: str, model: str, extra_args: list[str], tok=None) -> None:
++    print("\n=== E2E mode: --batch 2 holdb ===", flush=True)
++    eng = PolyClient(exe, ["--model", model, "--batch", "2", *extra_args])
++    try:
++        assert "holdb" in eng.ready_tokens[2:], f"READY missing holdb: {eng.ready_tokens}"
++        prompt, _ = build_prompt(160, seed_offset=77, tok=tok)
++        probe = eng.gen(prompt, 10, "temperature=0")
++        greedy = probe["tokens"]
++        no_id = max(greedy) + 999
++
++        # BGEN with hold=1:no_id and admit_max=16 -> stops on admission token with DONE hold + BADM 0 0
++        r1 = eng.bgen(0, prompt, 16, f"temperature=0 hold=1:{no_id}")
++        assert r1["err"] is None, r1
++        assert_eq(len(r1["tokens"]), 1, "BGEN hold=1 emitted")
++        assert_eq(r1["done"]["finish"], "hold", "BGEN hold=1 DONE finish")
++        assert_eq(r1["badm"], (0, 0), "BGEN hold=1 BADM")
++
++        # BGEN with hold=4:no_id and admit_max=16 -> BADM 0 1, then BDONE 0 4 hold, followed by zero-rollback wrap-up
++        r4 = eng.bgen(0, prompt, 16, f"temperature=0 hold=4:{no_id}")
++        assert r4["err"] is None, r4
++        assert_eq(r4["badm"], (0, 1), "BGEN hold=4 BADM")
++        assert_eq(len(r4["tokens"]), 4, "BGEN hold=4 emitted")
++        assert_eq(r4["bdone"]["finish"], "hold", "BGEN hold=4 BDONE finish")
++        assert_eq(r4["bdone"]["produced"], 4, "BGEN hold=4 BDONE produced")
++        extra_wrap = [201, 202, 203, 204]
++        r4_wrap = eng.gen(prompt + r4["tokens"] + extra_wrap, 4, "temperature=0")
++        assert r4_wrap["err"] is None, r4_wrap
++        assert_eq(r4_wrap["done"]["reused"], len(prompt) + 4 - 1, "BGEN hold=4 wrap reused")
++        assert_eq(r4_wrap["done"]["read"], 1 + len(extra_wrap), "BGEN hold=4 wrap read")
++
++        # BGEN natural closure at token #1 (admission token == hold_end) and token #4 (exact K)
++        for pos, k in ((0, 1), (3, 4)):
++            rn = eng.bgen(0, prompt, 8, f"temperature=0 hold={k}:{greedy[pos]}")
++            assert rn["err"] is None, rn
++            assert_eq(rn["badm"], (0, 1), f"BGEN natural pos={pos} BADM")
++            assert_eq(rn["bdone"]["finish"], "length", f"BGEN natural pos={pos} BDONE finish")
++            assert_eq(rn["bdone"]["produced"], 8, f"BGEN natural pos={pos} BDONE produced")
++        print("  --batch 2 BGEN/BT/BDONE hold & natural closure: PASS", flush=True)
++    finally:
++        eng.close()
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--exe", required=True, help="Path to strata-poly executable")
++    ap.add_argument("--model", required=True, help="Path to GGUF model file")
++    ap.add_argument("--draft-model", default="", help="Optional external MTP/DSpark draft GGUF")
++    ap.add_argument("--max-context", type=int, default=2048)
++    ap.add_argument("--kvmem-budget", type=int, default=256)
++    ap.add_argument("--kvmem-reserve", type=int, default=64)
++    ap.add_argument("--prompt-len", type=int, default=384, help="Long prompt > kvmem-budget to trigger KVMEM_QUERY")
++    ap.add_argument("--skip-batch", action="store_true")
++    args = ap.parse_args()
++
++    tok = load_tokenizer(args.model)
++    common = ["--max-context", str(args.max_context), "--vram-reserve-mib", "256"]
++    draft_args = ["--draft-model", args.draft_model] if args.draft_model else []
++    qspan = (args.prompt_len - 48, args.prompt_len - 8)
++    kvmem_common = [
++        "--kvmem-budget", str(args.kvmem_budget),
++        "--kvmem-gen-reserve", str(args.kvmem_reserve),
++        "--kvmem-host-mib", "1024",
++        "--kvmem-history-reuse",
++        "--kvmem-sessions", "2",
++    ]
++
++    # 1. KVMem + MTP (--kvmem-mtp --window 4) + long prompt > budget (triggers KVMEM_QUERY)
++    verify_mode(
++        args.exe,
++        args.model,
++        mode_name="KVMem + MTP (--kvmem-mtp --window 4)",
++        extra_args=[*common, *kvmem_common, *draft_args, "--kvmem-mtp", "--window", "4", "--lookup", "0"],
++        kvmem=True,
++        prompt_len=args.prompt_len,
++        query_span=qspan,
++        tok=tok,
++    )
++
++    # 2. KVMem + serial (--window 1 --no-draft --lookup 0)
++    verify_mode(
++        args.exe,
++        args.model,
++        mode_name="KVMem + serial (--window 1 --no-draft --lookup 0)",
++        extra_args=[*common, *kvmem_common, "--window", "1", "--no-draft", "--lookup", "0"],
++        kvmem=True,
++        prompt_len=args.prompt_len,
++        query_span=qspan,
++        tok=tok,
++    )
++
++    # 3. Non-KVMem + MTP (--window 4)
++    verify_mode(
++        args.exe,
++        args.model,
++        mode_name="Non-KVMem + MTP (--window 4)",
++        extra_args=[*common, *draft_args, "--window", "4"],
++        kvmem=False,
++        prompt_len=96,
++        query_span=None,
++        tok=tok,
++    )
++
++    # 4. EOS before/at hold priority
++    verify_eos_priority(
++        args.exe,
++        args.model,
++        extra_args=[*common, *kvmem_common, *draft_args, "--kvmem-mtp", "--window", "4", "--lookup", "0"],
++        tok=tok,
++    )
++
++    # 5. --batch 2 holdb
++    if not args.skip_batch:
++        verify_batch_hold(
++            args.exe,
++            args.model,
++            extra_args=[*common, *draft_args, "--window", "4"],
++            tok=tok,
++        )
++
++    print("\nALL E2E HOLD TESTS PASSED!", flush=True)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
+index 8ef8c9e..d4e4078 100644
+--- a/terminal/serve/test_kvmem.py
++++ b/terminal/serve/test_kvmem.py
+@@ -264,6 +264,157 @@ class KvmemQwen4Frontend(unittest.TestCase):
+             httpd.server_close()
+             frontend.use_family(None)
+ 
++    def test_qwen4_kvmem_ready_hold_and_zero_rollback_wrapup(self):
++        import json
++        import urllib.request
++        from unittest import mock
++        import serve.server as server
++        from serve.server import HOLD_KEY, REASONING_WRAP_UP, StrataEngine, closed_with, serve
++
++        # Verify StrataEngine parses READY capabilities for solo hold and batch holdb.
++        real_popen = server.subprocess.Popen
++        for ready_line, want_hold, want_holdb in (
++            ("READY 8192 stop\n", False, False),
++            ("READY 8192 stop hold\n", True, False),
++            ("READY 8192 stop hold holdb\n", True, True),
++        ):
++            stub = (
++                "import sys\n"
++                f"sys.stdout.write({ready_line!r})\n"
++                "sys.stdout.flush()\n"
++                "for ln in sys.stdin:\n"
++                "    if ln.strip() == 'QUIT':\n"
++                "        break\n"
++            )
++            with mock.patch.object(
++                server.subprocess,
++                "Popen",
++                lambda cmd, _s=stub, **kw: real_popen([sys.executable, "-u", "-c", _s, *cmd[1:]], **kw),
++            ):
++                eng = StrataEngine("strata-poly", [], cwd=str(ROOT), log=None)
++            try:
++                self.assertEqual(eng.max_context, 8192)
++                self.assertTrue(eng.can_stop)
++                self.assertEqual(eng.can_hold, want_hold)
++                self.assertEqual(eng.can_hold_batch, want_holdb)
++            finally:
++                eng.close()
++
++        # Verify Service enables hold=N:ID when READY advertised hold, preserves kvmem_query
++        # across clean wrap-up and unclean UTF-8 boundary continuation, and hits zero-rollback reuse.
++        frontend, tok, svc = self._qwen4_service()
++        think_end = tok.encode("</think>", parse_special=True)[0]
++        im_end = tok.encode("<|im_end|>", parse_special=True)[0]
++        wrap_tokens = tok.encode(
++            closed_with(REASONING_WRAP_UP, "</think>", compact=svc.compact_think), parse_special=True
++        )
++        thought_text = "Step by step: " + "é" * 6 + " reasoning continues here."
++        answer_text = "Done."
++
++        class HoldKvmemEngine(MockEngine):
++            def __init__(self):
++                super().__init__(tok, "", max_context=8192)
++                self.info = {"kvmem": 1, "mtp": 1}
++                self.can_hold = True
++                self.live: list[int] = []
++                self.passes: list[dict] = []
++                self.turn_prompt: list[int] | None = None
++
++            def _reply_after(self, ids: list[int]) -> list[int]:
++                full = tok.encode(thought_text + "</think>\n\n" + answer_text, parse_special=True) + [im_end]
++                if self.turn_prompt is not None and ids[:len(self.turn_prompt)] == self.turn_prompt:
++                    so_far = ids[len(self.turn_prompt):]
++                    if len(so_far) >= len(wrap_tokens) and so_far[-len(wrap_tokens):] == wrap_tokens:
++                        return tok.encode(answer_text, parse_special=False) + [im_end]
++                    if full[:len(so_far)] == so_far:
++                        return full[len(so_far):]
++                self.turn_prompt = list(ids)
++                return full
++
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                id_list = list(ids)
++                reused = len(self.live) if (self.live and len(self.live) < len(id_list)
++                                            and id_list[:len(self.live)] == self.live) else 0
++                hold = (sampling or {}).get(HOLD_KEY)
++                hold_n = hold[0] if hold else -1
++                hold_id = hold[1] if hold else -1
++                hold_active = hold_n > 0 and hold_id >= 0
++                out = self._reply_after(id_list)
++                sent: list[int] = []
++                finish = "length"
++                try:
++                    for t in out[:max_new]:
++                        if cancel.is_set():
++                            finish = "cancel"
++                            break
++                        sent.append(t)
++                        if hold_active and t == hold_id:
++                            hold_active = False
++                        if t == im_end:
++                            finish = "stop"
++                        elif len(sent) >= max_new:
++                            finish = "length"
++                        elif hold_active and len(sent) >= hold_n:
++                            finish = "hold"
++                        yield t
++                        if t == im_end or len(sent) >= max_new or (hold_active and len(sent) >= hold_n):
++                            break
++                finally:
++                    self.live = id_list + sent[:-1] if sent else id_list[:-1]
++                    self.last = {"finish": finish, "reused": reused, "prompt_read": len(id_list) - reused, "generated": len(sent)}
++                    self.passes.append({
++                        "is_prompt": isinstance(ids, Prompt),
++                        "query": getattr(ids, "kvmem_query", None),
++                        "prompt_len": len(id_list),
++                        "reused": reused,
++                        "read": len(id_list) - reused,
++                        "hold": hold,
++                        "sent": len(sent),
++                        "finish": finish,
++                    })
++
++        svc.engine = HoldKvmemEngine()
++        svc.engine.eos_ids = frozenset(svc.stop_ids)
++        httpd = serve(svc, port=0)
++        try:
++            # Cut right in the middle of the 2-byte UTF-8 'é' character so Pass 1 hits hold,
++            # Pass 2 continues with hold=1 to finish the character, and Pass 3 wraps up & answers.
++            budget = len("Step by step: ".encode()) + 3
++            body = {
++                "model": svc.model,
++                "messages": [{"role": "user", "content": "explain carefully"}],
++                "max_tokens": 200,
++                "reasoning_budget_tokens": budget,
++            }
++            req = urllib.request.Request(
++                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
++                data=json.dumps(body).encode(),
++                headers={"Content-Type": "application/json"},
++            )
++            with urllib.request.urlopen(req, timeout=15) as r:
++                choice = json.loads(r.read().decode())["choices"][0]
++            passes = svc.engine.passes
++            self.assertEqual(len(passes), 3, passes)
++            self.assertEqual(passes[0]["hold"], (budget, think_end))
++            self.assertEqual((passes[0]["sent"], passes[0]["finish"]), (budget, "hold"))
++            self.assertEqual(passes[1]["hold"], (1, think_end))
++            self.assertEqual(passes[1]["reused"], passes[0]["prompt_len"] + budget - 1)
++            self.assertEqual(passes[1]["read"], 1)
++            self.assertEqual((passes[1]["sent"], passes[1]["finish"]), (1, "hold"))
++            self.assertIsNone(passes[2]["hold"])
++            self.assertEqual(passes[2]["reused"], passes[1]["prompt_len"] + 1 - 1)
++            self.assertEqual(passes[2]["read"], 1 + len(wrap_tokens))
++            # Every continuation pass preserves the exact KVMem query span.
++            self.assertTrue(all(p["is_prompt"] for p in passes))
++            self.assertEqual(passes[1]["query"], passes[0]["query"])
++            self.assertEqual(passes[2]["query"], passes[0]["query"])
++            self.assertEqual(choice["message"]["content"], answer_text)
++            self.assertEqual(choice["finish_reason"], "stop")
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++            frontend.use_family(None)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
