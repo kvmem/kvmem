@@ -140,6 +140,7 @@ target_sources(layerwise_selection_test PRIVATE tests/layerwise_keep_bands_oracl
 kvmem_add_test(layerwise_memory_test)
 kvmem_add_test(query_projection_tape_test)
 kvmem_add_test(query_policy_test)
+kvmem_add_test(tool_refresh_policy_test)
 kvmem_add_test(kvmem_runtime_test)
 kvmem_add_test(raw_kv_store_test)
 kvmem_add_test(packed_kv_snapshot_test)
