@@ -53,5 +53,113 @@ int main() {
     check(*native_slots.select(200, [](const auto & r) { return *r.state == 5; }, prefer_endpoint)->state == 5);
     catalog.remember({10, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(4), 64});
     check(catalog.empty());
+
+    // Regression: under CheckpointLimits{3}, an inherited/old QueryReplay plus a
+    // new ReuseAnchor and new QueryReplay must never permanently starve Endpoint
+    // checkpoints across subsequent continuation turns.
+    {
+        CheckpointCatalog<Record> poly({3});
+        poly.remember({70000, CheckpointPurpose::QueryReplay, std::make_shared<int>(10)});
+        poly.remember({71000, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(11)});
+        poly.remember({72552, CheckpointPurpose::QueryReplay, std::make_shared<int>(12)});
+        check(poly.size() == 3);
+        check(!has_purpose(poly.front().purposes, CheckpointPurpose::QueryReplay));
+        check(has_purpose(poly.back().purposes, CheckpointPurpose::QueryReplay));
+        for (uint64_t row : {76122ULL, 84198ULL, 91627ULL, 99636ULL, 102352ULL}) {
+            check(poly.would_retain(row, CheckpointPurpose::Endpoint));
+            poly.remember({row, CheckpointPurpose::Endpoint, std::make_shared<int>(int(row))});
+            check(poly.size() == 3);
+            check(poly.back().row == row);
+            const auto hit = poly.select(row, [](const auto&) { return true; });
+            check(hit && hit->row == row);
+            const auto anchor = poly.select(71000, [](const auto&) { return true; });
+            check(anchor && anchor->row == 71000);
+        }
+        // Demoting a completed QueryReplay lets newer Endpoints advance into the
+        // middle slot as well, while keeping ReuseAnchor intact.
+        poly.clear_purpose(CheckpointPurpose::QueryReplay);
+        poly.remember({105000, CheckpointPurpose::Endpoint, std::make_shared<int>(105000)});
+        check(poly.size() == 3);
+        check(poly.select(71000, [](const auto&) { return true; })->row == 71000);
+        check(poly.select(103000, [](const auto&) { return true; })->row == 102352);
+        check(poly.select(108000, [](const auto&) { return true; })->row == 105000);
+    }
+
+    // Regression: multiple high-priority marks (ReuseAnchor + MediaBoundary +
+    // QueryReplay or multiple MediaBoundary marks) must not starve the newest
+    // Endpoint in a multi-slot catalog, and same-frontier merges must preserve
+    // non-QueryReplay bits when QueryReplay is cleared.
+    {
+        CheckpointCatalog<Record> media({3});
+        auto shared_boundary = std::make_shared<int>(200);
+        media.remember({100, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(100)});
+        media.remember({200, CheckpointPurpose::MediaBoundary, shared_boundary});
+        media.remember({200, CheckpointPurpose::QueryReplay, shared_boundary});
+        check(media.size() == 2);
+        check(has_purpose(media.back().purposes, CheckpointPurpose::MediaBoundary));
+        check(has_purpose(media.back().purposes, CheckpointPurpose::QueryReplay));
+        // A later QueryReplay clears only the old QueryReplay bit, never MediaBoundary.
+        media.remember({300, CheckpointPurpose::QueryReplay, std::make_shared<int>(300)});
+        check(media.size() == 3);
+        const auto mb = media.select(200, [](const auto&) { return true; });
+        check(mb && mb->row == 200 && has_purpose(mb->purposes, CheckpointPurpose::MediaBoundary));
+        check(!has_purpose(mb->purposes, CheckpointPurpose::QueryReplay));
+        // Latest Endpoint still survives alongside ReuseAnchor and the newer tier-2 mark.
+        check(media.would_retain(400, CheckpointPurpose::Endpoint));
+        media.remember({400, CheckpointPurpose::Endpoint, std::make_shared<int>(400)});
+        check(media.size() == 3 && media.back().row == 400);
+        check(media.select(100, [](const auto&) { return true; })->row == 100);
+        check(media.select(400, [](const auto&) { return true; })->row == 400);
+        // Multiple MediaBoundary marks also never starve the latest Endpoint.
+        CheckpointCatalog<Record> two_images({3});
+        two_images.remember({100, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(100)});
+        two_images.remember({200, CheckpointPurpose::MediaBoundary, std::make_shared<int>(200)});
+        two_images.remember({300, CheckpointPurpose::MediaBoundary, std::make_shared<int>(300)});
+        check(two_images.would_retain(400, CheckpointPurpose::Endpoint));
+        two_images.remember({400, CheckpointPurpose::Endpoint, std::make_shared<int>(400)});
+        check(two_images.size() == 3 && two_images.back().row == 400);
+        check(two_images.select(100, [](const auto&) { return true; })->row == 100);
+        check(two_images.select(300, [](const auto&) { return true; })->row == 300);
+        // Clearing a finished QueryReplay lets MediaBoundary + ReuseAnchor + Endpoint all coexist.
+        CheckpointCatalog<Record> post_replay({3});
+        auto anchor_lease = std::make_shared<int>(150);
+        post_replay.remember({150, CheckpointPurpose::ReuseAnchor, anchor_lease});
+        post_replay.remember({150, CheckpointPurpose::QueryReplay, anchor_lease});
+        post_replay.remember({250, CheckpointPurpose::MediaBoundary, std::make_shared<int>(250)});
+        post_replay.remember({350, CheckpointPurpose::QueryReplay, std::make_shared<int>(350)});
+        post_replay.clear_purpose(CheckpointPurpose::QueryReplay);
+        post_replay.remember({450, CheckpointPurpose::Endpoint, std::make_shared<int>(450)});
+        check(post_replay.size() == 3);
+        const auto kept_anchor = post_replay.select(150, [](const auto&) { return true; });
+        check(kept_anchor && kept_anchor->row == 150 &&
+              has_purpose(kept_anchor->purposes, CheckpointPurpose::ReuseAnchor) &&
+              !has_purpose(kept_anchor->purposes, CheckpointPurpose::QueryReplay));
+        check(post_replay.select(250, [](const auto&) { return true; })->row == 250);
+        check(post_replay.select(450, [](const auto&) { return true; })->row == 450);
+        check(*anchor_lease == 150);
+    }
+
+    // Single-slot retention (limits.count == 1) preserves strict purpose priority
+    // so reclaim checks never let an optional Endpoint displace ReuseAnchor or MediaBoundary.
+    {
+        int a = 1, b = 2;
+        const auto keep_anchor = retain_checkpoints(
+            {{100, CheckpointPurpose::ReuseAnchor, &a, 8}, {200, CheckpointPurpose::Endpoint, &b, 8}},
+            CheckpointLimits{1});
+        check(keep_anchor.size() == 1 && keep_anchor.front() == 0);
+        const auto keep_media = retain_checkpoints(
+            {{100, CheckpointPurpose::MediaBoundary, &a, 8}, {200, CheckpointPurpose::Endpoint, &b, 8}},
+            CheckpointLimits{1});
+        check(keep_media.size() == 1 && keep_media.front() == 0);
+        const auto displace_demoted = retain_checkpoints(
+            {{100, CheckpointPurpose::None, &a, 8}, {200, CheckpointPurpose::Endpoint, &b, 8}},
+            CheckpointLimits{1});
+        check(displace_demoted.size() == 1 && displace_demoted.front() == 1);
+        CheckpointCatalog<Record> single({1});
+        single.remember({100, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(1)});
+        check(!single.would_retain(200, CheckpointPurpose::Endpoint));
+        check(single.would_retain(200, CheckpointPurpose::ReuseAnchor));
+    }
+
     std::cout << "prefix checkpoint: reconstruction, retention, leases and boundaries passed\n";
 }

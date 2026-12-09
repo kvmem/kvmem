@@ -1,0 +1,302 @@
+diff --git a/engine/src/poly/kvmem_history.hpp b/engine/src/poly/kvmem_history.hpp
+index d3b8601d5eaadbeaf2ca99da4d6af4744987c79c..67a27e14d66bbe21ea750b0d6b40925475f3aa1b 100644
+--- a/engine/src/poly/kvmem_history.hpp
++++ b/engine/src/poly/kvmem_history.hpp
+@@ -128,7 +128,7 @@ public:
+             if (eligible(mark))
+                 available += releasable(mark);
+         if (available < bytes) return false;
+-        kvmem::CheckpointCatalog<Mark> keep{kvmem::CheckpointLimits{3}};
++        kvmem::CheckpointCatalog<Mark> keep{kvmem::CheckpointLimits{kMarkLimit}};
+         for (auto& mark : marks_) {
+             if (bytes && eligible(mark) && releasable(mark)) {
+                 bytes -= std::min<uint64_t>(bytes, releasable(mark));
+@@ -159,7 +159,11 @@ public:
+             cp->mean_tail = old.mean_tail; cp->retrieval = old.retrieval; cp->resident = old.resident;
+             cp->transfers = old.transfers; cp->graph = old.graph; cp->feedback = old.feedback; cp->output_samples = old.output_samples;
+             cp->identity.stamp.session = stamp.session;
+-            result.marks_.remember({mark.purposes, std::move(cp)});
++            // A forked history has no in-flight QueryReplay; strip any stale
++            // QueryReplay pin while keeping the mark and all other purposes.
++            const auto purposes = kvmem::CheckpointPurpose(
++                uint32_t(mark.purposes) & ~uint32_t(kvmem::CheckpointPurpose::QueryReplay));
++            result.marks_.remember({purposes, std::move(cp)});
+         }
+         return result;
+     }
+@@ -249,6 +253,11 @@ public:
+         });
+         return best ? Resume{int64_t(best->data->identity.stamp.frontier), best->data} : Resume{};
+     }
++    void clear_purpose(kvmem::CheckpointPurpose purpose) noexcept { marks_.clear_purpose(purpose); }
++    bool would_retain(uint64_t frontier, kvmem::CheckpointPurpose purpose = kvmem::CheckpointPurpose::Endpoint,
++                      uint64_t bytes = 0) const {
++        return frontier != 0 && marks_.would_retain(frontier, purpose, bytes);
++    }
+     void remember(std::shared_ptr<const KvmemCheckpoint> cp,
+                   kvmem::CheckpointPurpose purpose = kvmem::CheckpointPurpose::Endpoint) {
+         const auto& saved = cp->identity.stamp;
+@@ -258,11 +267,12 @@ public:
+         marks_.remember({purpose, std::move(cp)});
+     }
+ private:
++    static constexpr size_t kMarkLimit = 5;
+     kvmem::SessionIdentity session_{};
+     std::vector<int32_t> tokens_;
+     std::shared_ptr<const KvmemCanonicalInput> canonical_;
+     std::shared_ptr<const KvmemMediaInput> media_;
+     bool canonical_accepted_=false; // Historical accepted input, independent of a later checkpoint rewind.
+-    kvmem::CheckpointCatalog<Mark> marks_{kvmem::CheckpointLimits{3}};
++    kvmem::CheckpointCatalog<Mark> marks_{kvmem::CheckpointLimits{kMarkLimit}};
+ };
+ } // namespace strata::poly
+diff --git a/engine/src/poly/kvmem_sessions.cpp b/engine/src/poly/kvmem_sessions.cpp
+index 476f6f423c0df209d60e97fcd55461ea7e853068..5e4df536f8b7b7f1b6895552538cea90ffe2940d 100644
+--- a/engine/src/poly/kvmem_sessions.cpp
++++ b/engine/src/poly/kvmem_sessions.cpp
+@@ -36,6 +36,8 @@ std::shared_ptr<KvmemCheckpoint> KvmemSessions::checkpoint(KvmemMemory& memory,
+                                                           uint64_t total_tokens, bool required, kvmem::CheckpointPurpose purpose) {
+     // Intermediate input/replay points remain available if later accepted
+     // output crosses the threshold. Gate the whole completed history instead.
++    if (!required && memory.stamp().valid && !history.would_retain(memory.stamp().frontier, purpose))
++        return {};
+     if (!memory.checkpoint_charge()) return std::make_shared<KvmemCheckpoint>(memory.checkpoint());
+     const auto exhausted = [] { return kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded,
+         "KVMem required checkpoint exceeds remaining Host state capacity"); };
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 979764c77e84a6838632e9c30b5f644957ba717c..6581e4a56fb8841388dabbb9820384191adb09ad 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -763,9 +763,11 @@ struct Session {
+             if (managed && !full_prefix && !query_replayed && i == query_end) {
+                 const auto memory_timing = Clock::now();
+                 const bool replay = engine.memory().freeze_and_rewind(*query_checkpoint,uint64_t(n));
+-                // Rewind is complete; the optional history catalog can now
+-                // replace this image with a later, more useful reuse anchor.
+-                if (gemma_window) query_checkpoint.reset();
++                // Rewind is complete; release the execution lease and demote the
++                // catalog's QueryReplay pin so later Endpoints/anchors can keep
++                // advancing and reclaim RAM if needed.
++                query_checkpoint.reset();
++                if (history_reuse) managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
+                 if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE rewind_ms=%.3f\n", ms_since(memory_timing));
+                 query_replayed = true;
+                 if (replay) {
+diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
+index 815985acdaf01819232827af1a8c700d786add10..f1157be41e71434fdfc8f5a1bbe7837369b0e64f 100644
+--- a/engine/tools/poly_kvmem_history_test.cpp
++++ b/engine/tools/poly_kvmem_history_test.cpp
+@@ -78,6 +78,7 @@ int main() {
+             history.append(ids.data() + end - 1, 1);
+             history.remember(mark(stamp, end));
+         }
++        check(history.marks() == 5, "checkpoint count was not bounded to 5 slots");
+         stamp.frontier = history.size();
+         auto changed = ids;
+         changed[256] = 42;
+@@ -99,6 +100,113 @@ int main() {
+             check(child.reclaim_state(16),"private fork state could not be reclaimed after parent eviction");
+             check(quota.charged_bytes()==0,"private fork state reservation leaked");
+         }
++        {
++            // Regression: fork from a parent holding a stale QueryReplay, then record
++            // ReuseAnchor + new QueryReplay + multiple consecutive Endpoint turns.
++            // Endpoints must advance latest() and choose() without rolling back to QueryReplay.
++            std::vector<int32_t> long_ids(600);
++            std::iota(long_ids.begin(), long_ids.end(), 1000);
++            kvmem::MemoryStamp parent_stamp{true, {800, 1}, 1, 1, 0, 1};
++            KvmemHistory parent;
++            parent.bind(parent_stamp);
++            parent.append(long_ids.data(), 200);
++            parent_stamp.frontier = 200;
++            parent.remember(mark(parent_stamp, 200), kvmem::CheckpointPurpose::QueryReplay);
++            parent.append(long_ids.data() + 200, 100);
++            parent_stamp.frontier = 300;
++            parent.remember(mark(parent_stamp, 300), kvmem::CheckpointPurpose::Endpoint);
++
++            kvmem::MemoryStamp child_stamp = parent_stamp;
++            child_stamp.session = {801, 1};
++            KvmemHistory child = parent.fork(child_stamp);
++            check(child.marks() == 2 && child.latest()->identity.stamp.frontier == 300,
++                  "fork dropped parent checkpoints");
++            // Simulate Turn 14: ReuseAnchor at 300, new QueryReplay at 350 with in-flight lease.
++            child.remember(mark(child_stamp, 300), kvmem::CheckpointPurpose::ReuseAnchor);
++            child.append(long_ids.data() + 300, 50);
++            child_stamp.frontier = 350;
++            auto query_lease = mark(child_stamp, 350);
++            child.remember(query_lease, kvmem::CheckpointPurpose::QueryReplay);
++            // Release in-flight lease and demote QueryReplay after replay finishes.
++            query_lease.reset();
++            child.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
++            // Simulate Turns 15-19: continuous Endpoint progression.
++            uint64_t cursor = 350;
++            for (uint64_t next_end : {380ULL, 410ULL, 440ULL, 470ULL, 500ULL}) {
++                child.append(long_ids.data() + cursor, size_t(next_end - cursor));
++                cursor = next_end;
++                child_stamp.frontier = cursor;
++                check(child.would_retain(cursor, kvmem::CheckpointPurpose::Endpoint),
++                      "Endpoint was predicted to be dropped under 5-slot history");
++                child.remember(mark(child_stamp, cursor), kvmem::CheckpointPurpose::Endpoint);
++                check(child.latest()->identity.stamp.frontier == cursor,
++                      "Endpoint was evicted by stale QueryReplay marks");
++            }
++            check(child.marks() == 5, "history mark bound was not preserved");
++            check(!child.would_retain(0, kvmem::CheckpointPurpose::Endpoint),
++                  "frontier-0 optional checkpoint should not be retained");
++            // Turn 20 diverges after 500 -> must restore to latest Endpoint (500), not 350.
++            auto diverged = long_ids;
++            diverged[505] = -77;
++            check(child.choose(diverged, 510, child_stamp, {}, true).at == 500,
++                  "fork rolled back to stale QueryReplay instead of latest Endpoint");
++            // Fork diverging between 470 and 500 restores to 470 (previous Endpoint).
++            auto diverged_mid = long_ids;
++            diverged_mid[480] = -88;
++            check(child.choose(diverged_mid, 510, child_stamp, {}, true).at == 470,
++                  "fork missed retained penultimate Endpoint");
++            // Fork diverging 3 turns back (between 410 and 440) still hits retained 410 Endpoint.
++            auto diverged_earlier = long_ids;
++            diverged_earlier[425] = -89;
++            check(child.choose(diverged_earlier, 510, child_stamp, {}, true).at == 410,
++                  "5-slot history did not retain 4 recent Endpoints alongside ReuseAnchor");
++            // Deep fork diverging after 300 still hits ReuseAnchor at 300.
++            auto diverged_deep = long_ids;
++            diverged_deep[320] = -99;
++            check(child.choose(diverged_deep, 510, child_stamp, {}, true).at == 300,
++                  "Endpoint churn evicted ReuseAnchor");
++
++            // RAM reclamation: demoted QueryReplay can be reclaimed for a newer Endpoint,
++            // while ReuseAnchor, MediaBoundary, and an in-flight leased QueryReplay cannot.
++            kvmem::HostKvStorage quota(64);
++            KvmemHistory pressure;
++            kvmem::MemoryStamp ps{true, {802, 1}, 1, 1, 0, 1};
++            pressure.bind(ps);
++            pressure.append(long_ids.data(), 100); ps.frontier = 100;
++            auto ra = mark(ps, 100);
++            ra->state_reservation = std::make_shared<kvmem::HostKvReservation>(quota.reserve(16));
++            ra->state.assign(16, 1);
++            pressure.remember(std::move(ra), kvmem::CheckpointPurpose::ReuseAnchor);
++            pressure.append(long_ids.data() + 100, 100); ps.frontier = 200;
++            auto mb = mark(ps, 200);
++            mb->state_reservation = std::make_shared<kvmem::HostKvReservation>(quota.reserve(16));
++            mb->state.assign(16, 2);
++            pressure.remember(std::move(mb), kvmem::CheckpointPurpose::MediaBoundary);
++            pressure.append(long_ids.data() + 200, 100); ps.frontier = 300;
++            auto qr = mark(ps, 300);
++            qr->state_reservation = std::make_shared<kvmem::HostKvReservation>(quota.reserve(16));
++            qr->state.assign(16, 3);
++            pressure.remember(qr, kvmem::CheckpointPurpose::QueryReplay);
++            // Advance past query_begin toward a later Endpoint frontier (350).
++            pressure.append(long_ids.data() + 300, 50);
++            // In-flight lease blocks reclamation.
++            check(!pressure.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "reclaim_state evicted in-flight QueryReplay or protected anchor/media");
++            qr.reset();
++            // Still pinned as QueryReplay until demoted.
++            check(!pressure.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "reclaim_state evicted active QueryReplay for optional Endpoint");
++            pressure.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
++            // Once demoted and unleased, Endpoint can reclaim the old QueryReplay slot
++            // while still leaving ReuseAnchor and MediaBoundary protected.
++            check(pressure.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "reclaim_state could not reclaim demoted QueryReplay");
++            check(!pressure.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "reclaim_state displaced ReuseAnchor or MediaBoundary for optional Endpoint");
++            check(quota.charged_bytes() == 32, "unexpected RAM charge after reclaiming demoted QueryReplay");
++            pressure.clear();
++            check(quota.charged_bytes() == 0, "pressure test leaked HostKvStorage quota");
++        }
+         history.clear();
+         check(history.size() == 0 && history.marks() == 0, "failed request retained history");
+         std::cout << "KVMem history planner PASS\n";
+diff --git a/engine/tools/poly_kvmem_sessions_test.cpp b/engine/tools/poly_kvmem_sessions_test.cpp
+index d5a9c20542f37f3de422fb1083a0d3da99372081..321b037cdf3e5841b29eba31488e15c28cff9f5e 100644
+--- a/engine/tools/poly_kvmem_sessions_test.cpp
++++ b/engine/tools/poly_kvmem_sessions_test.cpp
+@@ -260,6 +260,87 @@ int main() {
+             render_tail[20]=-8;check(tools.choose(render_tail,128,"parent",false).resume.at==0,"tool path discovered an arbitrary deep branch");
+             tools.configure(0);
+         }
++        {
++            // Regression: full multi-session fork -> QueryReplay -> consecutive
++            // Endpoint continuations -> park -> re-fork chain. Parking must keep the
++            // full latest Endpoint frontier instead of rolling back to an old QueryReplay.
++            kvmem::HostKvStorage account(1024);
++            KvmemSessions pool;
++            pool.configure(4);
++            std::vector<int32_t> conv(400);
++            std::iota(conv.begin(), conv.end(), 70000);
++
++            auto make_cp = [](kvmem::MemoryStamp s, uint64_t frontier, uint8_t tag) {
++                auto cp = std::make_shared<KvmemCheckpoint>();
++                cp->state.assign(16, tag);
++                cp->identity.stamp = s;
++                cp->identity.stamp.frontier = frontier;
++                return cp;
++            };
++
++            // Parent session has QueryReplay@96 and Endpoint@128, then gets parked.
++            auto parent = std::make_unique<KvmemSessions::Entry>();
++            kvmem::MemoryStamp parent_stamp{true, {701, 1}, 1, 1, 0, 1};
++            parent->history.bind(parent_stamp);
++            parent->history.append(conv.data(), 96);
++            parent_stamp.frontier = 96;
++            parent->history.remember(make_cp(parent_stamp, 96, 1), kvmem::CheckpointPurpose::QueryReplay);
++            parent->history.append(conv.data() + 96, 32);
++            parent_stamp.frontier = 128;
++            parent->history.remember(make_cp(parent_stamp, 128, 2), kvmem::CheckpointPurpose::Endpoint);
++            parent->memory.identity.stamp = parent_stamp;
++            parent->memory.archive.push_back(account.allocate(64));
++            parent->memory.archive.back().seal();
++            pool.save(std::move(parent));
++
++            // Child forks from parked parent (source=shared).
++            auto leased = pool.lease(0);
++            kvmem::MemoryStamp child_stamp = leased->memory.identity.stamp;
++            child_stamp.session = {702, 1};
++            KvmemHistory child = leased->history.fork(child_stamp);
++            leased.reset();
++            // Turn 14: ReuseAnchor@128 + new QueryReplay@160 (even without explicit
++            // clear_purpose, old QueryReplay must not lock out Endpoints).
++            child.remember(make_cp(child_stamp, 128, 3), kvmem::CheckpointPurpose::ReuseAnchor);
++            child.append(conv.data() + 128, 32);
++            child_stamp.frontier = 160;
++            child.remember(make_cp(child_stamp, 160, 4), kvmem::CheckpointPurpose::QueryReplay);
++            // Turns 15-19: continuous Endpoint progression up to 320.
++            uint64_t pos = 160;
++            for (uint64_t end : {192ULL, 224ULL, 256ULL, 288ULL, 320ULL}) {
++                child.append(conv.data() + pos, size_t(end - pos));
++                pos = end;
++                child_stamp.frontier = pos;
++                child.remember(make_cp(child_stamp, pos, uint8_t(pos / 32)), kvmem::CheckpointPurpose::Endpoint);
++            }
++            // Append post-endpoint generated tokens (simulating Turn 19 hitting max_tokens).
++            child.append(conv.data() + 320, 16);
++            child_stamp.frontier = 336;
++
++            // Park child using latest() (mirrors KvmemSessions::resume() park path).
++            const auto park_cp = child.latest();
++            check(park_cp && park_cp->identity.stamp.frontier == 320,
++                  "forked child latest() stalled at old QueryReplay before parking");
++            auto parked = std::make_unique<KvmemSessions::Entry>();
++            parked->memory.identity.stamp = child_stamp;
++            parked->memory.identity.stamp.frontier = park_cp->identity.stamp.frontier;
++            parked->memory.archive.push_back(account.allocate(64));
++            parked->memory.archive.back().seal();
++            child.truncate(int64_t(park_cp->identity.stamp.frontier));
++            parked->history = std::move(child);
++            pool.save(std::move(parked));
++
++            // Turn 20 diverges after 320 (LCP 330 > 320, query_begin 325):
++            // must restore from latest Endpoint (320), never old QueryReplay (160).
++            std::vector<int32_t> turn20(conv.begin(), conv.begin() + 350);
++            turn20[330] = -12345;
++            const auto resumed = pool.choose(turn20, 325, {}, true);
++            check(resumed.resume.at == 320 && resumed.resume.checkpoint &&
++                  resumed.resume.checkpoint->identity.stamp.frontier == 320,
++                  "re-fork after continuations rolled back to old QueryReplay instead of latest Endpoint");
++            pool.configure(0);
++            check(account.charged_bytes() == 0, "fork/continuation regression leaked storage");
++        }
+         std::cout << "KVMem retained-session planner and shared quota PASS\n";
+     } catch (const std::exception& e) {
+         std::cerr << e.what() << '\n';
