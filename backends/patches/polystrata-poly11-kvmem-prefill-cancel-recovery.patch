@@ -1,0 +1,516 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 9ca1786..e1e5dae 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1078,8 +1078,36 @@ void KvmemMemory::restore_prefix(const KvmemCheckpoint& cp) {
+         throw;
+     }
+ }
+-void KvmemMemory::rewind_state(const KvmemCheckpoint& cp) {
+-    archive_resident();
++void KvmemMemory::recover_checkpoint(const KvmemCheckpoint& cp) {
++    require(!transaction_ && !engine_.memory_window_ && !engine_.memory_drafting_ &&
++            cp.identity.stamp.valid &&
++            cp.identity.backend == descriptor_.identity && cp.identity.layout == descriptor_.layout &&
++            cp.identity.stamp.session == stamp_.session && cp.identity.stamp.frontier <= stamp_.frontier &&
++            cp.state_size() == engine_.state_bytes(), "KVMem cancel recovery checkpoint identity mismatch");
++    // An interrupted Engine::read() may have partially overwritten device KV rows
++    // and recurrent/SWA state before calling invalidate(). Never archive resident
++    // GPU rows here; rebuild catalog and device state solely from the checkpoint's
++    // immutable sealed KV snapshot and state image.
++    try {
++        rewind_state(cp, false);
++        accepted_attention_.clear();
++        stamp_.valid = true;
++        start_request(true);
++        check_fault("cancel_recover");
++        std::vector<uint64_t> chosen;
++        for (auto id : cp.resident) if (id < versions_.size()) chosen.push_back(id);
++        restoring_view_ = true;
++        exchange(chosen);
++        restoring_view_ = false;
++        trace("cancel_recover");
++    } catch (...) {
++        restoring_view_ = false;
++        invalidate();
++        throw;
++    }
++}
++void KvmemMemory::rewind_state(const KvmemCheckpoint& cp, bool archive_current) {
++    if (archive_current) archive_resident();
+     truncate_catalog(cp);
+     const auto& root = cp.state_root();
+     const auto restore = [&](const uint8_t* bytes) {
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 309e70a..e478eef 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -146,6 +146,7 @@ public:
+     KvmemCheckpoint checkpoint();
+     void start_request(bool preserve_output = false);
+     void restore_prefix(const KvmemCheckpoint&);
++    void recover_checkpoint(const KvmemCheckpoint&);
+     KvmemParked park(const KvmemCheckpoint&);
+     void enter(KvmemParked&&, const KvmemCheckpoint&);
+     KvmemParked fork(const KvmemParked&);
+@@ -197,7 +198,7 @@ private:
+     void compact_view(const std::vector<KvmemRowMove>& moves);
+     void copy_to_record(uint32_t id, kvmem::HostKvRecord&, const uint8_t* src, uint64_t rows, uint64_t first = 0);
+     void check_fault(const char* stage);
+-    void rewind_state(const KvmemCheckpoint&);
++    void rewind_state(const KvmemCheckpoint&, bool archive_current = true);
+     void truncate_catalog(const KvmemCheckpoint&);
+     uint64_t host_entitlement() const;
+ 
+diff --git a/engine/src/poly/kvmem_history.hpp b/engine/src/poly/kvmem_history.hpp
+index 67a27e1..3a612f7 100644
+--- a/engine/src/poly/kvmem_history.hpp
++++ b/engine/src/poly/kvmem_history.hpp
+@@ -113,6 +113,8 @@ public:
+             // still owns that immutable state root.
+             if (mark.data->shared_state && mark.data->shared_state.use_count()!=1) return false;
+             if (purpose == kvmem::CheckpointPurpose::None) return true;
++            if (mark.purposes == kvmem::CheckpointPurpose::PrefillProgress &&
++                purpose != kvmem::CheckpointPurpose::PrefillProgress) return true;
+             // Use the shared retention policy: an optional Endpoint must not
+             // displace the more useful assistant/image reuse anchor.
+             const auto keep = kvmem::retain_checkpoints({mark.checkpoint_info(),
+@@ -128,12 +130,29 @@ public:
+             if (eligible(mark))
+                 available += releasable(mark);
+         if (available < bytes) return false;
++        // Prefer reclaiming transient prefill-progress marks before touching
++        // historical turn Endpoints when Host state RAM is tight.
++        std::vector<bool> drop(marks_.size(), false);
++        const auto select_victims = [&](bool progress_only) {
++            size_t idx = 0;
++            for (const auto& mark : marks_) {
++                if (!bytes) break;
++                if (!drop[idx] &&
++                    (!progress_only || mark.purposes == kvmem::CheckpointPurpose::PrefillProgress) &&
++                    eligible(mark) && releasable(mark)) {
++                    bytes -= std::min<uint64_t>(bytes, releasable(mark));
++                    drop[idx] = true;
++                }
++                ++idx;
++            }
++        };
++        select_victims(true);
++        select_victims(false);
+         kvmem::CheckpointCatalog<Mark> keep{kvmem::CheckpointLimits{kMarkLimit}};
++        size_t idx = 0;
+         for (auto& mark : marks_) {
+-            if (bytes && eligible(mark) && releasable(mark)) {
+-                bytes -= std::min<uint64_t>(bytes, releasable(mark));
+-                mark.data.reset();
+-            } else keep.remember(std::move(mark));
++            if (drop[idx++]) mark.data.reset();
++            else keep.remember(std::move(mark));
+         }
+         marks_.swap(keep);
+         return true;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 6581e4a..bb9da8a 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -108,6 +108,21 @@ constexpr size_t kSessionPiece = 16u << 20;
+ constexpr uint64_t kSessionFreeMib = 4096;
+ constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the conversation's bytes: the magic,
+                                                                    // what the file is bound to, the hash
++#ifdef STRATA_KVMEM
++// Periodic rolling prefill checkpoint interval (tokens) to preserve progress
++// across client timeout cancellations during long cold prefills. Zero disables.
++constexpr int64_t kDefaultPrefillCheckpointInterval = 16384;
++
++int64_t prefill_checkpoint_interval() {
++    const char* raw = std::getenv("KVMEM_POLY_PREFILL_CHECKPOINT_INTERVAL");
++    if (!raw || !*raw) return kDefaultPrefillCheckpointInterval;
++    char* end = nullptr;
++    errno = 0;
++    const long long value = std::strtoll(raw, &end, 10);
++    if (errno || end == raw || *end || value < 0) return kDefaultPrefillCheckpointInterval;
++    return int64_t(std::min<long long>(value, INT32_MAX));
++}
++#endif
+ 
+ using strata::poly::parse_logit_bias;
+ using strata::poly::Sampler;
+@@ -734,6 +749,14 @@ struct Session {
+         const bool pictures_any = !pictures.at.empty();
+         std::vector<std::pair<int64_t, uint8_t*>> due;
+         std::vector<Engine::Mark> marks;
++#ifdef STRATA_KVMEM
++        const int64_t periodic_interval = history_reuse ? prefill_checkpoint_interval() : 0;
++        const auto latest_cp_frontier = [&]() -> int64_t {
++            const auto cp = managed_history.latest();
++            return cp ? int64_t(cp->identity.stamp.frontier) : 0;
++        };
++        int64_t next_periodic_cp = periodic_interval > 0 ? latest_cp_frontier() + periodic_interval : INT64_MAX;
++#endif
+         for (int64_t i = r.resume; i < n
+ #ifdef STRATA_KVMEM
+              || (managed && !full_prefix && !query_replayed && i == query_end)
+@@ -747,6 +770,7 @@ struct Session {
+             if (history_reuse && generation_anchor_valid && !generation_anchor_saved && i==turn_at) {
+                 if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::ReuseAnchor)) {
+                     managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::ReuseAnchor);
++                    if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+                     std::fprintf(stderr,"KVMEM_GEMMA_ANCHOR frontier=%lld purpose=assistant_turn\n",(long long)i);
+                 }
+                 generation_anchor_saved=true;
+@@ -756,8 +780,10 @@ struct Session {
+                 // Gemma's reconstructed assistant may differ from its generation
+                 // opener. Keep a proved prefix after the indivisible image,
+                 // before those template tokens, together with the local ring.
+-                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::MediaBoundary))
++                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::MediaBoundary)) {
+                     managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::MediaBoundary);
++                    if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
++                }
+                 media_checkpoint=i;
+             }
+             if (managed && !full_prefix && !query_replayed && i == query_end) {
+@@ -773,6 +799,7 @@ struct Session {
+                 if (replay) {
+                     i = query_begin;
+                     if (history_reuse) managed_history.truncate(i);
++                    if (periodic_interval > 0) next_periodic_cp = i + periodic_interval;
+                 }
+                 continue;
+             }
+@@ -781,13 +808,22 @@ struct Session {
+                 const auto memory_timing = Clock::now();
+                 query_checkpoint = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), true);
+                 if (history_reuse) managed_history.remember(query_checkpoint, kvmem::CheckpointPurpose::QueryReplay);
++                if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+                 if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE checkpoint_ms=%.3f\n", ms_since(memory_timing));
+             }
+             if (history_reuse && !query_replayed && reuse_anchor > 0 && i == reuse_anchor && !anchor_saved) {
+                 try {
+-                    auto cp = i == query_begin && query_checkpoint ? query_checkpoint
+-                        : managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::ReuseAnchor);
+-                    if (cp) managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::ReuseAnchor);
++                    const auto existing = managed_history.latest();
++                    std::shared_ptr<const strata::poly::KvmemCheckpoint> cp;
++                    if (i == query_begin && query_checkpoint) cp = query_checkpoint;
++                    else if (existing && existing->identity.stamp.valid &&
++                             existing->identity.stamp.session == engine.memory().stamp().session &&
++                             existing->identity.stamp.frontier == uint64_t(i)) cp = existing;
++                    else cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::ReuseAnchor);
++                    if (cp) {
++                        managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::ReuseAnchor);
++                        if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
++                    }
+                 } catch (const std::exception& error) {
+                     std::fprintf(stderr, "KVMEM_REUSE_ANCHOR capture skipped: %s\n", error.what());
+                 }
+@@ -796,6 +832,20 @@ struct Session {
+             if (history_reuse && i == n - 1 && i != query_begin)
+                 if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false))
+                     managed_history.remember(std::move(cp));
++            if (history_reuse && periodic_interval > 0 && i > 0 && i < n - 1 &&
++                i >= next_periodic_cp && i > latest_cp_frontier() &&
++                !engine.memory().capture_query() && !engine.memory().replaying() &&
++                std::none_of(pictures.at.begin(), pictures.at.end(),
++                             [i](const auto& image) { return i > image.at && i < image.at + image.n; })) {
++                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history,
++                        uint64_t(n) + uint64_t(max_new), false, kvmem::CheckpointPurpose::PrefillProgress)) {
++                    managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::PrefillProgress);
++                    if (memory_profile || std::getenv("KVMEM_POLY_SESSION_METRICS"))
++                        std::fprintf(stderr, "KVMEM_PREFILL_CHECKPOINT frontier=%lld total=%lld active_host_bytes=%llu\n",
++                            (long long) i, (long long) n, (unsigned long long) engine.memory().active_host_bytes());
++                }
++                next_periodic_cp = i + periodic_interval;
++            }
+ #endif
+             const bool last = i == n - 1;
+             const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
+@@ -889,7 +939,68 @@ struct Session {
+         r.prompt_ms = ms_since(t0);
+         if (std::strcmp(r.finish, "cancel") == 0) {
+ #ifdef STRATA_KVMEM
+-            if (history_reuse && r.gave_way < 0) managed_history.clear();
++            if (managed) {
++                query_checkpoint.reset();
++                if (history_reuse) managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
++                if (r.gave_way < 0) {
++                    prev_query_tokens = 0;
++                    if (!history_reuse) {
++                        engine.reset();
++                    } else {
++                        const auto stamp = engine.memory().stamp();
++                        const bool live_clean = stamp.valid && !engine.memory().replaying() &&
++                            stamp.frontier == managed_history.size();
++                        if (live_clean && managed_history.size() > 0) {
++                            // Cancelled cleanly between chunks: live GPU/Host state at
++                            // stamp.frontier is intact; clear transient Query state only.
++                            engine.memory().start_request(true);
++                            std::fprintf(stderr,
++                                "KVMEM_CANCEL_PRESERVE frontier=%llu active_host_bytes=%llu\n",
++                                (unsigned long long) stamp.frontier,
++                                (unsigned long long) engine.memory().active_host_bytes());
++                        } else if (live_clean && managed_history.size() == 0) {
++                            if (engine.memory().active_host_bytes() > 0) {
++                                engine.reset();
++                                managed_history.bind(engine.memory().stamp());
++                            }
++                        } else {
++                            // Mid-chunk cancel invalidated device state/KV (or cancelled mid-replay):
++                            // recover back to the latest accepted checkpoint in this session.
++                            const auto cp = managed_history.latest();
++                            bool recovered = false;
++                            if (cp && cp->identity.stamp.valid &&
++                                cp->identity.stamp.session == stamp.session &&
++                                cp->identity.stamp.frontier > 0 &&
++                                cp->identity.stamp.frontier <= stamp.frontier) {
++                                try {
++                                    engine.memory().recover_checkpoint(*cp);
++                                    managed_history.truncate(int64_t(cp->identity.stamp.frontier));
++                                    recovered = true;
++                                    std::fprintf(stderr,
++                                        "KVMEM_CANCEL_RECOVER frontier=%llu prev_frontier=%llu active_host_bytes=%llu\n",
++                                        (unsigned long long) cp->identity.stamp.frontier,
++                                        (unsigned long long) stamp.frontier,
++                                        (unsigned long long) engine.memory().active_host_bytes());
++                                } catch (const std::exception& error) {
++                                    std::fprintf(stderr,
++                                        "KVMEM_CANCEL_RECOVER failed frontier=%llu: %s; resetting session\n",
++                                        (unsigned long long) cp->identity.stamp.frontier, error.what());
++                                }
++                            }
++                            if (!recovered) {
++                                const auto leaked = engine.memory().active_host_bytes();
++                                managed_history.clear();
++                                engine.reset();
++                                managed_history.bind(engine.memory().stamp());
++                                std::fprintf(stderr,
++                                    "KVMEM_CANCEL_RESET prev_frontier=%llu freed_host_bytes=%llu\n",
++                                    (unsigned long long) stamp.frontier,
++                                    (unsigned long long) leaked);
++                            }
++                        }
++                    }
++                }
++            }
+ #endif
+             return r;
+         }
+diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
+index f1157be..6b33372 100644
+--- a/engine/tools/poly_kvmem_history_test.cpp
++++ b/engine/tools/poly_kvmem_history_test.cpp
+@@ -207,6 +207,90 @@ int main() {
+             pressure.clear();
+             check(quota.charged_bytes() == 0, "pressure test leaked HostKvStorage quota");
+         }
++        {
++            // Regression: rolling PrefillProgress checkpoints during a long cold
++            // prefill keep only one rolling state image, survive mid-chunk cancel
++            // after truncate/recovery, prioritize PrefillProgress reclamation over
++            // Endpoints, and self-clean once superseded by QueryReplay / Endpoint.
++            kvmem::HostKvStorage quota(64);
++            KvmemHistory progress;
++            kvmem::MemoryStamp ps{true, {803, 1}, 1, 1, 0, 1};
++            progress.bind(ps);
++            std::vector<int32_t> long_ids(512);
++            std::iota(long_ids.begin(), long_ids.end(), 2000);
++
++            auto alloc_mark = [&](uint64_t frontier, uint8_t tag) {
++                auto cp = mark(ps, frontier);
++                cp->state_reservation = std::make_shared<kvmem::HostKvReservation>(quota.reserve(16));
++                cp->state.assign(16, tag);
++                return cp;
++            };
++
++            // Existing turn Endpoint at 64, then long prefill rolling progress 128 -> 256 -> 384.
++            progress.append(long_ids.data(), 64); ps.frontier = 64;
++            progress.remember(alloc_mark(64, 1), kvmem::CheckpointPurpose::Endpoint);
++            check(quota.charged_bytes() == 16, "unexpected quota after Endpoint");
++
++            progress.append(long_ids.data() + 64, 64); ps.frontier = 128;
++            progress.remember(alloc_mark(128, 2), kvmem::CheckpointPurpose::PrefillProgress);
++            check(progress.marks() == 2 && quota.charged_bytes() == 32, "first PrefillProgress not stored");
++
++            progress.append(long_ids.data() + 128, 128); ps.frontier = 256;
++            progress.remember(alloc_mark(256, 3), kvmem::CheckpointPurpose::PrefillProgress);
++            check(progress.marks() == 2 && quota.charged_bytes() == 32 &&
++                  progress.latest()->identity.stamp.frontier == 256,
++                  "rolling PrefillProgress did not replace previous progress state");
++
++            // Under tight RAM, reclaim_state reclaims PrefillProgress before touching Endpoint.
++            check(progress.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "reclaim_state failed to reclaim PrefillProgress");
++            check(progress.marks() == 1 && progress.latest()->identity.stamp.frontier == 64 &&
++                  quota.charged_bytes() == 16,
++                  "reclaim_state evicted Endpoint before PrefillProgress");
++            // Newer PrefillProgress can reclaim an older Endpoint when RAM is tight,
++            // while still leaving ReuseAnchor and MediaBoundary protected.
++            progress.remember(alloc_mark(256, 9), kvmem::CheckpointPurpose::ReuseAnchor);
++            progress.append(long_ids.data() + 256, 32); ps.frontier = 288;
++            progress.remember(alloc_mark(288, 10), kvmem::CheckpointPurpose::Endpoint);
++            check(progress.marks() == 3 && quota.charged_bytes() == 48,
++                  "failed to set up Endpoint + ReuseAnchor + Endpoint fixture");
++            progress.append(long_ids.data() + 288, 32); ps.frontier = 320;
++            check(progress.reclaim_state(32, kvmem::CheckpointPurpose::PrefillProgress),
++                  "PrefillProgress could not reclaim older Endpoints under tight RAM");
++            check(!progress.reclaim_state(16, kvmem::CheckpointPurpose::PrefillProgress),
++                  "PrefillProgress displaced protected ReuseAnchor");
++            check(progress.marks() == 1 && progress.latest()->identity.stamp.frontier == 256 &&
++                  quota.charged_bytes() == 16,
++                  "unexpected state after tight-RAM PrefillProgress reclaim");
++
++            // Re-capture rolling PrefillProgress at 384, advance to 416, then simulate
++            // mid-chunk cancel (stamp invalidated) and recovery to latest() == 384.
++            progress.append(long_ids.data() + 320, 64); ps.frontier = 384;
++            progress.remember(alloc_mark(384, 4), kvmem::CheckpointPurpose::PrefillProgress);
++            progress.append(long_ids.data() + 384, 32); ps.frontier = 416;
++            auto invalid_stamp = ps; invalid_stamp.valid = false;
++            check(progress.choose(long_ids, 480, invalid_stamp).at == 0,
++                  "invalidated stamp was reused before recovery");
++            auto recover_cp = progress.latest();
++            check(recover_cp && recover_cp->identity.stamp.frontier == 384,
++                  "cancel recovery lost rolling PrefillProgress checkpoint");
++            progress.truncate(int64_t(recover_cp->identity.stamp.frontier));
++            ps.frontier = recover_cp->identity.stamp.frontier;
++            ps.valid = true;
++            recover_cp.reset();
++            const auto retry_hit = progress.choose(long_ids, 480, ps);
++            check(retry_hit.at == 384 && !retry_hit.checkpoint,
++                  "retry after cancel recovery did not hit recovered live prefix");
++
++            // Completing prefill at QueryReplay/Endpoint automatically frees PrefillProgress@384.
++            progress.append(long_ids.data() + 384, 96); ps.frontier = 480;
++            progress.remember(alloc_mark(480, 5), kvmem::CheckpointPurpose::Endpoint);
++            check(progress.marks() == 2 && progress.latest()->identity.stamp.frontier == 480 &&
++                  quota.charged_bytes() == 32,
++                  "Endpoint did not clean up superseded PrefillProgress");
++            progress.clear();
++            check(quota.charged_bytes() == 0, "PrefillProgress test leaked HostKvStorage quota");
++        }
+         history.clear();
+         check(history.size() == 0 && history.marks() == 0, "failed request retained history");
+         std::cout << "KVMem history planner PASS\n";
+diff --git a/engine/tools/poly_kvmem_sessions_test.cpp b/engine/tools/poly_kvmem_sessions_test.cpp
+index 321b037..93b52ac 100644
+--- a/engine/tools/poly_kvmem_sessions_test.cpp
++++ b/engine/tools/poly_kvmem_sessions_test.cpp
+@@ -341,6 +341,63 @@ int main() {
+             pool.configure(0);
+             check(account.charged_bytes() == 0, "fork/continuation regression leaked storage");
+         }
++        {
++            // Regression: cancelled long prefill recovered to a PrefillProgress
++            // checkpoint can be parked when another client intervenes, then forked
++            // on retry (source=shared) and self-cleaned when Endpoint completes.
++            kvmem::HostKvStorage account(1024);
++            KvmemSessions pool;
++            pool.configure(2);
++            std::vector<int32_t> long_prompt(256);
++            std::iota(long_prompt.begin(), long_prompt.end(), 90000);
++
++            auto make_cp = [](kvmem::MemoryStamp s, uint64_t frontier, uint8_t tag) {
++                auto cp = std::make_shared<KvmemCheckpoint>();
++                cp->state.assign(16, tag);
++                cp->identity.stamp = s;
++                cp->identity.stamp.frontier = frontier;
++                return cp;
++            };
++
++            // Client A cancels mid-prefill, recovers to PrefillProgress@128, then gets parked.
++            auto partial = std::make_unique<KvmemSessions::Entry>();
++            kvmem::MemoryStamp stamp_a{true, {910, 1}, 1, 1, 128, 1};
++            partial->history.bind(stamp_a);
++            partial->history.input_frontier = 256;
++            partial->history.append(long_prompt.data(), 128);
++            partial->history.remember(make_cp(stamp_a, 128, 1), kvmem::CheckpointPurpose::PrefillProgress);
++            partial->memory.identity.stamp = stamp_a;
++            partial->memory.archive.push_back(account.allocate(64));
++            partial->memory.archive.back().seal();
++            pool.save(std::move(partial));
++
++            // Client A retries after Client B ran -> hits parked PrefillProgress@128.
++            const auto hit = pool.choose(long_prompt, 220, {}, true);
++            check(hit.resume.at == 128 && hit.resume.checkpoint && hit.fork,
++                  "interleaved retry lost parked PrefillProgress history");
++            auto leased = pool.lease(hit.slot);
++            kvmem::MemoryStamp stamp_retry = leased->memory.identity.stamp;
++            stamp_retry.session = {911, 1};
++            KvmemHistory retry = leased->history.fork(stamp_retry);
++            check(retry.marks() == 1 && retry.latest()->identity.stamp.frontier == 128,
++                  "fork dropped PrefillProgress checkpoint");
++            // Advance to 192 (replaces 128 in child, leaves parked parent at 128).
++            retry.append(long_prompt.data() + 128, 64);
++            stamp_retry.frontier = 192;
++            retry.remember(make_cp(stamp_retry, 192, 2), kvmem::CheckpointPurpose::PrefillProgress);
++            check(retry.marks() == 1 && retry.latest()->identity.stamp.frontier == 192 &&
++                  leased->history.latest()->identity.stamp.frontier == 128,
++                  "child PrefillProgress did not replace in place or mutated parent");
++            // Complete at Endpoint@255 -> removes PrefillProgress@192.
++            retry.append(long_prompt.data() + 192, 63);
++            stamp_retry.frontier = 255;
++            retry.remember(make_cp(stamp_retry, 255, 3), kvmem::CheckpointPurpose::Endpoint);
++            check(retry.marks() == 1 && retry.latest()->identity.stamp.frontier == 255,
++                  "Endpoint did not clean up forked PrefillProgress");
++            leased.reset();
++            pool.configure(0);
++            check(account.charged_bytes() == 0, "PrefillProgress session test leaked storage");
++        }
+         std::cout << "KVMem retained-session planner and shared quota PASS\n";
+     } catch (const std::exception& e) {
+         std::cerr << e.what() << '\n';
+diff --git a/engine/tools/poly_kvmem_snapshot_test.cpp b/engine/tools/poly_kvmem_snapshot_test.cpp
+index 9cebb75..3a2caf6 100644
+--- a/engine/tools/poly_kvmem_snapshot_test.cpp
++++ b/engine/tools/poly_kvmem_snapshot_test.cpp
+@@ -32,7 +32,7 @@ namespace strata::poly { struct KvmemTestAccess {
+ }; }
+ void check(bool x,const char* msg){if(!x)throw std::runtime_error(msg);}
+ int main(int argc,char** argv){try{
+- check(argc==2 || (argc==3 && std::strcmp(argv[2],"--q8")==0),"MODEL [--q8] required"); Options o;if(argc==3)o.kv_format=KvFmt::kQ8_0;o.model=argv[1];o.max_context=1024;o.threads=8;o.stage_mib=512;o.prompt_batch=64;o.draft=false;o.window=1;o.graphs=false;o.vram_reserve_mib=512;
++ check(argc==2 || (argc==3 && std::strcmp(argv[2],"--q8")==0),"MODEL [--q8] required"); Options o;if(argc==3)o.kv_format=KvFmt::kQ8_0;o.model=argv[1];o.max_context=1024;o.threads=8;o.stage_mib=512;o.prompt_batch=64;o.draft=false;o.window=1;o.graphs=false;o.vram_reserve_mib=512;o.freeze_experts=true;
+  o.memory.sink=32;o.memory.recent=32;o.memory.budget=256;o.memory.reserve=64;o.memory.host_mib=1024;o.memory.verify=true;o.memory.disk_mib=1024;o.memory.disk_path="snapshot-test-ssd";
+  std::shared_ptr<kvmem::HostKvStorage> account;std::weak_ptr<kvmem::SealedKvBlock> weak; {
+  auto e=Engine::open(o);auto& m=e->memory();account=KvmemTestAccess::account(m);std::vector<int32_t> tokens(97,100);
+@@ -97,5 +97,41 @@ int main(int argc,char** argv){try{
+  check(KvmemTestAccess::kv(m)==bytes_a,"retry after partial restore cancellation differs");
+  check(KvmemTestAccess::stale(m),"stale completion published");check(cp.kv->read()==saved,"stale completion changed source");
+  e->reset();auto fresh=m.fork(parked);cp.identity.stamp.session=fresh.identity.stamp.session;m.enter(std::move(fresh),cp);check(KvmemTestAccess::kv(m)==bytes_a,"stale completion lost recovery source");
+- std::cout<<"PASS complete origins, private tail, exact old-parent native KV, cold fork, branch edit; disk_reads="<<m.io_stats().read_bytes<<"\n";}check(weak.expired(),"origin remained alive");check(account->charged_bytes()==0 && account->disk_bytes()==0,"snapshot resources leaked");std::cout<<"PASS final resource release\n";return 0;
++ {
++    // Cancel recovery after invalidation: advance GPU KV and recurrent/SWA state
++    // past the checkpoint, invalidate the session (as an interrupted Engine::read()
++    // does), verify restore_prefix refuses the invalid stamp, and verify
++    // recover_checkpoint() rebuilds exclusively from the immutable checkpoint
++    // (including cold SSD state) with byte-exact continuation and host cleanup.
++    auto clean_cp = m.checkpoint();
++    const auto bytes_at_64 = m.active_host_bytes();
++    check(e->read(tokens.data()+64, 17), "reference continuation before cancel");
++    const auto expected_after_17 = KvmemTestAccess::kv(m);
++    m.restore_prefix(clean_cp);
++    check(KvmemTestAccess::kv(m) == bytes_a, "pre-cancel restore differs");
++    check(e->read(tokens.data()+64, 17), "chunk beyond checkpoint");
++    check(e->read(tokens.data()+81, 16), "dirty suffix before invalidate");
++    m.invalidate();
++    check(!m.stamp().valid, "invalidation did not clear valid stamp");
++    bool rejected_restore = false;
++    try { m.restore_prefix(clean_cp); } catch (const kvmem::MemoryError&) { rejected_restore = true; }
++    check(rejected_restore, "restore_prefix accepted an invalidated session");
++    KvmemTestAccess::cold(m);
++    m.recover_checkpoint(clean_cp);
++    check(m.stamp().valid && m.stamp().frontier == 64 && e->pos() == 64, "recover_checkpoint did not restore frontier");
++    check(m.active_host_bytes() == bytes_at_64, "recover_checkpoint leaked post-checkpoint host payload");
++    check(KvmemTestAccess::kv(m) == bytes_a, "recover_checkpoint KV view differs");
++    check(e->read(tokens.data()+64, 17), "post-recovery continuation failed");
++    check(KvmemTestAccess::kv(m) == expected_after_17, "post-recovery continuation differs from clean run");
++    m.invalidate();
++    KvmemTestAccess::fail(m, "cancel_recover");
++    bool recover_failed = false;
++    try { m.recover_checkpoint(clean_cp); } catch (const kvmem::MemoryError&) { recover_failed = true; }
++    check(recover_failed && !m.stamp().valid, "cancel_recover fault was not isolated");
++    check(clean_cp.kv->read() == saved, "cancel_recover fault mutated checkpoint source");
++    e->reset();
++    check(m.stamp().valid && m.stamp().frontier == 0 && m.active_host_bytes() == 0,
++          "reset fallback after failed cancel recovery did not release active host payload");
++ }
++ std::cout<<"PASS complete origins, private tail, exact old-parent native KV, cold fork, branch edit, cancel recovery; disk_reads="<<m.io_stats().read_bytes<<"\n";}check(weak.expired(),"origin remained alive");check(account->charged_bytes()==0 && account->disk_bytes()==0,"snapshot resources leaked");std::cout<<"PASS final resource release\n";return 0;
+ }catch(const std::exception& x){std::cerr<<x.what()<<'\n';return 1;}}

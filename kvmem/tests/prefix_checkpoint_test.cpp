@@ -161,5 +161,60 @@ int main() {
         check(single.would_retain(200, CheckpointPurpose::ReuseAnchor));
     }
 
+    // Rolling PrefillProgress checkpoints: replace older PrefillProgress marks
+    // in place, never evict existing Endpoints/ReuseAnchor when updating, and
+    // auto-clean when superseded by QueryReplay or Endpoint without disturbing
+    // demoted (None) checkpoints.
+    {
+        CheckpointCatalog<Record> rolling({5, 40});
+        rolling.remember({100, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(100), 8});
+        rolling.remember({200, CheckpointPurpose::Endpoint, std::make_shared<int>(200), 8});
+        rolling.remember({300, CheckpointPurpose::Endpoint, std::make_shared<int>(300), 8});
+        rolling.remember({400, CheckpointPurpose::QueryReplay, std::make_shared<int>(400), 8});
+        rolling.clear_purpose(CheckpointPurpose::QueryReplay); // demoted -> None
+
+        auto p1 = std::make_shared<int>(1000);
+        std::weak_ptr<int> weak_p1 = p1;
+        check(rolling.would_retain(1000, CheckpointPurpose::PrefillProgress, 8));
+        rolling.remember({1000, CheckpointPurpose::PrefillProgress, std::move(p1), 8});
+        check(rolling.size() == 5 && rolling.bytes() == 40 && rolling.back().row == 1000);
+
+        // Next rolling PrefillProgress fits the exact 5-slot / 40-byte budget by
+        // replacing p1 in place without evicting any existing mark.
+        auto p2 = std::make_shared<int>(2000);
+        std::weak_ptr<int> weak_p2 = p2;
+        check(rolling.would_retain(2000, CheckpointPurpose::PrefillProgress, 8));
+        rolling.remember({2000, CheckpointPurpose::PrefillProgress, std::move(p2), 8});
+        check(weak_p1.expired());
+        check(rolling.size() == 5 && rolling.bytes() == 40 && rolling.back().row == 2000);
+        check(rolling.select(100, [](const auto&) { return true; })->row == 100);
+        check(rolling.select(200, [](const auto&) { return true; })->row == 200);
+        check(rolling.select(300, [](const auto&) { return true; })->row == 300);
+        check(rolling.select(400, [](const auto&) { return true; })->row == 400);
+
+        // Remembering Endpoint at a newer frontier removes PrefillProgress@2000
+        // while keeping demoted QueryReplay@400 intact.
+        check(rolling.would_retain(2500, CheckpointPurpose::Endpoint, 8));
+        rolling.remember({2500, CheckpointPurpose::Endpoint, std::make_shared<int>(2500), 8});
+        check(weak_p2.expired());
+        check(rolling.size() == 5 && rolling.bytes() == 40 && rolling.back().row == 2500);
+        check(rolling.select(400, [](const auto&) { return true; })->row == 400);
+        check(rolling.select(2000, [](const auto&) { return true; })->row == 400);
+
+        // Same-frontier merge upgrades PrefillProgress to ReuseAnchor and never
+        // downgrades Endpoint into PrefillProgress.
+        CheckpointCatalog<Record> upgrade({3});
+        upgrade.remember({500, CheckpointPurpose::PrefillProgress, std::make_shared<int>(500), 8});
+        upgrade.remember({500, CheckpointPurpose::ReuseAnchor, std::make_shared<int>(501), 8});
+        check(upgrade.size() == 1 &&
+              has_purpose(upgrade.front().purposes, CheckpointPurpose::ReuseAnchor) &&
+              !has_purpose(upgrade.front().purposes, CheckpointPurpose::PrefillProgress));
+        upgrade.remember({600, CheckpointPurpose::Endpoint, std::make_shared<int>(600), 8});
+        upgrade.remember({600, CheckpointPurpose::PrefillProgress, std::make_shared<int>(601), 8});
+        check(upgrade.size() == 2 &&
+              has_purpose(upgrade.back().purposes, CheckpointPurpose::Endpoint) &&
+              !has_purpose(upgrade.back().purposes, CheckpointPurpose::PrefillProgress));
+    }
+
     std::cout << "prefix checkpoint: reconstruction, retention, leases and boundaries passed\n";
 }
