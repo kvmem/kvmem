@@ -12,7 +12,7 @@ namespace kvmem {
 enum class CheckpointPurpose : uint32_t {
     None = 0, ReuseAnchor = 1, QueryReplay = 2, InputFallback = 4,
     Reconstruction = 8, Endpoint = 16, MediaBoundary = 32, PromptTail = 64,
-    InputReuse = 128
+    InputReuse = 128, PrefillProgress = 256
 };
 inline CheckpointPurpose operator|(CheckpointPurpose a, CheckpointPurpose b) {
     return CheckpointPurpose(uint32_t(a) | uint32_t(b));
@@ -102,12 +102,25 @@ public:
             record.purposes = CheckpointPurpose(uint32_t(record.purposes) & mask);
         }
     }
+    void erase_purpose_only(CheckpointPurpose purpose,
+                            uint64_t below_frontier = std::numeric_limits<uint64_t>::max()) noexcept {
+        const uint32_t mask = ~uint32_t(purpose);
+        records_.erase(std::remove_if(records_.begin(), records_.end(), [&](Record & record) {
+            if (record.checkpoint_info().frontier >= below_frontier ||
+                !has_purpose(record.purposes, purpose))
+                return false;
+            record.purposes = CheckpointPurpose(uint32_t(record.purposes) & mask);
+            return record.purposes == CheckpointPurpose::None;
+        }), records_.end());
+    }
     bool would_retain(uint64_t frontier, CheckpointPurpose purpose, uint64_t bytes = 0) const {
         if (limits_.count == 0 || bytes > limits_.bytes) return false;
         for (const auto & old : records_) {
             const auto previous = old.checkpoint_info();
             if (previous.frontier == frontier) purpose = purpose | previous.purposes;
         }
+        if (uint32_t(purpose) & ~uint32_t(CheckpointPurpose::PrefillProgress))
+            purpose = CheckpointPurpose(uint32_t(purpose) & ~uint32_t(CheckpointPurpose::PrefillProgress));
         const uint32_t unique = uint32_t(CheckpointPurpose::ReuseAnchor) |
                                 uint32_t(CheckpointPurpose::QueryReplay);
         const uint32_t clear_mask = uint32_t(purpose) & unique;
@@ -116,6 +129,11 @@ public:
         for (const auto & old : records_) {
             auto previous = old.checkpoint_info();
             if (previous.frontier >= frontier) continue;
+            if (has_purpose(previous.purposes, CheckpointPurpose::PrefillProgress)) {
+                previous.purposes = CheckpointPurpose(
+                    uint32_t(previous.purposes) & ~uint32_t(CheckpointPurpose::PrefillProgress));
+                if (previous.purposes == CheckpointPurpose::None) continue;
+            }
             if (clear_mask)
                 previous.purposes = CheckpointPurpose(uint32_t(previous.purposes) & ~clear_mask);
             infos.push_back(previous);
@@ -133,6 +151,9 @@ public:
             if (old.checkpoint_info().frontier == info.frontier)
                 record.purposes = record.purposes | old.purposes;
         }
+        if (uint32_t(record.purposes) & ~uint32_t(CheckpointPurpose::PrefillProgress))
+            record.purposes = CheckpointPurpose(
+                uint32_t(record.purposes) & ~uint32_t(CheckpointPurpose::PrefillProgress));
         const uint32_t unique = uint32_t(CheckpointPurpose::ReuseAnchor) |
                                 uint32_t(CheckpointPurpose::QueryReplay);
         const uint32_t clear_mask = uint32_t(record.purposes) & unique;
@@ -142,6 +163,7 @@ public:
                     old.purposes = CheckpointPurpose(uint32_t(old.purposes) & ~clear_mask);
             }
         }
+        erase_purpose_only(CheckpointPurpose::PrefillProgress, info.frontier);
         records_.erase(std::remove_if(records_.begin(), records_.end(), [&](const Record & old) {
             return old.checkpoint_info().frontier >= info.frontier;
         }), records_.end());
