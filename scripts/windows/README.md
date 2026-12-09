@@ -69,7 +69,7 @@ is available. Updates are **never downloaded or installed automatically**.
 - **What is sent**: only the current KVMem `VERSION`, installed release package `channel` (e.g. `windows-x64-nvidia-unified`), OS `platform`, `mode` (`auto` or `manual`), and boolean deduplication flags `first_install` (`1`/`0`) and `first_version` (`1`/`0`). **No device/install ID, hardware serial, model path, prompt, or response is ever sent**, and the edge worker strips client IP addresses before logging aggregate version distribution.
 - **Inspect locally**: the exact last request and response are saved in `%LOCALAPPDATA%\KVMem\updates\last_check.json` and can also be viewed in the console UI under **Update check → Last request details**.
 - **Disable automatic checks**:
-  - Toggle off **Check for updates on startup** in the console UI (saved across releases in `%LOCALAPPDATA%\KVMem\updates\preferences.json`); or
+  - Toggle off **Check for updates automatically** in the console UI (saved across releases in `%LOCALAPPDATA%\KVMem\updates\preferences.json`); or
   - Set `KVMEM_NO_UPDATE_CHECK=1`, `KVMEM_UPDATE_CHECK=0`, or `DO_NOT_TRACK=1` in the environment; or
   - Create an empty marker file at `%LOCALAPPDATA%\KVMem\updates\no_update_check`.
 - Set `KVMEM_UPDATE_CHECK_URL` (HTTPS, or loopback HTTP for local testing) to override the update endpoint.
@@ -78,7 +78,7 @@ is available. Updates are **never downloaded or installed automatically**.
 - **发送内容**：仅包含当前 KVMem 版本（`VERSION`）、发行包通道（如 `windows-x64-nvidia-unified`）、操作系统、检查方式（`auto` / `manual`）以及布尔首次标记 `first_install`（`1`/`0`）和 `first_version`（`1`/`0`）。**不含任何设备/安装 ID、硬件序列号、模型路径或对话内容**；边缘节点会剥离客户端 IP，服务端仅用于返回版本信息与聚合版本分布。
 - **本地自查**：最近一次实际发送的请求与返回结果会明文保存在 `%LOCALAPPDATA%\KVMem\updates\last_check.json`，也可直接在控制台「检查更新 → 查看最近一次请求」中查看。
 - **关闭自动检查**：
-  - 在控制台界面（「启动配置」侧栏或「关于」页）关闭「启动时自动检查更新」（跨版本保存在 `%LOCALAPPDATA%\KVMem\updates\preferences.json`）；或
+  - 在控制台界面（「启动配置」侧栏或「关于」页）关闭「自动检查更新」（跨版本保存在 `%LOCALAPPDATA%\KVMem\updates\preferences.json`）；或
   - 设置环境变量 `KVMEM_NO_UPDATE_CHECK=1`、`KVMEM_UPDATE_CHECK=0` 或 `DO_NOT_TRACK=1`；或
   - 创建空标记文件 `%LOCALAPPDATA%\KVMem\updates\no_update_check`。
 - 设置 `KVMEM_UPDATE_CHECK_URL`（仅允许 HTTPS，或本地测试用的 loopback HTTP）可覆盖检查地址。

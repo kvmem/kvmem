@@ -327,77 +327,79 @@ class UpdateCheckTests(unittest.TestCase):
         with patch.dict(os.environ, self.env | {'USERNAME': 'tester', 'KVMEM_UPDATE_CHECK_URL': endpoint}, clear=True):
             controller = console.Controller(ROOT, self.temp / 'state', 18199)
             self.addCleanup(controller._release)
+            try:
+                info_res = invoke_handler(controller, 'GET', '/api/launcher/info')
+                self.assertEqual(info_res['code'], 200)
+                info = info_res['payload']
+                self.assertNotIn('startup_analytics', info)
+                self.assertTrue(info['update_check']['enabled'])
+                self.assertEqual(info['update_check']['source'], 'default_on')
 
-            info_res = invoke_handler(controller, 'GET', '/api/launcher/info')
-            self.assertEqual(info_res['code'], 200)
-            info = info_res['payload']
-            self.assertNotIn('startup_analytics', info)
-            self.assertTrue(info['update_check']['enabled'])
-            self.assertEqual(info['update_check']['source'], 'default_on')
+                # Rejects missing CSRF console token on mutating endpoints.
+                self.assertEqual(
+                    invoke_handler(controller, 'POST', '/api/launcher/update-check',
+                                   body=json.dumps({'enabled': False}).encode())['code'],
+                    403,
+                )
+                self.assertEqual(
+                    invoke_handler(controller, 'POST', '/api/launcher/update-check/run',
+                                   body=b'{}')['code'],
+                    403,
+                )
 
-            # Rejects missing CSRF console token on mutating endpoints.
-            self.assertEqual(
-                invoke_handler(controller, 'POST', '/api/launcher/update-check',
-                               body=json.dumps({'enabled': False}).encode())['code'],
-                403,
-            )
-            self.assertEqual(
-                invoke_handler(controller, 'POST', '/api/launcher/update-check/run',
-                               body=b'{}')['code'],
-                403,
-            )
+                # Rejects non-boolean enabled payload.
+                self.assertEqual(
+                    invoke_handler(controller, 'POST', '/api/launcher/update-check',
+                                   headers={'X-KVMem-Token': info['token']},
+                                   body=json.dumps({'enabled': 'no'}).encode())['code'],
+                    400,
+                )
 
-            # Rejects non-boolean enabled payload.
-            self.assertEqual(
-                invoke_handler(controller, 'POST', '/api/launcher/update-check',
-                               headers={'X-KVMem-Token': info['token']},
-                               body=json.dumps({'enabled': 'no'}).encode())['code'],
-                400,
-            )
+                # Manual check hits the live loopback server and updates cached status.
+                run_res = invoke_handler(
+                    controller, 'POST', '/api/launcher/update-check/run',
+                    headers={'X-KVMem-Token': info['token']},
+                    body=b'{}',
+                )
+                self.assertEqual(run_res['code'], 200)
+                updated = run_res['payload']
+                self.assertTrue(updated['update_available'])
+                self.assertEqual(updated['latest_version'], '9.9.0')
+                self.assertEqual(updated['last_check_mode'], 'manual')
+                self.assertTrue(updated['last_check_ok'])
+                self.assertEqual(len(seen_queries), 1)
+                self.assertEqual(seen_queries[0]['mode'], ['manual'])
+                self.assertNotIn('install_id', seen_queries[0])
 
-            # Manual check hits the live loopback server and updates cached status.
-            run_res = invoke_handler(
-                controller, 'POST', '/api/launcher/update-check/run',
-                headers={'X-KVMem-Token': info['token']},
-                body=b'{}',
-            )
-            self.assertEqual(run_res['code'], 200)
-            updated = run_res['payload']
-            self.assertTrue(updated['update_available'])
-            self.assertEqual(updated['latest_version'], '9.9.0')
-            self.assertEqual(updated['last_check_mode'], 'manual')
-            self.assertTrue(updated['last_check_ok'])
-            self.assertEqual(len(seen_queries), 1)
-            self.assertEqual(seen_queries[0]['mode'], ['manual'])
-            self.assertNotIn('install_id', seen_queries[0])
+                # GET /api/launcher/update-check returns the cached update state.
+                get_res = invoke_handler(controller, 'GET', '/api/launcher/update-check')
+                self.assertEqual(get_res['code'], 200)
+                self.assertEqual(get_res['payload']['latest_version'], '9.9.0')
 
-            # GET /api/launcher/update-check returns the cached update state.
-            get_res = invoke_handler(controller, 'GET', '/api/launcher/update-check')
-            self.assertEqual(get_res['code'], 200)
-            self.assertEqual(get_res['payload']['latest_version'], '9.9.0')
+                # Disabling auto-check persists and stops start_auto_update_check().
+                off_res = invoke_handler(
+                    controller, 'POST', '/api/launcher/update-check',
+                    headers={'X-KVMem-Token': info['token']},
+                    body=json.dumps({'enabled': False}).encode(),
+                )
+                self.assertEqual(off_res['code'], 200)
+                self.assertFalse(off_res['payload']['enabled'])
+                self.assertFalse(controller.start_auto_update_check())
 
-            # Disabling auto-check persists and stops start_auto_update_check().
-            off_res = invoke_handler(
-                controller, 'POST', '/api/launcher/update-check',
-                headers={'X-KVMem-Token': info['token']},
-                body=json.dumps({'enabled': False}).encode(),
-            )
-            self.assertEqual(off_res['code'], 200)
-            self.assertFalse(off_res['payload']['enabled'])
-            self.assertFalse(controller.start_auto_update_check())
-
-            # Re-enabling lets start_auto_update_check() run in the background once.
-            invoke_handler(
-                controller, 'POST', '/api/launcher/update-check',
-                headers={'X-KVMem-Token': info['token']},
-                body=json.dumps({'enabled': True}).encode(),
-            )
-            self.assertTrue(controller.start_auto_update_check())
-            deadline = time.monotonic() + 5
-            while len(seen_queries) < 2 and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertEqual(len(seen_queries), 2)
-            self.assertEqual(seen_queries[1]['mode'], ['auto'])
+                # Re-enabling starts the periodic scheduler; repeated start_auto_update_check() is idempotent.
+                invoke_handler(
+                    controller, 'POST', '/api/launcher/update-check',
+                    headers={'X-KVMem-Token': info['token']},
+                    body=json.dumps({'enabled': True}).encode(),
+                )
+                self.assertTrue(controller.start_auto_update_check())
+                deadline = time.monotonic() + 5
+                while len(seen_queries) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(len(seen_queries), 2)
+                self.assertEqual(seen_queries[1]['mode'], ['auto'])
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
 
 
     def test_first_install_and_first_version_flags_across_upgrades_and_offline_retry(self):
@@ -519,6 +521,418 @@ class UpdateCheckTests(unittest.TestCase):
             self.assertEqual(ninfer_status['channel'], 'windows-x64-nvidia-ninfer')
             self.assertFalse(ninfer_status['update_available'])
             self.assertIsNone(ninfer_status['latest_version'])
+
+    def _make_ok_response(self, latest_version='9.9.0'):
+        payload = json.dumps({
+            'schema_version': 1,
+            'latest_version': latest_version,
+            'release_url': f'https://github.com/kvmem/kvmem/releases/tag/v{latest_version}',
+            'published_at': '2026-12-08T00:00:00Z',
+            'notes_zh': '测试新版',
+            'notes_en': 'Test release',
+        }).encode('utf-8')
+
+        class OkResponse:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, _limit=-1): return payload
+
+        return OkResponse()
+
+    def _wait_for(self, predicate, timeout=3.0, message='condition timed out'):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() >= deadline:
+                self.fail(message)
+            time.sleep(0.01)
+
+    def test_periodic_auto_check_triggers_again_after_24h_and_throttles_within_24h(self):
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        now_box = [t0]
+        sent = []
+        tick_cond = threading.Condition()
+        ticks = [0]
+
+        def fake_urlopen(req, timeout=2.0):
+            sent.append(parse_qs(urlsplit(req.full_url).query))
+            return self._make_ok_response()
+
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester'}, clear=True), \
+                patch.object(update_check, '_utc_now', side_effect=lambda: now_box[0]), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            controller = console.Controller(ROOT, self.temp / 'state-periodic', 18199)
+            self.addCleanup(controller._release)
+            original_once = controller._run_auto_update_check_once
+
+            def tracked_once():
+                try:
+                    return original_once()
+                finally:
+                    with tick_cond:
+                        ticks[0] += 1
+                        tick_cond.notify_all()
+
+            controller._run_auto_update_check_once = tracked_once
+            try:
+                self.assertTrue(controller.start_auto_update_check(interval=0.02))
+                self._wait_for(lambda: len(sent) == 1 and ticks[0] >= 1, message='initial auto check did not run')
+                self.assertEqual(sent[0]['mode'], ['auto'])
+                self.assertEqual(sent[0]['first_install'], ['1'])
+                self.assertEqual(sent[0]['first_version'], ['1'])
+                self.assertEqual(
+                    set(sent[0].keys()),
+                    {'v', 'channel', 'platform', 'mode', 'first_install', 'first_version'},
+                )
+
+                # Wakeups within 24h must remain throttled by SQLite and send no extra requests.
+                now_box[0] = t0 + timedelta(hours=23, minutes=59)
+                with tick_cond:
+                    target = ticks[0] + 3
+                    self.assertTrue(tick_cond.wait_for(lambda: ticks[0] >= target, timeout=3.0))
+                self.assertEqual(len(sent), 1)
+
+                # Once 24h have elapsed, the resident scheduler triggers the 2nd mode=auto check.
+                now_box[0] = t0 + timedelta(hours=24, seconds=1)
+                self._wait_for(lambda: len(sent) == 2, message='second auto check after 24h did not run')
+                self.assertEqual(sent[1]['mode'], ['auto'])
+                self.assertEqual(sent[1]['first_install'], ['0'])
+                self.assertEqual(sent[1]['first_version'], ['0'])
+                self.assertEqual(
+                    set(sent[1].keys()),
+                    {'v', 'channel', 'platform', 'mode', 'first_install', 'first_version'},
+                )
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+
+    def test_start_auto_update_check_is_singleton_even_under_concurrency(self):
+        spawned = []
+        real_spawn = update_check.spawn_background_check
+
+        def tracked_spawn(target):
+            thread = real_spawn(target)
+            spawned.append(thread)
+            return thread
+
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester'}, clear=True), \
+                patch.object(update_check.urllib.request, 'urlopen', return_value=self._make_ok_response()), \
+                patch.object(update_check, 'spawn_background_check', side_effect=tracked_spawn):
+            controller = console.Controller(ROOT, self.temp / 'state-singleton', 18199)
+            self.addCleanup(controller._release)
+            try:
+                for bad in (0, -1, float('nan'), float('inf'), True, '60'):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        controller.start_auto_update_check(interval=bad)
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    results = list(pool.map(lambda _: controller.start_auto_update_check(interval=0.05), range(8)))
+                self.assertTrue(all(results))
+                self.assertTrue(controller.start_auto_update_check(interval=0.05))
+                self.assertEqual(len(spawned), 1)
+                self.assertIs(controller._update_thread, spawned[0])
+                self.assertTrue(spawned[0].daemon)
+                self.assertTrue(spawned[0].is_alive())
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+
+    def test_dynamic_disable_prevents_subsequent_periodic_network_requests(self):
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        now_box = [t0]
+        sent = []
+        tick_cond = threading.Condition()
+        ticks = [0]
+
+        def fake_urlopen(req, timeout=2.0):
+            sent.append(parse_qs(urlsplit(req.full_url).query))
+            return self._make_ok_response()
+
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester'}, clear=True), \
+                patch.object(update_check, '_utc_now', side_effect=lambda: now_box[0]), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            controller = console.Controller(ROOT, self.temp / 'state-disable', 18199)
+            self.addCleanup(controller._release)
+            original_once = controller._run_auto_update_check_once
+
+            def tracked_once():
+                try:
+                    return original_once()
+                finally:
+                    with tick_cond:
+                        ticks[0] += 1
+                        tick_cond.notify_all()
+
+            controller._run_auto_update_check_once = tracked_once
+            try:
+                self.assertTrue(controller.start_auto_update_check(interval=0.02))
+                self._wait_for(lambda: len(sent) == 1, message='initial auto check did not run')
+
+                def wait_ticks(count=3):
+                    with tick_cond:
+                        target = ticks[0] + count
+                        self.assertTrue(tick_cond.wait_for(lambda: ticks[0] >= target, timeout=3.0))
+
+                # 1. Dynamic env opt-outs while resident (overlap next opt-out before clearing previous to avoid races).
+                os.environ['DO_NOT_TRACK'] = '1'
+                now_box[0] = t0 + timedelta(hours=25)
+                wait_ticks(3)
+                self.assertEqual(len(sent), 1, 'DO_NOT_TRACK=1 should block network checks')
+
+                os.environ['KVMEM_NO_UPDATE_CHECK'] = '1'
+                os.environ.pop('DO_NOT_TRACK', None)
+                now_box[0] = t0 + timedelta(hours=50)
+                wait_ticks(3)
+                self.assertEqual(len(sent), 1, 'KVMEM_NO_UPDATE_CHECK=1 should block network checks')
+
+                os.environ['KVMEM_UPDATE_CHECK'] = '0'
+                os.environ.pop('KVMEM_NO_UPDATE_CHECK', None)
+                now_box[0] = t0 + timedelta(hours=75)
+                wait_ticks(3)
+                self.assertEqual(len(sent), 1, 'KVMEM_UPDATE_CHECK=0 should block network checks')
+
+                # 2. Marker file opt-out created while resident.
+                marker = update_check._updates_root() / 'no_update_check'
+                marker.write_text('', encoding='utf-8')
+                os.environ.pop('KVMEM_UPDATE_CHECK', None)
+                now_box[0] = t0 + timedelta(hours=100)
+                wait_ticks(3)
+                self.assertEqual(len(sent), 1, 'no_update_check marker should block network checks')
+
+                # 3. Disabling via UI preference stops scheduler and sends no further requests.
+                off = controller.set_update_check({'enabled': False})
+                marker.unlink()
+                self.assertFalse(off['enabled'])
+                self.assertIsNone(controller._update_thread)
+                now_box[0] = t0 + timedelta(hours=125)
+                time.sleep(0.08)
+                self.assertEqual(len(sent), 1)
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+
+    def test_enabling_auto_check_at_runtime_starts_periodic_scheduler(self):
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        now_box = [t0]
+        sent = []
+
+        def fake_urlopen(req, timeout=2.0):
+            sent.append(parse_qs(urlsplit(req.full_url).query))
+            return self._make_ok_response()
+
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester'}, clear=True), \
+                patch.object(update_check, '_utc_now', side_effect=lambda: now_box[0]), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            update_check.UpdateChecker.set_preference(ROOT, False)
+            controller = console.Controller(ROOT, self.temp / 'state-enable', 18199)
+            self.addCleanup(controller._release)
+            controller._update_check_interval = 0.02
+            try:
+                # Initially disabled: no thread started and no requests sent.
+                self.assertFalse(controller.start_auto_update_check())
+                self.assertIsNone(controller._update_thread)
+                self.assertEqual(len(sent), 0)
+
+                # Enabling via API starts the periodic scheduler automatically.
+                on = controller.set_update_check({'enabled': True})
+                self.assertTrue(on['enabled'])
+                self.assertIsNotNone(controller._update_thread)
+                self.assertTrue(controller._update_thread.is_alive())
+                self._wait_for(lambda: len(sent) == 1, message='check after runtime enable did not run')
+                self.assertEqual(sent[0]['mode'], ['auto'])
+
+                # After >24h, scheduler fires the 2nd automatic check.
+                now_box[0] = t0 + timedelta(hours=24, seconds=1)
+                self._wait_for(lambda: len(sent) == 2, message='2nd check after runtime enable did not run')
+                self.assertEqual(sent[1]['mode'], ['auto'])
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+
+        # Env opt-out still prevents set_update_check({'enabled': True}) from starting a scheduler.
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester', 'KVMEM_NO_UPDATE_CHECK': '1'}, clear=True), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            controller = console.Controller(ROOT, self.temp / 'state-env-locked', 18199)
+            self.addCleanup(controller._release)
+            try:
+                res = controller.set_update_check({'enabled': True})
+                self.assertTrue(res['preference'])
+                self.assertFalse(res['enabled'])
+                self.assertIsNone(controller._update_thread)
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+
+    def test_stop_auto_update_check_close_and_loop_resilience(self):
+        first_done = threading.Event()
+        calls = []
+
+        def fake_urlopen(req, timeout=2.0):
+            calls.append(req.full_url)
+            first_done.set()
+            return self._make_ok_response()
+
+        # 1. stop_auto_update_check() and close() promptly interrupt a 3600s wait; stop() keeps console scheduler alive.
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester'}, clear=True), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            controller = console.Controller(ROOT, self.temp / 'state-stop', 18199)
+            self.addCleanup(controller._release)
+            try:
+                self.assertEqual(controller._update_check_interval, 3600.0)
+                self.assertTrue(controller.start_auto_update_check())
+                self.assertTrue(first_done.wait(timeout=3.0))
+                thread = controller._update_thread
+                self.assertIsNotNone(thread)
+
+                # Stopping only the inference service must leave the console update scheduler running.
+                controller.stop()
+                self.assertIs(controller._update_thread, thread)
+                self.assertTrue(thread.is_alive())
+
+                t_stop = time.monotonic()
+                self.assertTrue(controller.stop_auto_update_check())
+                self.assertLess(time.monotonic() - t_stop, 1.0)
+                self.assertFalse(thread.is_alive())
+                self.assertIsNone(controller._update_thread)
+                self.assertTrue(controller._update_stop_event.is_set())
+
+                # Controller.close() also gracefully stops the background scheduler.
+                self.assertTrue(controller.start_auto_update_check())
+                thread2 = controller._update_thread
+                self.assertIsNotNone(thread2)
+                t_close = time.monotonic()
+                controller.close()
+                self.assertLess(time.monotonic() - t_close, 1.0)
+                self.assertFalse(thread2.is_alive())
+                self.assertIsNone(controller._update_thread)
+            finally:
+                controller.stop_auto_update_check()
+
+        # 2. Unexpected check errors and manual-check lock contention do not crash the scheduler loop.
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        now_box = [t0]
+        check_attempts = [0]
+        tick_cond = threading.Condition()
+        ticks = [0]
+        original_check = update_check.UpdateChecker.check
+
+        def flaky_check(checker_self, mode='auto'):
+            check_attempts[0] += 1
+            if check_attempts[0] == 1:
+                raise RuntimeError('simulated unexpected failure')
+            return original_check(checker_self, mode=mode)
+
+        resilient_env = {
+            ('LOCALAPPDATA' if os.name == 'nt' else 'XDG_CONFIG_HOME'): str(self.temp / 'profile-resilient'),
+            'USERNAME': 'tester',
+        }
+        with patch.dict(os.environ, resilient_env, clear=True), \
+                patch.object(update_check, '_utc_now', side_effect=lambda: now_box[0]), \
+                patch.object(update_check.UpdateChecker, 'check', autospec=True, side_effect=flaky_check), \
+                patch.object(update_check.urllib.request, 'urlopen', return_value=self._make_ok_response()) as send:
+            controller = console.Controller(ROOT, self.temp / 'state-resilient', 18199)
+            self.addCleanup(controller._release)
+            original_once = controller._run_auto_update_check_once
+
+            failed_once = threading.Event()
+            failed_cleanup_ok = [False]
+
+            def tracked_once():
+                before = check_attempts[0]
+                try:
+                    return original_once()
+                finally:
+                    if before == 0 and check_attempts[0] == 1:
+                        failed_cleanup_ok[0] = (
+                            not controller._update_checking
+                            and not controller._update_check_lock.locked()
+                        )
+                        failed_once.set()
+                    with tick_cond:
+                        ticks[0] += 1
+                        tick_cond.notify_all()
+
+            controller._run_auto_update_check_once = tracked_once
+            try:
+                # Hold lock first to simulate concurrent manual check; loop must skip without exiting.
+                controller._update_check_lock.acquire()
+                try:
+                    self.assertTrue(controller.start_auto_update_check(interval=0.02))
+                    with tick_cond:
+                        self.assertTrue(tick_cond.wait_for(lambda: ticks[0] >= 2, timeout=3.0))
+                    self.assertEqual(check_attempts[0], 0)
+                    self.assertTrue(controller._update_thread.is_alive())
+                finally:
+                    controller._update_check_lock.release()
+
+                # Next tick hits simulated RuntimeError; cleanup must reset flag/lock and loop must survive.
+                self.assertTrue(failed_once.wait(timeout=3.0))
+                self.assertTrue(failed_cleanup_ok[0])
+                self._wait_for(
+                    lambda: send.call_count == 1 and not controller._update_checking,
+                    message='scheduler did not recover after exception',
+                )
+                self.assertGreaterEqual(check_attempts[0], 2)
+                self.assertTrue(controller._update_thread.is_alive())
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+                self.assertFalse(controller._update_checking)
+                self.assertFalse(controller._update_check_lock.locked())
+
+    def test_reenable_after_marker_file_checks_immediately_and_concurrent_toggles_stay_consistent(self):
+        # 1. Re-enabling via UI after a no_update_check marker file wakes a 3600s sleeping scheduler immediately.
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        now_box = [t0]
+        sent = []
+
+        def fake_urlopen(req, timeout=2.0):
+            sent.append(parse_qs(urlsplit(req.full_url).query))
+            return self._make_ok_response()
+
+        with patch.dict(os.environ, self.env | {'USERNAME': 'tester'}, clear=True), \
+                patch.object(update_check, '_utc_now', side_effect=lambda: now_box[0]), \
+                patch.object(update_check.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            controller = console.Controller(ROOT, self.temp / 'state-marker-wake', 18199)
+            self.addCleanup(controller._release)
+            try:
+                self.assertTrue(controller.start_auto_update_check())  # default 3600s
+                self._wait_for(lambda: len(sent) == 1, message='initial check did not run')
+                old_thread = controller._update_thread
+                self.assertIsNotNone(old_thread)
+
+                # User creates no_update_check while console stays open >24h, then re-enables via UI.
+                marker = update_check._updates_root() / 'no_update_check'
+                marker.write_text('', encoding='utf-8')
+                now_box[0] = t0 + timedelta(hours=25)
+
+                t_enable = time.monotonic()
+                res = controller.set_update_check({'enabled': True})
+                self.assertTrue(res['enabled'])
+                self.assertFalse(marker.exists())
+                self._wait_for(lambda: len(sent) == 2, timeout=2.0, message='re-enable did not check immediately')
+                self.assertLess(time.monotonic() - t_enable, 2.0)
+                self.assertFalse(old_thread.is_alive())
+                self.assertIsNotNone(controller._update_thread)
+                self.assertIsNot(controller._update_thread, old_thread)
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
+
+        # 2. Concurrent opposing set_update_check() calls never leave disk preference and scheduler out of sync.
+        toggle_env = {
+            ('LOCALAPPDATA' if os.name == 'nt' else 'XDG_CONFIG_HOME'): str(self.temp / 'profile-toggle-race'),
+            'USERNAME': 'tester',
+        }
+        with patch.dict(os.environ, toggle_env, clear=True), \
+                patch.object(update_check.urllib.request, 'urlopen', return_value=self._make_ok_response()):
+            controller = console.Controller(ROOT, self.temp / 'state-toggle-race', 18199)
+            self.addCleanup(controller._release)
+            try:
+                for _ in range(10):
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        list(pool.map(
+                            lambda flag: controller.set_update_check({'enabled': flag}),
+                            [True, False, True, False],
+                        ))
+                    final_enabled = controller.update_check_status()['enabled']
+                    thread = controller._update_thread
+                    running = thread is not None and thread.is_alive()
+                    self.assertEqual(final_enabled, running)
+            finally:
+                self.assertTrue(controller.stop_auto_update_check())
 
 
 if __name__ == '__main__':
