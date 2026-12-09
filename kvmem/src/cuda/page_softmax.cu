@@ -311,7 +311,11 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
 #if defined(__HIP_PLATFORM_AMD__)
     checked(hipStreamGetDevice(stream,&stream_device));
 #else
+#if CUDART_VERSION >= 12050
     checked(cudaStreamGetDevice(stream,&stream_device));
+#else
+    checked(cudaGetDevice(&stream_device));
+#endif
 #endif
     if (stream_device!=w.device) throw std::invalid_argument("native Query stream belongs to a different device");
     cudaStreamCaptureStatus capture=cudaStreamCaptureStatusNone;
