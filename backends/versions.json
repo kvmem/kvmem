@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "bf4869adcd44bfb80c79a5dc6b4c2305af537be3",
+    "patched_tree": "dc346f62962bf7289e1c0628ff0fdb9f195c2af6",
     "patches": [
       {
         "id": "kvmem",
@@ -493,6 +493,16 @@
         ],
         "after_tree": "bf4869adcd44bfb80c79a5dc6b4c2305af537be3",
         "source": "Add machine-adaptive Windows WDDM decode headroom (--elastic-headroom-mib auto): expose NVML physical_total in VramBudget, compute dynamic 64-MiB-aligned ceilings from unclaimed WDDM slack minus competing GPU apps, physical_reserve_mib, 64 MiB cliff cushion, and live DXGI budget drops (capped by card tier 256/384/512 MiB and learned backoff), wire into prompt_headroom_tick()/elastic_tick(), and add vram_budget_test coverage."
+      },
+      {
+        "id": "kvmem-inkling2-cassert",
+        "path": "backends/patches/polystrata-poly11-inkling2-cassert.patch",
+        "sha256": "099fbc0889ffe1a904ba313a3b1079dc255afef3a6d1b49d6d2f8f5910c2cfc7",
+        "requires": [
+          "kvmem-adaptive-wddm-headroom"
+        ],
+        "after_tree": "dc346f62962bf7289e1c0628ff0fdb9f195c2af6",
+        "source": "Include <cassert> in engine/src/poly/inkling2.cu for CUDA 13.5+ compilation where CCCL headers no longer transitively expose assert()."
       }
     ]
   }
