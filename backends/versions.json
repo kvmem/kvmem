@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "66fe0074b63112d463de0f7b9ed18d883cda08a6",
+    "patched_tree": "9ba9d2cd681099dd59e458526aec447d377e964e",
     "patches": [
       {
         "id": "kvmem",
@@ -473,6 +473,16 @@
         ],
         "after_tree": "66fe0074b63112d463de0f7b9ed18d883cda08a6",
         "source": "Implement GEN/BGEN hold=N:ID and READY hold/holdb in strata-poly (solo decode + MTP window/fused-draft clamping + --batch slot SlotHold/dspark_step) so thinking-budget wrap-up stops at exact budget without overshooting managed_history and preserves zero-rollback live continuation and KVMEM_QUERY follow_up=1, with host unit tests, serve tests, and E2E verification harness."
+      },
+      {
+        "id": "kvmem-wddm-headroom-ram-guard",
+        "path": "backends/patches/polystrata-poly11-kvmem-wddm-headroom-ram-guard.patch",
+        "sha256": "c39cecf5ed19be7c637668b0ab4295fd8aead8b7f9ae6ed68544662975e59b50",
+        "requires": [
+          "kvmem-thinking-hold"
+        ],
+        "after_tree": "9ba9d2cd681099dd59e458526aec447d377e964e",
+        "source": "Preserve hot mapped cold-expert pages in shrink_host_ram() under default --ram-experts-mib -1 (guarding Windows KVMem h_res_ release by OS commit headroom >= 2 GiB), lower fixed-budget KVMem WDDM floor in vram_budget_config() from 1 GiB to 256 MiB (honoring larger explicit --vram-reserve-mib), and add bounded Windows steady-decode VRAM headroom borrowing for two_scratch_ under --elastic-experts-headroom with shared-memory spill and alloc backoff."
       }
     ]
   }
