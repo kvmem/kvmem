@@ -173,10 +173,10 @@ def _speculative(p, supplied):
             and 'DraftTokens' not in supplied and 'MtpDrafts' not in supplied):
         raise ValueError('Layerwise speculative decoding requires an explicit draft width')
     if 'DraftTokens' not in supplied and mode != 'none' and not count:
-        count = 5 if mode == 'dflash2' else 4
+        count = 7 if mode == 'dmtp' else (5 if mode == 'dflash2' else 4)
     adaptive = p.get('DraftPolicy', 'adaptive' if p['AdaptiveMtp'] else 'fixed') == 'adaptive'
     if mode == 'none':
-        if count or adaptive or p['NgramDrafts'] or p.get('DraftModel'):
+        if count or adaptive or p['NgramDrafts'] or p.get('DraftModel') or p.get('DmtpDir'):
             raise ValueError('Disabled speculative decoding cannot have active draft options')
     else:
         if not 1 <= count <= spec['max_draft_tokens']:
@@ -212,10 +212,13 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     data = copy.deepcopy(data)
     params = data.get('parameters') if isinstance(data, dict) else None
     if isinstance(params, dict):
-        for key in ('Worker', 'Model', 'DraftModel', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
+        for key in ('Worker', 'Model', 'DraftModel', 'DmtpDir', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
                     'Tokenizer', 'PolystrataSource', 'Python', 'VisionWorker', 'RadianceHome', 'RocmPath'):
             value = params.get(key)
             if isinstance(value, str) and value:
+                if key == 'DmtpDir' and value.strip().lower() == 'auto':
+                    params[key] = 'auto'
+                    continue
                 if platform == 'linux' and PureWindowsPath(value).drive:
                     raise ValueError(f'{key} requires a Linux path')
                 if '\x00' in value or '\n' in value or '\r' in value:

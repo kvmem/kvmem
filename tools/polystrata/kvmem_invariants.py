@@ -51,13 +51,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--dmtp-dir", help="optional Qwen4 DMTP directory for KVMem+DMTP invariant checks")
     parser.add_argument("--inkling-model")
     args = parser.parse_args()
 
-    # C12: the console learns from the handshake that a budget quote exists.
+    # C12: the console learns from the handshake that a budget quote and Qwen4 DMTP exist.
     done = subprocess.run([args.binary, "--kvmem-capabilities"], capture_output=True, text=True)
     check("capabilities advertise budget planning", "C12",
-          done.returncode == 0 and '"budget_planning_version":1' in done.stdout, done.stdout.strip()[-40:])
+          done.returncode == 0 and '"budget_planning_version":1' in done.stdout, done.stdout.strip()[-60:])
+    check("capabilities advertise qwen4 DMTP", "C12",
+          done.returncode == 0 and '"qwen4_dmtp":true' in done.stdout and '"qwen4_dmtp_max_drafts":7' in done.stdout,
+          done.stdout.strip()[-80:])
 
     # C1: the caches are mapped before the expert arena is sized, and a pool never claims VRAM beside them.
     code, text = run(args.binary, args.model, [*BUDGET])
@@ -111,8 +115,37 @@ def main():
     for name, extra in (("basinkv", ["--basinkv"]), ("kv-resident", ["--kv-resident", "4096"])):
         code, text = run(args.binary, args.model, [*BUDGET, *extra])
         check(f"{name} refused under KVMem", "C11", code != 0 and "kvmem" in text.lower())
-    code, text = run(args.binary, args.model, [*BUDGET, "--kv", "q4_0"], prompt=False)
+    code, text = run(args.binary, args.model, [*BUDGET, "--kv", "q4_0"])
     check("q4_0 refused under KVMem", "C11", code != 0 and "kvmem" in text.lower())
+    code, text = run(args.binary, args.model, [*BUDGET, "--kv", "nvfp4"])
+    check("nvfp4 refused under KVMem", "C11", code != 0 and "kvmem" in text.lower())
+
+    if args.dmtp_dir:
+        dmtp_common = ["--max-context", "65536", "--prompt-batch", "512", "--vram-reserve-mib", "256",
+                       "--kvmem-host-mib", "12288", "--kvmem-block-tokens", "32", "--window", "8",
+                       "--kvmem-mtp", "--dmtp", args.dmtp_dir, "--lookup", "0"]
+        done = subprocess.run([args.binary, "--model", args.model, "--kv", "q8_0", *dmtp_common,
+                               "--kvmem-budget", "2048", "--kvmem-gen-reserve", "512", "--kvmem-plan-budget"],
+                              capture_output=True, text=True)
+        dmtp_out = done.stdout + done.stderr
+        dmtp_plan = re.search(r"^KVMEM_BUDGET_PLAN (\{.*\})$", dmtp_out, re.M)
+        dmtp_quote = json.loads(dmtp_plan.group(1)) if dmtp_plan else {}
+        check("DMTP budget quote emitted", "C12",
+              done.returncode == 0 and dmtp_quote.get("dmtp") == 1 and dmtp_quote.get("dmtp_bytes", 0) > 0,
+              f"dmtp={dmtp_quote.get('dmtp')} dmtp_bytes={dmtp_quote.get('dmtp_bytes')}")
+        done = subprocess.run([args.binary, "--model", args.model, "--kv", "q8_0", *dmtp_common,
+                               "--kvmem-budget", "1024", "--kvmem-gen-reserve", "256",
+                               "--tokens", long_prompt, "--max-new", "16"],
+                              capture_output=True, text=True)
+        dmtp_press = done.stdout + done.stderr
+        check("DMTP pressure request succeeds", "C5",
+              done.returncode == 0 and field(dmtp_press, "KVMEM_ADMIT", "device") == "pressure"
+              and "DMTP drafter loaded" in dmtp_press)
+        done = subprocess.run([args.binary, "--model", args.model, "--kv", "q8_0", *COMMON, *BUDGET,
+                               "--dmtp", args.dmtp_dir, *PROMPT],
+                              capture_output=True, text=True)
+        check("DMTP without --kvmem-mtp refused", "C11",
+              done.returncode != 0 and "--kvmem-mtp" in (done.stdout + done.stderr))
 
     # C8: Inkling 2 reaches its HIP path.
     if args.inkling_model:

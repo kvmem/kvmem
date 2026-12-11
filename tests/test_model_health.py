@@ -1173,6 +1173,77 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
                 self.assertFalse(bad['can_start'], bad)
                 self.assertIn('poly_vision_overlay_hip', {c['code'] for c in bad['checks'] if c['status'] == 'error'})
 
+    def test_polystrata_qwen4_dmtp_validation(self):
+        q4_with_mtp = self.root / 'qwen4-mtp.gguf'
+        gguf(q4_with_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
+                                'qwen4exp.block_count': 41, 'qwen4exp.nextn_predict_layers': 1},
+             tensor='blk.40.nextn.eh_proj.weight')
+        q4_no_mtp = self.root / 'qwen4-plain.gguf'
+        gguf(q4_no_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
+                              'qwen4exp.block_count': 40})
+        ext_mtp = self.root / 'mtp-qwen4.gguf'
+        gguf(ext_mtp, meta={'general.architecture': 'qwen4exp'}, tensor='blk.0.nextn.eh_proj.weight')
+        dmtp_dir = self.root / 'dmtp'
+        dmtp_dir.mkdir()
+        (dmtp_dir / 'config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'],
+            'hidden_size': 2048,
+            'block_size': 8,
+            'dflash_config': {'mtp_prefix': True, 'mtp': True},
+        }), encoding='utf-8')
+        (dmtp_dir / 'model.safetensors').write_bytes(b'{}')
+
+        # Embedded MTP + valid DMTP directory passes
+        ok = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                          DmtpDir=str(dmtp_dir))
+        self.assertTrue(ok['can_start'], ok)
+        self.assertEqual(ok['features'].get('dmtp'), 'present')
+        self.assertIn('poly_dmtp', {c['code'] for c in ok['checks'] if c['status'] == 'pass'})
+
+        # External MTP GGUF + DMTP directory on a plain Qwen4 GGUF passes
+        ok_ext = self.inspect(q4_no_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                              DraftModel=str(ext_mtp), DmtpDir=str(dmtp_dir))
+        self.assertTrue(ok_ext['can_start'], ok_ext)
+        self.assertEqual(ok_ext['features'].get('mtp'), 'external')
+        self.assertEqual(ok_ext['features'].get('dmtp'), 'present')
+
+        # Plain Qwen4 without embedded or external MTP rejects DMTP
+        no_mtp = self.inspect(q4_no_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                              DmtpDir=str(dmtp_dir))
+        self.assertFalse(no_mtp['can_start'])
+        self.assertIn('poly_dmtp_requires_mtp', {c['code'] for c in no_mtp['checks'] if c['status'] == 'error'})
+
+        # Geometry mismatch is rejected
+        bad_geo_dir = self.root / 'other' / 'dmtp_bad_geo'
+        bad_geo_dir.mkdir(parents=True)
+        (bad_geo_dir / 'config.json').write_text(json.dumps({
+            'hidden_size': 4096, 'dflash_config': {'mtp_prefix': True},
+        }), encoding='utf-8')
+        (bad_geo_dir / 'model.safetensors').write_bytes(b'{}')
+        bad_geo = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                               DmtpDir=str(bad_geo_dir))
+        self.assertFalse(bad_geo['can_start'])
+        self.assertIn('poly_dmtp_geometry_mismatch', {c['code'] for c in bad_geo['checks'] if c['status'] == 'error'})
+
+        # Non-Qwen4 architecture rejects DMTP
+        q35 = self.root / 'q35.gguf'
+        gguf(q35, meta={'general.architecture': 'qwen35moe'})
+        bad_arch = self.inspect(q35, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                                DmtpDir=str(dmtp_dir))
+        self.assertFalse(bad_arch['can_start'])
+        self.assertIn('poly_dmtp_arch_unsupported', {c['code'] for c in bad_arch['checks'] if c['status'] == 'error'})
+
+        # Auto discovery finds adjacent dmtp/, and gracefully warns/falls back when absent
+        ok_auto = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                               DmtpDir='auto')
+        self.assertTrue(ok_auto['can_start'], ok_auto)
+        self.assertEqual(ok_auto['features'].get('dmtp'), 'present')
+        (dmtp_dir / 'model.safetensors').unlink()
+        auto_fallback = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                                     DmtpDir='auto')
+        self.assertTrue(auto_fallback['can_start'], auto_fallback)
+        self.assertIn('poly_dmtp_auto_fallback', {c['code'] for c in auto_fallback['checks'] if c['status'] == 'warning'})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -138,7 +138,7 @@ def main():
     parser.add_argument("--recent", type=keep_tokens_arg)
     parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
     parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
-    parser.add_argument("--draft-method", choices=("none", "mtp", "guess"))
+    parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "guess"))
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
         parser.add_argument(flag.replace('--kvmem-', '--'), type=int)
     parser.add_argument("--score-agg", choices=("mean", "max"), default=None)
@@ -156,8 +156,18 @@ def main():
                         help="1..8 active requests in one GPU worker; each slot owns B+R KV")
     parser.add_argument("--draft-model", type=Path,
                         help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
-    parser.add_argument("--mtp-drafts", type=int, choices=range(4), default=0,
-                        help="opt-in MTP draft tokens (1..3); external --draft-model overrides embedded MTP when provided")
+    parser.add_argument("--dmtp-dir", type=str, default=None,
+                        help="Qwen4 DMTP safetensors directory (config.json + model.safetensors), or 'auto' for adjacent discovery with MTP-3 fallback")
+    parser.add_argument("--dmtp-weights", choices=("auto", "nvfp4", "q8", "bf16"), default="auto",
+                        help="DMTP weight format (default: auto = nvfp4 on sm_120+, q8 on sm_80/86/89 & HIP)")
+    parser.add_argument("--dmtp-full-window", type=str, default=None,
+                        help="DMTP layer-4 full-attention window cap: auto or non-negative integer")
+    parser.add_argument("--draft-screen", action="store_true",
+                        help="enable shared 2-bit shortlist draft LM head screening (+160 MiB VRAM)")
+    parser.add_argument("--leviathan", action="store_true",
+                        help="enable exact Leviathan rejection sampling for non-greedy speculative decode")
+    parser.add_argument("--mtp-drafts", type=int, choices=range(8), default=None,
+                        help="opt-in speculative draft tokens (1..3 for MTP, 1..7 for Qwen4 DMTP); external --draft-model overrides embedded MTP when provided")
     parser.add_argument("--vision-worker", type=Path, help="strata-vision executable; requires --mmproj")
     parser.add_argument("--mmproj", type=Path, help="matching multimodal projection GGUF; requires --vision-worker")
     parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
@@ -177,7 +187,66 @@ def main():
     args = parser.parse_args()
     if args.host_mib is None:
         args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 12288
-    draft_method = args.draft_method or ('mtp' if args.mtp_drafts else 'none')
+    dmtp_raw = (args.dmtp_dir or '').strip()
+    dmtp_auto = dmtp_raw.lower() == 'auto'
+    resolved_dmtp_dir = None
+    if dmtp_raw:
+        if dmtp_auto:
+            import model_health
+            if args.concurrency == 1:
+                resolved_dmtp_dir = model_health.find_adjacent_polystrata_dmtp_dir(args.model)
+            if resolved_dmtp_dir is None:
+                print(
+                    "KVMEM_DMTP fallback=mtp reason=no_local_dmtp_dir hint=Piggy12/Qwen4-35B-A3B-dmtp",
+                    file=sys.stderr,
+                )
+        else:
+            candidate = Path(dmtp_raw).resolve()
+            if not candidate.is_dir() or not (candidate / 'config.json').is_file():
+                parser.error('--dmtp-dir requires an existing DMTP directory containing config.json and model.safetensors')
+            has_sf = (candidate / 'model.safetensors').is_file() or any(
+                p.is_file() and p.suffix.lower() == '.safetensors' for p in candidate.iterdir()
+            )
+            if not has_sf:
+                parser.error('--dmtp-dir requires model.safetensors inside the DMTP directory')
+            resolved_dmtp_dir = candidate
+    if args.dmtp_full_window is not None:
+        fw = args.dmtp_full_window.strip().lower()
+        if fw != 'auto' and (not fw.isdigit()):
+            parser.error('--dmtp-full-window must be "auto" or a non-negative integer')
+    if args.draft_method == 'dmtp' and not dmtp_raw:
+        import model_health
+        resolved_dmtp_dir = model_health.find_adjacent_polystrata_dmtp_dir(args.model)
+        if resolved_dmtp_dir is None:
+            parser.error('--draft-method dmtp requires --dmtp-dir (or an adjacent local DMTP directory)')
+    dmtp_active = resolved_dmtp_dir is not None
+    if args.mtp_drafts is None:
+        if dmtp_active:
+            args.mtp_drafts = 7
+        elif dmtp_auto:
+            args.mtp_drafts = 3
+        elif args.draft_method == 'mtp':
+            args.mtp_drafts = 3
+        elif args.draft_method == 'guess':
+            args.mtp_drafts = 2
+        else:
+            args.mtp_drafts = 0
+    if dmtp_active:
+        if args.concurrency > 1:
+            parser.error('--dmtp-dir requires solo mode (--concurrency 1)')
+        if args.recall_strategy == 'layerwise':
+            parser.error('--dmtp-dir is not supported with layerwise recall')
+        if not 1 <= args.mtp_drafts <= 7:
+            parser.error('--dmtp-dir requires --mtp-drafts between 1 and 7')
+    elif dmtp_auto:
+        if args.mtp_drafts > 3:
+            args.mtp_drafts = 3
+    else:
+        if args.mtp_drafts > 3:
+            parser.error('--mtp-drafts > 3 requires Qwen4 --dmtp-dir (plain MTP supports 0..3)')
+    draft_method = args.draft_method or ('dmtp' if dmtp_active else ('mtp' if args.mtp_drafts else 'none'))
+    if dmtp_auto and not dmtp_active and draft_method == 'dmtp':
+        draft_method = 'mtp' if args.mtp_drafts else 'none'
     if (draft_method == 'none') != (args.mtp_drafts == 0):
         parser.error('draft method and physical draft count disagree')
     vision_residency = 'cpu' if args.vision_device == 'cpu' else ('overlay' if args.vision_elastic else 'resident')
@@ -301,7 +370,7 @@ def main():
             parser.error("--mcp-config requires an existing configuration file")
         frontend_args = ["--mcp-config", str(path.resolve())]
         del extra[index:index + 2]
-    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
+    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|dmtp(?:[-=]|$)|draft-screen(?:=|$)|leviathan(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
     if any(re.match(reserved, option) for option in extra):
         parser.error("worker arguments may not override the wrapper's model, memory or M1 capability settings")
     if args.mtp_drafts and "--no-draft" in extra:
@@ -355,6 +424,20 @@ def main():
         if not args.mtp_drafts or not args.draft_model.is_file() or args.draft_model.suffix.lower() != '.gguf':
             parser.error('--draft-model requires enabled MTP and an existing matching GGUF')
         worker_args += ['--draft-model', str(args.draft_model.resolve())]
+    if dmtp_active:
+        worker_args += ['--dmtp', str(resolved_dmtp_dir)]
+        if args.dmtp_weights != 'auto':
+            worker_args += ['--dmtp-weights', args.dmtp_weights]
+        if args.dmtp_full_window is not None:
+            worker_args += ['--dmtp-full-window', args.dmtp_full_window.strip().lower()]
+    if args.draft_screen:
+        if not args.mtp_drafts:
+            parser.error('--draft-screen requires enabled MTP or DMTP')
+        worker_args += ['--draft-screen']
+    if args.leviathan:
+        if not args.mtp_drafts:
+            parser.error('--leviathan requires enabled MTP or DMTP')
+        worker_args += ['--leviathan']
     if args.disk_path:
         worker_args += ["--kvmem-disk-path",str(args.disk_path.resolve()),"--kvmem-disk-mib",str(args.disk_mib)]
     if args.recall_strategy == 'layerwise':
@@ -394,10 +477,21 @@ def main():
         )
         if not ok_mtp:
             parser.error(f'{err[2]} ({err[3]})')
+    if dmtp_active and model_arch is not None:
+        import model_health
+        has_mtp = bool(args.draft_model) or (
+            isinstance(model_info, dict)
+            and any(name.endswith('.nextn.eh_proj.weight') for name in (model_info.get('names') or ()))
+        )
+        ok_dmtp, _cfg, err = model_health.validate_polystrata_dmtp_dir(
+            model_arch, model_info['metadata'] if model_info else {}, resolved_dmtp_dir, has_mtp=has_mtp,
+        )
+        if not ok_dmtp:
+            parser.error(f'{err[2]} ({err[3]})')
     needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
     inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
     qwen4_probe = model_arch == "qwen4exp"
-    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or qwen4_probe or args.draft_model)
+    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or qwen4_probe or args.draft_model or dmtp_active)
     if not args.dry_run and (strict_probe or needs_auto_keep):
         from launcher.worker import require_launch_features
         try:
@@ -414,6 +508,8 @@ def main():
                 launch_params = {**recall_parameters, 'CacheMinTokens': args.cache_min_tokens}
                 if model_arch:
                     launch_params['ModelArchitecture'] = model_arch
+                if dmtp_active:
+                    launch_params['DmtpDir'] = str(resolved_dmtp_dir)
                 require_launch_features(capabilities, launch_params)
                 if args.draft_model and is_homogeneous_mtp_arch:
                     if capabilities.get('external_mtp_gguf') is not True:
@@ -487,6 +583,10 @@ def main():
     config["reasoning_close_retry"] = args.reasoning_close_retry
     config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
     config["kvmem_mtp_drafts_max"] = args.mtp_drafts
+    config["kvmem_dmtp"] = dmtp_active
+    if dmtp_active:
+        config["kvmem_dmtp_dir"] = str(resolved_dmtp_dir)
+        config["kvmem_dmtp_weights"] = args.dmtp_weights
     config["client_reasoning_history"] = True
     config["kvmem_console_only"] = True
     config["kvmem_vram_reserve_mib"] = args.vram_reserve_mib

@@ -258,6 +258,24 @@
             "gemma4": "required_gguf"
           }
         },
+        "dmtp": {
+          "solo": true,
+          "batch": false,
+          "drafts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "architectures": [
+            "qwen4exp"
+          ],
+          "asset": "hf_safetensors_dir",
+          "optional_mtp_gguf": true
+        },
         "text": {
           "architectures": [
             "qwen35moe",
@@ -317,6 +335,21 @@
             "batch_drafts": false,
             "solo_drafts": true,
             "adaptive_kind": "native_cost"
+          },
+          "dmtp": {
+            "max_draft_tokens": 7,
+            "adaptive": true,
+            "ngram": false,
+            "max_concurrency": 1,
+            "max_devices": 1,
+            "draft_asset": "optional_gguf",
+            "dmtp_asset": "required_dir",
+            "batch_drafts": false,
+            "solo_drafts": true,
+            "adaptive_kind": "native_cost",
+            "model_architectures": [
+              "qwen4exp"
+            ]
           }
         },
         "schema_version": 1

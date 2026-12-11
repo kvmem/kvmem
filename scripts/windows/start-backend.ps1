@@ -39,10 +39,14 @@ param(
     [string]$KvTypeV,
     [ValidateRange(0, 15)][int]$MtpDrafts = 0,
     [switch]$AdaptiveMtp,
-    [ValidateSet('none', 'mtp', 'dflash2', 'guess')][string]$SpeculativeMode,
+    [ValidateSet('none', 'mtp', 'dmtp', 'dflash2', 'guess')][string]$SpeculativeMode,
     [ValidateRange(0, 15)][int]$DraftTokens,
     [ValidateSet('fixed', 'adaptive')][string]$DraftPolicy,
     [string]$DraftModel,
+    [string]$DmtpDir,
+    [ValidateSet('auto', 'nvfp4', 'q8', 'bf16')][string]$DmtpWeights = 'auto',
+    [switch]$DraftScreen,
+    [switch]$Leviathan,
     [switch]$FastPrefill,
     [ValidateRange(0, 63)][int]$NgramDrafts = 0,
     [ValidateRange(4, 64)][int]$NgramMinMatch = 12,
@@ -130,6 +134,7 @@ if ($Backend -eq 'polystrata') {
         images=@{residency=@('resident','overlay','cpu');overlay_backend='cuda'}
         inkling2=@{platform='windows-cuda-or-hip';kv=@('f16','fp8','q8_0');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$false;batch_fallback='ordinary_decode'}
+        dmtp=@{solo=$true;batch=$false;drafts=@(1..7);architectures=@('qwen4exp');asset='hf_safetensors_dir';optional_mtp_gguf=$true}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}
         query=@{scorers=@('page-softmax','meanq-cosine');bounded_replay=$true;tool_continuation='resident_pressure'}
     }
@@ -151,6 +156,9 @@ if ($Backend -eq 'ninfer' -and $CheckpointExtraRecomputeTokens -gt 0 -and
 }
 if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('BlockTokens')) {
     throw '-BlockTokens configures PolyStrata in this launcher'
+}
+if ($Backend -ne 'polystrata' -and @(@('DmtpDir','DmtpWeights','DraftScreen','Leviathan') | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count) {
+    throw '-DmtpDir, -DmtpWeights, -DraftScreen and -Leviathan configure PolyStrata only'
 }
 if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Reserve')) { $Reserve=2048 }
 if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Prefill')) { $Prefill=1024 }
