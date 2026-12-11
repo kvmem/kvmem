@@ -1,0 +1,1268 @@
+diff --git a/engine/src/poly/gemma4.cpp b/engine/src/poly/gemma4.cpp
+index 1d428f80fc06e9b004baee434728e869f98bd047..93540ebd02b5e6682032b20bfccf46d5d29491a0 100644
+--- a/engine/src/poly/gemma4.cpp
++++ b/engine/src/poly/gemma4.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include "runtime.hpp"
+ #include "vram_physical.hpp"
++#ifdef STRATA_KVMEM
++#include "kvmem_capture.hpp"
++#endif
+ #include "strata/poly/kernels.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+ 
+@@ -93,6 +96,16 @@ void Gemma4::load_geometry() {
+     const MetaValue* per_layer = find("embedding_length_per_layer_input");
+     need(!per_layer || per_layer->u == 0, "token embeddings of a layer's own");
+ 
++    n_attn_ = 0;
++    head_dim_ = dim_full_;
++    for (int il = 0; il < n_layer_; ++il) if (!swa_[size_t(il)]) {
++#ifdef STRATA_KVMEM
++        if (opt_.memory.budget && n_attn_ && n_kv_ != kv_[size_t(il)])
++            throw std::runtime_error("Gemma KVMem needs uniform global KV heads");
++#endif
++        n_kv_ = kv_[size_t(il)];
++        ++n_attn_;
++    }
+     // the dense MLP's width is its matrix's: a file may give it once a layer
+     const TensorInfo* gate = tensor(0, "ffn_gate.weight");
+     need(gate && gate->shape.size() == 2, "no blk.0.ffn_gate.weight");
+@@ -200,6 +213,7 @@ void Gemma4::load_layer(int il) {
+     auto has = [&](const char* n) { return tensor(il, n) != nullptr; };
+ 
+     B.swa = swa_[(size_t) il] != 0;
++    B.memory_layer = B.swa ? -1 : int(std::count(swa_.begin(), swa_.begin() + il, uint8_t(0)));
+     B.dim = B.swa ? dim_swa_ : dim_full_;
+     B.n_kv = kv_[(size_t) il];
+     B.n_rot = B.swa ? rot_swa_ : rot_full_;
+@@ -258,6 +272,11 @@ int Gemma4::widest() const {
+ // are one aligned load - which is also why the rings, one block for the whole model as the fp16 ones are, take two.
+ void Gemma4::alloc_caches() {
+     ring_ = std::min(opt_.max_context, window_ + rows_);
++#ifdef STRATA_KVMEM
++    // Provisional target rows may exceed a tiny prompt batch. Keep the whole
++    // accepted local window alive until keep() chooses the accepted prefix.
++    if (opt_.memory.budget) ring_=std::min(opt_.max_context,window_+std::max(rows_,opt_.window));
++#endif
+     keep_ = std::min(window_, ring_);
+     max_dim_ = std::max(dim_full_, dim_swa_);
+     if (int8()) {
+@@ -315,7 +334,7 @@ void Gemma4::alloc_caches() {
+         // fp16 cache the quantization replaced), as wide as the widest layer's rows and as long as that layer's
+         // rows.  --kv int8k needs only the keys' side: the values are the fp16 cache itself.
+         for (const Block& B : blocks_) {
+-            const size_t rows = B.swa ? (size_t) ring_ : (size_t) opt_.max_context;
++            const size_t rows = B.swa ? (size_t) ring_ : (size_t) cache_capacity();
+             twin_halves_ = std::max(twin_halves_, rows * (size_t) B.n_kv * B.dim);
+         }
+         if (vmm_) {
+@@ -358,7 +377,7 @@ void Gemma4::alloc_caches() {
+             B.k_f16 = sh_k_f16_;
+             B.v_f16 = sh_v_f16_;
+         }
+-        chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
++        chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * std::max(cache_capacity(), ring_)), 1, (size_t) rows_);
+         return;
+     }
+     size_t rings = 0;   // a window layer's rows are a ring, whatever the sequence's length
+@@ -379,7 +398,7 @@ void Gemma4::alloc_caches() {
+             B.vals = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
+         }
+     }
+-    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
++    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * std::max(cache_capacity(), ring_)), 1, (size_t) rows_);
+ }
+ 
+ Gemma4::~Gemma4() {
+@@ -395,9 +414,12 @@ Gemma4::~Gemma4() {
+ void Gemma4::twin_cover(size_t halves) {
+     if (halves <= twin_mapped_) return;
+     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
+-    size_t free_b = 0, total_b = 0;
+-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+-    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
++    size_t free_b = available_vram_bytes();
++    if (vram_physical_) {
++        size_t raw_free = 0, raw_total = 0;
++        ck(cudaMemGetInfo(&raw_free, &raw_total), "cudaMemGetInfo");
++        free_b = sizing_free_bytes(raw_free);   // --vram-physical: the card's own free VRAM (NVML)
++    }
+     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
+         free_b = vpool_bytes();
+@@ -432,7 +454,7 @@ void Gemma4::assign_scratch() {
+     vraw_ = fbuf(kv);
+     v_ = fbuf(kv);
+     att_ = fbuf(heads);
+-    score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
++    score_ = fbuf((size_t) chunk_ * n_head_ * std::max(cache_capacity(), ring_));
+     mlp_ = fbuf(n * n_embd_);
+     rin_ = fbuf(n * n_embd_);
+     if (!guess_.empty()) {   // one token at a time
+@@ -441,6 +463,27 @@ void Gemma4::assign_scratch() {
+         dg_up_ = fbuf((size_t) d_ff_);
+         dg_h_ = fbuf((size_t) d_ff_);
+     }
++#ifdef STRATA_KVMEM
++    if (opt_.memory.budget) {
++        memory_groups_ = size_t(cache_capacity()) / opt_.memory.block_tokens + 1;
++        // Normalized Q is consumed (including its ordered D2H copy) before
++        // attn_store(), and normalized K before attention uses score_. Reuse
++        // that scratch rather than displacing routed experts from VRAM. Tiny
++        // physical contexts can have less score scratch than a full Q batch.
++        const size_t score_floats=size_t(chunk_)*n_head_*cache_capacity();
++        memory_kpre_ = score_floats >= n * n_kv_ * head_dim_ ? score_ : fbuf(n * n_kv_ * head_dim_);
++        memory_qpre_ = score_floats >= n * n_head_ * head_dim_ ? score_ : fbuf(n * n_head_ * head_dim_);
++        const size_t key_count = memory_groups_ * n_attn_ * n_kv_ * head_dim_;
++        memory_stats_stride_=key_count+size_t(n_attn_)*n_head_*head_dim_;
++        memory_stats_all_ = fbuf(memory_stats_stride_*size_t(opt_.batch+1));
++        memory_ksums_=memory_stats_all_;
++        memory_qsums_ = memory_ksums_ ? memory_ksums_ + key_count : nullptr;
++        if (opt_.memory.mtp) {
++            memory_window_keys_ = fbuf(size_t(opt_.window) * n_attn_ * n_kv_ * head_dim_);
++        }
++    }
++#endif
++
+     // assign_scratch() runs twice (the first pass only counts), so this is guarded: without it the counting
+     // pass's pair is allocated and dropped.
+     if (int8() && !q8c_) {   // this call's queries in the cache's own form, for attend_int8's dp4a
+@@ -452,6 +495,150 @@ void Gemma4::assign_scratch() {
+     if (rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
+ }
+ 
++#ifdef STRATA_KVMEM
++void Gemma4::init_memory() {
++    std::vector<KvmemPlane> planes;
++    for (size_t il = 0; il < blocks_.size(); ++il)
++        if (!blocks_[il].swa) {
++            const auto& b=blocks_[il];
++            planes.push_back({uint32_t(il),b.keys,b.vals,b.k_code,b.k_delta,b.v_code,b.v_delta});
++        }
++    if(memory_) memory_->rebind(std::move(planes));
++    else memory_ = std::make_shared<KvmemMemory>(*this,std::move(planes),n_head_,n_kv_,head_dim_,1.f);
++    const size_t total = memory_groups_ * n_attn_ * n_kv_ * head_dim_ + size_t(n_attn_) * n_head_ * head_dim_;
++    if(!h_memory_stats_all_) {
++        h_memory_stats_all_=static_cast<float*>(hmalloc(total*size_t(opt_.batch+1)*sizeof(float),"KVMem statistics staging"));
++        if(opt_.memory.mtp)
++            h_memory_window_keys_=static_cast<float*>(hmalloc(size_t(n_attn_)*opt_.window*n_kv_*head_dim_*sizeof(float),
++                                                             "KVMem accepted window staging"));
++    }
++    memory_ksums_=memory_stats_all_+size_t(bound_)*memory_stats_stride_;
++    memory_qsums_=memory_ksums_+memory_groups_*n_attn_*n_kv_*head_dim_;
++    h_memory_stats_=h_memory_stats_all_+size_t(bound_)*memory_stats_stride_;
++    if(memory_feedback_.empty()) {
++        memory_page_stride_=uint32_t((cache_capacity()+opt_.memory.block_tokens-1)/opt_.memory.block_tokens);
++        const size_t samples=size_t((cache_capacity()+31)/32+8);
++        memory_feedback_.resize(size_t(opt_.batch+1));
++        for(auto& capture:memory_feedback_) {
++            capture.config=static_cast<int64_t*>(dmalloc(7*sizeof(int64_t),"KVMem attention capture coordinates"));
++            capture.rows=static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t),"KVMem attention sample rows"));
++            capture.mass=static_cast<float*>(dmalloc(samples*memory_page_stride_*sizeof(float),"KVMem sampled attention mass"));
++            capture.host=static_cast<float*>(hmalloc(samples*memory_page_stride_*sizeof(float),"KVMem attention feedback staging"));
++        }
++    }
++}
++void Gemma4::prepare_memory_capture(const int32_t* tokens,int n) {
++    // Full resident requests never consume captured Query rows. Avoid locking
++    // their maximum host workspace until an actual bounded Query needs it.
++    if(memory_->capture_query() && !h_memory_queries_)
++        h_memory_queries_=static_cast<float*>(hmalloc(size_t(n_attn_)*opt_.memory.query_max_tokens*n_head_*head_dim_*sizeof(float),
++                                                    "KVMem bounded Query staging"));
++    memory_->prepare_capture(tokens,n);
++    auto& capture=memory_feedback_.at(size_t(bound_));
++    const auto& rows=memory_->capture_samples();
++    if(!rows.empty()) {
++        ck(cudaMemcpyAsync(capture.rows,rows.data(),rows.size()*sizeof(uint32_t),cudaMemcpyHostToDevice,cs(st_)),
++            "KVMem attention sample rows");
++        ck(cudaMemsetAsync(capture.mass,0,rows.size()*memory_page_stride_*sizeof(float),cs(st_)),
++            "KVMem attention feedback clear");
++    }
++    feedback_call(*memory_,bound_,pos_,n);
++}
++void Gemma4::feedback_call(KvmemMemory& memory,int seq,int64_t first,int n) {
++    auto& capture=memory_feedback_.at(size_t(seq));
++    const auto& samples=memory.capture_samples();
++    const int64_t relative=first-memory.capture_begin();
++    const auto lo=std::lower_bound(samples.begin(),samples.end(),uint32_t(std::max<int64_t>(0,relative)));
++    const auto hi=std::lower_bound(lo,samples.end(),uint32_t(std::max<int64_t>(0,relative+n)));
++    const std::array<int64_t,7> config={first,memory.compact_position(first),memory.capture_begin(),
++        int64_t(memory.capture_map().size()),int64_t(memory.capture_pages().size()),lo-samples.begin(),memory_reaccept_?0:hi-lo};
++    // An empty sample range does not read any coordinates. Keep the device's
++    // zero-count sentinel across unsampled halves instead of launching a
++    // setter at every layer. The first call still initializes that sentinel.
++    if(config[6]==0 && capture.last[6]==0)return;
++    if(config!=capture.last) {
++        capture.last=config;
++        kvmem_capture_config(capture.config,config.data(),st_);
++    }
++}
++void Gemma4::memory_capture_call(int64_t first,int n) {
++    if(memory_ && !memory_drafting_)feedback_call(*memory_,bound_,first,n);
++}
++void Gemma4::clear_memory_capture() {
++    memory_capture_staged_ = false;
++    const size_t total = memory_groups_ * n_attn_ * n_kv_ * head_dim_ + size_t(n_attn_) * n_head_ * head_dim_;
++    ck(cudaMemsetAsync(memory_ksums_, 0, total * sizeof(float), cs(st_)), "KVMem statistics clear");
++}
++void Gemma4::stage_memory_capture(int n) {
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens-1) / opt_.memory.block_tokens;
++    const size_t width = groups * n_kv_ * head_dim_;
++    // A pitched D2H copy submits a separate transfer for each attention layer.
++    // At this boundary score_ is dead; pack there and submit one small transfer.
++    const size_t count=width*n_attn_;
++    if(count<=size_t(chunk_)*n_head_*cache_capacity()) {
++        kvmem_pack_key_sums(memory_ksums_,score_,n_kv_*head_dim_,int(groups),n_attn_,int(memory_groups_),st_);
++        ck(cudaMemcpyAsync(h_memory_stats_,score_,count*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),
++           "KVMem packed key statistics");
++    } else
++        ck(cudaMemcpy2DAsync(h_memory_stats_, width * sizeof(float), memory_ksums_,
++            memory_groups_ * n_kv_ * head_dim_ * sizeof(float), width * sizeof(float), n_attn_,
++            cudaMemcpyDeviceToHost, cs(st_)), "KVMem key statistics");
++    float* query = h_memory_stats_ + width * n_attn_;
++    const bool capture = memory_->capture_query();
++    if (capture)
++        ck(cudaMemcpyAsync(query, memory_qsums_, size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float),
++            cudaMemcpyDeviceToHost, cs(st_)), "KVMem query statistics");
++    const auto& attention=memory_feedback_.at(size_t(bound_));
++    const size_t samples=memory_->capture_samples().size(),pages=memory_->capture_pages().size();
++    if(samples)ck(cudaMemcpy2DAsync(attention.host,pages*sizeof(float),attention.mass,
++        memory_page_stride_*sizeof(float),pages*sizeof(float),samples,cudaMemcpyDeviceToHost,cs(st_)),
++        "KVMem native attention feedback");
++    memory_capture_staged_ = true;
++}
++void Gemma4::commit_memory_capture(int n) {
++    if (!memory_capture_staged_) {
++        stage_memory_capture(n);
++        ck(cudaStreamSynchronize(cs(st_)), "KVMem accepted capture");
++    }
++    // eval() staged these copies before its existing logits synchronization;
++    // read() reaches here without that synchronization and takes the branch
++    // above. Never publish CPU statistics from an incomplete device pass.
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens-1) / opt_.memory.block_tokens;
++    const size_t width = groups * n_kv_ * head_dim_;
++    float* query = h_memory_stats_ + width * n_attn_;
++    const bool capture = memory_->capture_query();
++    memory_->accept_capture(n,memory_feedback_.at(size_t(bound_)).host,uint32_t(memory_->capture_pages().size()));
++    memory_->commit(n,h_memory_stats_,width,capture?query:nullptr,capture?h_memory_queries_:nullptr,
++        capture?size_t(opt_.memory.query_max_tokens)*n_head_*head_dim_:0);
++}
++void Gemma4::commit_memory_window(int n) {
++    // Provisional rows are kept individually, including separate halves of a
++    // recorded window. Transfer the tiny window once and reduce its accepted
++    // prefix on the CPU, avoiding a kernel per layer followed by a pitched copy.
++    // Rejected rows are transferred but never enter authoritative statistics.
++    const size_t width = size_t(n_kv_) * head_dim_;
++    ck(cudaMemcpyAsync(h_memory_window_keys_,memory_window_keys_,size_t(n_attn_)*opt_.window*width*sizeof(float),
++                       cudaMemcpyDeviceToHost,cs(st_)),"KVMem accepted window keys");
++    const auto& attention=memory_feedback_.at(size_t(bound_));
++    const size_t samples=memory_->capture_samples().size(),pages=memory_->capture_pages().size();
++    if(samples)ck(cudaMemcpy2DAsync(attention.host,pages*sizeof(float),attention.mass,
++        memory_page_stride_*sizeof(float),pages*sizeof(float),samples,cudaMemcpyDeviceToHost,cs(st_)),
++        "KVMem accepted window attention");
++    ck(cudaStreamSynchronize(cs(st_)),"KVMem accepted window");
++    const size_t groups=(size_t(memory_batch_start_%opt_.memory.block_tokens)+n+opt_.memory.block_tokens-1)/opt_.memory.block_tokens;
++    std::fill_n(h_memory_stats_,size_t(n_attn_)*groups*width,0.f);
++    for(int il=0;il<n_attn_;++il)for(int row=0;row<n;++row) {
++        const size_t group=(size_t(memory_batch_start_%opt_.memory.block_tokens)+row)/opt_.memory.block_tokens;
++        float* sum=h_memory_stats_+(size_t(il)*groups+group)*width;
++        const float* key=h_memory_window_keys_+(size_t(il)*opt_.window+row)*width;
++        for(size_t d=0;d<width;++d)sum[d]+=key[d];
++    }
++    memory_capture_staged_=true;
++    commit_memory_capture(n);
++}
++#endif
++
++
+ // A sequence's rows are the full layers': a window layer's are part of its state (save_layer()).  Under --kv int8
+ // a row is its codes and, in a second array, a delta every kQ8_0Values of them; the two are saved one after the
+ // other, as the layer's other side is.
+@@ -638,7 +825,16 @@ void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
+ 
+ // The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never
+ // reads more than its window.
+-int Gemma4::head_key(int il, int n) const { return swa_[(size_t) il] ? 0 : room_key(n); }
++int Gemma4::head_key(int il, int n) const {
++#ifdef STRATA_KVMEM
++    if (memory_ && !swa_[size_t(il)]) {
++        const bool query=memory_->capture_query() && memory_->query_last(pos_,n)>memory_->query_first(pos_,n);
++        const bool feedback=memory_feedback_.at(size_t(bound_)).last[6]>0;
++        return 4*room_key(n)+2*int(query)+int(feedback);
++    }
++#endif
++    return swa_[size_t(il)] ? 0 : room_key(n);
++}
+ 
+ // One side of a layer's cache as the pair attend_int8 reads.  The fp16 pointers are null under --kv int8, so the
+ // attention asks for the side it wants rather than naming keys or vals itself.
+@@ -651,11 +847,17 @@ KvInt8 Gemma4::cache_int8(const Block& B, bool value) const {
+ // same shape, and under --kv int8 the codes and the deltas are two arrays either way.
+ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool value) {
+     const int width = B.n_kv * B.dim;
++#ifdef STRATA_KVMEM
++    if (memory_ && !B.swa) pos=memory_->compact_position(pos);
++    const long long* store_at=memory_ && B.swa ? at_+1 : at_;
++#else
++    const long long* store_at=at_;
++#endif
+     const bool q = int8() && (value ? !int8k() : true);   // this side's own format
+     if (q) {
+         int8_t* code = value ? B.v_code : B.k_code;
+         uint16_t* delta = value ? B.v_delta : B.k_delta;
+-        if (recording_) return store_int8_at(x, code, delta, B.n_kv, B.dim, n, at_, B.swa ? ring_ : 0, st_);
++        if (recording_) return store_int8_at(x, code, delta, B.n_kv, B.dim, n, store_at, B.swa ? ring_ : 0, st_);
+         if (!B.swa) return store_int8(x, code, delta, B.n_kv, B.dim, pos, n, st_);
+         const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
+         store_int8(x, code, delta, B.n_kv, B.dim, at, head, st_);
+@@ -663,7 +865,7 @@ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool valu
+         return;
+     }
+     uint16_t* cache = value ? B.vals : B.keys;
+-    if (recording_) return store_f16_at(x, cache, width, at_, n, B.swa ? ring_ : 0, st_);
++    if (recording_) return store_f16_at(x, cache, width, store_at, n, B.swa ? ring_ : 0, st_);
+     if (!B.swa) return store_f16(x, cache, width, pos, n, st_);
+     const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
+     store_f16(x, cache, width, at, head, st_);
+@@ -689,6 +891,11 @@ int64_t Gemma4::whole(int64_t at, int64_t m) const {
+ // are not scaled: the norms set their size.
+ void Gemma4::attn(Block& B, int64_t pos, int n) {
+     if (rows_of_) return attn_rows(B, n);
++#ifdef STRATA_KVMEM
++    // read() also visits heads layer-major, in several row-sized subcalls.
++    // Its frame spans the full read; each head must bind its own sample range.
++    if(memory_ && !B.swa && !recording_ && !memory_drafting_) memory_capture_call(pos,n);
++#endif
+     // a call is a picture or has no row of one (whole())
+     const Image* im = image_at(pos);
+     for (const Image& o : images_)
+@@ -696,13 +903,39 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+             throw std::logic_error("a picture's rows in a call with other rows");
+     const bool sees_all = B.swa && im != nullptr;
+     const float* freq = B.swa ? nullptr : fp(freq_);
+-    const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
++    const long long* at = recording_ ? at_ : nullptr;
++    const long long* rotary_at = at;
++#ifdef STRATA_KVMEM
++    if (memory_ && at) rotary_at = at + 1;
++#endif
+     lin(B.wq, xn_, qraw_, n, xq_);
++#ifdef STRATA_KVMEM
++    if (memory_ && !B.swa && memory_->capture_query() && memory_->query_last(pos,n)>memory_->query_first(pos,n)) {
++        head_norm_rope_capture(qraw_,B.dim,fp(B.q_norm),q_,memory_qpre_,B.dim,n_head_,B.n_rot,
++            B.theta_scale,pos,n,rms_eps_,st_,freq,nullptr,1,rotary_at);
++        const int from=memory_->query_first(pos,n), to=memory_->query_last(pos,n);
++        const size_t width=size_t(n_head_)*B.dim;
++        kvmem_query_sum(memory_qpre_,memory_qsums_+size_t(B.memory_layer)*width,int(width),from,to,st_);
++        ck(cudaMemcpyAsync(h_memory_queries_+(size_t(B.memory_layer)*opt_.memory.query_max_tokens+
++            size_t(memory_->query_offset(pos+from)))*width,memory_qpre_+size_t(from)*width,
++            size_t(to-from)*width*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),"Gemma Query capture");
++    } else
++#endif
+     head_norm_rope(qraw_, B.dim, fp(B.q_norm), q_, B.dim, n_head_, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
+-                   freq, nullptr, 1, at);
++                   freq, nullptr, 1, rotary_at);
+     lin(B.wk, xn_, kraw_, n, xq_);
++#ifdef STRATA_KVMEM
++    if (memory_ && !B.swa) {
++        float* normalized=memory_window_ ? memory_window_keys_+
++            (size_t(B.memory_layer)*opt_.window+size_t(pos-memory_batch_start_))*n_kv_*head_dim_ : memory_kpre_;
++        head_norm_rope_capture(kraw_,B.dim,fp(B.k_norm),k_,normalized,B.dim,B.n_kv,B.n_rot,
++            B.theta_scale,pos,n,rms_eps_,st_,freq,nullptr,1,rotary_at);
++        if (!memory_window_) kvmem_key_sums(normalized,memory_ksums_+size_t(B.memory_layer)*memory_groups_*n_kv_*head_dim_,
++            n_kv_*head_dim_,n,pos,memory_batch_start_,int(memory_groups_),int(opt_.memory.block_tokens),st_,rotary_at);
++    } else
++#endif
+     head_norm_rope(kraw_, B.dim, fp(B.k_norm), k_, B.dim, B.n_kv, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
+-                   freq, nullptr, 1, at);
++                   freq, nullptr, 1, rotary_at);
+     const float* values = kraw_;   // a layer without a value projection takes the keys'
+     if (B.wv.p) {
+         lin(B.wv, xn_, vraw_, n, xq_);
+@@ -711,6 +944,12 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+     head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, pos, n, rms_eps_, st_);
+     store(k_, B, pos, n, false);
+     store(v_, B, pos, n, true);
++#ifdef STRATA_KVMEM
++    if (memory_) {
++        if (B.swa && at) at=rotary_at;
++        if (!B.swa) pos=memory_->compact_position(pos);
++    }
++#endif
+     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
+     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company.
+     // Under --kv int8 a batch goes the other way round: the codes are converted to halves once per token - O(rows)
+@@ -727,7 +966,7 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+             uint16_t* v = B.v_f16;
+             if (int8k()) v = B.vals;   // --kv int8k: the values are the fp16 cache itself
+             else dequant_int8_to_f16(B.v_code, B.v_delta, B.v_f16, blocks, st_);
+-            attend_batch(blas_, q_, B.k_f16, v, pos, n, score_, (size_t) chunk_ * n_head_ * opt_.max_context,
++            attend_batch(blas_, q_, B.k_f16, v, pos, n, score_, (size_t) chunk_ * n_head_ * std::max(cache_capacity(), ring_),
+                          awork_, att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, sees_all);
+         } else if (int8k()) {
+             attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, pos, n, score_, chunk_, att_,
+@@ -739,11 +978,19 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+                       !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n));
+         }
+     } else if (n >= kStageRows)
+-        attend_batch(blas_, q_, B.keys, B.vals, pos, n, score_, (size_t) chunk_ * n_head_ * opt_.max_context, awork_,
++        attend_batch(blas_, q_, B.keys, B.vals, pos, n, score_, (size_t) chunk_ * n_head_ * std::max(cache_capacity(), ring_), awork_,
+                      att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, sees_all);
+     else
+         attend(q_, B.keys, B.vals, pos, n, score_, chunk_, att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring,
+                sees_all, at, !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n));
++#ifdef STRATA_KVMEM
++    if (memory_ && !B.swa) {
++        const auto& capture=memory_feedback_.at(size_t(bound_));
++        if(capture.last[6]>0) kvmem_page_mass(q_,B.keys,int8()?Kvq8{B.k_code,B.k_delta}:Kvq8{},B.dim,n_head_,B.n_kv,
++            int(capture.last[6]),capture.config,capture.rows,capture.mass,int(memory_page_stride_),
++            n_attn_,int(opt_.memory.block_tokens),st_,score_,size_t(chunk_)*n_head_*cache_capacity(),1.f);
++    }
++#endif
+     lin(B.wo, att_, ao_, n);
+ }
+ 
+@@ -765,14 +1012,36 @@ void Gemma4::attn_rows(Block& B, int n) {
+     for (int i = 0; i < n; ++i) {
+         const Row& r = rows_of_[i];
+         const long long* ai = at_ + 2 * i;
++        const long long* rotary_at=ai;
++        const long long* store_at=ai;
++        int64_t physical=r.pos;
++#ifdef STRATA_KVMEM
++        auto* managed=sequence_memory(r.seq);
++        if (managed) {
++            rotary_at=ai+1;
++            if (B.swa) store_at=ai+1;
++            else physical=managed->compact_position(r.pos);
++        }
++#endif
+         head_norm_rope(qraw_ + i * hq, B.dim, fp(B.q_norm), q_ + i * hq, B.dim, n_head_, B.n_rot, B.theta_scale, 0, 1,
+-                       rms_eps_, st_, freq, nullptr, 1, ai);
++                       rms_eps_, st_, freq, nullptr, 1, rotary_at);
++#ifdef STRATA_KVMEM
++        if (managed && !B.swa) {
++            head_norm_rope_capture(kraw_+i*kv,B.dim,fp(B.k_norm),k_+i*kv,memory_kpre_+i*kv,
++                B.dim,B.n_kv,B.n_rot,B.theta_scale,0,1,rms_eps_,st_,freq,nullptr,1,rotary_at);
++            kvmem_key_sums(memory_kpre_+i*kv,memory_stats_all_+size_t(r.seq)*memory_stats_stride_+
++                size_t(B.memory_layer)*memory_groups_*kv,int(kv),1,r.pos,r.pos,int(memory_groups_),
++                int(opt_.memory.block_tokens),st_);
++        } else
++#endif
+         head_norm_rope(kraw_ + i * kv, B.dim, fp(B.k_norm), k_ + i * kv, B.dim, B.n_kv, B.n_rot, B.theta_scale, 0, 1,
+-                       rms_eps_, st_, freq, nullptr, 1, ai);
++                       rms_eps_, st_, freq, nullptr, 1, rotary_at);
+         const int64_t keep = pos_;
+         pos_ = r.pos;
+-        const int sized = B.swa ? std::min(window_, opt_.max_context) : room(1);
++        int64_t padded=1024;while(padded<physical+1)padded*=2;
++        const int sized = B.swa ? std::min(window_, opt_.max_context) : int(std::min<int64_t>(padded,cache_capacity()));
+         pos_ = keep;
++        {
+         if (int8()) {
+             // A row reads and writes the codes of the sequence it belongs to, not the bound one's (seq_buf is how
+             // the fp16 path reaches them), and the values' side of a row is the codes the mode asks for: both
+@@ -781,29 +1050,42 @@ void Gemma4::attn_rows(Block& B, int n) {
+             uint16_t* kd8 = (uint16_t*) seq_buf(r.seq, B.k_delta);
+             // The row's own key goes to the cache at its own position (the ring's row included), as the fp16
+             // path's store_f16_at does: the position is the one the card holds for this row.
+-            store_int8_at(k_ + i * kv, kc8, kd8, B.n_kv, B.dim, 1, ai, ring, st_);
++            store_int8_at(k_ + i * kv, kc8, kd8, B.n_kv, B.dim, 1, store_at, ring, st_);
+             if (int8k()) {
+                 // The values are the fp16 cache: the row's own, at its own position.
+                 uint16_t* vc8 = (uint16_t*) seq_buf(r.seq, B.vals);
+-                store_f16_at(v_ + i * kv, vc8, (int) kv, ai, 1, ring, st_);
++                store_f16_at(v_ + i * kv, vc8, (int) kv, store_at, 1, ring, st_);
+                 // The queries' codes are the row's own (a row at a time, so the scratch's first row's worth).
+-                attend_int8_mixed(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, vc8, r.pos, 1, score_, chunk_,
+-                                  att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, ai, sized);
+-                continue;
++                attend_int8_mixed(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, vc8, physical, 1, score_, chunk_,
++                                  att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, store_at, sized);
++                goto feedback;
+             }
+             int8_t* vc8 = (int8_t*) seq_buf(r.seq, B.v_code);
+             uint16_t* vd8 = (uint16_t*) seq_buf(r.seq, B.v_delta);
+-            store_int8_at(v_ + i * kv, vc8, vd8, B.n_kv, B.dim, 1, ai, ring, st_);
+-            attend_int8(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, KvInt8{vc8, vd8}, r.pos, 1, score_, chunk_,
+-                        att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, ai, sized);
+-            continue;
++            store_int8_at(v_ + i * kv, vc8, vd8, B.n_kv, B.dim, 1, store_at, ring, st_);
++            attend_int8(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, KvInt8{vc8, vd8}, physical, 1, score_, chunk_,
++                        att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, store_at, sized);
++            goto feedback;
+         }
+         uint16_t* kc = (uint16_t*) seq_buf(r.seq, B.keys);
+         uint16_t* vc = (uint16_t*) seq_buf(r.seq, B.vals);
+-        store_f16_at(k_ + i * kv, kc, (int) kv, ai, 1, ring, st_);
+-        store_f16_at(v_ + i * kv, vc, (int) kv, ai, 1, ring, st_);
+-        attend(q_ + i * hq, kc, vc, r.pos, 1, score_, chunk_, att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window,
+-               ring, false, ai, sized);
++        store_f16_at(k_ + i * kv, kc, (int) kv, store_at, 1, ring, st_);
++        store_f16_at(v_ + i * kv, vc, (int) kv, store_at, 1, ring, st_);
++        attend(q_ + i * hq, kc, vc, physical, 1, score_, chunk_, att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window,
++               ring, false, store_at, sized);
++        }
++        feedback: ;
++#ifdef STRATA_KVMEM
++        if (managed && !B.swa) {
++            feedback_call(*managed,r.seq,r.pos,1);
++            const auto& capture=memory_feedback_.at(size_t(r.seq));
++            if(capture.last[6]>0) kvmem_page_mass(q_+i*hq,
++                int8()?nullptr:static_cast<uint16_t*>(seq_buf(r.seq,B.keys)),
++                int8()?Kvq8{static_cast<int8_t*>(seq_buf(r.seq,B.k_code)),static_cast<uint16_t*>(seq_buf(r.seq,B.k_delta))}:Kvq8{},
++                B.dim,n_head_,B.n_kv,1,capture.config,capture.rows,capture.mass,int(memory_page_stride_),
++                n_attn_,int(opt_.memory.block_tokens),st_,score_,size_t(chunk_)*n_head_*cache_capacity(),1.f);
++        }
++#endif
+     }
+     lin(B.wo, att_, ao_, n);
+ }
+@@ -904,19 +1186,23 @@ void Gemma4::draft_step(int32_t token, int i) {
+     lin(d_pre_, dxh_, x, 1);
+     for (const Guess& G : guess_) {
+         const Block& B = blocks_[(size_t) G.of];
++        int64_t cache_end=pos_-1;
++#ifdef STRATA_KVMEM
++        if (memory_ && !G.swa) cache_end=memory_->compact_position(pos_)-1;
++#endif
+         rms_norm(x, fp(G.attn_norm), xn_, a, 1, d_eps_, st_);
+         lin(G.wq, xn_, qraw_, 1);
+         head_norm_rope(qraw_, G.dim, fp(G.q_norm), q_, G.dim, n_head_, G.n_rot, G.theta_scale, pos_, 1, d_eps_, st_,
+                        G.swa ? nullptr : fp(d_freq_));
+         // a window layer's token attends itself and the window_ - 1 before it; the asking token has no row
+         if (int8k())
+-            attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, pos_ - 1, 1, score_, chunk_,
++            attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, cache_end, 1, score_, chunk_,
+                             att_, G.dim, n_head_, B.n_kv, 1.f, st_, G.swa ? window_ - 1 : 0, G.swa ? ring_ : 0);
+         else if (int8())
+-            attend_int8(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), cache_int8(B, true), pos_ - 1, 1, score_, chunk_,
++            attend_int8(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), cache_int8(B, true), cache_end, 1, score_, chunk_,
+                       att_, G.dim, n_head_, B.n_kv, 1.f, st_, G.swa ? window_ - 1 : 0, G.swa ? ring_ : 0);
+         else
+-            attend(q_, B.keys, B.vals, pos_ - 1, 1, score_, chunk_, att_, G.dim, n_head_, B.n_kv, 1.f, st_,
++            attend(q_, B.keys, B.vals, cache_end, 1, score_, chunk_, att_, G.dim, n_head_, B.n_kv, 1.f, st_,
+                    G.swa ? window_ - 1 : 0, G.swa ? ring_ : 0);
+         lin(G.wo, att_, ao_, 1);
+         rms_norm(ao_, fp(G.post_attn), cur_, a, 1, d_eps_, st_);
+diff --git a/engine/src/poly/gemma4.hpp b/engine/src/poly/gemma4.hpp
+index 6b88ca5bd3dc7e4ff756c01baad35c67289a49a6..0ed0f1ac954785854db14ee887fc88bcde8a2177 100644
+--- a/engine/src/poly/gemma4.hpp
++++ b/engine/src/poly/gemma4.hpp
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include "engine.hpp"
++#include <array>
+ #include "strata/poly/kernels.hpp"   // KvInt8: what cache_int8() hands the attention under --kv int8
+ 
+ namespace strata::poly {
+@@ -26,6 +27,15 @@ public:
+     int64_t whole(int64_t at, int64_t m) const override;
+ 
+ protected:
++#ifdef STRATA_KVMEM
++    void init_memory() override;
++    void clear_memory_capture() override;
++    void prepare_memory_capture(const int32_t*,int) override;
++    void memory_capture_call(int64_t,int) override;
++    void stage_memory_capture(int n) override;
++    void commit_memory_capture(int n) override;
++    void commit_memory_window(int n) override;
++#endif
+     void load_geometry() override;
+     void load_layer(int il) override;
+     void begin_pass() override;
+@@ -58,6 +68,7 @@ private:
+ 
+     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
+     struct Block {
++        int memory_layer = -1;
+         bool swa = false;   ///< attends a sliding window; its caches are rings
+         int dim = 0, n_kv = 0, n_rot = 0;   ///< a head's width, the heads that have keys of their own
+         float theta_scale = 0;
+@@ -114,6 +125,28 @@ private:
+     Dev freq_;         ///< the full layers' rotary frequency factors
+     int chunk_ = 1;    ///< tokens the attention takes at a time
+ 
++    int n_attn_ = 0, n_kv_ = 0, head_dim_ = 0;
++#ifdef STRATA_KVMEM
++    float *memory_kpre_ = nullptr, *memory_qpre_ = nullptr;
++    float *memory_ksums_ = nullptr, *memory_qsums_ = nullptr, *h_memory_stats_ = nullptr;
++    size_t memory_groups_ = 0;
++    bool memory_capture_staged_ = false;
++    float* memory_window_keys_ = nullptr;
++    float* h_memory_window_keys_ = nullptr;
++    float* h_memory_queries_ = nullptr;
++    float *memory_stats_all_ = nullptr, *h_memory_stats_all_ = nullptr;
++    size_t memory_stats_stride_ = 0;
++    struct FeedbackBuffers {
++        int64_t* config=nullptr;
++        int32_t* rows=nullptr;
++        float *mass=nullptr,*host=nullptr;
++        std::array<int64_t,7> last={-1,-1,-1,-1,-1,-1,-1};
++    };
++    std::vector<FeedbackBuffers> memory_feedback_;
++    uint32_t memory_page_stride_=0;
++    void feedback_call(KvmemMemory&,int,int64_t,int);
++#endif
++
+     // device scratch
+     float *qraw_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *vraw_ = nullptr, *v_ = nullptr,
+           *att_ = nullptr, *score_ = nullptr, *mlp_ = nullptr, *rin_ = nullptr;
+diff --git a/engine/src/poly/qwen35.cpp b/engine/src/poly/qwen35.cpp
+index d6ab7daec3673e6975658ded0b194dae942ea3f1..baf2111d3b1a2f62ca950d6dafd4f4e9e211e06a 100644
+--- a/engine/src/poly/qwen35.cpp
++++ b/engine/src/poly/qwen35.cpp
+@@ -5,6 +5,9 @@
+ #include "q35_scratch_arena.hpp"
+ 
+ #include "fattn.hpp"
++#ifdef STRATA_KVMEM
++#include "kvmem_capture.hpp"
++#endif
+ 
+ #include "runtime.hpp"
+ #include "strata/poly/kernels.hpp"
+@@ -164,6 +167,9 @@ void Qwen35::load_layer(int il) {
+         B.q_norm = f32("attn_q_norm.weight", head_dim_);
+         B.k_norm = f32("attn_k_norm.weight", head_dim_);
+         B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
++#ifdef STRATA_KVMEM
++        B.memory_layer = n_attn_;
++#endif
+         ++n_attn_;
+     }
+     load_moe(il);
+@@ -205,7 +211,11 @@ void Qwen35::alloc_caches() {
+     // scales a sequence.  The cache grows kKvGrow rows at a time in whole 2 MB pieces of each array, and 44 arrays
+     // of Qwen3.6's took 132 MB a sequence for its first rows where these two take 48 MB.  A streamed cache (ring)
+     // keeps each layer's rows apart: its ring rows are not the sequence's rows, so there is no shared array for it.
+-    if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0) {
++    if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0
++#ifdef STRATA_KVMEM
++        && !opt_.memory.budget
++#endif
++    ) {
+         int attn = 0;
+         for (int il = 0; il < (int) blocks_.size(); ++il) attn += runs(il) && !blocks_[(size_t) il].gdn;
+         kv_rs_ = size_t(attn) * 2 * width;
+@@ -274,7 +284,7 @@ void Qwen35::alloc_caches() {
+     }
+     // a block of guesses attends in one launch (attn_block_pass())
+     const size_t fewest = mask_ >= 0 ? std::min(opt_.window, rows_) : 1;
+-    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), fewest, (size_t) rows_);
++    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * cache_capacity()), fewest, (size_t) rows_);
+     if (axes_) return;   // bind(): a call's scratch is every sequence's
+     if (basinkv_on() && basin_idx > 0 && basinkvs_.empty()) {
+         BasinKvConfig cfg;
+@@ -331,7 +341,7 @@ void Qwen35::alloc_caches() {
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+     // The attention's scores, sized for the context and not for a call's tokens: apart from the scratch, so that its
+     // two layouts (scratch_layouts()) share them.  In each they were 64 MB of Qwen3.6's at 131,072 tokens.
+-    score_ = (float*) dmalloc((size_t) chunk_ * n_head_ * opt_.max_context * sizeof(float), "the attention's scores");
++    score_ = (float*) dmalloc((size_t) chunk_ * n_head_ * cache_capacity() * sizeof(float), "the attention's scores");
+ #endif
+     if (ring > 0) {
+         // --kv-resident: the staging buffers for the cold rows (two of each, ping-pong), the q4_0 write stage, a
+@@ -401,6 +411,8 @@ void Qwen35::assign_scratch() {
+     // Metal retains its existing balanced allocation policy.
+ #if defined(STRATA_GPU_METAL)
+     constexpr bool scratch_alias = false;
++#elif defined(STRATA_KVMEM)
++    const bool scratch_alias = !opt_.memory.budget;
+ #else
+     constexpr bool scratch_alias = true;
+ #endif
+@@ -427,28 +439,43 @@ void Qwen35::assign_scratch() {
+         att_ = at(layout.b[5]);
+         if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
+     } else {
+-        proj_ = fbuf(n * conv_dim_);
+-        qkv_ = fbuf(n * conv_dim_);
+-        z_ = fbuf(n * d_inner_);
+-        alpha_ = fbuf(n * v_heads_);
+-        beta_ = fbuf(n * v_heads_);
+-        gated_ = fbuf(n * d_inner_);
+-
+-        qg_ = fbuf(2 * heads);
+-        q_ = fbuf(heads);
+-        kraw_ = fbuf(kv);
+-        k_ = fbuf(kv);
+-        v_ = fbuf(kv);
+-        att_ = fbuf(heads);
++        proj_ = elastic_fbuf(n * conv_dim_, size_t(kStageRows) * conv_dim_);
++        qkv_ = elastic_fbuf(n * conv_dim_, size_t(kStageRows) * conv_dim_);
++        z_ = elastic_fbuf(n * d_inner_, size_t(kStageRows) * d_inner_);
++        alpha_ = elastic_fbuf(n * v_heads_, size_t(kStageRows) * v_heads_);
++        beta_ = elastic_fbuf(n * v_heads_, size_t(kStageRows) * v_heads_);
++        gated_ = elastic_fbuf(n * d_inner_, size_t(kStageRows) * d_inner_);
++
++        qg_ = elastic_fbuf(2 * heads, size_t(kStageRows) * 2 * n_head_ * head_dim_);
++        q_ = elastic_fbuf(heads, size_t(kStageRows) * n_head_ * head_dim_);
++        kraw_ = elastic_fbuf(kv, size_t(kStageRows) * n_kv_ * head_dim_);
++        k_ = elastic_fbuf(kv, size_t(kStageRows) * n_kv_ * head_dim_);
++        v_ = elastic_fbuf(kv, size_t(kStageRows) * n_kv_ * head_dim_);
++        att_ = elastic_fbuf(heads, size_t(kStageRows) * n_head_ * head_dim_);
+     }
+ #if defined(STRATA_GPU_METAL)
+     if (!opt_.metal_balanced)
+ #endif
+     {
+ #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+-        score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);   // else alloc_caches()'s
++        score_ = fbuf((size_t) chunk_ * n_head_ * cache_capacity());   // else alloc_caches()'s
+ #endif
+         if (!scratch_alias && buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
++#ifdef STRATA_KVMEM
++        if (opt_.memory.budget) {
++            // Normalized Q is consumed (including its ordered D2H copy) before
++            // attn_store(), and normalized K before attention uses score_. Reuse
++            // that scratch rather than displacing routed experts from VRAM. Tiny
++            // physical contexts can have less score scratch than a full Q batch.
++            const size_t score_floats=size_t(chunk_)*n_head_*cache_capacity();
++            memory_kpre_ = score_floats>=kv ? score_ : fbuf(kv);
++            memory_qpre_ = score_floats>=heads ? score_ : fbuf(heads);
++            if (opt_.memory.mtp) {
++                memory_window_keys_ = fbuf(size_t(opt_.window) * n_attn_ * n_kv_ * head_dim_);
++                memory_first_draft_ = fbuf(size_t(n_kv_)*head_dim_);
++            }
++        }
++#endif
+         if (buf_rows_ >= kStageRows && codes_read()) {
+             // the K and V blocks a q8 prompt batch dequantizes, side by side; work_halves_ halves each
+             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
+@@ -482,7 +509,7 @@ void Qwen35::assign_scratch() {
+     // keeps the old path without a word, unless STRATA_FATTN=1 asked for it.
+     const char* fa = std::getenv("STRATA_FATTN");
+     if (buf_rows_ >= kStageRows && !(fa && std::atoi(fa) == 0) && !fattn_) {   // assign_scratch() runs twice: say it once
+-        fattn_ = fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, (size_t) chunk_ * n_head_ * opt_.max_context);
++        fattn_ = fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, (size_t) chunk_ * n_head_ * cache_capacity());
+         if (fattn_ || (fa && std::atoi(fa) == 1))
+             std::fprintf(stderr, "strata-poly: STRATA_FATTN: prompt attention %s\n",
+                          fattn_ ? "through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)"
+@@ -493,7 +520,7 @@ void Qwen35::assign_scratch() {
+     // STRATA_FDEC=1 from the first position, as the opt-in was.  At 100K Qwen3.6 wrote 230 tokens/s instead of 106.
+     const char* fd = std::getenv("STRATA_FDEC");
+     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
+-        fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, (size_t) chunk_ * n_head_ * opt_.max_context);
++        fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, cache_capacity(), (size_t) chunk_ * n_head_ * cache_capacity());
+         fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
+         if (fdec_ || (fd && std::atoi(fd) == 1))
+             std::fprintf(stderr, "strata-poly: STRATA_FDEC: decode attention %s\n",
+@@ -517,6 +544,167 @@ void Qwen35::assign_scratch() {
+     sg_ = fbuf(n);
+ }
+ 
++#ifdef STRATA_KVMEM
++void Qwen35::init_memory() {
++    std::vector<KvmemPlane> planes;
++    for (size_t il = 0; il < blocks_.size(); ++il)
++        if (!blocks_[il].gdn) {
++            const auto& b=blocks_[il];
++            planes.push_back({uint32_t(il),b.keys,b.vals,b.k_codes,b.k_scales,b.v_codes,b.v_scales});
++        }
++    if(memory_) memory_->rebind(std::move(planes));
++    else memory_ = std::make_shared<KvmemMemory>(*this,std::move(planes),n_head_,n_kv_,head_dim_);
++    if (!memory_stats_all_) {
++        memory_groups_ = size_t(cache_capacity()) / opt_.memory.block_tokens + 1;
++        const size_t key_count = memory_groups_ * n_attn_ * n_kv_ * head_dim_;
++        memory_stats_stride_ = key_count + size_t(n_attn_) * n_head_ * head_dim_;
++        const size_t bytes = memory_stats_stride_ * size_t(opt_.batch + 1) * sizeof(float);
++        // Capture clears these before the forward pass can switch scratch layouts.
++        memory_stats_all_ = static_cast<float*>(dmalloc(bytes, "KVMem attention statistics"));
++        h_memory_stats_all_ = static_cast<float*>(hmalloc(bytes, "KVMem statistics staging"));
++        if(opt_.memory.mtp)
++            h_memory_window_keys_=static_cast<float*>(hmalloc(size_t(n_attn_)*opt_.window*n_kv_*head_dim_*sizeof(float),
++                                                             "KVMem accepted window staging"));
++    }
++    memory_ksums_=memory_stats_all_+size_t(bound_)*memory_stats_stride_;
++    memory_qsums_=memory_ksums_+memory_groups_*n_attn_*n_kv_*head_dim_;
++    h_memory_stats_=h_memory_stats_all_+size_t(bound_)*memory_stats_stride_;
++    if(memory_feedback_.empty()) {
++        memory_page_stride_=uint32_t((cache_capacity()+opt_.memory.block_tokens-1)/opt_.memory.block_tokens);
++        const size_t samples=size_t((cache_capacity()+31)/32+8);
++        memory_feedback_.resize(size_t(opt_.batch+1));
++        for(auto& capture:memory_feedback_) {
++            capture.config=static_cast<int64_t*>(dmalloc(7*sizeof(int64_t),"KVMem attention capture coordinates"));
++            capture.rows=static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t),"KVMem attention sample rows"));
++            capture.mass=static_cast<float*>(dmalloc(samples*memory_page_stride_*sizeof(float),"KVMem sampled attention mass"));
++            capture.host=static_cast<float*>(hmalloc(samples*memory_page_stride_*sizeof(float),"KVMem attention feedback staging"));
++        }
++    }
++}
++void Qwen35::prepare_memory_capture(const int32_t* tokens,int n) {
++    // Full resident requests never consume captured Query rows. Avoid locking
++    // their maximum host workspace until an actual bounded Query needs it.
++    if(memory_->capture_query() && !h_memory_queries_)
++        h_memory_queries_=static_cast<float*>(hmalloc(size_t(n_attn_)*opt_.memory.query_max_tokens*n_head_*head_dim_*sizeof(float),
++                                                    "KVMem bounded Query staging"));
++    memory_->prepare_capture(tokens,n);
++    auto& capture=memory_feedback_.at(size_t(bound_));
++    const auto& rows=memory_->capture_samples();
++    if(!rows.empty()) {
++        ck(cudaMemcpyAsync(capture.rows,rows.data(),rows.size()*sizeof(uint32_t),cudaMemcpyHostToDevice,cs(st_)),
++            "KVMem attention sample rows");
++        ck(cudaMemsetAsync(capture.mass,0,rows.size()*memory_page_stride_*sizeof(float),cs(st_)),
++            "KVMem attention feedback clear");
++    }
++    feedback_call(*memory_,bound_,pos_,n);
++}
++void Qwen35::feedback_call(KvmemMemory& memory,int seq,int64_t first,int n) {
++    auto& capture=memory_feedback_.at(size_t(seq));
++    const auto& samples=memory.capture_samples();
++    const int64_t relative=first-memory.capture_begin();
++    const auto lo=std::lower_bound(samples.begin(),samples.end(),uint32_t(std::max<int64_t>(0,relative)));
++    const auto hi=std::lower_bound(lo,samples.end(),uint32_t(std::max<int64_t>(0,relative+n)));
++    const std::array<int64_t,7> config={first,memory.compact_position(first),memory.capture_begin(),
++        int64_t(memory.capture_map().size()),int64_t(memory.capture_pages().size()),lo-samples.begin(),memory_reaccept_?0:hi-lo};
++    // An empty sample range does not read any coordinates. Keep the device's
++    // zero-count sentinel across unsampled halves instead of launching a
++    // setter at every layer. The first call still initializes that sentinel.
++    if(config[6]==0 && capture.last[6]==0)return;
++    if(config!=capture.last) {
++        capture.last=config;
++        kvmem_capture_config(capture.config,config.data(),st_);
++    }
++}
++void Qwen35::memory_capture_call(int64_t first,int n) {
++    if(memory_ && !memory_drafting_)feedback_call(*memory_,bound_,first,n);
++}
++void Qwen35::capture_reused_memory_draft() {
++    const size_t width=size_t(n_kv_)*head_dim_;
++    // The native ahead_pos/ahead_tok proof already admitted this draft KV row.
++    // Reuse its normalized key statistics too, rather than recomputing the
++    // draft input and its K/V projections after target acceptance.
++    if(memory_window_)
++        ck(cudaMemcpyAsync(memory_window_keys_+size_t(n_attn_-1)*opt_.window*width,
++            memory_first_draft_,width*sizeof(float),cudaMemcpyDeviceToDevice,cs(st_)),
++            "KVMem accepted first draft key");
++    else
++        kvmem_key_sums(memory_first_draft_,memory_ksums_+size_t(n_attn_-1)*memory_groups_*width,
++            int(width),1,pos_,memory_batch_start_,int(memory_groups_),int(opt_.memory.block_tokens),st_);
++}
++void Qwen35::clear_memory_capture() {
++    memory_capture_staged_ = false;
++    const size_t total = memory_groups_ * n_attn_ * n_kv_ * head_dim_ + size_t(n_attn_) * n_head_ * head_dim_;
++    ck(cudaMemsetAsync(memory_ksums_, 0, total * sizeof(float), cs(st_)), "KVMem statistics clear");
++}
++void Qwen35::stage_memory_capture(int n) {
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens-1) / opt_.memory.block_tokens;
++    const size_t width = groups * n_kv_ * head_dim_;
++    // A pitched D2H copy submits a separate transfer for each attention layer.
++    // At this boundary score_ is dead; pack there and submit one small transfer.
++    const size_t count=width*n_attn_;
++    if(count<=size_t(chunk_)*n_head_*cache_capacity()) {
++        kvmem_pack_key_sums(memory_ksums_,score_,n_kv_*head_dim_,int(groups),n_attn_,int(memory_groups_),st_);
++        ck(cudaMemcpyAsync(h_memory_stats_,score_,count*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),
++           "KVMem packed key statistics");
++    } else
++        ck(cudaMemcpy2DAsync(h_memory_stats_, width * sizeof(float), memory_ksums_,
++            memory_groups_ * n_kv_ * head_dim_ * sizeof(float), width * sizeof(float), n_attn_,
++            cudaMemcpyDeviceToHost, cs(st_)), "KVMem key statistics");
++    float* query = h_memory_stats_ + width * n_attn_;
++    const bool capture = memory_->capture_query();
++    if (capture)
++        ck(cudaMemcpyAsync(query, memory_qsums_, size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float),
++            cudaMemcpyDeviceToHost, cs(st_)), "KVMem query statistics");
++    const auto& attention=memory_feedback_.at(size_t(bound_));
++    const size_t samples=memory_->capture_samples().size(),pages=memory_->capture_pages().size();
++    if(samples)ck(cudaMemcpy2DAsync(attention.host,pages*sizeof(float),attention.mass,
++        memory_page_stride_*sizeof(float),pages*sizeof(float),samples,cudaMemcpyDeviceToHost,cs(st_)),
++        "KVMem native attention feedback");
++    memory_capture_staged_ = true;
++}
++void Qwen35::commit_memory_capture(int n) {
++    if (!memory_capture_staged_) {
++        stage_memory_capture(n);
++        ck(cudaStreamSynchronize(cs(st_)), "KVMem accepted capture");
++    }
++    // eval() staged these copies before its existing logits synchronization;
++    // read() reaches here without that synchronization and takes the branch
++    // above. Never publish CPU statistics from an incomplete device pass.
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens-1) / opt_.memory.block_tokens;
++    const size_t width = groups * n_kv_ * head_dim_;
++    float* query = h_memory_stats_ + width * n_attn_;
++    const bool capture = memory_->capture_query();
++    memory_->accept_capture(n,memory_feedback_.at(size_t(bound_)).host,uint32_t(memory_->capture_pages().size()));
++    memory_->commit(n,h_memory_stats_,width,capture?query:nullptr,capture?h_memory_queries_:nullptr,
++        capture?size_t(opt_.memory.query_max_tokens)*n_head_*head_dim_:0);
++}
++void Qwen35::commit_memory_window(int n) {
++    // Provisional rows are kept individually, including separate halves of a
++    // recorded window. Transfer the tiny window once and reduce its accepted
++    // prefix on the CPU, avoiding a kernel per layer followed by a pitched copy.
++    // Rejected rows are transferred but never enter authoritative statistics.
++    const size_t width = size_t(n_kv_) * head_dim_;
++    ck(cudaMemcpyAsync(h_memory_window_keys_,memory_window_keys_,size_t(n_attn_)*opt_.window*width*sizeof(float),
++                       cudaMemcpyDeviceToHost,cs(st_)),"KVMem accepted window keys");
++    const auto& attention=memory_feedback_.at(size_t(bound_));
++    const size_t samples=memory_->capture_samples().size(),pages=memory_->capture_pages().size();
++    if(samples)ck(cudaMemcpy2DAsync(attention.host,pages*sizeof(float),attention.mass,
++        memory_page_stride_*sizeof(float),pages*sizeof(float),samples,cudaMemcpyDeviceToHost,cs(st_)),
++        "KVMem accepted window attention");
++    ck(cudaStreamSynchronize(cs(st_)),"KVMem accepted window");
++    const size_t groups=(size_t(memory_batch_start_%opt_.memory.block_tokens)+n+opt_.memory.block_tokens-1)/opt_.memory.block_tokens;
++    std::fill_n(h_memory_stats_,size_t(n_attn_)*groups*width,0.f);
++    for(int il=0;il<n_attn_;++il)for(int row=0;row<n;++row) {
++        const size_t group=(size_t(memory_batch_start_%opt_.memory.block_tokens)+row)/opt_.memory.block_tokens;
++        float* sum=h_memory_stats_+(size_t(il)*groups+group)*width;
++        const float* key=h_memory_window_keys_+(size_t(il)*opt_.window+row)*width;
++        for(size_t d=0;d<width;++d)sum[d]+=key[d];
++    }
++    memory_capture_staged_=true;
++    commit_memory_capture(n);
++}
++#endif
++
+ // A recurrent layer's convolution and delta-rule state lie one behind the other in state_ (alloc_caches()).
+ void Qwen35::save_layer(int il, int64_t, uint8_t* dst) {
+     const Block& B = blocks_[(size_t) il];
+@@ -536,6 +724,9 @@ size_t Qwen35::card_row_bytes() const {
+ }
+ 
+ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
++#ifdef STRATA_KVMEM
++    if (memory_) throw std::logic_error("KVMem owns native row archives; legacy conversation serialization is disabled");
++#endif
+     if (first < 0 || n < 0 || first + n > opt_.max_context)
+         throw std::logic_error("save_rows: the rows are outside the context");
+     ck(cudaStreamSynchronize(cs(st_)), "save rows");
+@@ -698,6 +889,9 @@ void Qwen35::load_extra(const uint8_t*, int64_t pos) {
+ }
+ 
+ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
++#ifdef STRATA_KVMEM
++    if (memory_) throw std::logic_error("KVMem owns native row archives; legacy conversation restoration is disabled");
++#endif
+     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
+         throw std::logic_error("load_rows: the rows are outside what was saved");
+     cover(first + n);
+@@ -907,8 +1101,31 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+     const int32_t* axes = turns(pos, n, &first);
+     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
+     lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
+-                   nullptr, axes, sections_, at ? at + 1 : nullptr);
++#ifdef STRATA_KVMEM
++    if (memory_) {
++        float* normalized=memory_kpre_;
++        // Unrecorded standalone single-token eval needs no reduction. Do not
++        // specialize recorded heads on host-only frame/acceptance state.
++        const bool direct_sum=!opt_.graphs && !memory_batch_ && !memory_window_ && !memory_drafting_ && n==1;
++        if(direct_sum)normalized=memory_ksums_+size_t(B.memory_layer)*memory_groups_*n_kv_*head_dim_;
++        if(memory_window_ && !memory_drafting_) {
++            const auto offset=pos-memory_batch_start_;
++            if(offset<0 || offset+n>opt_.window)throw std::logic_error("KVMem speculative key rows exceed the window");
++            normalized=memory_window_keys_+(size_t(B.memory_layer)*opt_.window+size_t(offset))*n_kv_*head_dim_;
++        }
++        head_norm_rope_capture(kraw_, head_dim_, fp(B.k_norm), k_, normalized, head_dim_, n_kv_, n_rot_,
++            theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++        if(memory_drafting_ && B.memory_layer==n_attn_-1 && pos==pos_)
++            ck(cudaMemcpyAsync(memory_first_draft_,memory_kpre_,size_t(n_kv_)*head_dim_*sizeof(float),
++                cudaMemcpyDeviceToDevice,cs(st_)),"KVMem reusable first draft key");
++        if (!memory_drafting_ && !memory_window_ && !direct_sum) {
++                kvmem_key_sums(memory_kpre_, memory_ksums_ + size_t(B.memory_layer) * memory_groups_ * n_kv_ * head_dim_,
++                    n_kv_ * head_dim_, n, pos, memory_batch_start_, int(memory_groups_), int(opt_.memory.block_tokens), st_, at ? at + 1 : nullptr);
++        }
++    } else
++#endif
++        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
++                       nullptr, axes, sections_, at ? at + 1 : nullptr);
+     if (basinkv_on()) {
+         BasinKvPool* pool = basinkv_cur();
+         if (!pool) throw std::logic_error("Qwen35 BasinKV: missing current sequence pool");
+@@ -924,6 +1141,10 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+         }
+         return;
+     }
++    int64_t compact = pos;
++#ifdef STRATA_KVMEM
++    if (memory_) compact = memory_->compact_position(pos);
++#endif
+     if (kv_ring() > 0) {
+         store_ring(B, pos, n, k_, v_);
+         return;
+@@ -950,15 +1171,15 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+             store_q8_at(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, at, n, 0, st_, kv_rs_);
+             store_q8_at(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, at, n, 0, st_, kv_rs_);
+         } else {
+-            store_q8(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, pos, n, st_, kv_rs_);
+-            store_q8(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, pos, n, st_, kv_rs_);
++            store_q8(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, compact, n, st_, kv_rs_);
++            store_q8(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, compact, n, st_, kv_rs_);
+         }
+     } else if (at) {
+         store_f16_at(k_, B.keys, n_kv_ * head_dim_, at, n, 0, st_);
+         store_f16_at(v_, B.vals, n_kv_ * head_dim_, at, n, 0, st_);
+     } else {
+-        store_f16(k_, B.keys, n_kv_ * head_dim_, pos, n, st_);
+-        store_f16(v_, B.vals, n_kv_ * head_dim_, pos, n, st_);
++        store_f16(k_, B.keys, n_kv_ * head_dim_, compact, n, st_);
++        store_f16(v_, B.vals, n_kv_ * head_dim_, compact, n, st_);
+     }
+ }
+ 
+@@ -1125,7 +1346,7 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
+ // sum) pairs, an exact online softmax.  The hot rows, the ring's, come last.  whole: each token sees the call's rows.
+ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out) {
+     const int ring = kv_ring();
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const float scale = 1.f / std::sqrt((float) head_dim_);
+     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
+     const bool fd = fdec_ && pos >= fdec_from_;   // HEAD's rule for the decode kernels: from fdec_from_ positions
+@@ -1317,6 +1538,15 @@ int Qwen35::head_key(int il, int n) const {
+         const BasinKvPool* pool = basinkv_cur();
+         if (pool) return pos_ < pool->resident_tokens() ? room_key(n) : 30;
+     }
++#ifdef STRATA_KVMEM
++    if (memory_) {
++        const bool query=memory_->capture_query() && memory_->query_last(pos_,n)>memory_->query_first(pos_,n);
++        const bool feedback=il<n_layer_ && !memory_drafting_ && memory_feedback_.at(size_t(bound_)).last[6]>0;
++        // Sampled and unsampled heads have different launches. Key both
++        // variants, also for per-sequence batch heads and split MTP windows.
++        return 4*room_key(n)+2*int(query)+int(feedback);
++    }
++#endif
+     return room_key(n);
+ }
+ 
+@@ -1532,11 +1762,28 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
+     const int32_t* axes = turns(pos, n, &first);
+     const long long* at = recording_ ? at_ : nullptr;
+     lin(B.wq, xn_, qg_, n, xq_);
+-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++#ifdef STRATA_KVMEM
++    if (memory_ && !memory_drafting_ && memory_->capture_query() && memory_->query_last(pos, n) > memory_->query_first(pos, n)) {
++        head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
++            theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++        kvmem_query_sum(memory_qpre_, memory_qsums_ + size_t(B.memory_layer) * n_head_ * head_dim_,
++            n_head_ * head_dim_, memory_->query_first(pos, n), memory_->query_last(pos, n), st_);
++        const int from=memory_->query_first(pos,n),to=memory_->query_last(pos,n);
++        const size_t width=size_t(n_head_)*head_dim_;
++        ck(cudaMemcpyAsync(h_memory_queries_+(size_t(B.memory_layer)*opt_.memory.query_max_tokens+
++            size_t(memory_->query_offset(pos+from)))*width,memory_qpre_+size_t(from)*width,
++            size_t(to-from)*width*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),"KVMem bounded Query capture");
++    } else
++#endif
++        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
++                       st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+     attn_store(B, pos, n);
+     const float scale = 1.f / std::sqrt((float) head_dim_);
+-    const bool q8 = codes_read();
++    int64_t compact = pos;
++#ifdef STRATA_KVMEM
++    if (memory_) compact = memory_->compact_position(pos);
++#endif
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
+     if (n >= kStageRows) {
+         // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under q8);
+@@ -1545,24 +1792,34 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
+         const uint16_t* vc = q8 ? nullptr : B.vals;
+         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
+         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
+-        const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
+-        if (!(fattn_ && (q8 ? fattn_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, att_,
++        const size_t score_floats = (size_t) chunk_ * n_head_ * cache_capacity();
++        if (!(fattn_ && (q8 ? fattn_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, compact, n, att_,
+                                        head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
+-                            : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, scale, score_,
++                            : fattn_f16(q_, B.keys, B.vals, compact, n, att_, head_dim_, n_head_, n_kv_, scale, score_,
+                                         score_floats, st_))))
+-            attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats, awork_, att_, head_dim_, n_head_, n_kv_, scale,
++            attend_batch(blas_, q_, kc, vc, compact, n, score_, score_floats, awork_, att_, head_dim_, n_head_, n_kv_, scale,
+                          st_, 0, 0, false, q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{},
+                          q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, kw, vw, q8 ? work_halves_ : 0);
+     } else if (!(fdec_ && pos >= fdec_from_ &&
+-                 (q8 ? fdec_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, at,
++                 (q8 ? fdec_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, compact, n, at,
+                                         at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
+-                                        (size_t) chunk_ * n_head_ * opt_.max_context, st_)
+-                              : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+-                                         n_kv_, scale, score_, (size_t) chunk_ * n_head_ * opt_.max_context, st_))))
+-        attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
++                                        (size_t) chunk_ * n_head_ * cache_capacity(), st_)
++                              : fdec_f16(q_, B.keys, B.vals, compact, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
++                                         n_kv_, scale, score_, (size_t) chunk_ * n_head_ * cache_capacity(), st_))))
++        attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, compact, n, score_, chunk_, att_, head_dim_, n_head_,
+                n_kv_, scale, st_, 0, 0, false, at, at ? room(n) : 0, /*score_floats*/ 0,
+                q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, nullptr,
+-               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/);
++               (size_t) chunk_ * n_head_ * cache_capacity() /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/);
++#ifdef STRATA_KVMEM
++    if(memory_ && !memory_drafting_ && B.memory_layer<n_attn_-int(draft_)) {
++        if(!recording_)memory_capture_call(pos,n);
++        const auto& capture=memory_feedback_.at(size_t(bound_));
++        if(capture.last[6]>0)
++        kvmem_page_mass(q_,B.keys,q8?Kvq8{B.k_codes,B.k_scales}:Kvq8{},head_dim_,n_head_,n_kv_,
++            std::max(1,int(capture.last[6])),capture.config,capture.rows,capture.mass,int(memory_page_stride_),
++            n_attn_-int(draft_),int(opt_.memory.block_tokens),st_,score_,size_t(chunk_)*n_head_*cache_capacity());
++    }
++#endif
+     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+     lin(B.wo, att_, ao_, n);
+ }
+@@ -1579,7 +1836,7 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
+     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+     attn_store(B, pos, n);
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_,
+            1.f / std::sqrt((float) head_dim_), st_, 0, 0, true, at, at ? room(n) : 0, 0,
+            q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{});
+@@ -1598,12 +1855,17 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
+     const bool codes = q8 || q4;   // the attention reads Q8_0 codes (q4_0's are dequantized into them)
+     const int ring = kv_ring();
++#ifdef STRATA_KVMEM
++    const bool capture_memory = opt_.memory.budget != 0;
++#else
++    constexpr bool capture_memory = false;
++#endif
+     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
+ #if !defined(STRATA_GPU_METAL)
+     // Under a q8_0 cache the turns and the stores are a row's alone: every row of every sequence in one launch
+     // each, a row's own turn and cache from at_ and seq_buf().  Then the attention, a sequence at a time.  Not for a
+     // streamed cache: its rows are the ring's, not the sequence's.
+-    if (q8 && ring == 0 && n <= RowCaches::kMax) {
++    if (!capture_memory && q8 && ring == 0 && n <= RowCaches::kMax) {
+         head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n,
+                             rms_eps_, st_, sections_, at + 1);
+         head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
+@@ -1671,7 +1933,7 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+     }
+     // The same for an fp16 cache, when attend_seqs() has the launches attend() would run for every sequence.
+     // Otherwise the loop below, a sequence at a time.
+-    if (!basinkv_on() && !codes && ring == 0 && n <= RowHalves::kMax) {
++    if (!basinkv_on() && !capture_memory && !codes && ring == 0 && n <= RowHalves::kMax) {
+         RowHalves keys, vals;
+         for (int r = 0; r < n; ++r) {
+             keys.rows[r] = (uint16_t*) seq_buf(rows_of_[r].seq, B.keys);
+@@ -1726,6 +1988,14 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
+         head_norm_rope(qg_ + 2 * i * hq, 2 * head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
+                        theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
++#ifdef STRATA_KVMEM
++        if(auto* memory=sequence_memory(r.seq)) {
++            head_norm_rope_capture(kraw_+i*kv,head_dim_,fp(B.k_norm),k_+i*kv,memory_kpre_+i*kv,
++                head_dim_,n_kv_,n_rot_,theta_scale_,0,m,rms_eps_,st_,nullptr,nullptr,sections_,ai+1);
++            kvmem_key_sums(memory_kpre_+i*kv,memory_stats_all_+size_t(r.seq)*memory_stats_stride_+
++                size_t(B.memory_layer)*memory_groups_*kv,int(kv),m,r.pos,r.pos,int(memory_groups_),int(opt_.memory.block_tokens),st_);
++        } else
++#endif
+         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
+                        rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+         if (basinkv_on()) {
+@@ -1806,18 +2076,31 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+             store_f16_at(k_ + i * kv, kc, (int) kv, ai, m, 0, st_);
+             store_f16_at(v_ + i * kv, vc, (int) kv, ai, m, 0, st_);
+         }
+-        const int64_t keep = pos_;
+-        pos_ = r.pos;
+-        const int sized = room(m);
+-        pos_ = keep;
+-        const size_t sf = (size_t) chunk_ * n_head_ * opt_.max_context;
++        int64_t compact=r.pos;
++#ifdef STRATA_KVMEM
++        if(auto* memory=sequence_memory(r.seq)) compact=memory->compact_position(r.pos);
++#endif
++        // Match this sequence's graph-key bucket; room(m) observes the last bound sequence.
++        int64_t padded = 1024;
++        while (padded < compact + m) padded *= 2;
++        const int sized = int(std::min<int64_t>(padded, cache_capacity()));
++        const size_t sf = (size_t) chunk_ * n_head_ * cache_capacity();
+         if (!(fdec_ && r.pos >= fdec_from_ &&
+-              (codes ? fdec_q8(q_ + i * hq, kq, vq, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
++              (codes ? fdec_q8(q_ + i * hq, kq, vq, compact, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
+                                      scale, score_, sf, st_)
+-                           : fdec_f16(q_ + i * hq, kc, vc, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_,
++                           : fdec_f16(q_ + i * hq, kc, vc, compact, m, ai, sized, att_ + i * hq, head_dim_, n_head_,
+                                       n_kv_, scale, score_, sf, st_))))
+-            attend(q_ + i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
++            attend(q_ + i * hq, kc, vc, compact, m, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
+                    0, 0, false, ai, sized, 0, kq, vq);
++#ifdef STRATA_KVMEM
++        if(auto* memory=sequence_memory(r.seq)) {
++            // prepare_memory_capture() uploaded this sequence's coordinates
++            // before recording/replaying its heads; never capture a stale setter.
++            auto& capture=memory_feedback_.at(size_t(r.seq));
++            if(capture.last[6]>0)kvmem_page_mass(q_+i*hq,kc,kq,head_dim_,n_head_,n_kv_,1,capture.config,capture.rows,
++                capture.mass,int(memory_page_stride_),n_attn_-int(draft_),int(opt_.memory.block_tokens),st_,score_,sf);
++        }
++#endif
+     }
+     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+     lin(B.wo, att_, ao_, n);
+diff --git a/engine/src/poly/qwen35.hpp b/engine/src/poly/qwen35.hpp
+index 4c2884bbfab18eb4e309b08589ca78a96ca89626..5ff8ab9ee6b8598d4bdcb66d52c53cd350f84ef6 100644
+--- a/engine/src/poly/qwen35.hpp
++++ b/engine/src/poly/qwen35.hpp
+@@ -10,6 +10,7 @@
+ #include "basinkv.hpp"
+ #include "engine.hpp"
+ #include "gdn_mma_control.hpp"
++#include <array>
+ 
+ namespace strata::poly {
+ 
+@@ -23,6 +24,16 @@ public:
+     bool card_cache_bias() const override { return true; }
+ 
+ protected:
++#ifdef STRATA_KVMEM
++    void init_memory() override;
++    void clear_memory_capture() override;
++    void prepare_memory_capture(const int32_t*,int) override;
++    void memory_capture_call(int64_t,int) override;
++    void capture_reused_memory_draft() override;
++    void stage_memory_capture(int n) override;
++    void commit_memory_capture(int n) override;
++    void commit_memory_window(int n) override;
++#endif
+     void load_geometry() override;
+     void load_layer(int il) override;
+     void begin_pass() override;
+@@ -70,6 +81,9 @@ protected:
+ private:
+     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
+     struct Block {
++#ifdef STRATA_KVMEM
++        int memory_layer = -1;
++#endif
+         bool gdn = false;   ///< the gated delta net; else attention over the cache
+         Dev wo;
+         // gated delta net
+@@ -176,6 +190,27 @@ private:
+           *score_ = nullptr, *sg_ = nullptr;
+     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
+     float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)
++#ifdef STRATA_KVMEM
++    float *memory_kpre_ = nullptr, *memory_qpre_ = nullptr;
++    float *memory_ksums_ = nullptr, *memory_qsums_ = nullptr, *h_memory_stats_ = nullptr;
++    size_t memory_groups_ = 0;
++    bool memory_capture_staged_ = false;
++    float* memory_window_keys_ = nullptr;
++    float* h_memory_window_keys_ = nullptr;
++    float* memory_first_draft_ = nullptr;
++    float* h_memory_queries_ = nullptr;
++    float *memory_stats_all_ = nullptr, *h_memory_stats_all_ = nullptr;
++    size_t memory_stats_stride_ = 0;
++    struct FeedbackBuffers {
++        int64_t* config=nullptr;
++        int32_t* rows=nullptr;
++        float *mass=nullptr,*host=nullptr;
++        std::array<int64_t,7> last={-1,-1,-1,-1,-1,-1,-1};
++    };
++    std::vector<FeedbackBuffers> memory_feedback_;
++    uint32_t memory_page_stride_=0;
++    void feedback_call(KvmemMemory&,int,int64_t,int);
++#endif
+     float* q8w_ = nullptr;             ///< a q8 prompt batch's K and V blocks, dequantized to fp16 (kwork | vwork)
+     size_t work_halves_ = 0;           ///< the halves of each of q8w_'s two halves (kQ8WorkRows rows at most)
+     bool fattn_ = false;               ///< a prompt batch through fattn_q8() / fattn_f16() (STRATA_FATTN=0: never)

@@ -100,8 +100,11 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     # The common legacy aliases retain their meaning when explicitly supplied.
     if 'DraftTokens' not in supplied and 'MtpDrafts' in supplied:
         p['DraftTokens'] = supplied['MtpDrafts']
-    if 'SpeculativeMode' not in supplied and supplied.get('MtpDrafts'):
-        p['SpeculativeMode'] = 'mtp'
+    if 'SpeculativeMode' not in supplied:
+        if supplied.get('DmtpDir'):
+            p['SpeculativeMode'] = 'dmtp'
+        elif supplied.get('MtpDrafts'):
+            p['SpeculativeMode'] = 'mtp'
     p.update(supplied)
     cosine = p['QueryScorer'] == 'meanq-cosine'
     for key, default in [('ScoreAggregation', 'max' if cosine else 'mean'),
@@ -109,9 +112,9 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         if key not in supplied:
             p[key] = default
     if 'DraftTokens' not in supplied and 'MtpDrafts' not in supplied:
-        p['DraftTokens'] = 3 if p['SpeculativeMode'] == 'mtp' else 0
+        p['DraftTokens'] = 7 if p['SpeculativeMode'] == 'dmtp' else (3 if p['SpeculativeMode'] == 'mtp' else 0)
     if 'DraftPolicy' not in supplied:
-        p['DraftPolicy'] = 'adaptive' if p['SpeculativeMode'] == 'mtp' else 'fixed'
+        p['DraftPolicy'] = 'adaptive' if p['SpeculativeMode'] in ('mtp', 'dmtp') else 'fixed'
     forbidden = {'StageLayers', 'TensorParallel', 'TensorSplit', 'FastPrefill', 'NgramDrafts',
                  'NgramMinMatch', 'DeviceProfile', 'KvTypeK', 'KvTypeV', 'AdaptiveMtp',
                  'LogLevel'} & supplied.keys()
@@ -180,6 +183,13 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         p['DraftModel'] = _existing_file(p['DraftModel'], 'DraftModel')
         if Path(p['DraftModel']).suffix.lower() != '.gguf':
             raise ValueError('DraftModel must be a GGUF file')
+    if p.get('DmtpDir'):
+        dmtp_val = str(p['DmtpDir']).strip()
+        if dmtp_val.lower() != 'auto' and not Path(dmtp_val).is_dir():
+            raise ValueError('DmtpDir must be an existing DMTP directory or "auto"')
+        p['DmtpDir'] = 'auto' if dmtp_val.lower() == 'auto' else str(Path(dmtp_val).resolve())
+    if p.get('DmtpWeights') and p['DmtpWeights'] not in ('auto', 'nvfp4', 'q8', 'bf16'):
+        raise ValueError('DmtpWeights must be auto, nvfp4, q8 or bf16')
     if p.get('Vision'):
         p['VisionWorker'] = _existing_file(
             p.get('VisionWorker') or str(Path(p['Worker']).parent / (
@@ -218,8 +228,18 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         if not (p['ThinkingMode'] == 'off' and p['ReasoningEffort'] != 'none'):
             pair('--reasoning-effort', 'high' if p['ReasoningEffort'] == 'xhigh' else p['ReasoningEffort'])
     pair('--mtp-drafts', p['MtpDrafts'])
+    if p.get('SpeculativeMode') == 'dmtp':
+        pair('--draft-method', 'dmtp')
     if p.get('DraftModel'):
         pair('--draft-model', p['DraftModel'])
+    if p.get('DmtpDir'):
+        pair('--dmtp-dir', p['DmtpDir'])
+    if p.get('DmtpWeights') and p['DmtpWeights'] != 'auto':
+        pair('--dmtp-weights', p['DmtpWeights'])
+    if p.get('DraftScreen'):
+        argv.append('--draft-screen')
+    if p.get('Leviathan'):
+        argv.append('--leviathan')
     if p.get('DiskPath'):
         pair('--disk-path', p['DiskPath'])
         pair('--disk-mib', p['DiskMiB'])

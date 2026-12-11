@@ -49,6 +49,14 @@ endfunction()
 function(kvmem_enable_cuda_recall)
   # Portable core behavior is outside the integration block being evaluated.
 endfunction()
+function(_strata_poly_attach_stack)
+endfunction()
+function(set_target_properties)
+endfunction()
+function(target_compile_options)
+endfunction()
+function(target_link_options)
+endfunction()
 '''
 
 

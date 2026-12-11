@@ -215,6 +215,63 @@ class WrapperTest(unittest.TestCase):
             (tokenizer/"chat_template.jinja").unlink()
             self.assertEqual(run([]).returncode, 2)
 
+    def test_dmtp_admission_and_auto_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="polystrata dmtp ") as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "serve").mkdir(parents=True)
+            tokenizer = root / "tokenizer"
+            tokenizer.mkdir()
+            for path in (root/"worker.exe", root/"model.gguf", root/"mtp.gguf",
+                         source/"serve/server.py", source/"serve/kvmem.py",
+                         *(tokenizer/name for name in ("vocab.json","merges.txt","tokenizer.json","token_type.json","chat_template.jinja"))):
+                path.touch()
+            dmtp_dir = root / "dmtp"
+            dmtp_dir.mkdir()
+            (dmtp_dir / "config.json").write_text(json.dumps({"block_size": 8, "hidden_size": 2048, "tap_layers": [3, 19, 39]}), encoding="utf-8")
+            (dmtp_dir / "model.safetensors").write_bytes(b"{}")
+            command = [sys.executable, str(Path(__file__).with_name("server.py")), "--dry-run",
+                       "--source", str(source), "--worker", str(root/"worker.exe"), "--model", str(root/"model.gguf"),
+                       "--tokenizer", str(tokenizer), "--gpu", "GPU-12345678", "--context", "16384", "--budget", "4096", "--reserve", "8192"]
+            env = dict(os.environ)
+            env.pop("STRATA_API_KEY", None)
+            def run(extra):
+                return subprocess.run(command + extra, capture_output=True, text=True, env=env,
+                                      creationflags=0x08000000 if os.name == "nt" else 0)
+            # Explicit DMTP dir allows up to 7 drafts (window=8), composable with external MTP GGUF, draft-screen, leviathan.
+            ok = run(["--dmtp-dir", str(dmtp_dir), "--draft-model", str(root/"mtp.gguf"),
+                      "--dmtp-weights", "nvfp4", "--draft-screen", "--leviathan"])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            cfg = json.loads(ok.stdout)
+            self.assertTrue(cfg["kvmem_dmtp"])
+            self.assertEqual(cfg["kvmem_mtp_drafts_max"], 7)
+            argv = cfg["args"]
+            self.assertEqual(argv[argv.index("--window") + 1], "8")
+            self.assertIn("--kvmem-mtp", argv)
+            self.assertEqual(argv[argv.index("--dmtp") + 1], str(dmtp_dir.resolve()))
+            self.assertEqual(argv[argv.index("--dmtp-weights") + 1], "nvfp4")
+            self.assertEqual(argv[argv.index("--draft-model") + 1], str((root/"mtp.gguf").resolve()))
+            self.assertIn("--draft-screen", argv)
+            self.assertIn("--leviathan", argv)
+            # DMTP auto-detection finds adjacent dmtp/ directory.
+            auto_hit = run(["--dmtp-dir", "auto"])
+            self.assertEqual(auto_hit.returncode, 0, auto_hit.stderr)
+            self.assertTrue(json.loads(auto_hit.stdout)["kvmem_dmtp"])
+            # DMTP is solo-only and refuses concurrency > 1 or reserved raw --dmtp override.
+            self.assertEqual(run(["--dmtp-dir", str(dmtp_dir), "--concurrency", "2"]).returncode, 2)
+            self.assertEqual(run(["--", "--dmtp", str(dmtp_dir)]).returncode, 2)
+            self.assertEqual(run(["--", f"--dmtp={dmtp_dir}"]).returncode, 2)
+            self.assertEqual(run(["--mtp-drafts", "4"]).returncode, 2)
+            # When adjacent DMTP dir is removed, --dmtp-dir auto gracefully falls back to MTP-3.
+            (dmtp_dir / "model.safetensors").unlink()
+            auto_miss = run(["--dmtp-dir", "auto"])
+            self.assertEqual(auto_miss.returncode, 0, auto_miss.stderr)
+            miss_cfg = json.loads(auto_miss.stdout)
+            self.assertFalse(miss_cfg["kvmem_dmtp"])
+            self.assertEqual(miss_cfg["kvmem_mtp_drafts_max"], 3)
+            self.assertEqual(miss_cfg["args"][miss_cfg["args"].index("--window") + 1], "4")
+            self.assertIn("KVMEM_DMTP fallback=mtp", auto_miss.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

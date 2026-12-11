@@ -18,7 +18,8 @@ MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
 FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
-          'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel', 'KvType',
+          'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
+          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType',
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
@@ -91,6 +92,146 @@ def validate_polystrata_external_mtp(target_arch, target_meta, draft_info):
             f'blk.{src_layer}',
         )
     return True, src_layer, None
+
+
+def _is_dmtp_dir_candidate(directory):
+    try:
+        path = Path(directory)
+        if not path.is_dir():
+            return False
+        cfg_path = path / 'config.json'
+        if not cfg_path.is_file():
+            return False
+        has_weights = (path / 'model.safetensors').is_file() or any(
+            p.is_file() and p.suffix.lower() == '.safetensors' for p in path.iterdir()
+        )
+        if not has_weights:
+            return False
+        raw = cfg_path.read_bytes()
+        if len(raw) > MAX_RESOURCE:
+            return False
+        cfg = json.loads(raw.decode('utf-8'))
+        if not isinstance(cfg, dict):
+            return False
+        dflash_cfg = cfg.get('dflash_config') if isinstance(cfg.get('dflash_config'), dict) else {}
+        return bool(
+            dflash_cfg.get('mtp_prefix')
+            or dflash_cfg.get('mtp')
+            or cfg.get('tap_layers')
+            or 'dmtp' in str(cfg.get('model_type', '')).lower()
+            or any('dmtp' in str(a).lower() for a in (cfg.get('architectures') or ()))
+        )
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return False
+
+
+def find_adjacent_polystrata_dmtp_dir(model_path):
+    """Locate a unique adjacent Qwen4 DMTP safetensors directory next to a GGUF model, or None."""
+    try:
+        model = Path(model_path).resolve()
+    except OSError:
+        return None
+    parent = model.parent
+    direct = [parent / 'dmtp', parent / 'Qwen4-35B-A3B-dmtp']
+    found = [p for p in direct if _is_dmtp_dir_candidate(p)]
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        return None
+    try:
+        children = [
+            p for p in sorted(parent.iterdir())
+            if p.is_dir() and 'dmtp' in p.name.lower() and _is_dmtp_dir_candidate(p)
+        ]
+    except OSError:
+        children = []
+    if len(children) == 1:
+        return children[0]
+    if len(children) > 1:
+        return None
+    grandparent = parent.parent
+    if grandparent and grandparent != parent:
+        try:
+            siblings = [
+                p for p in sorted(grandparent.iterdir())
+                if p.is_dir() and p != parent and 'dmtp' in p.name.lower()
+                and 'qwen4' in p.name.lower() and _is_dmtp_dir_candidate(p)
+            ]
+        except OSError:
+            siblings = []
+        if len(siblings) == 1:
+            return siblings[0]
+    return None
+
+
+def validate_polystrata_dmtp_dir(target_arch, target_meta, dmtp_dir, has_mtp=True):
+    """Validate a Qwen4 DMTP safetensors directory for PolyStrata KVMem.
+
+    Returns (True, config_dict, None) on success, or (False, None, (code, zh, en, detail)) on error.
+    """
+    arch = str(target_arch or '').strip().lower()
+    if arch != 'qwen4exp':
+        return False, None, (
+            'poly_dmtp_arch_unsupported',
+            f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch or "unknown"}',
+            f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch or "unknown"}',
+            f'arch={arch or "unknown"}',
+        )
+    if not has_mtp:
+        return False, None, (
+            'poly_dmtp_requires_mtp',
+            'Qwen4 DMTP 需要原生 MTP 层（模型自带 blk.40 或通过外部 --draft-model 提供 mtp-*.gguf）',
+            'Qwen4 DMTP requires native MTP (embedded blk.40 or external --draft-model mtp-*.gguf)',
+            'missing native/external Qwen4 MTP',
+        )
+    path = Path(dmtp_dir)
+    if not path.is_dir():
+        return False, None, (
+            'poly_dmtp_dir_missing',
+            'DMTP 目录不存在（可从 Piggy12/Qwen4-35B-A3B-dmtp 下载或回退到 MTP-3）',
+            'DMTP directory does not exist (download Piggy12/Qwen4-35B-A3B-dmtp or fall back to MTP-3)',
+            str(path),
+        )
+    cfg_path = path / 'config.json'
+    if not cfg_path.is_file():
+        return False, None, (
+            'poly_dmtp_config_missing',
+            'DMTP 目录缺少 config.json',
+            'DMTP directory is missing config.json',
+            str(cfg_path),
+        )
+    has_weights = (path / 'model.safetensors').is_file() or any(
+        p.is_file() and p.suffix.lower() == '.safetensors' for p in path.iterdir()
+    )
+    if not has_weights:
+        return False, None, (
+            'poly_dmtp_weights_missing',
+            'DMTP 目录缺少 model.safetensors 权重文件',
+            'DMTP directory is missing model.safetensors weights',
+            str(path),
+        )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        if not isinstance(cfg, dict):
+            raise ValueError('config.json is not a JSON object')
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return False, None, (
+            'poly_dmtp_config_invalid',
+            'DMTP config.json 无法解析',
+            'DMTP config.json could not be parsed',
+            str(error),
+        )
+    if isinstance(target_meta, dict):
+        target_embd = target_meta.get('qwen4exp.embedding_length')
+        dmtp_embd = cfg.get('hidden_size')
+        if isinstance(target_embd, int) and isinstance(dmtp_embd, int) and target_embd != dmtp_embd:
+            return False, None, (
+                'poly_dmtp_geometry_mismatch',
+                f'DMTP hidden_size ({dmtp_embd}) 与目标模型 ({target_embd}) 不匹配',
+                f'DMTP hidden_size ({dmtp_embd}) does not match target model ({target_embd})',
+                f'target={target_embd}, dmtp={dmtp_embd}',
+            )
+    return True, cfg, None
 
 
 def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
@@ -653,6 +794,55 @@ class Inspection:
                             'External MTP GGUF configured; embedded MTP head will be ignored' if had_embedded else 'External MTP GGUF configured',
                             f'blk.{src_layer} ({draft_path.name})', 'config',
                         )
+            if arch == 'qwen4exp':
+                dmtp_raw = str(self.p.get('DmtpDir') or '').strip()
+                drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
+                mode = self.p.get('SpeculativeMode') or ('dmtp' if dmtp_raw else ('mtp' if drafts else 'none'))
+                has_mtp = self.report['features'].get('mtp') in ('present', 'external')
+                auto_dmtp = find_adjacent_polystrata_dmtp_dir(path)
+                if auto_dmtp is not None:
+                    self.report['features']['dmtp'] = 'present'
+                    self.report['model']['dmtp_dir'] = str(auto_dmtp)
+                else:
+                    self.report['features']['dmtp'] = 'missing'
+                if mode == 'dmtp' or dmtp_raw:
+                    resolved_dmtp = auto_dmtp if dmtp_raw.lower() == 'auto' else (self.path(dmtp_raw) if dmtp_raw else auto_dmtp)
+                    if resolved_dmtp is None:
+                        if dmtp_raw.lower() == 'auto':
+                            self.check(
+                                'poly_dmtp_auto_fallback', 'warning',
+                                '未检测到本地 Qwen4 DMTP 目录，将自动回退到 MTP-3（可下载 Piggy12/Qwen4-35B-A3B-dmtp 启用 DMTP）',
+                                'No local Qwen4 DMTP directory detected; falling back to MTP-3 (download Piggy12/Qwen4-35B-A3B-dmtp to enable DMTP)',
+                                'Piggy12/Qwen4-35B-A3B-dmtp', 'config',
+                            )
+                        else:
+                            self.check(
+                                'poly_dmtp_dir_missing', 'error',
+                                'DMTP 模式需要指定本地 DMTP 权重目录（如 Piggy12/Qwen4-35B-A3B-dmtp）',
+                                'DMTP mode requires a local DMTP safetensors directory (e.g. Piggy12/Qwen4-35B-A3B-dmtp)',
+                                'DmtpDir', 'config', 'disable_speculative',
+                            )
+                    else:
+                        ok_dmtp, _cfg, err = validate_polystrata_dmtp_dir(arch, meta, resolved_dmtp, has_mtp=has_mtp)
+                        if not ok_dmtp:
+                            code, zh, en, detail = err
+                            self.check(code, 'error', zh, en, detail, 'config', 'disable_speculative')
+                        else:
+                            self.report['features']['dmtp'] = 'present'
+                            self.report['model']['dmtp_dir'] = str(resolved_dmtp)
+                            self.check(
+                                'poly_dmtp', 'pass',
+                                '已就绪 Qwen4 DMTP 级联草稿目录',
+                                'Qwen4 DMTP cascade drafter directory validated',
+                                str(resolved_dmtp.name), 'config',
+                            )
+            elif self.p.get('SpeculativeMode') == 'dmtp' or self.p.get('DmtpDir'):
+                self.check(
+                    'poly_dmtp_arch_unsupported', 'error',
+                    f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch}',
+                    f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch}',
+                    f'arch={arch}', 'config', 'disable_speculative',
+                )
             if arch=='gemma4':
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
