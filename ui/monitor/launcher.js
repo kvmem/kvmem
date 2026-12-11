@@ -161,7 +161,7 @@
     const parameters={};
     const backend=root.querySelector('[data-param=Backend]')?.value;
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
-    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath');
+    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath','DmtpDir','DmtpWeights','DraftScreen','Leviathan');
     if(backend==='ninfer')keys.push('Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
@@ -366,23 +366,42 @@
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     const arch=result.model.architecture,hasDraftModel=Boolean(draftModel?.value?.trim());
+    const concurrency=Number(root.querySelector('[data-param=Concurrency]')?.value||1);
     let changed=false;
     if(arch==='qwen35moe'||arch==='qwen4exp'){
-      if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
+      if(arch==='qwen4exp'&&result.features?.dmtp==='present'&&result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel&&concurrency===1){
+        spec.value='dmtp';
+        if(draftTokens)draftTokens.value='7';
+        if(draftPolicy)draftPolicy.value='adaptive';
+        const dmtpDir=root.querySelector('[data-param=DmtpDir]');
+        if(dmtpDir&&!dmtpDir.value.trim())dmtpDir.value='auto';
+        changed=true;
+      }else if(arch==='qwen35moe'&&spec.value==='dmtp'){
+        if(result.features?.mtp==='present'||hasDraftModel){
+          spec.value='mtp';
+          if(draftTokens)draftTokens.value='3';
+          if(draftPolicy)draftPolicy.value='adaptive';
+        }else{
+          spec.value='none';
+          if(draftTokens)draftTokens.value='0';
+          if(draftPolicy)draftPolicy.value='fixed';
+        }
+        changed=true;
+      }else if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
         spec.value='mtp';
         if(draftTokens)draftTokens.value='3';
         if(draftPolicy)draftPolicy.value='adaptive';
         changed=true;
       }
     }else if(arch==='gemma4'){
-      if(result.features?.mtp==='unsupported'&&spec.value!=='none'){
+      if((result.features?.mtp==='unsupported'||spec.value==='dmtp')&&spec.value!=='none'){
         spec.value='none';
         if(draftTokens)draftTokens.value='0';
         if(draftPolicy)draftPolicy.value='fixed';
         changed=true;
       }
     }else if(arch==='inkling2_loop'||arch==='inkling2'){
-      if(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel){
+      if((spec.value==='dmtp'||(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel))){
         spec.value='none';
         if(draftTokens)draftTokens.value='0';
         if(draftPolicy)draftPolicy.value='fixed';
@@ -517,8 +536,8 @@
     const model=health?.model||{},facts=[model.format,model.architecture,model.files?tr(`${model.files} 个文件`,`${model.files} file(s)`):'',model.bytes?`${(model.bytes/1024**3).toFixed(2)} GiB`:''].filter(Boolean);
     if(facts.length)box.append(make('p',{class:'l-health-meta'},facts.join(' · ')));
     box.append(make('p',{class:'l-health-note'},tr('仅检查文件与资源；worker 加载、显存用量与推理结果尚未验证。','Files and resources only; worker loading, VRAM use and inference remain unverified.')));
-    const features=make('div',{class:'l-health-features'}),states={present:['已包含','Included'],absent:['未包含','Absent'],unknown:['未确认','Unverified'],unsupported:['暂不支持','Unsupported'],external:['需外部文件','External file'],external_ready:['外部文件已选','External file selected']};
-    for(const [key,zh,en] of [['text','文本','Text'],['vision','图像','Vision'],['mtp','MTP','MTP'],['dflash2','DFlash2','DFlash2'],['tokenizer','分词器','Tokenizer'],['template','聊天模板','Chat template']]){
+    const features=make('div',{class:'l-health-features'}),states={present:['已包含','Included'],absent:['未包含','Absent'],missing:['未检测到','Not found'],unknown:['未确认','Unverified'],unsupported:['暂不支持','Unsupported'],external:['需外部文件','External file'],external_ready:['外部文件已选','External file selected']};
+    for(const [key,zh,en] of [['text','文本','Text'],['vision','图像','Vision'],['mtp','MTP','MTP'],['dmtp','DMTP','DMTP'],['dflash2','DFlash2','DFlash2'],['tokenizer','分词器','Tokenizer'],['template','聊天模板','Chat template']]){
       const state=health?.features?.[key];if(!state)continue;
       features.append(make('span',{'data-feature':key,'data-state':state},tr(zh,en)+' · '+tr(...(states[state]||states.unknown))));
     }
@@ -778,8 +797,15 @@
         row(tr('历史池容量核算','History pool capacity'),text,'HostMiB',true);
       }
       row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`:p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
+      const specExtras=[];
+      if(p.SpeculativeMode==='dmtp'){
+        specExtras.push(p.DmtpDir?`DMTP: ${p.DmtpDir}`:'DMTP: auto');
+        if(p.DmtpWeights&&p.DmtpWeights!=='auto')specExtras.push(p.DmtpWeights);
+      }
+      if(p.DraftScreen)specExtras.push('Draft Screen');
+      if(p.Leviathan)specExtras.push('Leviathan');
       const specSummary=p.SpeculativeMode&&p.SpeculativeMode!=='none'
-        ?`${p.SpeculativeMode.toUpperCase()} · ${p.DraftTokens??'—'} tokens${p.DraftPolicy==='adaptive'?tr(' · 自动调整',' · Adaptive'):''}`
+        ?`${p.SpeculativeMode.toUpperCase()} · ${p.DraftTokens??'—'} tokens${p.DraftPolicy==='adaptive'?tr(' · 自动调整',' · Adaptive'):''}${specExtras.length?' · '+specExtras.join(' · '):''}`
         :tr('关闭','Off');
       row(tr('草稿加速','Speculative decoding'),specSummary,'SpeculativeMode');
       if(p.Backend==='radiance')row(tr('循环状态缓存格式','Recurrent state cache format'),p.StateCacheType||'f32','StateCacheType');
@@ -809,7 +835,7 @@
       const command=Object.entries(result.environment||{}).map(([k,v])=>`$env:${k} = '${String(v).replaceAll("'","''")}'`).join('\n')+'\n& '+quoted;
       const code=make('pre',{class:'l-result'},command),copy=make('button',{type:'button',class:'s-button','data-copy-command':''},tr('复制启动命令','Copy launch command'));copy.onclick=async()=>{try{await navigator.clipboard.writeText(command);copy.textContent=tr('已复制','Copied');}catch{copy.textContent=tr('复制失败，请手动选择文本','Copy failed; select the text manually');}};advanced.append(code,copy);el.append(advanced);
       if(p.ApiKey)advanced.append(make('p',{class:'l-muted'},tr('复制的命令含 <redacted> 占位符，手动运行前需替换为密钥。页面启动服务会使用当前填写的密钥。','The copied command contains a <redacted> placeholder. Replace it before running manually. Starting here uses the key entered on this page.')));
-    }catch(error){if(!el.isConnected)return;summary.textContent=tr('检查未通过','Check failed');const text=error.message||String(error);const key=['BlockTokens','Prefill','Budget','Reserve','Context','MaxTokens','SinkTokens','RecentTokens','HostMiB','RetainedSessions','VramReserveMiB'].find(k=>text.includes(k))||(/JSON|原生参数|WorkerArgs/i.test(text)?'WorkerArgs':/Worker|后端程序/i.test(text)?'Worker':/Model|模型/i.test(text)?'Model':/StageLayers|层数/i.test(text)?'StageLayers':/Gpu|GPU|显卡/i.test(text)?'Gpu':/Port|端口/i.test(text)?'Port':null);row(tr('需要处理','Needs attention'),text,key,false);}
+    }catch(error){if(!el.isConnected)return;summary.textContent=tr('检查未通过','Check failed');const text=error.message||String(error);const key=['BlockTokens','Prefill','Budget','Reserve','Context','MaxTokens','SinkTokens','RecentTokens','HostMiB','RetainedSessions','VramReserveMiB','DmtpDir','DmtpWeights'].find(k=>text.includes(k))||(/JSON|原生参数|WorkerArgs/i.test(text)?'WorkerArgs':/Worker|后端程序/i.test(text)?'Worker':/Model|模型/i.test(text)?'Model':/StageLayers|层数/i.test(text)?'StageLayers':/Gpu|GPU|显卡/i.test(text)?'Gpu':/Port|端口/i.test(text)?'Port':null);row(tr('需要处理','Needs attention'),text,key,false);}
     finally{if(el.isConnected)el.append(make('p',{class:'l-muted'},tr('检查不会加载模型。兼容性和实际资源需求仍需启动验证；检查通过也不会自动启动。','This check does not load a model. Compatibility and resource needs are verified at startup; passing does not start a service.')));}
   }
   function message(text,error=false){const el=root.querySelector('[data-launch-message]');if(el){el.textContent=text;el.classList.toggle('l-error',error);el.setAttribute('role',error?'alert':'status');}}
@@ -1068,6 +1094,17 @@
     dependency('NgramMinMatch',enabled&&!!cap.ngram&&Number(get('NgramDrafts')?.value)>0,tr('先启用 N-gram 草稿。','Enable N-gram drafts first.'));
     dependency('DraftModel',enabled&&['llamacpp','polystrata'].includes(backend),tr('NInfer 使用模型内置草稿组件；llama.cpp 需先选择草稿方式。','NInfer uses an embedded draft component. Select a draft method for llama.cpp first.'));
     if(get('DraftModel'))get('DraftModel').required=enabled&&cap.draft_asset==='required_gguf';
+    const polyDmtp=backend==='polystrata'&&mode==='dmtp';
+    const polySpec=backend==='polystrata'&&(mode==='dmtp'||mode==='mtp');
+    dependency('DmtpDir',polyDmtp,tr('选择 Qwen4 DMTP 草稿方式后生效。','Applies when Qwen4 DMTP draft method is selected.'));
+    if(get('DmtpDir')){get('DmtpDir').closest('label').hidden=!polyDmtp;get('DmtpDir').required=polyDmtp;}
+    for(const btn of root.querySelectorAll('[data-browse-dmtp],[data-reset-dmtp]'))btn.disabled=!polyDmtp||configurationLocked()||pickingModel;
+    dependency('DmtpWeights',polyDmtp,tr('选择 Qwen4 DMTP 草稿方式后生效。','Applies when Qwen4 DMTP draft method is selected.'));
+    if(get('DmtpWeights'))get('DmtpWeights').closest('label').hidden=!polyDmtp;
+    dependency('DraftScreen',polySpec,tr('开启 PolyStrata MTP 或 DMTP 后生效。','Applies when PolyStrata MTP or DMTP is enabled.'));
+    if(get('DraftScreen'))get('DraftScreen').closest('label').hidden=!polySpec;
+    dependency('Leviathan',polySpec,tr('开启 PolyStrata MTP 或 DMTP 后生效。','Applies when PolyStrata MTP or DMTP is enabled.'));
+    if(get('Leviathan'))get('Leviathan').closest('label').hidden=!polySpec;
     const selectedGpu=get('Gpu');
     const selectedGpuIds=selectedGpu?.multiple?Array.from(selectedGpu.selectedOptions,o=>o.value):(selectedGpu?.value||'').split(',').filter(Boolean);
     const selectedCount=selectedGpuIds.length;
@@ -1610,8 +1647,9 @@
       perBackend[before.Backend] = captureDraft();
       const assets = perBackend[preset.parameters.Backend]?.parameters || {};
       const next = {...defaults, ...structuredClone(preset.parameters)};
-      for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DiskPath']) {
+      for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DmtpDir','DiskPath']) {
         if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality')) continue;
+        if (key === 'DmtpDir' && preset.parameters.SpeculativeMode !== 'dmtp') continue;
         if (assets[key]) next[key] = assets[key];
       }
       if (assets.Lora && Object.hasOwn(assets,'LoraScale')) next.LoraScale = assets.LoraScale;
@@ -1885,8 +1923,9 @@
     p=migrateLegacyEmbedding(p);
     if(configLocked&&runningParameters)p=runningParameters;
     // Migrate old templates in memory; only canonical fields are submitted.
-    p={...p,SpeculativeMode:p.SpeculativeMode??(p.MtpEnabled===false?'none':Number(p.MtpDrafts)>0?'mtp':'none'),
-      DraftTokens:p.DraftTokens??p.MtpDrafts??(p.RecallStrategy==='layerwise'?undefined:p.Backend==='polystrata'?3:4),DraftPolicy:p.DraftPolicy??(p.AdaptiveMtp?'adaptive':'fixed')};
+    const resolvedSpecMode=p.SpeculativeMode??(p.DmtpDir?'dmtp':p.MtpEnabled===false?'none':Number(p.MtpDrafts)>0?'mtp':'none');
+    p={...p,SpeculativeMode:resolvedSpecMode,
+      DraftTokens:p.DraftTokens??p.MtpDrafts??(p.RecallStrategy==='layerwise'?undefined:resolvedSpecMode==='dmtp'?7:p.Backend==='polystrata'?3:4),DraftPolicy:p.DraftPolicy??(p.AdaptiveMtp?'adaptive':'fixed')};
     const legacyScoring=!p.QueryScorer&&('NoLrfu' in p||'LrfuLambda' in p||'LrfuTopFraction' in p);
     const scorer=p.QueryScorer||(legacyScoring&&(!p.NoLrfu||p.ScoreAggregation==='max'||'LrfuLambda' in p||'LrfuTopFraction' in p)?'meanq-cosine':'page-softmax');
     p={...p,QueryScorer:scorer,ScoreAggregation:p.ScoreAggregation??(scorer==='meanq-cosine'?'max':'mean'),
@@ -1905,7 +1944,7 @@
       p.ThinkingMode='off';delete p.ReasoningEffort;
     }else if(!p.ThinkingMode||(p.ThinkingMode==='default'&&(l||poly)))p.ThinkingMode=l?'off':'on';
     if(poly&&!p.ReasoningEffort)p.ReasoningEffort='medium';
-    if(poly&&['mtp','guess'].includes(p.SpeculativeMode))p.DraftPolicy='adaptive';
+    if(poly&&['mtp','dmtp','guess'].includes(p.SpeculativeMode))p.DraftPolicy='adaptive';
     if(poly&&p.PreserveThinking===undefined)p.PreserveThinking=true;
     if(poly&&p.BlockTokens===undefined)p.BlockTokens=32;
     if(poly&&p.VramReserveMiB===undefined)p.VramReserveMiB=256;
@@ -2134,16 +2173,29 @@
     layerSplit.addEventListener('input',refreshGpuOrder);refreshGpuOrder();
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
-      ['none',tr('关闭','Off')],['mtp','MTP'],['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
-    ],poly?['Qwen4 / Qwen3.5 MoE 默认使用内置 MTP，也可显式指定外部同架构 MTP GGUF 覆盖内置头；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','Qwen4 / Qwen3.5 MoE use embedded MTP by default, or an optional external homogeneous MTP GGUF to override it. Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
+      ['none',tr('关闭','Off')],['mtp','MTP'],...(poly?[['dmtp','Qwen4 DMTP']]:[]),['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
+    ],poly?['Qwen4 / Qwen3.5 MoE 默认使用内置 MTP，也可显式指定外部同架构 MTP GGUF 覆盖内置头；Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','Qwen4 / Qwen3.5 MoE use embedded MTP by default, or an optional external homogeneous MTP GGUF to override it. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
     for(const option of specMode.options)option.disabled=!specModes[option.value];
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
     draftTokens.min='1';
-    specMode.addEventListener('change',()=>{if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise')return;if(specMode.value==='dflash2')draftTokens.value=String(rad?7:5);else if(specMode.value!=='none'&&Number(draftTokens.value)<=0)draftTokens.value=String(rad||poly?3:4);});
-    field(panels[1],p,'DraftPolicy','草稿长度策略','Draft length policy','text',[
+    const draftPolicy=field(panels[1],p,'DraftPolicy','草稿长度策略','Draft length policy','text',[
       ['fixed',tr('固定','Fixed')],['adaptive',tr('自动调整','Adaptive')]
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
+    specMode.addEventListener('change',()=>{
+      if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise')return;
+      if(specMode.value==='dmtp'){
+        draftTokens.value='7';
+        draftPolicy.value='adaptive';
+        const dmtpInput=root.querySelector('[data-param=DmtpDir]');
+        if(dmtpInput&&!dmtpInput.value.trim())dmtpInput.value='auto';
+      }else if(specMode.value==='dflash2'){
+        draftTokens.value=String(rad?7:5);
+      }else if(specMode.value!=='none'){
+        if(poly)draftPolicy.value='adaptive';
+        if(Number(draftTokens.value)<=0||(poly&&Number(draftTokens.value)>3))draftTokens.value=String(rad||poly?3:4);
+      }
+    });
     const draftModel=field(panels[1],p,'DraftModel','草稿模型 GGUF','Draft model GGUF','text',null,
       ['Inkling 2 Mini dSpark、Gemma 4 Guess 和 llama.cpp DFlash2 需要配套草稿 GGUF；Qwen4 / Qwen3.5 MoE 选填外部同架构 MTP GGUF 时将忽略模型自带 MTP 头。','Inkling 2 Mini dSpark, Gemma 4 Guess and llama.cpp DFlash2 require matching draft GGUFs; on Qwen4 / Qwen3.5 MoE an optional homogeneous MTP GGUF overrides the embedded MTP head.'],n||rad);
     if(!n&&!rad&&hasPickerButton()){
@@ -2168,6 +2220,51 @@
         }catch(e){message(e.message,true);}
         finally{pickingModel=false;choose.disabled=configurationLocked();}
       };
+    }
+    if(poly){
+      const dmtpDir=field(panels[1],{DmtpDir:p.DmtpDir??(p.SpeculativeMode==='dmtp'?'auto':'')},'DmtpDir','DMTP 权重目录','DMTP weights directory','text',null,
+        ['指向包含 config.json 和 model.safetensors 的本地目录（如 Piggy12/Qwen4-35B-A3B-dmtp）；填 auto 自动查找模型同级目录，未找到时自动回退到 MTP-3。','Local folder containing config.json and model.safetensors (e.g. Piggy12/Qwen4-35B-A3B-dmtp). Enter "auto" to detect an adjacent folder with automatic fallback to MTP-3.']);
+      dmtpDir.placeholder=tr('auto（自动发现同级目录）','auto (auto-detect adjacent folder)');
+      dmtpDir.title=dmtpDir.value;
+      dmtpDir.addEventListener('input',()=>{dmtpDir.title=dmtpDir.value;});
+      const dmtpRow=inputActions(dmtpDir);
+      if(hasPickerButton()){
+        const chooseDmtp=make('button',{type:'button',class:'s-button l-secondary','data-browse-dmtp':''},tr('选择目录','Choose folder'));
+        dmtpRow.append(chooseDmtp);
+        chooseDmtp.onclick=async()=>{
+          if(pickingModel||busy||configurationLocked())return;
+          const original=dmtpDir.value,modelInput=root.querySelector('[data-param=Model]'),originalModel=modelInput?.value||'';
+          pickingModel=true;chooseDmtp.disabled=true;
+          try{
+            await pickLocalPath({
+              mode:'folder',backend:b,currentPath:(original&&original.toLowerCase()!=='auto'?original:'')||originalModel,
+              legacyEndpoint:'browse-model-folder',
+              titleZh:'选择 DMTP 权重目录',titleEn:'Select DMTP weights directory',
+              onSelect:chosen=>{
+                if(dmtpDir.isConnected&&!configurationLocked()&&dmtpDir.value===original&&(modelInput?.value||'')===originalModel){
+                  dmtpDir.value=chosen;dmtpDir.title=chosen;
+                  dmtpDir.dispatchEvent(new Event('input',{bubbles:true}));
+                  dmtpDir.dispatchEvent(new Event('change',{bubbles:true}));
+                }else message(tr('选择期间配置已改变，保留当前路径。','Configuration changed while choosing; the current path was kept.'));
+              },
+            });
+          }catch(e){message(e.message,true);}
+          finally{pickingModel=false;syncDependencies();}
+        };
+      }
+      const resetDmtp=make('button',{type:'button',class:'s-button','data-reset-dmtp':''},tr('自动','Auto'));
+      resetDmtp.onclick=()=>{dmtpDir.value='auto';dmtpDir.title='auto';dmtpDir.dispatchEvent(new Event('input',{bubbles:true}));dmtpDir.dispatchEvent(new Event('change',{bubbles:true}));};
+      dmtpRow.append(resetDmtp);
+      field(panels[1],{DmtpWeights:'auto',...p},'DmtpWeights','DMTP 权重精度','DMTP weight format','text',[
+        ['auto',tr('自动（Blackwell 用 NVFP4，其余用 Q8）','Auto (NVFP4 on Blackwell, Q8 elsewhere)')],
+        ['nvfp4','NVFP4 (sm_120+)'],
+        ['q8','Q8 (sm_80/86/89 & HIP)'],
+        ['bf16','BF16']
+      ],['控制 DMTP 草稿模块的权重精度。默认 auto 在 RTX 50 系启用 NVFP4，其余显卡使用 Q8。','Weight format for the DMTP drafter. Auto selects NVFP4 on Blackwell (RTX 50) and Q8 on Ampere/Ada/HIP.']);
+      field(panels[1],p,'DraftScreen','草稿词表预筛 · Draft Screen','Draft vocab screen · Draft Screen','checkbox',null,
+        ['使用共享 2-bit 短列表加速草稿 LM head（额外占约 160 MiB 显存）。在 8 GB 显卡长上下文下可明显提速，16 GB 显卡默认关闭即可。','Use a shared 2-bit shortlist to speed up the draft LM head (+160 MiB VRAM). Helpful on 8 GB GPUs at long context; usually unnecessary on 16 GB+ GPUs.']);
+      field(panels[1],p,'Leviathan','非贪婪精确采样 · Leviathan','Exact rejection sampling · Leviathan','checkbox',null,
+        ['开启温度采样（temperature > 0）时使用精确 Leviathan 拒绝采样，保持与无草稿采样分布一致。','Use exact Leviathan rejection sampling when temperature > 0 to match target sampling distribution.']);
     }
     if(n)field(panels[1],p,'FastPrefill','启用快速预填充','Enable fast prefill','checkbox',null,['支持 int8、rk8v4、rk4v4、rk4v4-e8、rk2v4-e8；还需模型支持。与 MTP、普通预填充块大小分别设置。','Supports int8, rk8v4, rk4v4, rk4v4-e8 and rk2v4-e8; model support is also required. Independent of MTP and the standard prefill chunk size.'],!n);
     const thinkingOptions=[['on',tr('开启','On')],['off',tr('关闭','Off')]];
@@ -2340,7 +2437,7 @@
       }catch(e){backend.value=b;message(e.message,true);}
     };
     [save,preview,start,stop].forEach(button=>button.onclick=()=>act(button.dataset.action));
-    if(info.script_export_version){start.textContent=tr('生成并启动','Generate and start');root.querySelectorAll('[data-browse-template],[data-browse-model],[data-scan-folder]').forEach(button=>button.hidden=true);}
+    if(info.script_export_version){start.textContent=tr('生成并启动','Generate and start');root.querySelectorAll('[data-browse-template],[data-browse-model],[data-browse-dmtp],[data-scan-folder]').forEach(button=>button.hidden=true);}
     if(rad){
       for(const option of root.querySelector('[data-param=LogLevel]').options)option.disabled=!['info','debug','trace'].includes(option.value);
     }

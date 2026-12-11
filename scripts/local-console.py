@@ -1382,11 +1382,24 @@ class Controller:
                                     'en': 'This worker does not support the selected KV format for this model',
                                     'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
                                 })
+                        if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is not True:
+                            if report['features'].get('dmtp') == 'present':
+                                report['features']['dmtp'] = 'unsupported'
+                            if parameters.get('SpeculativeMode') == 'dmtp' or parameters.get('DmtpDir'):
+                                report.update(status='blocked', can_start=False)
+                                report['checks'].append({
+                                    'code': 'poly_dmtp_worker', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前 PolyStrata 后端程序不支持 Qwen4 DMTP，请升级到 poly.13+ 或改用 MTP',
+                                    'en': 'This PolyStrata worker does not support Qwen4 DMTP. Update to poly.13+ or switch to MTP.',
+                                    'fix': 'disable_speculative',
+                                })
                     worker_errors = [c for c in report['checks'] if c.get('layer') == 'worker' and c.get('status') == 'error']
                     if not worker_errors:
                         summary = [arch]
                         if model.get('kv_types'):
                             summary.append('KV: ' + ', '.join(model['kv_types']))
+                        if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is True:
+                            summary.append('DMTP')
                         if arch in ('inkling2_loop', 'inkling2'):
                             caps_list = [name for flag, name in (
                                 ('inkling2_vision', 'vision'),
