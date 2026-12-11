@@ -1,0 +1,2694 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 6344b16ea773d78d23c4796b6b4af5a09a07552b..eb87d13b648a876ce15ceb657aa45fe267445827 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -9,9 +9,11 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <cstddef>
+ #include <cstring>
+ #include <cstdlib>
+ #include <filesystem>
++#include <functional>
+ #include <limits>
+ #include <numeric>
+ #include <stdexcept>
+@@ -275,7 +277,10 @@ void KvmemMemory::reset() {
+     query_capture_ = query_frozen_ = false;
+     query_tokens_ = 0;
+     passive_capture_kind_ = PassiveCaptureKind::None;
+-    saved_user_query_.reset();
++    user_anchor_state_.clear();
++    fallback_user_anchor_head_.reset();
++    fallback_anchor_head_begin_ = fallback_anchor_head_end_ = -1;
++    fallback_head_for_primary_ = true;
+     tool_tail_query_.reset();
+     output_q_ring_.clear();
+     output_q_layers_ = 0;
+@@ -335,11 +340,58 @@ std::vector<double> KvmemMemory::score_query_tensor(const StoredQueryTensor& qt,
+         ? cuda_recall_->score(*statistics_, query, frame, options_.aggregation)
+         : kvmem::mean_query_cosine_scores(*statistics_, query, count, options_.aggregation);
+ }
++namespace {
++UserAnchorState restore_user_anchor_state(
++    const std::shared_ptr<const StoredQueryTensor>& legacy_saved,
++    const UserAnchorState& state) {
++    if (state.has_primary()) return state;
++    UserAnchorState out;
++    if (legacy_saved && legacy_saved->rows > 0) {
++        out.primary = legacy_saved;
++        out.primary_meta.rows = legacy_saved->rows;
++        out.primary_meta.source_tokens = legacy_saved->rows;
++    }
++    return out;
++}
++
++std::shared_ptr<StoredQueryTensor> build_subsampled_query_tensor(
++    uint32_t layers,
++    uint32_t width,
++    const float* data,
++    uint32_t total_rows,
++    const std::vector<uint32_t>& idx) {
++    auto qt = std::make_shared<StoredQueryTensor>();
++    qt->layers = layers;
++    qt->rows = uint32_t(idx.size());
++    qt->width = width;
++    qt->data = kvmem::concat_layer_query_rows(layers, width, nullptr, 0u, {}, data, total_rows, idx);
++    return qt;
++}
++
++std::shared_ptr<const StoredQueryTensor> subsample_existing_query_tensor(
++    const std::shared_ptr<const StoredQueryTensor>& src,
++    uint32_t max_rows) {
++    if (!src || src->rows == 0 || max_rows == 0) return nullptr;
++    if (src->rows <= max_rows) return src;
++    const auto idx = kvmem::subsample_row_indices(src->rows, max_rows);
++    if (idx.empty()) return nullptr;
++    return build_subsampled_query_tensor(src->layers, src->width, src->data.data(), src->rows, idx);
++}
++
++void reset_candidate_eval_streaks(std::vector<UserAnchorCandidate>& candidates) noexcept {
++    for (auto& c : candidates) {
++        c.meta.win_streak = 0;
++        c.meta.lose_streak = 0;
++        c.meta.eval_count = 0;
++    }
++}
++} // namespace
++
+ void KvmemMemory::save_user_query_from_current() {
+     if (!tool_refresh_.enabled()) return;
+     const char* src = passive_capture_kind_ == PassiveCaptureKind::UserTask ? "passive_user_task" : "query_probe";
+-    const uint32_t existing_rows = saved_user_query_ ? saved_user_query_->rows : 0u;
+-    const uint32_t existing_layers = saved_user_query_ ? saved_user_query_->layers : 0u;
++    const uint32_t existing_rows = user_anchor_state_.primary_rows();
++    const uint32_t existing_layers = user_anchor_state_.primary ? user_anchor_state_.primary->layers : 0u;
+     if (query_tokens_ <= 0 || query_end_ <= query_begin_) {
+         std::fprintf(stderr,
+             "KVMEM_USER_ANCHOR action=skip reason=%s source=%s query_begin=%lld query_end=%lld query_tokens=%d existing_rows=%u\n",
+@@ -348,12 +400,27 @@ void KvmemMemory::save_user_query_from_current() {
+         return;
+     }
+     const uint32_t total_rows = uint32_t(query_end_ - query_begin_);
+-    auto decision = kvmem::decide_user_anchor_update(tool_refresh_, allow_user_anchor_, total_rows, existing_rows);
++    std::vector<kvmem::TokenInterval> img_intervals;
++    img_intervals.reserve(engine_.images_.size());
++    for (const auto& image : engine_.images_) {
++        if (image.n > 0) img_intervals.push_back({image.at, image.at + image.n});
++    }
++    const uint32_t effective_rows = kvmem::effective_text_tokens_in_span(query_begin_, query_end_, img_intervals);
++    const uint32_t policy_rows = effective_rows > 0 ? effective_rows : total_rows;
++    const uint64_t cur_frontier = std::max<uint64_t>(stamp_.frontier, uint64_t(std::max<int64_t>(0, query_end_)));
++    std::vector<kvmem::UserAnchorCandidateMeta> cand_metas;
++    cand_metas.reserve(user_anchor_state_.candidates.size());
++    for (const auto& c : user_anchor_state_.candidates) cand_metas.push_back(c.meta);
++
++    auto decision = kvmem::decide_user_anchor_slot_update(
++        tool_refresh_, allow_user_anchor_, policy_rows, cur_frontier,
++        user_anchor_state_.primary_meta, cand_metas);
+     if (decision.action == kvmem::UserAnchorAction::Skip || decision.action == kvmem::UserAnchorAction::Keep) {
+         std::fprintf(stderr,
+-            "KVMEM_USER_ANCHOR action=%s reason=%s source=%s query_begin=%lld query_end=%lld total_rows=%u kept_rows=%u new_rows=0 saved_rows=%u layers=%u\n",
++            "KVMEM_USER_ANCHOR action=%s reason=%s source=%s query_begin=%lld query_end=%lld total_rows=%u kept_rows=%u new_rows=0 saved_rows=%u layers=%u candidates=%zu\n",
+             kvmem::user_anchor_action_name(decision.action), decision.reason, src,
+-            (long long)query_begin_, (long long)query_end_, total_rows, existing_rows, existing_rows, existing_layers);
++            (long long)query_begin_, (long long)query_end_, policy_rows, existing_rows, existing_rows, existing_layers,
++            user_anchor_state_.candidates.size());
+         return;
+     }
+     const size_t expected = planes_.size() * size_t(total_rows) * query_width_;
+@@ -363,54 +430,429 @@ void KvmemMemory::save_user_query_from_current() {
+             src, (long long)query_begin_, (long long)query_end_, total_rows, query_rows_.size(), expected, existing_rows);
+         return;
+     }
++    std::vector<uint32_t> text_offsets;
++    if (effective_rows > 0 && effective_rows < total_rows) {
++        text_offsets.reserve(effective_rows);
++        for (uint32_t r = 0; r < total_rows; ++r) {
++            const int64_t pos = query_begin_ + int64_t(r);
++            bool in_img = false;
++            for (const auto& iv : img_intervals) {
++                if (pos >= iv.begin && pos < iv.end) {
++                    in_img = true;
++                    break;
++                }
++            }
++            if (!in_img) text_offsets.push_back(r);
++        }
++    }
++    const auto pick_query_indices = [&](uint32_t target_rows) -> std::vector<uint32_t> {
++        if (!text_offsets.empty()) {
++            auto local = kvmem::subsample_row_indices(uint32_t(text_offsets.size()), target_rows);
++            for (uint32_t& pos : local) pos = text_offsets[pos];
++            return local;
++        }
++        return kvmem::subsample_row_indices(total_rows, target_rows);
++    };
++    const uint32_t layers = uint32_t(planes_.size());
++    const auto make_new_tensor = [&](uint32_t target_rows) -> std::shared_ptr<StoredQueryTensor> {
++        const auto idx = pick_query_indices(target_rows);
++        if (idx.empty()) return nullptr;
++        return build_subsampled_query_tensor(layers, query_width_, query_rows_.data(), total_rows, idx);
++    };
++
++    if (decision.action == kvmem::UserAnchorAction::StageCandidate ||
++        decision.action == kvmem::UserAnchorAction::SettleAndStage) {
++        auto cand_qt = make_new_tensor(decision.take_new_rows);
++        if (!cand_qt) {
++            std::fprintf(stderr,
++                "KVMEM_USER_ANCHOR action=skip reason=empty_subsample source=%s query_begin=%lld query_end=%lld total_rows=%u existing_rows=%u\n",
++                src, (long long)query_begin_, (long long)query_end_, policy_rows, existing_rows);
++            return;
++        }
++        if (decision.action == kvmem::UserAnchorAction::SettleAndStage &&
++            decision.settle_candidate_idx >= 0 &&
++            size_t(decision.settle_candidate_idx) < user_anchor_state_.candidates.size()) {
++            auto settled = std::move(user_anchor_state_.candidates[size_t(decision.settle_candidate_idx)]);
++            user_anchor_state_.candidates.erase(user_anchor_state_.candidates.begin() + decision.settle_candidate_idx);
++            reset_candidate_eval_streaks(user_anchor_state_.candidates);
++            user_anchor_state_.primary = std::move(settled.query);
++            user_anchor_state_.primary_meta.source_tokens = settled.meta.source_tokens;
++            user_anchor_state_.primary_meta.rows = user_anchor_state_.primary_rows();
++            user_anchor_state_.primary_meta.eval_count = std::max<uint32_t>(1u, settled.meta.eval_count);
++            user_anchor_state_.primary_meta.created_frontier = settled.meta.created_frontier;
++            user_anchor_state_.primary_meta.from_fallback = false;
++        } else if (decision.evict_candidate_idx >= 0 &&
++                   size_t(decision.evict_candidate_idx) < user_anchor_state_.candidates.size()) {
++            user_anchor_state_.candidates.erase(user_anchor_state_.candidates.begin() + decision.evict_candidate_idx);
++        }
++        UserAnchorCandidate cand;
++        cand.meta.source_tokens = policy_rows;
++        cand.meta.rows = cand_qt->rows;
++        cand.meta.created_frontier = cur_frontier;
++        cand.meta.created_seq = user_anchor_state_.next_seq++;
++        cand.query = std::move(cand_qt);
++        const uint32_t cand_rows = cand.meta.rows;
++        user_anchor_state_.candidates.push_back(std::move(cand));
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=%s reason=%s source=%s query_begin=%lld query_end=%lld total_rows=%u kept_rows=%u new_rows=%u saved_rows=%u layers=%u candidates=%zu\n",
++            kvmem::user_anchor_action_name(decision.action), decision.reason, src,
++            (long long)query_begin_, (long long)query_end_, policy_rows,
++            user_anchor_state_.primary_rows(), cand_rows, user_anchor_state_.primary_rows(),
++            layers, user_anchor_state_.candidates.size());
++        return;
++    }
++
++    if (decision.action == kvmem::UserAnchorAction::UpgradeDemote) {
++        auto primary_qt = make_new_tensor(decision.take_new_rows);
++        if (!primary_qt) {
++            std::fprintf(stderr,
++                "KVMEM_USER_ANCHOR action=skip reason=empty_subsample source=%s query_begin=%lld query_end=%lld total_rows=%u existing_rows=%u\n",
++                src, (long long)query_begin_, (long long)query_end_, policy_rows, existing_rows);
++            return;
++        }
++        uint32_t demoted_rows = 0;
++        if (tool_refresh_.user_max_candidates > 0 && user_anchor_state_.primary && decision.demote_old_rows > 0) {
++            auto demoted_qt = subsample_existing_query_tensor(user_anchor_state_.primary, decision.demote_old_rows);
++            if (demoted_qt) {
++                if (decision.evict_candidate_idx >= 0 &&
++                    size_t(decision.evict_candidate_idx) < user_anchor_state_.candidates.size()) {
++                    user_anchor_state_.candidates.erase(user_anchor_state_.candidates.begin() + decision.evict_candidate_idx);
++                }
++                while (user_anchor_state_.candidates.size() >= tool_refresh_.user_max_candidates) {
++                    user_anchor_state_.candidates.erase(user_anchor_state_.candidates.begin());
++                }
++                reset_candidate_eval_streaks(user_anchor_state_.candidates);
++                UserAnchorCandidate demoted;
++                demoted.meta.source_tokens = user_anchor_state_.primary_meta.source_tokens;
++                demoted.meta.rows = demoted_qt->rows;
++                demoted.meta.created_frontier = user_anchor_state_.primary_meta.created_frontier;
++                demoted.meta.created_seq = user_anchor_state_.next_seq++;
++                demoted.query = std::move(demoted_qt);
++                demoted_rows = demoted.meta.rows;
++                user_anchor_state_.candidates.push_back(std::move(demoted));
++            }
++        }
++        user_anchor_state_.primary = std::move(primary_qt);
++        user_anchor_state_.primary_meta.source_tokens = policy_rows;
++        user_anchor_state_.primary_meta.rows = user_anchor_state_.primary_rows();
++        user_anchor_state_.primary_meta.eval_count = 0;
++        user_anchor_state_.primary_meta.created_frontier = cur_frontier;
++        user_anchor_state_.primary_meta.from_fallback = false;
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=upgrade_demote reason=%s source=%s query_begin=%lld query_end=%lld total_rows=%u kept_rows=0 new_rows=%u saved_rows=%u layers=%u demoted_rows=%u candidates=%zu\n",
++            decision.reason, src, (long long)query_begin_, (long long)query_end_, policy_rows,
++            user_anchor_state_.primary_rows(), user_anchor_state_.primary_rows(), layers,
++            demoted_rows, user_anchor_state_.candidates.size());
++        return;
++    }
++
+     const bool can_merge = decision.action == kvmem::UserAnchorAction::Merge &&
+-        saved_user_query_ && saved_user_query_->rows > 0 &&
+-        saved_user_query_->layers == uint32_t(planes_.size()) &&
+-        saved_user_query_->width == query_width_ &&
+-        saved_user_query_->data.size() >= size_t(saved_user_query_->layers) * size_t(saved_user_query_->rows) * size_t(query_width_);
++        user_anchor_state_.primary && user_anchor_state_.primary->rows > 0 &&
++        user_anchor_state_.primary->layers == layers &&
++        user_anchor_state_.primary->width == query_width_ &&
++        user_anchor_state_.primary->data.size() >=
++            size_t(user_anchor_state_.primary->layers) * size_t(user_anchor_state_.primary->rows) * size_t(query_width_);
+     std::vector<uint32_t> old_idx;
+     if (can_merge) {
+-        old_idx = kvmem::subsample_row_indices(saved_user_query_->rows, decision.keep_old_rows);
++        old_idx = kvmem::subsample_row_indices(user_anchor_state_.primary->rows, decision.keep_old_rows);
+     }
+-    const uint32_t target_new = can_merge ? decision.take_new_rows : std::min(total_rows, tool_refresh_.user_max_tokens);
+-    const auto new_idx = kvmem::subsample_row_indices(total_rows, target_new);
++    const uint32_t target_new = can_merge ? decision.take_new_rows : std::min(policy_rows, tool_refresh_.user_max_tokens);
++    const auto new_idx = pick_query_indices(target_new);
+     if (new_idx.empty()) {
+         std::fprintf(stderr,
+             "KVMEM_USER_ANCHOR action=skip reason=empty_subsample source=%s query_begin=%lld query_end=%lld total_rows=%u existing_rows=%u\n",
+-            src, (long long)query_begin_, (long long)query_end_, total_rows, existing_rows);
++            src, (long long)query_begin_, (long long)query_end_, policy_rows, existing_rows);
+         return;
+     }
+     const uint32_t kept_rows = uint32_t(old_idx.size());
+     const uint32_t added_rows = uint32_t(new_idx.size());
+     auto qt = std::make_shared<StoredQueryTensor>();
+-    qt->layers = uint32_t(planes_.size());
++    qt->layers = layers;
+     qt->rows = kept_rows + added_rows;
+     qt->width = query_width_;
+-    qt->data.resize(size_t(qt->layers) * size_t(qt->rows) * query_width_);
+-    for (uint32_t layer = 0; layer < qt->layers; ++layer) {
+-        float* dst_layer = qt->data.data() + size_t(layer) * qt->rows * query_width_;
+-        if (kept_rows > 0) {
+-            const float* old_layer = saved_user_query_->data.data() + size_t(layer) * saved_user_query_->rows * query_width_;
+-            for (uint32_t k = 0; k < kept_rows; ++k) {
+-                std::memcpy(dst_layer + size_t(k) * query_width_,
+-                            old_layer + size_t(old_idx[k]) * query_width_,
+-                            size_t(query_width_) * sizeof(float));
+-            }
+-        }
+-        const float* src_layer = query_rows_.data() + size_t(layer) * total_rows * query_width_;
+-        for (uint32_t k = 0; k < added_rows; ++k) {
+-            std::memcpy(dst_layer + size_t(kept_rows + k) * query_width_,
+-                        src_layer + size_t(new_idx[k]) * query_width_,
+-                        size_t(query_width_) * sizeof(float));
+-        }
++    qt->data = kvmem::concat_layer_query_rows(
++        layers, query_width_,
++        can_merge ? user_anchor_state_.primary->data.data() : nullptr,
++        can_merge ? user_anchor_state_.primary->rows : 0u,
++        old_idx,
++        query_rows_.data(), total_rows, new_idx);
++    user_anchor_state_.primary = std::move(qt);
++    if (can_merge) {
++        user_anchor_state_.primary_meta.rows = user_anchor_state_.primary_rows();
++        user_anchor_state_.primary_meta.source_tokens = std::max(user_anchor_state_.primary_meta.source_tokens, policy_rows);
++    } else {
++        user_anchor_state_.primary_meta.source_tokens = policy_rows;
++        user_anchor_state_.primary_meta.rows = user_anchor_state_.primary_rows();
++        user_anchor_state_.primary_meta.eval_count = 0;
++        user_anchor_state_.primary_meta.created_frontier = cur_frontier;
++        user_anchor_state_.primary_meta.from_fallback = false;
++        user_anchor_state_.candidates.clear();
+     }
+-    saved_user_query_ = std::move(qt);
+     std::fprintf(stderr,
+-        "KVMEM_USER_ANCHOR action=%s reason=%s source=%s query_begin=%lld query_end=%lld total_rows=%u kept_rows=%u new_rows=%u saved_rows=%u layers=%u\n",
++        "KVMEM_USER_ANCHOR action=%s reason=%s source=%s query_begin=%lld query_end=%lld total_rows=%u kept_rows=%u new_rows=%u saved_rows=%u layers=%u candidates=%zu\n",
+         can_merge ? "merge" : "replace",
+         can_merge ? decision.reason : (decision.action == kvmem::UserAnchorAction::Merge ? "incompatible_old_anchor" : decision.reason),
+-        src, (long long)query_begin_, (long long)query_end_, total_rows, kept_rows, added_rows,
+-        saved_user_query_->rows, saved_user_query_->layers);
++        src, (long long)query_begin_, (long long)query_end_, policy_rows, kept_rows, added_rows,
++        user_anchor_state_.primary_rows(), user_anchor_state_.primary->layers,
++        user_anchor_state_.candidates.size());
++}
++void KvmemMemory::save_fallback_user_anchor_single() {
++    if (!tool_refresh_.enabled()) return;
++    const uint32_t existing_rows = saved_user_query_rows();
++    const bool to_primary = existing_rows == 0u;
++    if (!to_primary && user_anchor_state_.candidates.size() >= tool_refresh_.user_max_candidates) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=keep reason=already_has_anchor source=passive_fallback_user_anchor "
++            "query_begin=%lld query_end=%lld kept_rows=%u saved_rows=%u candidates=%zu\n",
++            (long long)query_begin_, (long long)query_end_, existing_rows, existing_rows,
++            user_anchor_state_.candidates.size());
++        return;
++    }
++    if (query_tokens_ <= 0 || query_end_ <= query_begin_) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=%s source=passive_fallback_user_anchor "
++            "query_begin=%lld query_end=%lld query_tokens=%d existing_rows=%u\n",
++            query_end_ <= query_begin_ ? "invalid_span" : "zero_query_tokens",
++            (long long)query_begin_, (long long)query_end_, query_tokens_, existing_rows);
++        return;
++    }
++    const uint32_t total_rows = uint32_t(query_end_ - query_begin_);
++    const size_t expected = planes_.size() * size_t(total_rows) * query_width_;
++    if (query_rows_.size() != expected) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=query_rows_size_mismatch source=passive_fallback_user_anchor "
++            "query_begin=%lld query_end=%lld total_rows=%u rows_size=%zu expected=%zu existing_rows=%u\n",
++            (long long)query_begin_, (long long)query_end_, total_rows, query_rows_.size(), expected, existing_rows);
++        return;
++    }
++    const uint32_t max_rows = std::max<uint32_t>(1u, tool_refresh_.user_max_tokens);
++    const uint32_t slot_max = to_primary
++        ? max_rows
++        : std::min(max_rows, std::max<uint32_t>(1u, tool_refresh_.user_candidate_max_tokens));
++    const uint32_t target = std::min(total_rows, slot_max);
++    const auto idx = kvmem::subsample_row_indices(total_rows, target);
++    if (idx.empty()) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=empty_subsample source=passive_fallback_user_anchor "
++            "query_begin=%lld query_end=%lld total_rows=%u existing_rows=%u\n",
++            (long long)query_begin_, (long long)query_end_, total_rows, existing_rows);
++        return;
++    }
++    auto qt = std::make_shared<StoredQueryTensor>();
++    qt->layers = uint32_t(planes_.size());
++    qt->rows = uint32_t(idx.size());
++    qt->width = query_width_;
++    qt->data = kvmem::concat_layer_query_rows(
++        qt->layers, query_width_, nullptr, 0u, {}, query_rows_.data(), total_rows, idx);
++    if (to_primary) {
++        user_anchor_state_.primary = std::move(qt);
++        user_anchor_state_.primary_meta = {total_rows, user_anchor_state_.primary_rows(), 0u, stamp_.frontier, true};
++        user_anchor_state_.candidates.clear();
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=replace reason=fallback_single source=passive_fallback_user_anchor "
++            "query_begin=%lld query_end=%lld total_rows=%u head_rows=%u tail_rows=0 saved_rows=%u layers=%u candidates=%zu\n",
++            (long long)query_begin_, (long long)query_end_, total_rows,
++            user_anchor_state_.primary_rows(), user_anchor_state_.primary_rows(), user_anchor_state_.primary->layers,
++            user_anchor_state_.candidates.size());
++    } else {
++        UserAnchorCandidate cand;
++        cand.meta.source_tokens = total_rows;
++        cand.meta.rows = qt->rows;
++        cand.meta.created_frontier = stamp_.frontier;
++        cand.meta.created_seq = user_anchor_state_.next_seq++;
++        const uint32_t cand_rows = cand.meta.rows;
++        const uint32_t cand_layers = qt->layers;
++        cand.query = std::move(qt);
++        user_anchor_state_.candidates.push_back(std::move(cand));
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=stage_candidate reason=fallback_candidate_single source=passive_fallback_user_anchor "
++            "query_begin=%lld query_end=%lld total_rows=%u head_rows=%u tail_rows=0 new_rows=%u saved_rows=%u layers=%u candidates=%zu\n",
++            (long long)query_begin_, (long long)query_end_, total_rows,
++            cand_rows, cand_rows, user_anchor_state_.primary_rows(), cand_layers,
++            user_anchor_state_.candidates.size());
++    }
++}
++void KvmemMemory::save_fallback_user_anchor_head() {
++    if (!tool_refresh_.enabled()) return;
++    const uint32_t existing_rows = saved_user_query_rows();
++    const bool to_primary = existing_rows == 0u;
++    if (!to_primary && user_anchor_state_.candidates.size() >= tool_refresh_.user_max_candidates) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=keep reason=already_has_anchor source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld kept_rows=%u saved_rows=%u candidates=%zu\n",
++            (long long)query_begin_, (long long)query_end_, existing_rows, existing_rows,
++            user_anchor_state_.candidates.size());
++        return;
++    }
++    if (query_tokens_ <= 0 || query_end_ <= query_begin_) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=%s source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld query_tokens=%d existing_rows=%u\n",
++            query_end_ <= query_begin_ ? "invalid_span" : "zero_query_tokens",
++            (long long)query_begin_, (long long)query_end_, query_tokens_, existing_rows);
++        return;
++    }
++    const uint32_t total_rows = uint32_t(query_end_ - query_begin_);
++    const size_t expected = planes_.size() * size_t(total_rows) * query_width_;
++    if (query_rows_.size() != expected) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=query_rows_size_mismatch source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld total_rows=%u rows_size=%zu expected=%zu existing_rows=%u\n",
++            (long long)query_begin_, (long long)query_end_, total_rows, query_rows_.size(), expected, existing_rows);
++        return;
++    }
++    const uint32_t max_rows = std::max<uint32_t>(1u, tool_refresh_.user_max_tokens);
++    const uint32_t slot_max = to_primary
++        ? max_rows
++        : std::min(max_rows, std::max<uint32_t>(1u, tool_refresh_.user_candidate_max_tokens));
++    const auto budget = kvmem::fallback_head_tail_row_budget(slot_max, 0u);
++    const uint32_t target = std::min(total_rows, budget.head_target);
++    const auto idx = kvmem::subsample_row_indices(total_rows, target);
++    if (idx.empty()) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=empty_subsample source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld total_rows=%u existing_rows=%u\n",
++            (long long)query_begin_, (long long)query_end_, total_rows, existing_rows);
++        return;
++    }
++    auto qt = std::make_shared<StoredQueryTensor>();
++    qt->layers = uint32_t(planes_.size());
++    qt->rows = uint32_t(idx.size());
++    qt->width = query_width_;
++    qt->data = kvmem::concat_layer_query_rows(
++        qt->layers, query_width_, nullptr, 0u, {}, query_rows_.data(), total_rows, idx);
++    fallback_user_anchor_head_ = qt;
++    fallback_anchor_head_begin_ = query_begin_;
++    fallback_anchor_head_end_ = query_end_;
++    fallback_head_for_primary_ = to_primary;
++    if (to_primary) {
++        user_anchor_state_.primary = std::move(qt);
++        user_anchor_state_.primary_meta = {total_rows, user_anchor_state_.primary_rows(), 0u, stamp_.frontier, true};
++        user_anchor_state_.candidates.clear();
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=stage reason=fallback_head source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld total_rows=%u head_rows=%u tail_rows=0 saved_rows=%u layers=%u candidates=%zu\n",
++            (long long)fallback_anchor_head_begin_, (long long)fallback_anchor_head_end_, total_rows,
++            user_anchor_state_.primary_rows(), user_anchor_state_.primary_rows(), user_anchor_state_.primary->layers,
++            user_anchor_state_.candidates.size());
++    } else {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=stage reason=fallback_candidate_head source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld total_rows=%u head_rows=%u tail_rows=0 saved_rows=%u layers=%u candidates=%zu\n",
++            (long long)fallback_anchor_head_begin_, (long long)fallback_anchor_head_end_, total_rows,
++            fallback_user_anchor_head_->rows, user_anchor_state_.primary_rows(), fallback_user_anchor_head_->layers,
++            user_anchor_state_.candidates.size());
++    }
++}
++void KvmemMemory::save_fallback_user_anchor_tail() {
++    if (!tool_refresh_.enabled()) return;
++    const auto clear_head = [&]() {
++        fallback_user_anchor_head_.reset();
++        fallback_anchor_head_begin_ = fallback_anchor_head_end_ = -1;
++        fallback_head_for_primary_ = true;
++    };
++    const bool has_head = fallback_user_anchor_head_ &&
++        fallback_user_anchor_head_->rows > 0 &&
++        fallback_user_anchor_head_->layers == uint32_t(planes_.size()) &&
++        fallback_user_anchor_head_->width == query_width_ &&
++        fallback_user_anchor_head_->data.size() >=
++            size_t(fallback_user_anchor_head_->layers) * size_t(fallback_user_anchor_head_->rows) * size_t(query_width_);
++    const bool to_primary = has_head ? fallback_head_for_primary_ : !has_saved_user_query();
++    if (!to_primary && user_anchor_state_.candidates.size() >= tool_refresh_.user_max_candidates) {
++        const uint32_t existing_rows = saved_user_query_rows();
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=keep reason=already_has_anchor source=passive_fallback_user_anchor "
++            "tail_begin=%lld tail_end=%lld kept_rows=%u saved_rows=%u candidates=%zu\n",
++            (long long)query_begin_, (long long)query_end_, existing_rows, existing_rows,
++            user_anchor_state_.candidates.size());
++        clear_head();
++        return;
++    }
++    if (query_tokens_ <= 0 || query_end_ <= query_begin_) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=%s source=passive_fallback_user_anchor "
++            "tail_begin=%lld tail_end=%lld query_tokens=%d existing_rows=%u\n",
++            query_end_ <= query_begin_ ? "invalid_span" : "zero_query_tokens",
++            (long long)query_begin_, (long long)query_end_, query_tokens_, saved_user_query_rows());
++        clear_head();
++        return;
++    }
++    const uint32_t total_rows = uint32_t(query_end_ - query_begin_);
++    const size_t expected = planes_.size() * size_t(total_rows) * query_width_;
++    if (query_rows_.size() != expected) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=query_rows_size_mismatch source=passive_fallback_user_anchor "
++            "tail_begin=%lld tail_end=%lld total_rows=%u rows_size=%zu expected=%zu existing_rows=%u\n",
++            (long long)query_begin_, (long long)query_end_, total_rows, query_rows_.size(), expected, saved_user_query_rows());
++        clear_head();
++        return;
++    }
++    const uint32_t max_rows = std::max<uint32_t>(1u, tool_refresh_.user_max_tokens);
++    const uint32_t slot_max = to_primary
++        ? max_rows
++        : std::min(max_rows, std::max<uint32_t>(1u, tool_refresh_.user_candidate_max_tokens));
++    const uint32_t head_rows = has_head ? fallback_user_anchor_head_->rows : 0u;
++    const auto budget = kvmem::fallback_head_tail_row_budget(slot_max, head_rows);
++    const uint32_t target_tail = std::min(total_rows, budget.tail_target);
++    const auto tail_idx = kvmem::subsample_row_indices(total_rows, target_tail);
++    std::vector<uint32_t> head_idx;
++    if (has_head) {
++        const uint32_t max_head = std::min(head_rows, slot_max);
++        head_idx = kvmem::subsample_row_indices(head_rows, max_head);
++    }
++    if (head_idx.empty() && tail_idx.empty()) {
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=skip reason=empty_subsample source=passive_fallback_user_anchor "
++            "tail_begin=%lld tail_end=%lld total_rows=%u existing_rows=%u\n",
++            (long long)query_begin_, (long long)query_end_, total_rows, saved_user_query_rows());
++        clear_head();
++        return;
++    }
++    auto qt = std::make_shared<StoredQueryTensor>();
++    qt->layers = uint32_t(planes_.size());
++    qt->rows = uint32_t(head_idx.size() + tail_idx.size());
++    qt->width = query_width_;
++    qt->data = kvmem::concat_layer_query_rows(
++        qt->layers, query_width_,
++        has_head ? fallback_user_anchor_head_->data.data() : nullptr, head_rows, head_idx,
++        query_rows_.data(), total_rows, tail_idx);
++    const uint32_t span_source_tokens = (has_head && fallback_anchor_head_begin_ >= 0 && query_end_ > fallback_anchor_head_begin_)
++        ? uint32_t(query_end_ - fallback_anchor_head_begin_)
++        : total_rows;
++    if (to_primary) {
++        user_anchor_state_.primary = std::move(qt);
++        user_anchor_state_.primary_meta = {span_source_tokens, user_anchor_state_.primary_rows(), 0u, stamp_.frontier, true};
++        user_anchor_state_.candidates.clear();
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=replace reason=%s source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld tail_begin=%lld tail_end=%lld head_rows=%u tail_rows=%u saved_rows=%u layers=%u candidates=%zu\n",
++            has_head ? "fallback_head_tail" : "fallback_tail_only",
++            (long long)fallback_anchor_head_begin_, (long long)fallback_anchor_head_end_,
++            (long long)query_begin_, (long long)query_end_,
++            uint32_t(head_idx.size()), uint32_t(tail_idx.size()),
++            user_anchor_state_.primary_rows(), user_anchor_state_.primary->layers,
++            user_anchor_state_.candidates.size());
++    } else {
++        UserAnchorCandidate cand;
++        cand.meta.source_tokens = span_source_tokens;
++        cand.meta.rows = qt->rows;
++        cand.meta.created_frontier = stamp_.frontier;
++        cand.meta.created_seq = user_anchor_state_.next_seq++;
++        const uint32_t cand_rows = cand.meta.rows;
++        const uint32_t cand_layers = qt->layers;
++        cand.query = std::move(qt);
++        user_anchor_state_.candidates.push_back(std::move(cand));
++        std::fprintf(stderr,
++            "KVMEM_USER_ANCHOR action=stage_candidate reason=%s source=passive_fallback_user_anchor "
++            "head_begin=%lld head_end=%lld tail_begin=%lld tail_end=%lld head_rows=%u tail_rows=%u new_rows=%u saved_rows=%u layers=%u candidates=%zu\n",
++            has_head ? "fallback_candidate_head_tail" : "fallback_candidate_tail_only",
++            (long long)fallback_anchor_head_begin_, (long long)fallback_anchor_head_end_,
++            (long long)query_begin_, (long long)query_end_,
++            uint32_t(head_idx.size()), uint32_t(tail_idx.size()),
++            cand_rows, user_anchor_state_.primary_rows(), cand_layers,
++            user_anchor_state_.candidates.size());
++    }
++    clear_head();
+ }
+ void KvmemMemory::save_tool_tail_from_current() {
+     if (!tool_refresh_.enabled() || query_tokens_ <= 0 || query_end_ <= query_begin_) return;
+@@ -534,6 +976,9 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
+         if (passive_capture_kind_ != PassiveCaptureKind::None && end >= uint64_t(query_end_)) {
+             if (passive_capture_kind_ == PassiveCaptureKind::UserTask) save_user_query_from_current();
+             else if (passive_capture_kind_ == PassiveCaptureKind::ToolTail) save_tool_tail_from_current();
++            else if (passive_capture_kind_ == PassiveCaptureKind::FallbackUserAnchor) save_fallback_user_anchor_single();
++            else if (passive_capture_kind_ == PassiveCaptureKind::FallbackUserAnchorHead) save_fallback_user_anchor_head();
++            else if (passive_capture_kind_ == PassiveCaptureKind::FallbackUserAnchorTail) save_fallback_user_anchor_tail();
+             passive_capture_kind_ = PassiveCaptureKind::None;
+             query_capture_ = false;
+             query_begin_ = query_end_ = -1;
+@@ -1152,9 +1597,108 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+         tool_rows = tool_tail_query_->rows;
+         tool_scores = score_query_tensor(*tool_tail_query_, frame);
+     }
+-    if (saved_user_query_ && saved_user_query_->rows > 0) {
+-        user_rows = saved_user_query_->rows;
+-        user_scores = score_query_tensor(*saved_user_query_, frame);
++    if (user_anchor_state_.has_primary()) {
++        user_rows = user_anchor_state_.primary_rows();
++        auto primary_scores = score_query_tensor(*user_anchor_state_.primary, frame);
++        if (!user_anchor_state_.candidates.empty()) {
++            std::vector<std::vector<double>> cand_scores;
++            std::vector<kvmem::UserAnchorCandidateMeta> cand_metas;
++            cand_scores.reserve(user_anchor_state_.candidates.size());
++            cand_metas.reserve(user_anchor_state_.candidates.size());
++            for (const auto& c : user_anchor_state_.candidates) {
++                if (c.query && c.query->rows > 0) {
++                    cand_scores.push_back(score_query_tensor(*c.query, frame));
++                } else {
++                    cand_scores.emplace_back(page_count, 0.0);
++                }
++                cand_metas.push_back(c.meta);
++            }
++            auto eval = kvmem::evaluate_user_anchor_candidates(
++                page_count, frame.score_mask, tool_scores, primary_scores, cand_scores, cand_metas, tool_refresh_);
++            user_scores = std::move(eval.blended_user_scores);
++            for (size_t j = 0; j < user_anchor_state_.candidates.size() && j < cand_metas.size(); ++j) {
++                user_anchor_state_.candidates[j].meta = cand_metas[j];
++            }
++            if (eval.evaluated) {
++                ++user_anchor_state_.primary_meta.eval_count;
++                if (eval.promote_idx >= 0 && size_t(eval.promote_idx) < user_anchor_state_.candidates.size()) {
++                    const double align_c = size_t(eval.promote_idx) < eval.align_candidates.size()
++                        ? eval.align_candidates[size_t(eval.promote_idx)] : 0.0;
++                    auto promoted = std::move(user_anchor_state_.candidates[size_t(eval.promote_idx)]);
++                    user_anchor_state_.candidates.erase(user_anchor_state_.candidates.begin() + eval.promote_idx);
++                    reset_candidate_eval_streaks(user_anchor_state_.candidates);
++                    user_anchor_state_.primary = std::move(promoted.query);
++                    user_anchor_state_.primary_meta.source_tokens = promoted.meta.source_tokens;
++                    user_anchor_state_.primary_meta.rows = user_anchor_state_.primary_rows();
++                    user_anchor_state_.primary_meta.eval_count = std::max<uint32_t>(1u, promoted.meta.eval_count);
++                    user_anchor_state_.primary_meta.created_frontier = promoted.meta.created_frontier;
++                    user_anchor_state_.primary_meta.from_fallback = false;
++                    std::fprintf(stderr,
++                        "KVMEM_USER_ANCHOR action=promote reason=candidate_wins source=tool_refresh "
++                        "primary_rows=%u align_p=%.4f align_c=%.4f wins=%u candidates=%zu\n",
++                        user_anchor_state_.primary_rows(), eval.align_primary, align_c,
++                        promoted.meta.win_streak, user_anchor_state_.candidates.size());
++                } else {
++                    std::vector<uint32_t> remove_indices;
++                    if (eval.fold_idx >= 0 && size_t(eval.fold_idx) < user_anchor_state_.candidates.size()) {
++                        const auto& fc = user_anchor_state_.candidates[size_t(eval.fold_idx)];
++                        const auto& pq = user_anchor_state_.primary;
++                        if (fc.query && fc.query->rows > 0 && pq && pq->rows > 0 &&
++                            fc.query->layers == pq->layers && fc.query->width == pq->width) {
++                            const uint32_t max_rows = std::max<uint32_t>(1u, tool_refresh_.user_max_tokens);
++                            const uint32_t add_target = std::min(fc.query->rows, std::max<uint32_t>(1u, max_rows / 4u));
++                            const uint32_t keep_target = std::min(pq->rows, max_rows > add_target ? max_rows - add_target : 0u);
++                            const auto keep_idx = kvmem::subsample_row_indices(pq->rows, keep_target);
++                            const auto add_idx = kvmem::subsample_row_indices(fc.query->rows, add_target);
++                            if (!add_idx.empty()) {
++                                auto folded = std::make_shared<StoredQueryTensor>();
++                                folded->layers = pq->layers;
++                                folded->rows = uint32_t(keep_idx.size() + add_idx.size());
++                                folded->width = pq->width;
++                                folded->data = kvmem::concat_layer_query_rows(
++                                    pq->layers, pq->width,
++                                    pq->data.data(), pq->rows, keep_idx,
++                                    fc.query->data.data(), fc.query->rows, add_idx);
++                                user_anchor_state_.primary = std::move(folded);
++                                user_anchor_state_.primary_meta.rows = user_anchor_state_.primary_rows();
++                                const double align_c = size_t(eval.fold_idx) < eval.align_candidates.size()
++                                    ? eval.align_candidates[size_t(eval.fold_idx)] : 0.0;
++                                std::fprintf(stderr,
++                                    "KVMEM_USER_ANCHOR action=fold reason=candidate_tie_fold source=tool_refresh "
++                                    "kept_rows=%u added_rows=%u saved_rows=%u align_p=%.4f align_c=%.4f evals=%u\n",
++                                    uint32_t(keep_idx.size()), uint32_t(add_idx.size()),
++                                    user_anchor_state_.primary_rows(), eval.align_primary, align_c, fc.meta.eval_count);
++                            }
++                        }
++                        remove_indices.push_back(uint32_t(eval.fold_idx));
++                    }
++                    for (size_t k = 0; k < eval.expire_indices.size(); ++k) {
++                        const uint32_t idx = eval.expire_indices[k];
++                        if (idx >= user_anchor_state_.candidates.size()) continue;
++                        const auto& ec = user_anchor_state_.candidates[idx];
++                        const double align_c = idx < eval.align_candidates.size() ? eval.align_candidates[idx] : 0.0;
++                        const char* reason = k < eval.expire_reasons.size() ? eval.expire_reasons[k] : "candidate_expired";
++                        std::fprintf(stderr,
++                            "KVMEM_USER_ANCHOR action=expire reason=%s source=tool_refresh "
++                            "cand_rows=%u align_p=%.4f align_c=%.4f losses=%u evals=%u\n",
++                            reason, ec.meta.rows, eval.align_primary, align_c, ec.meta.lose_streak, ec.meta.eval_count);
++                        remove_indices.push_back(idx);
++                    }
++                    if (!remove_indices.empty()) {
++                        std::sort(remove_indices.begin(), remove_indices.end(), std::greater<uint32_t>());
++                        remove_indices.erase(std::unique(remove_indices.begin(), remove_indices.end()), remove_indices.end());
++                        for (uint32_t idx : remove_indices) {
++                            if (idx < user_anchor_state_.candidates.size()) {
++                                user_anchor_state_.candidates.erase(user_anchor_state_.candidates.begin() + ptrdiff_t(idx));
++                            }
++                        }
++                    }
++                }
++            }
++        } else {
++            user_scores = std::move(primary_scores);
++            ++user_anchor_state_.primary_meta.eval_count;
++        }
+     }
+     if (tool_refresh_.captures_output_q() && !output_q_ring_.empty() && output_q_layers_ > 0) {
+         StoredQueryTensor asst_qt;
+@@ -1224,12 +1768,13 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+         report.ms = finish_ms();
+         std::fprintf(stderr,
+             "KVMEM_QUERY source=tool_refresh mode=%s recall=0 reason=hysteresis trigger=%s frontier=%llu pages=%u "
+-            "tool_rows=%u user_rows=%u asst_rows=%u w=%.2f/%.2f/%.2f swapped_in=%u swapped_out=%u min_swap=%u ms=%.2f\n",
++            "tool_rows=%u user_rows=%u asst_rows=%u w=%.2f/%.2f/%.2f swapped_in=%u swapped_out=%u min_swap=%u ms=%.2f user_cands=%zu\n",
+             kvmem::tool_refresh_mode_name(tool_refresh_.mode), decision.reason,
+             (unsigned long long)stamp_.frontier, uint32_t(page_count),
+             report.tool_rows, report.user_rows, report.asst_rows,
+             report.eff_tool, report.eff_user, report.eff_asst,
+-            report.swapped_in, report.swapped_out, tool_refresh_.min_swap_pages, report.ms);
++            report.swapped_in, report.swapped_out, tool_refresh_.min_swap_pages, report.ms,
++            user_anchor_state_.candidates.size());
+         return report;
+     }
+ 
+@@ -1242,12 +1787,13 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+     report.ms = finish_ms();
+     std::fprintf(stderr,
+         "KVMEM_QUERY source=tool_refresh mode=%s recall=1 trigger=%s frontier=%llu pages=%u "
+-        "tool_rows=%u user_rows=%u asst_rows=%u w=%.2f/%.2f/%.2f swapped_in=%u swapped_out=%u ms=%.2f\n",
++        "tool_rows=%u user_rows=%u asst_rows=%u w=%.2f/%.2f/%.2f swapped_in=%u swapped_out=%u ms=%.2f user_cands=%zu\n",
+         kvmem::tool_refresh_mode_name(tool_refresh_.mode), decision.reason,
+         (unsigned long long)stamp_.frontier, uint32_t(page_count),
+         report.tool_rows, report.user_rows, report.asst_rows,
+         report.eff_tool, report.eff_user, report.eff_asst,
+-        report.swapped_in, report.swapped_out, report.ms);
++        report.swapped_in, report.swapped_out, report.ms,
++        user_anchor_state_.candidates.size());
+     trace("tool_refresh");
+     return report;
+ }
+@@ -1279,6 +1825,9 @@ void KvmemMemory::start_request(bool preserve_output) {
+     active_query_begin_ = active_query_end_ = -1;
+     query_capture_ = query_frozen_ = false;
+     passive_capture_kind_ = PassiveCaptureKind::None;
++    fallback_user_anchor_head_.reset();
++    fallback_anchor_head_begin_ = fallback_anchor_head_end_ = -1;
++    fallback_head_for_primary_ = true;
+     tool_tail_query_.reset();
+     allow_user_anchor_ = true;
+     query_tokens_ = 0;
+@@ -1354,7 +1903,8 @@ KvmemCheckpoint KvmemMemory::checkpoint() {
+     cp.retrieval = selector_->retrieval_checkpoint();
+     cp.transfers = transfers_;
+     cp.resident=resident_;cp.graph=graph_;cp.feedback=feedback_.snapshot();cp.output_samples=output_samples_;
+-    cp.saved_user_query=saved_user_query_;
++    cp.saved_user_query=user_anchor_state_.primary;
++    cp.user_anchor_state=user_anchor_state_;
+     cp.output_q_ring=output_q_ring_;
+     cp.output_q_layers=output_q_layers_;
+     cp.last_recall_frontier=last_recall_frontier_;
+@@ -1370,7 +1920,7 @@ bool KvmemMemory::freeze_and_rewind(const KvmemCheckpoint& cp,uint64_t prompt_en
+             "KVMem Query checkpoint identity mismatch");
+     query_capture_=false;
+     save_user_query_from_current();
+-    const auto captured_user_q = saved_user_query_;
++    const auto captured_anchor_state = user_anchor_state_;
+     if (!prompt_end) prompt_end=uint64_t(query_end_);
+     const auto plan=kvmem::query_replay_plan({uint64_t(query_begin_),uint64_t(query_end_)},
+         cp.identity.stamp.frontier,prompt_end,options_.replay_max_tokens,block_tokens,
+@@ -1385,7 +1935,7 @@ bool KvmemMemory::freeze_and_rewind(const KvmemCheckpoint& cp,uint64_t prompt_en
+     // Mean-K page. No probe suffix becomes a historical recall candidate.
+     try {
+         rewind_state(cp);
+-        if (captured_user_q) saved_user_query_ = captured_user_q;
++        if (captured_anchor_state.has_primary()) user_anchor_state_ = captured_anchor_state;
+         selector_->begin_retrieval_round();
+         query_frozen_=true;
+         exchange(select(true));
+@@ -1517,7 +2067,10 @@ void KvmemMemory::truncate_catalog(const KvmemCheckpoint& cp) {
+         selector_->set_block_tier(id,kvmem::KvTier::CPU,int32_t(id));
+     }
+     graph_=cp.graph;feedback_.restore(cp.feedback);output_samples_=cp.output_samples;
+-    saved_user_query_=cp.saved_user_query;
++    user_anchor_state_=restore_user_anchor_state(cp.saved_user_query, cp.user_anchor_state);
++    fallback_user_anchor_head_.reset();
++    fallback_anchor_head_begin_ = fallback_anchor_head_end_ = -1;
++    fallback_head_for_primary_ = true;
+     output_q_ring_=cp.output_q_ring;
+     output_q_layers_=cp.output_q_layers;
+     last_recall_frontier_=cp.last_recall_frontier;
+@@ -1546,7 +2099,8 @@ KvmemParked KvmemMemory::park(const KvmemCheckpoint& cp) {
+     KvmemParked parked;
+     parked.identity = {descriptor_.identity, descriptor_.layout, stamp_};
+     parked.graph=graph_;parked.feedback=feedback_.snapshot();parked.output_samples=output_samples_;
+-    parked.saved_user_query=saved_user_query_;
++    parked.saved_user_query=user_anchor_state_.primary;
++    parked.user_anchor_state=user_anchor_state_;
+     parked.output_q_ring=output_q_ring_;
+     parked.output_q_layers=output_q_layers_;
+     parked.last_recall_frontier=last_recall_frontier_;
+@@ -1580,6 +2134,7 @@ KvmemParked KvmemMemory::fork(const KvmemParked& source) {
+     result.versions = source.versions; result.host_versions = source.host_versions;
+     result.graph = source.graph; result.feedback = source.feedback; result.output_samples = source.output_samples;
+     result.saved_user_query = source.saved_user_query;
++    result.user_anchor_state = source.user_anchor_state;
+     result.output_q_ring = source.output_q_ring;
+     result.output_q_layers = source.output_q_layers;
+     result.last_recall_frontier = source.last_recall_frontier;
+@@ -1606,7 +2161,7 @@ void KvmemMemory::enter(KvmemParked&& parked, const KvmemCheckpoint& cp) {
+     host_versions_ = std::move(parked.host_versions);
+     stamp_ = parked.identity.stamp;
+     graph_=std::move(parked.graph);feedback_.restore(std::move(parked.feedback));output_samples_=parked.output_samples;
+-    saved_user_query_=std::move(parked.saved_user_query);
++    user_anchor_state_=restore_user_anchor_state(parked.saved_user_query, parked.user_anchor_state);
+     output_q_ring_=std::move(parked.output_q_ring);
+     output_q_layers_=parked.output_q_layers;
+     last_recall_frontier_=parked.last_recall_frontier;
+@@ -1616,12 +2171,13 @@ void KvmemMemory::enter(KvmemParked&& parked, const KvmemCheckpoint& cp) {
+         restore_prefix(cp);
+         if (std::getenv("KVMEM_POLY_TOOL_REFRESH_TRACE")) {
+             std::fprintf(stderr,
+-                "KVMEM_TOOL_REFRESH_RESTORE stage=enter frontier=%llu user_rows=%u asst_rows=%zu last_recall=%llu skipped=%u\n",
++                "KVMEM_TOOL_REFRESH_RESTORE stage=enter frontier=%llu user_rows=%u asst_rows=%zu last_recall=%llu skipped=%u user_cands=%zu\n",
+                 (unsigned long long)stamp_.frontier,
+-                saved_user_query_ ? saved_user_query_->rows : 0u,
++                user_anchor_state_.primary_rows(),
+                 output_q_ring_.size(),
+                 (unsigned long long)last_recall_frontier_,
+-                skipped_tool_turns_);
++                skipped_tool_turns_,
++                user_anchor_state_.candidates.size());
+         }
+         trace("session_enter");
+     } catch (...) {
+@@ -1642,6 +2198,9 @@ void KvmemMemory::finish_query() {
+     }
+     query_capture_=query_frozen_=replaying_=false;
+     passive_capture_kind_ = PassiveCaptureKind::None;
++    fallback_user_anchor_head_.reset();
++    fallback_anchor_head_begin_ = fallback_anchor_head_end_ = -1;
++    fallback_head_for_primary_ = true;
+     tool_tail_query_.reset();
+     output_phase_=true;
+     trace("query_complete");
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index f8fb1972808223f6703d91d24419730f75feb7ad..dba33e2a525050f223c0a084a45d65dfdd0273d3 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -68,6 +68,27 @@ struct StoredQueryTensor {
+     std::vector<float> data;
+ };
+ 
++struct UserAnchorCandidate {
++    std::shared_ptr<const StoredQueryTensor> query;
++    kvmem::UserAnchorCandidateMeta meta;
++};
++
++struct UserAnchorState {
++    std::shared_ptr<const StoredQueryTensor> primary;
++    kvmem::UserAnchorPrimaryMeta primary_meta;
++    std::vector<UserAnchorCandidate> candidates;
++    uint64_t next_seq = 1;
++
++    uint32_t primary_rows() const noexcept { return primary ? primary->rows : 0u; }
++    bool has_primary() const noexcept { return primary_rows() > 0u; }
++    void clear() noexcept {
++        primary.reset();
++        primary_meta = {};
++        candidates.clear();
++        next_seq = 1;
++    }
++};
++
+ struct KvmemCheckpoint {
+     KvmemCheckpoint() = default;
+     KvmemCheckpoint(const KvmemCheckpoint&) = delete;
+@@ -97,6 +118,7 @@ struct KvmemCheckpoint {
+     kvmem::AttentionFeedbackSnapshot feedback;
+     kvmem::OutputSampleState output_samples;
+     std::shared_ptr<const StoredQueryTensor> saved_user_query;
++    UserAnchorState user_anchor_state;
+     std::vector<std::shared_ptr<const std::vector<float>>> output_q_ring;
+     uint32_t output_q_layers = 0;
+     uint64_t last_recall_frontier = 0;
+@@ -116,6 +138,7 @@ struct KvmemParked {
+     kvmem::AttentionFeedbackSnapshot feedback;
+     kvmem::OutputSampleState output_samples;
+     std::shared_ptr<const StoredQueryTensor> saved_user_query;
++    UserAnchorState user_anchor_state;
+     std::vector<std::shared_ptr<const std::vector<float>>> output_q_ring;
+     uint32_t output_q_layers = 0;
+     uint64_t last_recall_frontier = 0;
+@@ -157,7 +180,7 @@ public:
+     bool complete_prefix() const noexcept { return resident_.size() == versions_.size(); }
+     int query_first(int64_t first, int n) const;
+     int query_last(int64_t first, int n) const;
+-    enum class PassiveCaptureKind : uint8_t { None = 0, UserTask = 1, ToolTail = 2 };
++    using PassiveCaptureKind = kvmem::PassiveCaptureRole;
+     struct ToolRefreshReport {
+         bool refreshed = false;
+         const char* reason = "disabled";
+@@ -182,7 +205,9 @@ public:
+     uint64_t last_recall_frontier() const noexcept { return last_recall_frontier_; }
+     uint32_t skipped_tool_turns() const noexcept { return skipped_tool_turns_; }
+     void set_user_anchor_allowed(bool allow) noexcept { allow_user_anchor_ = allow; }
+-    uint32_t saved_user_query_rows() const noexcept { return saved_user_query_ ? saved_user_query_->rows : 0u; }
++    uint32_t saved_user_query_rows() const noexcept { return user_anchor_state_.primary_rows(); }
++    size_t user_anchor_candidate_count() const noexcept { return user_anchor_state_.candidates.size(); }
++    bool has_saved_user_query() const noexcept { return user_anchor_state_.has_primary(); }
+     ToolRefreshReport refresh_for_tool_turn(uint64_t new_input_tokens);
+     void log_resident_intervals() const;
+     void set_active_query(int64_t first, int64_t last);
+@@ -236,6 +261,9 @@ private:
+     kvmem::BlockDescriptor block(uint32_t id) const;
+     std::vector<double> score_query_tensor(const StoredQueryTensor& qt, const kvmem::QueryScoreFrame& frame) const;
+     void save_user_query_from_current();
++    void save_fallback_user_anchor_single();
++    void save_fallback_user_anchor_head();
++    void save_fallback_user_anchor_tail();
+     void save_tool_tail_from_current();
+     std::vector<uint64_t> select(bool retrieval) const;
+     std::vector<uint64_t> mandatory() const;
+@@ -304,7 +332,10 @@ private:
+     std::vector<kvmem::AcceptedAttentionRow> accepted_attention_;
+     kvmem::ToolRefreshConfig tool_refresh_;
+     PassiveCaptureKind passive_capture_kind_ = PassiveCaptureKind::None;
+-    std::shared_ptr<const StoredQueryTensor> saved_user_query_;
++    UserAnchorState user_anchor_state_;
++    std::shared_ptr<const StoredQueryTensor> fallback_user_anchor_head_;
++    int64_t fallback_anchor_head_begin_ = -1, fallback_anchor_head_end_ = -1;
++    bool fallback_head_for_primary_ = true;
+     std::shared_ptr<const StoredQueryTensor> tool_tail_query_;
+     std::vector<std::shared_ptr<const std::vector<float>>> output_q_ring_;
+     uint32_t output_q_layers_ = 0;
+diff --git a/engine/src/poly/kvmem_history.hpp b/engine/src/poly/kvmem_history.hpp
+index 6a84b44b99747ecb66b47a1e7db8d03afdbda7a5..dddca1bfa3948aa2ebc536023440f0890efd3551 100644
+--- a/engine/src/poly/kvmem_history.hpp
++++ b/engine/src/poly/kvmem_history.hpp
+@@ -178,6 +178,7 @@ public:
+             cp->mean_tail = old.mean_tail; cp->retrieval = old.retrieval; cp->resident = old.resident;
+             cp->transfers = old.transfers; cp->graph = old.graph; cp->feedback = old.feedback; cp->output_samples = old.output_samples;
+             cp->saved_user_query = old.saved_user_query;
++            cp->user_anchor_state = old.user_anchor_state;
+             cp->output_q_ring = old.output_q_ring;
+             cp->output_q_layers = old.output_q_layers;
+             cp->last_recall_frontier = old.last_recall_frontier;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 836065dcc6b1780e060ed3af092f127b0d481cc3..76f0b1facac8674ce49670c2f15dc57fea20dfd7 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -753,7 +753,8 @@ struct Session {
+                     int64_t query_begin = -1, int64_t query_end = -1,
+                     const std::string& cache_owner = {}, int64_t canonical_end = -1,
+                     int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
+-                    bool allow_user_anchor = true) {
++                    bool allow_user_anchor = true,
++                    const std::vector<std::pair<int64_t, int64_t>>& user_anchors = {}) {
+         Result r;
+         const int64_t n = (int64_t) ids.size();
+         if (canonical_end > n || canonical_end < -1)
+@@ -778,9 +779,8 @@ struct Session {
+         bool tool_refresh_planned = false;
+         bool tool_refresh_done = false;
+         uint64_t tool_new_input_tokens = 0;
+-        int64_t passive_capture_begin = -1;
+-        int64_t passive_capture_end = -1;
+-        auto passive_capture_kind = strata::poly::KvmemMemory::PassiveCaptureKind::None;
++        std::vector<kvmem::PassiveCaptureSegment> passive_captures;
++        size_t passive_capture_idx = 0;
+         bool passive_capture_started = false;
+         if (managed) {
+             if (query_begin < 0 && query_end < 0) {
+@@ -886,12 +886,49 @@ struct Session {
+                 std::fprintf(stderr, "KVMEM_QUERY follow_up=1 resume=%lld query_begin=%lld query_end=%lld\n",
+                     (long long) r.resume, (long long) query_begin, (long long) query_end);
+             }
++            const auto plan_fallback_anchors = [&](int64_t tool_tail_begin, int64_t tool_tail_end) {
++                kvmem::FallbackUserAnchorPlanInput plan_in;
++                plan_in.has_query = has_query;
++                plan_in.tool_refresh_enabled = true;
++                plan_in.has_saved_user_query = engine.memory().has_saved_user_query();
++                plan_in.resume = r.resume;
++                plan_in.prompt_len = n;
++                plan_in.query_begin = has_query ? query_begin : -1;
++                plan_in.user_anchor_spans.reserve(user_anchors.size());
++                for (const auto& sp : user_anchors) {
++                    plan_in.user_anchor_spans.push_back({sp.first, sp.second});
++                }
++                plan_in.tool_tail_begin = tool_tail_begin;
++                plan_in.tool_tail_end = tool_tail_end;
++                plan_in.query_max_tokens = engine.memory_options().query_max_tokens;
++                plan_in.user_max_tokens = engine.memory().tool_refresh_config().user_max_tokens;
++                plan_in.max_anchor_spans = 1u + engine.memory().tool_refresh_config().user_max_candidates;
++                plan_in.avoid_intervals.reserve(pictures.at.size());
++                for (const auto& image : pictures.at) {
++                    plan_in.avoid_intervals.push_back({image.at, image.at + image.n});
++                }
++                auto plan = kvmem::plan_tool_turn_passive_captures(plan_in);
++                if (plan.skipped) {
++                    const int64_t first_b = user_anchors.empty() ? -1 : user_anchors.front().first;
++                    const int64_t first_e = user_anchors.empty() ? -1 : user_anchors.front().second;
++                    std::fprintf(stderr,
++                        "KVMEM_USER_ANCHOR action=skip reason=%s source=passive_fallback_user_anchor "
++                        "anchor_begin=%lld anchor_end=%lld spans=%zu resume=%lld prompt_len=%lld existing_rows=%u\n",
++                        plan.skip_reason ? plan.skip_reason : "skipped",
++                        (long long) first_b, (long long) first_e, user_anchors.size(),
++                        (long long) r.resume, (long long) n,
++                        engine.memory().saved_user_query_rows());
++                }
++                return std::move(plan.segments);
++            };
+             if (!has_query) {
+                 if (engine.memory().tool_refresh_config().enabled()) {
+                     tool_new_input_tokens = uint64_t(std::max<int64_t>(0, (n - 1) - r.resume));
+                     const bool will_be_complete_prefix = engine.memory().complete_prefix() && (n - 1) <= engine.memory().capacity();
+                     const auto decision = engine.memory().plan_tool_refresh(
+                         uint64_t(std::max<int64_t>(0, n - 1)), tool_new_input_tokens, will_be_complete_prefix);
++                    int64_t tool_tail_begin = -1;
++                    int64_t tool_tail_end = -1;
+                     if (decision.trigger) {
+                         tool_refresh_planned = true;
+                         const int64_t tail_cap = int64_t(std::min<uint32_t>(
+@@ -902,9 +939,8 @@ struct Session {
+                         for (const auto& image : pictures.at)
+                             if (cap_begin > image.at && cap_begin < image.at + image.n) cap_begin = image.at + image.n;
+                         if (cap_begin < cap_end) {
+-                            passive_capture_begin = cap_begin;
+-                            passive_capture_end = cap_end;
+-                            passive_capture_kind = strata::poly::KvmemMemory::PassiveCaptureKind::ToolTail;
++                            tool_tail_begin = cap_begin;
++                            tool_tail_end = cap_end;
+                         }
+                     } else {
+                         if (!will_be_complete_prefix && std::strcmp(decision.reason, "gated") == 0) {
+@@ -917,6 +953,7 @@ struct Session {
+                             (unsigned long long) tool_new_input_tokens,
+                             engine.memory().skipped_tool_turns());
+                     }
++                    passive_captures = plan_fallback_anchors(tool_tail_begin, tool_tail_end);
+                 } else {
+                     std::fprintf(stderr, "KVMEM_QUERY source=tool_or_continuation recall=0\n");
+                 }
+@@ -924,12 +961,15 @@ struct Session {
+                 std::fprintf(stderr, "KVMEM_QUERY source=resident recall=0 query_begin=%lld query_end=%lld\n",
+                     (long long) query_begin, (long long) query_end);
+                 if (engine.memory().tool_refresh_config().enabled() && !follow_up) {
++                    passive_captures = plan_fallback_anchors(-1, -1);
+                     if (!allow_user_anchor) {
+-                        const uint32_t existing_rows = engine.memory().saved_user_query_rows();
+-                        std::fprintf(stderr,
+-                            "KVMEM_USER_ANCHOR action=%s reason=synthetic_user_message source=resident query_begin=%lld query_end=%lld kept_rows=%u saved_rows=%u\n",
+-                            existing_rows > 0 ? "keep" : "skip",
+-                            (long long) query_begin, (long long) query_end, existing_rows, existing_rows);
++                        if (passive_captures.empty()) {
++                            const uint32_t existing_rows = engine.memory().saved_user_query_rows();
++                            std::fprintf(stderr,
++                                "KVMEM_USER_ANCHOR action=%s reason=synthetic_user_message source=resident query_begin=%lld query_end=%lld kept_rows=%u saved_rows=%u\n",
++                                existing_rows > 0 ? "keep" : "skip",
++                                (long long) query_begin, (long long) query_end, existing_rows, existing_rows);
++                        }
+                     } else {
+                         const int64_t cap_end = std::min<int64_t>(query_end, n - 1);
+                         int64_t cap_begin = std::max<int64_t>(r.resume, query_begin);
+@@ -938,10 +978,8 @@ struct Session {
+                         for (const auto& image : pictures.at)
+                             if (cap_begin > image.at && cap_begin < image.at + image.n) cap_begin = image.at + image.n;
+                         if (cap_begin < cap_end) {
+-                            passive_capture_begin = cap_begin;
+-                            passive_capture_end = cap_end;
+-                            passive_capture_kind = strata::poly::KvmemMemory::PassiveCaptureKind::UserTask;
+-                        } else {
++                            passive_captures.push_back({cap_begin, cap_end, strata::poly::KvmemMemory::PassiveCaptureKind::UserTask});
++                        } else if (passive_captures.empty()) {
+                             const uint32_t existing_rows = engine.memory().saved_user_query_rows();
+                             std::fprintf(stderr,
+                                 "KVMEM_USER_ANCHOR action=%s reason=empty_passive_span source=resident query_begin=%lld query_end=%lld cap_begin=%lld cap_end=%lld existing_rows=%u\n",
+@@ -951,6 +989,8 @@ struct Session {
+                         }
+                     }
+                 }
++            } else if (engine.memory().tool_refresh_config().enabled() && !follow_up) {
++                passive_captures = plan_fallback_anchors(-1, -1);
+             }
+             if (gemma_window && !managed_sessions.make_state_room(engine.memory(), managed_history, uint64_t(n) + uint64_t(max_new)))
+                 throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded,
+@@ -1026,6 +1066,12 @@ struct Session {
+                 }
+                 media_checkpoint=i;
+             }
++            if (managed && passive_capture_idx < passive_captures.size()) {
++                if (passive_capture_started && i >= passive_captures[passive_capture_idx].end) {
++                    ++passive_capture_idx;
++                    passive_capture_started = false;
++                }
++            }
+             if (managed && !full_prefix && !query_replayed && i == query_end) {
+                 const auto memory_timing = Clock::now();
+                 const bool replay = engine.memory().freeze_and_rewind(*query_checkpoint,uint64_t(n));
+@@ -1069,9 +1115,11 @@ struct Session {
+                 }
+                 anchor_saved = true;
+             }
+-            if (managed && passive_capture_kind != strata::poly::KvmemMemory::PassiveCaptureKind::None &&
+-                !passive_capture_started && i == passive_capture_begin) {
+-                engine.memory().begin_passive_query_capture(passive_capture_begin, passive_capture_end, passive_capture_kind);
++            if (managed && passive_capture_idx < passive_captures.size() &&
++                !passive_capture_started && i == passive_captures[passive_capture_idx].begin &&
++                !engine.memory().capture_query() && !engine.memory().replaying()) {
++                const auto& seg = passive_captures[passive_capture_idx];
++                engine.memory().begin_passive_query_capture(seg.begin, seg.end, seg.role);
+                 passive_capture_started = true;
+             }
+             if (managed && tool_refresh_planned && !tool_refresh_done && i == n - 1) {
+@@ -1130,9 +1178,10 @@ struct Session {
+                 if (i < query_begin) m = std::min(m, query_begin - i);
+                 else if (i < query_end) m = std::min(m, query_end - i);
+             }
+-            if (managed && passive_capture_kind != strata::poly::KvmemMemory::PassiveCaptureKind::None) {
+-                if (!passive_capture_started && i < passive_capture_begin) m = std::min(m, passive_capture_begin - i);
+-                else if (passive_capture_started && i < passive_capture_end) m = std::min(m, passive_capture_end - i);
++            if (managed && passive_capture_idx < passive_captures.size()) {
++                const auto& seg = passive_captures[passive_capture_idx];
++                if (!passive_capture_started && i < seg.begin) m = std::min(m, seg.begin - i);
++                else if (passive_capture_started && i < seg.end) m = std::min(m, seg.end - i);
+             }
+ #endif
+             if (!managed) kept.before(i, last);
+@@ -1708,11 +1757,43 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
+     return !out.empty();
+ }
+ 
++bool parse_user_anchors(const char* v, std::vector<std::pair<int64_t, int64_t>>& out) {
++    out.clear();
++    if (!v || !*v) return false;
++    const char* p = v;
++    int64_t prev_end = 0;
++    while (*p) {
++        if (out.size() >= 8) return false;
++        char* end1 = nullptr;
++        errno = 0;
++        const int64_t a = std::strtoll(p, &end1, 10);
++        if (errno || end1 == p || *end1 != ':' || a < prev_end) return false;
++        const char* q = end1 + 1;
++        char* end2 = nullptr;
++        errno = 0;
++        const int64_t b = std::strtoll(q, &end2, 10);
++        if (errno || end2 == q || b <= a) return false;
++        out.push_back({a, b});
++        prev_end = b;
++        if (*end2 == ',') {
++            p = end2 + 1;
++            if (!*p) return false;
++        } else if (*end2 == '\0') {
++            p = end2;
++        } else {
++            return false;
++        }
++    }
++    return !out.empty();
++}
++
+ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
+                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
+                std::vector<uint64_t>& img_keys,
+                int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end,
+-               int64_t& hold_budget, int32_t& hold_end, bool& user_anchor, const std::vector<int32_t>* bin_ids = nullptr) {
++               int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
++               std::vector<std::pair<int64_t, int64_t>>& user_anchors,
++               const std::vector<int32_t>* bin_ids = nullptr) {
+     const bool geni = line.rfind("GENI ", 0) == 0;
+     prefill_only = false;
+     img_keys.clear();
+@@ -1727,6 +1808,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+     hold_budget = 0;
+     hold_end = -1;
+     user_anchor = true;
++    int64_t legacy_anchor_begin = -1, legacy_anchor_end = -1;
++    user_anchors.clear();
+     cache_owner.clear();
+     for (;;) {   // key=value tokens, then the file and the ids
+         while (*p == ' ') ++p;
+@@ -1772,6 +1855,23 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+             else if (std::strcmp(v, "1") == 0) user_anchor = true;
+             else return false;
+         }
++        else if (key == "user_anchors") {
++            if (!parse_user_anchors(v, user_anchors)) return false;
++        }
++        else if (key == "user_anchor_begin") {
++            char* end = nullptr;
++            errno = 0;
++            if (std::strlen(v) > 20) return false;
++            legacy_anchor_begin = std::strtoll(v, &end, 10);
++            if (errno || end == v || *end || legacy_anchor_begin < -1) return false;
++        }
++        else if (key == "user_anchor_end") {
++            char* end = nullptr;
++            errno = 0;
++            if (std::strlen(v) > 20) return false;
++            legacy_anchor_end = std::strtoll(v, &end, 10);
++            if (errno || end == v || *end || legacy_anchor_end < -1) return false;
++        }
+         else if (key == "canonical_end") {
+             char* end = nullptr;
+             errno = 0;
+@@ -1791,6 +1891,9 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+         }
+         // other keys belong to the other engine and are skipped
+     }
++    if (user_anchors.empty() && legacy_anchor_begin >= 0 && legacy_anchor_end > legacy_anchor_begin) {
++        user_anchors.push_back({legacy_anchor_begin, legacy_anchor_end});
++    }
+     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;
+     pictures.clear();
+     if (bin_ids && !bin_ids->empty()) {
+@@ -3119,10 +3222,11 @@ int serve(Session& ss) {
+         }
+         bool req_prefill_only = false;
+         bool user_anchor = true;
++        std::vector<std::pair<int64_t, int64_t>> user_anchors;
+         int64_t hold_budget = 0;
+         int32_t hold_end = -1;
+         std::vector<uint64_t> img_keys;
+-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, &bin_ids)) {
++        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids)) {
+             std::printf("ERR bad request\n");
+             std::fflush(stdout);
+             continue;
+@@ -3256,7 +3360,8 @@ int serve(Session& ss) {
+                     },
+                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
+                     query_begin, query_end, cache_owner, canonical_end,
+-                    hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor);
++                    hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
++                    user_anchors);
+                 co_ok = ss.co_done;
+                 ss.co_read.clear();
+                 if (!engine.kvmem_enabled() && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
+diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
+index 4f7eaaa34ce56abfc737e24490869fde60c58a1a..e8860fb92dbcc25409ea426b87187b0ce9d8cbe2 100644
+--- a/engine/tools/poly_kvmem_history_test.cpp
++++ b/engine/tools/poly_kvmem_history_test.cpp
+@@ -395,12 +395,18 @@ int main() {
+             parent.remember(std::move(anchor_cp), kvmem::CheckpointPurpose::ReuseAnchor);
+ 
+             const auto endpoint_user_q = make_qt(4, 3, 8, 10.0f);
++            const auto endpoint_cand_q = make_qt(4, 2, 8, 50.0f);
+             const auto endpoint_ring_0 = make_ring_row(32, 20.0f);
+             const auto endpoint_ring_1 = make_ring_row(32, 40.0f);
+             parent.append(tr_ids.data() + 128, 128);
+             parent_stamp.frontier = 256;
+             auto endpoint_cp = mark(parent_stamp, 256);
+             endpoint_cp->saved_user_query = endpoint_user_q;
++            endpoint_cp->user_anchor_state.primary = endpoint_user_q;
++            endpoint_cp->user_anchor_state.primary_meta = {120, 3, 2, 128, false};
++            endpoint_cp->user_anchor_state.candidates.push_back(
++                {endpoint_cand_q, {80, 2, 2, 0, 2, 220, 7}});
++            endpoint_cp->user_anchor_state.next_seq = 8;
+             endpoint_cp->output_q_ring = {endpoint_ring_0, endpoint_ring_1};
+             endpoint_cp->output_q_layers = 4;
+             endpoint_cp->last_recall_frontier = 37000;
+@@ -428,6 +434,15 @@ int main() {
+                 check(cp->saved_user_query->layers == 4 && cp->saved_user_query->rows == 3 &&
+                       cp->saved_user_query->width == 8 && cp->saved_user_query->data == endpoint_user_q->data,
+                       "fork corrupted saved_user_query payload");
++                check(cp->user_anchor_state.primary != nullptr &&
++                      cp->user_anchor_state.primary->data == endpoint_user_q->data &&
++                      cp->user_anchor_state.primary_meta.eval_count == 2 &&
++                      cp->user_anchor_state.candidates.size() == 1 &&
++                      cp->user_anchor_state.candidates[0].query != nullptr &&
++                      cp->user_anchor_state.candidates[0].query->data == endpoint_cand_q->data &&
++                      cp->user_anchor_state.candidates[0].meta.win_streak == 2 &&
++                      cp->user_anchor_state.next_seq == 8,
++                      "fork lost or corrupted user_anchor_state candidates");
+                 check(cp->output_q_ring.size() == 2 && cp->output_q_ring[0] != nullptr &&
+                       cp->output_q_ring[1] != nullptr && *cp->output_q_ring[0] == *endpoint_ring_0 &&
+                       *cp->output_q_ring[1] == *endpoint_ring_1,
+diff --git a/engine/tools/poly_kvmem_sessions_test.cpp b/engine/tools/poly_kvmem_sessions_test.cpp
+index 464fd2f6da70c34fab5b6e44de6de7b91599208f..2565e99fd498886a4483835652c261c78f7480ee 100644
+--- a/engine/tools/poly_kvmem_sessions_test.cpp
++++ b/engine/tools/poly_kvmem_sessions_test.cpp
+@@ -428,6 +428,9 @@ int main() {
+             cp_main->state.assign(16, 5);
+             cp_main->identity.stamp = stamp_main;
+             cp_main->saved_user_query = user_q;
++            cp_main->user_anchor_state.primary = user_q;
++            cp_main->user_anchor_state.primary_meta = {192, 4, 1, 192, false};
++            cp_main->user_anchor_state.candidates.push_back({user_q, {64, 4, 1, 0, 1, 192, 3}});
+             cp_main->output_q_ring = {ring_entry};
+             cp_main->output_q_layers = 3;
+             cp_main->last_recall_frontier = 192;
+@@ -435,6 +438,7 @@ int main() {
+             parked_main->history.remember(cp_main, kvmem::CheckpointPurpose::Endpoint);
+             parked_main->memory.identity.stamp = stamp_main;
+             parked_main->memory.saved_user_query = user_q;
++            parked_main->memory.user_anchor_state = cp_main->user_anchor_state;
+             parked_main->memory.output_q_ring = {ring_entry};
+             parked_main->memory.output_q_layers = 3;
+             parked_main->memory.last_recall_frontier = 192;
+@@ -467,6 +471,10 @@ int main() {
+                   cp.saved_user_query->rows == 4 && cp.saved_user_query->width == 4 &&
+                   cp.saved_user_query->data == user_q->data,
+                   "session resume fork lost saved_user_query (user_rows=0 regression)");
++            check(cp.user_anchor_state.primary != nullptr &&
++                  cp.user_anchor_state.candidates.size() == 1 &&
++                  cp.user_anchor_state.candidates[0].meta.win_streak == 1,
++                  "session resume fork lost user_anchor_state candidates");
+             check(cp.output_q_ring.size() == 1 && cp.output_q_ring[0] != nullptr &&
+                   *cp.output_q_ring[0] == *ring_entry,
+                   "session resume fork lost output_q_ring");
+diff --git a/engine/tools/poly_kvmem_snapshot_test.cpp b/engine/tools/poly_kvmem_snapshot_test.cpp
+index adb9d760e1d9804e29f2f973a45104c821715dca..ef49854919c57d4677c648bdbf13fb44a0ae1629 100644
+--- a/engine/tools/poly_kvmem_snapshot_test.cpp
++++ b/engine/tools/poly_kvmem_snapshot_test.cpp
+@@ -58,7 +58,7 @@ int main(int argc,char** argv){try{
+  bool full=false;try{auto impossible=m.reserve_metadata(m.host_limit()+1);}catch(const kvmem::MemoryError&){full=true;}check(full,"capacity overflow admitted");
+  m.restore_prefix(a);check(KvmemTestAccess::kv(m)==bytes_a,"old parent native KV differs");
+  auto parked=m.park(a);auto branch=m.fork(parked);KvmemCheckpoint cp;cp.identity=a.identity;cp.identity.stamp.session=branch.identity.stamp.session;
+- cp.kv=a.kv;cp.kv_versions=a.kv_versions;cp.mean_tail=a.mean_tail;cp.retrieval=a.retrieval;cp.resident=a.resident;cp.graph=a.graph;cp.feedback=a.feedback;cp.output_samples=a.output_samples;cp.saved_user_query=a.saved_user_query;cp.output_q_ring=a.output_q_ring;cp.output_q_layers=a.output_q_layers;cp.last_recall_frontier=a.last_recall_frontier;cp.skipped_tool_turns=a.skipped_tool_turns;cp.shared_state=std::make_shared<KvmemCheckpoint>(std::move(a));
++ cp.kv=a.kv;cp.kv_versions=a.kv_versions;cp.mean_tail=a.mean_tail;cp.retrieval=a.retrieval;cp.resident=a.resident;cp.graph=a.graph;cp.feedback=a.feedback;cp.output_samples=a.output_samples;cp.saved_user_query=a.saved_user_query;cp.user_anchor_state=a.user_anchor_state;cp.output_q_ring=a.output_q_ring;cp.output_q_layers=a.output_q_layers;cp.last_recall_frontier=a.last_recall_frontier;cp.skipped_tool_turns=a.skipped_tool_turns;cp.shared_state=std::make_shared<KvmemCheckpoint>(std::move(a));
+  KvmemTestAccess::cold(m);
+  check(cp.state_size() && cp.state_root().state_record.resident_bytes()==0, "native state failed to migrate to SSD");
+  m.enter(std::move(branch),cp);check(KvmemTestAccess::kv(m)==bytes_a,"cold fork native bytes differ");
+diff --git a/engine/tools/test_poly_tool_refresh_e2e.py b/engine/tools/test_poly_tool_refresh_e2e.py
+index 54e1d01f493b6c8a3ef3e4347982d1c303d764c0..c219a97d26ec12e63a4e8871db7b613d942f48b4 100644
+--- a/engine/tools/test_poly_tool_refresh_e2e.py
++++ b/engine/tools/test_poly_tool_refresh_e2e.py
+@@ -13,7 +13,8 @@ Reproduces and verifies the full engine lifecycle on a real strata-poly --serve
+      still runs turn-level recall (replay=1) while keeping the original 64-row saved_user_query_.
+   6. Turn 6 (4-token ultra-short user confirmation) keeps the 64-row anchor untouched;
+      Turn 7 (16-token short follow-up) merges 48 old + 16 new = 64 rows;
+-     Turn 8 (48-token substantial new task) replaces with 48 rows, observed in Turn 9 ToolRefresh.
++     Turn 8 (48-token new user turn against established primary) stages a 32-row candidate
++     without wiping the 64-row primary, preserved across Turn 9 ToolRefresh and Turn 10 forks=2.
+   7. Invalid user_anchor=2 is rejected with ERR bad request.
+ 
+ Usage:
+@@ -293,7 +294,8 @@ def run_suite(exe: str, model: str, extra_args: list[str]) -> None:
+         )
+         print(f"[PASS] Turn 7 short follow-up merge: {ua7}")
+ 
+-        # Turn 8: substantial 48-token new user task replaces anchor with 48 rows.
++        # Turn 8: substantial 48-token new user turn against an established 64-row primary
++        # stages as a 32-row candidate instead of wiping primary (user_max_candidates=3 default).
+         conv = conv + r7["tokens"] + make_tokens(6, seed=59)
+         q8_begin = len(conv)
+         conv = conv + make_tokens(48, seed=61)
+@@ -304,48 +306,209 @@ def run_suite(exe: str, model: str, extra_args: list[str]) -> None:
+         require_match(r8["stderr"], r"KVMEM_QUERY replay=1\b", "Turn 8 replay")
+         ua8 = require_match(
+             r8["stderr"],
+-            rf"KVMEM_USER_ANCHOR action=replace reason=new_user_task source=query_probe query_begin={q8_begin} query_end={q8_end} total_rows=48 kept_rows=0 new_rows=48 saved_rows=48\b",
+-            "Turn 8 new user task replaces anchor",
++            rf"KVMEM_USER_ANCHOR action=stage_candidate reason=stage_candidate source=query_probe query_begin={q8_begin} query_end={q8_end} total_rows=48 kept_rows=64 new_rows=32 saved_rows=64 layers=\d+ candidates=1\b",
++            "Turn 8 stages candidate while preserving primary",
+         )
+-        print(f"[PASS] Turn 8 new task replace: {ua8}")
++        print(f"[PASS] Turn 8 stage candidate: {ua8}")
+ 
+-        # Turn 9: subsequent ToolRefresh reflects the updated 48-row user anchor.
++        # Turn 9: subsequent ToolRefresh keeps primary 64-row anchor and evaluates candidate[0].
+         conv = conv + r8["tokens"] + make_tokens(160, seed=71)
+         r9 = client.gen(conv, 2, "temperature=0 query_begin=0 query_end=0")
+         assert r9["err"] is None, f"Turn 9 error: {r9['err']}"
+         require_match(r9["stderr"], r"KVMEM_REUSE .* source=own\b", "Turn 9 continues as source=own")
+         tr9 = require_match(
+             r9["stderr"],
+-            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=48 asst_rows=0 w=0\.67/0\.33/0\.00\b",
+-            "Turn 9 ToolRefresh uses updated 48-row anchor",
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b.*user_cands=1\b",
++            "Turn 9 ToolRefresh preserves primary 64 rows with 1 active candidate",
+         )
+-        print(f"[PASS] Turn 9 ToolRefresh with 48-row anchor: {tr9}")
++        print(f"[PASS] Turn 9 ToolRefresh with primary+candidate: {tr9}")
+         turn9_endpoint = len(conv) - 1
+         turn9_prefix = list(conv[:turn9_endpoint])
+ 
+         # Turn 10: live prefix rollback to Turn 9's Endpoint (discarding Turn 9's generated tokens ->
+         # from_live source=shared forks=2), reproducing the 125K->132K rollback scenario and proving
+-        # user_rows=48 survives forks=2!
++        # primary (user_rows=64) + candidate (user_cands=1) survive forks=2!
+         alt_branch = turn9_prefix + make_tokens(161, seed=211)
+         r10 = client.gen(alt_branch, 2, "temperature=0 query_begin=0 query_end=0")
+         assert r10["err"] is None, f"Turn 10 error: {r10['err']}"
+         require_match(r10["stderr"], rf"KVMEM_HISTORY source=shared restored_tokens={turn9_endpoint} forks=2\b", "Turn 10 live rollback shared fork")
+         require_match(
+             r10["stderr"],
+-            rf"KVMEM_TOOL_REFRESH_RESTORE stage=enter frontier={turn9_endpoint} user_rows=48\b",
+-            "Turn 10 enter retained user_rows=48 on forks=2",
++            rf"KVMEM_TOOL_REFRESH_RESTORE stage=enter frontier={turn9_endpoint} user_rows=64 .*user_cands=1\b",
++            "Turn 10 enter retained user_rows=64 and user_cands=1 on forks=2",
+         )
+         tr10 = require_match(
+             r10["stderr"],
+-            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=48 asst_rows=0 w=0\.67/0\.33/0\.00\b",
+-            "Turn 10 ToolRefresh preserves user_rows=48 after forks=2",
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b.*user_cands=1\b",
++            "Turn 10 ToolRefresh preserves primary+candidate after forks=2",
+         )
+         print(f"[PASS] Turn 10 forks=2 live rollback ToolRefresh: {tr10}")
+ 
+-        # Negative protocol check: malformed user_anchor=2 must be rejected cleanly.
++        # Turn 11 (P0-1): Cold compaction / cache-eviction rebuild (source=miss -> reset()) with
++        # messages[-1].role == "tool" (query_begin=0 query_end=0) and a long >1000-token compressed
++        # summary user_anchor_begin=80 user_anchor_end=1380 (1300 tokens > query_max_tokens=512).
++        # Single cold prefill must capture Head(256)->Tail(256)->ToolTail(96) in order, merge 32+32=64
++        # rows into saved_user_query_, and immediately run ToolRefresh with user_rows=64 on Turn 1!
++        compact_conv = make_tokens(1800, seed=907)
++        r11 = client.gen(
++            compact_conv,
++            2,
++            "temperature=0 query_begin=0 query_end=0 user_anchor_begin=80 user_anchor_end=1380",
++        )
++        assert r11["err"] is None, f"Turn 11 error: {r11['err']}"
++        require_match(r11["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 11 cold miss rebuild")
++        ua11_head = require_match(
++            r11["stderr"],
++            r"KVMEM_USER_ANCHOR action=stage reason=fallback_head source=passive_fallback_user_anchor "
++            r"head_begin=80 head_end=336 total_rows=256 head_rows=32 tail_rows=0 saved_rows=32\b",
++            "Turn 11 fallback head stage",
++        )
++        ua11_merge = require_match(
++            r11["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_head_tail source=passive_fallback_user_anchor "
++            r"head_begin=80 head_end=336 tail_begin=1124 tail_end=1380 head_rows=32 tail_rows=32 saved_rows=64\b",
++            "Turn 11 fallback head+tail merge",
++        )
++        tr11 = require_match(
++            r11["stderr"],
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*tool_rows=96 user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b",
++            "Turn 11 immediate ToolRefresh with user_rows=64",
++        )
++        print(f"[PASS] Turn 11 cold compaction head stage: {ua11_head}")
++        print(f"[PASS] Turn 11 cold compaction head+tail merge: {ua11_merge}")
++        print(f"[PASS] Turn 11 cold compaction immediate ToolRefresh: {tr11}")
++
++        # Turn 12: Subsequent source=own tool continuation carrying the same user_anchor_begin/end
++        # must ignore fallback (already has saved_user_query_, zero overwrite / zero extra capture).
++        compact_conv = compact_conv + r11["tokens"] + make_tokens(160, seed=911)
++        r12 = client.gen(
++            compact_conv,
++            2,
++            "temperature=0 query_begin=0 query_end=0 user_anchor_begin=80 user_anchor_end=1380",
++        )
++        assert r12["err"] is None, f"Turn 12 error: {r12['err']}"
++        require_match(r12["stderr"], r"KVMEM_REUSE .* source=own\b", "Turn 12 continues compacted session as source=own")
++        assert not any("KVMEM_USER_ANCHOR" in ln for ln in r12["stderr"]), (
++            "Turn 12 should ignore user_anchor_begin/end when saved_user_query_ already exists:\n"
++            + "\n".join(r12["stderr"])
++        )
++        tr12 = require_match(
++            r12["stderr"],
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*tool_rows=96 user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b",
++            "Turn 12 post-compaction source=own ToolRefresh retains user_rows=64",
++        )
++        print(f"[PASS] Turn 12 post-compaction source=own ignores fallback: {tr12}")
++
++        # Turn 13: Cold rebuild with medium user_anchor (<= query_max_tokens=512) uses single fallback window.
++        medium_conv = make_tokens(1000, seed=953)
++        r13 = client.gen(
++            medium_conv,
++            2,
++            "temperature=0 query_begin=0 query_end=0 user_anchor_begin=60 user_anchor_end=360",
++        )
++        assert r13["err"] is None, f"Turn 13 error: {r13['err']}"
++        require_match(r13["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 13 cold miss")
++        ua13 = require_match(
++            r13["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_single source=passive_fallback_user_anchor "
++            r"query_begin=60 query_end=360 total_rows=300 head_rows=64 tail_rows=0 saved_rows=64\b",
++            "Turn 13 single fallback window",
++        )
++        tr13 = require_match(
++            r13["stderr"],
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*tool_rows=96 user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b",
++            "Turn 13 single fallback ToolRefresh",
++        )
++        print(f"[PASS] Turn 13 single fallback anchor: {ua13}")
++        print(f"[PASS] Turn 13 single fallback ToolRefresh: {tr13}")
++
++        # Turn 14: Cold rebuild (source=miss) with trailing user_anchor=0 + query_begin/end AND user_anchors=
++        # must still seed primary=64 from user_anchors= (instead of saved_rows=0) and keep 64 rows on query_probe!
++        notif_cold = make_tokens(1800, seed=971)
++        r14 = client.gen(
++            notif_cold,
++            2,
++            "temperature=0 query_begin=1720 query_end=1792 user_anchor=0 user_anchors=80:1380",
++        )
++        assert r14["err"] is None, f"Turn 14 error: {r14['err']}"
++        require_match(r14["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 14 cold miss")
++        require_match(
++            r14["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_head_tail source=passive_fallback_user_anchor "
++            r"head_begin=80 head_end=336 tail_begin=1124 tail_end=1380 head_rows=32 tail_rows=32 saved_rows=64\b",
++            "Turn 14 cold rebuild with synthetic query still seeds 64-row primary",
++        )
++        ua14_keep = require_match(
++            r14["stderr"],
++            r"KVMEM_USER_ANCHOR action=keep reason=synthetic_user_message source=query_probe "
++            r"query_begin=1720 query_end=1792 total_rows=72 kept_rows=64 new_rows=0 saved_rows=64\b",
++            "Turn 14 synthetic query keeps seeded 64-row primary",
++        )
++        print(f"[PASS] Turn 14 cold synthetic user_anchors fallback: {ua14_keep}")
++
++        # Turn 15: Cold rebuild (source=miss) with trailing 8-token short user message (e.g. ViewImage wrapper)
++        # AND user_anchors=80:1380 must seed 64-row primary and keep it (never locking at 8 rows!).
++        short_cold = make_tokens(1800, seed=977)
++        r15 = client.gen(
++            short_cold,
++            2,
++            "temperature=0 query_begin=1784 query_end=1792 user_anchors=80:1380",
++        )
++        assert r15["err"] is None, f"Turn 15 error: {r15['err']}"
++        require_match(r15["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 15 cold miss")
++        require_match(
++            r15["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_head_tail source=passive_fallback_user_anchor .*saved_rows=64\b",
++            "Turn 15 cold rebuild seeds 64-row primary before 8-token query",
++        )
++        ua15_keep = require_match(
++            r15["stderr"],
++            r"KVMEM_USER_ANCHOR action=keep reason=short_user_turn source=query_probe "
++            r"query_begin=1784 query_end=1792 total_rows=8 kept_rows=64 new_rows=0 saved_rows=64\b",
++            "Turn 15 8-token wrapper keeps 64-row primary instead of locking at 8",
++        )
++        print(f"[PASS] Turn 15 cold 8-token wrapper user_anchors fallback: {ua15_keep}")
++
++        # Turn 16: Cold rebuild (source=miss) with multi-candidate user_anchors= (2 prior spans + trailing 48-token
++        # unknown user message without user_anchor=0) must populate primary=64 + 2 candidates (total 3 active slots).
++        multi_cold = make_tokens(1800, seed=983)
++        r16 = client.gen(
++            multi_cold,
++            2,
++            "temperature=0 query_begin=1740 query_end=1788 user_anchors=60:360,420:620",
++        )
++        assert r16["err"] is None, f"Turn 16 error: {r16['err']}"
++        require_match(r16["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 16 cold miss")
++        require_match(
++            r16["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_single source=passive_fallback_user_anchor "
++            r"query_begin=60 query_end=360 total_rows=300 head_rows=64 tail_rows=0 saved_rows=64\b",
++            "Turn 16 first span seeds primary=64",
++        )
++        require_match(
++            r16["stderr"],
++            r"KVMEM_USER_ANCHOR action=stage_candidate reason=fallback_candidate_single source=passive_fallback_user_anchor "
++            r"query_begin=420 query_end=620 total_rows=200 head_rows=32 tail_rows=0 new_rows=32 saved_rows=64 layers=\d+ candidates=1\b",
++            "Turn 16 second span seeds candidate[0]=32",
++        )
++        ua16_q = require_match(
++            r16["stderr"],
++            r"KVMEM_USER_ANCHOR action=stage_candidate reason=stage_candidate source=query_probe "
++            r"query_begin=1740 query_end=1788 total_rows=48 kept_rows=64 new_rows=32 saved_rows=64 layers=\d+ candidates=2\b",
++            "Turn 16 trailing unknown user turn stages as candidate[1]=32",
++        )
++        print(f"[PASS] Turn 16 multi-candidate cold rebuild: {ua16_q}")
++
++        # Negative protocol checks: malformed user_anchor=2, user_anchor_begin=-2, and user_anchors= must be rejected cleanly.
+         r_bad = client.gen(conv[:64], 2, "temperature=0 query_begin=0 query_end=32 user_anchor=2")
+         assert r_bad["err"] is not None, "Expected ERR bad request for invalid user_anchor=2"
+         print(f"[PASS] Invalid user_anchor=2 rejected: ERR {r_bad['err']}")
++        r_bad2 = client.gen(conv[:64], 2, "temperature=0 query_begin=0 query_end=0 user_anchor_begin=-2 user_anchor_end=10")
++        assert r_bad2["err"] is not None, "Expected ERR bad request for invalid user_anchor_begin=-2"
++        print(f"[PASS] Invalid user_anchor_begin=-2 rejected: ERR {r_bad2['err']}")
++        r_bad3 = client.gen(conv[:64], 2, "temperature=0 query_begin=0 query_end=0 user_anchors=20:30,25:40")
++        assert r_bad3["err"] is not None, "Expected ERR bad request for overlapping user_anchors"
++        print(f"[PASS] Invalid overlapping user_anchors rejected: ERR {r_bad3['err']}")
+ 
+         print("ALL ToolRefresh E2E checks PASSED!")
+     finally:
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index 4c51d70b3509de2667018bbcd6ea3bdba03a250d..a0b4389081e3e39fd748858c69d9ba3556b09cfa 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -1,73 +1,54 @@
+ """Exact frontend query spans for the opt-in KVMem worker."""
+ from __future__ import annotations
+ 
++from array import array
++from collections import OrderedDict
+ import copy
+-import re
++import hashlib
++import threading
+ import uuid
+ from jinja2.exceptions import TemplateError
+ 
+-_SYNTHETIC_USER_TAGS = (
+-    "task-notification",
+-    "task_notification",
+-    "background-task-notification",
+-    "system-reminder",
+-    "system_reminder",
+-    "system-notification",
+-    "system_notification",
+-    "system-instruction",
+-    "system_instruction",
+-    "command-message",
+-    "command-name",
+-    "command-args",
+-    "local-command-stdout",
+-    "local-command-stderr",
+-    "local-command-caveat",
+-    "environment_details",
+-    "environment-details",
+-    "ide_opened_file",
+-    "ide_selection",
+-    "tool-reminder",
+-    "tool_reminder",
+-    "auto-reminder",
+-    "auto_reminder",
+-)
+-_SYNTHETIC_TAG_RE = re.compile(
+-    r"<(" + "|".join(re.escape(tag) for tag in _SYNTHETIC_USER_TAGS) + r")(?:\s[^>]*)?>.*?</\1\s*>",
+-    re.IGNORECASE | re.DOTALL,
+-)
+-
+-
+-def is_synthetic_user_message(content) -> bool:
+-    """Return True when a role=user message consists solely of agent-injected
+-    synthetic wrapper blocks (e.g. <task-notification>, <system-reminder>)
+-    with no real user text or media outside them."""
++_ANCHOR_CACHE_MAX = 32
++_ANCHOR_CACHE_PER_KEY = 4
++_ANCHOR_CACHE_LOCK = threading.Lock()
++_MIN_BACKTRACK_ANCHOR_CHARS = 12
++_MAX_ANCHOR_CANDIDATES_TOOL = 4
++_MAX_ANCHOR_CANDIDATES_USER = 3
++
++
++def _extract_user_text(content) -> str:
+     if isinstance(content, list):
+         texts = []
+         for part in content:
+             if not isinstance(part, dict):
+                 continue
+-            ptype = part.get("type")
+-            if ptype in ("image_url", "image", "input_image", "video_url", "audio"):
+-                return False
+             text = part.get("text")
+             if isinstance(text, str):
+                 texts.append(text)
+-        raw = "\n".join(texts)
+-    elif isinstance(content, str):
+-        raw = content
+-    else:
+-        return False
+-    if not raw or not raw.strip():
+-        return False
+-    stripped = raw
+-    matched = False
+-    while True:
+-        updated, count = _SYNTHETIC_TAG_RE.subn("", stripped)
+-        if not count:
+-            break
+-        matched = True
+-        stripped = updated
+-    return matched and not stripped.strip()
++        return "\n".join(texts)
++    if isinstance(content, str):
++        return content
++    return ""
++
++
++def _is_substantial_anchor_text(content) -> bool:
++    return len(_extract_user_text(content).strip()) >= _MIN_BACKTRACK_ANCHOR_CHARS
++
++
++def _normalize_anchor_spans(spans) -> tuple[tuple[int, int], ...]:
++    if not spans:
++        return ()
++    if (isinstance(spans, (tuple, list)) and len(spans) == 2
++            and type(spans[0]) is int and type(spans[1]) is int):
++        return ((spans[0], spans[1]),) if 0 <= spans[0] < spans[1] else ()
++    out = []
++    for item in spans:
++        if (isinstance(item, (tuple, list)) and len(item) == 2
++                and type(item[0]) is int and type(item[1]) is int
++                and 0 <= item[0] < item[1]):
++            out.append((item[0], item[1]))
++    return tuple(out)
+ 
+ 
+ def enabled(engine=None, *, args=None) -> bool:
+@@ -109,15 +90,21 @@ def cache_owner(req):
+ 
+ class Prompt(list):
+     """Request-local metadata survives appended generation-control tokens."""
+-    def __init__(self, ids, query, owner="", canonical_end=-1, user_anchor=True):
++    def __init__(self, ids, query, owner="", canonical_end=-1, user_anchor=True, user_anchor_spans=()):
+         super().__init__(ids)
+         self.kvmem_query = tuple(query)
+         self.kvmem_owner = owner
+         self.kvmem_canonical_end = canonical_end
+         self.kvmem_user_anchor = bool(user_anchor)
++        self.kvmem_user_anchor_spans = _normalize_anchor_spans(user_anchor_spans)
++
++    @property
++    def kvmem_user_anchor_span(self) -> tuple[int, int]:
++        return self.kvmem_user_anchor_spans[0] if self.kvmem_user_anchor_spans else (0, 0)
+ 
+     def __add__(self, tail):
+-        return Prompt(super().__add__(tail), self.kvmem_query, self.kvmem_owner, self.kvmem_canonical_end, self.kvmem_user_anchor)
++        return Prompt(super().__add__(tail), self.kvmem_query, self.kvmem_owner, self.kvmem_canonical_end,
++                      self.kvmem_user_anchor, self.kvmem_user_anchor_spans)
+ 
+     def __getitem__(self, key):
+         result = super().__getitem__(key)
+@@ -125,10 +112,16 @@ class Prompt(list):
+             first, last, step = key.indices(len(self))
+             begin, end = self.kvmem_query
+             canonical = self.kvmem_canonical_end if first == 0 and last >= self.kvmem_canonical_end else -1
+-            if step==1 and begin==end==0:
+-                return Prompt(result,(0,0),self.kvmem_owner,canonical,self.kvmem_user_anchor)
++            anchor_spans = tuple(
++                (ab - first, ae - first)
++                for ab, ae in self.kvmem_user_anchor_spans
++                if step == 1 and first <= ab < ae <= last
++            )
++            if step == 1 and begin == end == 0:
++                return Prompt(result, (0, 0), self.kvmem_owner, canonical, self.kvmem_user_anchor, anchor_spans)
+             if step == 1 and first <= begin < end <= last:
+-                return Prompt(result, (begin - first, end - first), self.kvmem_owner,canonical,self.kvmem_user_anchor)
++                return Prompt(result, (begin - first, end - first), self.kvmem_owner, canonical,
++                              self.kvmem_user_anchor, anchor_spans)
+         return result
+ 
+ 
+@@ -139,6 +132,22 @@ def _common(a, b):
+     return i
+ 
+ 
++def _render_history_prefix(service, messages, tools, kwargs):
++    preserve = ({'preserve_thinking': service.preserve_thinking} if getattr(service, 'client_reasoning_history', False)
++                else {'preserve_thinking': True} if getattr(service, 'preserve_thinking', False) else {})
++    effort = kwargs.get('reasoning_effort')
++    off = kwargs.get('enable_thinking') is False or str(effort or '').strip().lower() in ('off', 'none')
++    options = {**getattr(service, 'template_tokens', {}), **preserve, **kwargs,
++               'enable_thinking': not off, 'add_generation_prompt': False}
++    if off:
++        options.pop('reasoning_effort', None)
++    elif getattr(service, 'qwen4', False) and options.get('reasoning_effort') == 'medium':
++        options['reasoning_effort'] = 'high'
++    if (getattr(service, 'openai_tools', False) or getattr(service, 'call_format', '') in ('gemma', 'dsml')) and tools:
++        tools = [{'type': 'function', 'function': tool} for tool in tools]
++    return service.template.render(messages, tools=tools, **options)
++
++
+ def canonical_end(service, messages, tools, kwargs, original, ids, tokenize=None):
+     """Prove the complete history rendering, not a user-selected Query span.
+ 
+@@ -170,7 +179,7 @@ def canonical_end(service, messages, tools, kwargs, original, ids, tokenize=None
+         else:
+             prefix = tokenize(history)
+         return len(prefix) if prefix and len(prefix) <= len(ids) and list(ids[:len(prefix)]) == prefix else -1
+-    except (TemplateError, TypeError, ValueError):
++    except (TemplateError, TypeError, ValueError, AttributeError):
+         return -1
+ 
+ 
+@@ -209,7 +218,7 @@ def resolve_query(service, messages, tools, kwargs, ids, spec):
+         if not first <= span[0] < span[1] <= last:
+             raise ValueError("kvmem_query.tokens must be nonempty and within the last user message")
+         return Prompt(ids, span, getattr(ids, 'kvmem_owner', ''), getattr(ids, 'kvmem_canonical_end', -1),
+-                      getattr(ids, 'kvmem_user_anchor', True))
++                      getattr(ids, 'kvmem_user_anchor', True), getattr(ids, 'kvmem_user_anchor_spans', ()))
+     if set(spec) != {"message", "start", "end"} or any(type(spec[k]) is not int for k in spec):
+         raise ValueError("kvmem_query requires integer message/start/end, or a tokens range")
+     user = next((i for i in range(len(messages)-1, -1, -1) if messages[i].get("role") == "user"), None)
+@@ -242,10 +251,274 @@ def resolve_query(service, messages, tools, kwargs, ids, spec):
+         if rendered.replace(bm, "", 1).replace(em, "", 1) != original:
+             continue
+         return Prompt(ids, _bounds(service, original, first, last, ids), getattr(ids, 'kvmem_owner', ''),
+-                      getattr(ids, 'kvmem_canonical_end', -1), getattr(ids, 'kvmem_user_anchor', True))
++                      getattr(ids, 'kvmem_canonical_end', -1), getattr(ids, 'kvmem_user_anchor', True),
++                      getattr(ids, 'kvmem_user_anchor_spans', ()))
+     raise ValueError("the template cannot prove an unchanged explicit KVMem query; do not split literal control tags")
+ 
+ 
++def _text_part_indices(content, *, require_non_whitespace=False):
++    if not isinstance(content, list):
++        return None
++    if require_non_whitespace:
++        return [
++            i for i, part in enumerate(content)
++            if isinstance(part, dict) and isinstance(part.get("text"), str) and bool(part.get("text").strip())
++        ]
++    return [i for i, part in enumerate(content) if isinstance(part, dict) and part.get("text")]
++
++
++def _has_nonempty_user_text(content) -> bool:
++    if isinstance(content, str):
++        return bool(content.strip())
++    if isinstance(content, list):
++        return bool(_text_part_indices(content, require_non_whitespace=True))
++    return False
++
++
++def _build_marked_probe(messages_slice, user_idx, begin_marker, end_marker, trim, text_parts):
++    probe = list(messages_slice)
++    msg = dict(probe[user_idx])
++    content = msg.get("content")
++    if isinstance(content, str):
++        body = content.strip() if trim else content
++        msg["content"] = begin_marker + body + end_marker
++    else:
++        parts = list(content)
++        first_idx, last_idx = text_parts[0], text_parts[-1]
++        first_part = dict(parts[first_idx])
++        first_text = first_part["text"]
++        if trim and first_idx == 0:
++            first_text = first_text.lstrip()
++        first_part["text"] = begin_marker + first_text
++        parts[first_idx] = first_part
++        if last_idx == first_idx:
++            last_text = parts[last_idx]["text"]
++            if trim and last_idx == len(parts) - 1:
++                last_text = last_text.rstrip()
++            parts[last_idx]["text"] = last_text + end_marker
++        else:
++            last_part = dict(parts[last_idx])
++            last_text = last_part["text"]
++            if trim and last_idx == len(parts) - 1:
++                last_text = last_text.rstrip()
++            last_part["text"] = last_text + end_marker
++            parts[last_idx] = last_part
++        msg["content"] = parts
++    probe[user_idx] = msg
++    return probe
++
++
++def _locate_user_char_span(service, marked, marked_tools, kwargs, original, user_idx,
++                           *, prefer_prefix=False, require_non_whitespace=False):
++    content = marked[user_idx].get("content")
++    text_parts = None
++    if isinstance(content, list):
++        text_parts = _text_part_indices(content, require_non_whitespace=require_non_whitespace)
++        if not text_parts:
++            return None
++    elif not isinstance(content, str) or not content.strip():
++        return None
++
++    tag = uuid.uuid4().hex
++    begin_marker, end_marker = f"\x01kvmem-begin-{tag}\x01", f"\x01kvmem-end-{tag}\x01"
++
++    if prefer_prefix and user_idx < len(marked) - 1:
++        prefix_msgs = marked[:user_idx + 1]
++        for trim in (False, True):
++            probe_prefix = _build_marked_probe(prefix_msgs, user_idx, begin_marker, end_marker, trim, text_parts)
++            try:
++                candidate = _render_history_prefix(service, probe_prefix, marked_tools, kwargs)
++            except (TemplateError, TypeError, ValueError, AttributeError):
++                break
++            if candidate.count(begin_marker) != 1 or candidate.count(end_marker) != 1:
++                continue
++            first, last = candidate.index(begin_marker), candidate.index(end_marker)
++            clean = candidate.replace(begin_marker, "", 1).replace(end_marker, "", 1)
++            if clean and original.startswith(clean) and last > first + len(begin_marker):
++                return first, last - len(begin_marker), len(clean)
++
++    for trim in (False, True):
++        probe = _build_marked_probe(marked, user_idx, begin_marker, end_marker, trim, text_parts)
++        candidate = service.render_prompt(probe, marked_tools, kwargs)
++        if candidate.count(begin_marker) != 1 or candidate.count(end_marker) != 1:
++            continue
++        first, last = candidate.index(begin_marker), candidate.index(end_marker)
++        clean = candidate.replace(begin_marker, "", 1).replace(end_marker, "", 1)
++        if clean == original and last > first + len(begin_marker):
++            end_pos = last - len(begin_marker)
++            return first, end_pos, end_pos
++    return None
++
++
++def _text_digest(text: str) -> bytes:
++    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).digest()
++
++
++def _ids_digest(span_ids) -> bytes:
++    return hashlib.sha256(array("i", span_ids).tobytes()).digest()
++
++
++def _user_content_digest(content) -> bytes:
++    h = hashlib.sha256()
++    if isinstance(content, str):
++        h.update(b"s:")
++        h.update(content.encode("utf-8", errors="surrogatepass"))
++    elif isinstance(content, list):
++        h.update(b"l:")
++        for part in content:
++            if isinstance(part, dict):
++                text = part.get("text")
++                if isinstance(text, str):
++                    h.update(b"t:")
++                    h.update(text.encode("utf-8", errors="surrogatepass"))
++                else:
++                    h.update(b"p:")
++                    h.update(str(part.get("type", "")).encode("utf-8", errors="replace"))
++            h.update(b"\x00")
++    return h.digest()
++
++
++def _anchor_cache_for(service):
++    cache = getattr(service, "_kvmem_user_anchor_cache", None)
++    if cache is None:
++        cache = OrderedDict()
++        try:
++            setattr(service, "_kvmem_user_anchor_cache", cache)
++        except AttributeError:
++            return None
++    return cache
++
++
++def _anchor_cache_lookup(service, user_idx, content, original, ids):
++    key = (user_idx, _user_content_digest(content))
++    with _ANCHOR_CACHE_LOCK:
++        cache = _anchor_cache_for(service)
++        if cache is None:
++            return None
++        entries = cache.get(key)
++        if not entries:
++            return None
++        cache.move_to_end(key)
++        snapshot = list(entries)
++    for check_len, prefix_digest, begin, end, span_digest, prev_tok in reversed(snapshot):
++        if len(original) < check_len or end > len(ids) or begin < 0 or begin >= end:
++            continue
++        if begin > 0 and ids[begin - 1] != prev_tok:
++            continue
++        if _ids_digest(ids[begin:end]) != span_digest:
++            continue
++        if _text_digest(original[:check_len]) != prefix_digest:
++            continue
++        return (begin, end)
++    return None
++
++
++def _anchor_cache_store(service, user_idx, content, original, check_len, ids, span):
++    begin, end = span
++    if not (0 <= begin < end <= len(ids)) or not (0 < check_len <= len(original)):
++        return
++    key = (user_idx, _user_content_digest(content))
++    entry = (
++        check_len,
++        _text_digest(original[:check_len]),
++        begin,
++        end,
++        _ids_digest(ids[begin:end]),
++        ids[begin - 1] if begin > 0 else None,
++    )
++    with _ANCHOR_CACHE_LOCK:
++        cache = _anchor_cache_for(service)
++        if cache is None:
++            return
++        entries = cache.get(key)
++        if entries is None:
++            entries = []
++            cache[key] = entries
++        else:
++            cache.move_to_end(key)
++            entries[:] = [e for e in entries if not (e[0] == check_len and e[1] == entry[1])]
++        entries.append(entry)
++        if len(entries) > _ANCHOR_CACHE_PER_KEY:
++            del entries[:-_ANCHOR_CACHE_PER_KEY]
++        while len(cache) > _ANCHOR_CACHE_MAX:
++            cache.popitem(last=False)
++
++
++def _select_user_anchor_indices(messages, marked, *, end_idx, max_candidates, allow_short_fallback) -> list[int]:
++    if not messages or len(marked) != len(messages) or end_idx <= 0 or max_candidates <= 0:
++        return []
++    substantial: list[tuple[int, int]] = []
++    all_nonempty: list[int] = []
++    for i in range(min(end_idx, len(messages))):
++        if messages[i].get("role") != "user":
++            continue
++        raw_content = messages[i].get("content")
++        if not _has_nonempty_user_text(raw_content) or not _has_nonempty_user_text(marked[i].get("content")):
++            continue
++        all_nonempty.append(i)
++        text_len = len(_extract_user_text(raw_content).strip())
++        if text_len >= _MIN_BACKTRACK_ANCHOR_CHARS:
++            substantial.append((i, text_len))
++    if not substantial:
++        return [all_nonempty[-1]] if (allow_short_fallback and all_nonempty) else []
++    chosen: set[int] = set()
++    # 1. Earliest substantial user message (compaction summary or original task).
++    chosen.add(substantial[0][0])
++    # 2. Longest substantial user message (handles short initial greeting before real task).
++    if len(chosen) < max_candidates:
++        longest_idx = max(substantial, key=lambda pair: (pair[1], -pair[0]))[0]
++        chosen.add(longest_idx)
++    # 3. Most recent substantial user messages (captures mid-session topic switches).
++    for idx, _ in reversed(substantial):
++        if len(chosen) >= max_candidates:
++            break
++        chosen.add(idx)
++    return sorted(chosen)
++
++
++def _resolve_user_anchor_spans(service, messages, marked, marked_tools, kwargs, original, ids, tokenize, *,
++                               end_idx=None, max_candidates=_MAX_ANCHOR_CANDIDATES_TOOL,
++                               allow_short_fallback=True, max_token_end=None) -> tuple[tuple[int, int], ...]:
++    try:
++        if not messages or len(marked) != len(messages):
++            return ()
++        limit_idx = len(messages) if end_idx is None else end_idx
++        indices = _select_user_anchor_indices(
++            messages, marked,
++            end_idx=limit_idx,
++            max_candidates=max_candidates,
++            allow_short_fallback=allow_short_fallback,
++        )
++        if not indices:
++            return ()
++        token_cap = len(ids) if max_token_end is None else min(len(ids), max_token_end)
++        resolved: list[tuple[int, int]] = []
++        prev_end = 0
++        for user_idx in indices:
++            try:
++                marked_content = marked[user_idx].get("content")
++                span = _anchor_cache_lookup(service, user_idx, marked_content, original, ids)
++                if span is None:
++                    located = _locate_user_char_span(
++                        service, marked, marked_tools, kwargs, original, user_idx,
++                        prefer_prefix=True, require_non_whitespace=True,
++                    )
++                    if located is None:
++                        continue
++                    first, last, check_len = located
++                    span = _bounds(service, original, first, last, ids, tokenize)
++                    _anchor_cache_store(service, user_idx, marked_content, original, check_len, ids, span)
++                ab, ae = max(span[0], prev_end), min(span[1], token_cap)
++                if 0 <= ab < ae <= len(ids):
++                    resolved.append((ab, ae))
++                    prev_end = ae
++            except Exception:
++                continue
++        return tuple(resolved)
++    except Exception:
++        return ()
++
++
+ def encode(service, messages, tools, kwargs, history=None, limit=0):
+     from .frontend import mark_think_literals, unmark_think_literals
+ 
+@@ -259,47 +532,49 @@ def encode(service, messages, tools, kwargs, history=None, limit=0):
+ 
+     if history is not None:
+         tokenize = history.encoder(service, original, tokenize, limit)
+-    if messages and messages[-1].get("role")!="user":
++    if messages and messages[-1].get("role") != "user":
+         ids = tokenize(original)
+-        return Prompt(ids,(0,0),canonical_end=canonical_end(service,marked,marked_tools,kwargs,original,ids,tokenize))
++        anchor_spans = _resolve_user_anchor_spans(
++            service, messages, marked, marked_tools, kwargs, original, ids, tokenize,
++            end_idx=len(messages),
++            max_candidates=_MAX_ANCHOR_CANDIDATES_TOOL,
++            allow_short_fallback=True,
++        )
++        return Prompt(ids, (0, 0),
++                      canonical_end=canonical_end(service, marked, marked_tools, kwargs, original, ids, tokenize),
++                      user_anchor_spans=anchor_spans)
+     user = next((i for i in range(len(marked) - 1, -1, -1) if marked[i].get("role") == "user"), None)
+     if user is None:
+         raise ValueError("KVMem retrieval needs a user message")
+     content = marked[user].get("content")
+     if isinstance(content, list):
+-        text_parts = [i for i, part in enumerate(content) if part.get("text")]
+-        if not text_parts:
++        if not _text_part_indices(content, require_non_whitespace=False):
+             raise ValueError("KVMem query needs text beside the image")
+     elif not isinstance(content, str) or not content.strip():
+         raise ValueError("KVMem query must contain text")
+ 
+-    tag = uuid.uuid4().hex
+-    begin_marker, end_marker = f"\x01kvmem-begin-{tag}\x01", f"\x01kvmem-end-{tag}\x01"
+-    rendered = None
+-    for trim in (False, True):
+-        probe = copy.deepcopy(marked)
+-        if isinstance(content, str):
+-            body = content.strip() if trim else content
+-            probe[user]["content"] = begin_marker + body + end_marker
+-        else:
+-            first, last = text_parts[0], text_parts[-1]
+-            probe[user]["content"][first]["text"] = begin_marker + probe[user]["content"][first]["text"]
+-            probe[user]["content"][last]["text"] += end_marker
+-        candidate = service.render_prompt(probe, marked_tools, kwargs)
+-        if candidate.count(begin_marker) != 1 or candidate.count(end_marker) != 1:
+-            continue
+-        first, last = candidate.index(begin_marker), candidate.index(end_marker)
+-        clean = candidate.replace(begin_marker, "", 1).replace(end_marker, "", 1)
+-        if clean == original and last > first + len(begin_marker):
+-            rendered = (first, last - len(begin_marker))
+-            break
+-    if rendered is None:
++    located = _locate_user_char_span(
++        service, marked, marked_tools, kwargs, original, user,
++        prefer_prefix=False, require_non_whitespace=False,
++    )
++    if located is None:
+         raise ValueError("the chat template cannot prove an unchanged KVMem user-query span")
++    first, last, check_len = located
+ 
+     ids = tokenize(original)
+     # BPE can merge text on either side of a character boundary. Include the
+     # boundary token that contains query text rather than changing the prompt.
+-    user_anchor = not is_synthetic_user_message(messages[user].get("content"))
+-    return Prompt(ids, _bounds(service, original, *rendered, ids, tokenize),
+-                  canonical_end=canonical_end(service,marked,marked_tools,kwargs,original,ids,tokenize),
+-                  user_anchor=user_anchor)
++    span = _bounds(service, original, first, last, ids, tokenize)
++    if _is_substantial_anchor_text(messages[user].get("content")):
++        _anchor_cache_store(service, user, content, original, check_len, ids, span)
++    anchor_spans = _resolve_user_anchor_spans(
++        service, messages, marked, marked_tools, kwargs, original, ids, tokenize,
++        end_idx=user,
++        max_candidates=_MAX_ANCHOR_CANDIDATES_USER,
++        allow_short_fallback=False,
++        max_token_end=span[0],
++    )
++    return Prompt(ids, span,
++                  canonical_end=canonical_end(service, marked, marked_tools, kwargs, original, ids, tokenize),
++                  user_anchor=True,
++                  user_anchor_spans=anchor_spans)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 5c3436c0705513ded701e27b88daad867d7efd62..03bd6bb64a3e236e591e29ba40be35c91ab5719e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -2125,7 +2125,23 @@ class StrataEngine:
+             canonical = getattr(ids, "kvmem_canonical_end", -1)
+             if type(canonical) is not int or not 0 < canonical <= len(ids):canonical = -1
+             anchor = "" if continuation or span == (0, 0) or getattr(ids, "kvmem_user_anchor", True) else " user_anchor=0"
+-            return f" query_begin={span[0]} query_end={span[1]} canonical_end={canonical}" + (f" turn_at={at}" if at is not None else "") + anchor + key
++            anchor_spans = ""
++            if not continuation:
++                raw_spans = getattr(ids, "kvmem_user_anchor_spans", ())
++                valid_spans = []
++                limit = span[0] if span != (0, 0) else len(ids)
++                prev_end = 0
++                for item in raw_spans or ():
++                    if not (isinstance(item, (tuple, list)) and len(item) == 2
++                            and type(item[0]) is int and type(item[1]) is int):
++                        continue
++                    ab, ae = max(item[0], prev_end), min(item[1], limit)
++                    if 0 <= ab < ae <= len(ids):
++                        valid_spans.append((ab, ae))
++                        prev_end = ae
++                if valid_spans:
++                    anchor_spans = " user_anchors=" + ",".join(f"{ab}:{ae}" for ab, ae in valid_spans)
++            return f" query_begin={span[0]} query_end={span[1]} canonical_end={canonical}" + (f" turn_at={at}" if at is not None else "") + anchor + anchor_spans + key
+         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
+         return f" turn_at={at}" if at is not None else ""
+ 
+@@ -8250,6 +8266,16 @@ class Service:
+                 query = getattr(base_ids, "kvmem_query", None)
+                 canonical = getattr(base_ids, "kvmem_canonical_end", -1)
+                 user_anchor = getattr(base_ids, "kvmem_user_anchor", True)
++                raw_anchor_spans = getattr(base_ids, "kvmem_user_anchor_spans", ())
++                anchor_spans = [
++                    (item[0], item[1])
++                    for item in (raw_anchor_spans or ())
++                    if (isinstance(item, (tuple, list)) and len(item) == 2
++                        and type(item[0]) is int and type(item[1]) is int
++                        and 0 <= item[0] < item[1] <= len(base_ids))
++                ]
++                anchor_begins = [None] * len(anchor_spans)
++                anchor_ends = [None] * len(anchor_spans)
+                 expanded_canonical = -1
+                 expanded_reused = 0
+                 no_query = query == (0, 0)  # an assistant-final continuation: (0, 0) means "no Query", not a span
+@@ -8262,6 +8288,9 @@ class Service:
+                         expanded_reused = len(out)
+                     if query and j == query[0]:
+                         query_begin = len(out)
++                    for idx_a, (ab, _) in enumerate(anchor_spans):
++                        if j == ab:
++                            anchor_begins[idx_a] = len(out)
+                     if j == canonical: expanded_canonical = len(out)
+                     if t == pad and (k < len(encoded) if start is None else j > 0 and base_ids[j - 1] == start):
+                         # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+@@ -8275,17 +8304,27 @@ class Service:
+                         out.append(t)
+                     if query and j + 1 == query[1]:
+                         query_end = len(out)
++                    for idx_a, (_, ae) in enumerate(anchor_spans):
++                        if j + 1 == ae:
++                            anchor_ends[idx_a] = len(out)
+                     if j + 1 == canonical: expanded_canonical = len(out)
+                 if pre_reused > 0 and pre_reused == len(base_ids):
+                     expanded_reused = len(out)
+                 if k != len(encoded):
+                     raise ValueError("the prompt and its images do not match")
++                expanded_anchors = tuple(
++                    (b, e)
++                    for b, e in zip(anchor_begins, anchor_ends)
++                    if b is not None and e is not None and 0 <= b < e <= len(out)
++                )
+                 if query:
+                     if query_begin is None or query_end is None or query_begin >= query_end:
+                         raise ValueError("the expanded image prompt lost its KVMem query span")
+-                    return kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical, user_anchor=user_anchor), expanded_reused
++                    return kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical,
++                                        user_anchor=user_anchor, user_anchor_spans=expanded_anchors), expanded_reused
+                 if no_query:
+-                    return kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical, user_anchor=user_anchor), expanded_reused     # the engine's turn key still needs the sentinel
++                    return kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical,
++                                        user_anchor=user_anchor, user_anchor_spans=expanded_anchors), expanded_reused     # the engine's turn key still needs the sentinel
+                 return out, expanded_reused
+ 
+             pre_reused = history.pre_expansion_reused if history is not None else 0
+@@ -8306,7 +8345,14 @@ class Service:
+                         history.prompt_ids = list(encoded_ids)
+                         ids, _ = _expand_images(encoded_ids, 0)
+         if kvmem.enabled(self.engine):
+-            ids = kvmem.Prompt(ids, getattr(ids, "kvmem_query", (0, 0)), kvmem.cache_owner(req), getattr(ids, "kvmem_canonical_end", -1), getattr(ids, "kvmem_user_anchor", True))
++            ids = kvmem.Prompt(
++                ids,
++                getattr(ids, "kvmem_query", (0, 0)),
++                kvmem.cache_owner(req),
++                getattr(ids, "kvmem_canonical_end", -1),
++                getattr(ids, "kvmem_user_anchor", True),
++                getattr(ids, "kvmem_user_anchor_spans", ()),
++            )
+             ids.generated_history = history
+         ctx = self.engine.max_context
+         if ctx <= 0:
+diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
+index caa3e1c0fda2c42a1fdfd25908145f6f9d7745f2..9948f62230e31d42c0fbbdf7b4539f6945bf0cbc 100644
+--- a/terminal/serve/test_kvmem.py
++++ b/terminal/serve/test_kvmem.py
+@@ -415,69 +415,416 @@ class KvmemQwen4Frontend(unittest.TestCase):
+             httpd.server_close()
+             frontend.use_family(None)
+ 
+-    def test_synthetic_user_message_flags_user_anchor_zero(self):
++    def test_user_turn_emits_prior_user_anchors_without_agent_regex(self):
+         from serve import kvmem
+         from serve.server import StrataEngine
+ 
+-        # Pure synthetic agent notifications must not overwrite saved_user_query_.
+-        self.assertTrue(kvmem.is_synthetic_user_message(
+-            "<task-notification>\n<task-id>bg_1</task-id>\n<status>completed</status>\n"
+-            "<summary>Background command \"npm install\" completed.</summary>\n</task-notification>"
+-        ))
+-        self.assertTrue(kvmem.is_synthetic_user_message(
+-            "  <system-reminder>Check tests</system-reminder>\n<task-notification>done</task-notification>  "
+-        ))
+-        self.assertTrue(kvmem.is_synthetic_user_message([
+-            {"type": "text", "text": "<task-notification>npm install finished</task-notification>"},
+-            {"type": "text", "text": "<system-reminder>keep going</system-reminder>"},
+-        ]))
+-
+-        # Real user messages (even accompanied by <system-reminder> or images) keep user_anchor=True.
+-        self.assertFalse(kvmem.is_synthetic_user_message("Build a 3D Three.js scene with shadows"))
+-        self.assertFalse(kvmem.is_synthetic_user_message(
+-            "<system-reminder>Workspace: C:/proj</system-reminder>\nBuild a 3D scene"
+-        ))
+-        self.assertFalse(kvmem.is_synthetic_user_message(
+-            "Why did <task-notification> overwrite the user query?"
+-        ))
+-        self.assertFalse(kvmem.is_synthetic_user_message([
+-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+-            {"type": "text", "text": "<system-reminder>attached screenshot</system-reminder>"},
+-        ]))
+-
+-        _, _, svc = self._qwen4_service()
+-        # Normal user turn -> kvmem_user_anchor=True, turn_key omits user_anchor=0.
+-        normal_ids = kvmem.encode(svc, [{"role": "user", "content": "Build a 3D scene"}], None, {})
++        _, tok, svc = self._qwen4_service()
++        engine = StrataEngine("missing-executable", ["--kvmem-budget", "512"], lazy=True)
++
++        # Single-turn substantial user message: no prior history -> no user_anchors=.
++        normal_ids = kvmem.encode(svc, [{"role": "user", "content": "Build a 3D scene with PBR shadows"}], None, {})
+         self.assertTrue(normal_ids.kvmem_user_anchor)
++        self.assertEqual(normal_ids.kvmem_user_anchor_spans, ())
++        normal_key = engine.turn_key(normal_ids)
++        self.assertNotIn("user_anchor=", normal_key)
++        self.assertNotIn("user_anchors=", normal_key)
++
++        # Compacted summary + trailing async notification (both XML-wrapped and plain-text unknown agent):
++        # kvmem_query still points to trailing notification for turn-level recall, while
++        # kvmem_user_anchor_spans points to the prior summary and turn_key emits BOTH query & user_anchors.
++        summary = "Summary: Refactor checkout.ts and lighting.ts for the 3D storefront."
++        for trailing in (
++            "<task-notification>\n<status>completed</status>\n<summary>npm install finished</summary>\n</task-notification>",
++            "Background build finished with exit code 0. Log saved to /tmp/build.log. Please check it.",
++        ):
++            messages = [
++                {"role": "system", "content": "You are a coding assistant."},
++                {"role": "user", "content": summary},
++                {"role": "user", "content": trailing},
++            ]
++            ids = kvmem.encode(svc, messages, None, {})
++            self.assertTrue(ids.kvmem_user_anchor)
++            qb, qe = ids.kvmem_query
++            self.assertTrue(0 <= qb < qe <= len(ids))
++            self.assertIn(trailing[:24], tok.decode(ids[qb:qe]))
++            self.assertEqual(len(ids.kvmem_user_anchor_spans), 1)
++            ab, ae = ids.kvmem_user_anchor_spans[0]
++            self.assertTrue(0 <= ab < ae <= qb)
++            self.assertIn("Refactor checkout.ts and lighting.ts", tok.decode(ids[ab:ae]))
++
++            # Prompt arithmetic, slicing, and svc.prepare() preserve/offset kvmem_user_anchor_spans.
++            self.assertEqual((ids + [1, 2]).kvmem_user_anchor_spans, ((ab, ae),))
++            self.assertEqual(ids[:].kvmem_user_anchor_spans, ((ab, ae),))
++            self.assertEqual(ids[5:].kvmem_user_anchor_spans, ((ab - 5, ae - 5),) if ab >= 5 else ())
++            self.assertEqual(ids[ab + 1:].kvmem_user_anchor_spans, ())
++
++            prepared_ids, _, _ = svc.prepare(messages, None, {}, max_new=8)
++            self.assertEqual(prepared_ids.kvmem_user_anchor_spans, ((ab, ae),))
++            tk = engine.turn_key(prepared_ids)
++            self.assertIn(f"query_begin={qb} query_end={qe}", tk)
++            self.assertIn(f"user_anchors={ab}:{ae}", tk)
++            self.assertNotIn("user_anchor=0", tk)
++            cont_tk = engine.turn_key(prepared_ids, continuation=True)
++            self.assertNotIn("user_anchors=", cont_tk)
++
++        # Short-only prior user ("hi") followed by another short user ("ok"): do not emit weak prior anchor.
++        short_pair = [
++            {"role": "user", "content": "hi"},
++            {"role": "assistant", "content": "hello"},
++            {"role": "user", "content": "ok"},
++        ]
++        short_pair_ids = kvmem.encode(svc, short_pair, None, {})
++        self.assertEqual(short_pair_ids.kvmem_user_anchor_spans, ())
++        self.assertNotIn("user_anchors=", engine.turn_key(short_pair_ids))
+ 
+-        # Synthetic <task-notification> user turn -> keeps exact query span for that turn's recall,
+-        # sets kvmem_user_anchor=False, survives Prompt ops and svc.prepare(), and emits user_anchor=0 in turn_key().
+-        notif_msg = {
+-            "role": "user",
+-            "content": "<task-notification>\n<summary>npm install finished</summary>\n</task-notification>",
+-        }
++    def test_tool_turn_backtracks_compacted_summary_anchor_span(self):
++        from serve import kvmem
++        from serve.server import StrataEngine
++
++        _, tok, svc = self._qwen4_service()
++        summary = (
++            "Summary:\n1. Primary Request and Intent:\n"
++            "Fix P0-1 cold compaction user anchor loss for tool_refresh.\n"
++            + ("Detail line about engine architecture and constraints.\n" * 40)
++            + "Continue the conversation from where it left off."
++        )
+         messages = [
+-            {"role": "user", "content": "Build a 3D scene"},
+-            {"role": "assistant", "content": "Running npm install."},
+-            notif_msg,
++            {"role": "system", "content": "You are a coding assistant."},
++            {"role": "user", "content": summary},
++            {
++                "role": "assistant",
++                "content": "",
++                "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": {"path": "kvmem.cpp"}}}],
++            },
++            {"role": "tool", "tool_call_id": "c1", "content": "file contents line 1\nfile contents line 2"},
+         ]
+-        notif_ids = kvmem.encode(svc, messages, None, {})
+-        self.assertFalse(notif_ids.kvmem_user_anchor)
+-        self.assertGreater(notif_ids.kvmem_query[1], notif_ids.kvmem_query[0])
+-        self.assertFalse((notif_ids + [1, 2]).kvmem_user_anchor)
+-        self.assertFalse(notif_ids[:].kvmem_user_anchor)
++
++        ids = kvmem.encode(svc, messages, None, {})
++        self.assertIsInstance(ids, Prompt)
++        self.assertEqual(ids.kvmem_query, (0, 0))
++        self.assertEqual(len(ids.kvmem_user_anchor_spans), 1)
++        a, b = ids.kvmem_user_anchor_spans[0]
++        self.assertEqual(ids.kvmem_user_anchor_span, (a, b))
++        self.assertTrue(0 <= a < b <= len(ids), f"invalid anchor span {(a, b)} for len={len(ids)}")
++        decoded = tok.decode(ids[a:b])
++        self.assertIn("Primary Request and Intent:", decoded)
++        self.assertIn("Continue the conversation from where it left off.", decoded)
++        self.assertNotIn("file contents line 1", decoded)
++
++        # Prompt arithmetic & slicing must preserve/offset/zero kvmem_user_anchor_spans cleanly.
++        self.assertEqual((ids + [1, 2, 3]).kvmem_user_anchor_spans, ((a, b),))
++        self.assertEqual(ids[:].kvmem_user_anchor_spans, ((a, b),))
++        self.assertEqual(ids[5:].kvmem_user_anchor_spans, ((a - 5, b - 5),) if a >= 5 else ())
++        self.assertEqual(ids[a + 1:].kvmem_user_anchor_spans, ())
++        self.assertEqual(ids[:b - 1].kvmem_user_anchor_spans, ())
++
++        # Service.prepare() preserves kvmem_user_anchor_spans and turn_key() emits user_anchors=.
+         prepared_ids, _, _ = svc.prepare(messages, None, {}, max_new=8)
+-        self.assertFalse(prepared_ids.kvmem_user_anchor)
++        self.assertEqual(prepared_ids.kvmem_query, (0, 0))
++        self.assertEqual(prepared_ids.kvmem_user_anchor_spans, ((a, b),))
++        engine = StrataEngine("missing-executable", ["--kvmem-budget", "512"], lazy=True)
++        tk = engine.turn_key(prepared_ids)
++        self.assertIn("query_begin=0 query_end=0", tk)
++        self.assertIn(f"user_anchors={a}:{b}", tk)
++        self.assertNotIn("user_anchor=0", tk)
++        cont_tk = engine.turn_key(prepared_ids, continuation=True)
++        self.assertNotIn("user_anchors=", cont_tk)
++
++        # Single-turn user-final requests never emit user_anchors=.
++        user_ids, _, _ = svc.prepare([{"role": "user", "content": "Normal question"}], None, {}, max_new=8)
++        user_tk = engine.turn_key(user_ids)
++        self.assertNotIn("user_anchors=", user_tk)
++
++    def test_multi_candidate_structural_selection_and_fail_open(self):
++        from serve import kvmem
++        from serve.server import StrataEngine
+ 
++        _, tok, svc = self._qwen4_service()
+         engine = StrataEngine("missing-executable", ["--kvmem-budget", "512"], lazy=True)
+-        normal_key = engine.turn_key(normal_ids)
+-        notif_key = engine.turn_key(notif_ids)
+-        prepared_key = engine.turn_key(prepared_ids)
+-        cont_key = engine.turn_key(notif_ids, continuation=True)
+-        self.assertNotIn("user_anchor=", normal_key)
+-        self.assertIn("user_anchor=0", notif_key)
+-        self.assertIn("user_anchor=0", prepared_key)
+-        self.assertNotIn("user_anchor=", cont_key)
++
++        # Multi-stage history: earliest summary + longest mid-session task + several notifications + short ack + tool.
++        # Pure structural selection (zero regex) must include earliest, longest, and most recent substantial
++        # user messages (up to 4 for tool turns, up to 3 prior for user turns) in ascending non-overlapping order,
++        # while skipping whitespace and ultra-short ("继续") confirmations.
++        earliest = "Initial compacted summary for project alpha architecture."
++        mid_noise = "Intermediate short update about dependency versions."
++        longest = (
++            "Primary deep-dive implementation spec for distributed storage compaction and recovery. "
++            + ("Detailed architectural requirement clause. " * 6)
++        )
++        recent_task = "Switch focus to fixing the CSS login dialog crash on mobile viewports."
++        recent_notif = "Background test runner finished with exit code 0. Log at /tmp/pytest.out."
++        messages = [
++            {"role": "system", "content": "sys"},
++            {"role": "user", "content": earliest},
++            {"role": "assistant", "content": "ok 1"},
++            {"role": "user", "content": mid_noise},
++            {"role": "assistant", "content": "ok 2"},
++            {"role": "user", "content": longest},
++            {"role": "assistant", "content": "ok 3"},
++            {"role": "user", "content": "   \n\t  "},
++            {"role": "assistant", "content": "ok 4"},
++            {"role": "user", "content": recent_task},
++            {"role": "assistant", "content": "ok 5"},
++            {"role": "user", "content": recent_notif},
++            {"role": "assistant", "content": "ok 6"},
++            {"role": "user", "content": "继续"},
++            {
++                "role": "assistant",
++                "content": "",
++                "tool_calls": [{"id": "c2", "function": {"name": "bash", "arguments": {"cmd": "ls"}}}],
++            },
++            {"role": "tool", "tool_call_id": "c2", "content": "a.cpp\nb.cpp"},
++        ]
++        ids = kvmem.encode(svc, messages, None, {})
++        self.assertEqual(ids.kvmem_query, (0, 0))
++        spans = ids.kvmem_user_anchor_spans
++        self.assertEqual(len(spans), 4, f"expected 4 structural candidates (earliest+longest+recent2), got {spans}")
++        for idx, (a, b) in enumerate(spans):
++            self.assertTrue(0 <= a < b <= len(ids))
++            if idx > 0:
++                self.assertLessEqual(spans[idx - 1][1], a, "anchor spans must be strictly ordered and non-overlapping")
++        decoded = [tok.decode(ids[a:b]) for a, b in spans]
++        self.assertIn(earliest, decoded[0])
++        self.assertIn("Primary deep-dive implementation spec", decoded[1])
++        self.assertIn(recent_task, decoded[2])
++        self.assertIn(recent_notif, decoded[3])
++        tk = engine.turn_key(ids)
++        expected_arg = "user_anchors=" + ",".join(f"{a}:{b}" for a, b in spans)
++        self.assertIn(expected_arg, tk)
++
++        # When trailing message itself is a substantial role=user, prior spans are capped to 3 and end <= query_begin.
++        user_final_msgs = messages[:-2] + [{"role": "user", "content": "Inspect the latest test report and patch."}]
++        u_ids = kvmem.encode(svc, user_final_msgs, None, {})
++        self.assertEqual(len(u_ids.kvmem_user_anchor_spans), 3)
++        self.assertLessEqual(u_ids.kvmem_user_anchor_spans[-1][1], u_ids.kvmem_query[0])
++
++        # If the only user turn in history is short ("ok"), tool turn still falls back to it cleanly.
++        only_short_msgs = [
++            {"role": "system", "content": "sys"},
++            {"role": "user", "content": "ok"},
++            {"role": "assistant", "content": "Checking."},
++            {"role": "tool", "content": "done"},
++        ]
++        short_only_ids = kvmem.encode(svc, only_short_msgs, None, {})
++        self.assertEqual(len(short_only_ids.kvmem_user_anchor_spans), 1)
++        sa, sb = short_only_ids.kvmem_user_anchor_spans[0]
++        self.assertTrue(0 <= sa < sb <= len(short_only_ids))
++        self.assertIn("ok", tok.decode(short_only_ids[sa:sb]))
++
++        # Template failure during anchor probe must fail-open to () instead of failing the turn.
++        with tempfile.TemporaryDirectory() as directory:
++            path = Path(directory) / "weird.jinja"
++            path.write_text(
++                "{% for m in messages %}<{{ m.role }}>{{ m.content | replace('\x01', '') }}</{{ m.role }}>{% endfor %}"
++                "{% if add_generation_prompt %}<assistant>{% endif %}",
++                encoding="utf-8",
++            )
++            btok = ByteTokenizer()
++            eng = MockEngine(btok, "ok", max_context=4096)
++            eng.info = {"kvmem": 1}
++            weird_svc = Service(eng, btok, ChatTemplate(path))
++            weird_msgs = [
++                {"role": "user", "content": "real user task"},
++                {"role": "assistant", "content": "calling tool"},
++                {"role": "tool", "content": "tool result"},
++            ]
++            weird_ids = kvmem.encode(weird_svc, weird_msgs, None, {})
++            self.assertEqual(weird_ids.kvmem_query, (0, 0))
++            self.assertEqual(weird_ids.kvmem_user_anchor_spans, ())
++
++    def test_consecutive_tool_turns_avoid_full_rerender_and_hit_anchor_cache(self):
++        from serve import kvmem
++
++        _, tok, svc = self._qwen4_service()
++        summary = "Summary: 1. Primary Request: optimize KVMem tool refresh."
++        messages = [
++            {"role": "system", "content": "sys"},
++            {"role": "user", "content": summary},
++            {
++                "role": "assistant",
++                "content": "step 1",
++                "tool_calls": [{"id": "t1", "function": {"name": "read", "arguments": {"p": "a"}}}],
++            },
++            {"role": "tool", "tool_call_id": "t1", "content": "result 1"},
++            {
++                "role": "assistant",
++                "content": "step 2",
++                "tool_calls": [{"id": "t2", "function": {"name": "read", "arguments": {"p": "b"}}}],
++            },
++            {"role": "tool", "tool_call_id": "t2", "content": "result 2"},
++        ]
++
++        render_prompt_lens = []
++        probe_template_lens = []
++        orig_render_prompt = svc.render_prompt
++        orig_template_render = svc.template.render
++
++        def spy_render_prompt(msgs, *args, **kw):
++            render_prompt_lens.append(len(msgs))
++            return orig_render_prompt(msgs, *args, **kw)
++
++        def spy_template_render(msgs, *args, **kw):
++            has_marker = any(
++                isinstance(m.get("content"), str) and "\x01kvmem-begin-" in m["content"]
++                for m in msgs if isinstance(m, dict)
++            )
++            if has_marker:
++                probe_template_lens.append(len(msgs))
++            return orig_template_render(msgs, *args, **kw)
++
++        svc.render_prompt = spy_render_prompt
++        svc.template.render = spy_template_render
++        try:
++            # Cold tool turn 1: must probe ONLY prefix marked[:user_idx + 1] (2 msgs), NOT full 6-msg render_prompt.
++            ids1 = kvmem.encode(svc, messages, None, {})
++            self.assertEqual(ids1.kvmem_query, (0, 0))
++            span1 = ids1.kvmem_user_anchor_span
++            self.assertTrue(0 <= span1[0] < span1[1] <= len(ids1))
++            self.assertIn(summary, tok.decode(ids1[span1[0]:span1[1]]))
++            self.assertEqual(render_prompt_lens, [len(messages)], "must not fall back to full-history render_prompt probe")
++            self.assertEqual(probe_template_lens, [2], "prefix probe must render only marked[:user_idx + 1]")
++
++            # Consecutive tool turns 2..5: must hit anchor cache with ZERO extra marker probes and ZERO prefix re-tokenizes.
++            orig_tok_encode = tok.encode
++            tok_encode_calls = []
++
++            def spy_tok_encode(text, *args, **kw):
++                tok_encode_calls.append(len(text))
++                return orig_tok_encode(text, *args, **kw)
++
++            tok.encode = spy_tok_encode
++            try:
++                for step in range(3, 6):
++                    messages.append({
++                        "role": "assistant",
++                        "content": f"step {step}",
++                        "tool_calls": [{"id": f"t{step}", "function": {"name": "read", "arguments": {"p": f"f{step}"}}}],
++                    })
++                    messages.append({"role": "tool", "tool_call_id": f"t{step}", "content": f"result {step} " * 20})
++                    probe_template_lens.clear()
++                    render_prompt_lens.clear()
++                    tok_encode_calls.clear()
++                    ids_k = kvmem.encode(svc, messages, None, {})
++                    self.assertEqual(ids_k.kvmem_query, (0, 0))
++                    self.assertEqual(ids_k.kvmem_user_anchor_span, span1)
++                    self.assertEqual(probe_template_lens, [], f"turn {step} must hit anchor cache without probing template")
++                    self.assertEqual(render_prompt_lens, [len(messages)], f"turn {step} must render prompt only once")
++                    # tok.encode called only for full prompt + canonical_end (never extra prefix/through _bounds calls)
++                    self.assertLessEqual(len(tok_encode_calls), 2, f"turn {step} unexpectedly re-tokenized anchor prefix")
++            finally:
++                tok.encode = orig_tok_encode
++
++            # Also verify a normal user turn warms the cache so the very first subsequent tool turn hits cache directly.
++            warm_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Fresh user task"}]
++            u_ids = kvmem.encode(svc, warm_msgs, None, {})
++            probe_template_lens.clear()
++            warm_msgs.append({"role": "assistant", "content": "calling"})
++            warm_msgs.append({"role": "tool", "content": "tool out"})
++            t_ids = kvmem.encode(svc, warm_msgs, None, {})
++            self.assertEqual(t_ids.kvmem_query, (0, 0))
++            self.assertEqual(t_ids.kvmem_user_anchor_span, u_ids.kvmem_query)
++            self.assertEqual(probe_template_lens, [], "first tool turn after user turn should hit warmed anchor cache")
++        finally:
++            svc.render_prompt = orig_render_prompt
++            svc.template.render = orig_template_render
++
++
++class KvmemVisionAnchorSpan(unittest.TestCase):
++    def service(self, directory):
++        tok = ByteTokenizer()
++        engine = MockEngine(tok, "ok", max_context=4096)
++        engine.info = {"kvmem": 1}
++        return tok, Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
++                            vision=FakeVision(directory))
++
++    def test_expand_images_remaps_user_anchor_span_before_inside_and_after(self):
++        with tempfile.TemporaryDirectory() as directory:
++            tok, svc = self.service(directory)
++            pad_id = tok.encode("<|image_pad|>", parse_special=True)[0]
++
++            # Case 1: image before user text + tool continuation
++            msgs1 = [
++                {"role": "user", "content": [
++                    {"type": "image", "source": "a.png"},
++                    {"type": "text", "text": "Inspect image A and fix bug ALPHA-42"},
++                ]},
++                {"role": "assistant", "content": "Reading file."},
++                {"role": "tool", "content": "tool output text"},
++            ]
++            ids1, _, _ = svc.prepare(msgs1, None, {}, max_new=8)
++            self.assertIsInstance(ids1, Prompt)
++            self.assertEqual(ids1.kvmem_query, (0, 0))
++            a1, b1 = ids1.kvmem_user_anchor_span
++            self.assertTrue(0 <= a1 < b1 <= len(ids1))
++            decoded1 = tok.decode(ids1[a1:b1])
++            self.assertIn("Inspect image A and fix bug ALPHA-42", decoded1)
++            self.assertNotIn("<|image_pad|>", decoded1)
++            self.assertEqual(ids1.count(pad_id), 5)
++
++            # Case 2: image between user text parts + another image in later tool output
++            msgs2 = [
++                {"role": "user", "content": [
++                    {"type": "text", "text": "Primary goal: "},
++                    {"type": "image", "source": "b.png"},
++                    {"type": "text", "text": " resolve BETA-99"},
++                ]},
++                {"role": "assistant", "content": "Inspecting screenshot."},
++                {"role": "tool", "content": [
++                    {"type": "image", "source": "c.png"},
++                    {"type": "text", "text": "captured screenshot"},
++                ]},
++            ]
++            ids2, _, _ = svc.prepare(msgs2, None, {}, max_new=8)
++            self.assertEqual(ids2.kvmem_query, (0, 0))
++            a2, b2 = ids2.kvmem_user_anchor_span
++            self.assertTrue(0 <= a2 < b2 <= len(ids2))
++            decoded2 = tok.decode(ids2[a2:b2])
++            self.assertIn("Primary goal:", decoded2)
++            self.assertIn("resolve BETA-99", decoded2)
++            self.assertNotIn("captured screenshot", decoded2)
++            self.assertEqual(ids2[a2:b2].count(pad_id), 5)
++            self.assertEqual(ids2.count(pad_id), 10)
++
++            # Case 3: substantial user summary + trailing short ViewImage multimodal user wrapper
++            # (image + ultra-short text). Must NOT treat the short media wrapper as the only anchor:
++            # kvmem_user_anchor_spans must backtrack to the prior summary and remap cleanly after expansion.
++            msgs3 = [
++                {"role": "user", "content": [
++                    {"type": "image", "source": "a.png"},
++                    {"type": "text", "text": "Compacted task summary: refactor rendering pipeline GAMMA-77"},
++                ]},
++                {"role": "assistant", "content": "Calling ViewImage."},
++                {"role": "user", "content": [
++                    {"type": "image", "source": "b.png"},
++                    {"type": "text", "text": "ViewImg"},
++                ]},
++            ]
++            ids3, _, _ = svc.prepare(msgs3, None, {}, max_new=8)
++            qb3, qe3 = ids3.kvmem_query
++            self.assertIn("ViewImg", tok.decode(ids3[qb3:qe3]))
++            self.assertEqual(len(ids3.kvmem_user_anchor_spans), 1)
++            a3, b3 = ids3.kvmem_user_anchor_spans[0]
++            self.assertTrue(0 <= a3 < b3 <= qb3)
++            decoded3 = tok.decode(ids3[a3:b3])
++            self.assertIn("refactor rendering pipeline GAMMA-77", decoded3)
++            self.assertNotIn("<|image_pad|>", decoded3)
++            self.assertEqual(ids3.count(pad_id), 10)
++
++            # Case 4: short ViewImage wrapper in the middle of history is skipped in favor of substantial text
++            # when building tool-turn anchor spans.
++            msgs4 = msgs3 + [
++                {"role": "assistant", "content": "Inspecting screenshot."},
++                {"role": "tool", "content": "layout metrics ok"},
++            ]
++            ids4, _, _ = svc.prepare(msgs4, None, {}, max_new=8)
++            self.assertEqual(ids4.kvmem_query, (0, 0))
++            self.assertEqual(len(ids4.kvmem_user_anchor_spans), 1)
++            a4, b4 = ids4.kvmem_user_anchor_spans[0]
++            self.assertIn("refactor rendering pipeline GAMMA-77", tok.decode(ids4[a4:b4]))
++            self.assertNotIn("ViewImg", tok.decode(ids4[a4:b4]))
++            svc.drop_embeddings()
+ 
+ 
+ class KvmemThinkingHoldGeneratedHistory(unittest.TestCase):
