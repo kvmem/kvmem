@@ -577,6 +577,20 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     assert.equal(await value('PreserveThinking'),'关闭');
     assert.equal(await value('VramReserveMiB'),'256 MiB');
 
+    fixtureScenario={backend:'polystrata',props:{kvmem:{budget_tokens:32768,reserve_tokens:4096,kv_type:'q8_0',block_tokens:32,
+      host_mib:12288,disk_mib:0,ssd:false,retained_sessions:2,mtp:true,mtp_drafts:7,vram_reserve_mib:256},
+      effective_settings:{effective:{max_tokens:0,reasoning_effort:'medium',reasoning_budget_tokens:0,preserve_thinking:true}},total_slots:1}};
+    await runtime({state:'ready',instance:'config-poly-dmtp',active_config:{parameters:{Backend:'polystrata',Budget:32768,Reserve:4096,
+      KvType:'q8_0',RetainedSessions:2,SpeculativeMode:'dmtp',DraftTokens:7,DraftPolicy:'adaptive',DmtpDir:'auto',DmtpWeights:'q8',
+      DraftScreen:true,Leviathan:true}}});
+    await page.waitForFunction(()=>document.querySelector('[data-runtime-key="SpeculativeMode"] .s-runtime-value')?.textContent==='DMTP');
+    assert.equal(await setting('SpeculativeMode').getAttribute('data-differs'),null);
+    assert.equal(await value('DraftTokens'),'7 tokens');
+    assert.equal(await value('DmtpDir'),'auto');
+    assert.equal(await value('DmtpWeights'),'q8');
+    assert.equal(await value('DraftScreen'),'开启');
+    assert.equal(await value('Leviathan'),'开启');
+
     fixtureScenario={backend:'ninfer',props:{kvmem:{selected_tokens:16384,reserve_tokens:1024,sink_tokens:64,recent_tokens:128,
       host_payload_budget_bytes:4*1024**3,capabilities:{disk_budget_bytes:8*1024**3,ssd_enabled:true,max_active_requests:2,ngram_min_match:12}},
       speculative:{algorithm:'dflash2',draft_tokens:5,adaptive:false,ngram_draft_tokens:16},

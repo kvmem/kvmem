@@ -800,7 +800,7 @@
     const memory = value => value === 0 ? tr('关闭','Off') : `${fmt(value / MiB)} MiB`;
     const outputLimit = value => value <= 0 ? tr('随剩余上下文','Remaining context') : tokens(value);
     const outputValue = value => number(value) && value <= 0 ? -1 : value;
-    const algorithm = value => ({mtp:'MTP',dflash:'DFlash',dflash2:'DFlash2',none:tr('关闭','Off')})[value] || String(value);
+    const algorithm = value => ({mtp:'MTP',dmtp:'DMTP',dflash:'DFlash',dflash2:'DFlash2',guess:'Guess',none:tr('关闭','Off')})[value] || String(value);
     const policy = value => ({adaptive:tr('自适应','Adaptive'),fixed:tr('固定长度','Fixed length')})[value] || String(value);
     const canonicalKv = value => typeof value === 'string' ? value.toLowerCase().replace(/^fp16$/,'f16') : undefined;
     const kvPair = (a,b) => present(a) || present(b) ? [canonicalKv(a),canonicalKv(b)] : undefined;
@@ -834,8 +834,9 @@
       kvPair(first(config.KvTypeK,config.KvType),first(config.KvTypeV,config.KvType)),{format:kvFormat});
     token('primary','Prefill',['预填充块大小','Prefill chunk'],k.prefill_tokens);
     row('primary','StateCacheType',['递归状态格式','Recurrent state format'],k.state_cache_type,config.StateCacheType,{optional:true});
-    const reportedAlgorithm = first(spec.algorithm,typeof k.mtp === 'boolean' ? k.mtp ? 'mtp' : 'none' : undefined);
-    const requestedAlgorithm = first(config.SpeculativeMode,typeof config.MtpEnabled === 'boolean' ? config.MtpEnabled ? 'mtp' : 'none' : undefined);
+    const requestedAlgorithm = first(config.SpeculativeMode,config.DmtpDir?'dmtp':typeof config.MtpEnabled === 'boolean' ? config.MtpEnabled ? 'mtp' : 'none' : undefined);
+    const polyDmtpActive = backend === 'polystrata' && (k.dmtp === true || (k.mtp === true && requestedAlgorithm === 'dmtp' && (!number(k.mtp_drafts) || k.mtp_drafts > 3 || (config.DmtpDir && config.DmtpDir !== 'auto'))));
+    const reportedAlgorithm = first(spec.algorithm,polyDmtpActive ? 'dmtp' : typeof k.mtp === 'boolean' ? k.mtp ? 'mtp' : 'none' : undefined);
     row('primary','SpeculativeMode',['推测解码','Speculative decoding'],reportedAlgorithm,requestedAlgorithm,{format:algorithm});
     row('primary','Concurrency',['并发请求数','Concurrent requests'],first(service.total_slots,k.parallel,k.max_active_requests,caps.max_active_requests),config.Concurrency);
     row('primary','MaxTokens',['默认输出上限','Default output limit'],outputValue(first(defaults.max_tokens,generation.params?.n_predict,k.generation_limit)),outputValue(config.MaxTokens),{format:outputLimit});
@@ -923,7 +924,15 @@
       row('engine','DraftTokens',['草稿长度上限','Draft token limit'],first(spec.draft_tokens,k.mtp_drafts),first(config.DraftTokens,config.MtpDrafts),{format:tokens});
       row('engine','DraftPolicy',['草稿长度策略','Draft length policy'],typeof spec.adaptive==='boolean'?spec.adaptive?'adaptive':'fixed':undefined,
         first(config.DraftPolicy,typeof config.AdaptiveMtp==='boolean'?config.AdaptiveMtp?'adaptive':'fixed':undefined),{format:policy});
-      if (mode.startsWith('dflash')) row('engine','DraftModel',['草稿模型','Draft model'],undefined,config.DraftModel,{optional:true});
+      if (mode.startsWith('dflash') || (backend === 'polystrata' && config.DraftModel)) row('engine','DraftModel',['草稿模型','Draft model'],undefined,config.DraftModel,{optional:true});
+      if (mode === 'dmtp') {
+        row('engine','DmtpDir',['DMTP 权重目录','DMTP directory'],k.dmtp_dir,config.DmtpDir,{optional:true});
+        row('engine','DmtpWeights',['DMTP 权重精度','DMTP weights'],k.dmtp_weights,config.DmtpWeights,{optional:true});
+      }
+      if (backend === 'polystrata') {
+        if (config.DraftScreen) row('engine','DraftScreen',['草稿词表预筛','Draft screen'],undefined,true,{optional:true});
+        if (config.Leviathan) row('engine','Leviathan',['精确拒绝采样','Leviathan sampling'],undefined,true,{optional:true});
+      }
     }
     if (backend === 'ninfer') {
       row('engine','NgramDrafts',['N-gram 草稿上限','N-gram draft limit'],first(spec.ngram_draft_tokens,caps.ngram_drafts),config.NgramDrafts,
