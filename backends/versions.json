@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "9ca9389d349da83c44b05192a13cbc6166f897a6",
+    "patched_tree": "9e08e6f643d16ccbf9c159fa95c6e09a71231b1b",
     "patches": [
       {
         "id": "kvmem-core",
@@ -333,6 +333,16 @@
         ],
         "after_tree": "9ca9389d349da83c44b05192a13cbc6166f897a6",
         "source": "KVMem Terminal frontend, monitor, live prefill progress, unified auto keep /props, multimodal GeneratedHistory, HIP-only vision elastic guard, and serve Python test suites."
+      },
+      {
+        "id": "kvmem-generic-user-anchor",
+        "path": "backends/patches/polystrata-poly13-kvmem-generic-user-anchor.patch",
+        "sha256": "50bbd92e20907d0dd8cb948f2e759cb348b7fae5a0c7af189d178abd55981ae6",
+        "requires": [
+          "kvmem-frontend"
+        ],
+        "after_tree": "9e08e6f643d16ccbf9c159fa95c6e09a71231b1b",
+        "source": "Client-agnostic multi-candidate user anchor fallback, unified cold-rebuild capture across tool/resident/pressure paths, ultra-short/multimodal anchor protection, and prompt/image anchor span remapping."
       }
     ]
   }
