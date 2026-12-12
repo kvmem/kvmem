@@ -1193,9 +1193,23 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         }), encoding='utf-8')
         (dmtp_dir / 'model.safetensors').write_bytes(b'{}')
 
-        # Embedded MTP + valid DMTP directory passes
+        # request_parameters accepts DraftScreen/Leviathan booleans and rejects non-bool values
+        poly = health.request_parameters({
+            'schema_version': 1,
+            'parameters': {
+                'Backend': 'polystrata', 'SpeculativeMode': 'dmtp', 'DraftTokens': 7,
+                'DmtpDir': 'auto', 'DmtpWeights': 'auto', 'DraftScreen': False, 'Leviathan': True,
+            },
+        })
+        self.assertIs(poly['DraftScreen'], False)
+        self.assertIs(poly['Leviathan'], True)
+        for bad in ({'DraftScreen': 'false'}, {'DraftScreen': 1}, {'Leviathan': 'true'}, {'Leviathan': 0}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                health.request_parameters({'schema_version': 1, 'parameters': {'Backend': 'polystrata', **bad}})
+
+        # Embedded MTP + valid DMTP directory + UI checkbox booleans passes
         ok = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
-                          DmtpDir=str(dmtp_dir))
+                          DmtpDir=str(dmtp_dir), DmtpWeights='auto', DraftScreen=False, Leviathan=True)
         self.assertTrue(ok['can_start'], ok)
         self.assertEqual(ok['features'].get('dmtp'), 'present')
         self.assertIn('poly_dmtp', {c['code'] for c in ok['checks'] if c['status'] == 'pass'})
