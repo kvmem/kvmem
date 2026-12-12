@@ -1258,6 +1258,70 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertTrue(auto_fallback['can_start'], auto_fallback)
         self.assertIn('poly_dmtp_auto_fallback', {c['code'] for c in auto_fallback['checks'] if c['status'] == 'warning'})
 
+    def test_polystrata_passive_vision_auto_detection(self):
+        model_dir = self.root / 'qwen4_vis'
+        model_dir.mkdir()
+        model = model_dir / 'qwen4.gguf'
+        gguf(model, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048})
+        proj = model_dir / 'mmproj-F16.gguf'
+        gguf(proj, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                         'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 2048})
+        cuda_dir = self.root / 'cuda_bin'
+        cuda_dir.mkdir()
+        cuda_worker = cuda_dir / 'strata-poly.exe'
+        cuda_worker.write_bytes(b'worker')
+        # Missing strata-vision.exe -> passive probe stays external, never errors
+        no_vworker = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                                  Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(no_vworker['can_start'], no_vworker)
+        self.assertEqual(no_vworker['features']['vision'], 'external')
+        self.assertFalse(no_vworker['model'].get('vision_auto_ready'))
+
+        # Present strata-vision.exe + matching mmproj -> vision_auto_ready + overlay supported on single NVIDIA GPU
+        (cuda_dir / 'strata-vision.exe').write_bytes(b'vision')
+        ready = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                             Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(ready['can_start'], ready)
+        self.assertEqual(ready['features']['vision'], 'present')
+        self.assertTrue(ready['model'].get('vision_auto_ready'))
+        self.assertTrue(ready['model'].get('vision_overlay_supported'))
+        self.assertEqual(ready['model'].get('mmproj'), str(proj))
+
+        # AMD HIP worker -> vision_auto_ready=True but vision_overlay_supported=False
+        hip_dir = self.root / 'hip_bin'
+        hip_dir.mkdir()
+        hip_worker = hip_dir / 'strata-poly.exe'
+        hip_worker.write_bytes(b'worker')
+        (hip_dir / 'amdhip64_7.dll').write_bytes(b'hip')
+        (hip_dir / 'strata-vision.exe').write_bytes(b'vision')
+        hip_ready = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                                 Worker=str(hip_worker), Gpu='GPU-00000000000000000000000000000001')
+        self.assertTrue(hip_ready['can_start'], hip_ready)
+        self.assertTrue(hip_ready['model'].get('vision_auto_ready'))
+        self.assertFalse(hip_ready['model'].get('vision_overlay_supported'))
+
+        # Incompatible mmproj (wrong projection_dim) -> passive probe stays external and never blocks text launch
+        bad_dir = self.root / 'qwen4_bad_vis'
+        bad_dir.mkdir()
+        bad_model = bad_dir / 'qwen4.gguf'
+        gguf(bad_model, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048})
+        gguf(bad_dir / 'mmproj-wrong.gguf', meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                                                  'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 4096})
+        bad_probe = self.inspect(bad_model, 'polystrata', KvType='q8_0', Vision=False,
+                                 Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(bad_probe['can_start'], bad_probe)
+        self.assertEqual(bad_probe['features']['vision'], 'external')
+        self.assertFalse(bad_probe['model'].get('vision_auto_ready'))
+
+        # Ambiguous multiple mmproj files -> passive probe stays external
+        gguf(model_dir / 'mmproj-BF16.gguf', meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                                                   'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 2048})
+        ambig = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                             Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(ambig['can_start'], ambig)
+        self.assertEqual(ambig['features']['vision'], 'external')
+        self.assertFalse(ambig['model'].get('vision_auto_ready'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -879,15 +879,16 @@ class Inspection:
                         asset = self.gguf(self.path(draft))
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
-        if self.p.get('Vision'):
-            if self.p['Backend'] == 'polystrata':
-                explicit = self.p.get('Mmproj')
-                if explicit:
-                    projector = self.path(explicit)
-                else:
-                    exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-                    candidates = exact or sorted(p for p in path.parent.iterdir() if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
-                    projector = candidates[0] if len(candidates) == 1 else None
+        if self.p['Backend'] == 'polystrata':
+            projector = self._resolve_polystrata_projector(path)
+            vision_worker, worker_is_hip = self._resolve_polystrata_vision_worker()
+            gpu = self.p.get('Gpu', '')
+            overlay_supported = (
+                not worker_is_hip
+                and ',' not in gpu
+                and self.p.get('RecallStrategy', 'legacy') != 'layerwise'
+            )
+            if self.p.get('Vision'):
                 proj_info = None
                 if projector is None:
                     self.check('projector_missing', 'error', '请在“模板与图像 → 图像配套文件”选择匹配的视觉投影文件', 'Select the matching projector in Templates & vision > Vision assets', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
@@ -899,31 +900,7 @@ class Inspection:
                         self.report['features']['vision'] = 'present'
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
-                worker = self.path(self.p.get('Worker', ''))
-                gpu = self.p.get('Gpu', '')
-                worker_dir = worker.parent if self.p.get('Worker') else None
-                worker_is_hip = (
-                    (worker_dir is not None and (
-                        (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
-                        or (worker_dir / 'amdhip64_7.dll').is_file()))
-                    or bool(self.p.get('RocmPath'))
-                    or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
-                )
-                if self.p.get('VisionWorker'):
-                    vision_worker = self.path(self.p['VisionWorker'])
-                    if vision_worker.stem.lower() == 'strata-vision-hip':
-                        worker_is_hip = True
-                else:
-                    cpu_vision = worker.parent / 'strata-vision.exe'
-                    hip_vision = worker.parent / 'strata-vision-hip.exe'
-                    if worker_is_hip:
-                        if self.p.get('VisionResidency') == 'cpu':
-                            vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
-                        else:
-                            vision_worker = hip_vision if hip_vision.is_file() else cpu_vision
-                    else:
-                        vision_worker = cpu_vision
-                self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
+                worker_ok = vision_worker is not None and self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
                 if self.p.get('VisionResidency') == 'overlay':
                     if worker_is_hip:
                         self.check('poly_vision_overlay_hip', 'error',
@@ -947,21 +924,99 @@ class Inspection:
                                    'VisionResidency=overlay', 'config')
                 if proj_info is not None:
                     self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
+                    if worker_ok and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                        self.report['model']['vision_auto_ready'] = True
+                        self.report['model']['mmproj'] = str(projector)
+                        self.report['model']['vision_overlay_supported'] = overlay_supported
+            elif (projector is not None and projector.is_file() and projector.suffix.lower() == '.gguf'
+                  and vision_worker is not None and vision_worker.is_file()):
+                try:
+                    proj_info = self.gguf(projector)
+                except (Invalid, UnicodeError, OSError):
+                    proj_info = None
+                if proj_info is not None and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                    self.report['features']['vision'] = 'present'
+                    self.report['model']['vision_auto_ready'] = True
+                    self.report['model']['mmproj'] = str(projector)
+                    self.report['model']['vision_overlay_supported'] = overlay_supported
+        elif self.p.get('Vision'):
+            explicit = self.p.get('Mmproj')
+            exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
+            candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+            if not explicit and len(candidates) != 1:
+                self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
             else:
-                explicit = self.p.get('Mmproj')
-                exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-                candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
-                if not explicit and len(candidates) != 1:
-                    self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
-                else:
-                    projector = self.path(explicit) if explicit else candidates[0]
-                    if self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
-                        try:
-                            proj_info = self.gguf(projector)
-                            self.report['features']['vision'] = 'present'
-                            self.check_projector_pair(meta, arch, proj_info['metadata'], self.p['Backend'], str(projector))
-                        except (Invalid, UnicodeError) as e:
-                            self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+                projector = self.path(explicit) if explicit else candidates[0]
+                if self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
+                    try:
+                        proj_info = self.gguf(projector)
+                        self.report['features']['vision'] = 'present'
+                        self.check_projector_pair(meta, arch, proj_info['metadata'], self.p['Backend'], str(projector))
+                    except (Invalid, UnicodeError) as e:
+                        self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+
+    def _resolve_polystrata_projector(self, path):
+        explicit = self.p.get('Mmproj')
+        if explicit:
+            return self.path(explicit)
+        exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
+        candidates = exact or sorted(p for p in path.parent.iterdir() if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _resolve_polystrata_vision_worker(self):
+        worker_raw = self.p.get('Worker', '')
+        worker = self.path(worker_raw)
+        gpu = self.p.get('Gpu', '')
+        worker_dir = worker.parent if worker_raw else None
+        worker_is_hip = (
+            (worker_dir is not None and (
+                (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                or (worker_dir / 'amdhip64_7.dll').is_file()
+                or (worker_dir / 'rocm' / 'lib' / 'libamdhip64.so').is_file()))
+            or bool(self.p.get('RocmPath'))
+            or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
+        )
+        if self.p.get('VisionWorker'):
+            vision_worker = self.path(self.p['VisionWorker'])
+            if vision_worker.stem.lower() == 'strata-vision-hip':
+                worker_is_hip = True
+            return vision_worker, worker_is_hip
+        if worker_dir is None and not self.p.get('Vision'):
+            return None, worker_is_hip
+        search_dir = worker.parent
+        def pick_bin(stem):
+            exe = search_dir / (stem + '.exe')
+            plain = search_dir / stem
+            if os.name != 'nt' and plain.is_file():
+                return plain
+            if exe.is_file():
+                return exe
+            return exe if (os.name == 'nt' or worker.suffix.lower() == '.exe' or not worker_raw) else plain
+        cpu_vision = pick_bin('strata-vision')
+        hip_vision = pick_bin('strata-vision-hip')
+        if worker_is_hip:
+            if self.p.get('VisionResidency') == 'cpu':
+                vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
+            else:
+                vision_worker = hip_vision if hip_vision.is_file() else cpu_vision
+        else:
+            vision_worker = cpu_vision
+        return vision_worker, worker_is_hip
+
+    def _projector_is_compatible(self, text_meta, arch, proj_meta, backend):
+        if proj_meta.get('general.architecture') != 'clip':
+            return False
+        if 'clip.has_vision_encoder' in proj_meta and not proj_meta['clip.has_vision_encoder']:
+            return False
+        proj_type = proj_meta.get('clip.projector_type') or proj_meta.get('clip.vision.projector_type') or ''
+        proj_dim = proj_meta.get('clip.vision.projection_dim')
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        if type(proj_dim) is int and type(text_embd) is int and proj_dim != text_embd:
+            return False
+        expected_types = self.POLY_PROJECTORS.get(arch) if backend == 'polystrata' else None
+        if expected_types and isinstance(proj_type, str) and proj_type and proj_type not in expected_types:
+            return False
+        return True
 
     def check_projector_pair(self, text_meta, arch, proj_meta, backend, label=''):
         proj_arch = proj_meta.get('general.architecture')

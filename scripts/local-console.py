@@ -1305,6 +1305,8 @@ class Controller:
                                     parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
                     if worker.get('inkling2_vision') is not True:
                         report['features']['vision'] = 'unsupported'
+                        if isinstance(model, dict):
+                            model['vision_auto_ready'] = False
                         if parameters.get('Vision'):
                             report.update(status='blocked', can_start=False)
                             report['checks'].append({
