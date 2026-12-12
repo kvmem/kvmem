@@ -471,7 +471,7 @@ def request_parameters(data):
     if p.get('Backend') not in {'llamacpp', 'ninfer', 'polystrata', 'radiance'}:
         raise ValueError('Unsupported inspection backend')
     for k, v in p.items():
-        if k in ('Vision', 'DiskEnabled'):
+        if k in ('Vision', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
             valid = type(v) is bool
         elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions',
                    'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
