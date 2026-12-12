@@ -6,8 +6,9 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthRetryTimer=null, healthRetries=0, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', healthModelKey='';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoVision=false, polyVisionManuallySet=false, healthModelKey='';
   const POLY_DMTP_MIN_VRAM_MIB=10240;
+  const POLY_VISION_OVERLAY_MIN_VRAM_MIB=7168;
   let workerContract=null, workerKey='', workerTimer=null, workerAbort=null, workerSequence=0, workerError='';
   // A running process owns the displayed configuration; browser drafts cannot replace it.
   let configLocked=false, configUncertain=false, runningParameters=null, pendingParameters=null, runningView='';
@@ -191,8 +192,27 @@
     const vramMiB=selectedGpuMemoryMiB(gpuSpec);
     return vramMiB===null||vramMiB>=POLY_DMTP_MIN_VRAM_MIB;
   }
+  function polyGpuIsHip(gpuSpec){
+    const ids=String(gpuSpec||'').split(',').map(s=>s.trim()).filter(Boolean);
+    return ids.some(id=>{
+      const vendor=info?.gpus?.find(g=>g.uuid===id)?.vendor;
+      return (vendor&&vendor.toLowerCase()==='amd')||/^GPU-[0-9a-fA-F]{32}$|^[0-9]{1,10}$/.test(id);
+    });
+  }
+  function polyVisionOverlayAllowed(gpuSpec,result){
+    const ids=String(gpuSpec||'').split(',').map(s=>s.trim()).filter(Boolean);
+    if(ids.length>1||polyGpuIsHip(gpuSpec))return false;
+    if(root.querySelector('[data-param=RocmPath]')?.value?.trim())return false;
+    if(result?.model?.vision_overlay_supported===false||workerContract?.worker?.vision_overlay===false)return false;
+    const vramMiB=selectedGpuMemoryMiB(gpuSpec);
+    return vramMiB===null||vramMiB>=POLY_VISION_OVERLAY_MIN_VRAM_MIB;
+  }
   function polyAdaptationKey(parameters){
-    return JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'',polyVramDmtpAllowed(parameters.Gpu)?'dmtp-ok':'low-vram']);
+    const ids=String(parameters.Gpu||'').split(',').map(s=>s.trim()).filter(Boolean);
+    const vramMiB=selectedGpuMemoryMiB(parameters.Gpu);
+    const vramTier=vramMiB===null?'unknown':vramMiB>=POLY_DMTP_MIN_VRAM_MIB?'ge10g':vramMiB>=POLY_VISION_OVERLAY_MIN_VRAM_MIB?'ge7g':'lt7g';
+    const gpuTier=`${vramTier}:${polyGpuIsHip(parameters.Gpu)?'hip':'cuda'}:${ids.length>1?'multi':'single'}`;
+    return JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'',gpuTier]);
   }
   function healthBlocks(){
     if(health?.can_start===false)return true;
@@ -443,16 +463,34 @@
         if(ret&&ret.value!=='0'){ret.value='0';changed=true;}
       }
     }
+    const visionInput=root.querySelector('[data-param=Vision]');
+    const visionRes=root.querySelector('[data-param=VisionResidency]');
+    const visionReady=result.model?.vision_auto_ready===true&&result.features?.vision!=='unsupported';
+    if(visionInput&&!polyVisionManuallySet){
+      const targetRes=polyVisionOverlayAllowed(parameters.Gpu,result)?'overlay':'cpu';
+      if(visionReady&&(!visionInput.checked||polyAutoVision)){
+        if(!visionInput.checked){visionInput.checked=true;changed=true;}
+        if(visionRes&&visionRes.value!==targetRes){visionRes.value=targetRes;changed=true;}
+        polyAutoVision=true;
+      }else if(!visionReady&&polyAutoVision&&visionInput.checked){
+        visionInput.checked=false;
+        polyAutoVision=false;
+        changed=true;
+      }
+    }
     if(changed)syncDependencies();
     return changed;
   }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
     const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']),adaptKey=polyAdaptationKey(parameters);
-    if(healthModelKey!==modelKey){healthModelKey=modelKey;healthRetries=0;}
+    if(healthModelKey!==modelKey){
+      if(healthModelKey)polyVisionManuallySet=false;
+      healthModelKey=modelKey;healthRetries=0;
+    }
     if(modelKv?.key!==modelKey)modelKv=null;
     if(modelEffort?.key!==modelKey)modelEffort=null;
-    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';}
+    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;}
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
@@ -709,7 +747,7 @@
   }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
-    polyAutoSpecMode='';
+    polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
     let parameters=draft.parameters;
     let nativeArgs=draft.raw?.WorkerArgs;
@@ -1691,6 +1729,8 @@
       selectedPreset = preset.id;
       polyAdaptedModel = '';
       polyAutoSpecMode = '';
+      polyAutoVision = false;
+      polyVisionManuallySet = false;
       activeTab = 0;
       const normalized = preferBundledWorker({version: 2, parameters: next, raw: {}}).parameters;
       render(normalized);
@@ -2315,16 +2355,20 @@
     }else{
     field(panels[3],p,'PreserveThinking','保留历史思考','Preserve previous reasoning','checkbox',null,poly?['保留客户端回传的已结束轮次思考；内置聊天页自动回传。不会按回答文本猜测或补回缺失思考。','Retain reasoning supplied by the client. Built-in chat sends it automatically; missing reasoning is never guessed from answer text.']:['在后续提示中保留已结束轮次的 assistant 思考内容。','Retain closed-turn assistant reasoning in later prompts.']);
     }
-    field(panels[4],p,'Vision','启用图像输入','Enable vision','checkbox',null,['需要模型及配套资源支持','Requires compatible model and resources']);
+    const visionBox=field(panels[4],p,'Vision','启用图像输入','Enable vision','checkbox',null,poly?['需要模型及配套资源支持。PolyStrata 检测到匹配的视觉投影（mmproj）与视觉程序时会自动开启（8 GB+ NVIDIA 单卡优先 GPU Overlay，6 GB 或 AMD 优先 CPU）；手动取消勾选后保持关闭。','Requires compatible model and resources. PolyStrata auto-enables vision when a matching mmproj projector and vision worker are found (GPU Overlay on 8 GB+ single NVIDIA GPU, CPU on 6 GB or AMD HIP); manual changes are always respected.']:['需要模型及配套资源支持','Requires compatible model and resources']);
     field(panels[4],p,'VisionTokens','图像 token 上限（可选）','Image token limit (optional)','number',null,['开启图像输入时生效。','Applies when vision input is enabled.']);
     const placements=[['resident',(n||poly)?tr('GPU 常驻','GPU resident'):'GPU'],['cpu','CPU']];
     if(n)placements.splice(1,0,['overlay','GPU Overlay']);
     else if(poly)placements.splice(1,0,['overlay',tr('GPU Overlay · 按需加载与自动卸载','GPU Overlay · On-demand load & idle unload')]);
-    field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',placements,
+    const visionResField=field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',placements,
       n?['GPU Overlay 在处理图片时临时借用模型显存，需要支持该模式的 NInfer 和单张 GPU。','GPU Overlay temporarily borrows model VRAM for image encoding. Requires a compatible NInfer worker and one GPU.']:
       poly?['GPU 常驻：启动即占用显存；GPU Overlay：来图时收缩专家缓存按需加载视觉头，空闲自动卸载并归还显存（仅支持单张 NVIDIA 显卡，显存不足时自动回退 CPU）；CPU：纯 CPU 按需编码。',
             'GPU resident keeps the encoder in VRAM; GPU Overlay shrinks expert cache on image arrival, loads the GPU vision encoder on demand, and unloads it when idle to return expert VRAM (single NVIDIA GPU only, with automatic CPU fallback when VRAM is tight); CPU runs on-demand CPU encoding.']:
       ['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
+    if(poly){
+      visionBox.addEventListener('change',()=>{polyAutoVision=false;polyVisionManuallySet=true;});
+      visionResField.addEventListener('change',()=>{polyVisionManuallySet=true;});
+    }
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
     const concurrency=field(panels[5],p,'Concurrency','同时处理的请求数（可选）','Simultaneous requests (optional)','number',null,(n||rad)?['范围 1–8；留空为 1。并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. More concurrent requests require more KV and VRAM.']:['范围 1–8；留空为 1。当前控制台使用单卡；并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. This console uses one GPU; more concurrent requests require more KV and VRAM.']);concurrency.min='1';concurrency.max='8';
@@ -2465,7 +2509,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
-        polyAdaptedModel='';polyAutoSpecMode='';selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
+        polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}
     };

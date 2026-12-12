@@ -8,7 +8,8 @@ module.exports=async({browser,base,info})=>{
   const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'',Gpu:'GPU-gemma-fixture',SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',NgramDrafts:0,KvType:'f16'};
   const gpus=[
    {uuid:parameters.Gpu,name:'Fixture GPU 8GB',memory_mib:'8151',vendor:'nvidia'},
-   {uuid:'GPU-gemma-fixture-16gb',name:'Fixture GPU 16GB',memory_mib:'16384',vendor:'nvidia'}
+   {uuid:'GPU-gemma-fixture-16gb',name:'Fixture GPU 16GB',memory_mib:'16384',vendor:'nvidia'},
+   {uuid:'GPU-gemma-fixture-6gb',name:'Fixture GPU 6GB',memory_mib:'6144',vendor:'nvidia'}
   ];
   await page.route('**/api/launcher/info',r=>r.fulfill({json:{...info,model_inspection_version:1,gpus,status:{state:'stopped'},draft:{schema_version:1,parameters}}}));
   await page.route('**/api/launcher/status',r=>r.fulfill({json:{state:'stopped'}}));
@@ -24,6 +25,7 @@ module.exports=async({browser,base,info})=>{
     busyOnce=false;
     return r.fulfill({json:{schema_version:1,can_start:true,status:'unchecked',checks:[]}});
    }
+   if(m.includes('qwen4-vision'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0'],vision_auto_ready:true,vision_overlay_supported:true},features:{mtp:'present',dmtp:'present',vision:'present'}}});
    if(m.includes('qwen4-dmtp'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present',dmtp:'present'}}});
    if(m.includes('qwen4'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
    if(m.includes('qwen'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen35moe',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
@@ -121,7 +123,24 @@ module.exports=async({browser,base,info})=>{
   await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').check();
   await health('ready');
   assert.equal(await f('SpeculativeMode').inputValue(),'dmtp','manual DMTP override on 8 GB GPU is never reverted');
+  // Auto-vision: enables Vision + GPU Overlay on 8/16 GB NVIDIA, switches to CPU on 6 GB, disables on text-only, respects manual uncheck.
+  await page.locator('[data-preset=polystrata-quality]').click();
+  await f('Model').fill('C:/fixture/qwen4-vision.gguf');
+  await page.waitForFunction(()=>document.querySelector('[data-param=Vision]')?.checked===true&&document.querySelector('[data-param=VisionResidency]')?.value==='overlay'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-6gb"]').check();
+  await page.waitForFunction(()=>document.querySelector('[data-param=Vision]')?.checked===true&&document.querySelector('[data-param=VisionResidency]')?.value==='cpu'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  await f('Model').fill('C:/fixture/qwen4.gguf');
+  await page.waitForFunction(()=>document.querySelector('[data-param=Vision]')?.checked===false&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  await f('Model').fill('C:/fixture/qwen4-vision.gguf');
+  await page.waitForFunction(()=>document.querySelector('[data-param=Vision]')?.checked===true&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  await page.locator('#launch-tab-4').click();
+  await f('Vision').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-6gb"]').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').check();
+  await health('ready');
+  assert.equal(await f('Vision').isChecked(),false,'manual Vision uncheck is never overridden on GPU switch');
   assert.deepEqual(errors,[]);
-  console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP/DMTP across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
+  console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP/DMTP/Vision across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
  }finally{await context.close();}
 };
