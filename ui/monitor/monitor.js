@@ -248,6 +248,7 @@
     window.dispatchEvent(new Event("kvmem-language-change"));
   };
   function page(name) {
+    window.dispatchEvent(new CustomEvent("kvmem-before-page-change", {detail: name}));
     $$("[data-view]").forEach((el) => (el.hidden = el.dataset.view !== name));
     $$("[data-page]").forEach((el) =>
       el.setAttribute("aria-pressed", String(el.dataset.page === name)),
