@@ -2092,7 +2092,7 @@ def console_host(value):
 
 def console_url(host, port, language='zh-CN'):
     address = '127.0.0.1' if host == '0.0.0.0' else host
-    return f'http://{address}:{port}/monitor/' + ('?lang=en' if language == 'en' else '')
+    return f'http://{address}:{port}/monitor/?lang={language}'
 
 
 def choose_console_address(host, port, language='zh-CN'):
@@ -2196,7 +2196,7 @@ def main():
                         help='prefer a worker shipped inside this installation over saved external paths')
     parser.add_argument('--prompt-port', action='store_true', help='ask for another console port when unavailable')
     parser.add_argument('--language', choices=('zh-CN', 'en'), default='zh-CN',
-                        help='startup message language; en also opens the UI in English')
+                        help='startup message and browser UI language')
     args = parser.parse_args()
     if args.prompt_address:
         address = choose_console_address(args.host, args.port, args.language)
