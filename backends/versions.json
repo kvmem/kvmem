@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "9e08e6f643d16ccbf9c159fa95c6e09a71231b1b",
+    "patched_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
     "patches": [
       {
         "id": "kvmem-core",
@@ -343,6 +343,16 @@
         ],
         "after_tree": "9e08e6f643d16ccbf9c159fa95c6e09a71231b1b",
         "source": "Client-agnostic multi-candidate user anchor fallback, unified cold-rebuild capture across tool/resident/pressure paths, ultra-short/multimodal anchor protection, and prompt/image anchor span remapping."
+      },
+      {
+        "id": "pascal-gtx16-compat",
+        "path": "backends/patches/polystrata-poly13-pascal-gtx16-compat.patch",
+        "sha256": "e41bfc4c8b1177156a9a40802725c3f13c199ae6c302144b74fd90db7a66ed88",
+        "requires": [
+          "kvmem-generic-user-anchor"
+        ],
+        "after_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
+        "source": "Enable Pascal sm_60 (Tesla P100) and sm_61 (GTX 10-series / P40) CUDA 12 builds (guard __grid_constant__ and SM90 TMA under STRATA_EXPERIMENTAL_SM60; use STRATA_DP4A in inkling2.cu) and skip emulated sm_75 WMMA/MMA paths on Turing GPUs without physical Tensor Cores (GTX 16xx / MX450 / MX550) in strata-poly and strata-vision."
       }
     ]
   }
