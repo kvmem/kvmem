@@ -550,10 +550,14 @@ def main():
         "exe": str(args.worker), "args": worker_args, "cwd": str(args.source),
         "tokenizer": str(args.tokenizer), "model_name": model_alias,
         "backend": args.backend, "gpu": indices[0],
+        # Default STRATA_POLY_MIRROR=0 to prevent poly.13's full pinned cold-expert mirror
+        # from locking 10+ GiB of Windows WDDM Shared GPU Memory / non-pageable RAM on 32 GB
+        # hosts alongside KVMem's host cache; explicit STRATA_POLY_MIRROR=1 still opts in.
         "env": {"KVMEM_POLY_STORAGE_METRICS": "1",
                 "KVMEM_POLY_SESSION_METRICS": "1",
                 "STRATA_FATTN": os.environ.get("STRATA_FATTN", "1"),
-                "STRATA_FDEC": os.environ.get("STRATA_FDEC", "1")},
+                "STRATA_FDEC": os.environ.get("STRATA_FDEC", "1"),
+                "STRATA_POLY_MIRROR": os.environ.get("STRATA_POLY_MIRROR", "0")},
         "warm_start": False, "kvmem_default_max_tokens": args.max_tokens or None,
     }
     if args.backend == "cuda":
