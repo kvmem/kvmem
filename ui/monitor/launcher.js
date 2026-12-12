@@ -6,7 +6,8 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthRetryTimer=null, healthRetries=0, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, modelEffort=null, polyAdaptedModel='', healthModelKey='';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', healthModelKey='';
+  const POLY_DMTP_MIN_VRAM_MIB=10240;
   let workerContract=null, workerKey='', workerTimer=null, workerAbort=null, workerSequence=0, workerError='';
   // A running process owns the displayed configuration; browser drafts cannot replace it.
   let configLocked=false, configUncertain=false, runningParameters=null, pendingParameters=null, runningView='';
@@ -119,8 +120,8 @@
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
     {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用（Qwen4 等）· 16K 驻留 · 2K 预留，侧重速度','6 GB+ (Qwen4, etc.) · 16K budget · 2K reserve, prioritizes speed']},
-    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:10240,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
-      note:['6 GB+ 通用 · 32K 驻留 · 4K 预留 · 10K 前缀，侧重召回与 Agent 提示词','6 GB+ · 32K budget · 4K reserve · 10K sink, better recall & Agent prompts']},
+    {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:8192,RecentTokens:8192,CacheMinTokens:2048,ThinkingBudget:0,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:4,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
+      note:['6 GB+ 通用 · 32K 驻留 · 8K+8K 首尾保留 · 3 空闲会话，侧重长思考与 Agent 多轮','6 GB+ · 32K budget · 8K sink + 8K recent · 3 idle sessions, better for Agents & long thinking']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:16384,Reserve:2048,HostMiB:12288,
         KvType:'q8_0',Prefill:1024,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
@@ -167,7 +168,10 @@
       const el=root.querySelector(`[data-param=${key}]`);
       if(!el||el.disabled)continue;
       if(el.type==='checkbox')parameters[key]=el.checked;
-      else if(el.value!==''){
+      else if(el.multiple){
+        const val=Array.from(el.selectedOptions,x=>x.value).filter(Boolean).join(',');
+        if(val)parameters[key]=val;
+      }else if(el.value!==''){
         const val=el.dataset.booleanSelect==='true'?el.value==='true':(el.type==='number'||el.dataset.valueType==='number')?Number(el.value):el.value;
         if(typeof val==='number'&&(!Number.isInteger(val)||val<0||val>2147483647))continue;
         parameters[key]=val;
@@ -176,12 +180,26 @@
     if(parameters.RetainedSessions!==undefined)parameters.RetainedSessions+=1;
     return parameters;
   }
+  function selectedGpuMemoryMiB(gpuSpec){
+    const ids=String(gpuSpec||'').split(',').map(s=>s.trim()).filter(Boolean);
+    const devices=Array.isArray(info?.gpus)?info.gpus:[];
+    if(!ids.length||!devices.length)return null;
+    const values=ids.map(id=>Number(devices.find(g=>g.uuid===id)?.memory_mib)).filter(v=>Number.isFinite(v)&&v>0);
+    return values.length?Math.min(...values):null;
+  }
+  function polyVramDmtpAllowed(gpuSpec){
+    const vramMiB=selectedGpuMemoryMiB(gpuSpec);
+    return vramMiB===null||vramMiB>=POLY_DMTP_MIN_VRAM_MIB;
+  }
+  function polyAdaptationKey(parameters){
+    return JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'',polyVramDmtpAllowed(parameters.Gpu)?'dmtp-ok':'low-vram']);
+  }
   function healthBlocks(){
     if(health?.can_start===false)return true;
     if(healthState==='checking'&&info?.model_inspection_version===1){
       const p=healthParameters();
       if(p.Backend==='polystrata'&&p.Model?.trim()&&p.RecallStrategy!=='layerwise'){
-        const key=JSON.stringify([p.Backend,p.Model,p.Worker,p.RocmPath||'',p.ChatTemplateFile||'']);
+        const key=polyAdaptationKey(p);
         if(polyAdaptedModel!==key)return true;
       }
     }
@@ -357,47 +375,58 @@
     }
     return select.value!==previous?select.value:null;
   }
-  function adaptPolyModelDefaults(parameters,modelKey,result){
-    if(parameters.Backend!=='polystrata'||parameters.RecallStrategy==='layerwise'||!result.model?.architecture||polyAdaptedModel===modelKey)return false;
-    polyAdaptedModel=modelKey;
+  function adaptPolyModelDefaults(parameters,adaptKey,result){
+    if(parameters.Backend!=='polystrata'||parameters.RecallStrategy==='layerwise'||!result.model?.architecture||polyAdaptedModel===adaptKey)return false;
+    polyAdaptedModel=adaptKey;
     const spec=root.querySelector('[data-param=SpeculativeMode]');
     if(!spec)return false;
     const draftTokens=root.querySelector('[data-param=DraftTokens]');
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
+    const dmtpDir=root.querySelector('[data-param=DmtpDir]');
     const arch=result.model.architecture,hasDraftModel=Boolean(draftModel?.value?.trim());
     const concurrency=Number(root.querySelector('[data-param=Concurrency]')?.value||1);
+    const canAutoSpec=spec.value==='none'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode);
     let changed=false;
     if(arch==='qwen35moe'||arch==='qwen4exp'){
-      if(arch==='qwen4exp'&&result.features?.dmtp==='present'&&result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel&&concurrency===1){
-        spec.value='dmtp';
-        if(draftTokens)draftTokens.value='7';
-        if(draftPolicy)draftPolicy.value='adaptive';
-        const dmtpDir=root.querySelector('[data-param=DmtpDir]');
-        if(dmtpDir&&!dmtpDir.value.trim())dmtpDir.value='auto';
-        changed=true;
+      const dmtpReady=arch==='qwen4exp'&&result.features?.dmtp==='present'&&result.features?.mtp==='present'&&!hasDraftModel&&concurrency===1;
+      if(dmtpReady&&canAutoSpec&&polyVramDmtpAllowed(parameters.Gpu)){
+        if(spec.value!=='dmtp'||draftTokens?.value!=='7'||draftPolicy?.value!=='adaptive'||(dmtpDir&&!dmtpDir.value.trim())){
+          spec.value='dmtp';
+          if(draftTokens)draftTokens.value='7';
+          if(draftPolicy)draftPolicy.value='adaptive';
+          if(dmtpDir&&!dmtpDir.value.trim())dmtpDir.value='auto';
+          changed=true;
+        }
+        polyAutoSpecMode='dmtp';
       }else if(arch==='qwen35moe'&&spec.value==='dmtp'){
         if(result.features?.mtp==='present'||hasDraftModel){
           spec.value='mtp';
           if(draftTokens)draftTokens.value='3';
           if(draftPolicy)draftPolicy.value='adaptive';
+          polyAutoSpecMode=hasDraftModel?'':'mtp';
         }else{
           spec.value='none';
           if(draftTokens)draftTokens.value='0';
           if(draftPolicy)draftPolicy.value='fixed';
+          polyAutoSpecMode='';
         }
         changed=true;
-      }else if(result.features?.mtp==='present'&&spec.value==='none'&&!hasDraftModel){
-        spec.value='mtp';
-        if(draftTokens)draftTokens.value='3';
-        if(draftPolicy)draftPolicy.value='adaptive';
-        changed=true;
+      }else if(result.features?.mtp==='present'&&canAutoSpec&&!hasDraftModel){
+        if(spec.value!=='mtp'||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'){
+          spec.value='mtp';
+          if(draftTokens)draftTokens.value='3';
+          if(draftPolicy)draftPolicy.value='adaptive';
+          changed=true;
+        }
+        polyAutoSpecMode='mtp';
       }
     }else if(arch==='gemma4'){
       if((result.features?.mtp==='unsupported'||spec.value==='dmtp')&&spec.value!=='none'){
         spec.value='none';
         if(draftTokens)draftTokens.value='0';
         if(draftPolicy)draftPolicy.value='fixed';
+        polyAutoSpecMode='';
         changed=true;
       }
     }else if(arch==='inkling2_loop'||arch==='inkling2'){
@@ -405,6 +434,7 @@
         spec.value='none';
         if(draftTokens)draftTokens.value='0';
         if(draftPolicy)draftPolicy.value='fixed';
+        polyAutoSpecMode='';
         changed=true;
       }
       if(result.checks?.some(c=>c.code==='inkling_multi_session_worker')){
@@ -418,11 +448,11 @@
   }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
-    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']);
+    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']),adaptKey=polyAdaptationKey(parameters);
     if(healthModelKey!==modelKey){healthModelKey=modelKey;healthRetries=0;}
     if(modelKv?.key!==modelKey)modelKv=null;
     if(modelEffort?.key!==modelKey)modelEffort=null;
-    if(!parameters.Model?.trim())polyAdaptedModel='';
+    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';}
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
@@ -470,7 +500,7 @@
           healthRetries=0;
           modelKv={key:modelKey,arch:result.model.architecture,types:result.model.kv_types};
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
-          const specChanged=adaptPolyModelDefaults(parameters,modelKey,result);
+          const specChanged=adaptPolyModelDefaults(parameters,adaptKey,result);
           if(kvChanged||specChanged||effortChanged){
             scheduleSave();
             scheduleHealth(true);
@@ -679,6 +709,7 @@
   }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
+    polyAutoSpecMode='';
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
     let parameters=draft.parameters;
     let nativeArgs=draft.raw?.WorkerArgs;
@@ -1659,6 +1690,7 @@
       next.StageLayers=before.Backend===next.Backend?before.StageLayers||[]:[];next.TensorParallel=before.Backend===next.Backend?!!before.TensorParallel:false;next.TensorSplit=before.Backend===next.Backend?before.TensorSplit||[]:[];
       selectedPreset = preset.id;
       polyAdaptedModel = '';
+      polyAutoSpecMode = '';
       activeTab = 0;
       const normalized = preferBundledWorker({version: 2, parameters: next, raw: {}}).parameters;
       render(normalized);
@@ -2183,6 +2215,7 @@
       ['fixed',tr('固定','Fixed')],['adaptive',tr('自动调整','Adaptive')]
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
     specMode.addEventListener('change',()=>{
+      polyAutoSpecMode='';
       if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise')return;
       if(specMode.value==='dmtp'){
         draftTokens.value='7';
@@ -2223,7 +2256,7 @@
     }
     if(poly){
       const dmtpDir=field(panels[1],{DmtpDir:p.DmtpDir??(p.SpeculativeMode==='dmtp'?'auto':'')},'DmtpDir','DMTP 权重目录','DMTP weights directory','text',null,
-        ['指向包含 config.json 和 model.safetensors 的本地目录（如 Piggy12/Qwen4-35B-A3B-dmtp）；填 auto 自动查找模型同级目录，未找到时自动回退到 MTP-3。','Local folder containing config.json and model.safetensors (e.g. Piggy12/Qwen4-35B-A3B-dmtp). Enter "auto" to detect an adjacent folder with automatic fallback to MTP-3.']);
+        ['指向包含 config.json 和 model.safetensors 的本地目录（如 Piggy12/Qwen4-35B-A3B-dmtp）；填 auto 自动查找模型同级目录，未找到时自动回退到 MTP-3。自动适配在显存 >= 10 GB 时优先启用 DMTP，<= 8 GB 优先内置 MTP-3 以留足专家缓存，仍可手动切换。','Local folder containing config.json and model.safetensors (e.g. Piggy12/Qwen4-35B-A3B-dmtp). Enter "auto" to detect an adjacent folder with automatic fallback to MTP-3. Auto-adaptation enables DMTP on >= 10 GB VRAM GPUs and prefers embedded MTP-3 on <= 8 GB GPUs for larger expert cache; manual selection is always respected.']);
       dmtpDir.placeholder=tr('auto（自动发现同级目录）','auto (auto-detect adjacent folder)');
       dmtpDir.title=dmtpDir.value;
       dmtpDir.addEventListener('input',()=>{dmtpDir.title=dmtpDir.value;});
@@ -2432,7 +2465,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
-        polyAdaptedModel='';selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
+        polyAdaptedModel='';polyAutoSpecMode='';selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}
     };

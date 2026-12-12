@@ -243,6 +243,8 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if p.get('DiskPath'):
         pair('--disk-path', p['DiskPath'])
         pair('--disk-mib', p['DiskMiB'])
+    if p.get('CacheMinTokens'):
+        pair('--cache-min-tokens', p['CacheMinTokens'])
     if p.get('Vision'):
         pair('--vision-worker', p['VisionWorker'])
         pair('--mmproj', p['Mmproj'])
@@ -257,6 +259,8 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     native_argv = [p['Worker'], '--model', p['Model'], '--max-context', str(p['Context']),
                    '--prompt-batch', str(p['Prefill']), '--kvmem-budget', str(p['Budget']),
                    '--kvmem-block-tokens', str(tokens['block_tokens'])] + scoring_native
+    if p.get('CacheMinTokens'):
+        native_argv += ['--kvmem-cache-min-tokens', str(p['CacheMinTokens'])]
     worker_args = p.get('WorkerArgs') or []
     if worker_args:
         argv.append('--')

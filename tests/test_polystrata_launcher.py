@@ -135,6 +135,17 @@ class PolyStrataPlanTest(unittest.TestCase):
             self.real_ordinal('GPU-xyz')
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_cache_min_tokens_forwarding(self):
+        plain = self.plan()
+        self.assertNotIn('--cache-min-tokens', plain['argv'])
+        self.assertNotIn('--kvmem-cache-min-tokens', plain['native_argv'])
+        self.assertEqual(plain['effective_parameters']['CacheMinTokens'], 0)
+        filtered = self.plan(CacheMinTokens=2048)
+        self.assertEqual(filtered['argv'][filtered['argv'].index('--cache-min-tokens') + 1], '2048')
+        self.assertEqual(filtered['native_argv'][filtered['native_argv'].index('--kvmem-cache-min-tokens') + 1], '2048')
+        self.assertEqual(filtered['effective_parameters']['CacheMinTokens'], 2048)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_script_binds_secret_and_native_worker(self):
         plan = self.plan(ApiKey='local-secret')
         plan['worker'] = {'executable_sha256': 'a' * 64}
