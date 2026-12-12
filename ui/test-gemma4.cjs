@@ -6,7 +6,11 @@ module.exports=async({browser,base,info})=>{
   const page=await context.newPage(),errors=[],inspections=[];
   page.on('pageerror',error=>errors.push(error.message));
   const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'',Gpu:'GPU-gemma-fixture',SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',NgramDrafts:0,KvType:'f16'};
-  await page.route('**/api/launcher/info',r=>r.fulfill({json:{...info,model_inspection_version:1,gpus:[{uuid:parameters.Gpu,name:'Fixture GPU'}],status:{state:'stopped'},draft:{schema_version:1,parameters}}}));
+  const gpus=[
+   {uuid:parameters.Gpu,name:'Fixture GPU 8GB',memory_mib:'8151',vendor:'nvidia'},
+   {uuid:'GPU-gemma-fixture-16gb',name:'Fixture GPU 16GB',memory_mib:'16384',vendor:'nvidia'}
+  ];
+  await page.route('**/api/launcher/info',r=>r.fulfill({json:{...info,model_inspection_version:1,gpus,status:{state:'stopped'},draft:{schema_version:1,parameters}}}));
   await page.route('**/api/launcher/status',r=>r.fulfill({json:{state:'stopped'}}));
   let busyOnce=true, releaseSlow=null;
   await page.route('**/api/launcher/inspect-model',async r=>{
@@ -20,6 +24,7 @@ module.exports=async({browser,base,info})=>{
     busyOnce=false;
     return r.fulfill({json:{schema_version:1,can_start:true,status:'unchecked',checks:[]}});
    }
+   if(m.includes('qwen4-dmtp'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present',dmtp:'present'}}});
    if(m.includes('qwen4'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
    if(m.includes('qwen'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen35moe',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
    if(m.includes('inkling'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'inkling2_loop',kv_types:['f16','fp8','q8_0']},features:{mtp:'external'}}});
@@ -67,10 +72,16 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await f('DraftModel').inputValue(),'','quality preset also drops stale DraftModel');
   assert.equal(await f('Budget').inputValue(),'32768');
   assert.equal(await f('Reserve').inputValue(),'4096');
-  assert.equal(await f('SinkTokens').inputValue(),'10240');
+  assert.equal(await f('SinkTokens').inputValue(),'8192');
+  assert.equal(await f('RecentTokens').inputValue(),'8192');
+  assert.equal(await f('RetainedSessions').inputValue(),'3');
+  assert.equal(await f('CacheMinTokens').inputValue(),'2048');
   assert.equal(await f('Prefill').inputValue(),'2048');
   await page.locator('[data-preset=polystrata-default]').click();
   assert.equal(await f('SinkTokens').inputValue(),'');
+  assert.equal(await f('RecentTokens').inputValue(),'');
+  assert.equal(await f('RetainedSessions').inputValue(),'1');
+  assert.equal(await f('CacheMinTokens').inputValue(),'0');
   await f('Model').fill('C:/fixture/qwen4-slow.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-model-health]')?.dataset.state==='checking');
   assert.equal(await page.locator('[data-action=start]').isDisabled(),true,'start waits while unadapted PolyStrata model is inspecting');
@@ -86,7 +97,31 @@ module.exports=async({browser,base,info})=>{
   await page.locator('[data-preset=polystrata-quality]').click();
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
   assert.equal(await f('DraftTokens').inputValue(),'3');
+  // VRAM-aware DMTP auto-adaptation: <= 8 GB stays on MTP-3, >= 10 GB auto-enables DMTP-7, manual override sticks.
+  await f('Model').fill('C:/fixture/qwen4-dmtp.gguf');
+  await page.locator('[data-preset=polystrata-quality]').click();
+  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  assert.equal(await f('DraftTokens').inputValue(),'3','8 GB GPU prefers embedded MTP-3 over DMTP');
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').check();
+  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='dmtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  assert.equal(await f('DraftTokens').inputValue(),'7','16 GB GPU auto-enables DMTP-7');
+  assert.equal(await f('DmtpDir').inputValue(),'auto');
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').check();
+  await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  assert.equal(await f('DraftTokens').inputValue(),'3','switching back to 8 GB GPU reverts auto-selected DMTP to MTP-3');
+  await page.locator('#launch-tab-1').click();
+  await f('SpeculativeMode').selectOption('dmtp');
+  assert.equal(await f('DraftTokens').inputValue(),'7');
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').check();
+  await health('ready');
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').uncheck();
+  await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').check();
+  await health('ready');
+  assert.equal(await f('SpeculativeMode').inputValue(),'dmtp','manual DMTP override on 8 GB GPU is never reverted');
   assert.deepEqual(errors,[]);
-  console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
+  console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP/DMTP across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
  }finally{await context.close();}
 };
