@@ -193,3 +193,8 @@ def run_helper():
 
 if __name__ == '__main__':
     run_helper()
+    # Skip interpreter finalization: the --parent-pipe guard thread blocks on
+    # sys.stdin.buffer.read(1), and finalizing that BufferedReader under it
+    # crashes with 0xC0000005 on Python 3.12.
+    import os as _os
+    _os._exit(0)
