@@ -1404,11 +1404,12 @@ class ConsoleTests(unittest.TestCase):
             self.assertFalse(console.matching_console(port, console.ROOT, self.tmp.name,
                                                      profiles_root=Path(self.tmp.name) / 'other-profiles'))
             with patch.object(console.sys, 'argv', ['local-console.py', '--port', str(port),
-                              '--state-dir', self.tmp.name, '--profiles-root', str(self.controller.profiles_root), '--open-browser']), \
+                              '--state-dir', self.tmp.name, '--profiles-root', str(self.controller.profiles_root),
+                              '--open-browser', '--language', 'zh-CN']), \
                  patch.object(console, 'open_console_browser') as browser, \
                  patch.object(console, 'gpu_inventory') as inventory:
                 console.main()
-                browser.assert_called_once_with(f'http://127.0.0.1:{port}/monitor/')
+                browser.assert_called_once_with(f'http://127.0.0.1:{port}/monitor/?lang=zh-CN')
                 inventory.assert_not_called()
             self.assertIsNone(self.controller.process)
             with patch.object(console.sys, 'argv', ['local-console.py', '--port', str(port),
@@ -1476,7 +1477,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in factory.call_args_list], [('192.0.2.8', 18199), (host, 18198)])
             expected = '127.0.0.1' if host == '0.0.0.0' else host
             thread.assert_called_once_with(target=console.open_console_browser,
-                                           args=(f'http://{expected}:18198/monitor/',), daemon=True)
+                                           args=(f'http://{expected}:18198/monitor/?lang=zh-CN',), daemon=True)
             self.assertEqual(server.control.draft()['parameters']['ListenHost'], '127.0.0.1')
             self.assertEqual(server.control.port, 18198)
 
@@ -1554,7 +1555,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual([call.args for call in prompt.call_args_list], [(18199, 'zh-CN'), (18198, 'zh-CN')])
         self.assertEqual(server.control.port, 18197)
         thread.assert_called_once_with(target=console.open_console_browser,
-                                       args=('http://127.0.0.1:18197/monitor/',), daemon=True)
+                                       args=('http://127.0.0.1:18197/monitor/?lang=zh-CN',), daemon=True)
         server.server_close.assert_called_once()
 
     def test_english_port_prompt_and_startup_instructions(self):
