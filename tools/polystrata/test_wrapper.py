@@ -27,6 +27,7 @@ class WrapperTest(unittest.TestCase):
             env.pop("STRATA_API_KEY", None)
             env.pop("STRATA_FATTN", None)
             env.pop("STRATA_FDEC", None)
+            env.pop("STRATA_POLY_MIRROR", None)
             def run(extra):
                 return subprocess.run(command+extra, capture_output=True, text=True, env=env,
                                       creationflags=0x08000000 if os.name == "nt" else 0)
@@ -34,6 +35,7 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(valid.returncode, 0, valid.stderr)
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FATTN'], '1')
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FDEC'], '1')
+            self.assertEqual(json.loads(valid.stdout)['env']['STRATA_POLY_MIRROR'], '0')
             native_args = json.loads(valid.stdout)['args']
             self.assertNotIn('--kvmem-cache-min-tokens',native_args)
             for minimum in ('0','4095','4096','4097','2147483647'):
@@ -55,13 +57,15 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(joined.returncode, 0, joined.stderr)
                 self.assertIn(option, json.loads(joined.stdout)['args'])
                 self.assertNotIn('--ram-experts-mib', json.loads(joined.stdout)['args'])
-            env.update(STRATA_FATTN='0', STRATA_FDEC='0')
+            env.update(STRATA_FATTN='0', STRATA_FDEC='0', STRATA_POLY_MIRROR='1')
             disabled = run([])
             self.assertEqual(disabled.returncode, 0, disabled.stderr)
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FATTN'], '0')
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FDEC'], '0')
+            self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_POLY_MIRROR'], '1')
             env.pop('STRATA_FATTN')
             env.pop('STRATA_FDEC')
+            env.pop('STRATA_POLY_MIRROR')
             for scorer in ('page-softmax', 'meanq-cosine'):
                 for alpha in ('0', '0.2'):
                     for history in ('--lrfu', '--no-lrfu'):
