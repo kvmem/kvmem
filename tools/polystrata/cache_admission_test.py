@@ -7,6 +7,7 @@ MoE/Gemma model supported by the pinned PolyStrata worker; downloads nothing.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -109,6 +110,13 @@ def main():
             run('switch_after_batch_crossing',tokens(64,22))
             restored=run('restore_batch_crossing',document+[44]*32)
             assert restored['response']['resume']>=4094,restored
+            if os.environ.get('STRATA_KVMEM_ELASTIC_SLOTS') == '1':
+                text=log.read_text(encoding='utf-8',errors='replace')
+                releases=re.findall(r'^KVMEM_ELASTIC_SLOTS slot=(\d+) released_bytes=(\d+) mapped_bytes=(\d+)',text,re.M)
+                assert {s for s,size,_ in releases if int(size)>0}=={'1','2'},releases
+                assert sum(s=='1' and int(size)>0 for s,size,_ in releases)>=2,releases
+                assert releases[-1][2]=='0',releases
+                report['slot_releases']=releases
             report['status']='PASS'
             return
         # Cold, fully resident input. The last 16 tokens are the query, and

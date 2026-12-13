@@ -427,6 +427,28 @@ CPU/GPU scheduling made the original repeated-prefix byte comparison unstable
 at both block sizes. Fixed routing produced identical accepted KV, recurrent
 state and Mean-K, including the additional 31- and 159-token prefix cases.
 
+## Qwen4 batch KV allocation
+
+On a single CUDA GPU with virtual memory management, set
+`STRATA_KVMEM_ELASTIC_SLOTS=1` to map the attention cache of each additional
+Qwen4 batch sequence as it grows. This requires KVMem history reuse and a
+positive native `--batch` count. Leave `STRATA_KVMEM_LAZY_KV` and frozen
+expert placement disabled. The default allocation policy is unchanged.
+
+Sequence zero keeps its full KV allocation. Completed batch sequences release
+their mapped KV pages after history retention, as do sequences transferred
+back to sequence zero. A suspended sequence can still hold a live prefix.
+Recurrent state and other per-slot buffers stay allocated. The expert cache
+can use the freed space and shrink again as requests arrive. Mapping and
+transferring experts can add latency when switching between solo and batch
+generation. Session limits and the minimum history length still apply.
+
+With `KVMEM_POLY_SESSION_METRICS=1`, `KVMEM_ELASTIC_SLOTS` reports bytes
+released at completion and the remaining mapped KV bytes across batch slots.
+Run `tools/polystrata/cache_admission_test.py --batch-only --mtp-drafts 2`
+with the switch enabled and the usual `--worker`, `--model`, `--gpu` and
+`--out` arguments to check release, remapping and history restoration.
+
 ## Attention acceleration
 
 Managed Qwen4 batch attention uses the per-slot path so that each row uses
