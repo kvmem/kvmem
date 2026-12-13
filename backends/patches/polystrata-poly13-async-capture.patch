@@ -1,0 +1,1147 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index d90cd41c805afd0eedc8043216ce666e31810c6b..a942ae8fe25f553cc3067fc4330adfb43b1a8028 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -17010,6 +17010,11 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+                 stats_.tokens += call.m;
+             } else {
+                 eval(tokens + call.at, call.m, false);
++#ifdef STRATA_KVMEM
++                // The target and draft for this call have both been enqueued.
++                // Keep the bytes private until the enclosing read is accepted.
++                if (memory_ && memory_batch_) memory_->stage_prefill(pos_);
++#endif
+             }
+             if (call.mark >= 0 && marks[call.mark].state && behind_states) {
+                 settle.now();   // the copy before is done: h_state_ is free
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 1a1c85d31655f340d0beddb61a260ad84cdaee90..3adf22d46de4141b4c1591bed0518a35983b0bc8 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -409,6 +409,7 @@ public:
+ #ifdef STRATA_KVMEM
+     bool kvmem_enabled() const noexcept { return bool(memory_); }
+     KvmemMemory& memory() { return *memory_; }
++    void drain_sequence_capture(int s) const { if (auto* m = sequence_memory(s)) m->drain_capture(); }
+     uint64_t logical_memory_payload_bytes() const;
+     const KvmemOptions& memory_options() const { return opt_.memory; }
+     /// What init_memory() took on the card: KVMem's statistics, capture and scoring buffers, outside budget+reserve.
+@@ -753,6 +754,7 @@ protected:
+     virtual void commit_memory_capture(int) {}
+     virtual void commit_memory_window(int) {}
+     std::shared_ptr<KvmemMemory> memory_;
++    std::shared_ptr<KvmemCapturePool> capture_pool_;
+       std::shared_ptr<kvmem::HostKvStorage> shared_storage_;
+       std::shared_ptr<kvmem::PageSoftmaxCuda> shared_recall_;
+       std::shared_ptr<kvmem::GraphStatisticsBudget> shared_graph_budget_;
+diff --git a/engine/src/poly/gemma4.cpp b/engine/src/poly/gemma4.cpp
+index 93540ebd02b5e6682032b20bfccf46d5d29491a0..948eca850efefc8b99a2de7edfbee6fdd7be3c41 100644
+--- a/engine/src/poly/gemma4.cpp
++++ b/engine/src/poly/gemma4.cpp
+@@ -612,6 +612,7 @@ void Gemma4::commit_memory_capture(int n) {
+         capture?size_t(opt_.memory.query_max_tokens)*n_head_*head_dim_:0);
+ }
+ void Gemma4::commit_memory_window(int n) {
++    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) return;
+     // Provisional rows are kept individually, including separate halves of a
+     // recorded window. Transfer the tiny window once and reduce its accepted
+     // prefix on the CPU, avoiding a kernel per layer followed by a pitched copy.
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index 10a8a47ecca39ed7d650dea9777e3545e99e8cdc..35e1943bf32b5741e58dce9e726198dc8087f1f9 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -2294,6 +2294,7 @@ void Inkling2::commit_memory_capture(int n) {
+ }
+ 
+ void Inkling2::commit_memory_window(int n) {
++    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) return;
+     const int block = int(opt_.memory.block_tokens);
+     const int offset = int(memory_batch_start_ % block);
+     const int groups = (offset + n + block - 1) / block;
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index eb87d13b648a876ce15ceb657aa45fe267445827..d03971f492ee0a87f6034242450b78b9949ddb97 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1,4 +1,5 @@
+ #include "kvmem.hpp"
++#include "kvmem/detail/cuda_transfer.hpp"
+ #include "kvmem_capture.hpp"
+ #include "engine.hpp"
+ #include "inkling2_kernels.hpp"
+@@ -21,6 +22,9 @@
+ 
+ namespace strata::poly {
+ namespace {
++using Capture = kvmem::MemorySession::Capture;
++using ArchiveWriter = kvmem::NativeKvArchive::Writer;
++constexpr uint32_t capture_slots = 2;
+ std::atomic<uint64_t> next_session{1};
+ std::atomic<uint64_t> archive_dma{0},view_download_dma{0},view_upload_dma{0},state_images{0};
+ void require(bool ok, const char* message) {
+@@ -77,6 +81,43 @@ void KvmemOptions::validate(int context, int batch, int window, bool draft) cons
+     require(query_begin < 0 || query_end > query_begin, "KVMem query must be nonempty");
+ }
+ 
++// Decode and bulk packets use separate pools as in vLLM CaptureRuntime.
++// Graph replay writes to fixed model scratch, so lease a device copy along
++// with the pinned destination instead of retaining that mutable pointer.
++struct KvmemCaptureSlot {
++    std::vector<float> sums;
++    float *window = nullptr, *source = nullptr;
++    size_t capacity = 0;
++    kvmem::detail::CudaTransferFence fence;
++    void reserve(size_t elements) {
++        if (elements <= capacity) return;
++        float *host = nullptr, *device = nullptr;
++        ck(cudaMallocHost(reinterpret_cast<void**>(&host), elements * sizeof(float)), "KVMem capture staging");
++        const auto status = cudaMalloc(reinterpret_cast<void**>(&device), elements * sizeof(float));
++        if (status != cudaSuccess) {
++            cudaFreeHost(host);
++            ck(status, "KVMem capture source");
++        }
++        if (window) cudaFreeHost(window);
++        if (source) cudaFree(source);
++        window = host;
++        source = device;
++        capacity = elements;
++    }
++    ~KvmemCaptureSlot() {
++        if (window) cudaFreeHost(window);
++        if (source) cudaFree(source);
++    }
++};
++
++struct KvmemCapturePool {
++    kvmem::detail::CudaTransferStream decode, bulk;
++    KvmemCaptureSlot slots[capture_slots];
++    kvmem::detail::CudaTransferFence archive[capture_slots], upload;
++    Capture::Queue queue = Capture::make_queue(capture_slots);
++    Capture::Queue bulk_queue = Capture::make_queue(capture_slots);
++};
++
+ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+                          uint32_t heads, uint32_t kv_heads, uint32_t dim, float scale)
+     : block_tokens(engine.opt_.memory.block_tokens), attention_scale(scale), engine_(engine), options_(engine.opt_.memory), planes_(std::move(planes)),
+@@ -197,9 +238,37 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+         tool_refresh_.output_ring_max_rows, tool_refresh_.min_swap_pages,
+         tool_refresh_.weight_tool, tool_refresh_.weight_user, tool_refresh_.weight_asst);
+     if (const char* fault = std::getenv("KVMEM_POLY_TEST_FAULT")) fault_ = fault;
++    if (const char* option = std::getenv("KVMEM_ASYNC_CAPTURE")) {
++        require(std::strcmp(option, "0") == 0 || std::strcmp(option, "1") == 0, "KVMEM_ASYNC_CAPTURE must be 0 or 1");
++        if (*option == '1') {
++            if (!engine_.capture_pool_) engine_.capture_pool_ = std::make_shared<KvmemCapturePool>();
++            capture_pool_ = engine_.capture_pool_;
++            publication_ = std::make_unique<Capture>(capture_pool_->queue);
++            // SSD admission can synchronously demote a sealed record. Leave
++            // those writes on the existing tier-aware checkpoint path.
++            if (!options_.disk_mib) {
++                for (const auto& plane : planes_)
++                    if (plane.idx_pool) capture_alignment_ = std::lcm(capture_alignment_, plane.idx_block);
++                download_ = std::make_unique<ArchiveWriter>(capture_pool_->bulk_queue, *storage_, layout);
++            }
++        }
++    }
+     reset();
+ }
+-KvmemMemory::~KvmemMemory() { io_queue_.reset(); } // drain before records and Engine-owned buffers disappear
++KvmemMemory::~KvmemMemory() {
++    // Drain before any graph, statistics or staging storage disappears.
++    if (publication_ && (options_.verify || std::getenv("KVMEM_POLY_DECODE_METRICS")))
++        std::fprintf(stderr, "KVMEM_ASYNC_CAPTURE packets=%llu window_downloads=%llu archive_slices=%llu\n",
++            (unsigned long long)captures_, (unsigned long long)window_downloads_, (unsigned long long)archive_slices_);
++    if (publication_ && std::getenv("KVMEM_POLY_STORAGE_METRICS"))
++        std::fprintf(stderr, "KVMEM_ASYNC_SPILL pages=%llu batches=%llu early=%llu decode=%llu waits=%llu archive_restores=%llu skipped=%llu\n",
++            (unsigned long long)staged_pages_, (unsigned long long)staged_batches_,
++            (unsigned long long)early_batches_, (unsigned long long)decode_batches_,
++            (unsigned long long)archive_waits_, (unsigned long long)archive_restores_, (unsigned long long)archive_skips_);
++    download_.reset();
++    publication_.reset();
++    io_queue_.reset();
++}
+ void KvmemMemory::PinnedDelete::operator()(uint8_t* p) const noexcept { if(p) cudaFreeHost(p); }
+ void KvmemMemory::DeviceDelete::operator()(void* p) const noexcept { if(p) (void)cudaFree(p); }
+ void KvmemMemory::ensure_staging(uint64_t out_rows,uint64_t in_rows) {
+@@ -222,6 +291,20 @@ void KvmemMemory::ensure_staging(uint64_t out_rows,uint64_t in_rows) {
+ }
+ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+     require(!transaction_ && planes.size()==planes_.size(),"cannot rebind incompatible or busy KVMem planes");
++    // Switching back to a slot normally rebinds the very same allocations.
++    // A changed source must be fenced before the old pointers are retired.
++    if (download_ && download_->frontier()) {
++        for (size_t i = 0; i < planes.size(); ++i) {
++            const auto& a = planes[i];
++            const auto& b = planes_[i];
++            if (a.keys != b.keys || a.values != b.values || a.key_codes != b.key_codes ||
++                a.value_codes != b.value_codes || a.key_scales != b.key_scales ||
++                a.value_scales != b.value_scales || a.idx_pool != b.idx_pool) {
++                publish_archive();
++                break;
++            }
++        }
++    }
+     planes_=std::move(planes);payload_.clear();
+     const auto& arch = engine_.gg_->get("general.architecture")->s;
+     const bool inkling = arch == "inkling2_loop" || arch == "inkling2";
+@@ -257,7 +340,9 @@ kvmem::MemoryStamp KvmemMemory::stamp() const noexcept { return stamp_; }
+ 
+ void KvmemMemory::reset() {
+     require(!transaction_, "cannot reset a pending KVMem transaction");
++    if (download_) download_->reset();
+     archive_.clear(); origins_.clear(); versions_.clear(); host_versions_.clear(); resident_.clear();
++    if (publication_) publication_->reset();
+     statistics_->clear();
+     selector_ = std::make_unique<kvmem::KvMemStore>(selector_->config());
+     const auto incarnation = stamp_.session.incarnation + 1;
+@@ -289,7 +374,11 @@ void KvmemMemory::reset() {
+     allow_user_anchor_ = true;
+     std::fill(query_sum_.begin(), query_sum_.end(), 0.f);
+ }
+-void KvmemMemory::invalidate() noexcept { stamp_.valid = false; ++stamp_.history_revision; }
++void KvmemMemory::invalidate() noexcept {
++    stamp_.valid = false;
++    ++stamp_.history_revision;
++    if (download_) download_->reset(); // cancel private slices before the GPU rows can be overwritten
++}
+ kvmem::BlockDescriptor KvmemMemory::block(uint32_t id) const {
+     require(id < versions_.size() && uint64_t(id) * block_tokens < stamp_.frontier, "unknown KVMem block");
+     return {stamp_.session, id, uint64_t(id) * block_tokens,
+@@ -321,6 +410,7 @@ std::vector<uint64_t> KvmemMemory::mandatory() const {
+     return {required.begin(),required.end()};
+ }
+ std::vector<double> KvmemMemory::score_query_tensor(const StoredQueryTensor& qt, const kvmem::QueryScoreFrame& frame) const {
++    if (publication_) publication_->drain();
+     const uint32_t count = uint32_t(frame.starts.size());
+     if (count == 0 || qt.rows == 0 || qt.layers == 0 || qt.width != query_width_ ||
+         qt.data.size() < size_t(qt.layers) * size_t(qt.rows) * size_t(query_width_))
+@@ -868,6 +958,7 @@ void KvmemMemory::save_tool_tail_from_current() {
+ }
+ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+     if (retrieval && query_tokens_>0) {
++        if (publication_) publication_->drain();
+         const uint32_t count=uint32_t(query_frame_.starts.size());
+         std::vector<uint32_t> rows(planes_.size(),uint32_t(query_tokens_));
+         uint32_t target_slots = uint32_t(engine_.n_layer_);
+@@ -921,6 +1012,69 @@ void KvmemMemory::before(int n) {
+     }
+     require(visible_ + uint64_t(n) <= uint64_t(capacity()), "KVMem selected view leaves insufficient append space");
+ }
++// Stream stable rows while the next read call computes. Other evaluation
++// paths, including accepted MTP windows, enter via commit(). The catalog
++// never points at these private records until the accepted prefix is known.
++void KvmemMemory::stage_prefill(uint64_t end) {
++    if (!download_ || end < stamp_.frontier || end - stamp_.frontier < ArchiveWriter::prefill_min_rows) return;
++    capture_prefix(stamp_.frontier, end, true, false);
++}
++
++void KvmemMemory::capture_prefix(uint64_t first, uint64_t end, bool provisional, bool flush) {
++    if (!download_) return;
++    const auto& layout = descriptor_.layout;
++    // One compressed index row can span multiple token positions. The next
++    // forward may overwrite an incomplete group. Only copy it at a barrier.
++    const auto device_end = provisional ? visible_ + end - first : visible_;
++    const auto rows = ArchiveWriter::rows_per_slot(std::min<uint64_t>(capacity(), 4096), capture_slots, block_tokens);
++    if (!rows) return;
++    ensure_staging(capture_slots * rows, 0);
++    const size_t slot_bytes = size_t(rows) * (layout.record_bytes / block_tokens);
++    const ArchiveWriter::Range range{first, end, flush ? 1u : capture_alignment_,
++        provisional ? ArchiveWriter::prefill_min_rows : 1u, checkpoint_charge() + layout.record_bytes};
++    const auto describe = [&](uint64_t id) {
++        const auto version = (id < versions_.size() ? versions_[id] : 0) + uint64_t(provisional);
++        return kvmem::BlockDescriptor{stamp_.session, id, id * block_tokens, 0, version, version};
++    };
++    const auto transfer = [&](uint32_t slot, uint64_t at, uint32_t n, size_t bytes) {
++        require(end >= at && end - at <= device_end, "invalid compact KV capture range");
++        const auto source = device_end - (end - at);
++        auto fence = capture_pool_->archive[slot].download(cs(engine_.st_), capture_pool_->bulk,
++            [&](cudaStream_t stream) {
++                auto* dst = out_ + slot * slot_bytes;
++                for (size_t p = 0; p < payload_.size(); ++p) {
++                    const size_t stride = layout.planes[p].token_stride;
++                    const size_t size = n * stride;
++                    ck(cudaMemcpyAsync(dst, payload_[p] + source * stride, size,
++                                       cudaMemcpyDeviceToHost, stream), "KVMem prefix capture");
++                    dst += size;
++                }
++            });
++        archive_dma.fetch_add(bytes, std::memory_order_relaxed);
++        captured_bytes_ += bytes;
++        ++staged_batches_;
++        if (provisional) ++early_batches_;
++        if (output_phase_) ++decode_batches_;
++        return fence;
++    };
++    if (!download_->capture(range, describe, out_, slot_bytes, capture_slots, transfer)) ++archive_skips_;
++}
++
++void KvmemMemory::publish_archive() {
++    if (!download_ || !stamp_.valid) return;
++    if (stamp_.frontier % block_tokens && host_versions_.back() != versions_.back())
++        capture_prefix(stamp_.frontier, stamp_.frontier, false, true);
++    if (!download_->frontier()) return;
++    if (download_->pending()) ++archive_waits_;
++    auto records = download_->take(stamp_, versions_);
++    for (auto& page : records) {
++        archive_[page.id] = std::move(page.record);
++        if (page.id < origins_.size()) origins_[page.id].reset();
++        host_versions_[page.id] = page.version;
++    }
++    staged_pages_ += records.size();
++}
++
+ uint64_t KvmemMemory::checkpoint_charge() const {
+     return engine_.state_bytes();
+ }
+@@ -942,23 +1096,59 @@ void KvmemMemory::admit(uint64_t tokens) const {
+                                  std::to_string(payload) + " payload bytes, over the " +
+                                  std::to_string(payload_limit()) + " the Host tier holds");
+ }
+-void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* query, const float* query_rows, size_t query_stride) {
++bool KvmemMemory::try_commit_window(int n, const float* device_keys, uint32_t window) {
++    // Attention samples and queries feed the next step. Use the backend's
++    // existing synchronized capture whenever those values are needed.
++    if (!publication_ || !capture_samples_.empty() || capture_query()) return false;
++    require(n > 0 && uint32_t(n) <= window && device_keys, "invalid accepted window");
++    accept_capture(n, nullptr, 0);
++    commit(n, device_keys, size_t(window) * key_width_, nullptr, nullptr, 0, window);
++    return true;
++}
++
++void KvmemMemory::commit_statistics(int n, const float* keys, size_t stride, uint32_t device_window) {
++    const auto first = stamp_.frontier;
++    const size_t count = planes_.size() * stride;
++    const auto feedback_bytes = feedback_.snapshot().bytes();
++    if (!publication_ || (!device_window && publication_->inline_scatter(uint32_t(n)))) {
++        graph_.accept(*statistics_, first, uint32_t(n), feedback_bytes, accepted_attention_, keys, stride, 0, 256u << 20);
++        return;
++    }
++    publication_->submit(first, uint32_t(n), [&](uint32_t index) {
++        auto* slot = &capture_pool_->slots[index];
++        Capture::Work work;
++        work.publish = [this, first, n, feedback_bytes, attention = std::move(accepted_attention_), slot, stride, device_window] {
++            graph_.accept(*statistics_, first, uint32_t(n), feedback_bytes, attention,
++                          device_window ? slot->window : slot->sums.data(), stride, device_window, 256u << 20);
++        };
++        if (device_window) {
++            slot->reserve(count);
++            const auto stream = cs(engine_.st_);
++            ck(cudaMemcpyAsync(slot->source, keys, count * sizeof(float), cudaMemcpyDeviceToDevice, stream),
++               "KVMem retain accepted window");
++            work.ready = slot->fence.download(stream, capture_pool_->decode, [&](cudaStream_t transfer) {
++                ck(cudaMemcpyAsync(slot->window, slot->source, count * sizeof(float), cudaMemcpyDeviceToHost, transfer),
++                   "KVMem async accepted window");
++            });
++            ++window_downloads_;
++        } else {
++            // The caller's staging area is reused by the next public forward.
++            slot->sums.assign(keys, keys + count);
++        }
++        return work;
++    });
++    ++captures_;
++}
++
++void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* query, const float* query_rows,
++                         size_t query_stride, uint32_t device_window) {
+     if (engine_.memory_window_) check_fault("accept");
+     require(stamp_.valid && !transaction_ && engine_.pos_ == int64_t(stamp_.frontier) + n,
+             "KVMem commit is not a complete evaluated prefix");
+     const uint64_t first = stamp_.frontier, end = first + uint64_t(n);
+     const uint32_t old_count = uint32_t(versions_.size()), count = pages(end);
+     archive_.resize(count); versions_.resize(count, 0); host_versions_.resize(count, 0);
+-    statistics_->ensure_blocks(count);
+-    for (size_t layer = 0; layer < planes_.size(); ++layer) {
+-        uint64_t at = first;
+-        size_t group = 0;
+-        while (at < end) {
+-            const uint32_t take = uint32_t(std::min<uint64_t>(block_tokens - at % block_tokens, end - at));
+-            statistics_->write_layer_mean_sum(uint32_t(at), take, uint32_t(layer), keys + layer * stride + group * key_width_);
+-            at += take; ++group;
+-        }
+-    }
++    commit_statistics(n, keys, stride, device_window);
+     if (query_capture_) {
+         const int from = query_first(int64_t(first), n), to = query_last(int64_t(first), n);
+         if (to > from) {
+@@ -987,7 +1177,6 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
+             std::fill(query_sum_.begin(), query_sum_.end(), 0.f);
+         }
+     }
+-    graph_=kvmem::prepare_graph_accept(graph_,first,end,accepted_attention_,256u<<20);
+     accepted_attention_.clear();
+     selector_->register_append(uint32_t(n));
+     for (uint32_t id = uint32_t(first / block_tokens); id < count; ++id) ++versions_[id];
+@@ -999,6 +1188,7 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
+     clear_incomplete_idx_pool();
+     stamp_.frontier = end;
+     ++stamp_.history_revision; ++stamp_.view_version; ++stamp_.execution_history;
++    capture_prefix(first, end, false, false);
+ }
+ 
+ void KvmemMemory::clear_incomplete_idx_pool() {
+@@ -1025,12 +1215,18 @@ void KvmemMemory::save_view(uint8_t* dst) {
+ }
+ void KvmemMemory::restore_view(const uint8_t* src, uint64_t first, uint64_t rows) {
+     if (!rows) return;
+-    for (size_t p=0;p<payload_.size();++p) {
+-        const size_t bytes=size_t(rows)*descriptor_.layout.planes[p].token_stride;
+-        if (bytes) ck(cudaMemcpyAsync(payload_[p]+first*descriptor_.layout.planes[p].token_stride,src,bytes,cudaMemcpyHostToDevice,cs(engine_.st_)),"KVMem restore");
+-        src+=bytes;
++    auto upload = [&](cudaStream_t stream) {
++        for (size_t p=0;p<payload_.size();++p) {
++            const size_t bytes=size_t(rows)*descriptor_.layout.planes[p].token_stride;
++            if (bytes) ck(cudaMemcpyAsync(payload_[p]+first*descriptor_.layout.planes[p].token_stride,src,bytes,cudaMemcpyHostToDevice,stream),"KVMem restore");
++            src+=bytes;
++        }
++    };
++    if (capture_pool_) capture_pool_->upload.restore(cs(engine_.st_), capture_pool_->bulk, upload);
++    else {
++        upload(cs(engine_.st_));
++        ck(cudaStreamSynchronize(cs(engine_.st_)), "KVMem restore");
+     }
+-    ck(cudaStreamSynchronize(cs(engine_.st_)), "KVMem restore");
+     view_upload_dma.fetch_add(rows*descriptor_.layout.record_bytes/block_tokens,std::memory_order_relaxed);
+     restored_bytes_ += rows * descriptor_.layout.record_bytes / block_tokens;
+ }
+@@ -1080,7 +1276,8 @@ void KvmemMemory::copy_to_record(uint32_t id, kvmem::HostKvRecord& record, const
+     require(at >= first && at + b.valid_tokens <= first + rows, "KVMem spill source is outside the staged slice");
+     at -= first;
+     uint8_t* dst = record.writable_data();
+-    std::memset(dst, 0, record.size());
++    // Construction packs planes consecutively. Full pages overwrite every byte.
++    if (b.valid_tokens != block_tokens) std::memset(dst, 0, record.size());
+     size_t offset=0;
+     for (const auto& plane:descriptor_.layout.planes) {
+         const size_t row=size_t(plane.token_stride);
+@@ -1090,14 +1287,15 @@ void KvmemMemory::copy_to_record(uint32_t id, kvmem::HostKvRecord& record, const
+     record.seal();
+ }
+ void KvmemMemory::archive_resident() {
++    publish_archive();
+     uint64_t missing = 0;
+     for (auto id : resident_) if (host_versions_[size_t(id)] != versions_[size_t(id)]) missing += descriptor_.layout.record_bytes;
+     if (!missing) return;
+     // Checkpoints need no simultaneous full-view copy. Reuse a bounded pinned
+     // slice so a long resident prefix does not evict hundreds of MiB of model
+     // pages from RAM. Actual view exchanges still stage their complete view.
+-    constexpr uint64_t chunk_rows = 4096;
+-    ensure_staging(std::min(visible_,chunk_rows),0);
++    constexpr uint64_t staging_rows = 4096;
++    ensure_staging(std::min(visible_,staging_rows),0);
+     if (options_.verify) std::fprintf(stderr, "KVMEM_POLY archive frontier=%llu missing_bytes=%llu rows=%llu\n",
+         (unsigned long long)stamp_.frontier, (unsigned long long)missing, (unsigned long long)visible_);
+     const auto writes = io_stats().written_bytes;
+@@ -1123,37 +1321,65 @@ void KvmemMemory::archive_resident() {
+         }
+         at += b.valid_tokens;
+     }
++    // Partition the original 4096-row allocation across queue slots. Each
++    // published slice seals disjoint records while the next D2H runs. Keep
++    // records private until the final fence, including during stack unwinding.
++    const size_t row_bytes = size_t(descriptor_.layout.record_bytes / block_tokens);
++    const uint64_t part = ArchiveWriter::rows_per_slot(std::min<uint64_t>(staging_rows, out_bytes_ / row_bytes),
++                                                       capture_slots, block_tokens);
++    const bool overlap = publication_ && part && visible_ > part && missing > part * row_bytes;
++    const uint64_t chunk_rows = overlap ? part : staging_rows;
+     size_t next = 0;
++    std::unique_ptr<Capture> archive;
++    if (overlap) archive = std::make_unique<Capture>(capture_pool_->bulk_queue);
+     for (uint64_t first=0;first<visible_;first+=chunk_rows) {
+         const uint64_t rows=std::min(chunk_rows,visible_-first);
+         const auto dirty=std::find_if(ranges.begin(),ranges.end(),[&](const auto& range) {
+             return range.first<first+rows && range.first+range.second>first;
+         });
+         if(dirty==ranges.end())continue;
+-        auto* dst=out_;
+-        for(size_t p=0;p<payload_.size();++p) {
+-            const size_t row=descriptor_.layout.planes[p].token_stride;
+-            for(auto range=dirty;range!=ranges.end() && range->first<first+rows;++range) {
+-                const uint64_t begin=std::max(first,range->first),end=std::min(first+rows,range->first+range->second);
+-                ck(cudaMemcpyAsync(dst+(begin-first)*row,payload_[p]+begin*row,(end-begin)*row,
+-                    cudaMemcpyDeviceToHost,cs(engine_.st_)),"KVMem dirty archive");
+-                archive_dma.fetch_add((end-begin)*row,std::memory_order_relaxed);
+-            }
+-            dst+=size_t(rows)*row;
+-        }
+-        ck(cudaStreamSynchronize(cs(engine_.st_)), "KVMem dirty archive");
+-        for(auto range=dirty;range!=ranges.end() && range->first<first+rows;++range)
+-            captured_bytes_+=(std::min(first+rows,range->first+range->second)-std::max(first,range->first))*descriptor_.layout.record_bytes/block_tokens;
+-        // Native compact pages have block_tokens rows except the final partial page;
+-        // the slice boundary therefore never divides a record.
++        const size_t from = next;
+         for(size_t slot=size_t(first/block_tokens);slot<resident_.size() && slot*block_tokens<first+rows;++slot) {
+             const auto id=resident_[slot];
+             if(host_versions_[size_t(id)]==versions_[size_t(id)])continue;
+             require(next<fresh.size() && fresh[next].first==id,"KVMem archive slice order changed");
+-            auto& item=fresh[next++];
+-            copy_to_record(item.first,item.second,out_,rows,first);
++            ++next;
+         }
++        auto seal = [this, &fresh, from, next, rows, first](const uint8_t* src) {
++            for (size_t i=from; i<next; ++i)
++                copy_to_record(fresh[i].first, fresh[i].second, src, rows, first);
++        };
++        auto download = [&](uint8_t* dst, cudaStream_t stream) {
++            for(size_t p=0;p<payload_.size();++p) {
++                const size_t row=descriptor_.layout.planes[p].token_stride;
++                for(auto range=dirty;range!=ranges.end() && range->first<first+rows;++range) {
++                    const uint64_t begin=std::max(first,range->first),end=std::min(first+rows,range->first+range->second);
++                    ck(cudaMemcpyAsync(dst+(begin-first)*row,payload_[p]+begin*row,(end-begin)*row,
++                        cudaMemcpyDeviceToHost,stream),"KVMem dirty archive");
++                    archive_dma.fetch_add((end-begin)*row,std::memory_order_relaxed);
++                }
++                dst+=size_t(rows)*row;
++            }
++        };
++        if (archive) {
++            archive->submit(first, uint32_t(rows), [&](uint32_t index) {
++                auto* src = out_ + index * chunk_rows * row_bytes;
++                Capture::Work work;
++                work.publish = [seal, src] { seal(src); };
++                work.ready = capture_pool_->archive[index].download(cs(engine_.st_), capture_pool_->bulk,
++                    [&](cudaStream_t stream) { download(src, stream); });
++                return work;
++            });
++            ++archive_slices_;
++        } else {
++            download(out_, cs(engine_.st_));
++            ck(cudaStreamSynchronize(cs(engine_.st_)), "KVMem dirty archive");
++            seal(out_);
++        }
++        for(auto range=dirty;range!=ranges.end() && range->first<first+rows;++range)
++            captured_bytes_+=(std::min(first+rows,range->first+range->second)-std::max(first,range->first))*row_bytes;
+     }
++    if (archive) archive->drain();
+     require(next==fresh.size(),"KVMem archive omitted a dirty record");
+     for(auto& item:fresh) {
+         archive_[item.first] = std::move(item.second);
+@@ -1175,7 +1401,8 @@ uint64_t KvmemMemory::active_host_bytes() const {
+ }
+ uint64_t KvmemMemory::host_entitlement() const {
+     if (options_.sessions == 1) return payload_limit();
+-    const uint64_t own = active_host_bytes(), total = payload_bytes();
++    const uint64_t own = active_host_bytes() + (download_ ? download_->reserved_bytes() : 0);
++    const uint64_t total = payload_bytes();
+     require(own <= total, "KVMem active payload exceeds its shared Host charge");
+     return payload_limit() - (total - own);
+ }
+@@ -1194,23 +1421,52 @@ public:
+         const size_t row_bytes = owner.descriptor_.layout.record_bytes / owner.block_tokens;
+         const size_t aligned_slice = std::max<size_t>(owner.block_tokens, (owner.restore_slice_bytes_ / row_bytes) / owner.block_tokens * owner.block_tokens);
+         max_rows_ = std::min<size_t>(size_t(owner.capacity()), aligned_slice);
+-        uint64_t at = 0;
+-        for (auto id : owner.resident_) {
+-            old_.emplace(id,at);
+-            at += owner.block(uint32_t(id)).valid_tokens;
++        // A published RAM archive can supply even the retained rows. plan.spill
++        // covers evictions only, so also check retained pages (notably the tail).
++        const auto current = [&](const kvmem::BlockDescriptor& b) {
++            return b.id < owner.archive_.size() && owner.archive_[b.id] &&
++                   owner.host_versions_[b.id] == b.content_version;
++        };
++        archive_restore_ = owner.publication_ && !owner.options_.disk_mib && !plan.restore.empty() &&
++            std::all_of(plan.next.blocks.begin(), plan.next.blocks.end(),
++                        [&](const auto& chosen) { return current(chosen.block); });
++        if (!archive_restore_ || !plan.spill.empty()) {
++            uint64_t at = 0;
++            for (auto id : owner.resident_) {
++                old_.emplace(id,at);
++                at += owner.block(uint32_t(id)).valid_tokens;
++            }
+         }
+         const auto writes = owner.io_stats().written_bytes;
+         auto reservation = owner.storage_->reserve(uint64_t(plan.spill.size()) * owner.descriptor_.layout.record_bytes);
+         if (owner.io_stats().written_bytes > writes) owner.check_fault("disk_write");
+         for (const auto& b : plan.spill) staged_.emplace_back(uint32_t(b.id), reservation.allocate(size_t(owner.descriptor_.layout.record_bytes)));
+-        for (const auto& b : plan.restore) {
+-            require(b.id < owner.archive_.size() && owner.host_versions_[size_t(b.id)] == b.content_version,
+-                    "KVMem restore has no current Host source");
+-            leases_.emplace(b.id, owner.archive_[size_t(b.id)].lease());
++        if (archive_restore_) {
++            ++owner.archive_restores_;
++            leases_.reserve(plan.next.blocks.size());
++            for (const auto& chosen : plan.next.blocks)
++                leases_.emplace(chosen.block.id, owner.archive_[chosen.block.id].lease());
++        } else {
++            for (const auto& b : plan.restore) {
++                require(current(b), "KVMem restore has no current Host source");
++                leases_.emplace(b.id, owner.archive_[b.id].lease());
++            }
+         }
+         const char* d2d_env = std::getenv("KVMEM_POLY_INPLACE_D2D");
+-        bool can_d2d = !owner.options_.verify && plan_.restore.empty() &&
+-                       !(d2d_env && std::atoi(d2d_env) == 0);
++        const bool allow_d2d = !d2d_env || std::atoi(d2d_env) != 0;
++        // As in vLLM restore_reuse, only reuse proven resident, complete
++        // pages. Native PolyStrata K/V does not require a RoPE rewrite here.
++        // Stage cold rows in the unused reserve, never beyond B + R.
++        if (archive_restore_ && allow_d2d && !owner.resident_.empty() &&
++            plan.spill.empty() && plan.budget.reserve_tokens >= owner.block_tokens) {
++            reuse_ = plan.next.plan_restore(owner.resident_, owner.block_tokens);
++            if (reuse_) {
++                for (const auto& move : reuse_->moves)
++                    d2d_moves_.push_back({move.src, move.dst, move.rows});
++                max_rows_ = std::min(max_rows_, plan.budget.reserve_tokens);
++            }
++        }
++        bool can_d2d = !owner.options_.verify && plan_.restore.empty() && allow_d2d;
+         if (can_d2d) {
+             uint64_t prev_src_end = 0;
+             uint64_t prev_dst_end = 0;
+@@ -1242,6 +1498,8 @@ public:
+                     d2d_moves_.push_back({uint32_t(src), uint32_t(dst), rows});
+                 }
+             }
++        }
++        if (in_place_d2d_ || archive_restore_) {
+             spill_items_.reserve(plan_.spill.size());
+             for (size_t i = 0; i < plan_.spill.size(); ++i) {
+                 const auto& b = plan_.spill[i];
+@@ -1252,10 +1510,9 @@ public:
+             }
+             std::sort(spill_items_.begin(), spill_items_.end(),
+                       [](const SpillItem& a, const SpillItem& b) { return a.gpu_row < b.gpu_row; });
+-            owner.ensure_staging(std::min<uint64_t>(spill_rows_, kSpillChunkRows), 0);
+-        } else {
+-            owner.ensure_staging(owner.visible_, std::min(max_rows_, plan.next.visible_tokens));
+         }
++        owner.ensure_staging(in_place_d2d_ || archive_restore_ ? std::min<uint64_t>(spill_rows_, kSpillChunkRows) : owner.visible_,
++                             in_place_d2d_ ? 0 : std::min(max_rows_, plan.next.visible_tokens));
+         owner.check_fault("prepare");
+         // Stable VMM addresses remain engine-owned. Commit the physical
+         // entitlement before starting any transfer, including future R rows.
+@@ -1265,7 +1522,7 @@ public:
+     ~KvmemTransfer() override { if (!finished_) abort(); }
+     void start_spill() override {
+         require(phase_ == 0 && !finished_, "KVMem spill started outside the prepared phase");
+-        if (in_place_d2d_) {
++        if (in_place_d2d_ || archive_restore_) {
+             size_t idx = 0;
+             while (idx < spill_items_.size()) {
+                 size_t end_idx = idx;
+@@ -1305,7 +1562,7 @@ public:
+                     const auto& it = spill_items_[k];
+                     auto& record = staged_[it.staged_index].second;
+                     uint8_t* rec_dst = record.writable_data();
+-                    std::memset(rec_dst, 0, record.size());
++                    if (it.rows != owner_.block_tokens) std::memset(rec_dst, 0, record.size());
+                     size_t offset = 0;
+                     for (const auto& plane : owner_.descriptor_.layout.planes) {
+                         const size_t row = size_t(plane.token_stride);
+@@ -1353,6 +1610,12 @@ public:
+             phase_ = 3;
+             return;
+         }
++        if (reuse_) {
++            restore_missing();
++            owner_.check_fault("restore");
++            phase_ = 3;
++            return;
++        }
+         if (owner_.io_queue_) {
+             queue_slice();
+             phase_ = 2;
+@@ -1364,6 +1627,45 @@ public:
+             phase_ = 3;
+         }
+     }
++    void restore_missing() {
++        require(owner_.stamp_ == plan_.expected, "KVMem restore belongs to a stale session");
++        destructive_ = true;
++        owner_.compact_view(d2d_moves_);
++        const auto scratch = uint32_t(plan_.budget.selected_tokens);
++        const auto& reads = reuse_->reads;
++        for (size_t i = 0; i < reads.size();) {
++            d2d_moves_.clear();
++            uint32_t rows = 0;
++            const size_t from = i;
++            while (i < reads.size() && rows + reads[i].rows <= max_rows_) {
++                d2d_moves_.push_back({scratch + rows, reads[i].dst, reads[i].rows});
++                rows += reads[i++].rows;
++            }
++            require(rows > 0, "KVMem restore slice cannot fit one block");
++            // Pack only the missing pages, in the same native plane order
++            // as a full restore. The final partial page is never reused.
++            auto* dst = owner_.in_;
++            for (const auto& plane : owner_.descriptor_.layout.planes) {
++                for (size_t j = from; j < i; ++j) {
++                    const size_t count = size_t(reads[j].rows) * plane.token_stride;
++                    leases_.at(reads[j].id).read(size_t(plane.offset), dst, count);
++                    dst += count;
++                }
++            }
++            owner_.restore_view(owner_.in_, scratch, rows);
++            owner_.compact_view(d2d_moves_);
++        }
++        if (owner_.options_.verify) {
++            // Compare the complete result (including all on-device moves)
++            // with an independent assembly from the authoritative records.
++            while (first_ < plan_.next.visible_tokens) {
++                const auto rows = slice_rows();
++                fill_restore();
++                verify_slice(rows);
++                first_ += rows;
++            }
++        }
++    }
+     uint64_t slice_rows() const {
+         return std::min(max_rows_,plan_.next.visible_tokens-first_);
+     }
+@@ -1380,17 +1682,18 @@ public:
+             const uint64_t end = std::min<uint64_t>(first_+rows,chosen.compact_start+b.valid_tokens);
+             if (begin >= end) continue;
+             const uint64_t block_row = begin-chosen.compact_start;
++            const auto found = archive_restore_ ? old_.end() : old_.find(b.id);
++            const auto* lease = found == old_.end() ? &leases_.at(b.id) : nullptr;
+             size_t offset=0;
+             for (size_t p = 0; p < owner_.descriptor_.layout.planes.size(); ++p) {
+                 const auto& plane=owner_.descriptor_.layout.planes[p];
+                 const size_t row=plane.token_stride;
+                 auto* dst = owner_.in_ + offset*rows + (begin-first_)*row;
+-                const auto found = old_.find(b.id);
+-                if (found != old_.end())
++                if (!lease)
+                     std::memcpy(dst, owner_.out_ + offset*owner_.visible_ + (found->second+block_row)*row, size_t(end-begin)*row);
+                 else {
+-                    if (!leases_.at(b.id).data()) owner_.check_fault("disk_read");
+-                    leases_.at(b.id).read(size_t(plane.offset)+block_row*row,dst,size_t(end-begin)*row);
++                    if (!lease->data()) owner_.check_fault("disk_read");
++                    lease->read(size_t(plane.offset)+block_row*row,dst,size_t(end-begin)*row);
+                 }
+                 offset+=row;
+             }
+@@ -1401,29 +1704,31 @@ public:
+         // Publish current Host sources before any destructive device writes.
+         for (auto& item : staged_) {
+             owner_.archive_[item.first] = std::move(item.second);
++            if (item.first < owner_.origins_.size()) owner_.origins_[item.first].reset();
+             owner_.host_versions_[item.first] = owner_.versions_[item.first];
+         }
+         staged_.clear();
+         destructive_ = true;
+         const auto rows = slice_rows();
+         owner_.restore_view(owner_.in_,first_,rows);
+-        if (owner_.options_.verify && rows) {
+-            const uint8_t* expected = owner_.in_;
+-            std::vector<uint8_t> plane_copy;
+-            for (size_t p = 0; p < owner_.payload_.size(); ++p) {
+-                const size_t stride = owner_.descriptor_.layout.planes[p].token_stride;
+-                plane_copy.resize(rows*stride);
+-                ck(cudaMemcpy(plane_copy.data(),owner_.payload_[p]+first_*stride,plane_copy.size(),
+-                              cudaMemcpyDeviceToHost),"KVMem restore verification");
+-                require(std::memcmp(expected,plane_copy.data(),plane_copy.size())==0,
+-                        "KVMem restored native bytes differ");
+-                view_download_dma.fetch_add(plane_copy.size(),std::memory_order_relaxed);
+-                expected += plane_copy.size();
+-            }
+-        }
++        if (owner_.options_.verify && rows) verify_slice(rows);
+         first_ += rows;
+         owner_.check_fault("restore");
+     }
++    void verify_slice(uint64_t rows) {
++        const uint8_t* expected = owner_.in_;
++        std::vector<uint8_t> plane_copy;
++        for (size_t p = 0; p < owner_.payload_.size(); ++p) {
++            const size_t stride = owner_.descriptor_.layout.planes[p].token_stride;
++            plane_copy.resize(rows*stride);
++            ck(cudaMemcpy(plane_copy.data(),owner_.payload_[p]+first_*stride,plane_copy.size(),
++                          cudaMemcpyDeviceToHost),"KVMem restore verification");
++            require(std::memcmp(expected,plane_copy.data(),plane_copy.size())==0,
++                    "KVMem restored native bytes differ");
++            view_download_dma.fetch_add(plane_copy.size(),std::memory_order_relaxed);
++            expected += plane_copy.size();
++        }
++    }
+     void publish(const kvmem::ExecutionView& view) override {
+         require(phase_ == 3 && !finished_, "KVMem view published before restore completed");
+         require(owner_.stamp_ == plan_.expected, "KVMem completion belongs to a stale session");
+@@ -1470,6 +1775,8 @@ private:
+     kvmem::StorageTicket read_;
+     bool destructive_ = false, finished_ = false;
+     bool in_place_d2d_ = false;
++    bool archive_restore_ = false;
++    std::optional<kvmem::ExecutionView::Restore> reuse_;
+     uint64_t spill_rows_ = 0;
+     std::vector<SpillItem> spill_items_;
+     std::vector<KvmemRowMove> d2d_moves_;
+@@ -1496,10 +1803,15 @@ std::unique_ptr<kvmem::MemoryTransfer> KvmemMemory::prepare(const kvmem::Working
+                 plan.next.blocks[i].compact_start == checked.next.blocks[i].compact_start,
+                 "KVMem transfer has an invalid compact mapping");
+     require(plan.device_tokens_required <= uint64_t(capacity()), "KVMem plan exceeds native allocation");
++    // A direct MemorySession user may have planned against the previous
++    // catalog without calling exchange(). Preserve that plan and fence the
++    // shared pinned slots before prepare can resize them.
++    if (download_ && download_->frontier()) download_->discard();
+     return std::make_unique<KvmemTransfer>(*this, plan);
+ }
+ void KvmemMemory::exchange(const std::vector<uint64_t>& selected) {
+     if (selected == resident_) return;
++    publish_archive(); // finish D2H before planning spills or overwriting compact slots
+     kvmem::MemorySession session(shared_from_this());
+     session.prepare(stamp_, selected, mandatory(),
+         {restoring_view_?uint64_t(capacity()):options_.budget, restoring_view_?0:options_.reserve,
+@@ -1742,6 +2054,7 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+         return report;
+     }
+ 
++    drain_capture();
+     auto scores = std::move(blend.scores);
+     if (options_.graph_alpha)
+         scores = kvmem::propagate_query_scores(scores, frame, graph_, options_.graph_alpha);
+@@ -1899,6 +2212,7 @@ KvmemCheckpoint KvmemMemory::checkpoint() {
+             micros(state_start-manifest_start),bytes,micros(std::chrono::steady_clock::now()-state_start),out_bytes_,in_bytes_);
+     }
+     state_images.fetch_add(bytes,std::memory_order_relaxed);
++    drain_capture();
+     cp.mean_tail = statistics_->mean_checkpoint(uint32_t(stamp_.frontier));
+     cp.retrieval = selector_->retrieval_checkpoint();
+     cp.transfers = transfers_;
+@@ -2006,6 +2320,8 @@ void KvmemMemory::recover_checkpoint(const KvmemCheckpoint& cp) {
+     }
+ }
+ void KvmemMemory::rewind_state(const KvmemCheckpoint& cp, bool archive_current) {
++    if (!archive_current && download_) download_->reset();
++    drain_capture();
+     if (archive_current) archive_resident();
+     truncate_catalog(cp);
+     const auto& root = cp.state_root();
+@@ -2036,6 +2352,7 @@ void KvmemMemory::rewind_state(const KvmemCheckpoint& cp, bool archive_current)
+     }
+ }
+ void KvmemMemory::truncate_catalog(const KvmemCheckpoint& cp) {
++    drain_capture();
+     const uint64_t frontier = cp.identity.stamp.frontier;
+     const auto count = pages(frontier);
+     resident_.erase(std::remove_if(resident_.begin(), resident_.end(), [count](uint64_t id) { return id >= count; }), resident_.end());
+@@ -2081,6 +2398,7 @@ void KvmemMemory::truncate_catalog(const KvmemCheckpoint& cp) {
+     ++stamp_.history_revision; ++stamp_.view_version; ++stamp_.execution_history;
+ }
+ KvmemParked KvmemMemory::park(const KvmemCheckpoint& cp) {
++    drain_capture();
+     require(stamp_.valid && !transaction_ && !engine_.memory_window_ && !engine_.memory_drafting_ && cp.identity.backend == descriptor_.identity &&
+             cp.identity.layout == descriptor_.layout && cp.identity.stamp.session == stamp_.session &&
+             cp.identity.stamp.frontier <= stamp_.frontier && cp.state_size() == engine_.state_bytes(),
+@@ -2147,6 +2465,7 @@ KvmemParked KvmemMemory::fork(const KvmemParked& source) {
+     return result;
+ }
+ void KvmemMemory::enter(KvmemParked&& parked, const KvmemCheckpoint& cp) {
++    drain_capture();
+     require(!transaction_ && archive_.empty() && versions_.empty() && resident_.empty() &&
+             parked.identity.backend == descriptor_.identity && parked.identity.layout == descriptor_.layout &&
+             parked.identity.stamp.valid && parked.identity.stamp.session == cp.identity.stamp.session &&
+@@ -2190,6 +2509,7 @@ void KvmemMemory::freeze_full_query() {
+     query_capture_=false;
+ }
+ void KvmemMemory::finish_query() {
++    drain_capture();
+     if (query_frozen_) {
+         require(stamp_.frontier>=uint64_t(query_end_),"KVMem Query replay is incomplete");
+         selector_->commit_retrieval_round();
+@@ -2253,7 +2573,6 @@ void KvmemMemory::accept_capture(int n,const float* mass,uint32_t stride) {
+             feedback_.observe_prefill(uint64_t(capture_begin_),uint64_t(capture_begin_)+uint64_t(n),uint32_t(n),
+                 accepted_attention_,capture_pages_);
+     }
+-    graph_.include_feedback(feedback_.snapshot().bytes());
+ }
+ void KvmemMemory::trace(const char* event) const {
+     if (!options_.verify) return;
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index dba33e2a525050f223c0a084a45d65dfdd0273d3..e90811fcd6758c435613c2af0303777f48153f9b 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -14,6 +14,7 @@
+ #include "kvmem/tool_refresh_policy.hpp"
+ #include "kvmem/retrieval_options.hpp"
+ #include "kvmem/graph_recall.hpp"
++#include "kvmem/native_kv_payload.hpp"
+ #include "kvmem/page_softmax_cuda.hpp"
+ 
+ #include <cstdint>
+@@ -25,6 +26,8 @@ namespace strata::poly {
+ class Engine;
+ struct KvmemRowMove;
+ 
++struct KvmemCapturePool;
++
+ struct KvmemOptions {
+     uint32_t block_tokens = 32; // startup-fixed token management granularity
+     uint32_t budget = 0, reserve = 1024;
+@@ -166,13 +169,21 @@ public:
+ 
+     void reset();
+     void before(int n);
++    void stage_prefill(uint64_t end);
++    void publish_archive();
+     void admit(uint64_t tokens) const;
+     uint64_t checkpoint_charge() const;
+     uint64_t checkpoint_ram_required() const {
+         return checkpoint_charge()+(disk_limit()?(uint64_t(pages(capacity()))+1)*descriptor_.layout.record_bytes:0);
+     }
+     uint64_t request_payload(uint64_t tokens) const;
+-    void commit(int n, const float* keys, size_t key_layer_stride, const float* query, const float* query_rows = nullptr, size_t query_stride = 0);
++    void commit(int n, const float* keys, size_t key_layer_stride, const float* query, const float* query_rows = nullptr, size_t query_stride = 0,
++                uint32_t device_window = 0);
++    bool try_commit_window(int n, const float* device_keys, uint32_t window);
++    void drain_capture() {
++        if (publication_) publication_->drain();
++        publish_archive();
++    }
+     int64_t compact_position(int64_t logical) const;
+     int64_t visible_tokens() const noexcept { return visible_; }
+     int capacity() const;
+@@ -318,6 +329,15 @@ private:
+     std::vector<float> query_rows_;
+     kvmem::QueryScoreFrame query_frame_;
+     kvmem::GraphSnapshot graph_;
++    std::shared_ptr<KvmemCapturePool> capture_pool_;
++    std::unique_ptr<kvmem::MemorySession::Capture> publication_;
++    uint64_t captures_ = 0, window_downloads_ = 0, archive_slices_ = 0;
++    std::unique_ptr<kvmem::NativeKvArchive::Writer> download_;
++    uint32_t capture_alignment_ = 1;
++    uint64_t staged_pages_ = 0, staged_batches_ = 0, early_batches_ = 0, decode_batches_ = 0;
++    uint64_t archive_waits_ = 0, archive_restores_ = 0, archive_skips_ = 0;
++    void capture_prefix(uint64_t first, uint64_t end, bool provisional, bool flush);
++    void commit_statistics(int, const float*, size_t stride, uint32_t device_window);
+     kvmem::AttentionFeedback feedback_;
+     kvmem::OutputSampleState output_samples_;
+     std::shared_ptr<kvmem::PageSoftmaxCuda> cuda_recall_;
+diff --git a/engine/src/poly/kvmem_capture.cu b/engine/src/poly/kvmem_capture.cu
+index 4f3c97ea11cc5eafa3aaff7cd2cc1bcb476ff878..72c989e532cb26ec0f8340b3e8f0e3b728258cda 100644
+--- a/engine/src/poly/kvmem_capture.cu
++++ b/engine/src/poly/kvmem_capture.cu
+@@ -415,10 +415,9 @@ void kvmem_inkling_page_mass(const float* query,const uint16_t* keys,const float
+ }
+ 
+ namespace {
+-// Each block owns one (plane, byte-stripe) slice exclusively so no two blocks
+-// ever touch overlapping bytes. Within each block, moves are processed in
+-// ascending dst_row order with dst_row < src_row in disjoint chunks of at most
+-// (src_row - dst_row) rows separated by __syncthreads().
++// Each block owns one (plane, byte-stripe) slice exclusively.
++// Each stripe executes moves in order. Left shifts may overlap and are
++// split into disjoint chunks. Right shifts have disjoint source and destination.
+ __global__ void compact_planes_kernel(uint8_t* const* planes, const size_t* strides,
+                                       const KvmemRowMove* moves, int n_moves) {
+     const int plane = int(blockIdx.x);
+@@ -440,7 +439,7 @@ __global__ void compact_planes_kernel(uint8_t* const* planes, const size_t* stri
+         const uint32_t src0 = moves[m].src_row;
+         const uint32_t dst0 = moves[m].dst_row;
+         const uint32_t total = moves[m].rows;
+-        const uint32_t shift = src0 - dst0;
++        const uint32_t shift = src0 > dst0 ? src0 - dst0 : total;
+         uint32_t done = 0;
+         while (done < total) {
+             const uint32_t take = (total - done) < shift ? (total - done) : shift;
+diff --git a/engine/src/poly/kvmem_capture.hpp b/engine/src/poly/kvmem_capture.hpp
+index 74309ad296f2b37b78c581e201e6118a2fbe7c10..83b8c0a3c4ee77b800618e4f0a28ccd96733d011 100644
+--- a/engine/src/poly/kvmem_capture.hpp
++++ b/engine/src/poly/kvmem_capture.hpp
+@@ -25,8 +25,9 @@ struct KvmemRowMove {
+     uint32_t rows;
+ };
+ 
+-// In-place left-shifting GPU compaction across all KV planes.
+-// Precondition: moves are sorted by ascending dst_row and ascending non-overlapping src_row, with dst_row < src_row.
++// In-place GPU compaction across all KV planes. Moves must be ordered so
++// no destination overwrites a later source. A single move may overlap only
++// when shifting left. Right shifts are disjoint one-page copies, last first.
+ void kvmem_compact_planes(uint8_t* const* device_planes,const size_t* device_strides,int n_planes,
+     const KvmemRowMove* device_moves,int n_moves,void* stream);
+ }
+diff --git a/engine/src/poly/kvmem_sessions.cpp b/engine/src/poly/kvmem_sessions.cpp
+index 5e4df536f8b7b7f1b6895552538cea90ffe2940d..1c7e521ae9b502aa5ea3ff159d48f5e56b109d5e 100644
+--- a/engine/src/poly/kvmem_sessions.cpp
++++ b/engine/src/poly/kvmem_sessions.cpp
+@@ -38,6 +38,7 @@ std::shared_ptr<KvmemCheckpoint> KvmemSessions::checkpoint(KvmemMemory& memory,
+     // output crosses the threshold. Gate the whole completed history instead.
+     if (!required && memory.stamp().valid && !history.would_retain(memory.stamp().frontier, purpose))
+         return {};
++    memory.publish_archive(); // reconcile reservations before calculating remaining checkpoint quota
+     if (!memory.checkpoint_charge()) return std::make_shared<KvmemCheckpoint>(memory.checkpoint());
+     const auto exhausted = [] { return kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded,
+         "KVMem required checkpoint exceeds remaining Host state capacity"); };
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index dc951e186da8b9f325fa2af3818cacf577b04937..43bd03e0815e981491cc6a5f8fb6b305c6b32ea4 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1301,8 +1301,15 @@ struct Session {
+                         engine.reset();
+                     } else {
+                         const auto stamp = engine.memory().stamp();
+-                        const bool live_clean = stamp.valid && !engine.memory().replaying() &&
++                        bool live_clean = stamp.valid && !engine.memory().replaying() &&
+                             stamp.frontier == managed_history.size();
++                        if (live_clean) {
++                            try { engine.memory().drain_capture(); }
++                            catch (const std::exception& error) {
++                                std::fprintf(stderr, "KVMEM_CANCEL capture failed: %s\n", error.what());
++                                live_clean = false;
++                            }
++                        }
+                         if (live_clean && managed_history.size() > 0) {
+                             // Cancelled cleanly between chunks: live GPU/Host state at
+                             // stamp.frontier is intact; clear transient Query state only.
+@@ -1763,6 +1770,9 @@ struct Session {
+             }
+         }
+         flush_decode_window(true);
++#ifdef STRATA_KVMEM
++        if (managed) engine.memory().drain_capture();
++#endif
+         r.decode_ms = ms_since(t0);
+ #ifdef STRATA_KVMEM
+         if(history_reuse)managed_sessions.complete(engine.memory(),managed_history);
+@@ -2479,6 +2489,9 @@ int serve(Session& ss) {
+     // Only committed inputs are in held and in the retained checkpoint. The last emitted token is still pending.
+     const auto finish_slot = [&](size_t b, const char* finish) {
+         Slot& sl = slots[b];
++#ifdef STRATA_KVMEM
++        if (engine.kvmem_enabled()) engine.drain_sequence_capture(int(b) + 1);
++#endif
+         std::printf("BDONE %zu %lld %s %.1f", b, sl.produced, finish, ms_since(sl.t0));
+ #ifdef STRATA_KVMEM
+         if (dspark_slots) std::printf(" drafts=%lld:%lld", sl.drafts_offered, sl.drafts_accepted);
+diff --git a/engine/src/poly/qwen35.cpp b/engine/src/poly/qwen35.cpp
+index baf2111d3b1a2f62ca950d6dafd4f4e9e211e06a..e8c4e89dcbf1a1347b4541299b81695d82b24a41 100644
+--- a/engine/src/poly/qwen35.cpp
++++ b/engine/src/poly/qwen35.cpp
+@@ -679,6 +679,7 @@ void Qwen35::commit_memory_capture(int n) {
+         capture?size_t(opt_.memory.query_max_tokens)*n_head_*head_dim_:0);
+ }
+ void Qwen35::commit_memory_window(int n) {
++    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) return;
+     // Provisional rows are kept individually, including separate halves of a
+     // recorded window. Transfer the tiny window once and reduce its accepted
+     // prefix on the CPU, avoiding a kernel per layer followed by a pitched copy.
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 7e9317375c1a98e5eab4183d7b4cf8561ea4993d..9f72a010e140b189e1c26a145483a84101cf1779 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2248,6 +2248,10 @@ void Qwen4::commit_memory_capture(int n) {
+ 
+ void Qwen4::commit_memory_window(int n) {
+     const size_t width = size_t(n_kv_) * head_dim_;
++    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) {
++        memory_output_q_ready_ = false;
++        return;
++    }
+     ck(cudaMemcpyAsync(h_memory_window_keys_, memory_window_keys_, size_t(n_attn_) * opt_.window * width * sizeof(float),
+                        cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window keys");
+     const auto& attention = memory_feedback_.at(size_t(bound_));
+diff --git a/engine/tools/poly_elastic_test.cpp b/engine/tools/poly_elastic_test.cpp
+index 17f1a9b6a06676a148bac5087af6631b836ce7f4..c58169334922ab0c4d5a1e6682b578d272e041c7 100644
+--- a/engine/tools/poly_elastic_test.cpp
++++ b/engine/tools/poly_elastic_test.cpp
+@@ -19,6 +19,7 @@ struct KvmemTestAccess {
+         return result;
+     }
+     static std::vector<float> means(KvmemMemory& m) {
++        m.drain_capture();
+         std::vector<float> result(m.versions_.size() * m.planes_.size() * m.key_width_);
+         for (uint32_t b=0; b<m.versions_.size(); ++b)
+             for (uint32_t il=0; il<m.planes_.size(); ++il)
+diff --git a/engine/tools/poly_kvmem_mtp_test.cpp b/engine/tools/poly_kvmem_mtp_test.cpp
+index 824c8ef11a456286280b071bacba28dc9469d287..1b3ab718b1bc5ddc45fbad39e590c7870e7221aa 100644
+--- a/engine/tools/poly_kvmem_mtp_test.cpp
++++ b/engine/tools/poly_kvmem_mtp_test.cpp
+@@ -29,11 +29,15 @@ struct ElasticTestAccess {
+ struct KvmemTestAccess {
+     static size_t staging_bytes(const KvmemMemory& m) { return m.out_bytes_+m.in_bytes_; }
+     static kvmem::AttentionFeedbackSnapshot feedback(const KvmemMemory& m) { return m.feedback_.snapshot(); }
+-    static void check_archive(KvmemMemory& m) {
++    static void check_archive(KvmemMemory& m, bool current_only=false) {
+         const auto native=kv(m);
+         uint64_t at=0;
+         for(auto id:m.resident_) {
+             const auto b=m.block(uint32_t(id));
++            if(current_only && m.host_versions_[size_t(id)]!=m.versions_[size_t(id)]) {
++                at+=b.valid_tokens;
++                continue;
++            }
+             if(m.host_versions_[size_t(id)]!=m.versions_[size_t(id)])
+                 throw std::runtime_error("archive retained a stale record");
+             auto lease=m.archive_[size_t(id)].lease();
+@@ -48,12 +52,31 @@ struct KvmemTestAccess {
+             at+=b.valid_tokens;
+         }
+     }
++    static void restore_cold_pages(KvmemMemory& m) {
++        if (!m.staged_pages_ || !m.staged_batches_)
++            throw std::runtime_error("prefill failed to run the async spill path");
++        auto chosen = m.mandatory();
++        const size_t required = chosen.size();
++        for (uint64_t id = 0; id < m.versions_.size() && chosen.size() < m.options_.budget / m.block_tokens; ++id)
++            if (!std::binary_search(m.resident_.begin(), m.resident_.end(), id) &&
++                std::find(chosen.begin(), chosen.end(), id) == chosen.end())
++                chosen.push_back(id);
++        if (chosen.size() == required) throw std::runtime_error("no cold pages to restore");
++        std::sort(chosen.begin(), chosen.end());
++        const auto before = m.restored_bytes_;
++        m.exchange(chosen);
++        if (m.restored_bytes_ == before) throw std::runtime_error("restore did not upload KV");
++        check_archive(m);
++        std::cout << "PASS prefill_spill pages=" << m.staged_pages_ << " cold_pages=" << chosen.size() - required
++                  << " restored_bytes=" << m.restored_bytes_ - before << '\n';
++    }
+     static std::vector<uint8_t> kv(KvmemMemory& m) {
+         std::vector<uint8_t> bytes(m.visible_ * (m.descriptor_.layout.record_bytes/m.block_tokens));
+         m.save_view(bytes.data());
+         return bytes;
+     }
+     static std::vector<float> means(KvmemMemory& m) {
++        m.drain_capture();
+         std::vector<float> values(m.versions_.size() * m.planes_.size() * m.key_width_);
+         for (uint32_t b = 0; b < m.versions_.size(); ++b)
+             for (uint32_t il = 0; il < m.planes_.size(); ++il)
+@@ -103,8 +126,8 @@ static std::vector<uint8_t> checkpoint_bytes(const strata::poly::KvmemCheckpoint
+ int main(int argc,char** argv) {
+     try {
+         if (argc < 2) throw std::runtime_error(
+-            "usage: poly_kvmem_mtp_test MODEL.gguf [--window 2..8] [--dmtp DIR] [--elastic-experts] [--elastic-headroom-test] [--no-graphs] [--disk-path DIR]");
+-        bool one_case=false,archive_chunks=false;
++            "usage: poly_kvmem_mtp_test MODEL.gguf [--window 2..8] [--archive-chunks|--prefill-spill] [--dmtp DIR] [--elastic-experts] [--elastic-headroom-test] [--no-graphs] [--disk-path DIR]");
++        bool one_case=false,archive_chunks=false,prefill_spill=false;
+         Options opt;
+         opt.model=argv[1]; opt.max_context=1024; opt.threads=8; opt.stage_mib=512;
+         opt.stage_ahead=0; opt.cpu_share=0;
+@@ -115,6 +138,7 @@ int main(int argc,char** argv) {
+         for (int i=2;i<argc;++i) {
+             const std::string arg=argv[i];
+             if(arg=="--one-case")one_case=true;
++            else if(arg=="--prefill-spill")prefill_spill=true;
+             else if(arg=="--archive-chunks")archive_chunks=true;
+             else if (arg == "--no-graphs") opt.graphs=false;
+             else if (arg == "--elastic-experts") opt.elastic_experts=true;
+@@ -140,6 +164,10 @@ int main(int argc,char** argv) {
+             opt.max_context=16384;opt.memory.budget=8192;opt.memory.reserve=512;
+             opt.prompt_batch=512;opt.stage_ahead=2048;
+         }
++        if(prefill_spill) {
++            opt.max_context=8192;opt.memory.budget=1024;opt.memory.reserve=256;
++            opt.prompt_batch=256;opt.stage_ahead=2048;
++        }
+         auto engine=Engine::open(opt);
+         check(KvmemTestAccess::staging_bytes(engine->memory())==0,"unused transfer buffers were pinned at load");
+         check(engine->drafts(),"model has no usable MTP block");
+@@ -156,6 +184,21 @@ int main(int argc,char** argv) {
+         // and scheduling. Auto-tuned CPU/GPU routing can otherwise change even
+         // old prefix KV bytes. Exercise actual elastic growth separately below.
+         ElasticTestAccess::freeze(*engine,true);
++        if(prefill_spill) {
++            std::vector<int32_t> tokens(4096 + 17);
++            for (size_t i=0;i<tokens.size();++i) tokens[i]=100+int(i*31%479);
++            for (size_t at=0;at<tokens.size();) {
++                const int n=std::min<int>(std::min(256,engine->max_read()),int(tokens.size()-at));
++                check(engine->read(tokens.data()+at,n),"prefill spill read cancelled");
++                at+=n;
++                // Check each completed writeback before pressure can evict it.
++                KvmemTestAccess::check_archive(engine->memory(), true);
++            }
++            engine->memory().checkpoint();
++            KvmemTestAccess::check_archive(engine->memory());
++            KvmemTestAccess::restore_cold_pages(engine->memory());
++            return 0;
++        }
+         if(archive_chunks) {
+             std::vector<int32_t> tokens(4161);
+             for(size_t i=0;i<tokens.size();++i)tokens[i]=100+int(i%32);

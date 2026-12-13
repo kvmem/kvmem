@@ -1,7 +1,7 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.10` at
-`df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.13` at
+`7c055a76967ea96006c82a996472f66daf0cad96`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
 Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
@@ -18,6 +18,18 @@ Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
 and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
+
+Set `KVMEM_ASYNC_CAPTURE=1` for background publication.
+The engine shares two queues for accepted statistics and bulk transfers.
+Each request uses [MemorySession::Capture](../kvmem/include/kvmem/memory_contract.hpp)
+to publish its accepted prefix in order across working-set changes. Both
+inline and background updates call [GraphSnapshot::accept](../kvmem/include/kvmem/graph_recall.hpp)
+to advance Mean-K and the attention graph together.
+[NativeKvArchive::Writer](../kvmem/include/kvmem/native_kv_payload.hpp)
+keeps partially filled records private until the engine confirms the
+session, frontier and versions. The adapter supplies layout constraints,
+GPU buffers and completion events. An exchange still waits for any required
+bytes before publishing the next view.
 
 `qwen4exp` under KVMem preserves its QSA sparse indexer (`idx_pool` managed as a
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE

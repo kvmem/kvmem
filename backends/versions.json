@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.13",
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "79e316d350fb444a34e00cad89bb9e1f7e1fb9c0",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 11-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "dac114e7d333ec98b00823c5e7b60df8db0ff149",
     "patches": [
       {
         "id": "kvmem-core",
@@ -363,6 +363,16 @@
         ],
         "after_tree": "79e316d350fb444a34e00cad89bb9e1f7e1fb9c0",
         "source": "Split pure prefill compute time from KVMem management overhead (restore, paging/eviction, checkpoint, recall/tool-refresh) in strata-poly PP/DONE lines, serve timings, and monitor snapshots while preserving end-to-end prompt_ms."
+      },
+      {
+        "id": "async-capture",
+        "path": "backends/patches/polystrata-poly13-async-capture.patch",
+        "sha256": "ac0a80d96777f3569c9acf67e7db3fa5e652cdc7e77a60d172baeb943614a875",
+        "requires": [
+          "prefill-kvmem-timing"
+        ],
+        "after_tree": "dac114e7d333ec98b00823c5e7b60df8db0ff149",
+        "source": "Use MemorySession capture queues, NativeKvArchive writers and GraphSnapshot acceptance for asynchronous KV publication, continuous archival and host-backed refresh."
       }
     ]
   }
