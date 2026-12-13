@@ -429,6 +429,9 @@ state and Mean-K, including the additional 31- and 159-token prefix cases.
 
 ## Attention acceleration
 
+Managed Qwen4 batch attention uses the per-slot path so that each row uses
+its own compact KV positions and records its own key sums and page feedback.
+
 The Python launcher, also used by the Windows console, enables upstream
 `STRATA_FATTN=1` and `STRATA_FDEC=1` by default. These select flash attention
 for prefill and tensor-core attention for decode when the worker supports them.

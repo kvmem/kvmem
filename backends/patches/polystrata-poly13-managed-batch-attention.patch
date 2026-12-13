@@ -1,0 +1,19 @@
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 7e9317375c1a98e5eab4183d7b4cf8561ea4993d..b5b937450a6604813d513597860cdfe96c5d677a 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -4706,7 +4706,13 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+     // covers ALL 4 KV formats (nvfp4, q8_0, q4_0, fp16), single-token and multi-token --batch-mtp windows,
+     // and both dense causal and mixed/sparse QSA batches in ONE attention launch + fused gate/Q8_1 quant.
+     // STRATA_POLY_MULTI_SEG_ATTN=0 rolls back to the exact stock per-slot loop below.
+-    if (!basinkv_on() && ring == 0 && d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 &&
++    // Managed rows need per-sequence compact positions and the key sums
++    // and feedback captured by the per-slot attention path below.
++    if (
++#ifdef STRATA_KVMEM
++        !memory_ &&
++#endif
++        !basinkv_on() && ring == 0 && d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 &&
+         n >= 1 && n <= kQsaSegMaxRows && q4_multi_seg_attn_enabled()) {
+         const QsaSegSlot* layer_slots = d_seg_slots_ + (size_t) S.seg_idx * (size_t) seg_slot_stride_;
+         QsaSegRowMap row_map{};
