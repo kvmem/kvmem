@@ -1,0 +1,221 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 9c072179057a729e1f5b55841a8dbd7e615d3f77..7f6a0af04e0a62fe719802f61c65876e09b26bd2 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2900,6 +2900,11 @@ void Engine::copy_seq(int from, int to) {
+     if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("copy_seq: no such sequence");
+     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
+     if (from != to) {
++#ifdef STRATA_KVMEM
++        if (memory_ready_) {
++            if (auto* target = sequence_memory(to)) target->discard_parked_view();
++        }
++#endif
+         OnCard here(device_, split_);
+         const int home = bound_;
+         struct RestoreBound {
+@@ -3376,6 +3381,9 @@ size_t Engine::trim_card_kv(int64_t end) {
+ #endif
+     const int64_t rows = kv_rows_for(needed);
+     if (rows >= kv_rows_) return 0;
++#ifdef STRATA_KVMEM
++    if (memory_) memory_->discard_parked_view();
++#endif
+     OnCard here(device_, split_);
+     ck(cudaDeviceSynchronize(), "the attention cache");
+     size_t freed = 0;
+@@ -9320,6 +9328,9 @@ void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
+ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+     full_graph_synced_ = false;
+     OnCard here(device_, split_);
++#ifdef STRATA_KVMEM
++    if (memory_) memory_->discard_parked_view();
++#endif
+     load_card_rows(src, from, count, first, n);
+     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
+ }
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index a8eebff246963d98d3253c79b0d6a6aaa1abeec3..8ed7516692f02dac3818ed6492ea386a21360c52 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -167,6 +167,8 @@ public:
+     kvmem::MemoryStamp stamp() const noexcept override;
+     std::unique_ptr<kvmem::MemoryTransfer> prepare(const kvmem::WorkingSetPlan&) override;
+     void invalidate() noexcept override;
++    // Native row writes and VMM releases bypass the managed view planner.
++    void discard_parked_view() noexcept { parked_view_.reset(); }
+ 
+     void reset();
+     void before(int n);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 31d1eb186f6c1006c23cbfb8a4674e14f0b4c270..e80b311feee3598532a38ab36c974119e29d17cc 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -2976,6 +2976,10 @@ int serve(Session& ss) {
+             if (engine.kvmem_enabled()) {
+                 ++steps;
+                 const double elapsed = ms_since(t0);
++                // While admitting a long cached continuation, give all
++                // writers one step per prompt piece, then fill the batch.
++                // Keep the normal time slice for cold or short reads.
++                if (direct_slots && read_in_slot && resume >= int64_t(engine.memory_options().budget)) break;
+                 if (elapsed + elapsed / steps > 0.5 * piece_ms) break;
+             }
+ #endif
+@@ -3563,6 +3567,15 @@ int serve(Session& ss) {
+         std::fflush(stdout);
+         engine.trim();
+         ss.kept.release();
++#ifdef STRATA_KVMEM
++        // YIELDED already transferred this exact prefix and its owner. Do
++        // not overwrite the parked slot with an empty admission a second time.
++        if (engine.kvmem_enabled() && admit >= 0 && r.gave_way >= 0) {
++            std::printf("BADM %d 0\n", admit);
++            std::fflush(stdout);
++            if (read_in_slot) engine.bind(0);
++        } else
++#endif
+         if (admit >= 0) {
+             Slot& sl = slots[(size_t) admit];
+             const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
+diff --git a/engine/src/poly/qsa_gdn_opt_test.cu b/engine/src/poly/qsa_gdn_opt_test.cu
+index fda39c338161555e8490d06a7c181db80cccad2d..1a20647e8f8e6fe12bf3cf9674e4ef37d65af71c 100644
+--- a/engine/src/poly/qsa_gdn_opt_test.cu
++++ b/engine/src/poly/qsa_gdn_opt_test.cu
+@@ -951,6 +951,44 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
+     std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
+ }
+ 
++void test_segmented_topk(std::mt19937& rng, cudaStream_t st) {
++    constexpr int rows = 6, block = 8, top = 512, cap = (top + 1) * block;
++    q4_qsa_select_v2_override(1);
++    for (int stride : {8192, 12288, 12289, 33792}) {
++        // Mixed dense/sparse, ties, partial last block and independent RoPE positions.
++        long long* at = d_upload(std::vector<long long>{
++            127, 65536, stride * block - 1, 55, 32771, 150001, 4095, 0, 4109, 101, 5147, 60000});
++        for (int mode : {0, 1, 2}) {
++            auto scores = make_randn(rows * stride, rng);
++            for (float& v : scores) {
++                if (mode == 1) v = (float) (rng() % 5);
++                if (mode == 2 && rng() % 8 == 0) v = std::numeric_limits<float>::quiet_NaN();
++            }
++            float* sc = d_upload(scores);
++            int32_t* ids = d_alloc<int32_t>(rows * cap);
++            int32_t* count = d_alloc<int32_t>(rows);
++            ck(cudaMemsetAsync(ids, 0xff, rows * cap * sizeof(int32_t), st), "reset reference");
++            q4_qsa_topk_seg(sc, stride, ids, cap, count, top, block, at, rows, st);
++            ck(cudaStreamSynchronize(st), "reference top-k");
++            const auto ref_ids = d_download(ids, rows * cap);
++            const auto ref_count = d_download(count, rows);
++            ck(cudaMemsetAsync(ids, 0xff, rows * cap * sizeof(int32_t), st), "reset ids");
++            ck(cudaMemsetAsync(count, 0, rows * sizeof(int32_t), st), "reset counts");
++            if (!q4_qsa_topk_seg_v2(sc, stride, ids, cap, count, top, block, at, rows, st))
++                fail("segmented top-k did not launch");
++            ck(cudaStreamSynchronize(st), "segmented top-k");
++            if (ref_count != d_download(count, rows) || ref_ids != d_download(ids, rows * cap))
++                fail("segmented top-k differs from stock");
++            cudaFree(sc);
++            cudaFree(ids);
++            cudaFree(count);
++        }
++        cudaFree(at);
++    }
++    q4_qsa_select_v2_override(-1);
++    std::printf("[PASS] segmented top-k matches stock counts and indices\n");
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -974,6 +1012,7 @@ int main() {
+     ck(cudaStreamCreate(&st), "cudaStreamCreate");
+     std::mt19937 rng(20261207u);
+ 
++    test_segmented_topk(rng, st);
+     test_default_on_and_override();
+     test_qsa_v3(rng, st);
+     test_fdec_xor(rng, st);
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 76a10e6d90d017db0df79bc84af7dced994ff905..7233dbce97c81d902c3a572dd45a5f775574fea5 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -4924,8 +4924,14 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                 for (int r = 0; r < m; ++r) sub_map.slot[r] = row_map.slot[off + r];
+                 q4_qsa_score_seg(idx_q_ + (size_t) off * iq, layer_slots, sub_map, at + 2 * off,
+                                  score_, max_blocks, max_blocks, top_blocks, idx_heads_, idx_dim_, B.idx_block, m, st_);
+-                q4_qsa_topk_seg(score_, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
+-                                qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, at + 2 * off, m, st_);
++                int32_t* ids = qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_;
++#if defined(STRATA_KVMEM) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
++                if (in_step_ && memory_step_capture_ &&
++                    q4_qsa_topk_seg_v2(score_, max_blocks, ids, qsa_sel_cap_, qsa_sel_count_ + off,
++                                       top_blocks, B.idx_block, at + 2 * off, m, st_)) continue;
++#endif
++                q4_qsa_topk_seg(score_, max_blocks, ids, qsa_sel_cap_, qsa_sel_count_ + off,
++                                top_blocks, B.idx_block, at + 2 * off, m, st_);
+             }
+         }
+ 
+diff --git a/engine/src/poly/qwen4_kernels.hpp b/engine/src/poly/qwen4_kernels.hpp
+index ba34ea2afb2620e3443067f2c1523d6fb4327aa3..3cc276296112624a2c1ba6878e8d44fd4ac4995e 100644
+--- a/engine/src/poly/qwen4_kernels.hpp
++++ b/engine/src/poly/qwen4_kernels.hpp
+@@ -410,6 +410,11 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
+                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
+ 
++/// Segmented decode uses paired KV/RoPE positions at independent offsets.
++bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
++                        int32_t* sel_count, int top_blocks, int idx_block, const long long* at,
++                        int rows, void* stream);
++
+ /// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
+ /// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
+ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+diff --git a/engine/src/poly/qwen4_qsa_select.cu b/engine/src/poly/qwen4_qsa_select.cu
+index d80670bde156bbd8fd74f22af7c0aa2b8644e626..0aff8660b08ec378d275f700b3e548d97fe072c4 100644
+--- a/engine/src/poly/qwen4_qsa_select.cu
++++ b/engine/src/poly/qwen4_qsa_select.cu
+@@ -896,7 +896,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int target, i
+     }
+ }
+ 
+-template <int PER>
++template <int PER, bool Segmented = false>
+ __global__ void __launch_bounds__(TK_T)
+ block_topk_reg_kernel(const float* score, int score_stride,
+                       int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+@@ -909,7 +909,7 @@ block_topk_reg_kernel(const float* score, int score_stride,
+ 
+     const int qi = blockIdx.x;
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+-    const long long p = (at ? at[0] : pos) + qi;
++    const long long p = Segmented ? at[2 * qi] : (at ? at[0] : pos) + qi;
+     const int n_kv = (int) (p + 1);
+     const int nv = n_kv / idx_block;
+     const int n_tail = n_kv - nv * idx_block;
+@@ -1582,6 +1582,24 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
+     return true;
+ }
+ 
++bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
++                        int32_t* sel_count, int top_blocks, int idx_block, const long long* at,
++                        int rows, void* stream) {
++    // The segmented graph replays different lengths per slot. The stride
++    // bounds every row, including when dense and sparse rows share a launch.
++    if (select_v2_mode() <= 0 || rows <= 0 || !at || top_blocks <= 0 || idx_block <= 0 ||
++        score_stride <= 0 || score_stride > TK_T * TK_PER) return false;
++    if (score_stride <= TK_T * 12) {
++        launch_pdl(block_topk_reg_kernel<12, true>, dim3((unsigned) rows), dim3(TK_T), 0, cs(stream),
++                   score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, 0LL, at);
++    } else {
++        launch_pdl(block_topk_reg_kernel<TK_PER, true>, dim3((unsigned) rows), dim3(TK_T), 0, cs(stream),
++                   score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, 0LL, at);
++    }
++    checked_launch("q4_qsa_topk_seg_v2");
++    return true;
++}
++
+ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
+     const int mode = select_v2_mode();

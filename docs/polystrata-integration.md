@@ -49,6 +49,22 @@ step when there is time to run. The engine uses the mean step duration
 in that burst to decide whether another step fits. This can admit later
 requests earlier at some cost to the first request's token latency.
 
+For multi-session continuations, enable `--kvmem-history-reuse`, reserve at
+least one more session than the number of idle histories to retain, and
+provide enough Host space for their checkpoint images and KV records.
+
+- `KVMEM_POLY_DIRECT_SLOTS=1` allows eligible non-speculative BGEN prompts
+  to prefill into the destination slot. When resuming at or above the
+  selection budget, active writers take one step per prompt piece.
+- `KVMEM_POLY_COMPACT_STEP=1` permits Qwen4 CUDA step graph reuse after
+  compaction. Slot-specific positions and RoPE turns remain separate.
+- `KVMEM_POLY_RETAIN_VIEW=1` can reuse native cross-layer Q8 pages in
+  the same idle slot. Enable `KVMEM_ASYNC_CAPTURE=1` and use RAM storage
+  with no SSD tier or draft model. The checkpoint, resident pages and KV
+  versions must match exactly. A miss uses the ordinary restore path.
+  Eligible RAM checkpoints fill an accounted private record directly
+  and reuse the engine's pinned buffer when available.
+
 The engine shares two queues for accepted statistics and bulk transfers.
 Each request uses [MemorySession::Capture](../kvmem/include/kvmem/memory_contract.hpp)
 to publish its accepted prefix in order across working-set changes. Both

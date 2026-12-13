@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.13",
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 13-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "d19d765f07383321822b891875dcbea45dbfc245",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 16-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "cd0a287d61acddc8a72de10d6d1a30dd88f2c8ff",
     "patches": [
       {
         "id": "kvmem-core",
@@ -393,6 +393,36 @@
         ],
         "after_tree": "d19d765f07383321822b891875dcbea45dbfc245",
         "source": "Reuse native Q8 rows and batch accepted statistics at the logits barrier. Replay CUDA steps across staggered samples and account for decode steps between managed prompt chunks."
+      },
+      {
+        "id": "resident-session-reuse",
+        "path": "backends/patches/polystrata-poly13-resident-session-reuse.patch",
+        "sha256": "0e11c49310ffd40722fad5f05b716d5833d0ae977c90e773a5aecf5f063daba8",
+        "requires": [
+          "batched-kv-capture"
+        ],
+        "after_tree": "cadf2e1f2cc618376b21772866bce5ff00b951c5",
+        "source": "Allow direct prefill into a managed slot. Reuse exact immutable checkpoint rows across slot continuations and replay verified compact decode buckets."
+      },
+      {
+        "id": "batched-continuations",
+        "path": "backends/patches/polystrata-poly14-batched-continuations.patch",
+        "sha256": "db1780669fe68b7f8b74ea82a16c7101db0cc290f1cf4c1f25a1880d128f08c8",
+        "requires": [
+          "resident-session-reuse"
+        ],
+        "after_tree": "774e1cafe880dfa61a9c7092846fd67e00f0323f",
+        "source": "Use the existing register top-k for managed segmented decode and fill long continuation batches sooner. Invalidate retained views on native writes and preserve yielded slot ownership."
+      },
+      {
+        "id": "state-staging",
+        "path": "backends/patches/polystrata-poly15-state-staging.patch",
+        "sha256": "191df6fc511f71df77881b55799ab1acc98aa7558ab82fafbc26b87703587525",
+        "requires": [
+          "batched-continuations"
+        ],
+        "after_tree": "cd0a287d61acddc8a72de10d6d1a30dd88f2c8ff",
+        "source": "Fill private state records through KVMem storage and reuse available pinned staging on restore."
       }
     ]
   }
