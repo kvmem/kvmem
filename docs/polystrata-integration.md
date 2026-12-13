@@ -460,15 +460,18 @@ Run `tools/polystrata/cache_admission_test.py --batch-only --mtp-drafts 2`
 with the switch enabled and the usual `--worker`, `--model`, `--gpu` and
 `--out` arguments to check release, remapping and history restoration.
 
-With history reuse enabled, a solo generation that runs out of KV space
-after emitting a token still returns `ERR`. The worker tries to restore the
-latest sealed checkpoint from that session before answering. If recovery
-succeeds, `KVMEM_DECODE_RECOVER` reports the restored frontier. A retry can
+With history reuse enabled, KV exhaustion during primary prompt evaluation
+or solo decoding still returns `ERR`. The worker first tries to restore the
+latest sealed checkpoint from the same session. `KVMEM_PREFILL_RECOVER`
+or `KVMEM_DECODE_RECOVER` reports the restored token count. A retry can
 reuse a shorter prefix when it must reread the query. Without a usable
 checkpoint, or if the restore fails, the worker resets the affected state.
-Run `tools/polystrata/cache_admission_test.py --decode-oom-only` with the
-same worker, model, GPU and output arguments to inject one failure and
-check reuse on retry. Add `--mtp-drafts 2` to test speculative decoding.
+
+Run `tools/polystrata/cache_admission_test.py` with the same worker, model,
+GPU and output arguments and either `--prefill-oom-only` or
+`--decode-oom-only` to inject a failure and check reuse on retry. The
+prefill test uses one history slot to exclude hits from shared snapshots.
+Add `--mtp-drafts 2` to test speculative decoding.
 
 ## Attention acceleration
 

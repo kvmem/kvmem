@@ -25,10 +25,12 @@ def main():
     parser.add_argument('--long',action='store_true')
     parser.add_argument('--batch-only',action='store_true')
     parser.add_argument('--decode-oom-only',action='store_true',help='Inject one decode KV failure and retry in the same worker')
+    parser.add_argument('--prefill-oom-only',action='store_true',help='Fail a prompt read after a periodic checkpoint and retry without shared history')
     parser.add_argument('--mtp-only',action='store_true',help='Require real MTP verification on longer outputs')
     args=parser.parse_args()
-    if args.decode_oom_only and (args.batch_only or args.mtp_only or args.long):
-        parser.error('--decode-oom-only requires a standalone run')
+    if (args.decode_oom_only or args.prefill_oom_only) and sum((
+            args.decode_oom_only,args.prefill_oom_only,args.batch_only,args.mtp_only,args.long))!=1:
+        parser.error('KV exhaustion tests require a standalone run')
     if args.mtp_only and (not args.mtp_drafts or args.minimum!=4096 or args.batch_only):
         parser.error('--mtp-only requires --mtp-drafts > 0, --minimum 4096 and no --batch-only')
     args.out.mkdir(parents=True,exist_ok=False)
@@ -45,6 +47,14 @@ def main():
         config.batch_slots=2
         config.ignore_eos=True
         config.fault='decode_kv_full'
+    if args.prefill_oom_only:
+        config.budget=24576
+        config.reserve=4096
+        config.sessions=1
+        config.batch_slots=2
+        config.ignore_eos=True
+        config.fault='prefill_kv_full'
+        os.environ['KVMEM_POLY_PREFILL_CHECKPOINT_INTERVAL']='16384'
     log=args.out/'native.log';worker=None;checks=[]
     report=dict(status='running',minimum=args.minimum,checks=checks,
         worker_sha256=hashlib.sha256(args.worker.read_bytes()).hexdigest())
@@ -64,6 +74,22 @@ def main():
         return row
     try:
         worker=Worker(config,log);report.update(command=worker.command,info=worker.info);save()
+        if args.prefill_oom_only:
+            prompt=tokens(24576,101)
+            failed=worker.request(prompt,(24560,24576),8)
+            assert failed.get('error')=='ERR injected KVMem prefill KV exhaustion',failed
+            text=log.read_text(encoding='utf-8',errors='replace')
+            saved=re.findall(r'^KVMEM_PREFILL_CHECKPOINT frontier=(\d+) ',text,re.M)
+            recovered=re.search(r'^KVMEM_PREFILL_RECOVER frontier=(\d+) prev_frontier=(\d+)',text,re.M)
+            assert saved and recovered and recovered[1]==saved[-1],(saved,recovered)
+            frontier=int(recovered[1])
+            assert 16384<=frontier<=int(recovered[2])<len(prompt)
+            report['recovered_frontier']=frontier
+            retry=run('retry_after_prefill_oom',prompt,8)['response']
+            assert retry['resume']==frontier and retry['read_tokens']==len(prompt)-frontier,retry
+            assert retry['finish']=='length' and len(retry['tokens'])==8,retry
+            report['status']='PASS'
+            return
         if args.decode_oom_only:
             prompt=tokens(7500,100)
             failed=worker.request(prompt,(7484,7500),8)
