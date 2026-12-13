@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
+    "patched_tree": "79e316d350fb444a34e00cad89bb9e1f7e1fb9c0",
     "patches": [
       {
         "id": "kvmem-core",
@@ -353,6 +353,16 @@
         ],
         "after_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
         "source": "Enable Pascal sm_60 (Tesla P100) and sm_61 (GTX 10-series / P40) CUDA 12 builds (guard __grid_constant__ and SM90 TMA under STRATA_EXPERIMENTAL_SM60; use STRATA_DP4A in inkling2.cu) and skip emulated sm_75 WMMA/MMA paths on Turing GPUs without physical Tensor Cores (GTX 16xx / MX450 / MX550) in strata-poly and strata-vision."
+      },
+      {
+        "id": "prefill-kvmem-timing",
+        "path": "backends/patches/polystrata-poly13-prefill-kvmem-timing.patch",
+        "sha256": "5082aacf77d45ced9432d2a1929facc24ddac49a685d9279300b8c89ae698deb",
+        "requires": [
+          "pascal-gtx16-compat"
+        ],
+        "after_tree": "79e316d350fb444a34e00cad89bb9e1f7e1fb9c0",
+        "source": "Split pure prefill compute time from KVMem management overhead (restore, paging/eviction, checkpoint, recall/tool-refresh) in strata-poly PP/DONE lines, serve timings, and monitor snapshots while preserving end-to-end prompt_ms."
       }
     ]
   }
