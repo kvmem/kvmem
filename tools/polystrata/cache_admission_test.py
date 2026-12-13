@@ -111,6 +111,20 @@ def main():
             assert restored['response']['resume']>=4094,restored
             report['status']='PASS'
             return
+        # Cold, fully resident input. The last 16 tokens are the query, and
+        # its start deliberately falls between prefill batch boundaries.
+        resident=tokens(4301,51)
+        boundary=len(resident)-16
+        cold=run('resident_cold',resident)
+        assert cold['response']['resume']==0,cold
+        edited=resident[:boundary]+[42]*16
+        for label,ids in [('resident_edit',edited),('resident_retry',edited)]:
+            row=run(label,ids)
+            assert row['response']['resume']==boundary,row
+        if args.minimum:
+            run('resident_short_switch',tokens(64,52))
+            row=run('resident_return',resident)
+            assert row['response']['resume']==boundary,row
         parent=tokens(6000,1);run('long_parent',parent)
         short=run('short_switch',tokens(64,2))
         retained=short['metrics']['parked']

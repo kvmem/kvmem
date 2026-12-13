@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
+    "patched_tree": "1768fe09964e7f3335db54d110a89b7b7048ee54",
     "patches": [
       {
         "id": "kvmem-core",
@@ -353,6 +353,16 @@
         ],
         "after_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
         "source": "Enable Pascal sm_60 (Tesla P100) and sm_61 (GTX 10-series / P40) CUDA 12 builds (guard __grid_constant__ and SM90 TMA under STRATA_EXPERIMENTAL_SM60; use STRATA_DP4A in inkling2.cu) and skip emulated sm_75 WMMA/MMA paths on Turing GPUs without physical Tensor Cores (GTX 16xx / MX450 / MX550) in strata-poly and strata-vision."
+      },
+      {
+        "id": "resident-query-checkpoint",
+        "path": "backends/patches/polystrata-poly13-resident-query-checkpoint.patch",
+        "sha256": "fd358d8d79d77bf02fce216f5bef685300e6c99922557f6bb0c388cfc7da5219",
+        "requires": [
+          "pascal-gtx16-compat"
+        ],
+        "after_tree": "1768fe09964e7f3335db54d110a89b7b7048ee54",
+        "source": "Keep an optional input checkpoint before a fully resident query so edits and retries can reuse the preceding history."
       }
     ]
   }
