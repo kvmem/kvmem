@@ -1,10 +1,11 @@
 #include "kvmem/native_kv_payload.hpp"
 #include "kvmem/raw_kv_store.hpp"
-#include "kvmem/host_kv_storage.hpp"
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <utility>
 
 namespace kvmem {
@@ -162,6 +163,152 @@ const NativeKvPayload & NativeKvArchive::get(const BlockDescriptor & expected) c
 void NativeKvArchive::erase(uint64_t id) {
     if (records_.erase(id)) bytes_ -= layout_.record_bytes;
 }
+
+NativeKvArchive::Writer::Writer(Capture::Queue queue, HostKvStorage & storage, const PayloadLayout & layout)
+    : storage_(storage), layout_(layout), request_(std::move(queue)) {
+    layout_.validate();
+    if (layout_.record_bytes > SIZE_MAX) throw std::invalid_argument("native KV record exceeds host address space");
+    for (const auto & plane : layout_.planes) {
+        if (!plane.token_stride || plane.bytes % layout_.block_tokens ||
+            plane.bytes / layout_.block_tokens != plane.token_stride)
+            throw std::invalid_argument("expected contiguous native rows");
+        row_bytes_ += size_t(plane.token_stride);
+    }
+}
+
+uint64_t NativeKvArchive::Writer::rows_per_slot(uint64_t available, uint32_t slots, uint32_t block_tokens) {
+    if (!slots || !block_tokens) throw std::invalid_argument("invalid KV staging geometry");
+    return available / slots / block_tokens * block_tokens;
+}
+
+bool NativeKvArchive::Writer::capture(const Range & range, const Describe & describe, uint8_t * staging,
+                                      size_t slot_bytes, uint32_t slots, const Transfer & transfer) {
+    const auto width = layout_.block_tokens;
+    if (!range.alignment || width % range.alignment || range.end < range.begin ||
+        !row_bytes_ || slot_bytes / row_bytes_ < width)
+        throw std::invalid_argument("invalid KV capture range");
+    const auto end = range.end - range.end % range.alignment;
+    auto at = frontier_ ? frontier_ : range.begin - range.begin % width;
+    if (at > range.end || at < range.begin - range.begin % width)
+        throw std::invalid_argument("discontinuous KV capture range");
+    if (at >= end || end - at < range.min_rows) return true;
+    const auto pages = [width](uint64_t n) { return n / width + (n % width != 0); };
+    const auto free = storage_.capacity_bytes() - storage_.charged_bytes();
+    if (free < range.keep_free || pages(end) - pages(at) > (free - range.keep_free) / layout_.record_bytes) {
+        discard();
+        return false; // caller retains the GPU bytes for ordinary spill
+    }
+    const auto slice = std::min<size_t>(UINT32_MAX, slot_bytes / row_bytes_) / width * width;
+    while (at < end) {
+        const uint64_t next = at + std::min<uint64_t>(end - at, slice);
+        std::vector<BlockDescriptor> blocks;
+        blocks.reserve(pages(next) - at / width);
+        for (auto id = at / width; id < pages(next); ++id) {
+            auto b = describe(id);
+            if (b.id != id || b.original_start != id * width)
+                throw std::invalid_argument("wrong KV capture block");
+            b.valid_tokens = uint32_t(std::min<uint64_t>(width, next - b.original_start));
+            blocks.push_back(b);
+        }
+        append(blocks, staging, slot_bytes, slots, [&](uint32_t slot, size_t bytes) {
+            return transfer(slot, at, uint32_t(next - at), bytes);
+        });
+        at = next;
+    }
+    return true;
+}
+
+void NativeKvArchive::Writer::append(const std::vector<BlockDescriptor> & blocks, uint8_t * staging,
+                                     size_t slot_bytes, uint32_t slots, const Download & download) {
+    const uint32_t width = layout_.block_tokens;
+    if (!staging || blocks.empty() || !slots || slot_bytes > SIZE_MAX / slots ||
+        blocks.size() > SIZE_MAX / layout_.record_bytes)
+        throw std::invalid_argument("invalid block download staging");
+    const auto session = blocks.front().session;
+    const auto begin = frontier_ ? frontier_ : blocks.front().original_start;
+    if (frontier_ && !(session == session_))
+        throw std::invalid_argument("capture crosses session boundary");
+    uint64_t end = begin;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto & block = blocks[i];
+        if (!(block.session == session) || block.id != end / width ||
+            block.original_start != block.id * width || !block.content_version ||
+            block.valid_tokens <= end % width || block.valid_tokens > width ||
+            (i + 1 < blocks.size() && block.valid_tokens != width) ||
+            block.original_start > UINT64_MAX - block.valid_tokens)
+            throw std::invalid_argument("non-contiguous KV prefix");
+        end = block.original_start + block.valid_tokens;
+    }
+    if (!row_bytes_ || end - begin > slot_bytes / row_bytes_ || end - begin > UINT32_MAX)
+        throw std::invalid_argument("short KV capture slot");
+    const auto rows = uint32_t(end - begin);
+    const auto offset = uint32_t(begin % width);
+    // Charge a mutable tail exactly once even if many packets extend it.
+    const auto fresh = blocks.size() - size_t(offset != 0);
+    auto credit = std::make_shared<HostKvReservation>(storage_.reserve(fresh * layout_.record_bytes));
+    request_.submit(begin, rows, [&](uint32_t slot) {
+        if (slot >= slots) throw std::invalid_argument("missing KV capture slot");
+        Capture::Work work;
+        work.publish = [this, blocks, src = staging + slot * slot_bytes, credit, rows, offset] {
+            uint32_t at = 0;
+            for (const auto & block : blocks) {
+                const auto first = at ? 0u : offset;
+                if (!first) {
+                    auto record = credit->allocate(size_t(layout_.record_bytes));
+                    // Unwritten rows and layout padding are zeroed by allocate().
+                    pages_.push_back({block.id, block.content_version, std::move(record)});
+                }
+                auto & page = pages_.back();
+                page.version = block.content_version;
+                auto * dst = page.record.writable_data();
+                const auto * plane_start = src;
+                const auto n = block.valid_tokens - first;
+                for (const auto & plane : layout_.planes) {
+                    const auto stride = size_t(plane.token_stride);
+                    std::memcpy(dst + plane.offset + first * stride, plane_start + at * stride, n * stride);
+                    plane_start += rows * stride;
+                }
+                if (block.valid_tokens == layout_.block_tokens) page.record.seal();
+                at += n;
+            }
+        };
+        work.ready = download(slot, size_t(rows) * row_bytes_);
+        return work;
+    });
+    reserved_ += fresh * layout_.record_bytes;
+    frontier_ = end;
+    session_ = session;
+}
+
+std::vector<NativeKvArchive::Writer::Page> NativeKvArchive::Writer::take(
+    const MemoryStamp & confirmed, const std::vector<uint64_t> & versions) {
+    request_.drain();
+    if (!frontier_) return {};
+    const bool partial = frontier_ % layout_.block_tokens != 0;
+    if (!confirmed.valid || !(session_ == confirmed.session) || confirmed.frontier < frontier_ ||
+        (partial && confirmed.frontier != frontier_))
+        throw MemoryError(MemoryErrorCode::Stale, "unconfirmed KV capture");
+    for (const auto & page : pages_)
+        if (page.id >= versions.size() || versions[page.id] != page.version)
+            throw MemoryError(MemoryErrorCode::Stale, "KV capture version changed");
+    if (partial) pages_.back().record.seal();
+    frontier_ = reserved_ = 0;
+    std::vector<Page> result;
+    result.swap(pages_);
+    return result;
+}
+
+void NativeKvArchive::Writer::discard() {
+    request_.drain();
+    reset();
+}
+
+void NativeKvArchive::Writer::reset() {
+    request_.reset();
+    pages_.clear();
+    frontier_ = reserved_ = 0;
+}
+
 PayloadLayout raw_kv_payload_layout(const RawKvStoreConfig & cfg, const std::string & format,
                                     const std::vector<uint32_t> & layers) {
     if (!cfg.block_tokens || !cfg.k_gpu_row_bytes || !cfg.v_gpu_row_bytes || layers.empty())

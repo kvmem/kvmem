@@ -501,6 +501,46 @@ GraphSnapshot prepare_graph_accept(const GraphSnapshot& before, uint64_t begin, 
     return next;
 }
 
+void GraphSnapshot::accept(RawKvStore& store, uint64_t begin, uint32_t accepted, size_t feedback_bytes,
+    const std::vector<AcceptedAttentionRow>& attention, const float* keys,
+    size_t layer_stride, uint32_t rows_per_layer, size_t graph_budget) {
+    const auto& cfg = store.config();
+    check(keys && accepted && begin <= UINT32_MAX - accepted && begin == accepted_through &&
+          cfg.block_tokens && block_tokens == cfg.block_tokens && (!rows_per_layer || accepted <= rows_per_layer),
+          "invalid accepted KV prefix");
+    const uint32_t end = uint32_t(begin) + accepted;
+    const uint32_t blocks = (end - 1) / block_tokens + 1;
+    const size_t width = cfg.n_embd_k;
+    const size_t groups = blocks - begin / block_tokens;
+    check(width && layer_stride / width >= (rows_per_layer ? rows_per_layer : groups),
+          "short key staging stride");
+    check(cfg.n_layer && layer_stride <= SIZE_MAX / sizeof(float) / cfg.n_layer,
+          "invalid key staging size");
+
+    // Validate the attention rows and graph budget before touching the key index.
+    auto next = prepare_graph_accept(*this, begin, end, attention, graph_budget);
+    next.include_feedback(feedback_bytes);
+    store.ensure_blocks(blocks);
+    std::vector<float> sum(rows_per_layer ? width : 0);
+    for (uint32_t layer = 0; layer < cfg.n_layer; ++layer) {
+        const float* data = keys + layer * layer_stride;
+        for (uint32_t at = uint32_t(begin); at < end;) {
+            const auto take = std::min(block_tokens - at % block_tokens, end - at);
+            if (rows_per_layer) {
+                // Match pre-reduced packets even for an existing partial block:
+                // round the new rows together before adding to the saved sum.
+                std::fill(sum.begin(), sum.end(), 0.f);
+                for (uint32_t row = 0; row < take; ++row)
+                    for (size_t d = 0; d < width; ++d) sum[d] += data[row * width + d];
+            }
+            store.write_layer_mean_sum(at, take, layer, rows_per_layer ? sum.data() : data);
+            data += (rows_per_layer ? take : 1) * width;
+            at += take;
+        }
+    }
+    *this = std::move(next);
+}
+
 std::vector<double> propagate_query_scores(const std::vector<double>& raw,
     const QueryScoreFrame& frame, const GraphSnapshot& graph, double alpha, double cross) {
     decay_check(alpha); decay_check(cross);

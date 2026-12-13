@@ -112,6 +112,33 @@ static void raw_bridge(uint32_t block_tokens, uint32_t valid_tokens) {
     incomplete.write_layer_k_gpu(block_tokens, valid_tokens, 1, k.data());
     rejects(MemoryErrorCode::Stale, [&] { export_raw_kv_payload(incomplete, identity, layout, b); });
 }
+static void writer_lease() {
+    CHECK(NativeKvArchive::Writer::rows_per_slot(4096, 2, 32) == 2048);
+    CHECK(NativeKvArchive::Writer::rows_per_slot(257, 3, 32) == 64);
+    CHECK(NativeKvArchive::Writer::rows_per_slot(31, 1, 32) == 0);
+    const auto d = descriptor(0);
+    const auto b = block(d, 0);
+    auto staging = payload(d, b).bytes();
+    HostKvStorage storage(d.layout.record_bytes);
+    HostKvLease lease;
+    {
+        NativeKvArchive::Writer writer(MemorySession::Capture::make_queue(1), storage, d.layout);
+        writer.append({b}, staging.data(), staging.size(), 1, [&](uint32_t slot, size_t bytes) {
+            CHECK(slot == 0 && bytes == staging.size());
+            return std::function<bool()>{};
+        });
+        auto pages = writer.take({true, b.session, 1, 1, b.valid_tokens, 1}, {b.content_version});
+        CHECK(pages.size() == 1 && storage.owns(pages.front().record));
+        lease = pages.front().record.lease();
+    }
+    CHECK(storage.charged_bytes() == d.layout.record_bytes);
+    NativeKvLayerRegions layer(d.layout, 0);
+    std::vector<uint8_t> bytes(layer.packed_bytes());
+    layer.read(lease, 0, bytes.data(), bytes.size());
+    CHECK(std::equal(bytes.begin(), bytes.end(), staging.begin()));
+    lease = {};
+    CHECK(storage.charged_bytes() == 0);
+}
 static void shared_ram_limit() {
     RawKvStoreConfig cfg;
     cfg.n_layer = 1; cfg.block_tokens = 4;
@@ -136,6 +163,7 @@ static void shared_ram_limit() {
     CHECK(cfg.payload_storage->charged_bytes() == 0);
 }
 int main() {
+    writer_lease();
     shared_ram_limit();
     for (int profile = 0; profile < 3; ++profile) native_planes(profile);
     invalid_layouts();

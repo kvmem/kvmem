@@ -14,9 +14,9 @@ void require(bool value, const char* message) { if (!value) throw std::runtime_e
 void close(double actual, double expected, double tolerance = 1e-12) {
     require(std::abs(actual-expected) <= tolerance, "independent reference mismatch");
 }
-template<class F> void rejects(F f) {
+template<class Error = std::exception, class F> void rejects(F f) {
     bool rejected = false;
-    try { f(); } catch (const std::exception&) { rejected = true; }
+    try { f(); } catch (const Error&) { rejected = true; }
     require(rejected, "invalid transaction was accepted");
 }
 void frames_and_scores() {
@@ -103,6 +103,76 @@ void scorer_variants() {
     require(store.pick_scored_blocks({0,1,2},{-.8,-.2,-.5},{},2,true)==std::vector<uint32_t>({1,2}),
         "signed Query order lost");
     rejects([&] {store.pick_scored_blocks({0,1,2},{-.8,-.2,-.5},{},2);});
+}
+void accepted_statistics() {
+    constexpr size_t limit = 1u << 20;
+    kvmem::RawKvStore store({2, 2, 0, 4}), reference(store.config());
+    kvmem::GraphSnapshot graph, initial;
+    graph.block_tokens = initial.block_tokens = 4;
+    graph.set_budget(std::make_shared<kvmem::GraphStatisticsBudget>(limit));
+    const kvmem::AcceptedAttentionRow p{5, {{0, .75}, {4, .25}}};
+    const kvmem::AcceptedAttentionRow x{7, {{0, .5}, {4, .5}}};
+    const kvmem::AcceptedAttentionRow y{8, {{0, .25}, {4, .75}}};
+    // Partial sums and speculative rows both have one padding float per layer.
+    const float sums[]{10, 20, 18, 36, -1, 110, 120, 93, 111, -1};
+    const float rows[]{8, 16, 9, 18, 10, 20, 999, 999, 999, 999, 999, 999, -1,
+                       33, 41, 34, 43, 35, 45, 999, 999, 999, 999, 999, 999, -1};
+    graph.accept(store, 0, 7, 32, {p}, sums, 5, 0, limit);
+    require(graph.accepted_through == 7 && graph.partial.samples == 1, "missing prefill statistics");
+    graph.accept(store, 7, 3, 64, {x, y}, rows, 13, 6, limit);
+    require(graph.budget()->used() == graph.bytes() + 64, "feedback charge lost on acceptance");
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        float keys[20];
+        for (int t = 1; t <= 10; ++t) {
+            keys[2*t - 2] = 25 * layer + t;
+            keys[2*t - 1] = 25 * layer + 2*t;
+        }
+        reference.write_layer_mean_k(0, 10, layer, keys);
+        for (uint32_t block = 0; block < 3; ++block) {
+            require(store.mean_k_tokens(block, layer) == reference.mean_k_tokens(block, layer),
+                    "wrong accepted Mean-K coverage");
+            float actual[2], expected[2];
+            store.mean_k(block, layer, actual);
+            reference.mean_k(block, layer, expected);
+            require(actual[0] == expected[0] && actual[1] == expected[1], "wrong accepted Mean-K");
+        }
+    }
+    require(!store.has_block(3), "rejected suffix created a statistics block");
+    const auto expected = kvmem::prepare_graph_accept(initial, 0, 10, {p, x, y}, limit);
+    require(graph.accepted_through == 10 && graph.completed_through == 8 &&
+            graph.chunks.size() == 1 && graph.chunks[0]->size() == 1, "wrong accepted graph range");
+    const auto& sealed = graph.chunks[0]->at(0);
+    require(sealed.source == 4 && sealed.samples == 2 && sealed.edges.size() == 1 &&
+            sealed.edges[0].target == 0, "wrong sealed graph source");
+    close(sealed.edges[0].mass, expected.chunks[0]->at(0).edges[0].mass);
+    require(graph.partial.source == 8 && graph.partial.samples == 1 &&
+            graph.partial.mass.size() == 2, "wrong partial graph source");
+    for (size_t i = 0; i < graph.partial.mass.size(); ++i) {
+        require(graph.partial.mass[i].target == expected.partial.mass[i].target, "wrong partial graph target");
+        close(graph.partial.mass[i].mass, expected.partial.mass[i].mass);
+    }
+
+    const auto before = store.mean_checkpoint(10);
+    rejects<std::invalid_argument>([&] { graph.accept(store, 9, 1, 64, {}, rows, 13, 6, limit); });
+    rejects<std::invalid_argument>([&] { graph.accept(store, 10, 7, 64, {}, rows, 13, 6, limit); });
+    rejects<std::invalid_argument>([&] { graph.accept(store, 10, 1, 64, {}, rows, 11, 6, limit); });
+    rejects<std::invalid_argument>([&] { graph.accept(store, 10, 3, 64, {}, sums, 3, 0, limit); });
+    rejects<std::invalid_argument>([&] { graph.accept(store, 10, 1, 64, {}, rows, SIZE_MAX, 6, limit); });
+    rejects<std::invalid_argument>([&] { graph.accept(store, 10, 1, 128, {{11, {{0, 1}}}}, rows, 13, 6, limit); });
+    require(graph.budget()->used() == graph.bytes() + 64, "rejected attention changed feedback charge");
+    rejects<std::length_error>([&] { graph.accept(store, 10, 1, 64, {}, rows, 13, 6, 1); });
+    rejects<std::length_error>([&] { graph.accept(store, 10, 1, limit, {}, rows, 13, 6, limit); });
+    require(graph.accepted_through == 10 && graph.budget()->used() == graph.bytes() + 64 &&
+            store.mean_checkpoint(10) == before, "rejected publication changed accepted statistics");
+
+    // Adding each row directly to the old tail would round away both ones.
+    kvmem::RawKvStore tail({1, 1, 0, 4});
+    const float prefix[]{16777216.f}, window[]{1.f, 1.f, 999.f};
+    initial.accept(tail, 0, 2, 0, {}, prefix, 1, 0, limit);
+    initial.accept(tail, 2, 2, 0, {}, window, 3, 3, limit);
+    float mean;
+    tail.mean_k(0, 0, &mean);
+    require(mean == 4194304.5f, "speculative reduction changed the FP32 sum order");
 }
 void graph_lifecycle() {
     constexpr size_t limit=1u<<20;
@@ -360,6 +430,7 @@ void pressure_protection() {
 } // namespace
 int main() {
     try {
+        accepted_statistics();
         frames_and_scores(); gqa_and_large_domain(); scorer_variants(); graph_lifecycle(); orthogonal_query_scoring(); feedback_and_pressure(); accepted_sampling(); fixed_picker(); statistics_budget(); forked_graph_budget(); message_locality(); pressure_protection();
         std::cout << "graph recall numerical and accepted-state checks passed\n";
         return 0;

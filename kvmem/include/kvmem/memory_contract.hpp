@@ -1,7 +1,10 @@
 #pragma once
 
 // C++17 contract for native KV working sets. No engine or device runtime types.
+#include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -117,6 +120,18 @@ struct ExecutionView {
     MemoryStamp stamp;
     std::vector<ViewBlock> blocks;
     uint64_t visible_tokens = 0;
+
+    // Optional in-place layout for compact native pages. The caller verifies
+    // resident versions and byte compatibility before planning. Apply all
+    // moves in order before scattering reads. Offsets count physical rows.
+    struct Restore {
+        struct Move { uint32_t src, dst, rows; };
+        struct Read { uint64_t id; uint32_t dst, rows; };
+        std::vector<Move> moves;
+        std::vector<Read> reads;
+    };
+    std::optional<Restore> plan_restore(const std::vector<uint64_t> & resident,
+                                        uint32_t block_tokens) const;
 };
 struct MemoryBudget {
     uint64_t selected_tokens = 0;
@@ -199,6 +214,11 @@ enum class MemoryPhase { Idle, Prepared, Spilling, Restoring, Ready, Published, 
 // outlive pending transfers. This coordinator owns no GPU allocator or checkpoint bytes.
 class MemorySession {
 public:
+    // A capture follows one request across multiple working-set transactions.
+    // The engine owns the shared queue. A short-lived session need not create
+    // or drain the worker on every exchange.
+    class Capture;
+
     explicit MemorySession(std::shared_ptr<MemoryBackend> backend);
     ~MemorySession();
     MemorySession(const MemorySession &) = delete;
@@ -226,5 +246,44 @@ private:
     MemoryPhase phase_ = MemoryPhase::Idle;
     std::optional<WorkingSetPlan> plan_;
     std::unique_ptr<MemoryTransfer> transfer_;
+};
+
+// One producer per queue, with an independent FIFO per request. Only the
+// scheduler can confirm the accepted prefix. The worker never publishes an
+// ExecutionView. Backends may use separate queues for decode and bulk copies.
+class MemorySession::Capture {
+    struct QueueState;
+public:
+    using Queue = std::shared_ptr<QueueState>;
+    static Queue make_queue(uint32_t slots = 4);
+    explicit Capture(Queue queue);
+    ~Capture();
+    Capture(const Capture &) = delete;
+    Capture & operator=(const Capture &) = delete;
+
+    struct Work {
+        // Optional nonblocking fence. The adapter must quiesce DMA before
+        // reporting failure. Neither callback may reenter the queue.
+        std::function<bool()> ready;
+        std::function<void()> publish;
+    };
+    // stage(slot) executes on the producer. Slot ownership spans the entire
+    // transfer and CPU publication. The backend may retain one buffer per slot.
+    // A throwing stage must leave no DMA pending. Blocks only at capacity.
+    using Stage = std::function<Work(uint32_t)>;
+    void submit(uint64_t begin, uint32_t accepted, const Stage & stage);
+    bool pending() const;
+    // vLLM default_profile.cpu_scatter_min_tokens. Only for already-host-resident
+    // packets with no earlier publication, never a reason to wait on a DMA.
+    bool inline_scatter(uint32_t tokens, uint32_t threshold = 128) const {
+        return tokens < threshold && !pending();
+    }
+    void drain() const;    // required before reading or replacing published state
+    void reset();          // discard queued work, fence every transfer, clear errors
+private:
+    Queue queue_;
+    size_t outstanding_ = 0;
+    bool cancelled_ = false;
+    std::exception_ptr error_;
 };
 } // namespace kvmem
