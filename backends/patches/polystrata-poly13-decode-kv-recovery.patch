@@ -1,0 +1,85 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index ff4232e2834b5b272376f7513b0036df82c17edb..7994000eabb304ba08ea3e1cf5fef3093f863112 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -582,6 +582,30 @@ struct Session {
+     // request still clears Query capture and does not authorize cold recall.
+     int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
+     kvmem::SessionIdentity prev_session{};
++
++    bool recover_decode_kv_full() {
++        prev_query_tokens = 0;
++        managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
++        const auto cp = managed_history.latest();
++        const auto stamp = engine.memory().stamp();
++        if (!cp || !cp->identity.stamp.valid || !(cp->identity.stamp.session == stamp.session)) return false;
++        const auto frontier = cp->identity.stamp.frontier;
++        if (!frontier || frontier > stamp.frontier || frontier > managed_history.size()) return false;
++        try {
++            // A speculative window may already have invalidated device rows.
++            // Only the sealed KV and recurrent image are safe to reuse.
++            engine.clear_fused_draft();
++            engine.memory().recover_checkpoint(*cp);
++            managed_history.truncate(int64_t(frontier));
++            std::fprintf(stderr, "KVMEM_DECODE_RECOVER frontier=%llu prev_frontier=%llu\n",
++                         (unsigned long long) frontier, (unsigned long long) stamp.frontier);
++            return true;
++        } catch (const std::exception& error) {
++            if (is_fatal_gpu_exception(error)) exit_poly_fatal_gpu(error.what());
++            std::fprintf(stderr, "KVMEM_DECODE_RECOVER failed: %s\n", error.what());
++            return false;
++        }
++    }
+ #endif
+     Sampler sampler;
+     std::mt19937_64 rng{std::random_device{}()};
+@@ -3428,6 +3452,16 @@ int serve(Session& ss) {
+             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+             pictures.release_views();
+             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
++#ifdef STRATA_KVMEM
++            // Only solo decode has emitted a token without transferring ownership.
++            // Keep reporting the failed generation even when its prefix survives.
++            if (admit < 0 && first >= 0 && dynamic_cast<const strata::poly::KvFull*>(&e) &&
++                engine.kvmem_enabled() && engine.memory_options().history_reuse && ss.recover_decode_kv_full()) {
++                std::printf("ERR %s\n", e.what());
++                std::fflush(stdout);
++                continue;
++            }
++#endif
+             // the engine's state is unknown now: the conversation it was reading is lost
+             ss.kept.drop();
+ #ifdef STRATA_KVMEM
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 486af44a3d2e5575e2baf6f59b4deba993624a1d..d2e653b1911679dd16a736ac0306307eb42e42e5 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -944,6 +944,12 @@ void KvmemMemory::admit(uint64_t tokens) const {
+ }
+ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* query, const float* query_rows, size_t query_stride) {
+     if (engine_.memory_window_) check_fault("accept");
++    // Fail after device execution, before publishing accepted history. This
++    // exercises recovery with invalidated state for both eval and MTP keep.
++    if (output_phase_ && !fault_used_ && fault_ == "decode_kv_full") {
++        fault_used_ = true;
++        throw KvFull("injected KVMem decode KV exhaustion");
++    }
+     require(stamp_.valid && !transaction_ && engine_.pos_ == int64_t(stamp_.frontier) + n,
+             "KVMem commit is not a complete evaluated prefix");
+     const uint64_t first = stamp_.frontier, end = first + uint64_t(n);
+@@ -1259,11 +1265,11 @@ public:
+         owner.check_fault("prepare");
+         // Stable VMM addresses remain engine-owned. Commit the physical
+         // entitlement before starting any transfer, including future R rows.
+-        // Keep both sides of the transfer covered until publication, plus
+-        // generation reserve. Eager and legacy lazy modes retain full cover.
++        // Restoring an accepted checkpoint needs no generation reserve.
++        // Asking for future rows here can repeat the original allocation failure.
+         const auto cap = uint64_t(owner.capacity());
+-        const auto required = std::max<uint64_t>(owner.visible_, plan.next.visible_tokens) + owner.options_.reserve;
+-        owner.engine_.cover(owner.engine_.elastic_slots() && owner.engine_.opt_.kv_grow
++        const auto required = std::max<uint64_t>(owner.visible_, plan.next.visible_tokens) + plan.budget.reserve_tokens;
++        owner.engine_.cover((owner.restoring_view_ || owner.engine_.elastic_slots()) && owner.engine_.opt_.kv_grow
+                             ? std::min(cap, required) : cap);
+         owner.transaction_ = true;
+     }

@@ -24,8 +24,11 @@ def main():
     parser.add_argument('--mtp-drafts',type=int,choices=range(4),default=0)
     parser.add_argument('--long',action='store_true')
     parser.add_argument('--batch-only',action='store_true')
+    parser.add_argument('--decode-oom-only',action='store_true',help='Inject one decode KV failure and retry in the same worker')
     parser.add_argument('--mtp-only',action='store_true',help='Require real MTP verification on longer outputs')
     args=parser.parse_args()
+    if args.decode_oom_only and (args.batch_only or args.mtp_only or args.long):
+        parser.error('--decode-oom-only requires a standalone run')
     if args.mtp_only and (not args.mtp_drafts or args.minimum!=4096 or args.batch_only):
         parser.error('--mtp-only requires --mtp-drafts > 0, --minimum 4096 and no --batch-only')
     args.out.mkdir(parents=True,exist_ok=False)
@@ -37,6 +40,11 @@ def main():
         cache_min_tokens=args.minimum,vram_reserve_mib=512,kv_type='q8_0')
     config.batch_slots=2 if args.batch_only else 0
     config.ignore_eos=args.mtp_only
+    if args.decode_oom_only:
+        config.budget=8192
+        config.batch_slots=2
+        config.ignore_eos=True
+        config.fault='decode_kv_full'
     log=args.out/'native.log';worker=None;checks=[]
     report=dict(status='running',minimum=args.minimum,checks=checks,
         worker_sha256=hashlib.sha256(args.worker.read_bytes()).hexdigest())
@@ -56,6 +64,20 @@ def main():
         return row
     try:
         worker=Worker(config,log);report.update(command=worker.command,info=worker.info);save()
+        if args.decode_oom_only:
+            prompt=tokens(7500,100)
+            failed=worker.request(prompt,(7484,7500),8)
+            assert failed.get('error')=='ERR injected KVMem decode KV exhaustion',failed
+            retry=run('retry_after_decode_oom',prompt,8)['response']
+            assert retry['finish']=='length' and len(retry['tokens'])==8,retry
+            assert retry['resume']==7484 and retry['read_tokens']==16,retry
+            # The latest sealed image can be newer than the retry's query boundary.
+            recovered=re.search(r'^KVMEM_DECODE_RECOVER frontier=(\d+) prev_frontier=(\d+)',
+                                log.read_text(encoding='utf-8',errors='replace'),re.M)
+            assert recovered and retry['resume']<=int(recovered[1])<=int(recovered[2])
+            report['recovered_frontier']=int(recovered[1])
+            report['status']='PASS'
+            return
         if args.mtp_only:
             # One-token fixtures do not exercise the native adaptive drafter.
             # Keep EOS out of these bounded output fixtures, and prove that

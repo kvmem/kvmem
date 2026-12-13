@@ -446,8 +446,9 @@ generation. Session limits and the minimum history length still apply.
 With elastic slots enabled, set `STRATA_KVMEM_ELASTIC_PRIMARY=1` to also
 grow the primary sequence on demand. This lets the expert cache use spare
 capacity when the active context is shorter than the configured KV budget.
-Transfers cover the larger of the old and incoming views plus generation
-reserve, capped at the KV capacity. A growing context may reclaim expert
+Transfers cover the larger of the old and incoming views plus the plan's
+generation reserve, capped at KV capacity. Checkpoint restores reserve no
+future rows. A growing context may reclaim expert
 space or run out of VRAM during generation. The configured VRAM reserve
 still applies. The batch slot metrics below exclude the primary sequence.
 
@@ -458,6 +459,16 @@ released at completion and the remaining mapped KV bytes across batch slots.
 Run `tools/polystrata/cache_admission_test.py --batch-only --mtp-drafts 2`
 with the switch enabled and the usual `--worker`, `--model`, `--gpu` and
 `--out` arguments to check release, remapping and history restoration.
+
+With history reuse enabled, a solo generation that runs out of KV space
+after emitting a token still returns `ERR`. The worker tries to restore the
+latest sealed checkpoint from that session before answering. If recovery
+succeeds, `KVMEM_DECODE_RECOVER` reports the restored frontier. A retry can
+reuse a shorter prefix when it must reread the query. Without a usable
+checkpoint, or if the restore fails, the worker resets the affected state.
+Run `tools/polystrata/cache_admission_test.py --decode-oom-only` with the
+same worker, model, GPU and output arguments to inject one failure and
+check reuse on retry. Add `--mtp-drafts 2` to test speculative decoding.
 
 ## Attention acceleration
 
