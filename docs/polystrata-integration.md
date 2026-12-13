@@ -435,7 +435,7 @@ Qwen4 batch sequence as it grows. This requires KVMem history reuse and a
 positive native `--batch` count. Leave `STRATA_KVMEM_LAZY_KV` and frozen
 expert placement disabled. The default allocation policy is unchanged.
 
-Sequence zero keeps its full KV allocation. Completed batch sequences release
+Sequence zero keeps its full KV allocation by default. Completed batch sequences release
 their mapped KV pages after history retention, as do sequences transferred
 back to sequence zero. A suspended sequence can still hold a live prefix.
 Recurrent state and other per-slot buffers stay allocated. The expert cache
@@ -443,7 +443,17 @@ can use the freed space and shrink again as requests arrive. Mapping and
 transferring experts can add latency when switching between solo and batch
 generation. Session limits and the minimum history length still apply.
 
-With `KVMEM_POLY_SESSION_METRICS=1`, `KVMEM_ELASTIC_SLOTS` reports bytes
+With elastic slots enabled, set `STRATA_KVMEM_ELASTIC_PRIMARY=1` to also
+grow the primary sequence on demand. This lets the expert cache use spare
+capacity when the active context is shorter than the configured KV budget.
+Transfers cover the larger of the old and incoming views plus generation
+reserve, capped at the KV capacity. A growing context may reclaim expert
+space or run out of VRAM during generation. The configured VRAM reserve
+still applies. The batch slot metrics below exclude the primary sequence.
+
+Idle batch slots start with zero mapped KV bytes even when all experts fit
+in VRAM. With `KVMEM_POLY_SESSION_METRICS=1`, `KVMEM_ELASTIC_SLOTS` reports
+initial batch KV usage and whether all experts are cached, as well as bytes
 released at completion and the remaining mapped KV bytes across batch slots.
 Run `tools/polystrata/cache_admission_test.py --batch-only --mtp-drafts 2`
 with the switch enabled and the usual `--worker`, `--model`, `--gpu` and

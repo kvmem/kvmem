@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "0a07b8383aaa15aa878e0098f275e1b53569f4ee",
+    "patched_tree": "dda2deb0dc6840dcf081838ec08f2e98b8334735",
     "patches": [
       {
         "id": "kvmem-core",
@@ -377,12 +377,22 @@
       {
         "id": "elastic-kv-slots",
         "path": "backends/patches/polystrata-poly13-elastic-kv-slots.patch",
-        "sha256": "3fd046806f5d43df3a01e1fd74d16e2f3170721c9e58c6f1a412a36157f3122e",
+        "sha256": "90a3b2f5c5a5c222c8742cf3f153863f8ea1625b011217865c4884a70130d5eb",
         "requires": [
           "managed-batch-attention"
         ],
-        "after_tree": "0a07b8383aaa15aa878e0098f275e1b53569f4ee",
+        "after_tree": "bab503f90e39f1cf5afc0e628f57f7ea087d9dc7",
         "source": "Optionally map Qwen4 batch KV on demand and release completed slots while keeping primary KV eager."
+      },
+      {
+        "id": "elastic-primary",
+        "path": "backends/patches/polystrata-poly13-elastic-primary.patch",
+        "sha256": "234a36a04157cf98c90d7c3605ea4d5ee93cc01b33989b7a754d35c51e504da0",
+        "requires": [
+          "elastic-kv-slots"
+        ],
+        "after_tree": "dda2deb0dc6840dcf081838ec08f2e98b8334735",
+        "source": "Allow the primary Qwen4 sequence to share unused KV space with routed experts while covering both views and generation reserve during transfers."
       }
     ]
   }

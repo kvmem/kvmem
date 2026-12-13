@@ -1,5 +1,5 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..e57b85ac77d6f4b36ce3386b19be172ab3ec16fb 100644
+index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..52f8923af3d71c95377e9cc6645f27e27ffc9f7f 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
 @@ -1858,7 +1858,7 @@ size_t Engine::pool_bytes_total() const {
@@ -20,7 +20,7 @@ index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..e57b85ac77d6f4b36ce3386b19be172a
          p = dmalloc(all, "the attention cache");
          if (all) zero_vram(p, all);
      } else {
-@@ -3001,8 +3001,23 @@ void Engine::move_memory_seq(int from,int to) {
+@@ -3001,8 +3001,47 @@ void Engine::move_memory_seq(int from,int to) {
      pos_=logical;images_=images;++images_set_;ahead_pos_=-1;
      init_memory();
      on_copy_seq(from, to);
@@ -29,6 +29,30 @@ index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..e57b85ac77d6f4b36ce3386b19be172a
 +    if (elastic_slots_ && from > 0) {
 +        hold(from);
 +        release_kv();
++    }
++    hold(home);
++}
++
++// Reserve destination pages before DONE or YIELDED, while a failed request
++// can still return ERR. Neither sequence has changed ownership at this point.
++void Engine::prepare_batch_slot(int to, bool transfer) {
++    if (!transfer) {
++        if (std::getenv("KVMEM_POLY_SESSION_METRICS"))
++            std::fprintf(stderr, "KVMEM_ELASTIC_SLOTS slot=%d skipped=1 mapped_bytes=%zu\n",
++                         to, total_kv_mapped_bytes());
++        return;
++    }
++    const int home = bound_;
++    const int64_t rows = memory_->visible_tokens();
++    hold(to);
++    try {
++        const char* fault = std::getenv("KVMEM_POLY_TEST_FAULT");
++        if (to == 2 && fault && std::strcmp(fault, "slot_admission") == 0)
++            throw KvFull("injected KVMem slot admission failure");
++        cover(rows);
++    } catch (...) {
++        hold(home);
++        throw;
 +    }
      hold(home);
  }
@@ -44,7 +68,7 @@ index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..e57b85ac77d6f4b36ce3386b19be172a
  #endif
  
  // The attention caches' VRAM for the rows below `end`: rows kv_grow() at a time, kv_ahead() more for the answer to go
-@@ -8705,6 +8720,16 @@ void Engine::alloc() {
+@@ -8705,6 +8744,16 @@ void Engine::alloc() {
      // CUDA elastic experts requires growable VMM KV pages so cover() and trim_kv() can trade VRAM with the expert
      // arena; non-elastic architectures (e.g. qwen4exp) keep kv_grow=false and map their KVMem budget eagerly.
      if (opt_.memory.budget && elastic_enabled_) opt_.kv_grow = true;
@@ -61,7 +85,7 @@ index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..e57b85ac77d6f4b36ce3386b19be172a
  #endif
  #endif
      if (opt_.elastic_experts)
-@@ -8762,7 +8787,7 @@ void Engine::alloc() {
+@@ -8762,7 +8811,7 @@ void Engine::alloc() {
          ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
          if (draft_) hn_ = state_ + rec_n_;
          alloc_caches();
@@ -71,18 +95,20 @@ index 2bb81137d2cd6a72475d1b1f51c71f2118aa9601..e57b85ac77d6f4b36ce3386b19be172a
      if (bound_ != 0) {
          park_bound();
 diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
-index 1a1c85d31655f340d0beddb61a260ad84cdaee90..f4f13e656e0f1e42d002925d946f7e811897feec 100644
+index 1a1c85d31655f340d0beddb61a260ad84cdaee90..36d1ece6dc94de1ffde68ea9d694d8f6827a2585 100644
 --- a/engine/src/poly/engine.hpp
 +++ b/engine/src/poly/engine.hpp
-@@ -735,6 +735,7 @@ public:
+@@ -735,6 +735,9 @@ public:
  #ifdef STRATA_KVMEM
      // Transfer an inactive managed owner; native copy_seq keeps its copy semantics.
      void move_memory_seq(int from, int to);
++    bool elastic_slots() const { return elastic_slots_; }
++    void prepare_batch_slot(int to, bool transfer);
 +    void release_finished_slot();
      KvmemMemory* sequence_memory(int s) const { return s==bound_?memory_.get():seqs_.at(size_t(s)).memory.get(); }
  #endif
  
-@@ -1684,6 +1685,7 @@ protected:
+@@ -1684,6 +1687,7 @@ protected:
      float* memory_batch_outputs_ = nullptr;
  #endif
      int bound_ = 0;
@@ -91,7 +117,7 @@ index 1a1c85d31655f340d0beddb61a260ad84cdaee90..f4f13e656e0f1e42d002925d946f7e81
      size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
      // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index a825045f29c2acb3a61c9bea333f4fa7e1f74129..c734e8bf83f85ce2cda8e66f188980d4d84ffc7b 100644
+index a825045f29c2acb3a61c9bea333f4fa7e1f74129..ff4232e2834b5b272376f7513b0036df82c17edb 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
 @@ -2473,6 +2473,7 @@ int serve(Session& ss) {
@@ -102,3 +128,77 @@ index a825045f29c2acb3a61c9bea333f4fa7e1f74129..c734e8bf83f85ce2cda8e66f188980d4
          }
  #endif
      };
+@@ -2559,7 +2560,10 @@ int serve(Session& ss) {
+                         std::fprintf(stderr,"KVMEM_BATCH slot=%zu failed: %s\n",b,e.what());
+                         std::printf("BDONE %zu %lld error %.1f\n",b,slots[b].produced,ms_since(slots[b].t0));
+                         slots[b].active=false;slots[b].held.clear();slots[b].managed_history.clear();
+-                        engine.memory().invalidate();
++                        if (engine.bound() == int(b) + 1) {
++                            engine.memory().invalidate();
++                            engine.release_finished_slot();
++                        }
+                         continue;
+                     }
+                 }
+@@ -2642,10 +2646,19 @@ int serve(Session& ss) {
+             flush_batch_decode_window(true);
+             for (size_t b : which) {
+                 Slot& sl = slots[b];
++#ifdef STRATA_KVMEM
++                if (engine.elastic_slots()) {
++                    finish_slot(b, "length");
++                    continue;
++                }
++#endif
+                 std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                             strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                 sl.active = false;
+             }
++#ifdef STRATA_KVMEM
++            if (engine.elastic_slots()) engine.bind(0);
++#endif
+             std::fflush(stdout);
+             return true;
+         } catch (const std::exception& e) {
+@@ -3275,6 +3288,7 @@ int serve(Session& ss) {
+ 
+         const strata::poly::Stats before = engine.stats();
+         Session::Result r;
++        bool goes_on = false;
+         int32_t first = -1;   // the token BGEN's read picks
+         std::vector<const CoReq*> co_used;
+         bool co_ok = false;   // and the BCO prompts went with it: their last tokens go in a step after its BADM
+@@ -3385,6 +3399,14 @@ int serve(Session& ss) {
+                 }
+                 pictures.release_views();
+             }
++            goes_on = admit >= 0 && r.gave_way < 0 && std::strcmp(r.finish, "length") == 0 &&
++                      first >= 0 && admit_max > 1 && n + 2 <= engine.max_context();
++#ifdef STRATA_KVMEM
++            if (engine.elastic_slots() && (r.gave_way >= 0 || admit >= 0)) {
++                const int target = r.gave_way >= 0 ? gives_to : admit;
++                engine.prepare_batch_slot(target + 1, r.gave_way >= 0 || goes_on);
++            }
++#endif
+             if (r.gave_way >= 0) {
+ #ifdef STRATA_KVMEM
+                 if (engine.kvmem_enabled()) engine.move_memory_seq(0, gives_to + 1);
+@@ -3467,10 +3489,16 @@ int serve(Session& ss) {
+         std::fflush(stdout);
+         engine.trim();
+         ss.kept.release();
++#ifdef STRATA_KVMEM
++        // A terminal BGEN keeps its history on sequence zero. BYIELD already
++        // transferred its live prefix above and must not be transferred twice.
++        if (admit >= 0 && engine.elastic_slots() && !goes_on) {
++            std::printf("BADM %d 0\n", admit);
++            std::fflush(stdout);
++        } else
++#endif
+         if (admit >= 0) {
+             Slot& sl = slots[(size_t) admit];
+-            const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
+-                                 n + 2 <= engine.max_context();
+             sl = Slot{};
+             try {
+ #ifdef STRATA_KVMEM

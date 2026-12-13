@@ -83,9 +83,16 @@ def main():
             return
         if args.batch_only:
             assert args.minimum==4096, 'batch regression requires --minimum 4096'
+            if os.environ.get('STRATA_KVMEM_ELASTIC_SLOTS') == '1':
+                # Check before any batch request can release pre-mapped pages.
+                startup=re.search(r'^KVMEM_ELASTIC_SLOTS startup all_cached=([01]) mapped_bytes=(\d+)',
+                                  log.read_text(encoding='utf-8',errors='replace'),re.M)
+                assert startup, 'missing initial batch KV metrics'
+                report['all_experts_cached']=startup[1]=='1'
+                assert startup[2]=='0',startup[0]
             parent=tokens(6000,1);run('batch_parent',parent)
             saved=run('park_batch_parent',tokens(64,2))
-            def batch(requests):
+            def batch(requests,fail_slot=None):
                 pending=set();events=[]
                 for slot,ids,count in requests:
                     pending.add(slot)
@@ -94,13 +101,18 @@ def main():
                 admitted=set()
                 while pending or len(admitted)<len(requests):
                     line=worker.take();events.append(line)
-                    assert not line.startswith('ERR '),line
+                    if line.startswith('ERR '):
+                        assert fail_slot is not None and line=='ERR injected KVMem slot admission failure',line
+                        assert fail_slot not in admitted and pending=={0,fail_slot},events
+                        admitted.add(fail_slot);pending.remove(fail_slot)
+                        continue
                     if line.startswith('BADM '):
                         fields=line.split();slot=int(fields[1]);admitted.add(slot)
                         if fields[2]=='0':pending.discard(slot)
                     elif line.startswith('BDONE '):
                         fields=line.split();assert fields[3]!='error',line;pending.discard(int(fields[1]))
                 checks.append(dict(label='batch_protocol',events=events));save()
+                return events
             batch([(0,tokens(64,3),32),(1,tokens(96,4),32)])
             restored=run('parent_after_two_short_slots',parent+[41]*32)
             assert restored['response']['resume']>=5999,restored
@@ -111,12 +123,28 @@ def main():
             restored=run('restore_batch_crossing',document+[44]*32)
             assert restored['response']['resume']>=4094,restored
             if os.environ.get('STRATA_KVMEM_ELASTIC_SLOTS') == '1':
+                single=batch([(1,tokens(96,23),1)])
+                assert 'BADM 1 0' in single,single
                 text=log.read_text(encoding='utf-8',errors='replace')
+                primary='grow' if os.environ.get('STRATA_KVMEM_ELASTIC_PRIMARY')=='1' else 'eager'
+                assert f'KVMEM_ELASTIC_SLOTS slots=2 primary={primary}' in text
+                assert 'KVMEM_ELASTIC_SLOTS slot=2 skipped=1 mapped_bytes=0' in text
                 releases=re.findall(r'^KVMEM_ELASTIC_SLOTS slot=(\d+) released_bytes=(\d+) mapped_bytes=(\d+)',text,re.M)
                 assert {s for s,size,_ in releases if int(size)>0}=={'1','2'},releases
                 assert sum(s=='1' and int(size)>0 for s,size,_ in releases)>=2,releases
                 assert releases[-1][2]=='0',releases
                 report['slot_releases']=releases
+                worker.close();worker=None
+                config.fault='slot_admission'
+                config.ignore_eos=True
+                log=args.out/'admission-fault.log'
+                worker=Worker(config,log)
+                events=batch([(0,tokens(64,24),64),(1,tokens(96,25),32)],fail_slot=1)
+                failure=events.index('ERR injected KVMem slot admission failure')
+                assert 'BADM 0 1' in events[:failure],events
+                assert any(line.startswith('BT 0 ') for line in events[failure:]),events
+                assert any(line.startswith('BDONE 0 64 length ') for line in events[failure:]),events
+                run('after_failed_admission',tokens(64,26))
             report['status']='PASS'
             return
         # Cold, fully resident input. The last 16 tokens are the query, and
