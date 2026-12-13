@@ -2,6 +2,11 @@
 #include "kvmem/raw_kv_store.hpp"
 
 #include <algorithm>
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <cpuid.h>
+#include <immintrin.h>
+#define KVMEM_RECALL_F16C 1
+#endif
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -325,6 +330,54 @@ float recall_fp16(float value) {
     rounded |= sign;
     std::memcpy(&value, &rounded, sizeof(value));
     return value;
+}
+
+namespace {
+// Keep the scalar qualification path as the authority for exceptional
+// values, subnormal rounding, and platforms without vector conversion.
+uint16_t recall_bits(float value) {
+    const float rounded = recall_fp16(value);
+    uint32_t bits;
+    std::memcpy(&bits, &rounded, sizeof(bits));
+    const uint16_t sign = uint16_t((bits >> 16) & 0x8000u);
+    const uint32_t magnitude = bits & 0x7fffffffu;
+    if (magnitude < 0x38800000u)
+        return uint16_t(sign | uint16_t(std::ldexp(std::abs(rounded), 24)));
+    return uint16_t(sign | ((magnitude - 0x38000000u) >> 13));
+}
+
+#if defined(KVMEM_RECALL_F16C)
+bool have_recall_f16c() {
+    unsigned a, b, c, d;
+    return __builtin_cpu_supports("avx") && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
+}
+
+__attribute__((target("avx,f16c")))
+size_t convert_recall_vectors(const float* src, uint16_t* dst, size_t count) {
+    const __m256 sign = _mm256_set1_ps(-0.f);
+    // 65520 is the first magnitude that rounds to infinity in binary16.
+    const __m256 limit = _mm256_set1_ps(65520.f);
+    size_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        const __m256 valid = _mm256_cmp_ps(_mm256_andnot_ps(sign, v), limit, _CMP_LT_OQ);
+        if (_mm256_movemask_ps(valid) != 255) break;
+        const __m128i packed = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+        std::memcpy(dst + i, &packed, sizeof(packed));
+    }
+    return i;
+}
+#endif
+} // namespace
+
+void pack_recall_fp16(const float* src, uint16_t* dst, size_t count) {
+    check(!count || (src && dst), "missing FP16 recall operands");
+    size_t i = 0;
+#if defined(KVMEM_RECALL_F16C)
+    static const bool vectorized = have_recall_f16c();
+    if (vectorized) i = convert_recall_vectors(src, dst, count);
+#endif
+    for (; i < count; ++i) dst[i] = recall_bits(src[i]);
 }
 
 std::vector<double> page_softmax_scores(const RawKvStore& keys, PageQueryView q,

@@ -19,6 +19,53 @@ template<class Error = std::exception, class F> void rejects(F f) {
     try { f(); } catch (const Error&) { rejected = true; }
     require(rejected, "invalid transaction was accepted");
 }
+// Every finite binary16 value, both adjacent floats around every halfway
+// case, and the first excluded magnitude. Cover both vector and scalar tails.
+void packed_recall_operands() {
+    std::vector<float> input;
+    std::vector<uint16_t> expected;
+    auto binary16 = [](int h) {
+        const int exp = h >> 10;
+        return std::ldexp(float((h & 1023) + (exp ? 1024 : 0)), (exp ? exp : 1) - 25);
+    };
+    auto add = [&](float v, int bits) {
+        input.push_back(v);
+        expected.push_back(uint16_t(bits));
+        input.push_back(-v);
+        expected.push_back(uint16_t(bits | 0x8000));
+    };
+    for (int h = 0; h < 0x7c00; ++h) {
+        const float lower = binary16(h);
+        const float upper = binary16(h+1);
+        const float mid = (lower + upper) * 0.5f;
+        add(lower, h);
+        add(std::nextafter(mid, lower), h);
+        if (h < 0x7bff) {
+            add(mid, h + (h & 1));
+            add(std::nextafter(mid, upper), h+1);
+        }
+    }
+    std::vector<uint16_t> out(input.size()+2, 0xffff);
+    kvmem::pack_recall_fp16(input.data(), out.data()+1, input.size());
+    require(out.front()==0xffff && out.back()==0xffff, "outside packed recall buffer");
+    for (size_t i=0; i<input.size(); ++i) {
+        uint16_t scalar = 0xffff;
+        kvmem::pack_recall_fp16(&input[i], &scalar, 1);
+        require(out[i+1]==expected[i] && scalar==expected[i], "FP16 recall rounding");
+    }
+    kvmem::pack_recall_fp16(nullptr, nullptr, 0);
+    rejects([&] { kvmem::pack_recall_fp16(nullptr, out.data(), 1); });
+    rejects([&] { kvmem::pack_recall_fp16(input.data(), nullptr, 1); });
+    for (float invalid : {65520.f, -65520.f, 65536.f, std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+        for (size_t i=0; i<17; ++i) {
+            float row[17]{};
+            row[i] = invalid;
+            rejects([&] { kvmem::pack_recall_fp16(row, out.data(), 17); });
+        }
+    }
+}
+
 void frames_and_scores() {
     auto frame = kvmem::query_score_frame(12, 4, 2, 0, 0, {2});
     require(frame.score_mask == std::vector<uint8_t>({1,1,1}), "mandatory changed softmax denominator");
@@ -430,6 +477,7 @@ void pressure_protection() {
 } // namespace
 int main() {
     try {
+        packed_recall_operands();
         accepted_statistics();
         frames_and_scores(); gqa_and_large_domain(); scorer_variants(); graph_lifecycle(); orthogonal_query_scoring(); feedback_and_pressure(); accepted_sampling(); fixed_picker(); statistics_budget(); forked_graph_budget(); message_locality(); pressure_protection();
         std::cout << "graph recall numerical and accepted-state checks passed\n";

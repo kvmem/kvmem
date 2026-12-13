@@ -76,6 +76,10 @@ session, frontier and versions. The adapter supplies layout constraints,
 GPU buffers and completion events. An exchange still waits for any required
 bytes before publishing the next view.
 
+The shared page scorer packs FP16 operands in batches on x86 hosts with
+AVX and F16C when built with GCC or Clang. Other hosts use the same scalar
+rounding rules. The host tests check every finite binary16 value and rounding boundaries.
+
 `qwen4exp` under KVMem preserves its QSA sparse indexer (`idx_pool` managed as a
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE
 recurrent state (`qwen4-gdn-ple-f32-v1`), embedded MTP (`blk.40`), and multi-session

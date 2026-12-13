@@ -39,6 +39,9 @@ struct PageQueryView {
 
 // Explicit FP16 operand boundary shared by CPU qualification and CUDA staging.
 float recall_fp16(float value);
+// Same finite, ties-to-even FP16 boundary, written as the binary16 bit pattern.
+// Source and destination must not overlap. Invalid operands throw as in recall_fp16.
+void pack_recall_fp16(const float* src, uint16_t* dst, size_t count);
 std::vector<double> page_softmax_scores(const RawKvStore&, PageQueryView,
                                       const QueryScoreFrame&, GqaScoreAggregation = GqaScoreAggregation::Mean);
 std::vector<double> mean_query_cosine_scores(const RawKvStore&, PageQueryView,
