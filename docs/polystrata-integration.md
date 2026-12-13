@@ -19,7 +19,36 @@ and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
 
-Set `KVMEM_ASYNC_CAPTURE=1` for background publication.
+For managed KV on one GPU with virtual memory management (VMM) and
+resizable expert placement, PolyStrata maps KV pages on demand by default.
+Each sequence can grow to `--kvmem-budget` plus `--kvmem-gen-reserve` rows.
+Both values count tokens. The latter also provides space for transfers and
+provisional writes. The native allocator can reclaim expert memory as it
+maps pages. KVMem controls the compact view and page transfers within that
+limit. Physical page rounding, other slots, and auxiliary buffers also use
+VRAM.
+
+Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Frozen
+expert placement, budget planning, and configurations without VMM also use
+eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
+KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
+`KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
+
+For Qwen4 batched decode on CUDA, a single accepted token per active
+sequence can use the existing logits synchronization point for K statistics.
+The backend keeps the query rows on the GPU until replay finishes and
+samples page feedback outside the graph. Speculative steps and query
+capture use the existing per-sequence path. With dynamic Q8_0 rows and no
+draft, KVMem uses the native cross-layer strides. Set
+`KVMEM_ASYNC_CAPTURE=1` for background publication. The bulk worker unpacks
+interleaved Q8 rows before publishing CPU records. Its reusable host scratch
+holds at most one transfer slice in addition to the pinned staging memory.
+
+Between managed prompt chunks, active slots receive at least one decode
+step when there is time to run. The engine uses the mean step duration
+in that burst to decide whether another step fits. This can admit later
+requests earlier at some cost to the first request's token latency.
+
 The engine shares two queues for accepted statistics and bulk transfers.
 Each request uses [MemorySession::Capture](../kvmem/include/kvmem/memory_contract.hpp)
 to publish its accepted prefix in order across working-set changes. Both
