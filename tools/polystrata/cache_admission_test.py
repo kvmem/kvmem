@@ -39,7 +39,7 @@ def main():
         sessions=2,session_metrics=True,fault=None,profile=False,mtp_drafts=args.mtp_drafts,
         cache_min_tokens=args.minimum,vram_reserve_mib=512,kv_type='q8_0')
     config.batch_slots=2 if args.batch_only else 0
-    config.ignore_eos=args.mtp_only
+    config.ignore_eos=args.mtp_only or (args.batch_only and args.mtp_drafts>0)
     if args.decode_oom_only:
         config.budget=8192
         config.batch_slots=2
@@ -144,6 +144,15 @@ def main():
             run('switch_after_batch_crossing',tokens(64,22))
             restored=run('restore_batch_crossing',document+[44]*32)
             assert restored['response']['resume']>=4094,restored
+            if args.mtp_drafts:
+                # Move a compacted prompt into a batch slot. Losing the draft
+                # cursor would zero a logical gap larger than the physical KV.
+                document=tokens(16384,27)
+                assert len(document)>config.budget+config.reserve
+                events=batch([(0,document,8)])
+                assert 'BADM 0 1' in events,events
+                assert any(line.startswith('BDONE 0 8 length ') for line in events),events
+                assert sum(line.startswith('BT 0 ') for line in events)==7,events
             if os.environ.get('STRATA_KVMEM_ELASTIC_SLOTS') == '1':
                 single=batch([(1,tokens(96,23),1)])
                 assert 'BADM 1 0' in single,single
