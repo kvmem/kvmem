@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12c1767a25 100644
+index a8f0bde5ab9c4e7158cbaeebe7fe940d597dcee4..ce9652d77bb2b2a182493bc29504610d18f27061 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -583,7 +583,8 @@ struct Session {
+@@ -584,7 +584,8 @@ struct Session {
      int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
      kvmem::SessionIdentity prev_session{};
  
@@ -12,7 +12,7 @@ index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12
          prev_query_tokens = 0;
          managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
          const auto cp = managed_history.latest();
-@@ -592,17 +593,18 @@ struct Session {
+@@ -593,17 +594,18 @@ struct Session {
          const auto frontier = cp->identity.stamp.frontier;
          if (!frontier || frontier > stamp.frontier || frontier > managed_history.size()) return false;
          try {
@@ -34,7 +34,7 @@ index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12
              return false;
          }
      }
-@@ -3314,6 +3316,9 @@ int serve(Session& ss) {
+@@ -3364,6 +3366,9 @@ int serve(Session& ss) {
          Session::Result r;
          bool goes_on = false;
          int32_t first = -1;   // the token BGEN's read picks
@@ -44,7 +44,7 @@ index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12
          std::vector<const CoReq*> co_used;
          bool co_ok = false;   // and the BCO prompts went with it: their last tokens go in a step after its BADM
          // A BGEN whose slot holds its whole prompt, read with another's and its last token in the step after that
-@@ -3393,6 +3398,9 @@ int serve(Session& ss) {
+@@ -3443,6 +3448,9 @@ int serve(Session& ss) {
                              }
  #ifdef STRATA_KVMEM
                              if (engine.kvmem_enabled()) {
@@ -54,7 +54,7 @@ index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12
                                  const auto& cache = ss.cache_observation;
                                  std::printf("CACHE_REUSE planned_cached_tokens=%lld actual_cached_tokens=%lld cache_source=%s cache_semantics_revision=2 restore_path=%s\n",
                                      (long long) cache.planned, (long long) cache.actual, cache.source, Session::restore_path(cache.source));
-@@ -3414,6 +3422,9 @@ int serve(Session& ss) {
+@@ -3473,6 +3481,9 @@ int serve(Session& ss) {
                      query_begin, query_end, cache_owner, canonical_end,
                      hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
                      user_anchors);
@@ -64,7 +64,7 @@ index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12
                  co_ok = ss.co_done;
                  ss.co_read.clear();
                  if (!engine.kvmem_enabled() && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
-@@ -3453,10 +3464,12 @@ int serve(Session& ss) {
+@@ -3512,10 +3523,12 @@ int serve(Session& ss) {
              pictures.release_views();
              if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
  #ifdef STRATA_KVMEM

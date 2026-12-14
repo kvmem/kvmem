@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index 76f0b1facac8674ce49670c2f15dc57fea20dfd7..a825045f29c2acb3a61c9bea333f4fa7e1f74129 100644
+index dc951e186da8b9f325fa2af3818cacf577b04937..a462c0e0b58acee7c3892b1a7a819b41f533bdaf 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -1030,6 +1030,10 @@ struct Session {
+@@ -1062,6 +1062,10 @@ struct Session {
          std::vector<std::pair<int64_t, uint8_t*>> due;
          std::vector<Engine::Mark> marks;
  #ifdef STRATA_KVMEM
@@ -13,12 +13,13 @@ index 76f0b1facac8674ce49670c2f15dc57fea20dfd7..a825045f29c2acb3a61c9bea333f4fa7
          const int64_t periodic_interval = history_reuse ? prefill_checkpoint_interval() : 0;
          const auto latest_cp_frontier = [&]() -> int64_t {
              const auto cp = managed_history.latest();
-@@ -1089,6 +1093,15 @@ struct Session {
+@@ -1125,6 +1129,16 @@ struct Session {
                  }
                  continue;
              }
 +            if (resident_input && i == query_begin && i > latest_cp_frontier() &&
 +                !engine.memory().capture_query() && !engine.memory().replaying()) {
++                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
 +                constexpr auto purpose = kvmem::CheckpointPurpose::InputFallback;
 +                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history,
 +                        uint64_t(n) + uint64_t(max_new), false, purpose)) {
@@ -29,7 +30,7 @@ index 76f0b1facac8674ce49670c2f15dc57fea20dfd7..a825045f29c2acb3a61c9bea333f4fa7
              if (managed && (!full_prefix || history_reuse) && !query_replayed && i == query_begin && !query_checkpoint) {
                  if (!full_prefix) engine.memory().begin_query(query_begin, query_end);
                  const auto memory_timing = Clock::now();
-@@ -1171,6 +1184,7 @@ struct Session {
+@@ -1215,6 +1229,7 @@ struct Session {
  #endif
              int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
  #ifdef STRATA_KVMEM

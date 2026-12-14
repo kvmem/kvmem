@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757590df9a4 100644
+index 3e39735b380aad54150f7f42ee77d71af61f6b5a..cb45ba97a8f2b724a3acd21fea8df56b40196f49 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -1827,7 +1827,9 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
+@@ -1830,7 +1830,9 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
  // What the attention caches take for one step of their growth (cover() maps kv_grow() rows at a time across active
  // and parked sequences): the room the pool keeps for the next one.
  size_t Engine::kv_step_bytes() const {
@@ -13,7 +13,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
      const size_t unit = pg_ ? pg_ : (grain_ ? grain_ : 1);
      const int64_t grow = kv_grow();
      size_t b = 0;
-@@ -3010,13 +3012,20 @@ void Engine::move_memory_seq(int from,int to) {
+@@ -3013,13 +3015,20 @@ void Engine::move_memory_seq(int from,int to) {
      hold(home);
  }
  
@@ -35,7 +35,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
          return;
      }
      const int home = bound_;
-@@ -3040,7 +3049,7 @@ void Engine::release_finished_slot() {
+@@ -3043,7 +3052,7 @@ void Engine::release_finished_slot() {
      const size_t freed = release_kv();
      if (std::getenv("KVMEM_POLY_SESSION_METRICS"))
          std::fprintf(stderr, "KVMEM_ELASTIC_SLOTS slot=%d released_bytes=%zu mapped_bytes=%zu\n",
@@ -44,7 +44,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
  }
  #endif
  
-@@ -3400,7 +3409,7 @@ size_t Engine::trim_card_kv(int64_t end) {
+@@ -3403,7 +3412,7 @@ size_t Engine::trim_card_kv(int64_t end) {
      // experts, keep that view and this request, not the previous request's physical high water.
      // Parked sessions have Host copies; restore_prefix/enter call cover before publishing rows.
      // Unmanaged histories retain the original two-request policy.
@@ -53,7 +53,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
          needed = std::max<int64_t>(std::min<int64_t>(end, cache_capacity()), memory_->visible_tokens());
  #endif
      const int64_t rows = kv_rows_for(needed);
-@@ -4901,7 +4910,7 @@ void Engine::fill_expert_cache() {
+@@ -4904,7 +4913,7 @@ void Engine::fill_expert_cache() {
      // KVMem's lazily mapped caches and its own buffers come out of the card after the arena is sized; the default
      // eager caches are already allocated above and must not be counted twice.  CUDA elastic mode intentionally trades
      // VRAM between the expert arena and VMM KV pages (cover/trim_kv), so it keeps the requested reserve floor.
@@ -62,7 +62,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
  #endif
      size_t reserve = size_t(reserve_mib_) << 20;
      const PostCacheVramBreakdown pc_bd = expert_cap_ < 0 ? post_cache_vram_breakdown() : PostCacheVramBreakdown{};
-@@ -8269,7 +8278,7 @@ void Engine::load(const Options& o) {
+@@ -8272,7 +8281,7 @@ void Engine::load(const Options& o) {
      // there now when they fit: VRAM left free is what another program takes, and the caches would then grow out of
      // the expert cache (cover()), which does not get it back when that program ends.  A piece of the expert cache
      // (kArenaPiece) is the margin, so that cover() cuts nothing.
@@ -71,7 +71,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
          size_t more = 0;
          for (const Kv& k : kv_) more += k.reserved - k.mapped;
          for (const Seq& q : seqs_)
-@@ -8288,6 +8297,11 @@ void Engine::load(const Options& o) {
+@@ -8291,6 +8300,11 @@ void Engine::load(const Options& o) {
              }
          }
      }
@@ -83,7 +83,7 @@ index f485b479cf44fbb37d4f529864d9752ed05ecf35..3f22e58a0af199ec4b1da74878e15757
      const int threads = opt_.threads > 0 ? opt_.threads : default_threads(opt_.stay_near);
      mind_memory();
      // the routed experts the CPU reads through the mapping: those the card does not have, as many as
-@@ -8749,9 +8763,11 @@ void Engine::alloc() {
+@@ -8752,9 +8766,11 @@ void Engine::alloc() {
      if (slots && std::strcmp(slots, "1") == 0 && opt_.memory.budget && opt_.batch > 0) {
          if (!vmm_ || split_ || freeze_experts_ || opt_.kv_grow || !opt_.memory.history_reuse ||
              gg_->get("general.architecture")->s != "qwen4exp")

@@ -60,18 +60,32 @@
   function meanSpeed(row) { return row?.decode_tps_mean ?? row?.decode_tps; }
   function prefillMetrics(snapshot, row, active) {
     const live = ['llamacpp','ninfer','polystrata','radiance'].includes(snapshot?.backend) && active && row?.status === 'reading';
-    if (!live) return {live: false, rate: row?.prefill_tps, ms: row?.prefill_ms,
-      tokens: row?.prompt_new_tokens ?? (number(row?.prompt_tokens) && number(row?.cached_tokens)
-        ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null),
-      progress: null};
+    const kvmemMs = number(row?.kvmem_ms) && row.kvmem_ms >= 0 ? row.kvmem_ms : null;
+    if (!live) {
+      const computeMs = number(row?.prefill_compute_ms) && row.prefill_compute_ms >= 0 ? row.prefill_compute_ms : null;
+      const hasSplit = computeMs !== null && kvmemMs !== null;
+      const tokens = row?.prompt_new_tokens ?? (number(row?.prompt_tokens) && number(row?.cached_tokens)
+        ? Math.max(0, row.prompt_tokens - row.cached_tokens) : null);
+      const computeRate = number(row?.prefill_compute_tps)
+        ? row.prefill_compute_tps
+        : (hasSplit && number(tokens) && computeMs > 0 ? tokens / computeMs * 1000 : null);
+      return {live: false, split: hasSplit, rate: hasSplit ? computeRate : row?.prefill_tps,
+        effectiveRate: row?.prefill_tps, ms: hasSplit ? computeMs : row?.prefill_ms,
+        totalMs: row?.prefill_ms, computeMs, kvmemMs: hasSplit ? kvmemMs : null,
+        tokens, progress: null};
+    }
     // The completed prompt frontier includes the reused prefix. Only newly
     // computed tokens belong in the rate, using the same native progress clock.
     const processed = row.prompt_processed_tokens, cached = row.cached_tokens;
     const valid = number(processed) && number(cached) && cached >= 0 && processed >= cached &&
       (!number(row.prompt_tokens) || processed <= row.prompt_tokens);
     const tokens = valid ? processed - cached : null;
-    const ms = number(row.prefill_elapsed_ms) && row.prefill_elapsed_ms >= 0 ? row.prefill_elapsed_ms : null;
+    const totalMs = number(row.prefill_elapsed_ms) && row.prefill_elapsed_ms >= 0 ? row.prefill_elapsed_ms : null;
+    const computeMs = number(row.prefill_compute_ms) && row.prefill_compute_ms >= 0 ? row.prefill_compute_ms : null;
+    const hasSplit = computeMs !== null && kvmemMs !== null;
+    const ms = hasSplit ? computeMs : totalMs;
     const rate = number(tokens) && ms > 0 ? tokens / ms * 1000 : null;
+    const effectiveRate = number(tokens) && totalMs > 0 ? tokens / totalMs * 1000 : null;
     const totalNew = valid && number(row.prompt_tokens) && row.prompt_tokens >= cached
       ? row.prompt_tokens - cached : null;
     const progress = number(tokens) && number(totalNew) && totalNew > 0
@@ -82,7 +96,9 @@
           etaSec: number(rate) && rate > 0 && tokens < totalNew ? (totalNew - tokens) / rate : null,
         }
       : null;
-    return {live: true, rate: number(rate) ? rate : null, ms, tokens, progress};
+    return {live: true, split: hasSplit, rate: number(rate) ? rate : null,
+      effectiveRate: number(effectiveRate) ? effectiveRate : null, ms, totalMs,
+      computeMs, kvmemMs: hasSplit ? kvmemMs : null, tokens, progress};
   }
   function formatEta(seconds) {
     if (!number(seconds) || seconds < 0) return null;
@@ -106,9 +122,22 @@
       : t("预填充进度 {0}% · {1} / {2} 新算 tokens", fmt(progress.percent, 0), fmt(progress.done), fmt(progress.total));
   }
   function prefillTimes(metrics, row) {
-    return metrics.live ? t("预填充中 · 累计平均 · {0}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2))
-      : t("预填充 {0}s · 首 token {1}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2),
+    if (metrics.live) {
+      if (metrics.split) {
+        return t("预填充中 · 纯计算 {0}s · KVMem {1}s",
+          fmt(number(metrics.computeMs) ? metrics.computeMs / 1000 : null, 2),
+          fmt(number(metrics.kvmemMs) ? metrics.kvmemMs / 1000 : null, 2));
+      }
+      return t("预填充中 · 累计平均 · {0}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2));
+    }
+    if (metrics.split) {
+      return t("预填充 {0}s · KVMem {1}s · 首 token {2}s",
+        fmt(number(metrics.computeMs) ? metrics.computeMs / 1000 : null, 2),
+        fmt(number(metrics.kvmemMs) ? metrics.kvmemMs / 1000 : null, 2),
         fmt(number(row?.ttft_ms) ? row.ttft_ms / 1000 : null, 2));
+    }
+    return t("预填充 {0}s · 首 token {1}s", fmt(number(metrics.ms) ? metrics.ms / 1000 : null, 2),
+      fmt(number(row?.ttft_ms) ? row.ttft_ms / 1000 : null, 2));
   }
   // NInfer reports the engine's token counts and rates for the preceding interval.
   const throughputTrendMs = 60000;
@@ -361,16 +390,19 @@
       }
       td.append(badge);
       tr.append(td);
+      const kvCell = number(rowPrefill.kvmemMs) ? `${fmt(rowPrefill.kvmemMs / 1000, 2)}s` : "—";
       const values = [
-        fmt(row.prompt_tokens),
-        fmt(row.generated_tokens),
-        fmt(meanSpeed(row), 1),
-        `${fmt(row.elapsed_ms / 1000, 1)}s`,
+        {text: fmt(row.prompt_tokens)},
+        {text: fmt(row.generated_tokens)},
+        {text: fmt(rowPrefill.rate, 0)},
+        {text: kvCell, hot: number(rowPrefill.kvmemMs) && rowPrefill.kvmemMs >= 2000},
+        {text: fmt(meanSpeed(row), 1)},
+        {text: `${fmt(row.elapsed_ms / 1000, 1)}s`},
       ];
       for (const value of values) {
         td = document.createElement("td");
-        td.className = "s-num";
-        td.textContent = value;
+        td.className = value.hot ? "s-num s-kvmem-hot" : "s-num";
+        td.textContent = value.text;
         tr.append(td);
       }
       body.append(tr);
@@ -378,7 +410,7 @@
     if (!rows.length) {
       const tr = document.createElement("tr"),
         td = document.createElement("td");
-      td.colSpan = 6;
+      td.colSpan = 8;
       td.className = "s-empty";
       td.textContent = t("暂无请求，发送一条消息后会显示统计。");
       tr.append(td);
@@ -399,6 +431,23 @@
     const lines = [];
     if (prefill.live && prefill.progress) {
       lines.push(prefillHeaderProgress(prefill.progress));
+    }
+    if (prefill.split) {
+      if (!prefill.live && number(prefill.effectiveRate)) {
+        lines.push(t("纯预填充 {0} tok/s（{1}s） · 端到端有效 {2} tok/s",
+          fmt(prefill.rate, 1), fmt(prefill.computeMs / 1000, 2), fmt(prefill.effectiveRate, 1)));
+      }
+      const hasBreakdown = [row.kvmem_restore_ms, row.kvmem_paging_ms, row.kvmem_checkpoint_ms, row.kvmem_recall_ms].every(number);
+      if (hasBreakdown) {
+        lines.push(t("KVMem 处理 {0}s（恢复 {1}s · 换页/驱逐 {2}s · 检查点 {3}s · 召回/刷新 {4}s）",
+          fmt(prefill.kvmemMs / 1000, 2),
+          fmt(row.kvmem_restore_ms / 1000, 2),
+          fmt(row.kvmem_paging_ms / 1000, 2),
+          fmt(row.kvmem_checkpoint_ms / 1000, 2),
+          fmt(row.kvmem_recall_ms / 1000, 2)));
+      } else {
+        lines.push(t("KVMem 处理 {0}s", fmt(prefill.kvmemMs / 1000, 2)));
+      }
     }
     if(row.image) {
       const v=row.image;
@@ -1146,6 +1195,19 @@
     $("[data-live-speed]").hidden = !liveRequest || (state.backend === "ninfer" && requestSpeed === null);
     text("decode-mean", fmt(meanSpeed(r), 1));
     text("prefill", fmt(prefill.rate, 0));
+    const kvmemBox = $("[data-kvmem-time]");
+    if (kvmemBox) {
+      kvmemBox.hidden = !prefill.split;
+      text("kvmem-time", prefill.split ? fmt(prefill.kvmemMs / 1000, 2) : "—");
+    }
+    const splitBar = $("[data-kvmem-split-bar]");
+    if (splitBar) {
+      const totalSplit = prefill.split ? prefill.computeMs + prefill.kvmemMs : 0;
+      const showSplitBar = Boolean(prefill.split && totalSplit > 0);
+      splitBar.hidden = !showSplitBar;
+      bar("prefill-compute", showSplitBar ? (prefill.computeMs / totalSplit) * 100 : 0);
+      bar("prefill-kvmem", showSplitBar ? (prefill.kvmemMs / totalSplit) * 100 : 0);
+    }
     text("prefill-tokens", t("新算 {0} · 复用 {1} tokens", fmt(prefill.tokens), fmt(r?.cached_tokens)));
     text("prefill-times", prefillTimes(prefill, r));
     const prefillProgressBox = $("[data-prefill-progress]");

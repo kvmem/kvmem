@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "6064f296cb8fe70413c0123b330f51ce6073d398",
+    "patched_tree": "1a3a766cafd905c36e639d25974e417c719f8317",
     "patches": [
       {
         "id": "kvmem-core",
@@ -355,13 +355,23 @@
         "source": "Enable Pascal sm_60 (Tesla P100) and sm_61 (GTX 10-series / P40) CUDA 12 builds (guard __grid_constant__ and SM90 TMA under STRATA_EXPERIMENTAL_SM60; use STRATA_DP4A in inkling2.cu) and skip emulated sm_75 WMMA/MMA paths on Turing GPUs without physical Tensor Cores (GTX 16xx / MX450 / MX550) in strata-poly and strata-vision."
       },
       {
-        "id": "resident-query-checkpoint",
-        "path": "backends/patches/polystrata-poly13-resident-query-checkpoint.patch",
-        "sha256": "fd358d8d79d77bf02fce216f5bef685300e6c99922557f6bb0c388cfc7da5219",
+        "id": "prefill-kvmem-timing",
+        "path": "backends/patches/polystrata-poly13-prefill-kvmem-timing.patch",
+        "sha256": "5082aacf77d45ced9432d2a1929facc24ddac49a685d9279300b8c89ae698deb",
         "requires": [
           "pascal-gtx16-compat"
         ],
-        "after_tree": "1768fe09964e7f3335db54d110a89b7b7048ee54",
+        "after_tree": "79e316d350fb444a34e00cad89bb9e1f7e1fb9c0",
+        "source": "Split pure prefill compute time from KVMem management overhead (restore, paging/eviction, checkpoint, recall/tool-refresh) in strata-poly PP/DONE lines, serve timings, and monitor snapshots while preserving end-to-end prompt_ms."
+      },
+      {
+        "id": "resident-query-checkpoint",
+        "path": "backends/patches/polystrata-poly13-resident-query-checkpoint.patch",
+        "sha256": "189648c172c2662242143c39adb1ef8372e592ffa2c7a7afb0ad67f2e2e309fa",
+        "requires": [
+          "prefill-kvmem-timing"
+        ],
+        "after_tree": "e8652fb59ef47bea9da60be583971672da003322",
         "source": "Keep an optional input checkpoint before a fully resident query so edits and retries can reuse the preceding history."
       },
       {
@@ -371,57 +381,57 @@
         "requires": [
           "resident-query-checkpoint"
         ],
-        "after_tree": "65f5aa5f9aacf60adb66971f306bb97ea7a521ba",
+        "after_tree": "128931f59b92ca480531dee35cd08d9454f6023c",
         "source": "Use per-sequence compact positions and capture KVMem statistics for Qwen4 batch attention."
       },
       {
         "id": "elastic-kv-slots",
         "path": "backends/patches/polystrata-poly13-elastic-kv-slots.patch",
-        "sha256": "3a8c4de6e9785e02004f03a7a831d1afbd133d4e723ff1fa29771693c16451d6",
+        "sha256": "ad8e094bedd2b37fa6f1427b0647e5b7ce60a70344c5e21721cb7c2d7c17f85e",
         "requires": [
           "managed-batch-attention"
         ],
-        "after_tree": "5933c646f267fafa50a335dbe7de5b1b4e7bd3f8",
+        "after_tree": "82a655fa1dcce612463622b6b934cf3c77971cd5",
         "source": "Optionally map Qwen4 batch KV on demand and release completed slots while keeping primary KV eager."
       },
       {
         "id": "elastic-primary",
         "path": "backends/patches/polystrata-poly13-elastic-primary.patch",
-        "sha256": "0d300a304e2a392c2c8e5c2804320c80c25437b5dbb3bf606a946ea5b65a9760",
+        "sha256": "44b63d413b0ef8da6f98c4cc8479b6fa838a42c07d1ca7981024c030b059a13e",
         "requires": [
           "elastic-kv-slots"
         ],
-        "after_tree": "7a7b913ced5952953e4d851988fae09a8601075a",
+        "after_tree": "47e34ba5ca86aa4a042ce6297670587b226ae6ae",
         "source": "Allow the primary Qwen4 sequence to share unused KV space with routed experts while covering both views and generation reserve during transfers."
       },
       {
         "id": "decode-kv-recovery",
         "path": "backends/patches/polystrata-poly13-decode-kv-recovery.patch",
-        "sha256": "57a39eac5630c5f01b365669b3fe0e1f3ace31a91ee5a94285b16f9e9ad16a90",
+        "sha256": "9d5e29cb0080e5dee0097b54250d613d4de348479ddd0439dc6a7fb02b92b13c",
         "requires": [
           "elastic-primary"
         ],
-        "after_tree": "62ac12e8ef280207040bdcbc861a0a3f96c7b334",
+        "after_tree": "2e2bd17746974f1354b09fcd2769af8ee61268e3",
         "source": "Recover an accepted history checkpoint on solo decode KV exhaustion without reserving future generation rows."
       },
       {
         "id": "managed-draft-position",
         "path": "backends/patches/polystrata-poly13-managed-draft-position.patch",
-        "sha256": "636b63094800229231ce237ba3723d18b20350cc87edf90edb9bafcf238af6e5",
+        "sha256": "7d5bb7836c22376327b2986bed9c6d677a8f9aed61a7531b37972174c1ac0ee1",
         "requires": [
           "decode-kv-recovery"
         ],
-        "after_tree": "cf542121201b1b18221ed7c458d130b48dc78f9a",
+        "after_tree": "5298277bc14f80ffa8aa8bcc2869e6b9bcac46df",
         "source": "Transfer the logical draft position alongside managed KV and clear it on the vacated sequence."
       },
       {
         "id": "prefill-kv-recovery",
         "path": "backends/patches/polystrata-poly13-prefill-kv-recovery.patch",
-        "sha256": "211f3054cdfd73ae25782a99b5106cb0e73a506d523bcdac7100d08804e62951",
+        "sha256": "00ce0017901d665369aa39ed55c9f9d5a36dadab87dfe715872a22ed3ae71e9c",
         "requires": [
           "decode-kv-recovery"
         ],
-        "after_tree": "6064f296cb8fe70413c0123b330f51ce6073d398",
+        "after_tree": "1a3a766cafd905c36e639d25974e417c719f8317",
         "source": "Restore the latest sealed primary history checkpoint after KV exhaustion during prompt evaluation."
       }
     ]

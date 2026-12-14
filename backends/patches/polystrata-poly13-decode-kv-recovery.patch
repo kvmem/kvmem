@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index ff4232e2834b5b272376f7513b0036df82c17edb..7994000eabb304ba08ea3e1cf5fef3093f863112 100644
+index b463f6b7d7f4b0b52a08b7f02725c93dd2af65db..a8f0bde5ab9c4e7158cbaeebe7fe940d597dcee4 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -582,6 +582,30 @@ struct Session {
+@@ -583,6 +583,30 @@ struct Session {
      // request still clears Query capture and does not authorize cold recall.
      int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
      kvmem::SessionIdentity prev_session{};
@@ -33,7 +33,7 @@ index ff4232e2834b5b272376f7513b0036df82c17edb..7994000eabb304ba08ea3e1cf5fef309
  #endif
      Sampler sampler;
      std::mt19937_64 rng{std::random_device{}()};
-@@ -3428,6 +3452,16 @@ int serve(Session& ss) {
+@@ -3487,6 +3511,16 @@ int serve(Session& ss) {
              if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
              pictures.release_views();
              if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state

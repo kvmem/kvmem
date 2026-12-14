@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index 3f22e58a0af199ec4b1da74878e15757590df9a4..06921fd5b5cbfb5cf2c51e308fa0ae7fa7aa856c 100644
+index cb45ba97a8f2b724a3acd21fea8df56b40196f49..89c9cb9130c5c4eb470ee31e39fa6ab446d11dd2 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -2981,6 +2981,9 @@ void Engine::move_memory_seq(int from,int to) {
+@@ -2984,6 +2984,9 @@ void Engine::move_memory_seq(int from,int to) {
      const int home=bound_;
      hold(from);
      const int64_t logical=pos_,rows=memory_->visible_tokens();
@@ -12,7 +12,7 @@ index 3f22e58a0af199ec4b1da74878e15757590df9a4..06921fd5b5cbfb5cf2c51e308fa0ae7f
      const auto buffers=bufs_;
      const float* state=state_;
      const auto images=images_;
-@@ -2998,8 +3001,10 @@ void Engine::move_memory_seq(int from,int to) {
+@@ -3001,8 +3004,10 @@ void Engine::move_memory_seq(int from,int to) {
      ck(cudaStreamSynchronize(cs(st_)),"managed sequence transfer");
      seqs_[size_t(from)].memory=std::move(fresh);
      seqs_[size_t(from)].pos=0;
