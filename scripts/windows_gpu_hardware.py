@@ -162,7 +162,7 @@ def run_helper():
         # EOF also arrives if the console is forcibly terminated. Keep this on a
         # separate thread so even a blocked driver call cannot orphan the helper.
         def parent_closed():
-            sys.stdin.buffer.read(1)
+            os.read(sys.stdin.fileno(), 1)
             os._exit(0)
         threading.Thread(target=parent_closed, daemon=True).start()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -193,8 +193,3 @@ def run_helper():
 
 if __name__ == '__main__':
     run_helper()
-    # Skip interpreter finalization: the --parent-pipe guard thread blocks on
-    # sys.stdin.buffer.read(1), and finalizing that BufferedReader under it
-    # crashes with 0xC0000005 on Python 3.12.
-    import os as _os
-    _os._exit(0)

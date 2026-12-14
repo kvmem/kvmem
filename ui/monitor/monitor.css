@@ -245,6 +245,30 @@
   flex-direction: column;
   gap: 6px;
 }
+#app .s-kvmem-split-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--s-soft);
+  overflow: hidden;
+}
+#app .s-kvmem-seg-compute {
+  height: 100%;
+  background: var(--s-info);
+  transition: width 0.25s ease;
+}
+#app .s-kvmem-seg-kvmem {
+  height: 100%;
+  background: var(--s-warn);
+  transition: width 0.25s ease;
+}
+#app [data-kvmem-time] .s-number {
+  color: var(--s-warn-text);
+}
+#app .s-kvmem-hot {
+  color: var(--s-warn-text);
+  font-weight: 700;
+}
 @media (prefers-reduced-motion: reduce) {
   #app .s-bar {
     transition: none;
@@ -425,21 +449,21 @@
   color: var(--s-ink);
   width: 100%;
   border-collapse: collapse;
-  font-size: 14px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 #app th {
   text-align: left;
   font-weight: 500;
   font-size: 12px;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   color: var(--s-muted);
-  padding: 10px 8px;
+  padding: 10px 6px;
   border-bottom: 1px solid var(--s-line);
   white-space: nowrap;
 }
 #app td {
-  padding: 12px 8px;
+  padding: 11px 6px;
   border-bottom: 1px solid var(--s-line-soft);
   white-space: nowrap;
 }
@@ -1207,7 +1231,7 @@ html[lang="en"] #app .s-metric .s-number[data-value="reuse"] { font-size:clamp(1
 #app .s-runtime-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px 24px; margin:0; }
 #app .s-runtime-grid .s-runtime-item { justify-content:space-between; gap:4px 12px; overflow-wrap:anywhere; }
 #app .s-runtime-grid .s-runtime-item dd { text-align:right; }
-#app .s-runtime-grid [data-runtime-key=Worker],#app .s-runtime-grid [data-runtime-key=DiskPath],#app .s-runtime-grid [data-runtime-key=DraftModel] { grid-column:1/-1; justify-content:flex-start; }
+#app .s-runtime-grid [data-runtime-key=Worker],#app .s-runtime-grid [data-runtime-key=DiskPath],#app .s-runtime-grid [data-runtime-key=DraftModel],#app .s-runtime-grid [data-runtime-key=DmtpDir] { grid-column:1/-1; justify-content:flex-start; }
 #app .s-runtime-change { margin:0; color:var(--s-muted); font-size:12px; line-height:1.6; }
 #app [data-runtime-adjustments] { margin:6px 0; }
 #app .s-runtime-item[data-differs=true] .s-runtime-change,

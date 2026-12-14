@@ -4,7 +4,7 @@ module.exports=async({browser,base,info})=>{
   const context=await browser.newContext({viewport:{width:1440,height:960}}),page=await context.newPage(),errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   const gpu={uuid:'GPU-running-config-fixture',name:'Fixture GPU'};
-  const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'C:/models/current.gguf',Gpu:gpu.uuid,Context:65536,Prefill:512,Reserve:2048,RetainedSessions:4,SpeculativeMode:'mtp',DraftTokens:1,DraftPolicy:'adaptive',ThinkingMode:'on',PreserveThinking:true,WorkerArgs:['--elastic-experts']};
+  const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'C:/models/current.gguf',Gpu:gpu.uuid,Context:65536,Prefill:512,Reserve:2048,Concurrency:8,RetainedSessions:4,SpeculativeMode:'mtp',DraftTokens:1,DraftPolicy:'adaptive',ThinkingMode:'on',PreserveThinking:true,WorkerArgs:['--elastic-experts']};
   let status={state:'ready',instance:'first',pid:123,url:'http://127.0.0.1:18200',api_key_configured:true,active_config:{schema_version:1,parameters}};
   let stopMode='fail',startMode='normal',statusFails=false,releaseStop,releaseStart,startPayload;
   await context.addInitScript(()=>localStorage.setItem('kvmem-launch-draft-v2',JSON.stringify({version:2,parameters:{Backend:'ninfer',Model:'C:/stale.ninfer',Context:9999},raw:{WorkerArgs:'["stale"]'}})));
@@ -31,6 +31,7 @@ module.exports=async({browser,base,info})=>{
   try{
     await page.goto(base+'/monitor/#config');await locked();
     assert.equal(await page.locator('[data-param=Backend]').inputValue(),'polystrata');
+    assert.equal(await page.locator('[data-param=RetainedSessions]').inputValue(),'3','show the actual running limit');
     assert.equal(await page.locator('[data-param=Context]').inputValue(),'65536');
     assert.equal(await page.locator('[data-param=Model]').inputValue(),parameters.Model);
     assert.equal(await page.locator('[data-native]').inputValue(),'["--elastic-experts"]');
@@ -49,11 +50,13 @@ module.exports=async({browser,base,info})=>{
     releaseStop();await page.waitForFunction(()=>!document.querySelector('[data-launch-root]').hasAttribute('data-running-config'));
     assert.equal(await page.locator('[data-param=Context]').inputValue(),'65536');
     assert.equal(await page.locator('[data-param=Context]').isEnabled(),true);
+    assert.equal(await page.locator('[data-param=RetainedSessions]').inputValue(),'8','adjust an older configuration once editable');
     assert.equal(await page.locator('[data-action=preview]').isEnabled(),true);
     assert.equal(await page.locator('[data-param=LogLevel]').isDisabled(),true,'backend capability restrictions survive unlock');
     await page.locator('[data-param=Context]').fill('70000');
     await page.locator('[data-action=start]').click();await locked();
     assert.equal(startPayload.parameters.Context,70000);
+    assert.equal(startPayload.parameters.RetainedSessions,9,'submit the idle limit plus the active session exactly once');
     assert.deepEqual(startPayload.parameters.WorkerArgs,['--elastic-experts']);
     releaseStart();await page.waitForFunction(()=>document.querySelector('[data-runtime-state]').dataset.state==='starting');await locked();
     for(const backend of ['ninfer','llamacpp','polystrata']){

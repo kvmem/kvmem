@@ -21,10 +21,17 @@ foreach($name in @('StageLayers','TensorParallel','TensorSplit','FastPrefill','N
 }
 if((Setting 'ReasoningEffort' '') -notin @('','none','minimal','low','medium','high','xhigh','max')) { throw 'PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max' }
 if(((Setting 'ThinkingMode' 'default') -eq 'off' -and (Setting 'ReasoningEffort' '') -notin @('','none')) -or ((Setting 'ThinkingMode' 'default') -eq 'on' -and (Setting 'ReasoningEffort' '') -eq 'none')) { throw 'ThinkingMode conflicts with ReasoningEffort' }
-$mode=Setting 'SpeculativeMode' $(if((Setting 'MtpDrafts' 0) -gt 0){'mtp'}else{'none'})
-$count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -eq 'mtp'){3}elseif($mode -eq 'guess'){2}else{0}))
+$dmtpDir=Setting 'DmtpDir' ''
+$dmtpWeights=Setting 'DmtpWeights' 'auto'
+$draftScreen=[bool](Setting 'DraftScreen' $false)
+$leviathan=[bool](Setting 'Leviathan' $false)
+$mode=Setting 'SpeculativeMode' $(if($dmtpDir){'dmtp'}elseif((Setting 'MtpDrafts' 0) -gt 0){'mtp'}else{'none'})
+$count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -eq 'dmtp'){7}elseif($mode -eq 'mtp'){3}elseif($mode -eq 'guess'){2}else{0}))
 if($Parameters.ContainsKey('MtpDrafts') -and $Parameters.ContainsKey('DraftTokens') -and $Parameters.MtpDrafts -ne $count) { throw 'DraftTokens conflicts with MtpDrafts' }
-if($mode -notin @('none','mtp','guess') -or ($mode -eq 'none' -and $count) -or ($mode -in @('mtp','guess') -and ($count -lt 1 -or $count -gt 3)) -or (Setting 'DraftPolicy' 'adaptive') -notin @('fixed','adaptive')) { throw 'PolyStrata supports a draft ceiling from 1 to 3' }
+$maxDrafts=if($mode -eq 'dmtp'){7}else{3}
+if($mode -notin @('none','mtp','dmtp','guess') -or ($mode -eq 'none' -and ($count -or $dmtpDir)) -or ($mode -in @('mtp','dmtp','guess') -and ($count -lt 1 -or $count -gt $maxDrafts)) -or (Setting 'DraftPolicy' 'adaptive') -notin @('fixed','adaptive')) { throw "PolyStrata $mode supports a draft ceiling from 1 to $maxDrafts" }
+if($mode -eq 'dmtp' -and (Setting 'Concurrency' 1) -gt 1) { throw 'PolyStrata DMTP requires Concurrency=1 (solo mode)' }
+if($dmtpWeights -notin @('auto','nvfp4','q8','bf16')) { throw 'DmtpWeights must be auto, nvfp4, q8 or bf16' }
 $worker=Setting 'Worker' (Join-Path $Root 'workers/polystrata/strata-poly.exe')
 if(!$worker) { $worker=Join-Path $Root 'workers/polystrata/strata-poly.exe' }
 $model=Setting 'Model' ''
@@ -117,12 +124,23 @@ foreach($key in $map.Keys) {
 $kv=Setting 'KvType' 'f16'
 if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
-if($layerwise){$arguments+=@('--draft-method',$mode)}
+if($layerwise -or $mode -eq 'dmtp'){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''
 if($draft) {
-    if(!$count -or !(Test-Path -LiteralPath $draft -PathType Leaf) -or [IO.Path]::GetExtension($draft) -ne '.gguf') {throw 'DraftModel requires enabled MTP and an existing matching GGUF'}
+    if(!$count -or !(Test-Path -LiteralPath $draft -PathType Leaf) -or [IO.Path]::GetExtension($draft) -ne '.gguf') {throw 'DraftModel requires enabled MTP/DMTP and an existing matching GGUF'}
     $arguments+=@('--draft-model',(Resolve-Path -LiteralPath $draft).Path)
 }
+if($dmtpDir) {
+    if($dmtpDir.ToLowerInvariant() -eq 'auto') {
+        $arguments+=@('--dmtp-dir','auto')
+    } else {
+        if(!(Test-Path -LiteralPath $dmtpDir -PathType Container)) { throw "Missing PolyStrata DMTP directory: $dmtpDir" }
+        $arguments+=@('--dmtp-dir',(Resolve-Path -LiteralPath $dmtpDir).Path)
+    }
+}
+if(($dmtpDir -or $mode -eq 'dmtp') -and $dmtpWeights -ne 'auto') { $arguments+=@('--dmtp-weights',$dmtpWeights) }
+if($draftScreen) { $arguments+='--draft-screen' }
+if($leviathan) { $arguments+='--leviathan' }
 # Reuse the shared default/validation contract, translating only flag names.
 $scoring=@(Get-KVMemQueryScoringArgs $Parameters)
 foreach($value in $scoring) {

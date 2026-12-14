@@ -46,7 +46,7 @@ struct Memory {
 struct Row { int seq; int64_t pos; void* snap = nullptr; };
 struct Block {
     bool gdn = false;
-    int wq = 0, wk = 0, wv = 0, wo = 0, q_norm = 0, k_norm = 0, memory_layer = 0;
+    int wq = 0, wk = 0, wv = 0, wo = 0, q_norm = 0, k_norm = 0, memory_layer = 0, basin_layer = -1;
     uint16_t* keys = nullptr; uint16_t* vals = nullptr;
     int8_t* k_codes = nullptr; int8_t* v_codes = nullptr;
     uint16_t* k_scales = nullptr; uint16_t* v_scales = nullptr;
@@ -76,18 +76,19 @@ template<class... A> void store_q8_at(A...) {}
 template<class... A> void store_f16_at(A...) {}
 template<class... A> void mul_sigmoid(A...) {}
 float* fp(int) { return nullptr; }
-template<class... A> bool fdec_f16(float* q, uint16_t*, uint16_t*, int64_t pos, int n,
+template<class... A> bool fdec_f16(const float* q, uint16_t*, uint16_t*, int64_t pos, int n,
                                   const long long*, int room, A...) {
     launches.push_back({int(q-query_base), n, room, pos, true});
     return accept_fast;
 }
-template<class... A> bool fdec_q8(float* q, Kvq8, Kvq8, int64_t pos, int n,
+template<class... A> bool fdec_q8(const float* q, Kvq8, Kvq8, int64_t pos, int n,
                                 const long long*, int room, A...) {
     launches.push_back({int(q-query_base), n, room, pos, true});
     return accept_fast;
 }
-void attend(float* q, uint16_t*, uint16_t*, int64_t pos, int n, float*, int, float*,
-            int, int, int, float, void*, int, int, bool, const long long*, int room, int, Kvq8, Kvq8) {
+void attend(const float* q, uint16_t*, uint16_t*, int64_t pos, int n, float*, int, float*,
+            int, int, int, float, void*, int, int, bool, const long long*, int room, int, Kvq8, Kvq8,
+            void* = nullptr, size_t = 0) {
     launches.push_back({int(q-query_base), n, room, pos, false});
 }
 
@@ -113,7 +114,7 @@ struct Qwen35 : Engine {
         memory_stats_stride_=1, memory_groups_=1, memory_page_stride_=1, n_layer_=1;
     float theta_scale_=1, rms_eps_=1;
     void* st_=nullptr;
-    bool draft_=false, fdec_=true, memory_drafting_=false;
+    bool draft_=false, fdec_=true, memory_drafting_=false, recording_=false, direct_=false;
     int64_t fdec_from_=0;
     struct {
         KvFmt kv_format=KvFmt::kFp16;
@@ -121,8 +122,23 @@ struct Qwen35 : Engine {
         struct { int block_tokens=32, budget=0; } memory;
     } opt_;
     size_t kv_rs_ = 0;
-    struct BasinKv { int64_t resident_tokens() const { return 0; } };
-    BasinKv* basinkv_ = nullptr;
+    struct BasinKvPool {
+        struct Config { int block_size = 64; };
+        int resident_tokens() const { return 0; }
+        uint16_t* hot_k(int) { return nullptr; }
+        uint16_t* hot_v(int) { return nullptr; }
+        const long long* d_eff_pos(int) { return nullptr; }
+        Config config() const { return {}; }
+        int64_t effective_pos(int64_t p) const { return p; }
+        template<class... A> void pad_zeros_to(A...) {}
+        template<class... A> void append_decode_token_graph_f32(A...) {}
+        template<class... A> void append_decode_token_f32(A...) {}
+        template<class... A> void submit_lookahead_graph_f32(A...) {}
+        template<class... A> void submit_lookahead_f32(A...) {}
+    };
+    BasinKvPool* basinkv_ = nullptr;
+    const BasinKvPool* basinkv_cur() const { return basinkv_; }
+    BasinKvPool* basinkv_of(int) { return basinkv_; }
     bool basinkv_on() const { return false; }
     int kv_ring() const { return 0; }
     template<class... A> void store_ring(A...) { throw std::logic_error("unexpected streaming cache"); }

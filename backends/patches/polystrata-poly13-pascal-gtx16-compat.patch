@@ -1,0 +1,465 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 6a9818f..1ae29f1 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -91,6 +91,9 @@ if(STRATA_BUILD_TESTS)
+   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
+   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
+   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
++  add_executable(poly_cuda_tc_test src/kernels/cuda_tc_test.cpp)
++  target_include_directories(poly_cuda_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  add_test(NAME poly_cuda_tc_test COMMAND poly_cuda_tc_test)
+ endif()
+ 
+ # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
+diff --git a/engine/include/strata/kernels/cuda_tc.hpp b/engine/include/strata/kernels/cuda_tc.hpp
+new file mode 100644
+index 0000000..3220e60
+--- /dev/null
++++ b/engine/include/strata/kernels/cuda_tc.hpp
+@@ -0,0 +1,83 @@
++// include/strata/kernels/cuda_tc.hpp - CUDA hardware Tensor Core detection and pre-sm_70 build macros.
++//
++// Turing TU116/TU117 cards (GTX 16xx, MX450, MX550) report compute capability 7.5 (sm_75) for binary
++// compatibility with RTX 20xx, but physically lack Tensor Core units. Executing WMMA / MMA PTX on them
++// falls back to slow emulation rather than native FP16 / DP4A CUDA-core execution.
++//
++// STRATA_CUDA_GRID_CONSTANT omits `__grid_constant__` only under STRATA_EXPERIMENTAL_SM60 (the CUDA 12
++// multi-arch build that includes Pascal sm_60 / sm_61, where nvcc rejects `__grid_constant__` below
++// compute_70). Standard sm_75+ / CUDA 13 RTX 50 builds keep `__grid_constant__` unchanged.
++#pragma once
++
++#include <atomic>
++#include <cstring>
++
++#if defined(STRATA_EXPERIMENTAL_SM60)
++#define STRATA_CUDA_GRID_CONSTANT
++#else
++#define STRATA_CUDA_GRID_CONSTANT __grid_constant__
++#endif
++
++#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(GGML_USE_HIP) && \
++    !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++#include <cuda_runtime.h>
++#endif
++
++namespace strata::kernels {
++
++/// True when `device_name` identifies an sm_75 Turing GPU without physical Tensor Cores
++/// (TU116/TU117 GeForce GTX 16-series and MX450/MX550). Deliberately does not match Tesla T4.
++inline bool is_turing_no_tensor_core_name(const char* device_name) noexcept {
++    if (device_name == nullptr || device_name[0] == '\0') return false;
++    return std::strstr(device_name, "GTX 16") != nullptr ||
++           std::strstr(device_name, "MX450") != nullptr ||
++           std::strstr(device_name, "MX550") != nullptr;
++}
++
++#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(GGML_USE_HIP) && \
++    !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++/// True when CUDA device `dev` has physical Tensor Cores (Volta sm_70, Turing RTX/T4 sm_75, Ampere+ sm_80+).
++/// False on Pascal (sm_60 / sm_61) and Turing cards without Tensor Cores (GTX 16xx, MX450, MX550).
++/// Cached once per device; Ampere/Ada/Hopper/Blackwell return true without calling cudaGetDeviceProperties.
++inline bool cuda_device_has_tensor_cores(int dev) noexcept {
++    if (dev < 0 || dev >= 64) return false;
++    static std::atomic<int> cached[64];   // 0 unknown, 1 no, 2 yes
++    const int v = cached[dev].load(std::memory_order_acquire);
++    if (v != 0) return v == 2;
++    int major = 0, minor = 0;
++    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
++        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    bool has_tc = false;
++    if (major >= 8) {
++        has_tc = true;
++    } else if (major == 7) {
++        if (minor < 5) {
++            has_tc = true;   // Volta sm_70
++        } else {
++            cudaDeviceProp prop{};
++            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
++                has_tc = !is_turing_no_tensor_core_name(prop.name);
++            } else {
++                (void) cudaGetLastError();
++                has_tc = true;
++            }
++        }
++    }
++    cached[dev].store(has_tc ? 2 : 1, std::memory_order_release);
++    return has_tc;
++}
++
++inline bool cuda_current_device_has_tensor_cores() noexcept {
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    return cuda_device_has_tensor_cores(dev);
++}
++#endif
++
++}  // namespace strata::kernels
+diff --git a/engine/src/kernels/cuda/dense_i8_tc.cu b/engine/src/kernels/cuda/dense_i8_tc.cu
+index 7a96e53..c0d47a2 100644
+--- a/engine/src/kernels/cuda/dense_i8_tc.cu
++++ b/engine/src/kernels/cuda/dense_i8_tc.cu
+@@ -11,6 +11,7 @@
+ //   - Prompt prefill (`dense_i8_tc_prefill`): quantizes FP16 activations -> block_q8_1 into caller's scratch, then runs
+ //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
+ //     dequantization round-trip).
++#include "strata/kernels/cuda_tc.hpp"
+ #include "strata/kernels/dense_i8_tc.hpp"
+ 
+ #include <cuda_fp16.h>
+@@ -1699,7 +1700,11 @@ int current_cc() {
+ }  // namespace
+ 
+ bool dense_i8_tc_supported() {
+-    return current_cc() >= 75;
++#if defined(__HIPCC__)
++    return false;
++#else
++    return current_cc() >= 75 && cuda_current_device_has_tensor_cores();
++#endif
+ }
+ 
+ bool dense_i8_tc_type_ok(int ggml_type) noexcept {
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index c4e835a..5becde3 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -14,6 +14,7 @@
+ #include "strata/core/dispatch_stats.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/kernels/i8_expert_rule.hpp"
++#include "strata/kernels/cuda_tc.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+ #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+@@ -8937,11 +8938,8 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out,
+                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream) {
+     if (n_out % WG_BN != 0 || n_experts <= 0 || max_rows <= 0 || ldy % 4 != 0) return false;
+ #if !defined(__HIPCC__)
+-    {   // the tiles are tensor-core kernels: a pre-Volta card has no body for them (the sm_60 pass compiles them empty)
+-        int cur = 0, major = 0;
+-        if (cudaGetDevice(&cur) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, cur) != cudaSuccess ||
+-            major < 7)
+-            return false;
++    {   // the tiles are tensor-core kernels: skip pre-Volta cards (empty sm_60/sm_61 pass) and sm_75 GPUs without Tensor Cores (GTX 16xx)
++        if (!cuda_current_device_has_tensor_cores()) return false;
+     }
+     // STRATA_PF_WMMA2=1 (opt-in): IQ2_S gate/up, IQ4_NL down and NVFP4 through gemm_iq_f16_w2_kernel (above)
+     if (w2_on() && n_out % W2_RB == 0 && ldx % 8 == 0 && ldy % 8 == 0 && (uintptr_t) X % 16 == 0 && (uintptr_t) Y % 32 == 0 &&
+diff --git a/engine/src/kernels/cuda_tc_test.cpp b/engine/src/kernels/cuda_tc_test.cpp
+new file mode 100644
+index 0000000..f6c1b3f
+--- /dev/null
++++ b/engine/src/kernels/cuda_tc_test.cpp
+@@ -0,0 +1,49 @@
++// Host-only unit test for Turing no-Tensor-Core GPU detection (GTX 16xx / MX450 / MX550).
++#include "strata/kernels/cuda_tc.hpp"
++
++#include <cstdio>
++
++namespace {
++
++int g_failed = 0;
++
++void check(bool cond, const char* expr) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", expr);
++        ++g_failed;
++    }
++}
++
++}  // namespace
++
++int main() {
++    using strata::kernels::is_turing_no_tensor_core_name;
++
++    // TU116 / TU117 sm_75 GPUs without hardware Tensor Cores.
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1660"), "GTX 1660");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1660 SUPER"), "GTX 1660 SUPER");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1660 Ti"), "GTX 1660 Ti");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1650"), "GTX 1650");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1650 SUPER"), "GTX 1650 SUPER");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1650 Ti with Max-Q Design"), "GTX 1650 Ti Max-Q");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce MX450"), "MX450");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce MX550"), "MX550");
++
++    // GPUs WITH hardware Tensor Cores or non-sm_75 cards must NOT match.
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 2060"), "RTX 2060");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 2080 Ti"), "RTX 2080 Ti");
++    check(!is_turing_no_tensor_core_name("NVIDIA TITAN RTX"), "TITAN RTX");
++    check(!is_turing_no_tensor_core_name("Tesla T4"), "Tesla T4");
++    check(!is_turing_no_tensor_core_name("Tesla V100-PCIE-32GB"), "V100");
++    check(!is_turing_no_tensor_core_name("Tesla P100-PCIE-16GB"), "P100");
++    check(!is_turing_no_tensor_core_name("Tesla P40"), "P40");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1080 Ti"), "GTX 1080 Ti");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 3080 Ti Laptop GPU"), "RTX 3080 Ti");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 5050 Laptop GPU"), "RTX 5050");
++    check(!is_turing_no_tensor_core_name(""), "empty");
++    check(!is_turing_no_tensor_core_name(nullptr), "nullptr");
++
++    if (g_failed) return 1;
++    std::puts("PASS: cuda_tc_test");
++    return 0;
++}
+diff --git a/engine/src/poly/dense_tc.cu b/engine/src/poly/dense_tc.cu
+index 6ecb6d1..14ad764 100644
+--- a/engine/src/poly/dense_tc.cu
++++ b/engine/src/poly/dense_tc.cu
+@@ -5,6 +5,7 @@
+ #include "dense_tc.hpp"
+ #include "prefill_q8_gemm.hpp"
+ #include "vram_physical.hpp"
++#include "strata/kernels/cuda_tc.hpp"
+ #include "strata/kernels/dequant_bf16.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ 
+@@ -174,7 +175,7 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
+ 
+ template <bool F16>
+ __global__ void __launch_bounds__(128)
+-thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg, int T, int K, float beta) {
++thin_kernel(const uint16_t* __restrict__ X, const STRATA_CUDA_GRID_CONSTANT ThinSegs sg, int T, int K, float beta) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     int seg = 0;
+     while (seg + 1 < sg.n && static_cast<int>(blockIdx.x) >= sg.tile0[seg + 1]) ++seg;
+diff --git a/engine/src/poly/inkling2.cu b/engine/src/poly/inkling2.cu
+index 5e482d8..e8ec331 100644
+--- a/engine/src/poly/inkling2.cu
++++ b/engine/src/poly/inkling2.cu
+@@ -7,6 +7,8 @@
+ #define STRATA_Q81_FASTMATH_DIV 1
+ #include "bell.cuh"
+ #include "inkling2_kernels.hpp"
++#include "strata/kernels/cuda_tc.hpp"
++#include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/pdl.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+ 
+@@ -1918,7 +1920,7 @@ __device__ __forceinline__ void score_int8(const InkAttn& a, const float* qs, co
+                 float sh[kScoreShares];
+ #pragma unroll
+                 for (int k = 0; k < kScoreShares; ++k)
+-                    sh[k] = rb[k] * rr[hp][k] + (float) __dp4a(qc[hp][k], kc[k], 0) * (qd[hp][k] * kd[k]);
++                    sh[k] = rb[k] * rr[hp][k] + (float) STRATA_DP4A(qc[hp][k], kc[k], 0) * (qd[hp][k] * kd[k]);
+                 float v = (sh[0] + sh[2]) + (sh[1] + sh[3]);
+ #pragma unroll
+                 for (int o = kScoreLanes / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o, WARP);
+@@ -4713,6 +4715,7 @@ static void attend(const InkAttn& a, const InkAttnRows* rows, void* stream) {
+ // upstream's accuracy check (3 prompts of 302 to 8,192 tokens, 64 tokens, 3 files) ink_mma75_kernel's most likely
+ // token is ink_flash75_kernel's greedy answer at 98.3% of the steps and attend_batch()'s at 98.4%.
+ static bool flash75(const InkAttn& a, int per, void* stream) {
++    if (!strata::kernels::cuda_current_device_has_tensor_cores()) return false;
+     static const bool mma = [] {
+         const char* v = std::getenv("STRATA_INK_MMA75");
+         return !(v && v[0] == '0');
+@@ -5660,10 +5663,10 @@ __device__ __forceinline__ float scr_acc(const uint4 (&w)[NW], const uint32_t (&
+             for (int c = 0; c < 2; ++c) {
+                 const uint32_t v = ww[2 * hh + c];
+                 const int4 x0 = *(const int4*) &xi[g * 8 + c * 4];
+-                P = __dp4a((int) (v & 0x03030303u), x0.x, P);
+-                P = __dp4a((int) ((v >> 2) & 0x03030303u), x0.y, P);
+-                P = __dp4a((int) ((v >> 4) & 0x03030303u), x0.z, P);
+-                P = __dp4a((int) ((v >> 6) & 0x03030303u), x0.w, P);
++                P = STRATA_DP4A((int) (v & 0x03030303u), x0.x, P);
++                P = STRATA_DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
++                P = STRATA_DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
++                P = STRATA_DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+             }
+             const float sg = __half2float(__ushort_as_half((unsigned short) (hh ? (s[j] >> 16) : (s[j] & 0xffff))));
+             acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
+@@ -5679,7 +5682,7 @@ __device__ __forceinline__ void scr_x(const QB* x, int nb, int* xi, float* xs, f
+         const int* q = (const int*) x[b].qs;
+         int sum = 0;
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i) sum = __dp4a(0x01010101, q[i], sum);
++        for (int i = 0; i < 8; ++i) sum = STRATA_DP4A(0x01010101, q[i], sum);
+         const float d8 = __low2float(x[b].ds);
+         xdd[b] = d8;
+         xs[b] = d8 * (float) sum;
+@@ -5887,7 +5890,7 @@ __device__ __forceinline__ float scr_dot(const uint8_t* w, const QB* x, int nb,
+         const int* xq = (const int*) x[b].qs;
+         const int w0 = (int) q16[2 * k] | ((int) q16[2 * k + 1] << 16);
+         const int w1 = (int) q16[2 * k + 2] | ((int) q16[2 * k + 3] << 16);
+-        const int sumi = __dp4a(w1, xq[k + 1], __dp4a(w0, xq[k], 0));
++        const int sumi = STRATA_DP4A(w1, xq[k + 1], STRATA_DP4A(w0, xq[k], 0));
+         s += __half2float(*(const __half*) blk) * __low2float(x[b].ds) * (float) sumi;
+     }
+     return warp_sum(s);
+@@ -5918,7 +5921,7 @@ __device__ __forceinline__ float scr_dot_q5k(const uint8_t* w, const QB* x, int
+                 const int v = ((qs[l0 + b] >> shift) & 0x0F) + ((qh[l0 + b] & ul) ? 16 : 0);
+                 qv |= v << (8 * b);
+             }
+-            sumi = __dp4a(qv, xq[j], sumi);
++            sumi = STRATA_DP4A(qv, xq[j], sumi);
+         }
+         const float2 ds = __half22float2(x[g].ds);
+         s += dl * ds.x * (float) sumi - ml * ds.y;
+@@ -5946,7 +5949,7 @@ __device__ __forceinline__ float scr_dot_q4k(const uint8_t* w, const QB* x, int
+             int qv = 0;
+ #pragma unroll
+             for (int b = 0; b < 4; ++b) qv |= ((qs[l0 + b] >> shift) & 0x0F) << (8 * b);
+-            sumi = __dp4a(qv, xq[j], sumi);
++            sumi = STRATA_DP4A(qv, xq[j], sumi);
+         }
+         const float2 ds = __half22float2(x[g].ds);
+         s += dl * ds.x * (float) sumi - ml * ds.y;
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index d67a4a7..28edd6a 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -3,6 +3,7 @@
+ #define STRATA_Q81_FASTMATH_DIV 1
+ #include "strata/poly/kernels.hpp"
+ #include "bell.cuh"
++#include "strata/kernels/cuda_tc.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+ #ifdef STRATA_POLY_GDN_MMA
+@@ -3630,9 +3631,15 @@ int kernels_ptx() {
+ #endif
+ }
+ 
+-// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), and not from a PTX
+-// of an older card compiled for this one.
+-bool tensor_cores() { return kernels_ptx() >= 75; }
++// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), not from a PTX
++// of an older card compiled for this one, and running on a GPU with physical Tensor Cores (excluding GTX 16xx/MX).
++bool tensor_cores() {
++#if defined(__HIPCC__)
++    return false;
++#else
++    return kernels_ptx() >= 75 && strata::kernels::cuda_current_device_has_tensor_cores();
++#endif
++}
+ 
+ void blas_ck(cublasStatus_t s, const char* what) {
+     if (s != CUBLAS_STATUS_SUCCESS)
+diff --git a/engine/src/poly/mmq_own.cu b/engine/src/poly/mmq_own.cu
+index 92bdca4..52436c9 100644
+--- a/engine/src/poly/mmq_own.cu
++++ b/engine/src/poly/mmq_own.cu
+@@ -39,6 +39,7 @@
+ #include "nvfp4_x2.hpp"
+ #endif
+ 
++#include "strata/kernels/cuda_tc.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ #if defined(GGML_USE_HIP) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+ #include "strata/kernels/gfx_arch.hpp"
+@@ -145,6 +146,7 @@ bool hip_grouped(bool gfx12) {
+ 
+ struct Card {
+     int major = 0;
++    bool has_tc = false;
+     size_t shared = 0;
+ };
+ 
+@@ -159,6 +161,7 @@ Card card() {
+ #ifndef STRATA_MMQ_OWN_HIP
+         if (cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) c.major = v;
+         if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess) c.shared = (size_t) v;
++        c.has_tc = kernels::cuda_device_has_tensor_cores(dev);
+ #else
+         // an AMD card with the matrix cores the kernel library's tiles are built for, where they are on
+         // (hip_grouped()): its LDS a block (major stays 0)
+@@ -192,7 +195,7 @@ bool grouped(int t, int64_t rows, int64_t cols) {
+     return !blas_only() && c.shared > 0 && dequantized(t) && rows % kTileRows == 0 && whole_tiles(t, cols) &&
+            tile_bytes(t, cols) <= c.shared;
+ #else
+-    return !blas_only() && c.major >= 7 && dequantized(t) && rows % kTileRows == 0 && whole_tiles(t, cols) &&
++    return !blas_only() && c.has_tc && dequantized(t) && rows % kTileRows == 0 && whole_tiles(t, cols) &&
+            tile_bytes(t, cols) <= c.shared;
+ #endif
+ }
+diff --git a/engine/src/poly/prefill_q8_gemm.cu b/engine/src/poly/prefill_q8_gemm.cu
+index 49101a6..e301438 100644
+--- a/engine/src/poly/prefill_q8_gemm.cu
++++ b/engine/src/poly/prefill_q8_gemm.cu
+@@ -16,12 +16,13 @@
+ #include <type_traits>
+ 
+ #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++#include "strata/kernels/cuda_tc.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/pdl.hpp"
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
++#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000 && !defined(STRATA_EXPERIMENTAL_SM60)
+ #include <cuda.h>
+ #define STRATA_PREFILL_Q8_HAVE_TMA_HDR 1
+ #endif
+@@ -307,7 +308,7 @@ __device__ __forceinline__ void store_pair(float* dst_f, int64_t tk, int64_t ld,
+ //   - RAW_MODE == 2: general direct Q8_0 edge fallback (any K % 32 == 0, any alignment)
+ template <int BT, int BR, int RAW_MODE>
+ __global__ void __launch_bounds__((BT / 32) * (BR / 32) * 32, BT == 128 ? 1 : 2)
+-gemm_cpasync_kernel(const __grid_constant__ CpArgs p) {
++gemm_cpasync_kernel(const STRATA_CUDA_GRID_CONSTANT CpArgs p) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     constexpr bool IS_RAW = (RAW_MODE != 0);
+     constexpr int WT = BT / 32;
+@@ -1231,7 +1232,9 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
+     if (!get_dev_caps(dev, caps)) return false;
+ 
+     int tiles_128 = 0;
++#if defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
+     bool all_tma_ok = (caps.major >= 9 && (w_cols & 63) == 0);
++#endif
+     for (int i = 0; i < nseg; ++i) {
+         const Segment& s = seg[i];
+         if (!s.w || !s.w_scales_t || !s.dst || s.rows <= 0 || s.ld_dst < s.rows) return false;
+diff --git a/terminal/tools/vision/own/vit_gpu.cu b/terminal/tools/vision/own/vit_gpu.cu
+index 2332aab..73f82b1 100644
+--- a/terminal/tools/vision/own/vit_gpu.cu
++++ b/terminal/tools/vision/own/vit_gpu.cu
+@@ -1519,20 +1519,33 @@ struct VitGpuImpl {
+             fa_wmma_hdp = 0;
+             const char* e = std::getenv("STRATA_VIT_FA_WMMA");
+             const char* em = std::getenv("STRATA_VIT_FA_MMA");
+-            int major = 0, optin = 0;
++            const bool force_wmma = e && std::atoi(e) == 1;
++            int major = 0, minor = 0, optin = 0;
+             if (!(e && std::atoi(e) == 0) && HD % 8 == 0 && hdp >= 64 && hdp <= 128 &&
+                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
++                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                 cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess && major >= 7) {
+-                fa_mma = major >= 8 && !(em && std::atoi(em) == 0);
+-                if (fa_mma) fa_wmma_bk = kFaMmaBK;
+-                else switch (hdp) {
+-                    case 64: fa_wmma_bk = fa_wmma_pick<64>(optin); break;
+-                    case 80: fa_wmma_bk = fa_wmma_pick<80>(optin); break;
+-                    case 96: fa_wmma_bk = fa_wmma_pick<96>(optin); break;
+-                    case 112: fa_wmma_bk = fa_wmma_pick<112>(optin); break;
+-                    default: fa_wmma_bk = fa_wmma_pick<128>(optin); break;
++                bool no_tc = false;
++                if (!force_wmma && major == 7 && minor >= 5) {
++                    cudaDeviceProp prop{};
++                    if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
++                        (std::strstr(prop.name, "GTX 16") != nullptr ||
++                         std::strstr(prop.name, "MX450") != nullptr ||
++                         std::strstr(prop.name, "MX550") != nullptr))
++                        no_tc = true;
++                }
++                if (!no_tc) {
++                    fa_mma = major >= 8 && !(em && std::atoi(em) == 0);
++                    if (fa_mma) fa_wmma_bk = kFaMmaBK;
++                    else switch (hdp) {
++                        case 64: fa_wmma_bk = fa_wmma_pick<64>(optin); break;
++                        case 80: fa_wmma_bk = fa_wmma_pick<80>(optin); break;
++                        case 96: fa_wmma_bk = fa_wmma_pick<96>(optin); break;
++                        case 112: fa_wmma_bk = fa_wmma_pick<112>(optin); break;
++                        default: fa_wmma_bk = fa_wmma_pick<128>(optin); break;
++                    }
++                    if (fa_wmma_bk > 0) fa_wmma_hdp = hdp;
+                 }
+-                if (fa_wmma_bk > 0) fa_wmma_hdp = hdp;
+             }
+             (void) cudaGetLastError();
+         }

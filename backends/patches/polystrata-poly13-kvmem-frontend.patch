@@ -282,16 +282,80 @@ index d0e7cb6aa0fbf24ba0b8417e0d22c24ea1276825..4cbb6bf012c54366fe4c5fafa25a29da
          files = sorted((p for p in self.dir.glob("*.png") if FILE_NAME.match(p.name)), key=lambda p: p.stat().st_mtime)
 diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9704d27b242eb042aab5d19deacfa60c5e1bd16
+index 0000000000000000000000000000000000000000..4c51d70b3509de2667018bbcd6ea3bdba03a250d
 --- /dev/null
 +++ b/terminal/serve/kvmem.py
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,305 @@
 +"""Exact frontend query spans for the opt-in KVMem worker."""
 +from __future__ import annotations
 +
 +import copy
++import re
 +import uuid
 +from jinja2.exceptions import TemplateError
++
++_SYNTHETIC_USER_TAGS = (
++    "task-notification",
++    "task_notification",
++    "background-task-notification",
++    "system-reminder",
++    "system_reminder",
++    "system-notification",
++    "system_notification",
++    "system-instruction",
++    "system_instruction",
++    "command-message",
++    "command-name",
++    "command-args",
++    "local-command-stdout",
++    "local-command-stderr",
++    "local-command-caveat",
++    "environment_details",
++    "environment-details",
++    "ide_opened_file",
++    "ide_selection",
++    "tool-reminder",
++    "tool_reminder",
++    "auto-reminder",
++    "auto_reminder",
++)
++_SYNTHETIC_TAG_RE = re.compile(
++    r"<(" + "|".join(re.escape(tag) for tag in _SYNTHETIC_USER_TAGS) + r")(?:\s[^>]*)?>.*?</\1\s*>",
++    re.IGNORECASE | re.DOTALL,
++)
++
++
++def is_synthetic_user_message(content) -> bool:
++    """Return True when a role=user message consists solely of agent-injected
++    synthetic wrapper blocks (e.g. <task-notification>, <system-reminder>)
++    with no real user text or media outside them."""
++    if isinstance(content, list):
++        texts = []
++        for part in content:
++            if not isinstance(part, dict):
++                continue
++            ptype = part.get("type")
++            if ptype in ("image_url", "image", "input_image", "video_url", "audio"):
++                return False
++            text = part.get("text")
++            if isinstance(text, str):
++                texts.append(text)
++        raw = "\n".join(texts)
++    elif isinstance(content, str):
++        raw = content
++    else:
++        return False
++    if not raw or not raw.strip():
++        return False
++    stripped = raw
++    matched = False
++    while True:
++        updated, count = _SYNTHETIC_TAG_RE.subn("", stripped)
++        if not count:
++            break
++        matched = True
++        stripped = updated
++    return matched and not stripped.strip()
 +
 +
 +def enabled(engine=None, *, args=None) -> bool:
@@ -333,14 +397,15 @@ index 0000000000000000000000000000000000000000..e9704d27b242eb042aab5d19deacfa60
 +
 +class Prompt(list):
 +    """Request-local metadata survives appended generation-control tokens."""
-+    def __init__(self, ids, query, owner="", canonical_end=-1):
++    def __init__(self, ids, query, owner="", canonical_end=-1, user_anchor=True):
 +        super().__init__(ids)
 +        self.kvmem_query = tuple(query)
 +        self.kvmem_owner = owner
 +        self.kvmem_canonical_end = canonical_end
++        self.kvmem_user_anchor = bool(user_anchor)
 +
 +    def __add__(self, tail):
-+        return Prompt(super().__add__(tail), self.kvmem_query, self.kvmem_owner, self.kvmem_canonical_end)
++        return Prompt(super().__add__(tail), self.kvmem_query, self.kvmem_owner, self.kvmem_canonical_end, self.kvmem_user_anchor)
 +
 +    def __getitem__(self, key):
 +        result = super().__getitem__(key)
@@ -349,9 +414,9 @@ index 0000000000000000000000000000000000000000..e9704d27b242eb042aab5d19deacfa60
 +            begin, end = self.kvmem_query
 +            canonical = self.kvmem_canonical_end if first == 0 and last >= self.kvmem_canonical_end else -1
 +            if step==1 and begin==end==0:
-+                return Prompt(result,(0,0),self.kvmem_owner,canonical)
++                return Prompt(result,(0,0),self.kvmem_owner,canonical,self.kvmem_user_anchor)
 +            if step == 1 and first <= begin < end <= last:
-+                return Prompt(result, (begin - first, end - first), self.kvmem_owner,canonical)
++                return Prompt(result, (begin - first, end - first), self.kvmem_owner,canonical,self.kvmem_user_anchor)
 +        return result
 +
 +
@@ -431,7 +496,8 @@ index 0000000000000000000000000000000000000000..e9704d27b242eb042aab5d19deacfa60
 +        first, last = ids.kvmem_query
 +        if not first <= span[0] < span[1] <= last:
 +            raise ValueError("kvmem_query.tokens must be nonempty and within the last user message")
-+        return Prompt(ids, span, getattr(ids, 'kvmem_owner', ''), getattr(ids, 'kvmem_canonical_end', -1))
++        return Prompt(ids, span, getattr(ids, 'kvmem_owner', ''), getattr(ids, 'kvmem_canonical_end', -1),
++                      getattr(ids, 'kvmem_user_anchor', True))
 +    if set(spec) != {"message", "start", "end"} or any(type(spec[k]) is not int for k in spec):
 +        raise ValueError("kvmem_query requires integer message/start/end, or a tokens range")
 +    user = next((i for i in range(len(messages)-1, -1, -1) if messages[i].get("role") == "user"), None)
@@ -463,7 +529,8 @@ index 0000000000000000000000000000000000000000..e9704d27b242eb042aab5d19deacfa60
 +        first, last = rendered.index(bm), rendered.index(em)-len(bm)
 +        if rendered.replace(bm, "", 1).replace(em, "", 1) != original:
 +            continue
-+        return Prompt(ids, _bounds(service, original, first, last, ids), getattr(ids, 'kvmem_owner', ''), getattr(ids, 'kvmem_canonical_end', -1))
++        return Prompt(ids, _bounds(service, original, first, last, ids), getattr(ids, 'kvmem_owner', ''),
++                      getattr(ids, 'kvmem_canonical_end', -1), getattr(ids, 'kvmem_user_anchor', True))
 +    raise ValueError("the template cannot prove an unchanged explicit KVMem query; do not split literal control tags")
 +
 +
@@ -520,7 +587,10 @@ index 0000000000000000000000000000000000000000..e9704d27b242eb042aab5d19deacfa60
 +    ids = tokenize(original)
 +    # BPE can merge text on either side of a character boundary. Include the
 +    # boundary token that contains query text rather than changing the prompt.
-+    return Prompt(ids, _bounds(service, original, *rendered, ids, tokenize), canonical_end=canonical_end(service,marked,marked_tools,kwargs,original,ids,tokenize))
++    user_anchor = not is_synthetic_user_message(messages[user].get("content"))
++    return Prompt(ids, _bounds(service, original, *rendered, ids, tokenize),
++                  canonical_end=canonical_end(service,marked,marked_tools,kwargs,original,ids,tokenize),
++                  user_anchor=user_anchor)
 diff --git a/terminal/serve/kvmem_monitor.py b/terminal/serve/kvmem_monitor.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..f5f835aff275b9bd2606d94a3850a42d9e765ed6
@@ -748,10 +818,10 @@ index 0000000000000000000000000000000000000000..f5f835aff275b9bd2606d94a3850a42d
 +            'dropped_records': max(0, totals.get('requests', 0)-len(history)),
 +            'hardware': hardware, 'kvmem': usage}
 diff --git a/terminal/serve/runconfig.py b/terminal/serve/runconfig.py
-index 4c7a085a2b802ac6362ee685569f676bbdb89154..ff8d76488daf212c323a35e8a606b2d47364ecfe 100644
+index ca026efdd185f6909297430e951b07beb93d0ecc..68d302c4e7217dc4c2788b3b196f3e7742b30243 100644
 --- a/terminal/serve/runconfig.py
 +++ b/terminal/serve/runconfig.py
-@@ -28,7 +28,7 @@ EDITABLE = [
+@@ -39,7 +39,7 @@ EDITABLE = [
      ("fit_max_tokens", "bool", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
      ("drop_oldest", "bool", "Leave out a conversation's oldest turns when it no longer fits the context, instead of "
                              "answering 400 (the system prompt and last turn stay)"),
@@ -760,7 +830,7 @@ index 4c7a085a2b802ac6362ee685569f676bbdb89154..ff8d76488daf212c323a35e8a606b2d4
      ("preserve_thinking", "bool", "Keep the thinking of earlier turns in the prompt (templates that support it: "
                                    "Qwen3.6, Ornith, Tiel Coder)"),
      ("anthropic_thinking", ("enum", ["model", "on_request"]),
-@@ -176,6 +176,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
+@@ -187,6 +187,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
          else:
              new[key] = v
          changed.append(key)
@@ -774,10 +844,10 @@ index 4c7a085a2b802ac6362ee685569f676bbdb89154..ff8d76488daf212c323a35e8a606b2d4
  
  
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c9fef816c 100644
+index 6481f8fcf67fcb10cb2c4656907f5a67ab0ca754..5c3436c0705513ded701e27b88daad867d7efd62 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -917,6 +917,7 @@ class StrataEngine:
+@@ -1236,6 +1236,7 @@ class StrataEngine:
      gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
      last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
      batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
@@ -785,7 +855,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
      # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
      # whose last token is one of them has its BDONE right behind it.  EOS_IDS is ChatML's: a Gemma reply ending at
-@@ -958,6 +959,62 @@ class StrataEngine:
+@@ -1277,6 +1278,62 @@ class StrataEngine:
              return True
          return bool((self.info or {}).get("sessions"))
  
@@ -848,7 +918,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                   env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                   retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None):
-@@ -1232,6 +1289,16 @@ class StrataEngine:
+@@ -1557,6 +1614,16 @@ class StrataEngine:
                      log.flush()
                  except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
                      pass
@@ -865,7 +935,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              # checked before batch routing: a fatal line is never a slot's own
              if line.startswith(FATAL_PREFIXES):
                  # release_gpu_waits invalidates the verifier, even if the native
-@@ -1485,11 +1552,17 @@ class StrataEngine:
+@@ -1851,11 +1918,17 @@ class StrataEngine:
              self.last.update(offloaded=int(f[15]))
          for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
              key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
@@ -884,7 +954,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
  
      @contextlib.contextmanager
      def _exclusive_control(self):
-@@ -1670,10 +1743,21 @@ class StrataEngine:
+@@ -2037,10 +2110,22 @@ class StrataEngine:
          on = sampling.get("experimental_speed_projection")
          return f" cvec={int(on)}" if isinstance(on, bool) else ""
  
@@ -903,11 +973,12 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
 +            key = " cache_owner=" + owner.encode().hex() if owner else ""
 +            canonical = getattr(ids, "kvmem_canonical_end", -1)
 +            if type(canonical) is not int or not 0 < canonical <= len(ids):canonical = -1
-+            return f" query_begin={span[0]} query_end={span[1]} canonical_end={canonical}" + (f" turn_at={at}" if at is not None else "") + key
++            anchor = "" if continuation or span == (0, 0) or getattr(ids, "kvmem_user_anchor", True) else " user_anchor=0"
++            return f" query_begin={span[0]} query_end={span[1]} canonical_end={canonical}" + (f" turn_at={at}" if at is not None else "") + anchor + key
          at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
          return f" turn_at={at}" if at is not None else ""
  
-@@ -1883,6 +1967,12 @@ class StrataEngine:
+@@ -2266,6 +2351,12 @@ class StrataEngine:
                      self.progress = (int(f[1]), int(f[2]))
                      self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                      self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -920,7 +991,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  if not stopped and cancel.is_set():
                      # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                      # silence, which a stream of PP lines never allows): the engine read the whole prompt first
-@@ -1891,9 +1981,16 @@ class StrataEngine:
+@@ -2274,9 +2365,16 @@ class StrataEngine:
                  yield None
              elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                  try:
@@ -938,7 +1009,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              elif line.startswith("DONE"):
                  self._parse_done(line)
                  self._last_done = line
-@@ -1949,6 +2046,8 @@ class StrataEngine:
+@@ -2332,6 +2430,8 @@ class StrataEngine:
              if line is None:
                  return None
              end = time.monotonic() + wait_s                  # any line is progress
@@ -947,7 +1018,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              if line.startswith("DONE"):
                  self._parse_done(line)
              if line.startswith(until) or line.startswith("ERR"):
-@@ -1957,6 +2056,8 @@ class StrataEngine:
+@@ -2340,6 +2440,8 @@ class StrataEngine:
  
      def _apply_bdone(self, f: list[str]) -> None:
          """BDONE counts the admission token too, but its clock starts after the admission's DONE."""
@@ -956,7 +1027,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          if len(f) >= 5 and isinstance(self.last, dict):
              admission_ms = self.last.get("decode_ms")
              self.last = {**self.last, "finish": f[3],
-@@ -2283,11 +2384,16 @@ class StrataEngine:
+@@ -2666,11 +2768,16 @@ class StrataEngine:
      SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
      SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
  
@@ -974,15 +1045,15 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
              return False
          if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
-@@ -2346,6 +2452,7 @@ class StrataEngine:
+@@ -2729,6 +2836,7 @@ class StrataEngine:
          if not self.alive():
              raise EngineDied("the engine is unavailable; this request was not sent")
          self.progress, self.progress_ms, self.reused = None, 0, 0
 +        self.prefill_progress = None
          born = self.gen                                 # the engine process this request is sent to
          hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
-@@ -2358,6 +2465,8 @@ class StrataEngine:
+         keys0 = self.sampling_keys(
+@@ -2745,6 +2853,8 @@ class StrataEngine:
          want_lp = top_logprobs(sampling or {}) is not None
          if want_lp:
              cancel._strata_lp_lines = LPLines(cancel)
@@ -991,7 +1062,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          out: list[int] = []
          pending: list[int] = []
          began, first_at = time.time(), None     # the request's own clocks: a slot's live view shows them in every leg
-@@ -2373,10 +2482,15 @@ class StrataEngine:
+@@ -2760,10 +2870,15 @@ class StrataEngine:
              """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
              once </think> is in `out` the hold is over and no key goes."""
              if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
@@ -1009,7 +1080,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
          yielded_legs = []    # prompt reads that gave way before producing output
          bin_ok = self._can_bin_tok()
-@@ -2411,7 +2525,7 @@ class StrataEngine:
+@@ -2798,7 +2913,7 @@ class StrataEngine:
                      lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                  with self.slot_cv:
                      alone = not any(self.slot_busy) and self.waiting == 0
@@ -1018,7 +1089,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                      pf = self.pen_from_key(orig_len, len(prompt))
                      self._last_done = None                  # (#879: this request's DONE decides below)
                      deadline = getattr(cancel, "_strata_queue_deadline", None)
-@@ -2473,12 +2587,14 @@ class StrataEngine:
+@@ -2860,6 +2975,7 @@ class StrataEngine:
                              return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                          if reused0 is None:
                              reused0 = (self.last or {}).get("reused")
@@ -1026,14 +1097,15 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                          carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                              # the held prefix: prompt_read 1) and BDONE replace them
                          prompt = list(ids) + out            # promoted: it continues in a batch slot from here
-                         if bin_ok:
-                             prompt_bytes = (prompt_bytes + self._encode_bin_tokens(out)) if (prompt_bytes is not None and out) else self._encode_bin_tokens(prompt)
+@@ -2871,6 +2987,7 @@ class StrataEngine:
+                             else:
+                                 prompt_bytes = self._encode_bin_tokens(prompt)
                              cancel._strata_prompt_bytes = prompt_bytes
 +                        managed_continuation = True
                  while True:
                      if slot is None:
                          # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
-@@ -2579,7 +2695,7 @@ class StrataEngine:
+@@ -2971,7 +3088,7 @@ class StrataEngine:
  
                      def ask():        # as give_way above, for the slot this admission reads into
                          nonlocal asked
@@ -1042,7 +1114,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                                  self._shorter_waiting(len(prompt))):
                              self._send_for(born, f"BYIELD {slot}")
                              asked = True
-@@ -2722,10 +2838,12 @@ class StrataEngine:
+@@ -3114,10 +3231,12 @@ class StrataEngine:
                              slot, gen0 = None, None
                              if reused0 is None:
                                  reused0 = (self.last or {}).get("reused")
@@ -1055,7 +1127,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                              solo_again += 1
                              btrace("back to the solo path")
                              break
-@@ -2779,6 +2897,8 @@ class StrataEngine:
+@@ -3171,6 +3290,8 @@ class StrataEngine:
              earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
              if earlier_reads and isinstance(self.last, dict):
                  self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
@@ -1064,7 +1136,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              if holding:
                  self.ctl.release()
              if admit_wait:
-@@ -2951,6 +3071,8 @@ class StrataEngine:
+@@ -3343,6 +3464,8 @@ class StrataEngine:
  
      def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
          self.progress, self.progress_ms, self.reused = None, 0, 0
@@ -1073,7 +1145,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          self.prefill_tok_s_mean = None
          lines_q, wlock, stop_line = self.lines, getattr(self, "wlock", None), "STOP\n"
          proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
-@@ -3061,6 +3183,12 @@ class StrataEngine:
+@@ -3455,6 +3578,12 @@ class StrataEngine:
                          self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                          self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                          self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1086,7 +1158,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                          rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                          read_to = int(f[1])
                          if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
-@@ -3070,9 +3198,13 @@ class StrataEngine:
+@@ -3464,9 +3593,13 @@ class StrataEngine:
                      yield None
                  elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                      try:
@@ -1101,7 +1173,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  elif line.startswith("DONE"):
                      self._parse_done(line)
                      done = True
-@@ -3118,6 +3250,8 @@ class StrataEngine:
+@@ -3512,6 +3645,8 @@ class StrataEngine:
                                             f"within {allow:.0f} s") from None
                      if line is None or line.startswith("ERR"):
                          break
@@ -1110,7 +1182,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                      if line.startswith("DONE"):
                          self._parse_done(line)
                          break
-@@ -4155,6 +4289,11 @@ class Vision:
+@@ -4564,6 +4699,11 @@ class Vision:
                  obj.mark_evicted()
          if hasattr(self, "cache"):
              self.cache.clear()
@@ -1122,7 +1194,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          shutil.rmtree(self.dir, ignore_errors=True)
  
      def __del__(self):
-@@ -4834,6 +4973,57 @@ def budget_tokens(value) -> int | None:
+@@ -5517,6 +5657,57 @@ def budget_tokens(value) -> int | None:
  
  
  class Service:
@@ -1180,7 +1252,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                   vision: Vision | None = None, sampling_defaults: dict | None = None,
                   fit_max_tokens: bool = True):
-@@ -4864,6 +5054,8 @@ class Service:
+@@ -5547,6 +5738,8 @@ class Service:
          # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
          self.effort_end = False
          self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
@@ -1189,7 +1261,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          self.config_path = None                         # #564: the run config the web page's Settings view edits
          self.config_lock = threading.Lock()
          # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
-@@ -4989,6 +5181,8 @@ class Service:
+@@ -5676,6 +5869,8 @@ class Service:
              self._exact_prompt_cache.clear()
              self._render_inc_cache.clear()
              self._tpl_const_cache.clear()
@@ -1198,7 +1270,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
          self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
          im_end = tokenizer.encode(IM_END, parse_special=True)
-@@ -5021,6 +5215,7 @@ class Service:
+@@ -5708,6 +5903,7 @@ class Service:
          self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
              "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
              "inkling" if pre == "inkling2" else "function"
@@ -1206,7 +1278,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          self.text_open_ids = []
          if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
              self.parser_cls = InklingOutputParser
-@@ -5322,7 +5517,7 @@ class Service:
+@@ -6135,7 +6331,7 @@ class Service:
          tok = load_tokenizer(tpath)
          if tok is None:
              raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
@@ -1215,7 +1287,33 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
  
      def _switch_to(self, target: dict) -> None:
-@@ -5689,11 +5884,19 @@ class Service:
+@@ -6328,6 +6524,8 @@ class Service:
+         spawn = getattr(self.engine, "spawn", None)
+         if spawn and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
+             args = spawn[1]
++            if "--kvmem-mtp" in args:
++                return True
+             if "--mtp" in args:
+                 idx = args.index("--mtp")
+                 if idx + 1 < len(args):
+@@ -6337,10 +6535,15 @@ class Service:
+                 else:
+                     return True
+         info = getattr(self.engine, "info", None)
+-        if isinstance(info, dict) and info.get("has_mtp"):
++        if isinstance(info, dict) and (info.get("has_mtp") or info.get("mtp") in (1, "1", True)):
+             return True
+         return False
+ 
++    def mtp_forces_greedy(self) -> bool:
++        """Flash-Next disables MTP drafts under sampling (#3354); PolyStrata KVMem runs MTP with sampling."""
++        from serve import kvmem
++        return self.has_mtp and not kvmem.enabled(self.engine)
++
+     @has_mtp.setter
+     def has_mtp(self, val: bool | None) -> None:
+         self._has_mtp = val
+@@ -6516,11 +6719,19 @@ class Service:
  
      def apply_settings(self, settings: dict) -> None:
          """#37: a model's own settings (model_settings()), at the start and at every switch to it."""
@@ -1235,7 +1333,33 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
  
      def read_shared(self, config_path) -> None:
          """The settings shared with other apps (POST /settings), kept next to the model's run config as
-@@ -6276,6 +6479,29 @@ class Service:
+@@ -6724,6 +6935,16 @@ class Service:
+                 self.vision_held = True
+                 print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
++                free_after = out.get("vram_free_mib")
++                slots_after = out.get("expert_slots")
++                need = min(v.elastic_mib, math.ceil(reader_room.reader_needs_mib(getattr(v, "max_tokens", None))))
++                if (self._is_poly_engine() and isinstance(free_after, int)
++                        and (slots_after == 0 or free_after - base_res + 32 < need)
++                        and free_after - base_res + 16 < need
++                        and getattr(v, "use_cpu", lambda: False)()):
++                    print(f"[strata] images: only {max(0, free_after - base_res)} MiB of VRAM is free above the "
++                          f"{base_res} MiB reserve and the GPU reader needs about {need}: this picture is read on the CPU",
++                          flush=True)
+             except ValueError as e:
+                 self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
+                 note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
+@@ -6776,6 +6997,8 @@ class Service:
+             return "busy"
+         try:
+             v.unload()
++            if self.vision_held and not getattr(v, "cpu_only", False):
++                time.sleep(0.2)      # give the driver/WDDM budget a moment to reflect the exited encoder's freed VRAM
+             back = ""
+             if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+                 out = self.engine.vram(self._engine_reserve())
+@@ -7117,6 +7340,29 @@ class Service:
                  print(f"[strata] could not save the shared settings: {e}", flush=True)
          return self.shared
  
@@ -1265,16 +1389,16 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      def effort_default(self):
          """The thinking level of a request that names none: the settings shared with apps first, then the config's
          "reasoning_effort" (#1641).  Every API reads it here (the Responses API did not: 0.1.44.1)."""
-@@ -6293,7 +6519,7 @@ class Service:
-         if not s and effort is None:
+@@ -7161,7 +7407,7 @@ class Service:
              return req
          req = dict(req)
+         req.pop("_strata_effort_defaulted", None)
 -        if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
 +        if "max_tokens" in s and req.get("max_tokens") is None and req.get("max_completion_tokens") is None:
              req["max_tokens"] = s["max_tokens"]
          if effort is not None:
              if api == "openai":
-@@ -6722,7 +6948,7 @@ class Service:
+@@ -7659,7 +7905,7 @@ class Service:
          off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
          # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
          # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
@@ -1283,7 +1407,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                    "enable_thinking": not off}
          if off:
              kwargs.pop("reasoning_effort", None)
-@@ -6773,6 +6999,9 @@ class Service:
+@@ -7710,6 +7956,9 @@ class Service:
          A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
          the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
          prompts without adding or replacing one."""
@@ -1293,7 +1417,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                       bool(self.effort_end), bool(self.preserve_thinking))
          with self._prompt_cache_lock:
-@@ -6880,6 +7109,8 @@ class Service:
+@@ -7817,6 +8066,8 @@ class Service:
          Leave room for an explicitly requested answer, or one eighth of the context when no answer limit was given.
          Image prompts are excluded by the caller because cutting encoded image embeddings would corrupt their layout.
          """
@@ -1302,7 +1426,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
          if ctx <= 0:
              return ids
-@@ -6904,9 +7135,18 @@ class Service:
+@@ -7841,9 +8092,18 @@ class Service:
  
  
      def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
@@ -1321,7 +1445,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
          # between pictures and raise ClientGone
          # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
-@@ -6928,12 +7168,64 @@ class Service:
+@@ -7865,12 +8125,64 @@ class Service:
                      else:
                          part["source"] = str(image)
          fetched = self._note_unreadable_tool_images(messages, cancel)
@@ -1388,7 +1512,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          thinking_on = (kwargs.get("enable_thinking", True) is not False
                         and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
          if force and not thinking_on:
-@@ -6996,21 +7288,68 @@ class Service:
+@@ -7933,21 +8245,69 @@ class Service:
              # images, and the model's own tokens go around each image's rows here, as llama.cpp puts them.
              literal = self.tok.encode(mark, parse_special=False)
              begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
@@ -1411,6 +1535,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
 +            def _expand_images(base_ids, pre_reused=0):
 +                query = getattr(base_ids, "kvmem_query", None)
 +                canonical = getattr(base_ids, "kvmem_canonical_end", -1)
++                user_anchor = getattr(base_ids, "kvmem_user_anchor", True)
 +                expanded_canonical = -1
 +                expanded_reused = 0
 +                no_query = query == (0, 0)  # an assistant-final continuation: (0, 0) means "no Query", not a span
@@ -1444,9 +1569,9 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
 +                if query:
 +                    if query_begin is None or query_end is None or query_begin >= query_end:
 +                        raise ValueError("the expanded image prompt lost its KVMem query span")
-+                    return kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical), expanded_reused
++                    return kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical, user_anchor=user_anchor), expanded_reused
 +                if no_query:
-+                    return kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical), expanded_reused     # the engine's turn key still needs the sentinel
++                    return kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical, user_anchor=user_anchor), expanded_reused     # the engine's turn key still needs the sentinel
 +                return out, expanded_reused
 +
 +            pre_reused = history.pre_expansion_reused if history is not None else 0
@@ -1467,12 +1592,12 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
 +                        history.prompt_ids = list(encoded_ids)
 +                        ids, _ = _expand_images(encoded_ids, 0)
 +        if kvmem.enabled(self.engine):
-+            ids = kvmem.Prompt(ids, getattr(ids, "kvmem_query", (0, 0)), kvmem.cache_owner(req), getattr(ids, "kvmem_canonical_end", -1))
++            ids = kvmem.Prompt(ids, getattr(ids, "kvmem_query", (0, 0)), kvmem.cache_owner(req), getattr(ids, "kvmem_canonical_end", -1), getattr(ids, "kvmem_user_anchor", True))
 +            ids.generated_history = history
          ctx = self.engine.max_context
          if ctx <= 0:
              if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-@@ -7423,11 +7762,16 @@ class Service:
+@@ -8376,11 +8736,16 @@ class Service:
          if ka is not None:
              ka.acquire()
          try:
@@ -1492,7 +1617,32 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  if kind == "event" and payload.kind in ("reasoning", "content"):
                      (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
                  yield kind, payload
-@@ -7667,9 +8011,15 @@ class Service:
+@@ -8418,12 +8783,12 @@ class Service:
+         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
+         # apps; the request's own fields win over all of them
+-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
++        # #3354: when MTP drafting is active (has_mtp) on an engine that disables drafts under sampling,
+         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
+         explicit_thinking = self._explicitly_asked_thinking(sampling)
+         if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
+             sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
+-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
++        mtp_greedy = self.mtp_forces_greedy() and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
+         card = {} if mtp_greedy else model_card_sampling(
+             self.model_arch, thinking,
+             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
+@@ -8521,7 +8886,8 @@ class Service:
+             opening, force = parser.feed(force), None
+         tail = ""                                       # the last characters written (the newlines before a call)
+         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
+-        nf_retried = False                              # #879: the request was sent again after non-finite logits
++        nf_retried, nonfinite = False, False            # #879: the request was sent again after non-finite logits
++        pass_count = 0
+         timings, before = None, None                    # this request's timings; the engine's `last` before it
+         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+@@ -8636,9 +9002,15 @@ class Service:
                              queued_counted = False
                              self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                              self._terminal_event_locked(request_id, "admitted")
@@ -1509,7 +1659,15 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                          if par:
                              self.live_reqs[id(st)] = (st, rate)
                              self.status.update(st)
-@@ -7717,6 +8067,8 @@ class Service:
+@@ -8660,6 +9032,7 @@ class Service:
+                     for ev in opening:
+                         yield "event", ev
+                     while True:
++                        pass_count += 1
+                         segment_before = getattr(self.engine, "last", None)
+                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                         prefix_at = None
+@@ -8709,6 +9082,8 @@ class Service:
                              last_print_pc = last_out
                              pending_note_evs = []
                              for t in gen:
@@ -1518,7 +1676,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                                  if t is None:               # heartbeat while the engine is quiet
                                      if pending_note_evs or n > 0:
                                          self._note(n, pending_note_evs, st, rate)
-@@ -7836,6 +8188,7 @@ class Service:
+@@ -8856,6 +9231,7 @@ class Service:
                                      raise
                              segment_done = getattr(self.engine, "last", None)
                              if segment_done is not None and segment_done is not segment_before:
@@ -1526,7 +1684,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                                  segments.append(dict(segment_done))
                          if nonfinite and not cancel.is_set():
                              # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
-@@ -8037,12 +8390,22 @@ class Service:
+@@ -9065,12 +9441,22 @@ class Service:
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                              self.history.append({
                                  "id": request_id,
@@ -1549,7 +1707,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                                  # the request's whole prompt, and the tokens read of it (None: an older engine)
                                  "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                  "reasoning_recoveries": recovery_count,
-@@ -8183,6 +8546,10 @@ class Service:
+@@ -9212,6 +9598,10 @@ class Service:
          done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                  "timings": timings, "reasoning_tokens": thinking_n,
                  "reasoning_recoveries": recovery_count}
@@ -1560,18 +1718,22 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          if stops is not None and stops.hit is not None:
              done["stop_sequence"] = stops.hit
              if finish == "length":
-@@ -8208,6 +8575,10 @@ class Service:
+@@ -9237,6 +9627,14 @@ class Service:
                  # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                  # never ran for it, and a cut by max tokens would only meet the same cap again.
                  done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
 +        history = getattr(ids, "generated_history", None)
-+        if history is not None and len(segments) == 1 and segments[0].get("finish") in ("length", "stop") and not (
-+                timed_out or nf_retried or recovery_count or looped or repeated or cancel.is_set()):
++        if (history is not None and segments and len(segments) == pass_count
++                and segments[-1].get("finish") in ("length", "stop")
++                and all(s.get("finish") == "hold" for s in segments[:-1])
++                and not (timed_out or nf_retried or nonfinite or recovery_count or close_retried
++                         or markup_retried is not None or forced_text or looped or repeated
++                         or cancel.is_set())):
 +            history.output = raw_ids
          yield "done", done
  
  
-@@ -8982,6 +9353,7 @@ def make_handler(svc: Service):
+@@ -10011,6 +10409,7 @@ def make_handler(svc: Service):
              auth = self.headers.get("Authorization", "")
              given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
              if key_matches(given, svc.api_key):
@@ -1579,7 +1741,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  return True
              self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
              return False
-@@ -9001,6 +9373,19 @@ def make_handler(svc: Service):
+@@ -10030,6 +10429,19 @@ def make_handler(svc: Service):
              path = self.path.split("?")[0].rstrip("/")
              if path.startswith("/v1/") and self._foreign_page(body=False):
                  return
@@ -1599,7 +1761,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              if path.startswith("/tool-media/"):
                  if not self._authorized():
                      return
-@@ -9058,6 +9443,10 @@ def make_handler(svc: Service):
+@@ -10087,6 +10499,10 @@ def make_handler(svc: Service):
                  name = path[len("/web/"):]
                  types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                           ".svg": "image/svg+xml"}
@@ -1610,7 +1772,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  f = ROOT / "serve" / "web" / name
                  ext = os.path.splitext(name)[1]
                  if "/" in name or "\\" in name or ext not in types or not f.is_file():
-@@ -9071,6 +9460,14 @@ def make_handler(svc: Service):
+@@ -10100,6 +10516,14 @@ def make_handler(svc: Service):
                  self.end_headers()
                  self.wfile.write(body)
                  return
@@ -1625,7 +1787,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              if path == "/metrics/prometheus":
                  if self._authorized():
                      body = svc.prometheus().encode()
-@@ -9289,7 +9686,7 @@ def make_handler(svc: Service):
+@@ -10331,7 +10755,7 @@ def make_handler(svc: Service):
                  return
              if path == "/settings":
                  if self._authorized():
@@ -1634,7 +1796,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  return
              if path == "/config":                            # #564: the Settings view's keys of the run config
                  if self._authorized():
-@@ -9301,11 +9698,14 @@ def make_handler(svc: Service):
+@@ -10343,11 +10767,14 @@ def make_handler(svc: Service):
                      self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                  return
              if path == "" or (path == "/api-monitor" and svc.api_monitor):
@@ -1651,7 +1813,16 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                  self.send_header("Content-Length", str(len(body)))
                  self.end_headers()
                  self.wfile.write(body)
-@@ -9680,8 +10080,9 @@ def make_handler(svc: Service):
+@@ -10714,7 +11141,7 @@ def make_handler(svc: Service):
+             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+                 self._json(503, {"error": {"message": "the engine is not running"}})
+                 return
+-            card_defaults = {} if (svc.has_mtp and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
++            card_defaults = {} if (svc.mtp_forces_greedy() and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
+                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
+             defaults = {**card_defaults,
+                         **svc.sampling_defaults, **svc.shared}
+@@ -10722,8 +11149,9 @@ def make_handler(svc: Service):
              params = {names.get(k, k): v for k, v in defaults.items()
                        if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                 "presence_penalty", "frequency_penalty", "penalty_last_n")}
@@ -1662,7 +1833,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                       "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                       "model_alias": svc.model, "chat_template": svc.template.source,
                       "chat_template_caps": svc.template.caps,
-@@ -9689,6 +10090,38 @@ def make_handler(svc: Service):
+@@ -10731,6 +11159,44 @@ def make_handler(svc: Service):
                       "is_sleeping": not svc.loaded()}
              if getattr(svc.engine, "model_path", None):
                  props["model_path"] = svc.engine.model_path
@@ -1694,14 +1865,20 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
 +                                  "query_replay_max_tokens":int(info.get("query_replay_max_tokens",2048)),
 +                                  "batch_mtp":info.get("batch_mtp") in (1,"1"),"solo_mtp":info.get("mtp") in (1,"1"),
 +                                  "mtp": info.get("mtp") in (1,"1"), "mtp_drafts":int(info.get("mtp_drafts",0)),
-+                                  "vision": svc.vision is not None, "ssd":info.get("ssd") in (1,"1"),
++                                  "vision": svc.vision is not None,
++                                  "vision_residency": (
++                                      "cpu" if getattr(svc.vision, "cpu_only", False)
++                                      else ("overlay" if getattr(svc.vision, "elastic", False) else "resident")
++                                  ) if svc.vision is not None else None,
++                                  "vision_elastic": bool(getattr(svc.vision, "elastic", False)) if svc.vision is not None else False,
++                                  "ssd":info.get("ssd") in (1,"1"),
 +                                  "disk_mib":int(info.get("kvmem_disk_mib",0)),
 +                                  "ssd_persistence":"process" if info.get("ssd") in (1,"1") else "none",
 +                                  "shared_active_idle_quota":True, "vram_reserve_mib":getattr(svc,"kvmem_vram_reserve_mib",None)}
              version = getattr(svc.engine, "info", {}).get("version")
              if version:
                  props["build_info"] = "PolyStrata " + str(version)
-@@ -9813,6 +10246,9 @@ def make_handler(svc: Service):
+@@ -10855,6 +11321,9 @@ def make_handler(svc: Service):
                  with svc.config_lock:
                      cfg = runconfig.load(svc.config_path)
                      new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
@@ -1711,7 +1888,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                      if changed:
                          bak = runconfig.save(svc.config_path, new)
              except ValueError as e:
-@@ -9864,7 +10300,7 @@ def make_handler(svc: Service):
+@@ -10906,7 +11375,7 @@ def make_handler(svc: Service):
                  return
              print("[strata] other apps now use the settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
                    if shared else "[strata] other apps use their own settings again", flush=True)
@@ -1720,7 +1897,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
  
          def _sse(self):
              use_chunked = (getattr(self, "request_version", "") >= "HTTP/1.1") and not self.close_connection
-@@ -9955,9 +10391,7 @@ def make_handler(svc: Service):
+@@ -10997,9 +11466,7 @@ def make_handler(svc: Service):
              if validator is not None and req.get("strata_mcp"):
                  raise ValueError("structured response_format with MCP is not supported")
              svc.load()
@@ -1731,10 +1908,10 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
              # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
              # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
-@@ -10280,6 +10714,10 @@ def make_handler(svc: Service):
- 
-         def _responses_prepare(self, req, cancel=None):
+@@ -11326,6 +11793,10 @@ def make_handler(svc: Service):
              responses_api.check_request(req)
+             if isinstance(req, dict) and "_strata_effort_defaulted" in req:
+                 req = {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
 +            from serve import kvmem
 +            if ((kvmem.enabled(svc.engine) or getattr(svc, 'kvmem_default_max_tokens', None) is not None)
 +                    and req.get('max_output_tokens') in (0, -1)):
@@ -1742,7 +1919,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
              messages = responses_api.input_messages(req)
              tools, names, skipped = responses_api.request_tools(req)
              force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
-@@ -10317,13 +10755,13 @@ def make_handler(svc: Service):
+@@ -11365,13 +11836,13 @@ def make_handler(svc: Service):
              shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
              try:
                  try:
@@ -1758,16 +1935,16 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
                                                            req=req, cancel=cancel)
              except ResponsesError:
                  raise
-@@ -10366,7 +10804,7 @@ def make_handler(svc: Service):
+@@ -11414,7 +11885,7 @@ def make_handler(svc: Service):
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                  tools = callable_tools = None
              force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
 -            max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
 +            max_new = svc.output_limit(req, "max_tokens")                  # 0/-1: the rest of the context
              svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-             check_request_sampling(req)                       # ... and a sampling field of the wrong type
-@@ -10750,6 +11188,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+             validate_script_filter(req.get("script_filter"))
+             validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
+@@ -11800,6 +12271,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
      --min-free-vram-mib and --before-load, which win for every model.  ValueError names a bad value; nothing is set
      then, so a switch to a model with a bad config leaves the loaded one alone.  The keys of the server itself (host,
      api_key, allowed_hosts, cors_origins, ...) are main()'s: they come from the config the server started with."""
@@ -1776,7 +1953,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      over = {k: v for k, v in (overrides or {}).items() if v is not None}
  
      def flag(key):                                     # an opt-in that is true or false (absent: false)
-@@ -10801,6 +11241,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+@@ -11859,6 +12332,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
          "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
          "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
          "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
@@ -1785,7 +1962,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
          "config_effort": effort,
          "codex_thread_titles": cfg.get("codex_thread_titles") is True,       # #923: opt-in, off by default
-@@ -10824,11 +11266,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+@@ -11884,11 +12359,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
          "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
          "before_load_strict": cfg.get("before_load_strict") is True,
          "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
@@ -1800,7 +1977,24 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
          "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
      }
  
-@@ -10965,7 +11405,7 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
+@@ -11942,10 +12415,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
+         pw_cap = _configured_pool_workers(cfg)
+         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
+             vcfg["threads"] = pw_cap
+-        # strata-poly: an elastic GPU encoder works as with the Strata project's engine.  Its image turns ask the
+-        # VRAM command for the startup reserve plus elastic_mib and give it back with a bare VRAM (Service._vision_up,
+-        # _engine_reserve, _poly_startup_reserve), so the reserve of 0 that once kept it off is not asked any more.
+-        if vcfg.get("elastic") is True and layer_split_of(cfg):
++        # strata-poly: an elastic GPU encoder works on CUDA (not HIP, which has no shrinkable expert cache).
++        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg) and cfg.get("backend") == "hip":
++            print('[strata] the vision section\'s "elastic" does not start a GPU encoder on demand with strata-poly on HIP: '
++                  "the encoder starts with the model (an encoder on the CPU starts with the first picture)", flush=True)
++            vcfg["elastic"] = False
++        elif vcfg.get("elastic") is True and layer_split_of(cfg):
+             # the engine turns --vram-elastic off on a layer split (a cache per GPU): the encoder still starts
+             # with the first picture and stops when idle, but its VRAM has to be free already
+             print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
+@@ -12022,7 +12497,7 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
      engine, vision = svc.engine, svc.vision
      svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
      closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
@@ -1809,7 +2003,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      for close in filter(None, closers):
          try:
              close()
-@@ -11412,8 +11852,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -12505,8 +12980,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      # some of the same attributes from the config as the Strata project's server does
      svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
      svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
@@ -1821,7 +2015,7 @@ index 1bb168c7954b6ebdadb30d95711454f52499f586..33edb2313b11b8515a7375e81266739c
      svc.answer_room = cfg.get("answer_room") is not False
      svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
      if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
-@@ -11498,6 +11940,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -12591,6 +13068,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      if not isinstance(retry, bool):
          raise SystemExit(f"[strata] config \"tool_markup_retry\" must be true or false, not {retry!r}")
      svc.tool_markup_retry = svc.tool_markup_retry and retry
@@ -1860,10 +2054,10 @@ index 9ccdd078dc546e79810d232384e47ab088d1e970..e0fbd1ad882b2f18dc08cb5cde737988
      card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
      if greedy:
 diff --git a/terminal/serve/telemetry.py b/terminal/serve/telemetry.py
-index 6cd037719c6b0642caaa4297aedd26bbf219827d..fb6b541e71ee6c38bfd3687db99f1a97e1a57941 100644
+index 6626adec6389738f0fe15ad57d99742af01793ac..363f0149385e14bc2bfee5c2601c8455b111e8a9 100644
 --- a/terminal/serve/telemetry.py
 +++ b/terminal/serve/telemetry.py
-@@ -1901,6 +1901,7 @@ class Telemetry:
+@@ -1912,6 +1912,7 @@ class Telemetry:
                  continue
              with self.lock:
                  self.now = s
@@ -1871,7 +2065,7 @@ index 6cd037719c6b0642caaa4297aedd26bbf219827d..fb6b541e71ee6c38bfd3687db99f1a97
                  for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                            "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                      v = s.get(k)
-@@ -1910,4 +1911,4 @@ class Telemetry:
+@@ -1921,4 +1922,4 @@ class Telemetry:
      def snapshot(self):
          with self.lock:
              return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
@@ -2230,10 +2424,10 @@ index 0000000000000000000000000000000000000000..e48c5f38a9b678a0d49df8ba4ee40e69
 +        self.assertGreater(Directory.charge(b"k", (b"p", b"ids", spans)), Directory.charge(b"k", (b"p", b"ids", ())))
 diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ca0ca50f228910a6b99a041ff04f2d3d7461576
+index 0000000000000000000000000000000000000000..caa3e1c0fda2c42a1fdfd25908145f6f9d7745f2
 --- /dev/null
 +++ b/terminal/serve/test_kvmem.py
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,1118 @@
 +"""Focused KVMem frontend tests, including multimodal query-span expansion."""
 +from __future__ import annotations
 +
@@ -2428,11 +2622,932 @@ index 0000000000000000000000000000000000000000..6ca0ca50f228910a6b99a041ff04f2d3
 +        finally:
 +            frontend.use_family(None)
 +
++    def test_qwen4_reasoning_close_retry_on_endoftext_preserves_kvmem_prompt(self):
++        import json
++        import urllib.request
++        from serve.server import serve
++        frontend, tok, svc = self._qwen4_service()
++        eot_id = tok.encode("<|endoftext|>", parse_special=True)[0]
++        im_end_id = tok.encode("<|im_end|>", parse_special=True)[0]
++        recorded = []
++
++        class EndsOnEndoftextEngine(MockEngine):
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                recorded.append(ids)
++                if len(recorded) == 1:
++                    out = tok.encode("analyzing the request", parse_special=False) + [eot_id]
++                else:
++                    out = tok.encode("Final answer.", parse_special=False) + [im_end_id]
++                for t in out[:max_new]:
++                    if cancel.is_set():
++                        return
++                    yield t
++
++        svc.engine = EndsOnEndoftextEngine(tok, "", max_context=8192)
++        svc.engine.info = {"kvmem": 1, "mtp": 1}
++        svc.engine.eos_ids = frozenset(svc.stop_ids)
++        svc.reasoning_close_retry = True
++        httpd = serve(svc, port=0)
++        try:
++            body = {"model": svc.model, "messages": [{"role": "user", "content": "build it"}], "max_tokens": 200}
++            req = urllib.request.Request(
++                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
++                data=json.dumps(body).encode(),
++                headers={"Content-Type": "application/json"},
++            )
++            with urllib.request.urlopen(req, timeout=15) as r:
++                choice = json.loads(r.read().decode())["choices"][0]
++            self.assertEqual(len(recorded), 2)
++            self.assertIsInstance(recorded[0], Prompt)
++            self.assertIsInstance(recorded[1], Prompt)
++            self.assertEqual(recorded[1].kvmem_query, recorded[0].kvmem_query)
++            self.assertNotIn(eot_id, recorded[1])
++            self.assertTrue(tok.decode(recorded[1]).rstrip().endswith("</think>"))
++            self.assertEqual(choice["message"]["content"], "Final answer.")
++            self.assertIn("analyzing the request", choice["message"]["reasoning_content"])
++            self.assertEqual(choice["finish_reason"], "stop")
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++            frontend.use_family(None)
++
++    def test_qwen4_kvmem_has_mtp_and_props_keep_card_sampling(self):
++        import json
++        import urllib.request
++        from serve.server import serve
++        frontend, _, svc = self._qwen4_service()
++        svc.model_arch = "qwen4exp"
++        svc.engine.info = {"kvmem": 1, "mtp": 1}
++        svc.engine.spawn = ("strata-poly", ["--kvmem-budget", "4096", "--kvmem-mtp"])
++        httpd = serve(svc, port=0)
++        try:
++            self.assertTrue(svc.has_mtp)
++            self.assertFalse(svc.mtp_forces_greedy())
++            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/props", timeout=15) as r:
++                props = json.loads(r.read().decode())
++            params = props["default_generation_settings"]["params"]
++            self.assertEqual(params["temperature"], 1.0)
++            self.assertEqual(params["top_p"], 0.95)
++            self.assertEqual(params["top_k"], 20)
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++            frontend.use_family(None)
++
++    def test_qwen4_kvmem_ready_hold_and_zero_rollback_wrapup(self):
++        import json
++        import urllib.request
++        from unittest import mock
++        import serve.server as server
++        from serve.server import HOLD_KEY, REASONING_WRAP_UP, StrataEngine, closed_with, serve
++
++        # Verify StrataEngine parses READY capabilities for solo hold and batch holdb.
++        real_popen = server.subprocess.Popen
++        for ready_line, want_hold, want_holdb in (
++            ("READY 8192 stop\n", False, False),
++            ("READY 8192 stop hold\n", True, False),
++            ("READY 8192 stop hold holdb\n", True, True),
++        ):
++            stub = (
++                "import sys\n"
++                f"sys.stdout.write({ready_line!r})\n"
++                "sys.stdout.flush()\n"
++                "for ln in sys.stdin:\n"
++                "    if ln.strip() == 'QUIT':\n"
++                "        break\n"
++            )
++            with mock.patch.object(
++                server.subprocess,
++                "Popen",
++                lambda cmd, _s=stub, **kw: real_popen([sys.executable, "-u", "-c", _s, *cmd[1:]], **kw),
++            ):
++                eng = StrataEngine("strata-poly", [], cwd=str(ROOT), log=None)
++            try:
++                self.assertEqual(eng.max_context, 8192)
++                self.assertTrue(eng.can_stop)
++                self.assertEqual(eng.can_hold, want_hold)
++                self.assertEqual(eng.can_hold_batch, want_holdb)
++            finally:
++                eng.close()
++
++        # Verify Service enables hold=N:ID when READY advertised hold, preserves kvmem_query
++        # across clean wrap-up and unclean UTF-8 boundary continuation, and hits zero-rollback reuse.
++        frontend, tok, svc = self._qwen4_service()
++        think_end = tok.encode("</think>", parse_special=True)[0]
++        im_end = tok.encode("<|im_end|>", parse_special=True)[0]
++        wrap_tokens = tok.encode(
++            closed_with(REASONING_WRAP_UP, "</think>", compact=svc.compact_think), parse_special=True
++        )
++        thought_text = "Step by step: " + "é" * 6 + " reasoning continues here."
++        answer_text = "Done."
++
++        class HoldKvmemEngine(MockEngine):
++            def __init__(self):
++                super().__init__(tok, "", max_context=8192)
++                self.info = {"kvmem": 1, "mtp": 1}
++                self.can_hold = True
++                self.live: list[int] = []
++                self.passes: list[dict] = []
++                self.turn_prompt: list[int] | None = None
++
++            def _reply_after(self, ids: list[int]) -> list[int]:
++                full = tok.encode(thought_text + "</think>\n\n" + answer_text, parse_special=True) + [im_end]
++                if self.turn_prompt is not None and ids[:len(self.turn_prompt)] == self.turn_prompt:
++                    so_far = ids[len(self.turn_prompt):]
++                    if len(so_far) >= len(wrap_tokens) and so_far[-len(wrap_tokens):] == wrap_tokens:
++                        return tok.encode(answer_text, parse_special=False) + [im_end]
++                    if full[:len(so_far)] == so_far:
++                        return full[len(so_far):]
++                self.turn_prompt = list(ids)
++                return full
++
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                id_list = list(ids)
++                reused = len(self.live) if (self.live and len(self.live) < len(id_list)
++                                            and id_list[:len(self.live)] == self.live) else 0
++                hold = (sampling or {}).get(HOLD_KEY)
++                hold_n = hold[0] if hold else -1
++                hold_id = hold[1] if hold else -1
++                hold_active = hold_n > 0 and hold_id >= 0
++                out = self._reply_after(id_list)
++                sent: list[int] = []
++                finish = "length"
++                try:
++                    for t in out[:max_new]:
++                        if cancel.is_set():
++                            finish = "cancel"
++                            break
++                        sent.append(t)
++                        if hold_active and t == hold_id:
++                            hold_active = False
++                        if t == im_end:
++                            finish = "stop"
++                        elif len(sent) >= max_new:
++                            finish = "length"
++                        elif hold_active and len(sent) >= hold_n:
++                            finish = "hold"
++                        yield t
++                        if t == im_end or len(sent) >= max_new or (hold_active and len(sent) >= hold_n):
++                            break
++                finally:
++                    self.live = id_list + sent[:-1] if sent else id_list[:-1]
++                    self.last = {"finish": finish, "reused": reused, "prompt_read": len(id_list) - reused, "generated": len(sent)}
++                    self.passes.append({
++                        "is_prompt": isinstance(ids, Prompt),
++                        "query": getattr(ids, "kvmem_query", None),
++                        "prompt_len": len(id_list),
++                        "reused": reused,
++                        "read": len(id_list) - reused,
++                        "hold": hold,
++                        "sent": len(sent),
++                        "finish": finish,
++                    })
++
++        svc.engine = HoldKvmemEngine()
++        svc.engine.eos_ids = frozenset(svc.stop_ids)
++        httpd = serve(svc, port=0)
++        try:
++            # Cut right in the middle of the 2-byte UTF-8 'é' character so Pass 1 hits hold,
++            # Pass 2 continues with hold=1 to finish the character, and Pass 3 wraps up & answers.
++            budget = len("Step by step: ".encode()) + 3
++            body = {
++                "model": svc.model,
++                "messages": [{"role": "user", "content": "explain carefully"}],
++                "max_tokens": 200,
++                "reasoning_budget_tokens": budget,
++            }
++            req = urllib.request.Request(
++                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
++                data=json.dumps(body).encode(),
++                headers={"Content-Type": "application/json"},
++            )
++            with urllib.request.urlopen(req, timeout=15) as r:
++                choice = json.loads(r.read().decode())["choices"][0]
++            passes = svc.engine.passes
++            self.assertEqual(len(passes), 3, passes)
++            self.assertEqual(passes[0]["hold"], (budget, think_end))
++            self.assertEqual((passes[0]["sent"], passes[0]["finish"]), (budget, "hold"))
++            self.assertEqual(passes[1]["hold"], (1, think_end))
++            self.assertEqual(passes[1]["reused"], passes[0]["prompt_len"] + budget - 1)
++            self.assertEqual(passes[1]["read"], 1)
++            self.assertEqual((passes[1]["sent"], passes[1]["finish"]), (1, "hold"))
++            self.assertIsNone(passes[2]["hold"])
++            self.assertEqual(passes[2]["reused"], passes[1]["prompt_len"] + 1 - 1)
++            self.assertEqual(passes[2]["read"], 1 + len(wrap_tokens))
++            # Every continuation pass preserves the exact KVMem query span.
++            self.assertTrue(all(p["is_prompt"] for p in passes))
++            self.assertEqual(passes[1]["query"], passes[0]["query"])
++            self.assertEqual(passes[2]["query"], passes[0]["query"])
++            self.assertEqual(choice["message"]["content"], answer_text)
++            self.assertEqual(choice["finish_reason"], "stop")
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++            frontend.use_family(None)
++
++    def test_synthetic_user_message_flags_user_anchor_zero(self):
++        from serve import kvmem
++        from serve.server import StrataEngine
++
++        # Pure synthetic agent notifications must not overwrite saved_user_query_.
++        self.assertTrue(kvmem.is_synthetic_user_message(
++            "<task-notification>\n<task-id>bg_1</task-id>\n<status>completed</status>\n"
++            "<summary>Background command \"npm install\" completed.</summary>\n</task-notification>"
++        ))
++        self.assertTrue(kvmem.is_synthetic_user_message(
++            "  <system-reminder>Check tests</system-reminder>\n<task-notification>done</task-notification>  "
++        ))
++        self.assertTrue(kvmem.is_synthetic_user_message([
++            {"type": "text", "text": "<task-notification>npm install finished</task-notification>"},
++            {"type": "text", "text": "<system-reminder>keep going</system-reminder>"},
++        ]))
++
++        # Real user messages (even accompanied by <system-reminder> or images) keep user_anchor=True.
++        self.assertFalse(kvmem.is_synthetic_user_message("Build a 3D Three.js scene with shadows"))
++        self.assertFalse(kvmem.is_synthetic_user_message(
++            "<system-reminder>Workspace: C:/proj</system-reminder>\nBuild a 3D scene"
++        ))
++        self.assertFalse(kvmem.is_synthetic_user_message(
++            "Why did <task-notification> overwrite the user query?"
++        ))
++        self.assertFalse(kvmem.is_synthetic_user_message([
++            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
++            {"type": "text", "text": "<system-reminder>attached screenshot</system-reminder>"},
++        ]))
++
++        _, _, svc = self._qwen4_service()
++        # Normal user turn -> kvmem_user_anchor=True, turn_key omits user_anchor=0.
++        normal_ids = kvmem.encode(svc, [{"role": "user", "content": "Build a 3D scene"}], None, {})
++        self.assertTrue(normal_ids.kvmem_user_anchor)
++
++        # Synthetic <task-notification> user turn -> keeps exact query span for that turn's recall,
++        # sets kvmem_user_anchor=False, survives Prompt ops and svc.prepare(), and emits user_anchor=0 in turn_key().
++        notif_msg = {
++            "role": "user",
++            "content": "<task-notification>\n<summary>npm install finished</summary>\n</task-notification>",
++        }
++        messages = [
++            {"role": "user", "content": "Build a 3D scene"},
++            {"role": "assistant", "content": "Running npm install."},
++            notif_msg,
++        ]
++        notif_ids = kvmem.encode(svc, messages, None, {})
++        self.assertFalse(notif_ids.kvmem_user_anchor)
++        self.assertGreater(notif_ids.kvmem_query[1], notif_ids.kvmem_query[0])
++        self.assertFalse((notif_ids + [1, 2]).kvmem_user_anchor)
++        self.assertFalse(notif_ids[:].kvmem_user_anchor)
++        prepared_ids, _, _ = svc.prepare(messages, None, {}, max_new=8)
++        self.assertFalse(prepared_ids.kvmem_user_anchor)
++
++        engine = StrataEngine("missing-executable", ["--kvmem-budget", "512"], lazy=True)
++        normal_key = engine.turn_key(normal_ids)
++        notif_key = engine.turn_key(notif_ids)
++        prepared_key = engine.turn_key(prepared_ids)
++        cont_key = engine.turn_key(notif_ids, continuation=True)
++        self.assertNotIn("user_anchor=", normal_key)
++        self.assertIn("user_anchor=0", notif_key)
++        self.assertIn("user_anchor=0", prepared_key)
++        self.assertNotIn("user_anchor=", cont_key)
++
++
++class KvmemThinkingHoldGeneratedHistory(unittest.TestCase):
++    """Multi-turn generated_history reuse across thinking-budget hold continuations."""
++
++    READ_TOOL = [{
++        "type": "function",
++        "function": {
++            "name": "read_file",
++            "description": "Read a file",
++            "parameters": {
++                "type": "object",
++                "properties": {"path": {"type": "string"}},
++                "required": ["path"],
++            },
++        },
++    }]
++
++    def _bpe_service(self, *, compact_think: bool = True, can_hold: bool = True):
++        from serve import frontend
++        import tools.strata_tokenizer as ST
++
++        b2u = ST.bytes_to_unicode()
++        specials = [
++            "<|im_start|>", "<|im_end|>", "<|endoftext|>",
++            "<think>", "</think>",
++            "<tool_call>", "</tool_call>",
++            "<tool_response>", "</tool_response>",
++        ]
++        # Token 256 merges "a" + "b" -> "ab", so emitting split [ord("a"), ord("b")] produces
++        # non-canonical tokenization that drifts if Turn 2 re-tokenizes the text via BPE.
++        vocab = [b2u[b] for b in range(256)] + ["ab"] + specials
++        types = [1] * 257 + [3] * len(specials)
++        im_end = 257 + specials.index("<|im_end|>")
++        tok = ST.Tokenizer(
++            vocab,
++            ["a b"],
++            types,
++            pre="qwen4" if compact_think else "qwen35",
++            special_ids={"tokenizer.ggml.eos_token_id": im_end},
++        )
++        tpl_path = (ROOT / "serve/fixtures/qwen4_template.jinja") if compact_think else (ROOT / "serve/chat_template.jinja")
++        tpl = ChatTemplate(tpl_path)
++        self.assertEqual(tpl.compact_think, compact_think)
++        model_name = "qwen4-35b-a3b-ud-q4_k_m" if compact_think else "qwen35-35b-a3b"
++        engine = MockEngine(tok, "", max_context=8192)
++        engine.info = {"kvmem": 1, "mtp": 1}
++        engine.can_hold = can_hold
++        svc = Service(engine, tok, tpl, model_name=model_name)
++        svc.preserve_thinking = True
++        self.addCleanup(frontend.use_family, None)
++        return tok, svc
++
++    def _make_hold_engine(self, tok, svc, *, thought_ids: list[int], answer_ids: list[int],
++                          turn2_reply_ids: list[int] | None = None, can_hold: bool = True):
++        from serve.server import HOLD_KEY, REASONING_WRAP_UP, closed_with
++
++        im_end = tok.encode("<|im_end|>", parse_special=True)[0]
++        wrap_tokens = tok.encode(
++            closed_with(REASONING_WRAP_UP, "</think>", compact=svc.compact_think),
++            parse_special=True,
++        )
++        full_turn1 = list(thought_ids) + tok.encode("</think>", parse_special=True) + list(answer_ids) + [im_end]
++        turn2_out = list(turn2_reply_ids) if turn2_reply_ids is not None else (
++            tok.encode("ok</think>All set.", parse_special=True) + [im_end]
++        )
++
++        class ScriptedHoldEngine(MockEngine):
++            def __init__(self):
++                super().__init__(tok, "", max_context=8192)
++                self.info = {"kvmem": 1, "mtp": 1}
++                self.can_hold = can_hold
++                self.eos_ids = frozenset(svc.stop_ids)
++                self.live: list[int] = []
++                self.passes: list[dict] = []
++                self.turn1_prompt: list[int] | None = None
++
++            def _lcp(self, a: list[int], b: list[int]) -> int:
++                limit = min(len(a), len(b) - 1) if b else 0
++                i = 0
++                while i < limit and a[i] == b[i]:
++                    i += 1
++                return i
++
++            def _next_tokens(self, id_list: list[int]) -> list[int]:
++                if self.turn1_prompt is None:
++                    self.turn1_prompt = list(id_list)
++                    return full_turn1
++                if id_list[:len(self.turn1_prompt)] == self.turn1_prompt:
++                    so_far = id_list[len(self.turn1_prompt):]
++                    if len(so_far) >= len(wrap_tokens) and so_far[-len(wrap_tokens):] == wrap_tokens:
++                        return list(answer_ids) + [im_end]
++                    if full_turn1[:len(so_far)] == so_far:
++                        return full_turn1[len(so_far):]
++                return turn2_out
++
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                id_list = list(ids)
++                reused = self._lcp(self.live, id_list) if self.live else 0
++                hold = (sampling or {}).get(HOLD_KEY)
++                hold_n = hold[0] if hold else -1
++                hold_id = hold[1] if hold else -1
++                hold_active = hold_n > 0 and hold_id >= 0
++                out = self._next_tokens(id_list)
++                sent: list[int] = []
++                finish = "length"
++                try:
++                    for t in out[:max_new]:
++                        if cancel.is_set():
++                            finish = "cancel"
++                            break
++                        sent.append(t)
++                        if hold_active and t == hold_id:
++                            hold_active = False
++                        if t in self.eos_ids:
++                            finish = "stop"
++                        elif len(sent) >= max_new:
++                            finish = "length"
++                        elif hold_active and len(sent) >= hold_n:
++                            finish = "hold"
++                        yield t
++                        if t in self.eos_ids or len(sent) >= max_new or (hold_active and len(sent) >= hold_n):
++                            break
++                except GeneratorExit:
++                    if finish == "length":
++                        finish = "cancel"
++                    raise
++                finally:
++                    self.live = id_list + sent[:-1] if sent else id_list[:-1]
++                    self.last = {
++                        "finish": finish,
++                        "reused": reused,
++                        "prompt_read": len(id_list) - reused,
++                        "generated": len(sent),
++                        "prompt_ms": 1.0,
++                        "decode_ms": 1.0,
++                    }
++                    self.passes.append({
++                        "prompt_ids": id_list,
++                        "reused": reused,
++                        "read": len(id_list) - reused,
++                        "hold": hold,
++                        "sent": len(sent),
++                        "finish": finish,
++                    })
++
++        eng = ScriptedHoldEngine()
++        svc.engine = eng
++        return eng, wrap_tokens, im_end
++
++    def _run_turn(self, svc, messages, tools, kwargs, max_new, sampling, cancel=None):
++        import threading
++        cancel = cancel or threading.Event()
++        ids, thinking, limit = svc.prepare(messages, tools, kwargs, max_new=max_new, req=sampling)
++        reasoning, content, calls, done = [], [], [], None
++        for kind, payload in svc.run(ids, thinking, tools, limit, sampling, cancel, declared_only=True):
++            if kind == "event":
++                if payload.kind == "reasoning" and payload.text:
++                    reasoning.append(payload.text)
++                elif payload.kind == "content" and payload.text:
++                    content.append(payload.text)
++                elif payload.kind == "tool_call":
++                    calls.append(payload.call)
++            elif kind == "done":
++                done = payload
++        return ids, "".join(reasoning), "".join(content), calls, done
++
++    def _split_ab_ids(self, text: str) -> list[int]:
++        """Encode ASCII/UTF-8 bytes individually so 'ab' stays split [97, 98] instead of merged token 256."""
++        return list(text.encode("utf-8"))
++
++    def test_qwen4_two_pass_hold_wrapup_tool_call_reuses_exact_non_canonical_ids(self):
++        import json
++        from serve.frontend import openai_to_messages
++
++        tok, svc = self._bpe_service(compact_think=True)
++        # Non-canonical thinking: "ab" repeated 8 times as split byte tokens [97, 98], never merged to token 256.
++        thought_prefix = "Plan: " + "ab" * 8
++        thought_ids = self._split_ab_ids(thought_prefix + " more reasoning past budget")
++        budget = len(self._split_ab_ids(thought_prefix))
++        tool_call_text = "<tool_call>\n<function=read_file>\n<parameter=path>\nfoo.py\n</parameter>\n</function>\n</tool_call>"
++        answer_ids = tok.encode(tool_call_text, parse_special=True)
++        eng, wrap_tokens, im_end = self._make_hold_engine(tok, svc, thought_ids=thought_ids, answer_ids=answer_ids)
++
++        req1 = {
++            "messages": [{"role": "user", "content": "inspect foo.py"}],
++            "tools": self.READ_TOOL,
++            "max_tokens": 256,
++            "reasoning_budget_tokens": budget,
++        }
++        msgs1, tools1, kw1 = openai_to_messages(req1)
++        ids1, reasoning1, content1, calls1, done1 = self._run_turn(svc, msgs1, tools1, kw1, 256, req1)
++
++        self.assertEqual([p["finish"] for p in eng.passes], ["hold", "stop"])
++        self.assertEqual(eng.passes[1]["reused"], len(ids1) + budget - 1)
++        self.assertEqual(content1, "")
++        self.assertEqual(len(calls1), 1)
++        self.assertEqual((calls1[0].name, calls1[0].arguments), ("read_file", {"path": "foo.py"}))
++        self.assertEqual(done1["finish"], "stop")
++
++        expected_raw_no_eos = thought_ids[:budget] + wrap_tokens + answer_ids
++        self.assertEqual(ids1.generated_history.output, expected_raw_no_eos + [im_end])
++        self.assertEqual(len(svc.generated_history.entries), 1)
++        self.assertIsNotNone(next(iter(svc.generated_history.entries.values())))
++
++        # Turn 2: echo Turn 1's reasoning_content + tool_calls via OpenAI JSON wire shape + tool result.
++        req2 = {
++            "messages": [
++                {"role": "user", "content": "inspect foo.py"},
++                {
++                    "role": "assistant",
++                    "content": None,
++                    "reasoning_content": reasoning1,
++                    "tool_calls": [{
++                        "id": calls1[0].id,
++                        "type": "function",
++                        "function": {
++                            "name": calls1[0].name,
++                            "arguments": json.dumps(calls1[0].arguments),
++                        },
++                    }],
++                },
++                {"role": "tool", "tool_call_id": calls1[0].id, "content": "print(1)"},
++            ],
++            "tools": self.READ_TOOL,
++            "max_tokens": 64,
++        }
++        msgs2, tools2, kw2 = openai_to_messages(req2)
++        expected_reused = len(ids1) + len(expected_raw_no_eos)
++        ids2, _, _, _, done2 = self._run_turn(svc, msgs2, tools2, kw2, 64, req2)
++
++        self.assertEqual(ids2.generated_history.reused, expected_reused)
++        self.assertEqual(list(ids2[:expected_reused]), list(ids1) + expected_raw_no_eos)
++        self.assertEqual(ids2.kvmem_query, (0, 0))
++        self.assertGreater(ids2.kvmem_canonical_end, expected_reused)
++        self.assertLess(ids2.kvmem_canonical_end, len(ids2))
++        # Prove canonical re-tokenization would have drifted (merged 'ab' into token 256).
++        canonical_ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req={**req2, "cache_reset": True})
++        self.assertNotEqual(list(ids2), list(canonical_ids2))
++        self.assertIn(256, canonical_ids2)
++        self.assertNotIn(256, ids2[len(ids1):len(ids1) + budget])
++        # Engine sees 100% live prefix reuse on Turn 2 with zero BPE drift.
++        self.assertEqual(eng.passes[2]["reused"], expected_reused)
++        self.assertEqual(done2["timings"]["cache_reuse"]["generated_history_tokens"], expected_reused)
++
++    def test_qwen4_two_pass_hold_length_finish_reuses_exact_non_canonical_ids(self):
++        from serve.frontend import openai_to_messages
++
++        tok, svc = self._bpe_service(compact_think=True)
++        thought_prefix = "Plan: " + "ab" * 5
++        thought_ids = self._split_ab_ids(thought_prefix + " more reasoning")
++        budget = len(self._split_ab_ids(thought_prefix))
++        answer_ids = tok.encode("Truncated answer text", parse_special=False)
++        eng, wrap_tokens, _ = self._make_hold_engine(tok, svc, thought_ids=thought_ids, answer_ids=answer_ids)
++        # Allow exactly budget + wrap_tokens + 9 answer tokens so Pass 2 ends with finish="length" (no EOS).
++        max_new = budget + len(wrap_tokens) + 9
++
++        req1 = {
++            "messages": [{"role": "user", "content": "cut at length"}],
++            "max_tokens": max_new,
++            "reasoning_budget_tokens": budget,
++        }
++        msgs1, tools1, kw1 = openai_to_messages(req1)
++        ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, max_new, req1)
++
++        self.assertEqual([p["finish"] for p in eng.passes], ["hold", "length"])
++        self.assertEqual(done1["finish"], "length")
++        self.assertEqual(content1, "Truncated")
++        expected_raw = thought_ids[:budget] + wrap_tokens + answer_ids[:9]
++        self.assertEqual(ids1.generated_history.output, expected_raw)
++
++        req2 = {
++            "messages": [
++                {"role": "user", "content": "cut at length"},
++                {"role": "assistant", "content": content1, "reasoning_content": reasoning1},
++                {"role": "user", "content": "continue"},
++            ],
++            "max_tokens": 64,
++        }
++        msgs2, tools2, kw2 = openai_to_messages(req2)
++        expected_reused = len(ids1) + len(expected_raw)
++        ids2, _, _, _, done2 = self._run_turn(svc, msgs2, tools2, kw2, 64, req2)
++
++        self.assertEqual(ids2.generated_history.reused, expected_reused)
++        self.assertEqual(list(ids2[:expected_reused]), list(ids1) + expected_raw)
++        # On finish="length" (no EOS), the live KV holds every token fed before the final emitted token.
++        self.assertEqual(eng.passes[2]["reused"], expected_reused - 1)
++        self.assertEqual(done2["timings"]["cache_reuse"]["generated_history_tokens"], expected_reused)
++
++    def test_qwen4_three_pass_split_utf8_hold_reuses_exact_non_canonical_ids(self):
++        from serve.frontend import openai_to_messages
++
++        tok, svc = self._bpe_service(compact_think=True)
++        # Put non-canonical split 'ab' tokens before 'é' (2 UTF-8 bytes) and set budget inside 'é'
++        # so Pass 1 hits hold mid-character, Pass 2 finishes 'é' with hold=1, and Pass 3 wraps up.
++        prefix_before_accent = "Check " + "ab" * 5 + " "
++        thought_ids = self._split_ab_ids(prefix_before_accent + "é" * 4 + " trailing thought")
++        budget = len(self._split_ab_ids(prefix_before_accent)) + 1  # splits the first 2-byte 'é'
++        answer_ids = tok.encode("Final answer.", parse_special=False)
++        eng, wrap_tokens, im_end = self._make_hold_engine(tok, svc, thought_ids=thought_ids, answer_ids=answer_ids)
++
++        req1 = {
++            "messages": [{"role": "user", "content": "explain carefully"}],
++            "max_tokens": 256,
++            "reasoning_budget_tokens": budget,
++        }
++        msgs1, tools1, kw1 = openai_to_messages(req1)
++        ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 256, req1)
++
++        self.assertEqual([p["finish"] for p in eng.passes], ["hold", "hold", "stop"])
++        self.assertEqual(eng.passes[1]["hold"][0], 1)
++        self.assertEqual(eng.passes[1]["reused"], len(ids1) + budget - 1)
++        self.assertEqual(eng.passes[2]["reused"], len(ids1) + budget)
++        self.assertEqual(content1, "Final answer.")
++        self.assertEqual(done1["finish"], "stop")
++
++        expected_raw_no_eos = thought_ids[:budget + 1] + wrap_tokens + answer_ids
++        self.assertEqual(ids1.generated_history.output, expected_raw_no_eos + [im_end])
++
++        req2 = {
++            "messages": [
++                {"role": "user", "content": "explain carefully"},
++                {"role": "assistant", "content": content1, "reasoning_content": reasoning1},
++                {"role": "user", "content": "follow up"},
++            ],
++            "max_tokens": 64,
++        }
++        msgs2, tools2, kw2 = openai_to_messages(req2)
++        expected_reused = len(ids1) + len(expected_raw_no_eos)
++        ids2, _, _, _, done2 = self._run_turn(svc, msgs2, tools2, kw2, 64, req2)
++
++        self.assertEqual(ids2.generated_history.reused, expected_reused)
++        self.assertEqual(list(ids2[:expected_reused]), list(ids1) + expected_raw_no_eos)
++        self.assertEqual(tok.decode(ids2[slice(*ids2.kvmem_query)]), "follow up")
++        self.assertGreater(ids2.kvmem_canonical_end, expected_reused)
++        canonical_ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req={**req2, "cache_reset": True})
++        self.assertNotEqual(list(ids2), list(canonical_ids2))
++        self.assertEqual(eng.passes[3]["reused"], expected_reused)
++        self.assertEqual(done2["timings"]["cache_reuse"]["generated_history_tokens"], expected_reused)
++
++    def test_standard_compact_think_false_hold_wrapup_reuses_exact_non_canonical_ids(self):
++        import json
++        from serve.frontend import openai_to_messages
++
++        for mode in ("text", "tool"):
++            with self.subTest(mode=mode):
++                tok, svc = self._bpe_service(compact_think=False)
++                thought_prefix = "Step: " + "ab" * 6
++                thought_ids = self._split_ab_ids(thought_prefix + " extra reasoning past budget")
++                budget = len(self._split_ab_ids(thought_prefix))
++                if mode == "tool":
++                    answer_text = "<tool_call>\n<function=read_file>\n<parameter=path>\nfoo.py\n</parameter>\n</function>\n</tool_call>"
++                    answer_ids = tok.encode(answer_text, parse_special=True)
++                    tools_req = self.READ_TOOL
++                else:
++                    answer_ids = tok.encode("The answer is 4.", parse_special=False)
++                    tools_req = None
++                eng, wrap_tokens, im_end = self._make_hold_engine(
++                    tok, svc, thought_ids=thought_ids, answer_ids=answer_ids,
++                )
++
++                req1 = {
++                    "messages": [{"role": "user", "content": "solve it"}],
++                    "max_tokens": 256,
++                    "reasoning_budget_tokens": budget,
++                    **({"tools": tools_req} if tools_req else {}),
++                }
++                msgs1, tools1, kw1 = openai_to_messages(req1)
++                ids1, reasoning1, content1, calls1, done1 = self._run_turn(svc, msgs1, tools1, kw1, 256, req1)
++
++                self.assertEqual([p["finish"] for p in eng.passes], ["hold", "stop"])
++                self.assertEqual(done1["finish"], "stop")
++                expected_raw_no_eos = thought_ids[:budget] + wrap_tokens + answer_ids
++                self.assertEqual(ids1.generated_history.output, expected_raw_no_eos + [im_end])
++
++                if mode == "tool":
++                    asst_msg = {
++                        "role": "assistant",
++                        "content": None,
++                        "reasoning_content": reasoning1,
++                        "tool_calls": [{
++                            "id": calls1[0].id,
++                            "type": "function",
++                            "function": {
++                                "name": calls1[0].name,
++                                "arguments": json.dumps(calls1[0].arguments),
++                            },
++                        }],
++                    }
++                    follow_msg = {"role": "tool", "tool_call_id": calls1[0].id, "content": "ok"}
++                else:
++                    asst_msg = {"role": "assistant", "content": content1, "reasoning_content": reasoning1}
++                    follow_msg = {"role": "user", "content": "next"}
++
++                req2 = {
++                    "messages": [{"role": "user", "content": "solve it"}, asst_msg, follow_msg],
++                    "max_tokens": 64,
++                    **({"tools": tools_req} if tools_req else {}),
++                }
++                msgs2, tools2, kw2 = openai_to_messages(req2)
++                expected_reused = len(ids1) + len(expected_raw_no_eos)
++                ids2, _, _, _, done2 = self._run_turn(svc, msgs2, tools2, kw2, 64, req2)
++
++                self.assertEqual(ids2.generated_history.reused, expected_reused)
++                self.assertEqual(list(ids2[:expected_reused]), list(ids1) + expected_raw_no_eos)
++                canonical_ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req={**req2, "cache_reset": True})
++                self.assertNotEqual(list(ids2), list(canonical_ids2))
++                self.assertEqual(eng.passes[2]["reused"], expected_reused)
++                self.assertEqual(done2["timings"]["cache_reuse"]["generated_history_tokens"], expected_reused)
++
++    def test_negative_cases_never_pollute_generated_history(self):
++        import threading
++        from serve.frontend import openai_to_messages
++
++        # 1. reasoning_close_retry: Pass 1 appends EOS to raw_ids before REASONING_CLOSE injection.
++        with self.subTest("reasoning_close_retry"):
++            tok, svc = self._bpe_service(compact_think=True)
++            eot = tok.encode("<|endoftext|>", parse_special=True)[0]
++            im_end = tok.encode("<|im_end|>", parse_special=True)[0]
++            pass_num = [0]
++
++            class CloseRetryEngine(MockEngine):
++                def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                    pass_num[0] += 1
++                    out = (self._split if pass_num[0] == 1 else tok.encode("Recovered.", parse_special=False) + [im_end])
++                    try:
++                        for t in out[:max_new]:
++                            yield t
++                    finally:
++                        self.last = {"finish": "stop", "reused": 0, "prompt_read": len(ids), "generated": len(out)}
++
++            eng = CloseRetryEngine(tok, "", max_context=8192)
++            eng._split = self._split_ab_ids("abab thinking") + [eot]
++            eng.info = {"kvmem": 1, "mtp": 1}
++            eng.eos_ids = frozenset(svc.stop_ids)
++            svc.engine = eng
++            svc.reasoning_close_retry = True
++
++            req1 = {"messages": [{"role": "user", "content": "build it"}], "max_tokens": 200}
++            msgs1, tools1, kw1 = openai_to_messages(req1)
++            ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 200, req1)
++            self.assertEqual(pass_num[0], 2)
++            self.assertEqual(content1, "Recovered.")
++            self.assertEqual(done1["finish"], "stop")
++            self.assertIsNone(ids1.generated_history.output)
++            self.assertTrue(all(v is None for v in svc.generated_history.entries.values()))
++
++            req2 = {
++                "messages": [
++                    {"role": "user", "content": "build it"},
++                    {"role": "assistant", "content": content1, "reasoning_content": reasoning1},
++                    {"role": "user", "content": "next"},
++                ],
++                "max_tokens": 64,
++            }
++            msgs2, tools2, kw2 = openai_to_messages(req2)
++            ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req=req2)
++            self.assertEqual(ids2.generated_history.reused, 0)
++
++        # 2. tool_markup_retry: injects hidden synthetic user/assistant retry prompt.
++        with self.subTest("tool_markup_retry"):
++            tok, svc = self._bpe_service(compact_think=True)
++            im_end = tok.encode("<|im_end|>", parse_special=True)[0]
++            bad_call = "<tool_call>\n<function=missing_tool>\n<parameter=path>\nfoo.py\n</parameter>\n</function>\n</tool_call>"
++            pass_num = [0]
++
++            class MarkupRetryEngine(MockEngine):
++                def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                    pass_num[0] += 1
++                    if pass_num[0] == 1:
++                        out = self._thought + tok.encode("</think>" + bad_call, parse_special=True) + [im_end]
++                    else:
++                        out = tok.encode("Plain answer after retry.", parse_special=False) + [im_end]
++                    try:
++                        for t in out[:max_new]:
++                            yield t
++                    finally:
++                        self.last = {"finish": "stop", "reused": 0, "prompt_read": len(ids), "generated": len(out)}
++
++            eng = MarkupRetryEngine(tok, "", max_context=8192)
++            eng._thought = self._split_ab_ids("abab plan")
++            eng.info = {"kvmem": 1, "mtp": 1}
++            eng.eos_ids = frozenset(svc.stop_ids)
++            svc.engine = eng
++            svc.tool_markup_retry = True
++
++            req1 = {
++                "messages": [{"role": "user", "content": "use tool"}],
++                "tools": self.READ_TOOL,
++                "max_tokens": 1024,
++            }
++            msgs1, tools1, kw1 = openai_to_messages(req1)
++            ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 1024, req1)
++            self.assertEqual(pass_num[0], 2)
++            self.assertIn("tool_markup_retry", done1)
++            self.assertEqual(content1, "Plain answer after retry.")
++            self.assertIsNone(ids1.generated_history.output)
++            self.assertTrue(all(v is None for v in svc.generated_history.entries.values()))
++
++            req2 = {
++                "messages": [
++                    {"role": "user", "content": "use tool"},
++                    {"role": "assistant", "content": content1, "reasoning_content": reasoning1},
++                    {"role": "user", "content": "next"},
++                ],
++                "tools": self.READ_TOOL,
++                "max_tokens": 64,
++            }
++            msgs2, tools2, kw2 = openai_to_messages(req2)
++            ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req=req2)
++            self.assertEqual(ids2.generated_history.reused, 0)
++
++        # 2b. hold followed by tool_markup_retry: mixed [hold, stop, stop] must not publish.
++        with self.subTest("hold_then_tool_markup_retry"):
++            tok, svc = self._bpe_service(compact_think=True)
++            im_end = tok.encode("<|im_end|>", parse_special=True)[0]
++            bad_call = "<tool_call>\n<function=missing_tool>\n<parameter=path>\nfoo.py\n</parameter>\n</function>\n</tool_call>"
++            thought_ids = self._split_ab_ids("abababab more thought")
++            budget = 8
++            eng, _, _ = self._make_hold_engine(
++                tok, svc,
++                thought_ids=thought_ids,
++                answer_ids=tok.encode(bad_call, parse_special=True),
++                turn2_reply_ids=tok.encode("Retried cleanly.", parse_special=False) + [im_end],
++            )
++            svc.tool_markup_retry = True
++
++            req1 = {
++                "messages": [{"role": "user", "content": "hold then bad tool"}],
++                "tools": self.READ_TOOL,
++                "max_tokens": 1024,
++                "reasoning_budget_tokens": budget,
++            }
++            msgs1, tools1, kw1 = openai_to_messages(req1)
++            ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 1024, req1)
++            self.assertEqual([p["finish"] for p in eng.passes], ["hold", "stop", "stop"])
++            self.assertIn("tool_markup_retry", done1)
++            self.assertEqual(content1, "Retried cleanly.")
++            self.assertIsNone(ids1.generated_history.output)
++            self.assertTrue(all(v is None for v in svc.generated_history.entries.values()))
++
++            req2 = {
++                "messages": [
++                    {"role": "user", "content": "hold then bad tool"},
++                    {"role": "assistant", "content": content1, "reasoning_content": reasoning1},
++                    {"role": "user", "content": "next"},
++                ],
++                "tools": self.READ_TOOL,
++                "max_tokens": 64,
++            }
++            msgs2, tools2, kw2 = openai_to_messages(req2)
++            ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req=req2)
++            self.assertEqual(ids2.generated_history.reused, 0)
++
++        # 3. cancel during hold continuation never publishes into generated_history.
++        with self.subTest("cancel_during_hold_continuation"):
++            tok, svc = self._bpe_service(compact_think=True)
++            thought_ids = self._split_ab_ids("abababab more thought")
++            answer_ids = tok.encode("Partial answer.", parse_special=False)
++            budget = 8
++            eng, _, _ = self._make_hold_engine(tok, svc, thought_ids=thought_ids, answer_ids=answer_ids)
++            cancel = threading.Event()
++            orig_generate = eng.generate
++
++            def cancelling_generate(ids, max_new, sampling, cancel_ev, embeddings=None):
++                gen = orig_generate(ids, max_new, sampling, cancel_ev, embeddings)
++                for idx, t in enumerate(gen):
++                    if len(eng.passes) == 1 and idx == 1:
++                        cancel_ev.set()
++                    yield t
++
++            eng.generate = cancelling_generate
++
++            req1 = {
++                "messages": [{"role": "user", "content": "cancel me"}],
++                "max_tokens": 256,
++                "reasoning_budget_tokens": budget,
++            }
++            msgs1, tools1, kw1 = openai_to_messages(req1)
++            ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 256, req1, cancel=cancel)
++            self.assertEqual(done1["finish"], "cancel")
++            self.assertIsNone(ids1.generated_history.output)
++            self.assertFalse(svc.generated_history.entries)
++
++        # 4. non-hold rollback (can_hold=False -> first segment finish="cancel") does not publish raw_ids.
++        with self.subTest("non_hold_cancel_segment"):
++            tok, svc = self._bpe_service(compact_think=True, can_hold=False)
++            thought_ids = self._split_ab_ids("abababab more thought")
++            answer_ids = tok.encode("Answer.", parse_special=False)
++            budget = 8
++            eng, _, _ = self._make_hold_engine(tok, svc, thought_ids=thought_ids, answer_ids=answer_ids, can_hold=False)
++
++            req1 = {
++                "messages": [{"role": "user", "content": "no hold"}],
++                "max_tokens": 256,
++                "reasoning_budget_tokens": budget,
++            }
++            msgs1, tools1, kw1 = openai_to_messages(req1)
++            ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 256, req1)
++            self.assertEqual([p["finish"] for p in eng.passes], ["cancel", "stop"])
++            self.assertEqual(done1["finish"], "stop")
++            self.assertIsNone(ids1.generated_history.output)
++            self.assertTrue(all(v is None for v in svc.generated_history.entries.values()))
++
++            req2 = {
++                "messages": [
++                    {"role": "user", "content": "no hold"},
++                    {"role": "assistant", "content": content1, "reasoning_content": reasoning1},
++                    {"role": "user", "content": "next"},
++                ],
++                "max_tokens": 64,
++            }
++            msgs2, tools2, kw2 = openai_to_messages(req2)
++            ids2, _, _ = svc.prepare(msgs2, tools2, kw2, max_new=64, req=req2)
++            self.assertEqual(ids2.generated_history.reused, 0)
++
++        # 5. hold cut with no room left for wrap-up (single segment finish="hold") must not publish.
++        with self.subTest("hold_no_room_for_wrapup"):
++            tok, svc = self._bpe_service(compact_think=True)
++            thought_ids = self._split_ab_ids("abababab more thought")
++            answer_ids = tok.encode("Answer.", parse_special=False)
++            eng, _, _ = self._make_hold_engine(tok, svc, thought_ids=thought_ids, answer_ids=answer_ids)
++            req1 = {
++                "messages": [{"role": "user", "content": "tight cap"}],
++                "max_tokens": 12,
++                "reasoning_budget_tokens": 8,
++            }
++            msgs1, tools1, kw1 = openai_to_messages(req1)
++            ids1, _, _, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 12, req1)
++            self.assertEqual([p["finish"] for p in eng.passes], ["hold"])
++            self.assertEqual(done1["finish"], "length")
++            self.assertIsNone(ids1.generated_history.output)
++            self.assertTrue(all(v is None for v in svc.generated_history.entries.values()))
++
++
 +
 +if __name__ == "__main__":
 +    unittest.main()
 diff --git a/terminal/serve/test_model_card_sampling.py b/terminal/serve/test_model_card_sampling.py
-index 5474038dcbbf224d9640e53e42dc0d2f54286f68..fc87a8ef1214ea518c30f58853ae5c5e74b789cf 100644
+index 5474038dcbbf224d9640e53e42dc0d2f54286f68..978a46d4b54cb1d9c28cf929fad849b2aaeda896 100644
 --- a/terminal/serve/test_model_card_sampling.py
 +++ b/terminal/serve/test_model_card_sampling.py
 @@ -75,6 +75,9 @@ class ModelCardSampling(unittest.TestCase):
@@ -2445,11 +3560,37 @@ index 5474038dcbbf224d9640e53e42dc0d2f54286f68..fc87a8ef1214ea518c30f58853ae5c5e
          self.assertEqual(model_card_sampling(None, True), {})
          self.assertEqual(model_card_sampling("unknown", False), {})
  
+@@ -165,6 +168,25 @@ class ModelCardSampling(unittest.TestCase):
+         self.assertNotIn("temperature", k)
+         self.assertNotIn("penalty_present", k)
+ 
++    def test_kvmem_mtp_detected_and_keeps_model_card_sampling(self):
++        # PolyStrata KVMem runs MTP drafts natively under sampling, so --kvmem-mtp / INFO mtp=1
++        # sets has_mtp=True for observability without forcing Qwen4 thinking back to greedy.
++        self.svc.model_arch = "qwen4exp"
++        self.svc.has_mtp = None
++        self.engine.spawn = ("strata-poly", ["--kvmem-budget", "4096", "--kvmem-mtp"])
++        self.engine.info = {"kvmem": 1, "mtp": 1}
++        try:
++            self.assertTrue(self.svc.has_mtp)
++            self.assertFalse(self.svc.mtp_forces_greedy())
++            k = self.keys()
++            self.assertIn("temperature=1.0", k)
++            self.assertIn("top_p=0.95", k)
++            self.assertIn("top_k=20", k)
++        finally:
++            self.engine.spawn = None
++            self.engine.info = {}
++            self.svc.has_mtp = False
++
+     def test_request_asks_sampling(self):
+         self.assertFalse(request_asks_sampling())
+         self.assertFalse(request_asks_sampling({}))
 diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
-index e7174e570e8f5a1827d3d8e73a2e164fd34cfe7c..f0ebbecd796cf2eff1a1e03475d355f5111f3a76 100644
+index e49b628080ae596ecc664d4cbed9e3ed59acdb48..84d5625d1ce553736d2749b388e463c6af77130e 100644
 --- a/terminal/serve/test_server.py
 +++ b/terminal/serve/test_server.py
-@@ -2822,6 +2822,7 @@ class DoneLineEngine(MockEngine):
+@@ -3033,6 +3033,7 @@ class DoneLineEngine(MockEngine):
          self.done_lines = list(done_lines)
  
      def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2457,7 +3598,7 @@ index e7174e570e8f5a1827d3d8e73a2e164fd34cfe7c..f0ebbecd796cf2eff1a1e03475d355f5
          try:
              yield from super().generate(ids, max_new, sampling, cancel, embeddings)
          finally:
-@@ -3579,7 +3580,7 @@ class CancelledRead(unittest.TestCase):
+@@ -3809,7 +3810,7 @@ class CancelledRead(unittest.TestCase):
      line's 15th field), not the whole prompt; an older engine's line (no such field) keeps the whole prompt."""
  
      def test_parse_done_read_field(self):
@@ -2466,7 +3607,7 @@ index e7174e570e8f5a1827d3d8e73a2e164fd34cfe7c..f0ebbecd796cf2eff1a1e03475d355f5
          StrataEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0 12288")
          self.assertEqual((e.last["prompt_tokens"], e.last["prompt_read"], e.last["finish"]), (98179, 12288, "cancel"))
          StrataEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0")
-@@ -3588,7 +3589,7 @@ class CancelledRead(unittest.TestCase):
+@@ -3818,7 +3819,7 @@ class CancelledRead(unittest.TestCase):
      def test_parse_done_chunk_fields(self):
          """The prompt's first chunk and its streamed expert blobs come as key=value fields after the positional ones,
          with or without the five --lookup-chain fields; an older line has neither."""
@@ -2475,7 +3616,7 @@ index e7174e570e8f5a1827d3d8e73a2e164fd34cfe7c..f0ebbecd796cf2eff1a1e03475d355f5
          StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=1536 "
                                      "experts_streamed=24576")
          self.assertEqual((e.last["chunk"], e.last["experts_streamed"], e.last["offloaded"]), (1536, 24576, 2))
-@@ -4316,7 +4317,8 @@ class WebApp(unittest.TestCase):
+@@ -4546,7 +4547,8 @@ class WebApp(unittest.TestCase):
                  self.assertFalse(props["models_autoload"])
              svc.shared = {}
              props = json.loads(self.get("/props")[2])
@@ -2485,7 +3626,7 @@ index e7174e570e8f5a1827d3d8e73a2e164fd34cfe7c..f0ebbecd796cf2eff1a1e03475d355f5
              self.assertEqual(self.get("/props?model=not-loaded&autoload=true")[0], 404)
          finally:
              svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared = previous
-@@ -7407,10 +7409,14 @@ class VisionShutdown(unittest.TestCase):
+@@ -7637,10 +7639,14 @@ class VisionShutdown(unittest.TestCase):
                  def kill(self):
                      pass
  
@@ -2500,6 +3641,91 @@ index e7174e570e8f5a1827d3d8e73a2e164fd34cfe7c..f0ebbecd796cf2eff1a1e03475d355f5
              self.assertFalse(d.exists())
  
  
+diff --git a/terminal/serve/test_vision_elastic.py b/terminal/serve/test_vision_elastic.py
+index 5446d5b23398e7147f4a1fbf8eeb7b2ec6142800..54d9e1cfd76d7144bea69b0f77075fc149a6f79a 100644
+--- a/terminal/serve/test_vision_elastic.py
++++ b/terminal/serve/test_vision_elastic.py
+@@ -482,6 +482,80 @@ class PolyElasticVision(unittest.TestCase):
+         svc._vision_up()
+         self.assertEqual(eng.calls, [2816])
+ 
++    def test_poly_exact_elastic_mib_tolerates_1mib_floor_rounding(self):
++        d = tempfile.mkdtemp()
++        vis = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True,
++                      "cpu_exe": "cpu-reader", "elastic": True, "elastic_mib": 1536}, lazy=True)
++        started = []
++
++        def fake_start():
++            started.append(vis.spawn[0][0])
++            vis.proc = mock.Mock()
++            vis.proc.poll.return_value = None
++            vis.stopped = False
++
++        vis._start_reader = fake_start
++        vis.close = lambda: None
++        tok = ByteTokenizer()
++        eng = VramEngine(tok)
++        eng.loaded = True
++        eng.exe = "/e/strata-poly"
++        eng.info = {"vram_elastic": 1, "co_read": 0, "sessions": 1, "reserve_mib": 256}
++
++        def floor_vram(reserve_mib, timeout=120.0, device=None):
++            eng.calls.append(reserve_mib)
++            # 1791 MiB = 256 + 1535 (1 MiB integer truncation) with 990 experts still cached -> stays on GPU
++            return {"reserve_mib": reserve_mib or 256, "expert_slots": 990, "expert_cache_mib": 1817,
++                    "expert_cache_full_mib": 3553, "vram_free_mib": 1791}
++
++        eng.vram = floor_vram
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
++        svc.free_vram_mib = lambda: 1791
++        svc._vision_up()
++        self.assertEqual([x.split("-")[0] for x in started], ["gpu"])
++        self.assertFalse(vis.on_cpu)
++        self.assertTrue(svc.vision_held)
++        self.assertEqual(eng.calls, [256 + 1536])
++
++    def test_poly_tight_reserve_falls_back_to_cpu_and_restores_experts(self):
++        d = tempfile.mkdtemp()
++        vis = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True,
++                      "cpu_exe": "cpu-reader", "elastic": True}, lazy=True)
++        started = []
++
++        def fake_start():
++            started.append(vis.spawn[0][0])
++            vis.proc = mock.Mock()
++            vis.proc.poll.return_value = None
++            vis.stopped = False
++
++        vis._start_reader = fake_start
++        vis.close = lambda: None
++        tok = ByteTokenizer()
++        eng = VramEngine(tok)
++        eng.loaded = True
++        eng.exe = "/e/strata-poly"
++        eng.info = {"vram_elastic": 1, "co_read": 0, "sessions": 1, "reserve_mib": 2304}
++
++        def tight_vram(reserve_mib, timeout=120.0, device=None):
++            eng.calls.append(reserve_mib)
++            # Even after evicting all experts, only 3200 MiB total free -> 896 MiB above 2304 MiB reserve (< 1536 MiB need)
++            return {"reserve_mib": reserve_mib or 2304, "expert_slots": 0, "expert_cache_mib": 0,
++                    "expert_cache_full_mib": 3500, "vram_free_mib": 3200}
++
++        eng.vram = tight_vram
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
++        svc.free_vram_mib = lambda: 3200
++        out = io.StringIO()
++        with contextlib.redirect_stdout(out):
++            svc._vision_up()
++        self.assertEqual([x.split("-")[0] for x in started], ["cpu"])
++        self.assertTrue(vis.on_cpu)
++        self.assertFalse(svc.vision_held)
++        self.assertEqual(eng.calls, [2304 + 2048, None])
++        self.assertIn("above the 2304 MiB reserve", out.getvalue())
++        self.assertIn("this picture is read on the CPU", out.getvalue())
++
+     def test_batch_idle_down_waits_and_vision_up_respects_cancel(self):
+         import threading
+         from serve.server import ClientGone
 diff --git a/terminal/serve/test_web_sampling.py b/terminal/serve/test_web_sampling.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..2e38914e45d8846bac6bfa0c4ed9c4ce4f50f44c
