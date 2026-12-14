@@ -1,4 +1,7 @@
 import ctypes as c
+import json
+import os
+import subprocess
 import sys,time,unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +11,61 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from windows_gpu_hardware import counter_values,adapter_usage,WddmReader
 from console_hardware import WindowsGpuSampler,SystemHardwareSampler
 from console_radiance import monitor_execution,enrich_hardware
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'Windows console helper')
+class GpuHelperExitTests(unittest.TestCase):
+    def run_child(self, mode):
+        # Exercise the actual entry point in a fresh interpreter, without GPU
+        # drivers. Keep the write end out of subprocess.run's control so it
+        # cannot send EOF during normal rotation and mask a shutdown failure.
+        script = Path(__file__).resolve().parents[1] / 'scripts/windows_gpu_hardware.py'
+        child = """
+import atexit, runpy, sys, time
+from unittest.mock import patch
+
+script, mode = sys.argv[1:3]
+sys.argv = [script] + ([] if mode == 'standalone' else ['--parent-pipe'])
+atexit.register(lambda: print('finalized', file=sys.stderr))
+sleep = time.sleep
+
+def tick(seconds):
+    if mode == 'eof':
+        sleep(60)  # Only the parent watcher can end this child in time.
+    sleep(0.005)
+    if mode == 'error':
+        raise RuntimeError('simulated sampler failure')
+
+with (patch('ctypes.WinDLL', side_effect=OSError),
+      patch('ctypes.CDLL', side_effect=OSError), patch('time.sleep', tick)):
+    runpy.run_path(script, run_name='__main__')
+"""
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb') as reader, os.fdopen(write_fd, 'wb') as writer:
+            if mode == 'eof':
+                writer.close()
+            return subprocess.run([sys.executable, '-I', '-c', child, str(script), mode],
+                                  stdin=reader, capture_output=True, text=True, timeout=15)
+
+    def test_normal_rotation_finalizes_with_parent_still_alive(self):
+        for mode in ('held', 'standalone'):
+            with self.subTest(mode=mode):
+                result = self.run_child(mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('finalized', result.stderr)
+                samples = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual(len(samples), 60)
+                self.assertTrue(all(sample['gpus'] == [] for sample in samples))
+
+    def test_parent_eof_stops_helper(self):
+        result = self.run_child('eof')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_sampler_error_preserves_failure_exit_code(self):
+        result = self.run_child('error')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('simulated sampler failure', result.stderr)
+        self.assertIn('finalized', result.stderr)
 
 
 class GpuTelemetryTests(unittest.TestCase):
