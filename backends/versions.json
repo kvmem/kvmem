@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with consolidated 7-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "d3ae77b2aaf7c4ed311e1e371acf93897e349403",
+    "patched_tree": "6064f296cb8fe70413c0123b330f51ce6073d398",
     "patches": [
       {
         "id": "kvmem-core",
@@ -377,51 +377,51 @@
       {
         "id": "elastic-kv-slots",
         "path": "backends/patches/polystrata-poly13-elastic-kv-slots.patch",
-        "sha256": "90a3b2f5c5a5c222c8742cf3f153863f8ea1625b011217865c4884a70130d5eb",
+        "sha256": "3a8c4de6e9785e02004f03a7a831d1afbd133d4e723ff1fa29771693c16451d6",
         "requires": [
           "managed-batch-attention"
         ],
-        "after_tree": "bab503f90e39f1cf5afc0e628f57f7ea087d9dc7",
+        "after_tree": "5933c646f267fafa50a335dbe7de5b1b4e7bd3f8",
         "source": "Optionally map Qwen4 batch KV on demand and release completed slots while keeping primary KV eager."
       },
       {
         "id": "elastic-primary",
         "path": "backends/patches/polystrata-poly13-elastic-primary.patch",
-        "sha256": "234a36a04157cf98c90d7c3605ea4d5ee93cc01b33989b7a754d35c51e504da0",
+        "sha256": "0d300a304e2a392c2c8e5c2804320c80c25437b5dbb3bf606a946ea5b65a9760",
         "requires": [
           "elastic-kv-slots"
         ],
-        "after_tree": "dda2deb0dc6840dcf081838ec08f2e98b8334735",
+        "after_tree": "7a7b913ced5952953e4d851988fae09a8601075a",
         "source": "Allow the primary Qwen4 sequence to share unused KV space with routed experts while covering both views and generation reserve during transfers."
       },
       {
         "id": "decode-kv-recovery",
         "path": "backends/patches/polystrata-poly13-decode-kv-recovery.patch",
-        "sha256": "400c106bdae4b0d32bc1abbfdd362c9a567432f5ea7aa56dc30112abc7551549",
+        "sha256": "57a39eac5630c5f01b365669b3fe0e1f3ace31a91ee5a94285b16f9e9ad16a90",
         "requires": [
           "elastic-primary"
         ],
-        "after_tree": "6e3152250f8b3398410bc260bdd184dc33d1413b",
+        "after_tree": "62ac12e8ef280207040bdcbc861a0a3f96c7b334",
         "source": "Recover an accepted history checkpoint on solo decode KV exhaustion without reserving future generation rows."
       },
       {
         "id": "managed-draft-position",
         "path": "backends/patches/polystrata-poly13-managed-draft-position.patch",
-        "sha256": "de7f820244e0312cb57a157ec56ecb0ccb1b902ff32e0c13e04807a3b8bbdff1",
+        "sha256": "636b63094800229231ce237ba3723d18b20350cc87edf90edb9bafcf238af6e5",
         "requires": [
           "decode-kv-recovery"
         ],
-        "after_tree": "6c7766b1ac52911924b6e8ec944255a9aa15d052",
+        "after_tree": "cf542121201b1b18221ed7c458d130b48dc78f9a",
         "source": "Transfer the logical draft position alongside managed KV and clear it on the vacated sequence."
       },
       {
         "id": "prefill-kv-recovery",
         "path": "backends/patches/polystrata-poly13-prefill-kv-recovery.patch",
-        "sha256": "a261351603a196409fb8593e68a2c45b1866368d893c0502c449bd23b41443ed",
+        "sha256": "211f3054cdfd73ae25782a99b5106cb0e73a506d523bcdac7100d08804e62951",
         "requires": [
           "decode-kv-recovery"
         ],
-        "after_tree": "d3ae77b2aaf7c4ed311e1e371acf93897e349403",
+        "after_tree": "6064f296cb8fe70413c0123b330f51ce6073d398",
         "source": "Restore the latest sealed primary history checkpoint after KV exhaustion during prompt evaluation."
       }
     ]

@@ -46,7 +46,7 @@ def main():
         config.budget=8192
         config.batch_slots=2
         config.ignore_eos=True
-        config.fault='decode_kv_full'
+        config.fault='mtp_keep_kv_full' if args.mtp_drafts else 'decode_kv_full'
     if args.prefill_oom_only:
         config.budget=24576
         config.reserve=4096
@@ -92,8 +92,12 @@ def main():
             return
         if args.decode_oom_only:
             prompt=tokens(7500,100)
-            failed=worker.request(prompt,(7484,7500),8)
-            assert failed.get('error')=='ERR injected KVMem decode KV exhaustion',failed
+            # Allow adaptive drafting to start, but never count an ordinary
+            # eval commit as coverage of a speculative keep.
+            failed=worker.request(prompt,(7484,7500),64 if args.mtp_drafts else 8)
+            stage='MTP keep' if args.mtp_drafts else 'eval'
+            report['injected_error']=failed.get('error')
+            assert failed.get('error')==f'ERR injected KVMem {stage} KV exhaustion',failed
             retry=run('retry_after_decode_oom',prompt,8)['response']
             assert retry['finish']=='length' and len(retry['tokens'])==8,retry
             assert retry['resume']==7484 and retry['read_tokens']==16,retry

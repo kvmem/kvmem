@@ -82,7 +82,7 @@ index 7994000eabb304ba08ea3e1cf5fef3093f863112..6166f1e9663ace2b16a9df1bd79b4c12
                  std::fflush(stdout);
                  continue;
 diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
-index d2e653b1911679dd16a736ac0306307eb42e42e5..4cf98d41b3a22b23176beb0b7e2b0bae13c3d67f 100644
+index a652653a73382017bdb5d06e9c6e77023b005116..0d2a46c60d56af91f029366e065545d544c3644e 100644
 --- a/engine/src/poly/kvmem.cpp
 +++ b/engine/src/poly/kvmem.cpp
 @@ -946,6 +946,10 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
@@ -93,6 +93,6 @@ index d2e653b1911679dd16a736ac0306307eb42e42e5..4cf98d41b3a22b23176beb0b7e2b0bae
 +        fault_used_ = true;
 +        throw KvFull("injected KVMem prefill KV exhaustion");
 +    }
-     if (output_phase_ && !fault_used_ && fault_ == "decode_kv_full") {
+     if (output_phase_ && !fault_used_ &&
+         fault_ == (engine_.memory_window_ ? "mtp_keep_kv_full" : "decode_kv_full")) {
          fault_used_ = true;
-         throw KvFull("injected KVMem decode KV exhaustion");

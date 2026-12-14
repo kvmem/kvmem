@@ -51,23 +51,25 @@ index ff4232e2834b5b272376f7513b0036df82c17edb..7994000eabb304ba08ea3e1cf5fef309
              ss.kept.drop();
  #ifdef STRATA_KVMEM
 diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
-index 486af44a3d2e5575e2baf6f59b4deba993624a1d..d2e653b1911679dd16a736ac0306307eb42e42e5 100644
+index 486af44a3d2e5575e2baf6f59b4deba993624a1d..a652653a73382017bdb5d06e9c6e77023b005116 100644
 --- a/engine/src/poly/kvmem.cpp
 +++ b/engine/src/poly/kvmem.cpp
-@@ -944,6 +944,12 @@ void KvmemMemory::admit(uint64_t tokens) const {
+@@ -944,6 +944,14 @@ void KvmemMemory::admit(uint64_t tokens) const {
  }
  void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* query, const float* query_rows, size_t query_stride) {
      if (engine_.memory_window_) check_fault("accept");
 +    // Fail after device execution, before publishing accepted history. This
 +    // exercises recovery with invalidated state for both eval and MTP keep.
-+    if (output_phase_ && !fault_used_ && fault_ == "decode_kv_full") {
++    if (output_phase_ && !fault_used_ &&
++        fault_ == (engine_.memory_window_ ? "mtp_keep_kv_full" : "decode_kv_full")) {
 +        fault_used_ = true;
-+        throw KvFull("injected KVMem decode KV exhaustion");
++        throw KvFull(engine_.memory_window_ ? "injected KVMem MTP keep KV exhaustion"
++                                            : "injected KVMem eval KV exhaustion");
 +    }
      require(stamp_.valid && !transaction_ && engine_.pos_ == int64_t(stamp_.frontier) + n,
              "KVMem commit is not a complete evaluated prefix");
      const uint64_t first = stamp_.frontier, end = first + uint64_t(n);
-@@ -1259,11 +1265,11 @@ public:
+@@ -1259,11 +1267,11 @@ public:
          owner.check_fault("prepare");
          // Stable VMM addresses remain engine-owned. Commit the physical
          // entitlement before starting any transfer, including future R rows.

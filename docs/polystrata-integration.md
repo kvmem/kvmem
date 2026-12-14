@@ -471,7 +471,9 @@ Run `tools/polystrata/cache_admission_test.py` with the same worker, model,
 GPU and output arguments and either `--prefill-oom-only` or
 `--decode-oom-only` to inject a failure and check reuse on retry. The
 prefill test uses one history slot to exclude hits from shared snapshots.
-Add `--mtp-drafts 2` to test speculative decoding.
+Run `--decode-oom-only` without drafts to test ordinary evaluation, then
+repeat with `--mtp-drafts 2` to inject the failure during speculative
+acceptance. The second run fails if no speculative window is committed.
 
 ## Attention acceleration
 
