@@ -39,6 +39,7 @@ template<class... A> void head_norm_rope(A...) {}
 template<class... A> void q4_idx_store_pool_seg(A...) {}
 template<class... A> void q4_qsa_score_seg(A...) {}
 template<class... A> void q4_qsa_topk_seg(A...) {}
+template<class... A> bool q4_qsa_topk_seg_v2(A...) { return false; }
 template<class... A> void q4_qsa_attend_nvfp4(A...) {}
 template<class... A> void q4_qsa_attend(A...) {}
 template<class... A> void q4_attend_nvfp4(A...) {}
@@ -46,7 +47,10 @@ template<class... A> void q4_mul_sigmoid_q8_1(A...) {}
 template<class... A> void mul_sigmoid(A...) {}
 
 struct Qwen4 {
-    struct Options { KvFmt kv_format{}; struct { int block_tokens = 32; } memory; } opt_;
+    struct Options { KvFmt kv_format{}; bool batch_mtp = false; struct { int block_tokens = 32; } memory; } opt_;
+    bool in_step_ = true, memory_step_capture_ = false;
+    float memory_step_keys_[4]{}, memory_step_queries_[4]{};
+    float* queries() { return memory_step_capture_ ? memory_step_queries_ + 2 : q_; }
     std::array<CacheSlot, 1> slots_{};
     std::array<Feedback, 3> memory_feedback_{};
     float masses[3]{};
@@ -89,8 +93,14 @@ struct Qwen4 {
         check(count == 1 && turn == at_ + 2*i + 1 && *turn == rows_of_[i].pos, "wrong RoPE turn");
         *sum = *raw;
     }
+    void head_norm_rope_capture_rows(float* raw, int, int, float*, float* sum, size_t stride,
+                                     int, int, int, int, int n, int, int, int, const long long* turns) {
+        check(n == 2 && stride == 2 && turns == at_ + 1, "wrong step capture layout");
+        for (int i = 0; i < n; ++i) sum[i * stride] = raw[i];
+    }
     template<class... A> void kvmem_page_mass(float* q, const uint16_t* keys, Kvq8 codes, int, int, int, int,
                                               int config, int, float* mass, A...) {
+        check(!memory_step_capture_, "step sampling must run outside the graph");
         const int seq = rows_of_[q - q_].seq;
         check(stored && config == seq && mass == &masses[seq], "wrong feedback owner or order");
         if (opt_.kv_format == KvFmt::kQ8_0)
@@ -98,14 +108,15 @@ struct Qwen4 {
         else check(keys == seq_buf(seq, 0), "F16 KV");
         ++*mass;
     }
-    template<class... A> bool q4_seg_attend(float*, const QsaSegSlot*, QsaSegRowMap, const long long*, int*,
+    template<class... A> bool q4_seg_attend(float* q, const QsaSegSlot*, QsaSegRowMap, const long long*, int*,
                                              int, int*, float*, int*, size_t, int, bool, int room, A...) {
+        check(q == queries(), "wrong query buffer");
         combined = room;
         return accept;
     }
     void attend(float* q, uint16_t*, uint16_t*, int64_t pos, int count, int*, int, float*, int, int, int, int,
                 int, int, int, bool, const long long* at, int sized, int, Kvq8, Kvq8) {
-        check(count == 1 && at == at_ + 2*(q - q_) && pos == *at, "wrong fallback position");
+        check(count == 1 && q == queries() + fallback && at == at_ + 2*fallback && pos == *at, "wrong fallback position");
         check(sized == (pos < 1024 ? 1024 : pos < 2048 ? 2048 : 8192), "wrong fallback bucket");
         ++fallback;
     }
@@ -198,6 +209,9 @@ int main() try {
     check_transfer();
 #endif
     int tests = 0;
+#ifdef STRATA_KVMEM
+    for (bool step : {false, true})
+#endif
     for (auto format : {KvFmt::kFp16, KvFmt::kQ8_0})
     for (bool reverse : {false, true})
     for (bool accept : {false, true})
@@ -205,6 +219,9 @@ int main() try {
         Qwen4 q;
         Block block;
         q.opt_.kv_format = format;
+#ifdef STRATA_KVMEM
+        q.memory_step_capture_ = step;
+#endif
         q.accept = accept;
         for (int i = 0; i < 2; ++i) {
             const int seq = reverse ? 2-i : 1+i;
@@ -224,9 +241,11 @@ int main() try {
         check(q.pos_ == saved && q.stored && q.fallback == (!accept && !store_only ? 2 : 0), "dispatch");
 #ifdef STRATA_KVMEM
         check(q.combined == (store_only ? 0 : 2048), "logical size used for compact KV");
-        for (int i = 0; i < 2; ++i)
-            check(q.memory_stats_all_[q.rows_of_[i].seq * 4 + 2] == q.kraw_[i], "missing or crossed K");
-        check(q.masses[1] == (store_only ? 0 : 1) && q.masses[2] == 0, "sampling");
+        for (int i = 0; i < 2; ++i) {
+            const float key = step ? q.memory_step_keys_[2*i + 1] : q.memory_stats_all_[q.rows_of_[i].seq * 4 + 2];
+            check(key == q.kraw_[i], "missing or crossed K");
+        }
+        check(q.masses[1] == (store_only || step ? 0 : 1) && q.masses[2] == 0, "sampling");
         --q.rows_of_[0].pos;
         bool rejected = false;
         try { q.attn_rows(block, q.slots_[0], 0, 2, store_only); }

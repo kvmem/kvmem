@@ -1,7 +1,7 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.10` at
-`df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.13` at
+`7c055a76967ea96006c82a996472f66daf0cad96`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
 Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
@@ -18,6 +18,67 @@ Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
 and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
+
+For managed KV on one GPU with virtual memory management (VMM) and
+resizable expert placement, PolyStrata maps KV pages on demand by default.
+Each sequence can grow to `--kvmem-budget` plus `--kvmem-gen-reserve` rows.
+Both values count tokens. The latter also provides space for transfers and
+provisional writes. The native allocator can reclaim expert memory as it
+maps pages. KVMem controls the compact view and page transfers within that
+limit. Physical page rounding, other slots, and auxiliary buffers also use
+VRAM.
+
+Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Frozen
+expert placement, budget planning, and configurations without VMM also use
+eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
+KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
+`KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
+
+For Qwen4 batched decode on CUDA, a single accepted token per active
+sequence can use the existing logits synchronization point for K statistics.
+The backend keeps the query rows on the GPU until replay finishes and
+samples page feedback outside the graph. Speculative steps and query
+capture use the existing per-sequence path. With dynamic Q8_0 rows and no
+draft, KVMem uses the native cross-layer strides. Set
+`KVMEM_ASYNC_CAPTURE=1` for background publication. The bulk worker unpacks
+interleaved Q8 rows before publishing CPU records. Its reusable host scratch
+holds at most one transfer slice in addition to the pinned staging memory.
+
+Between managed prompt chunks, active slots receive at least one decode
+step when there is time to run. The engine uses the mean step duration
+in that burst to decide whether another step fits. This can admit later
+requests earlier at some cost to the first request's token latency.
+
+For multi-session continuations, enable `--kvmem-history-reuse`, reserve at
+least one more session than the number of idle histories to retain, and
+provide enough Host space for their checkpoint images and KV records.
+
+- `KVMEM_POLY_DIRECT_SLOTS=1` allows eligible non-speculative BGEN prompts
+  to prefill into the destination slot. When resuming at or above the
+  selection budget, active writers take one step per prompt piece.
+- `KVMEM_POLY_COMPACT_STEP=1` permits Qwen4 CUDA step graph reuse after
+  compaction. Slot-specific positions and RoPE turns remain separate.
+- `KVMEM_POLY_RETAIN_VIEW=1` can reuse native cross-layer Q8 pages in
+  the same idle slot. Enable `KVMEM_ASYNC_CAPTURE=1` and use RAM storage
+  with no SSD tier or draft model. The checkpoint, resident pages and KV
+  versions must match exactly. A miss uses the ordinary restore path.
+  Eligible RAM checkpoints fill an accounted private record directly
+  and reuse the engine's pinned buffer when available.
+
+The engine shares two queues for accepted statistics and bulk transfers.
+Each request uses [MemorySession::Capture](../kvmem/include/kvmem/memory_contract.hpp)
+to publish its accepted prefix in order across working-set changes. Both
+inline and background updates call [GraphSnapshot::accept](../kvmem/include/kvmem/graph_recall.hpp)
+to advance Mean-K and the attention graph together.
+[NativeKvArchive::Writer](../kvmem/include/kvmem/native_kv_payload.hpp)
+keeps partially filled records private until the engine confirms the
+session, frontier and versions. The adapter supplies layout constraints,
+GPU buffers and completion events. An exchange still waits for any required
+bytes before publishing the next view.
+
+The shared page scorer packs FP16 operands in batches on x86 hosts with
+AVX and F16C when built with GCC or Clang. Other hosts use the same scalar
+rounding rules. The host tests check every finite binary16 value and rounding boundaries.
 
 `qwen4exp` under KVMem preserves its QSA sparse indexer (`idx_pool` managed as a
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE

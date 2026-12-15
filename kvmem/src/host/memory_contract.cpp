@@ -1,7 +1,13 @@
 #include "kvmem/memory_contract.hpp"
 #include "kvmem/kvmem_store.hpp"
+#include "kvmem/kvmem_repository.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <list>
+#include <mutex>
+#include <thread>
 #include <limits>
 #include <map>
 #include <set>
@@ -131,6 +137,36 @@ bool CheckpointIdentity::compatible_with(const CheckpointIdentity & b) const {
     try { valid_identity(backend); layout.validate(); }
     catch (const MemoryError &) { return false; }
     return stamp.valid && b.stamp.valid && backend == b.backend && layout == b.layout && stamp == b.stamp;
+}
+
+std::optional<ExecutionView::Restore> ExecutionView::plan_restore(
+        const std::vector<uint64_t> & resident, uint32_t width) const {
+    if (!width || resident.size() > UINT32_MAX / width || visible_tokens > UINT32_MAX ||
+        std::adjacent_find(resident.begin(), resident.end(), std::greater_equal<uint64_t>{}) != resident.end())
+        return std::nullopt;
+    Restore plan;
+    std::vector<Restore::Move> right;
+    size_t src = 0;
+    uint64_t dst = 0;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto & view = blocks[i];
+        const auto id = view.block.id;
+        const auto rows = view.block.valid_tokens;
+        if (view.compact_start != dst || !rows || rows > width || dst + rows > visible_tokens ||
+            (rows < width && i + 1 != blocks.size()) || (i && blocks[i-1].block.id >= id))
+            return std::nullopt;
+        while (src < resident.size() && resident[src] < id) ++src;
+        if (rows < width || src == resident.size() || resident[src] != id)
+            plan.reads.push_back({id, uint32_t(dst), rows});
+        else if (src != i)
+            (src > i ? plan.moves : right).push_back({uint32_t(src * width), uint32_t(dst), width});
+        dst += rows;
+    }
+    if (dst != visible_tokens) return std::nullopt;
+    // Sorted IDs preserve relative order. Moving left in ascending order and
+    // right in descending order consumes each source before it is overwritten.
+    plan.moves.insert(plan.moves.end(), right.rbegin(), right.rend());
+    return plan;
 }
 
 ResidencyDelta plan_residency(const std::vector<uint64_t> & resident,
@@ -368,5 +404,157 @@ void MemorySession::disconnect() noexcept {
     abort();
     backend_.reset();
     phase_ = MemoryPhase::Detached;
+}
+
+struct MemorySession::Capture::QueueState {
+    struct Packet {
+        Capture * owner;
+        KvMemRepository::Reservation reservation;
+        Work work;
+        bool staged = false;
+    };
+    KvMemRepository slots;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::list<Packet> packets;
+    bool stop = false;
+    std::thread worker;
+
+    explicit QueueState(uint32_t capacity) : slots({capacity, UINT32_MAX}), worker([this] { run(); }) {}
+    ~QueueState() {
+        {
+            std::lock_guard lock(mutex);
+            stop = true; // all requests hold the queue through drain()
+        }
+        changed.notify_all();
+        worker.join();
+    }
+
+    // Only the first packet of each owner may pass. Never block the engine on
+    // an event or another owner's CPU scatter while holding the queue lock.
+    auto claim(std::unique_lock<std::mutex> & lock) {
+        for (auto it = packets.begin(); it != packets.end(); ++it) {
+            auto * owner = it->owner;
+            if (!it->staged || std::any_of(packets.begin(), it, [owner](const Packet & p) {
+                    return p.owner == owner;
+                })) continue;
+            // The producer only appends and cannot invalidate this node.
+            if (it->work.ready) {
+                auto & ready = it->work.ready;
+                std::exception_ptr failure;
+                bool complete = false;
+                lock.unlock();
+                try { complete = ready(); }
+                catch (...) { failure = std::current_exception(); }
+                lock.lock();
+                if (!complete && !failure) continue;
+                if (failure && !owner->error_) owner->error_ = failure;
+            }
+            return it;
+        }
+        return packets.end();
+    }
+    void run() {
+        std::unique_lock lock(mutex);
+        while (!stop) {
+            auto it = claim(lock);
+            if (it == packets.end()) {
+                if (packets.empty()) changed.wait(lock);
+                else changed.wait_for(lock, std::chrono::microseconds(50));
+                continue;
+            }
+            auto & owner = *it->owner;
+            const bool publish = !owner.cancelled_ && !owner.error_;
+            auto handle = it->reservation.record().handle;
+            auto work = std::move(it->work);
+            auto reservation = std::move(it->reservation);
+            packets.erase(it);
+            lock.unlock();
+            std::exception_ptr failure;
+            if (publish) {
+                // Only expose a completed transfer. The sole consumer's lease
+                // protects the staging bundle through the entire scatter.
+                auto lease = reservation.commit();
+                try { work.publish(); }
+                catch (...) { failure = std::current_exception(); }
+                if (!slots.retire(handle)) std::terminate();
+            } else {
+                reservation.cancel();
+            }
+            work = {};
+            // No external pins on this private repository. Exactly one CPU
+            // reclaimer and a single scheduler producer, as in KvMemRepository.
+            if (slots.try_reclaim(handle, [](const auto &) { return true; }) !=
+                KvMemRepository::ReclaimResult::Reclaimed) std::terminate();
+            lock.lock();
+            if (failure && !owner.error_) owner.error_ = failure;
+            --owner.outstanding_;
+            changed.notify_all();
+        }
+    }
+};
+
+MemorySession::Capture::Queue MemorySession::Capture::make_queue(uint32_t slots) {
+    return std::make_shared<QueueState>(slots);
+}
+
+MemorySession::Capture::Capture(Queue queue) : queue_(std::move(queue)) {
+    if (!queue_) throw std::invalid_argument("missing capture queue");
+}
+MemorySession::Capture::~Capture() {
+    // Never let a DMA or a callback outlive the storage owned by the caller.
+    try { drain(); } catch (...) {}
+}
+void MemorySession::Capture::submit(uint64_t begin, uint32_t accepted, const Stage & stage) {
+    if (!accepted) return;
+    auto & q = *queue_;
+    std::unique_lock lock(q.mutex);
+    q.changed.wait(lock, [&] { return error_ || q.slots.ready_slots(); });
+    if (error_) std::rethrow_exception(error_);
+    // Allocate the node before reserving so a failed allocation consumes no slot.
+    if (begin > UINT64_MAX - accepted) throw std::overflow_error("invalid capture range");
+    auto & p = q.packets.emplace_back();
+    p.owner = this;
+    try {
+        p.reservation = q.slots.try_reserve(begin, accepted);
+        if (!p.reservation) throw std::logic_error("capture reservation lost");
+    } catch (...) {
+        q.packets.pop_back();
+        throw;
+    }
+    ++outstanding_;
+    lock.unlock();
+    try {
+        p.work = stage(p.reservation.record().handle.slot);
+        if (!p.work.publish) throw std::invalid_argument("missing capture publisher");
+    } catch (...) {
+        lock.lock();
+        if (!error_) error_ = std::current_exception();
+        p.staged = true;
+        q.changed.notify_all();
+        throw;
+    }
+    lock.lock();
+    p.staged = true;
+    q.changed.notify_all();
+}
+bool MemorySession::Capture::pending() const {
+    std::lock_guard lock(queue_->mutex);
+    if (error_) std::rethrow_exception(error_);
+    return outstanding_ != 0;
+}
+void MemorySession::Capture::drain() const {
+    auto & q = *queue_;
+    std::unique_lock lock(q.mutex);
+    q.changed.wait(lock, [&] { return !outstanding_; });
+    if (error_) std::rethrow_exception(error_);
+}
+void MemorySession::Capture::reset() {
+    auto & q = *queue_;
+    std::unique_lock lock(q.mutex);
+    cancelled_ = true;
+    q.changed.wait(lock, [&] { return !outstanding_; });
+    error_ = nullptr;
+    cancelled_ = false;
 }
 } // namespace kvmem
