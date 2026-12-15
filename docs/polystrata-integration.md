@@ -29,6 +29,16 @@ launching, ADLX telemetry and ROCm packaging are available for compatible
 RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
 targets and local validation.
 
+Qwen4 segmented batch attention sizes each row from its sequence's compact KV
+position. The RoPE turn still uses the logical position. A managed slot transfer
+moves both target and draft cursors with the accepted state. With
+`--kvmem-verify-transfers`, `KVMEM_POLY batch_capture` reports the sequence,
+logical and compact positions, nonzero target key layers, key L1 norm and
+sampled attention mass for each ordinary decode step. Unsampled rows have
+zero mass. Run `python tools/polystrata/test_attention_rows.py --qwen4` in a
+C++ developer shell for CPU coverage of the segmented launch, its internal
+fallback, the prefix guard and compressed slot transfers.
+
 Windows CUDA qualification on `v0.2.20-poly.10` (`v0.20.poly1`) verified
 Qwen4-35B-A3B (`qwen4exp`) 256K multi-turn ladders and 3-needle recall across
 6 GB (simulated on RTX 5050), 8 GB (RTX 5050 Laptop), and 16 GB (RTX 3080 Ti
