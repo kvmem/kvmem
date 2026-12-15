@@ -100,6 +100,31 @@ zero mass. Run `python tools/polystrata/test_attention_rows.py --qwen4` in a
 C++ developer shell for CPU coverage of the segmented launch, its internal
 fallback, the prefix guard and compressed slot transfers.
 
+On Windows CUDA workers with Qwen4 and Q8_0 KVMem, set
+`KVMEM_POLY_QWEN4_FAST_BATCH=1` in the worker environment to opt in to faster
+batched decode. Unset the variable or set it to `0` for the standard path.
+The quality preset, expert selection, KV policy and draft settings stay
+unchanged. Single-request DMTP, speculative batches, split execution and
+looped models keep their existing paths.
+
+For eligible steps the worker reads the same PLE rows through the Windows
+file cache and packs only rows with CPU expert work. Whole-step CUDA graph
+replay supports ordinary batches even when single-writer MTP is configured.
+It keeps the `KVMEM_POLY_COMPACT_STEP` guard after compaction. Graph keys
+distinguish the ordered sequence IDs, compact attention buckets, capture
+modes and output mode. A failed PLE read uses the normal reader. A failed
+step recording runs the step directly.
+
+For positive-temperature sampling with top-k from 1 through 20, no penalties
+and no logit bias, the GPU copies the best 20 entries per vocabulary range.
+The CPU applies the original sampler to these candidates. Other sampling
+settings and non-finite rows retain the normal output path.
+
+With `--kvmem-verify-transfers` the worker checks PLE bytes against the mapped
+table and compares candidate IDs and scores with a full CPU top-20 sort.
+For device checks build the explicit `poly_qwen4_batch_test` target and run
+it with `CUDA_VISIBLE_DEVICES` set to one GPU UUID.
+
 Windows CUDA qualification on `v0.2.20-poly.10` (`v0.20.poly1`) verified
 Qwen4-35B-A3B (`qwen4exp`) 256K multi-turn ladders and 3-needle recall across
 6 GB (simulated on RTX 5050), 8 GB (RTX 5050 Laptop), and 16 GB (RTX 3080 Ti
