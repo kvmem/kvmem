@@ -23,10 +23,20 @@ def main():
     parser.add_argument('--mtp-drafts',type=int,choices=range(4),default=0)
     parser.add_argument('--long',action='store_true')
     parser.add_argument('--batch-only',action='store_true')
+    batch_case=parser.add_mutually_exclusive_group()
+    batch_case.add_argument('--pressure-host-mib',type=int,
+        help='With --batch-only, fit one Qwen4 state plus KV but not two (144 MiB for Qwen4-35B Q8_0 KV)')
+    batch_case.add_argument('--resident-overlap',action='store_true',
+        help='With --batch-only, edit two independently retained resident inputs after overlapping decode')
     parser.add_argument('--mtp-only',action='store_true',help='Require real MTP verification on longer outputs')
     args=parser.parse_args()
     if args.mtp_only and (not args.mtp_drafts or args.minimum!=4096 or args.batch_only):
         parser.error('--mtp-only requires --mtp-drafts > 0, --minimum 4096 and no --batch-only')
+    if args.pressure_host_mib is not None or args.resident_overlap:
+        if not args.batch_only or args.minimum!=4096 or args.mtp_drafts:
+            parser.error('resident batch cases require --batch-only, --minimum 4096 and --mtp-drafts 0')
+        if args.pressure_host_mib is not None and args.pressure_host_mib<=0:
+            parser.error('--pressure-host-mib must be positive')
     args.out.mkdir(parents=True,exist_ok=False)
     config=argparse.Namespace(worker=args.worker.resolve(),model=args.model.resolve(),gpu=args.gpu,
         scenario='admission',context=131072,threads=8,batch=512,stage=512,swaps=64,
@@ -35,7 +45,9 @@ def main():
         sessions=2,session_metrics=True,fault=None,profile=False,mtp_drafts=args.mtp_drafts,
         cache_min_tokens=args.minimum,vram_reserve_mib=512,kv_type='q8_0')
     config.batch_slots=2 if args.batch_only else 0
-    config.ignore_eos=args.mtp_only
+    config.ignore_eos=args.mtp_only or args.resident_overlap or args.pressure_host_mib is not None
+    if args.pressure_host_mib is not None:config.host_mib=args.pressure_host_mib
+    if args.resident_overlap:config.sessions=3
     log=args.out/'native.log';worker=None;checks=[]
     report=dict(status='running',minimum=args.minimum,checks=checks,
         worker_sha256=hashlib.sha256(args.worker.read_bytes()).hexdigest())
@@ -82,8 +94,6 @@ def main():
             return
         if args.batch_only:
             assert args.minimum==4096, 'batch regression requires --minimum 4096'
-            parent=tokens(6000,1);run('batch_parent',parent)
-            saved=run('park_batch_parent',tokens(64,2))
             def batch(requests):
                 pending=set();events=[]
                 for slot,ids,count in requests:
@@ -100,6 +110,34 @@ def main():
                     elif line.startswith('BDONE '):
                         fields=line.split();assert fields[3]!='error',line;pending.discard(int(fields[1]))
                 checks.append(dict(label='batch_protocol',events=events));save()
+                return events
+            if args.pressure_host_mib is not None:
+                # The last emitted token is pending. Include the actual output
+                # so the endpoint remains a valid choice for the next turn.
+                for size,expected in ((4097,4100),(4301,4285)):
+                    ids=tokens(size,size%17)
+                    events=batch([(0,ids,4)])
+                    output=[int(s.split()[-1]) for s in events if s.startswith(('T ','BT 0 '))]
+                    assert len(output)==4 and 'BADM 0 1' in events,events
+                    row=run(f'pressure_append_{size}',ids+output+[41]*32)
+                    assert row['response']['resume']==expected,row
+                assert 'KVMEM_CHECKPOINT optional capture skipped: Host state capacity' in log.read_text(
+                    encoding='utf-8',errors='replace'), 'host limit did not exercise checkpoint pressure'
+                report['status']='PASS'
+                return
+            if args.resident_overlap:
+                first,second=tokens(4301,55),tokens(4411,56)
+                events=batch([(0,first,256),(1,second,48)])
+                assert 'BADM 0 1' in events and 'BADM 1 1' in events,events
+                assert events.index('BADM 1 1') < next(i for i,s in enumerate(events)
+                    if s.startswith('BDONE 0 ')), 'slots did not overlap'
+                for slot,ids in enumerate((first,second)):
+                    row=run(f'batch_edit_{slot}',ids[:-16]+[45+slot]*16)
+                    assert row['response']['resume']==len(ids)-16,row
+                report['status']='PASS'
+                return
+            parent=tokens(6000,1);run('batch_parent',parent)
+            saved=run('park_batch_parent',tokens(64,2))
             batch([(0,tokens(64,3),32),(1,tokens(96,4),32)])
             restored=run('parent_after_two_short_slots',parent+[41]*32)
             assert restored['response']['resume']>=5999,restored

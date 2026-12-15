@@ -399,11 +399,19 @@ void HostKvReservation::release() noexcept {
     if (account_) account_->release(std::exchange(remaining_, 0));
 }
 HostKvRecord HostKvReservation::allocate(size_t bytes, const void * source) {
+    return allocate_impl(bytes, source, nullptr);
+}
+HostKvRecord HostKvStorage::allocate_filled(size_t bytes, const std::function<void(uint8_t *, size_t)> & writer) {
+    if (!writer) throw MemoryError(MemoryErrorCode::InvalidPlan, "missing native KV writer");
+    return reserve(bytes).allocate_impl(bytes, nullptr, &writer);
+}
+HostKvRecord HostKvReservation::allocate_impl(size_t bytes, const void * source, const Writer * writer) {
     if (!account_ || bytes > remaining_)
         throw MemoryError(MemoryErrorCode::BudgetExceeded, "native KV reservation is too small");
     if (!bytes) return {};
     auto allocation = std::make_shared<detail::HostKvAllocation>();
-    allocation->bytes.reset(source ? new uint8_t[bytes] : new uint8_t[bytes]());
+    allocation->bytes.reset((source || writer) ? new uint8_t[bytes] : new uint8_t[bytes]());
+    if (writer) (*writer)(allocation->bytes.get(), bytes);
     if (source) std::memcpy(allocation->bytes.get(), source, bytes);
     if (account_->spill) {
         std::lock_guard<std::mutex> policy(account_->policy);

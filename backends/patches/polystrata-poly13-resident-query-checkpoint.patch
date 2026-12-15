@@ -1,19 +1,33 @@
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index dc951e186da8b9f325fa2af3818cacf577b04937..a462c0e0b58acee7c3892b1a7a819b41f533bdaf 100644
+index cf6a507bc805de41c79a7ba59b1dc4ba3e8c02ce..03c109ca3e19dc3ac7832f02fbecc8107d91a88f 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -1062,6 +1062,10 @@ struct Session {
+@@ -1063,6 +1063,24 @@ struct Session {
          std::vector<std::pair<int64_t, uint8_t*>> due;
          std::vector<Engine::Mark> marks;
  #ifdef STRATA_KVMEM
 +        // Resident prompts skip replay. Keep a rewind point for edits and retries
 +        // when rebuilding the prefix would cost at least one prefill batch.
-+        const bool resident_input = history_reuse && full_prefix && has_query &&
-+                                    query_begin - r.resume >= engine.max_rows();
++        const auto want_resident_input = [&] {
++            if (!history_reuse || !full_prefix || !has_query ||
++                query_begin - r.resume < engine.max_rows()) return false;
++            if (kvmem::admit_content_history(uint64_t(query_begin), engine.memory_options().cache_min_tokens))
++                return true;
++            // A shorter fallback can help a live edit, but cannot be parked on its
++            // own. Leave room for an eligible endpoint if the turn crosses the gate.
++            const auto& memory = engine.memory();
++            const auto required = memory.request_payload(uint64_t(n) + uint64_t(max_new));
++            const auto used = memory.payload_bytes();
++            const auto other = used - std::min(used, memory.active_host_bytes());
++            const auto limit = memory.payload_limit();
++            return required <= limit && other <= limit - required &&
++                   memory.checkpoint_charge() <= limit - required - other;
++        };
++        const bool resident_input = want_resident_input();
          const int64_t periodic_interval = history_reuse ? prefill_checkpoint_interval() : 0;
          const auto latest_cp_frontier = [&]() -> int64_t {
              const auto cp = managed_history.latest();
-@@ -1125,6 +1129,16 @@ struct Session {
+@@ -1126,6 +1144,16 @@ struct Session {
                  }
                  continue;
              }
@@ -30,7 +44,7 @@ index dc951e186da8b9f325fa2af3818cacf577b04937..a462c0e0b58acee7c3892b1a7a819b41
              if (managed && (!full_prefix || history_reuse) && !query_replayed && i == query_begin && !query_checkpoint) {
                  if (!full_prefix) engine.memory().begin_query(query_begin, query_end);
                  const auto memory_timing = Clock::now();
-@@ -1215,6 +1229,7 @@ struct Session {
+@@ -1216,6 +1244,7 @@ struct Session {
  #endif
              int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
  #ifdef STRATA_KVMEM
@@ -38,3 +52,38 @@ index dc951e186da8b9f325fa2af3818cacf577b04937..a462c0e0b58acee7c3892b1a7a819b41
              if (history_reuse && generation_anchor_valid && turn_at>i)
                  m=std::min(m,turn_at-i);
              if (managed && (!full_prefix || history_reuse) && !query_replayed) {
+@@ -2506,14 +2535,29 @@ int serve(Session& ss) {
+             engine.bind(int(b) + 1);
+             try {
+                 const auto stamp = engine.memory().stamp();
+-                auto checkpoint = ss.managed_sessions.admit_history(stamp.valid ?
+-                    std::min<uint64_t>(stamp.frontier, sl.managed_history.size()) : 0) ?
+-                    ss.managed_sessions.checkpoint(engine.memory(), sl.managed_history, sl.held.size(), false) : nullptr;
++                const bool admitted = stamp.valid && ss.managed_sessions.admit_history(
++                    std::min<uint64_t>(stamp.frontier, sl.managed_history.size()));
++                std::shared_ptr<const strata::poly::KvmemCheckpoint> checkpoint;
++                if (admitted) {
++                    checkpoint = ss.managed_sessions.checkpoint(engine.memory(), sl.managed_history, sl.held.size(), false);
++                    if (checkpoint) {
++                        sl.managed_history.remember(checkpoint);
++                    } else {
++                        // Under pressure an input fallback can outrank the new endpoint.
++                        // Park only the exact accepted prefix proved by the retained state.
++                        auto prior = sl.managed_history.latest();
++                        if (prior && prior->identity.stamp.valid && prior->identity.stamp.session == stamp.session &&
++                            prior->identity.stamp.frontier <= stamp.frontier &&
++                            ss.managed_sessions.admit_history(prior->identity.stamp.frontier) &&
++                            ss.managed_sessions.make_archive_room(engine.memory()))
++                            checkpoint = std::move(prior);
++                    }
++                }
+                 if (checkpoint) {
+-                    sl.managed_history.remember(checkpoint);
+                     auto entry = std::make_unique<strata::poly::KvmemSessions::Entry>();
+-                    entry->history = std::move(sl.managed_history);
+                     entry->memory = engine.memory().park(*checkpoint);
++                    sl.managed_history.truncate(int64_t(checkpoint->identity.stamp.frontier));
++                    entry->history = std::move(sl.managed_history);
+                     ss.managed_sessions.save(std::move(entry));
+                 } else sl.managed_history.clear();
+             } catch (const std::exception& e) {

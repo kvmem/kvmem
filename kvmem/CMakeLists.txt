@@ -116,6 +116,20 @@ find_package(Threads REQUIRED)
 target_link_libraries(generated_history_test PRIVATE Threads::Threads)
 target_link_libraries(content_cache_test PRIVATE Threads::Threads)
 target_link_libraries(kv_snapshot_test PRIVATE Threads::Threads)
+
+# Portable bounded slot repository and CPU reclamation shared by all backends.
+target_sources(kvmem PRIVATE
+    third_party/kvmem-vllm/src/kvmem_repository.cpp
+    third_party/kvmem-vllm/src/kvmem_repository_gc.cpp
+    third_party/kvmem-vllm/src/kvmem_gc.cpp)
+target_link_libraries(kvmem PUBLIC Threads::Threads)
+foreach(name kvmem_repository kvmem_repository_gc kvmem_gc)
+    add_executable(${name}_test third_party/kvmem-vllm/tests/${name}_test.cpp)
+    target_link_libraries(${name}_test PRIVATE kvmem)
+    add_test(NAME ${name}_test COMMAND ${name}_test)
+    set_tests_properties(${name}_test PROPERTIES TIMEOUT 120)
+endforeach()
+
 kvmem_add_test(mean_key_retrieval_test)
 kvmem_add_test(graph_recall_test)
 kvmem_add_test(layerwise_scoring_test)
@@ -145,3 +159,6 @@ kvmem_add_test(kvmem_runtime_test)
 kvmem_add_test(raw_kv_store_test)
 kvmem_add_test(packed_kv_snapshot_test)
 kvmem_add_test(token_options_test)
+
+kvmem_add_test(async_capture_test)
+set_tests_properties(async_capture_test PROPERTIES TIMEOUT 30)
