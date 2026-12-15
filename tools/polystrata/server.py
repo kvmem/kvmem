@@ -19,6 +19,33 @@ from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_fea
 from launcher.worker import probe_worker
 
 
+def batch_optimization_env(args, model_arch, *, windows):
+    """Resolve worker-only defaults once per launch, after GGUF and draft selection."""
+    overrides = {key: os.environ[key] for key in (
+        "KVMEM_ASYNC_CAPTURE", "KVMEM_POLY_DIRECT_SLOTS", "KVMEM_POLY_COMPACT_STEP",
+        "KVMEM_POLY_RETAIN_VIEW", "KVMEM_POLY_QWEN4_FAST_BATCH",
+    ) if key in os.environ}
+    if (args.concurrency < 2 or model_arch != "qwen4exp" or args.backend != "cuda"
+            or args.kv_type != "q8_0" or args.disk_mib or args.recall_strategy != "legacy"
+            or args.draft_model or overrides.get("KVMEM_ASYNC_CAPTURE", "1") != "1"):
+        return overrides
+
+    defaults = {"KVMEM_ASYNC_CAPTURE": "1"}
+    if windows:
+        defaults["KVMEM_POLY_QWEN4_FAST_BATCH"] = "1"
+    # With single-writer MTP configured, only the Windows fast batch path can
+    # replay ordinary multi-slot steps after compaction.
+    if not args.mtp_drafts or (windows and overrides.get("KVMEM_POLY_QWEN4_FAST_BATCH", "1") == "1"):
+        defaults["KVMEM_POLY_COMPACT_STEP"] = "1"
+    if args.history_reuse and args.retained_sessions > 1:
+        # Retained checkpoints can use direct state staging even with MTP.
+        # Native code checks exact KV identity before reusing a resident view.
+        defaults["KVMEM_POLY_RETAIN_VIEW"] = "1"
+        if not args.mtp_drafts:
+            defaults["KVMEM_POLY_DIRECT_SLOTS"] = "1"
+    return {**defaults, **overrides}
+
+
 def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
     """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
 
@@ -560,6 +587,7 @@ def main():
                 "STRATA_POLY_MIRROR": os.environ.get("STRATA_POLY_MIRROR", "0")},
         "warm_start": False, "kvmem_default_max_tokens": args.max_tokens or None,
     }
+    config["env"].update(batch_optimization_env(args, model_arch, windows=os.name == "nt"))
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
