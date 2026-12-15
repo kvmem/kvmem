@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.13",
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 17-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "7813d9fab7b67c69bcd1d0a77a7d54005a1de19c",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with an 18-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "105163f2f39ba1ae47684b94f8108b4791856408",
     "patches": [
       {
         "id": "kvmem-core",
@@ -433,6 +433,16 @@
         ],
         "after_tree": "7813d9fab7b67c69bcd1d0a77a7d54005a1de19c",
         "source": "Fill private state records through KVMem storage and reuse available pinned staging on restore."
+      },
+      {
+        "id": "qwen4-fast-batch",
+        "path": "backends/patches/polystrata-poly15-qwen4-fast-batch.patch",
+        "sha256": "515eac29300d0c40bf8aecb0a40e309a1b1d8a487ed99aec3e5f50710dfce2ed",
+        "requires": [
+          "state-staging"
+        ],
+        "after_tree": "105163f2f39ba1ae47684b94f8108b4791856408",
+        "source": "Opt-in Windows CUDA Qwen4 Q8_0 managed batched decode with sequence-aware whole-step graphs, buffered PLE reads, compact CPU expert transfers and exact top-k sampling candidates."
       }
     ]
   }
