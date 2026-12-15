@@ -1,0 +1,242 @@
+// Production segmented dispatch with CPU spies for the GPU operations.
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::logic_error(message);
+}
+enum class KvFmt { kFp16, kQ8_0, kQ4_0 };
+enum { kQsaSegFp16, kQsaSegQ8_0, kQsaSegNvfp4, kQsaSegQ4_0, kQsaSegMaxRows = 8 };
+struct QsaSegSlot {};
+struct QsaSegRowMap { uint8_t slot[kQsaSegMaxRows]{}; };
+struct Kvq8 { int8_t* codes; uint16_t* scales; size_t stride; };
+struct Row { int seq; int64_t pos; };
+struct Memory {
+    int64_t frontier, visible;
+    int64_t compact_position(int64_t p) const {
+        check(p >= frontier, "outside committed prefix");
+        return visible + p - frontier;
+    }
+};
+struct Feedback { int last[7]{}, config = 0, rows = 0; float* mass = nullptr; };
+struct Block {
+    int memory_layer = 1, idx_block = 0, idx_k_proj = 0, idx_q_proj = 0, idx_k_norm = 0, idx_q_norm = 0;
+    int wq = 0, wk = 0, wv = 0, wo = 0, q_norm = 0, k_norm = 0;
+};
+struct CacheSlot {
+    int il = 0, seg_idx = 0;
+    void* idx_pool = nullptr;
+    int keys = 0, vals = 1, k_codes = 2, k_scales = 3, v_codes = 4, v_scales = 5, k_nvfp4 = 6, v_nvfp4 = 7;
+};
+template<class... A> void lin(A...) {}
+template<class... A> void lin_pair(A...) {}
+template<class... A> void head_norm_rope_rows(A...) {}
+template<class... A> void head_norm_rope(A...) {}
+template<class... A> void q4_idx_store_pool_seg(A...) {}
+template<class... A> void q4_qsa_score_seg(A...) {}
+template<class... A> void q4_qsa_topk_seg(A...) {}
+template<class... A> void q4_qsa_attend_nvfp4(A...) {}
+template<class... A> void q4_qsa_attend(A...) {}
+template<class... A> void q4_attend_nvfp4(A...) {}
+template<class... A> void q4_mul_sigmoid_q8_1(A...) {}
+template<class... A> void mul_sigmoid(A...) {}
+
+struct Qwen4 {
+    struct Options { KvFmt kv_format{}; struct { int block_tokens = 32; } memory; } opt_;
+    std::array<CacheSlot, 1> slots_{};
+    std::array<Feedback, 3> memory_feedback_{};
+    float masses[3]{};
+    Memory mem[3]{{0, 0}, {5016, 1016}, {6320, 1200}};
+    Row rows_of_[2]{};
+    int64_t pos_ = 0;
+    long long at_[4]{};
+    QsaSegSlot d_seg_slots_[3]{};
+    int seg_slot_stride_ = 3, head_dim_ = 1, n_head_ = 1, n_kv_ = 1, n_attn_ = 2;
+    int idx_heads_ = 1, idx_dim_ = 1, idx_top_k_ = 8192, qsa_sel_cap_ = 1;
+    int draft_ = 0, n_rot_ = 0, theta_scale_ = 1, sections_ = 1, rms_eps_ = 0, attn_scale_ = 1;
+    size_t kv_rs_ = 32, memory_groups_ = 2, memory_stats_stride_ = 4, memory_page_stride_ = 1, score_floats_ = 2;
+    float memory_stats_all_[12]{}, kraw_[2]{11, 22}, k_[2]{}, q_[2]{}, qg_[4]{}, v_[2]{}, att_[2]{};
+    int st_ = 0, chunk_ = 0, xn_ = 0, xq_ = 0, ao_ = 0, score_[2]{};
+    void* q8_ = nullptr;
+    int idx_kraw_[2]{}, idx_qraw_[2]{}, idx_q_[2]{}, qsa_sel_ids_[2]{}, qsa_sel_count_[2]{};
+    void* basin_qsa_buf_ = nullptr;
+    uint16_t planes[3][8]{};
+    bool accept = true, stored = false;
+    int combined = 0, fallback = 0;
+    bool basinkv_on() const { return false; }
+    bool layer_uses_basinkv_qsa(int) const { return false; }
+    bool nvfp4_kv() const { return false; }
+    int kv_ring() const { return 0; }
+    bool q4_multi_seg_attn_enabled() const { return true; }
+    bool mat_uses_q8_1(int, int) const { return false; }
+    int qsa_top_blocks(int) const { return 1; }
+    int fp(int v) const { return v; }
+    int cache_capacity() const { return 8192; }
+    Memory* sequence_memory(int seq) { return &mem[seq]; }
+    void* seq_buf(int seq, int plane) { return &planes[seq][plane]; }
+    template<class... A> void q4_kv_store_seg(float*, float*, const QsaSegSlot*, QsaSegRowMap map,
+                                              const long long* at, A...) {
+        check(map.slot[0] == rows_of_[0].seq && map.slot[1] == rows_of_[1].seq && at == at_, "wrong KV slot");
+        stored = true;
+    }
+    void head_norm_rope_capture(float* raw, int, int, float*, float* sum, int, int, int, int, int, int count,
+                                int, int, void*, void*, int, const long long* turn) {
+        const auto i = raw - kraw_;
+        check(count == 1 && turn == at_ + 2*i + 1 && *turn == rows_of_[i].pos, "wrong RoPE turn");
+        *sum = *raw;
+    }
+    template<class... A> void kvmem_page_mass(float* q, const uint16_t* keys, Kvq8 codes, int, int, int, int,
+                                              int config, int, float* mass, A...) {
+        const int seq = rows_of_[q - q_].seq;
+        check(stored && config == seq && mass == &masses[seq], "wrong feedback owner or order");
+        if (opt_.kv_format == KvFmt::kQ8_0)
+            check(codes.codes == seq_buf(seq, 2) && codes.scales == seq_buf(seq, 3) && codes.stride == kv_rs_, "Q8 KV");
+        else check(keys == seq_buf(seq, 0), "F16 KV");
+        ++*mass;
+    }
+    template<class... A> bool q4_seg_attend(float*, const QsaSegSlot*, QsaSegRowMap, const long long*, int*,
+                                             int, int*, float*, int*, size_t, int, bool, int room, A...) {
+        combined = room;
+        return accept;
+    }
+    void attend(float* q, uint16_t*, uint16_t*, int64_t pos, int count, int*, int, float*, int, int, int, int,
+                int, int, int, bool, const long long* at, int sized, int, Kvq8, Kvq8) {
+        check(count == 1 && at == at_ + 2*(q - q_) && pos == *at, "wrong fallback position");
+        check(sized == (pos < 1024 ? 1024 : pos < 2048 ? 2048 : 8192), "wrong fallback bucket");
+        ++fallback;
+    }
+    void attn_rows(Block&, CacheSlot&, int, int, bool);
+};
+
+@SEGMENTED@
+    (void) slot_idx;
+    (void) use_qsa_sel;
+    (void) any_kvmem_rows;
+    (void) kv;
+    throw std::logic_error("segmented dispatch was bypassed");
+}
+
+#ifdef STRATA_KVMEM
+// A compressed prompt leaves slot 0 for a decode slot, then comes back for
+// a continuation. A stale cursor in either destination must be discarded.
+struct Owner : Memory {
+    void reset() { frontier = visible = 0; }
+    int64_t visible_tokens() const { return visible; }
+    const Memory& stamp() const { return *this; }
+};
+struct Buf { void* p; size_t bytes; int per; bool draft; };
+enum { cudaMemcpyDeviceToDevice };
+template<class... A> int cudaMemcpyAsync(A...) { return 0; }
+int cudaStreamSynchronize(int) { return 0; }
+int cs(int s) { return s; }
+void ck(int, const char*) {}
+struct Engine {
+    struct Slot {
+        std::shared_ptr<Owner> memory = std::make_shared<Owner>();
+        int64_t pos = 0, draft_pos = 0, ahead_pos = -1;
+    };
+    Slot seqs_[2];
+    bool memory_ready_ = true, draft_ = true, memory_window_ = false, memory_drafting_ = false;
+    int win_ = 0, bound_ = 0, st_ = 0, state_n_ = 1, images_ = 0, images_set_ = 0;
+    int64_t pos_ = 1740, draft_pos_ = 1740, ahead_pos_ = -1;
+    std::shared_ptr<Owner> memory_ = std::make_shared<Owner>();
+    struct { int max_context = 8192; } opt_;
+    float state_[1]{};
+    uint8_t kv[1280]{};
+    std::array<Buf, 1> bufs_{{{kv, 1, 1, true}}};
+    int sequences() const { return 2; }
+    int cache_capacity() const { return int(sizeof kv); }
+    void copy_seq(int, int) { throw std::logic_error("unmanaged transfer"); }
+    void hold(int s) {
+        if (bound_ == s) return;
+        seqs_[bound_] = {std::move(memory_), pos_, draft_pos_, ahead_pos_};
+        auto& next = seqs_[s];
+        memory_ = std::move(next.memory);
+        pos_ = next.pos;
+        draft_pos_ = next.draft_pos;
+        ahead_pos_ = next.ahead_pos;
+        bound_ = s;
+    }
+    void init_memory() {}
+    void on_copy_seq(int, int) {}
+    void cover(int64_t end) { check(end <= cache_capacity(), "draft exceeded capacity"); }
+    int clears = 0;
+    void zero_vram(void* dst, size_t n) {
+        check(dst == kv + 1132 && n == 1, "wrong draft gap address");
+        ++clears;
+    }
+    void on_zero_draft_gap(int64_t from, int64_t to) { check(from == 1132 && to == 1133, "draft hook"); }
+    void move_memory_seq(int from, int to);
+    void zero_draft_gap(int64_t from, int64_t to);
+};
+@TRANSFER@
+@GAP@
+void check_transfer() {
+    Engine e;
+    e.memory_->frontier = e.pos_;
+    e.memory_->visible = 1132;
+    e.seqs_[1].draft_pos = 83;
+    e.move_memory_seq(0, 1);
+    check(e.bound_ == 0 && !e.pos_ && !e.draft_pos_, "source cursor not reset");
+    check(e.seqs_[1].pos == 1740 && e.seqs_[1].draft_pos == 1740, "draft cursor not transferred");
+    e.move_memory_seq(1, 0);
+    check(e.pos_ == 1740 && e.draft_pos_ == 1740 && !e.seqs_[1].draft_pos, "return transfer");
+    e.zero_draft_gap(1740, 1741);
+    bool rejected = false;
+    try { e.zero_draft_gap(0, 1741); }
+    catch (const std::logic_error&) { rejected = true; }
+    check(rejected && e.clears == 1, "unmapped gap was cleared");
+}
+#endif
+
+int main() try {
+#ifdef STRATA_KVMEM
+    check_transfer();
+#endif
+    int tests = 0;
+    for (auto format : {KvFmt::kFp16, KvFmt::kQ8_0})
+    for (bool reverse : {false, true})
+    for (bool accept : {false, true})
+    for (bool store_only : {false, true}) {
+        Qwen4 q;
+        Block block;
+        q.opt_.kv_format = format;
+        q.accept = accept;
+        for (int i = 0; i < 2; ++i) {
+            const int seq = reverse ? 2-i : 1+i;
+            q.rows_of_[i] = {seq, q.mem[seq].frontier};
+            q.at_[2*i+1] = q.mem[seq].frontier;
+#ifdef STRATA_KVMEM
+            q.at_[2*i] = q.mem[seq].visible;
+#else
+            q.at_[2*i] = q.mem[seq].frontier;
+#endif
+            q.memory_feedback_[seq].config = seq;
+            q.memory_feedback_[seq].mass = &q.masses[seq];
+            q.memory_feedback_[seq].last[6] = seq == 1;
+        }
+        const int64_t saved = q.pos_ = q.rows_of_[1].pos;
+        q.attn_rows(block, q.slots_[0], 0, 2, store_only);
+        check(q.pos_ == saved && q.stored && q.fallback == (!accept && !store_only ? 2 : 0), "dispatch");
+#ifdef STRATA_KVMEM
+        check(q.combined == (store_only ? 0 : 2048), "logical size used for compact KV");
+        for (int i = 0; i < 2; ++i)
+            check(q.memory_stats_all_[q.rows_of_[i].seq * 4 + 2] == q.kraw_[i], "missing or crossed K");
+        check(q.masses[1] == (store_only ? 0 : 1) && q.masses[2] == 0, "sampling");
+        --q.rows_of_[0].pos;
+        bool rejected = false;
+        try { q.attn_rows(block, q.slots_[0], 0, 2, store_only); }
+        catch (const std::logic_error&) { rejected = true; }
+        check(rejected, "invalid own prefix accepted");
+#else
+        check(q.combined == (store_only ? 0 : 8192), "unmanaged bucket");
+#endif
+        ++tests;
+    }
+    std::printf("QWEN4_ROWS_PASS cases=%d\n", tests);
+    return 0;
+} catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

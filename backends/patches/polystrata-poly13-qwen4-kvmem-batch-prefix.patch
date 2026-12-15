@@ -1,0 +1,321 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index d90cd41c805afd0eedc8043216ce666e31810c6b..6ca8bce26f172d9e6ba22f95194581cd8061cdee 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2981,7 +2981,9 @@ void Engine::move_memory_seq(int from,int to) {
+     if(from==to)return;
+     const int home=bound_;
+     hold(from);
+-    const int64_t logical=pos_,rows=memory_->visible_tokens();
++    // Both cursors describe the source's logical prefix. The destination's
++    // old draft cursor has no relation to the KV planes being transferred.
++    const int64_t logical=pos_,draft_logical=draft_pos_,rows=memory_->visible_tokens();
+     const auto buffers=bufs_;
+     const float* state=state_;
+     const auto images=images_;
+@@ -2999,9 +3001,10 @@ void Engine::move_memory_seq(int from,int to) {
+     ck(cudaStreamSynchronize(cs(st_)),"managed sequence transfer");
+     seqs_[size_t(from)].memory=std::move(fresh);
+     seqs_[size_t(from)].pos=0;
++    seqs_[size_t(from)].draft_pos=0;
+     seqs_[size_t(from)].ahead_pos=-1;
+     memory_=std::move(owner);
+-    pos_=logical;images_=images;++images_set_;ahead_pos_=-1;
++    pos_=logical;draft_pos_=draft_logical;images_=images;++images_set_;ahead_pos_=-1;
+     init_memory();
+     on_copy_seq(from, to);
+     hold(home);
+@@ -17788,6 +17791,19 @@ void Engine::zero_draft_gap(int64_t from, int64_t to) {
+     from = std::max<int64_t>(0, from);
+     to = std::min<int64_t>(to, opt_.max_context);
+     if (!draft_ || to <= from) return;
++#ifdef STRATA_KVMEM
++    if (memory_) {
++        // Never apply logical offsets to a compacted KV allocation. A real
++        // gap in the pending suffix may only touch rows after the frontier.
++        const int64_t frontier = int64_t(memory_->stamp().frontier);
++        if (from >= frontier) {
++            from = memory_->compact_position(from);
++            to = memory_->compact_position(to);
++        } else if (memory_->visible_tokens() != frontier || to > cache_capacity()) {
++            throw std::logic_error("KVMem draft gap crosses an unmapped prefix");
++        }
++    }
++#endif
+     cover(to);
+     for (const Buf& b : bufs_) {
+         if (!b.draft || !b.p) continue;
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 7e9317375c1a98e5eab4183d7b4cf8561ea4993d..a5ead727eb309f8847bb416d3d60a04990a85121 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2241,6 +2241,23 @@ void Qwen4::commit_memory_capture(int n) {
+         memory_->record_output_q(n, h_memory_output_q_, std::max(1, opt_.window), n_attn_ - int(draft_));
+     }
+     memory_output_q_ready_ = false;
++    if (opt_.memory.verify && in_step_ && n == 1) {
++        const auto& feedback = memory_feedback_.at(size_t(bound_));
++        const size_t samples = memory_->capture_samples().size();
++        const int layers = n_attn_ - int(draft_);
++        double mass = 0, key_l1 = 0;
++        int captured = 0;
++        for (int il = 0; il < layers; ++il) {
++            double l1 = 0;
++            for (size_t j = 0; j < width; ++j) l1 += std::abs(h_memory_stats_[size_t(il) * width + j]);
++            key_l1 += l1;
++            if (l1 > 0) ++captured;
++        }
++        for (size_t j = 0; j < samples * memory_->capture_pages().size(); ++j) mass += feedback.host[j];
++        std::fprintf(stderr, "KVMEM_POLY batch_capture seq=%d logical=%lld compact=%lld keys=%d/%d l1=%.9g samples=%zu mass=%.9g\n",
++                     bound_, (long long) memory_batch_start_, (long long) memory_->compact_position(memory_batch_start_),
++                     captured, layers, key_l1, samples, mass);
++    }
+     memory_->accept_capture(n, memory_feedback_.at(size_t(bound_)).host, uint32_t(memory_->capture_pages().size()));
+     memory_->commit(n, h_memory_stats_, width, capture ? query : nullptr, capture ? h_memory_queries_ : nullptr,
+                     capture ? size_t(opt_.memory.query_max_tokens) * n_head_ * head_dim_ : 0);
+@@ -4701,7 +4718,62 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+     const size_t iq = (size_t) idx_heads_ * idx_dim_;
+     const bool use_qsa_sel = layer_uses_basinkv_qsa(S.il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
+ 
++    // Engine::step may leave another sequence bound. Match the per-row head_key
++    // and device at[] without changing pos_ or consulting that sequence's prefix.
++    auto row_position = [&](const Row& row) -> int64_t {
++#ifdef STRATA_KVMEM
++        if (auto* memory = sequence_memory(row.seq)) return memory->compact_position(row.pos);
++#endif
++        return row.pos;
++    };
++    auto row_room = [&](int64_t compact, int count) {
++        int64_t padded = 1024;
++        while (padded < compact + count) padded *= 2;
++        return int(std::min<int64_t>(padded, cache_capacity()));
++    };
++#ifdef STRATA_KVMEM
++    auto capture_mass = [&](int i, const uint16_t* keys, Kvq8 codes_k, const auto& capture) {
++        kvmem_page_mass(q_ + size_t(i) * hq, keys, codes_k, head_dim_, n_head_, n_kv_, 1, capture.config,
++                        capture.rows, capture.mass, int(memory_page_stride_), n_attn_ - int(draft_),
++                        int(opt_.memory.block_tokens), st_, score_, score_floats_, attn_scale_);
++    };
++#endif
++
+ #if !defined(STRATA_GPU_METAL)
++    const bool any_kvmem_rows = [&]() {
++#ifdef STRATA_KVMEM
++        for (int i = 0; i < n; ++i)
++            if (sequence_memory(rows_of_[i].seq) != nullptr) return true;
++#endif
++        return false;
++    }();
++    auto prepare_keys = [&]() {
++#ifdef STRATA_KVMEM
++        if (any_kvmem_rows) {
++            // Managed steps accept one row per sequence (no --batch-mtp).
++            // Its normalized K is the entire first group sum. Write it directly
++            // to the sequence's stable graph address, without shared scratch.
++            for (int i = 0; i < n; ++i) {
++                const int seq = rows_of_[i].seq;
++                const size_t offset = size_t(i) * kv;
++                if (sequence_memory(seq)) {
++                    float* sum = memory_stats_all_ + size_t(seq) * memory_stats_stride_ +
++                                 size_t(B.memory_layer) * memory_groups_ * kv;
++                    head_norm_rope_capture(kraw_ + offset, head_dim_, fp(B.k_norm), k_ + offset, sum,
++                                           head_dim_, n_kv_, n_rot_, theta_scale_, 0, 1, rms_eps_, st_,
++                                           nullptr, nullptr, sections_, at + 2 * i + 1);
++                } else {
++                    head_norm_rope(kraw_ + offset, head_dim_, fp(B.k_norm), k_ + offset, head_dim_, n_kv_,
++                                   n_rot_, theta_scale_, 0, 1, rms_eps_, st_, nullptr, nullptr, sections_, at + 2 * i + 1);
++                }
++            }
++            return;
++        }
++#endif
++        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_,
++                            n, rms_eps_, st_, sections_, at + 1);
++    };
++
+     // Multi-segment single-launch concurrent batch path (STRATA_POLY_MULTI_SEG_ATTN=1, Basalt 9dab096b/de2a5a0b):
+     // covers ALL 4 KV formats (nvfp4, q8_0, q4_0, fp16), single-token and multi-token --batch-mtp windows,
+     // and both dense causal and mixed/sparse QSA batches in ONE attention launch + fused gate/Q8_1 quant.
+@@ -4713,10 +4785,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         int max_sized = 0;
+         for (int r = 0; r < n; ++r) {
+             row_map.slot[r] = (uint8_t) rows_of_[r].seq;
+-            const int64_t keep = pos_;
+-            pos_ = rows_of_[r].pos;
+-            const int sized = room(1);
+-            pos_ = keep;
++            const int sized = row_room(row_position(rows_of_[r]), 1);
+             if (sized > max_sized) max_sized = sized;
+         }
+         const bool any_sparse = (B.idx_block > 0 && max_sized > idx_top_k_);
+@@ -4737,12 +4806,30 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+             head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,
+                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
+         }
+-        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_,
+-                            theta_scale_, n, rms_eps_, st_, sections_, at + 1);
++        prepare_keys();
+ 
+         const int kv_mode = nv4 ? kQsaSegNvfp4 : (q4 ? kQsaSegQ4_0 : (q8 ? kQsaSegQ8_0 : kQsaSegFp16));
+         q4_kv_store_seg(k_, v_, layer_slots, row_map, at, kv_mode, n_kv_, head_dim_, q8 ? kv_rs_ : 0, n, st_);
+         if (store_only) return;
++#ifdef STRATA_KVMEM
++        // Both segmented attention and its fallback consume the same stored KV.
++        // Sample it once, before QSA reuses score_ and either path can return.
++        if (any_kvmem_rows && B.memory_layer < n_attn_ - int(draft_)) {
++            for (int i = 0; i < n; ++i) {
++                const int seq = rows_of_[i].seq;
++                if (!sequence_memory(seq)) continue;
++                const auto& capture = memory_feedback_.at(size_t(seq));
++                if (capture.last[6] <= 0) continue;
++                Kvq8 quant{};
++                const uint16_t* keys = nullptr;
++                if (q8)
++                    quant = {(int8_t*) seq_buf(seq, S.k_codes), (uint16_t*) seq_buf(seq, S.k_scales), kv_rs_};
++                else
++                    keys = (const uint16_t*) seq_buf(seq, S.keys);
++                capture_mass(i, keys, quant, capture);
++            }
++        }
++#endif
+ 
+         if (any_sparse) {
+             head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
+@@ -4789,10 +4876,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                 kc = (uint16_t*) seq_buf(r.seq, S.keys);
+                 vc = (uint16_t*) seq_buf(r.seq, S.vals);
+             }
+-            const int64_t keep = pos_;
+-            pos_ = r.pos;
+-            const int sized = room(m);
+-            pos_ = keep;
++            const int64_t compact = row_position(r);
++            const int sized = row_room(compact, m);
+             if (any_sparse) {
+                 if (nv4)
+                     q4_qsa_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_ + (size_t) i * qsa_sel_cap_,
+@@ -4803,10 +4888,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                                   qsa_sel_cap_, qsa_sel_count_ + i, att_ + (size_t) i * hq, score_, score_floats_,
+                                   head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+             } else if (nv4) {
+-                q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, r.pos, m, att_ + (size_t) i * hq, score_,
++                q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, compact, m, att_ + (size_t) i * hq, score_,
+                                 score_floats_, head_dim_, n_head_, n_kv_, attn_scale_, st_, false, ai, sized, 0, nullptr);
+             } else {
+-                attend(q_ + (size_t) i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
++                attend(q_ + (size_t) i * hq, kc, vc, compact, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
+                        n_head_, n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
+             }
+         }
+@@ -4868,24 +4953,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         if (!lin_mixed(ws2, ys2, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+     }
+ 
+-    auto seq_sized = [&](int seq, int64_t logical_pos, int m) -> int {
+-#ifdef STRATA_KVMEM
+-        if (auto* memory = sequence_memory(seq)) {
+-            const int64_t compact = memory->compact_position(logical_pos);
+-            int64_t padded = 1024;
+-            while (padded < compact + m) padded *= 2;
+-            return int(std::min<int64_t>(padded, cache_capacity()));
+-        }
+-#else
+-        (void) seq;
+-#endif
+-        const int64_t keep = pos_;
+-        const_cast<Qwen4*>(this)->pos_ = logical_pos;
+-        const int sized = room(m);
+-        const_cast<Qwen4*>(this)->pos_ = keep;
+-        return sized;
+-    };
+-
+     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path) or BasinKV resident_tokens under --basinkv-qsa.
+     bool any_sparse = false;
+     if (!store_only && ((B.idx_block > 0 && !basinkv_on()) || use_qsa_sel)) {
+@@ -4899,7 +4966,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                     break;
+                 }
+             } else {
+-                const int sized = seq_sized(r.seq, r.pos, m);
++                const int sized = row_room(row_position(r), m);
+                 if (sized > idx_top_k_) {
+                     any_sparse = true;
+                     break;
+@@ -4922,19 +4989,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+     }
+ 
+ #if !defined(STRATA_GPU_METAL)
+-    const bool any_kvmem_rows = [&]() {
+-#ifdef STRATA_KVMEM
+-        for (int i = 0; i < n; ++i)
+-            if (sequence_memory(rows_of_[i].seq) != nullptr) return true;
+-#endif
+-        return false;
+-    }();
+     if (!store_only)
+         head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
+                             st_, sections_, at + 1);
+-    if (!any_kvmem_rows)
+-        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
+-                            st_, sections_, at + 1);
++    prepare_keys();
+     const bool batch_kv_f16 =
+         !any_kvmem_rows && !basinkv_on() && ring == 0 && !nv4 && !q4 && !q8 && n <= Q4KvF16Seqs::kMax &&
+         q4_batch_kv_f16_enabled();
+@@ -4953,7 +5011,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         q4_kv_append_f16_seqs(k_, v_, kv_seqs, at, (int) kv, n, st_);
+     }
+ #else
+-    const bool any_kvmem_rows = false;
+     const bool batch_kv_f16 = false;
+ #endif
+ 
+@@ -4967,22 +5024,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                            n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+         head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
+                        n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+-#else
+-        if (any_kvmem_rows) {
+-#ifdef STRATA_KVMEM
+-            if (auto* memory = sequence_memory(r.seq)) {
+-                head_norm_rope_capture(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv,
+-                                       memory_kpre_ + (size_t) i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
+-                                       rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+-                kvmem_key_sums(memory_kpre_ + (size_t) i * kv,
+-                               memory_stats_all_ + size_t(r.seq) * memory_stats_stride_ +
+-                                   size_t(B.memory_layer) * memory_groups_ * kv,
+-                               int(kv), m, r.pos, r.pos, int(memory_groups_), int(opt_.memory.block_tokens), st_);
+-            } else
+-#endif
+-                head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
+-                               n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+-        }
+ #endif
+         if (basinkv_on()) {
+             BasinKvPool* pool = basinkv_of(r.seq);
+@@ -5100,11 +5141,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+             }
+         }
+         if (store_only) continue;
+-        int64_t compact = r.pos;
+-#ifdef STRATA_KVMEM
+-        if (auto* memory = sequence_memory(r.seq)) compact = memory->compact_position(r.pos);
+-#endif
+-        const int sized = seq_sized(r.seq, r.pos, m);
++        const int64_t compact = row_position(r);
++        const int sized = row_room(compact, m);
+         if (B.idx_block > 0 && sized > idx_top_k_) {
+             const int max_blocks = sized / B.idx_block;
+             const float* pool = (const float*) seq_buf(r.seq, S.idx_pool);
+@@ -5139,10 +5177,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         if (B.memory_layer < n_attn_ - int(draft_)) {
+             if (auto* memory = sequence_memory(r.seq)) {
+                 auto& capture = memory_feedback_.at(size_t(r.seq));
+-                if (capture.last[6] > 0)
+-                    kvmem_page_mass(q_ + (size_t) i * hq, kc, kq, head_dim_, n_head_, n_kv_, 1, capture.config,
+-                                    capture.rows, capture.mass, int(memory_page_stride_), n_attn_ - int(draft_),
+-                                    int(opt_.memory.block_tokens), st_, score_, score_floats_, attn_scale_);
++                if (capture.last[6] > 0) capture_mass(i, kc, kq, capture);
+             }
+         }
+ #endif
