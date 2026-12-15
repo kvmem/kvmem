@@ -34,6 +34,33 @@ eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
 KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
 `KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
 
+## Automatic settings for concurrent Qwen4 requests
+
+The console and `tools/polystrata/server.py` choose worker settings at launch
+from the configured concurrency. They keep the existing single-request
+defaults, including DMTP selection. At concurrency 2–8, automatic settings
+apply to Qwen4 (`qwen4exp` in the GGUF metadata) with CUDA, Q8_0 KV, legacy
+recall, RAM-only storage and no external draft model. The number of active
+requests can change without reconfiguring the worker.
+
+| Worker environment variable | Enabled automatically for eligible launches |
+| --- | --- |
+| `KVMEM_ASYNC_CAPTURE` | All |
+| `KVMEM_POLY_QWEN4_FAST_BATCH` | Windows |
+| `KVMEM_POLY_COMPACT_STEP` | Drafting off, or Windows fast batch enabled |
+| `KVMEM_POLY_RETAIN_VIEW` | History reuse with at least one idle session |
+| `KVMEM_POLY_DIRECT_SLOTS` | Same history conditions, with drafting off |
+
+Each explicit environment value wins. Set `KVMEM_ASYNC_CAPTURE=0` before
+launch to suppress all automatic settings while keeping any individually
+specified flags. Set a single flag to `0` to disable just that optimization.
+Use `server.py --dry-run` with the same arguments to inspect `env`. Direct
+`strata-poly` invocations keep their existing opt-in behavior. The worker
+still checks each operation for eligibility. With MTP configured, retained
+checkpoints can use direct state staging even when the KV view needs a restore.
+
+## Capture and session reuse
+
 For Qwen4 batched decode on CUDA, a single accepted token per active
 sequence can use the existing logits synchronization point for K statistics.
 The backend keeps the query rows on the GPU until replay finishes and
@@ -100,9 +127,9 @@ zero mass. Run `python tools/polystrata/test_attention_rows.py --qwen4` in a
 C++ developer shell for CPU coverage of the segmented launch, its internal
 fallback, the prefix guard and compressed slot transfers.
 
-On Windows CUDA workers with Qwen4 and Q8_0 KVMem, set
-`KVMEM_POLY_QWEN4_FAST_BATCH=1` in the worker environment to opt in to faster
-batched decode. Unset the variable or set it to `0` for the standard path.
+On Windows CUDA workers with Qwen4 and Q8_0 KVMem,
+`KVMEM_POLY_QWEN4_FAST_BATCH=1` enables faster batched decode.
+Set it to `0` for the standard path.
 The quality preset, expert selection, KV policy and draft settings stay
 unchanged. Single-request DMTP, speculative batches, split execution and
 looped models keep their existing paths.
