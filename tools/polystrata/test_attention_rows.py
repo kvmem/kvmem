@@ -1,7 +1,7 @@
-"""Compile and execute actual Qwen35 row dispatch and graph-key code, without a GPU.
+"""Test Qwen35 row dispatch and graph keys and Qwen4 segmented attention on the CPU.
 
-Two small host test executables only; no engine or GPU kernel compilation.
---emit-dir writes the translation unit for an independently inspected Ninja build.
+Each suite builds two small host executables with and without KVMem.
+--emit-dir writes one translation unit for an independently inspected Ninja build.
 """
 import argparse
 import os
@@ -21,6 +21,23 @@ def function(text, signature):
         depth += (text[at] == "{") - (text[at] == "}")
         at += 1
     return text[start:at]
+
+
+def generate_qwen4(source, output):
+    qwen = (source / "engine/src/poly/qwen4.cpp").read_text(encoding="utf-8")
+    engine = (source / "engine/src/poly/engine.cpp").read_text(encoding="utf-8")
+    dispatch = function(qwen, "void Qwen4::attn_rows(")
+    # Keep both the successful segmented launch and its internal fallback.
+    # The independent non-segmented branch uses other GPU APIs.
+    prefix = dispatch[:dispatch.index("    const bool want_idx =")]
+    harness = Path(__file__).with_name("qwen4_rows_harness.cpp.in").read_text(encoding="utf-8")
+    output.mkdir(parents=True, exist_ok=True)
+    path = output / "qwen4_rows.cpp"
+    code = harness.replace("@SEGMENTED@", prefix)
+    code = code.replace("@TRANSFER@", function(engine, "void Engine::move_memory_seq("))
+    code = code.replace("@GAP@", function(engine, "void Engine::zero_draft_gap("))
+    path.write_text(code, encoding="utf-8", newline="\n")
+    return path
 
 
 def generate(source, output):
@@ -50,17 +67,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(os.environ.get("POLYSTRATA_SOURCE", ROOT / "backends/polystrata")))
     parser.add_argument("--emit-dir", type=Path)
+    parser.add_argument("--qwen4", action="store_true", help="run or emit only the Qwen4 suite")
     args = parser.parse_args()
     if args.emit_dir:
-        print(generate(args.source, args.emit_dir))
+        emit = generate_qwen4 if args.qwen4 else generate
+        print(emit(args.source, args.emit_dir))
         return
     compiler = shutil.which(os.environ.get("CXX", "cl" if os.name == "nt" else "c++"))
     if not compiler:
         parser.error("C++ compiler not found; run in a developer shell or set CXX")
+    if not args.qwen4:
+        run_suite(compiler, args.source, generate)
+    run_suite(compiler, args.source, generate_qwen4)
+
+
+def run_suite(compiler, backend, emit):
     msvc = Path(compiler).name.lower() in ("cl", "cl.exe", "clang-cl", "clang-cl.exe")
     with tempfile.TemporaryDirectory(prefix="poly-attention-rows-") as directory:
         output = Path(directory)
-        source = generate(args.source, output)
+        source = emit(backend, output)
         for memory in (False, True):
             binary = output / ("kvmem" if memory else "native")
             if os.name == "nt":

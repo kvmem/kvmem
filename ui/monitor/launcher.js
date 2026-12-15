@@ -2170,7 +2170,10 @@
     const sinkInput=field(panels[0],p,'SinkTokens','保留开头 · tokens','Keep prefix · tokens','number',null,keepNote);
     const recentInput=field(panels[0],p,'RecentTokens','保留最近 · tokens','Keep recent · tokens','number',null,keepNote);
     sinkInput.required=false;recentInput.required=false;
-    const retained=field(panels[0],{...p,RetainedSessions:poly?Math.max(0,p.RetainedSessions-1):p.RetainedSessions},'RetainedSessions','额外保留的空闲会话','Idle sessions to retain','number',null,['不含活动会话；PolyStrata 当前运行槽之外的历史保留目标，实际数量还受共享内存预算约束。','Excludes active sessions. Retention is also bounded by the shared memory budget.']);
+    const retentionHelp=poly?
+      ['不含活动会话。多路并发时，空闲会话数不足会自动提高到并发数。降低并发不会减少保留数，实际保留量受共享内存预算限制。','Excludes the active session. With concurrent requests, the launcher raises this limit to at least the concurrency setting. Lowering concurrency keeps the limit. Actual retention depends on shared memory.']:
+      ['不含活动会话，实际保留量受共享内存预算限制。','Excludes active sessions. Retention is also bounded by the shared memory budget.'];
+    const retained=field(panels[0],{...p,RetainedSessions:poly?Math.max(0,p.RetainedSessions-1):p.RetainedSessions},'RetainedSessions','额外保留的空闲会话','Idle sessions to retain','number',null,retentionHelp);
     if(poly){retained.dataset.idleSessions='true';retained.max='15';}
     const recallSection=(zh,en,noteZh,noteEn)=>{
       const box=make('section',{class:'l-recall-section l-wide'}),head=make('div',{class:'l-recall-heading'}),title=make('h3',{class:'s-title'},tr(zh,en));
@@ -2372,6 +2375,19 @@
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
     const concurrency=field(panels[5],p,'Concurrency','同时处理的请求数（可选）','Simultaneous requests (optional)','number',null,(n||rad)?['范围 1–8；留空为 1。并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. More concurrent requests require more KV and VRAM.']:['范围 1–8；留空为 1。当前控制台使用单卡；并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. This console uses one GPU; more concurrent requests require more KV and VRAM.']);concurrency.min='1';concurrency.max='8';
+    if(poly){
+      const raiseIdleRetention=()=>{
+        if(configurationLocked()||!concurrency.validity.valid||!retained.validity.valid)return;
+        const count=concurrency.valueAsNumber;
+        // The UI counts idle sessions. Draft and launch serialization add the active owner.
+        if(count>1&&retained.valueAsNumber<count)retained.valueAsNumber=count;
+      };
+      concurrency.addEventListener('input',raiseIdleRetention);
+      concurrency.addEventListener('change',raiseIdleRetention);
+      // Wait for a committed edit so users can type two-digit limits.
+      retained.addEventListener('change',raiseIdleRetention);
+      raiseIdleRetention();
+    }
     credentialField(panels[5],p);
     const serviceAdvanced=make('details',{class:'l-advanced l-wide'});serviceAdvanced.append(make('summary',{},tr('高级 · 服务标识与日志','Advanced · Service identity & logs')));const serviceFields=make('div',{class:'l-fields l-service-fields'});serviceAdvanced.append(serviceFields);panels[5].append(serviceAdvanced);
     const alias=field(serviceFields,p,'ModelAlias','API 模型别名（可选）','API model alias (optional)','text',null,['填写客户端要使用的固定名称。留空时，启动后在监控里查看服务名称。','Enter a stable name for API clients. When blank, see the served name in the monitor after startup.']);

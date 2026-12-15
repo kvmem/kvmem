@@ -1,15 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806fd411c658 100644
+index 2b5990e6b4bd26b3d928ec86070b7009db3b185b..a7c73e3ef8b66ee04bf5966b1f45eaac5b567379 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -2982,14 +2982,20 @@ void Engine::move_memory_seq(int from,int to) {
-     const int home=bound_;
-     hold(from);
-     const int64_t logical=pos_,rows=memory_->visible_tokens();
-+    const int64_t draft_pos=draft_pos_;
-     const auto buffers=bufs_;
-     const float* state=state_;
-     const auto images=images_;
+@@ -2990,8 +2990,13 @@ void Engine::move_memory_seq(int from,int to) {
      auto owner=memory_;
      hold(to);
      auto fresh=memory_;
@@ -24,19 +17,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      for(size_t i=0;i<buffers.size();++i) {
          const auto& b=buffers[i];
          const size_t bytes=b.per?size_t((rows+b.per-1)/b.per)*b.bytes:b.bytes;
-@@ -2999,9 +3005,10 @@ void Engine::move_memory_seq(int from,int to) {
-     ck(cudaStreamSynchronize(cs(st_)),"managed sequence transfer");
-     seqs_[size_t(from)].memory=std::move(fresh);
-     seqs_[size_t(from)].pos=0;
-+    seqs_[size_t(from)].draft_pos=0;
-     seqs_[size_t(from)].ahead_pos=-1;
-     memory_=std::move(owner);
--    pos_=logical;images_=images;++images_set_;ahead_pos_=-1;
-+    pos_=logical;draft_pos_=draft_pos;images_=images;++images_set_;ahead_pos_=-1;
-     init_memory();
-     on_copy_seq(from, to);
-     hold(home);
-@@ -3080,7 +3087,7 @@ void Engine::cover(int64_t end) {
+@@ -3083,7 +3088,7 @@ void Engine::cover(int64_t end) {
  }
  
  int64_t Engine::kv_rows_for(int64_t end) const {
@@ -45,7 +26,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      if (opt_.kv_resident > 0) cap = std::min<int64_t>(cap, opt_.kv_resident);
      return std::min<int64_t>(cap, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
  }
-@@ -3360,11 +3367,11 @@ size_t Engine::trim_card_kv(int64_t end) {
+@@ -3363,11 +3368,11 @@ size_t Engine::trim_card_kv(int64_t end) {
      if (kv_.empty() || !exp_ || all_cached()) return 0;
      int64_t needed = std::max(end, before);
  #ifdef STRATA_KVMEM
@@ -60,7 +41,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
          needed = std::max<int64_t>(std::min<int64_t>(end, cache_capacity()), memory_->visible_tokens());
  #endif
      const int64_t rows = kv_rows_for(needed);
-@@ -4861,12 +4868,8 @@ void Engine::fill_expert_cache() {
+@@ -4864,12 +4869,8 @@ void Engine::fill_expert_cache() {
          total_b <= (size_t(10) << 30))
          reserve_mib_ = std::max(reserve_mib_, 512);
  #endif
@@ -75,7 +56,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      size_t reserve = size_t(reserve_mib_) << 20;
      const PostCacheVramBreakdown pc_bd = expert_cap_ < 0 ? post_cache_vram_breakdown() : PostCacheVramBreakdown{};
      const size_t post_cache = pc_bd.total();
-@@ -7542,20 +7545,17 @@ void Engine::load(const Options& o) {
+@@ -7545,20 +7546,17 @@ void Engine::load(const Options& o) {
      if (opt_.memory.budget && opt_.kv_resident > 0)
          throw std::invalid_argument("--kv-resident cannot be combined with KVMem");
      if (opt_.memory.budget) {
@@ -101,7 +82,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      // turn that refusal into a silent change of what the caller asked for.
      if (!opt_.memory.budget)
  #endif
-@@ -8104,12 +8104,6 @@ void Engine::load(const Options& o) {
+@@ -8107,12 +8105,6 @@ void Engine::load(const Options& o) {
                  "KVMem accepted batch hidden rows"));
          kvmem_aux_accounting_ = false;
          memory_ready_ = true;
@@ -114,7 +95,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      }
  #endif
      if (!opt_.profile.empty()) {
-@@ -8202,14 +8196,21 @@ void Engine::load(const Options& o) {
+@@ -8205,14 +8197,21 @@ void Engine::load(const Options& o) {
                       (unsigned long long) (kvmem_aux_device_ >> 20), (unsigned long long) (kvmem_aux_host_ >> 20));
          const uint64_t payload = uint64_t((memory_->capacity() + memory_->block_tokens - 1) / memory_->block_tokens) *
                                   memory_->descriptor().layout.record_bytes;
@@ -143,7 +124,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      }
  #endif
      // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
-@@ -8229,11 +8230,12 @@ void Engine::load(const Options& o) {
+@@ -8232,11 +8231,12 @@ void Engine::load(const Options& o) {
                                       std::to_string(need) + " MiB the card needs beside them: give it fewer layers "
                                       "(--layer-split), or free VRAM another program holds");
      }
@@ -158,7 +139,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
          size_t more = 0;
          for (const Kv& k : kv_) more += k.reserved - k.mapped;
          for (const Seq& q : seqs_)
-@@ -8704,11 +8706,12 @@ void Engine::alloc() {
+@@ -8707,11 +8707,12 @@ void Engine::alloc() {
                          || (opt_.memory.budget && gg_->get("general.architecture")->s == "gemma4")
  #endif
                         );
@@ -175,7 +156,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
  #endif
      if (opt_.elastic_experts)
          std::fprintf(stderr, "strata-poly: elastic experts %s\n", elastic_enabled_ ? "enabled" :
-@@ -16439,6 +16442,11 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
+@@ -16442,6 +16443,11 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
      return false;
  #else
      const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -187,18 +168,7 @@ index a942ae8fe25f553cc3067fc4330adfb43b1a8028..72d0eeaf8b4e6afe9845c9cd3d63806f
      if (!full_graph_enabled() || next_ || pass_ || draft_ || own_blocks() || block_pass_ || !opt_.graphs ||
          !can_record(1) || opt_.dump || prompt_scratch_ || !all_cached() || image_at(pos_) || bell_on(1)) {
          return false;
-@@ -17793,6 +17801,10 @@ void Engine::zero_draft_gap(int64_t from, int64_t to) {
-     from = std::max<int64_t>(0, from);
-     to = std::min<int64_t>(to, opt_.max_context);
-     if (!draft_ || to <= from) return;
-+#ifdef STRATA_KVMEM
-+    if (memory_ && (to > cache_capacity() || int64_t(memory_->visible_tokens()) < pos_))
-+        throw std::logic_error("unmapped draft gap in compact KVMem view");
-+#endif
-     cover(to);
-     for (const Buf& b : bufs_) {
-         if (!b.draft || !b.p) continue;
-@@ -17940,7 +17952,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
+@@ -17956,7 +17962,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
  #endif
      // Admit the whole managed window before provisional draft KV exists. No expert growth occurs here.
      if (elastic_enabled_ && i == 0) elastic_workspace(!images_.empty());
@@ -300,39 +270,13 @@ index 43bd03e0815e981491cc6a5f8fb6b305c6b32ea4..3df283414be4a4e7015e6ae47b321400
          std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
          o.kv_resident = 0;
 diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
-index 9f72a010e140b189e1c26a145483a84101cf1779..063af754e146d91d6bc1c3d0aff89821673a3ccf 100644
+index 528d1343d5707fcb667f3ab27b9eb807568fe0f1..49a0e85ed285eb66d0c49695f1b400292112efe3 100644
 --- a/engine/src/poly/qwen4.cpp
 +++ b/engine/src/poly/qwen4.cpp
-@@ -4705,22 +4705,47 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
-     const size_t iq = (size_t) idx_heads_ * idx_dim_;
-     const bool use_qsa_sel = layer_uses_basinkv_qsa(S.il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
+@@ -4778,11 +4778,14 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                             n, rms_eps_, st_, sections_, at + 1);
+     };
  
-+    auto seq_sized = [&](int seq, int64_t logical_pos, int m) -> int {
-+#ifdef STRATA_KVMEM
-+        if (auto* memory = sequence_memory(seq)) {
-+            const int64_t compact = memory->compact_position(logical_pos);
-+            int64_t padded = 1024;
-+            while (padded < compact + m) padded *= 2;
-+            return int(std::min<int64_t>(padded, cache_capacity()));
-+        }
-+#else
-+        (void) seq;
-+#endif
-+        const int64_t keep = pos_;
-+        const_cast<Qwen4*>(this)->pos_ = logical_pos;
-+        const int sized = room(m);
-+        const_cast<Qwen4*>(this)->pos_ = keep;
-+        return sized;
-+    };
-+
- #if !defined(STRATA_GPU_METAL)
-+    const bool any_kvmem_rows = [&]() {
-+#ifdef STRATA_KVMEM
-+        for (int i = 0; i < n; ++i)
-+            if (sequence_memory(rows_of_[i].seq) != nullptr) return true;
-+#endif
-+        return false;
-+    }();
 +    // A managed decode step has a single accepted row per slot. Multi-row
 +    // calls need the per-slot reduction below instead of the direct sums.
 +    const bool direct_rows = !any_kvmem_rows || (in_step_ && !opt_.batch_mtp);
@@ -345,114 +289,39 @@ index 9f72a010e140b189e1c26a145483a84101cf1779..063af754e146d91d6bc1c3d0aff89821
          n >= 1 && n <= kQsaSegMaxRows && q4_multi_seg_attn_enabled()) {
          const QsaSegSlot* layer_slots = d_seg_slots_ + (size_t) S.seg_idx * (size_t) seg_slot_stride_;
          QsaSegRowMap row_map{};
-         int max_sized = 0;
-         for (int r = 0; r < n; ++r) {
-             row_map.slot[r] = (uint8_t) rows_of_[r].seq;
--            const int64_t keep = pos_;
--            pos_ = rows_of_[r].pos;
--            const int sized = room(1);
--            pos_ = keep;
-+            const int sized = seq_sized(rows_of_[r].seq, rows_of_[r].pos, 1);
-             if (sized > max_sized) max_sized = sized;
-         }
-         const bool any_sparse = (B.idx_block > 0 && max_sized > idx_top_k_);
-@@ -4741,13 +4766,41 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
-             head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,
-                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
-         }
--        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_,
--                            theta_scale_, n, rms_eps_, st_, sections_, at + 1);
-+#ifdef STRATA_KVMEM
-+        if (any_kvmem_rows) {
-+            // The single row is its own K sum. Keep the fused multi-slot
-+            // store and attention, with each slot's own statistics buffer.
-+            for (int i = 0; i < n; ++i) {
-+                const int seq = rows_of_[i].seq;
-+                float* sum = memory_stats_all_ + size_t(seq) * memory_stats_stride_
-+                             + size_t(B.memory_layer) * memory_groups_ * kv;
-+                head_norm_rope_capture(kraw_ + size_t(i) * kv, head_dim_, fp(B.k_norm), k_ + size_t(i) * kv,
-+                                       sum, head_dim_, n_kv_, n_rot_, theta_scale_, 0, 1, rms_eps_, st_,
-+                                       nullptr, nullptr, sections_, at + 2 * i + 1);
-+            }
-+        } else
-+#endif
-+            head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_,
-+                                theta_scale_, n, rms_eps_, st_, sections_, at + 1);
- 
-         const int kv_mode = nv4 ? kQsaSegNvfp4 : (q4 ? kQsaSegQ4_0 : (q8 ? kQsaSegQ8_0 : kQsaSegFp16));
-         q4_kv_store_seg(k_, v_, layer_slots, row_map, at, kv_mode, n_kv_, head_dim_, q8 ? kv_rs_ : 0, n, st_);
-         if (store_only) return;
--
-+#ifdef STRATA_KVMEM
-+        if (any_kvmem_rows && B.memory_layer < n_attn_ - int(draft_)) {
-+            for (int i = 0; i < n; ++i) {
-+                const int seq = rows_of_[i].seq;
-+                auto& capture = memory_feedback_.at(size_t(seq));
-+                if (!capture.last[6]) continue;
-+                const auto* kc = q8 ? nullptr : (const uint16_t*)seq_buf(seq, S.keys);
-+                Kvq8 kq{};
-+                if (q8) kq = {(int8_t*)seq_buf(seq, S.k_codes), (uint16_t*)seq_buf(seq, S.k_scales), kv_rs_};
-+                kvmem_page_mass(q_ + size_t(i) * hq, kc, kq, head_dim_, n_head_, n_kv_, 1, capture.config,
-+                                capture.rows, capture.mass, int(memory_page_stride_), n_attn_ - int(draft_),
-+                                int(opt_.memory.block_tokens), st_, score_, score_floats_, attn_scale_);
-+            }
-+        }
-+#endif
-         if (any_sparse) {
-             head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
-                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
-@@ -4793,10 +4846,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
-                 kc = (uint16_t*) seq_buf(r.seq, S.keys);
-                 vc = (uint16_t*) seq_buf(r.seq, S.vals);
-             }
--            const int64_t keep = pos_;
--            pos_ = r.pos;
--            const int sized = room(m);
--            pos_ = keep;
-+            const int sized = seq_sized(r.seq, r.pos, m);
-             if (any_sparse) {
-                 if (nv4)
-                     q4_qsa_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_ + (size_t) i * qsa_sel_cap_,
-@@ -4872,24 +4922,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
-         if (!lin_mixed(ws2, ys2, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
-     }
- 
--    auto seq_sized = [&](int seq, int64_t logical_pos, int m) -> int {
--#ifdef STRATA_KVMEM
--        if (auto* memory = sequence_memory(seq)) {
--            const int64_t compact = memory->compact_position(logical_pos);
--            int64_t padded = 1024;
--            while (padded < compact + m) padded *= 2;
--            return int(std::min<int64_t>(padded, cache_capacity()));
--        }
--#else
--        (void) seq;
--#endif
--        const int64_t keep = pos_;
--        const_cast<Qwen4*>(this)->pos_ = logical_pos;
--        const int sized = room(m);
--        const_cast<Qwen4*>(this)->pos_ = keep;
--        return sized;
--    };
--
-     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path) or BasinKV resident_tokens under --basinkv-qsa.
-     bool any_sparse = false;
-     if (!store_only && ((B.idx_block > 0 && !basinkv_on()) || use_qsa_sel)) {
-@@ -4926,13 +4958,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
-     }
- 
- #if !defined(STRATA_GPU_METAL)
--    const bool any_kvmem_rows = [&]() {
--#ifdef STRATA_KVMEM
--        for (int i = 0; i < n; ++i)
--            if (sequence_memory(rows_of_[i].seq) != nullptr) return true;
--#endif
--        return false;
--    }();
+@@ -4996,7 +4999,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
      if (!store_only)
          head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
                              st_, sections_, at + 1);
-@@ -5748,7 +5773,7 @@ void Qwen4::guess_block(int32_t token) {
+-    prepare_keys();
++    if (!any_kvmem_rows) prepare_keys();
+     const bool batch_kv_f16 =
+         !any_kvmem_rows && !basinkv_on() && ring == 0 && !nv4 && !q4 && !q8 && n <= Q4KvF16Seqs::kMax &&
+         q4_batch_kv_f16_enabled();
+@@ -5028,6 +5031,22 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                            n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+         head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
+                        n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
++#else
++        if (any_kvmem_rows) {
++#ifdef STRATA_KVMEM
++            if (auto* memory = sequence_memory(r.seq)) {
++                head_norm_rope_capture(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv,
++                                       memory_kpre_ + (size_t) i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
++                                       rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
++                kvmem_key_sums(memory_kpre_ + (size_t) i * kv,
++                               memory_stats_all_ + size_t(r.seq) * memory_stats_stride_ +
++                                   size_t(B.memory_layer) * memory_groups_ * kv,
++                               int(kv), m, r.pos, r.pos, int(memory_groups_), int(opt_.memory.block_tokens), st_);
++            } else
++#endif
++                head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
++                               n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
++        }
+ #endif
+         if (basinkv_on()) {
+             BasinKvPool* pool = basinkv_of(r.seq);
+@@ -5783,7 +5802,7 @@ void Qwen4::guess_block(int32_t token) {
          }
  
          // Step 1: Run native Qwen4 MTP 1 step on st_ -> produces h_mtp (in d_dmtp_h_mtp_) & T1 + t1_prob (in d_dmtp_t1_)

@@ -12,14 +12,14 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-475569)
 ![GPU](https://img.shields.io/badge/GPU-NVIDIA%20CUDA%20%7C%20AMD%20ROCm%2FHIP-0f766e)
 
-[最新版本 (v0.20.poly1)](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [快速开始](#quick-start) · [后端与下载](#backends) · [实测性能](#performance) · [文档索引](#documentation) · [论文引用](#paper)
+[最新版本 (v0.20.poly2)](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2) · [快速开始](#quick-start) · [后端与下载](#backends) · [实测性能](#performance) · [文档索引](#documentation) · [论文引用](#paper)
 
 </div>
 
 ---
 
 > [!TIP]
-> **[v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) 重磅适配 Qwen4-35B-A3B（6 GB+ 显存通用）：** 完整 `UD-Q4_K_M`（`32.77 GiB`）在 **6 GB / 8 GB / 16 GB** 显卡上跑满 **256K** 上下文，生成速度 **33.5–60.9 tok/s** 且三段召回 **3/3（100%）**；免调参提供 **极速档（`16K/2K`）/ 质量档（`32K/4K + 10K 保留前缀`）**、内置 MTP-2 与按需 **GPU Overlay** 视觉（[Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)）。
+> **[v0.20.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2) 升级 PolyStrata `v0.2.20-poly.13`，Qwen4 256K 预填充再提速 2.06×–2.54×：** 同机 8 GB RTX 5050 Laptop（35 W）256K 预填充跃升至 **950.8 tok/s**（`2.54×`）、64K–256K 稳态解码 **49.53 tok/s**（`+21.6%`，四轮总用时 **-59.2%**）、内存抖动清零且三针召回 **3/3**；同步带来原生 **Qwen4 DMTP**、开箱 **Auto-Vision**、**Agent 工具轮工作集刷新**、极速 **8K** / 质量 **16K** 思考上限、监控台**纯预填充 / KVMem 耗时拆分**与实验性 **GTX 10 / 16** CUDA 12 支持。
 
 ## 工作原理与核心能力
 
@@ -33,8 +33,8 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 - **有界显存，腾出更多 MoE 专家：** 仅按需召回相关 KV 块进入 GPU，避免 Windows WDDM 静默溢入共享内存导致骤降，同时把宝贵显存留给 **MoE 路由专家**（8 GB 跑 Qwen4 初始常驻专家达原版 **73.8×**）。
 - **支持 `xhigh` 持续推理：** 生成空间循环回收，**Gen Reserve 是可复用工作区而非输出上限**。
-- **双预设免调参 + 按需 GPU 视觉：** 提供 6 GB+ **极速 / 质量** 双预设并自动适配模型（`Q8_0` KV、内置 MTP），实时显示 Prefill ETA，并支持 NVIDIA 单卡 **GPU Overlay** 识图（无图 0 显存占用）。
-- **Agent 友好 API：** 提供 `/v1/chat/completions` 与 `/v1/responses`，支持前缀复用及 `10K` 保留系统前缀（质量档），直连 **OpenCode**、**Cline** 等工具。
+- **双预设免调参 + 自动识图 + 拆分监控：** 提供 6 GB+ **极速 / 质量** 双预设并自动适配模型（`Q8_0` KV、内置 MTP / 显存感知 DMTP、**8K / 16K** 思考上限），监控台将**纯预填充算力**与 **KVMem 耗时**拆列显示，并支持开箱 **Auto-Vision**（≥ 8 GB NVIDIA 单卡自动 **GPU Overlay** 无图 0 显存占用）。
+- **Agent 友好 API：** 提供 `/v1/chat/completions` 与 `/v1/responses`，支持前缀复用、**工具轮工作集刷新**及 `8K + 8K` 首尾保留（质量档），直连 **OpenCode**、**Cline** 等工具。
 
 ---
 
@@ -42,6 +42,7 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 <!-- 维护约定：中英文 News 同步更新。发布日期使用北京时间，并链接到对应发布页。下载直链、包大小和校验值放在 Releases。 -->
 
+- **2026-12-13 · PolyStrata · v0.20.poly2 Windows（5 套 A/N 卡整合包）：** 底层升级至 `v0.2.20-poly.13`，新增解码期预填充暂存显存回收（`two_scratch_`）、自适应 WDDM 显存借用（`auto`）、默认 `STRATA_POLY_MIRROR=0`、原生 **Qwen4 DMTP**（最高 7 步草稿、显存感知自动适配）、开箱 **Auto-Vision**、**Agent 工具轮工作集刷新**、极速 **8K** / 质量 **16K** 思考上限、监控台**纯预填充 / KVMem 耗时拆分**与实验性 **Pascal / GTX 16** CUDA 12 支持；同机 RTX 5050 8 GB 256K 预填充提速 **2.06×–2.54×**（`950.8 tok/s`）、稳态解码 **+19.5%–21.6%**（`49.53 tok/s`）、四轮总用时减少 **47.6%–59.2%**，内存抖动清零且 **3/3** 精准召回。[v0.20.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2)
 - **2026-12-05 · PolyStrata · Qwen4-35B-A3B Windows（5 套 A/N 卡整合包）：** 升级至 `v0.2.20-poly.10`，原生接入 **Qwen4-35B-A3B**（`qwen4exp`，含 QSA 索引器、GDN+PLE 检查点、内置 MTP 与 SSD 溢出）、6 GB+ **极速档**（`16K/2K`、`Prefill=512`）与 **质量档**（`32K/4K + 10K 保留前缀`）及按需 **GPU Overlay** 视觉；一次打包覆盖 RTX 20–50 / V100 与 AMD RX 6000 / 7000 / 9000 / Strix Halo，6 / 8 / 16 GB 256K 实测 **33.5–60.9 tok/s** 且召回均 **3/3**（8 GB 对比原版 Prefill **2.24×**、稳态 Decode **1.89×**）。[v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) · [Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)
 - **2026-12-04 · PolyStrata · NVIDIA & AMD Windows：** 同时覆盖 CUDA 与 Radeon HIP（含 Strix Halo），新增 **Inkling 2 Mini**（可选 dSpark）、**Gemma 4 26B-A4B**、`Q8_0` KV、显存防溢出、Prefill ETA 与视觉输入。[v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2)
 - **2026-11-14 · Radiance · AMD RX 9060 / 9070 XT Windows：** 新增 16 GB 256K 预设、DFlash2、图文输入与 GPU 实时遥测（`gfx1200` / `gfx1201`）。[v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1)
@@ -56,17 +57,17 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 ## 后端矩阵与运行包下载
 
-**[最新正式版 (v0.20.poly1)](https://github.com/kvmem/kvmem/releases/latest)** · **[全部发布](https://github.com/kvmem/kvmem/releases)**
+**[最新正式版 (v0.20.poly2)](https://github.com/kvmem/kvmem/releases/latest)** · **[全部发布](https://github.com/kvmem/kvmem/releases)**
 
 | 后端 | 支持模型 | 格式 | 支持显卡 | 下载 / 获取 |
 | --- | --- | --- | --- | --- |
-| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen4-35B-A3B**（`qwen4exp`）、**Inkling 2 Mini**、**Qwen3.6-35B-A3B**（`qwen35moe`）、**Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50、V100（CUDA）；AMD RX 6000 / 7000 / 9000、Strix Halo（HIP） | **[v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1)** · [v0.19.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **[PolyStrata](docs/polystrata-integration.md)** | **Qwen4-35B-A3B**（`qwen4exp`）、**Inkling 2 Mini**、**Qwen3.6-35B-A3B**（`qwen35moe`）、**Gemma 4 26B-A4B** | `.gguf` | NVIDIA RTX 20–50、V100、GTX 10/16 与 P100/P40*（CUDA）；AMD RX 6000 / 7000 / 9000、Strix Halo（HIP） | **[v0.20.poly2](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2)** · [v0.20.poly1](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1) |
 | **[NInfer](docs/multi-backend-differences.md)** | **Qwen3.5–3.8 Dense**（0.8B–27B）、**Bonsai 2 27B** | `.ninfer` | NVIDIA RTX 20–50、TITAN RTX、V100（CUDA） | [v0.19.1](https://github.com/kvmem/kvmem/releases/tag/v0.19.1) · [Docker](docs/docker-image.md) |
 | **[Radiance](docs/radiance-integration.md)** | **Qwen3.5 / 3.8 Dense**（`IQ3R-S`、`MXFP4`） | `.rad` | AMD RX 9060 XT（`gfx1200`）、RX 9070 / XT / R9700（`gfx1201`） | [v0.19.rad1](https://github.com/kvmem/kvmem/releases/tag/v0.19.rad1) · 源码（Linux） |
 | **[llama.cpp](docs/multi-backend.md)** | **Qwen3.5–3.8 Dense**、**Bonsai 2 27B** 等全注意力 GGUF | `.gguf` | NVIDIA RTX 20–50（CUDA）；AMD RX 6800–9070 XT（HIP/ROCm） | 源码编译 / 历史发布 |
 
 > [!NOTE]
-> **范围、驱动与验证说明：** 可用上下文仍受显存与系统内存容量限制；下载前请在 Release 页面核对 SHA-256、驱动要求（如 `v0.20.poly1` 中 RTX 50 需 CUDA 13 驱动 `>= 580`，RTX 20/30/40 与 V100 需 CUDA 12 驱动，AMD RX 6000/7000/9000 与 Strix Halo 需最新 Adrenalin 驱动；**Pre-release** 为预览版；**模型权重需自行下载**）。Qwen4 256K 已在 NVIDIA 6 / 8 / 16 GB 完成实机验证；AMD `v0.20.poly1` HIP 整合包已通过全量编译与 clean-PATH 依赖校验，Qwen4 实机验证仍在补充中。详见 [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md)。
+> **范围、驱动与验证说明：** 可用上下文仍受显存与系统内存容量限制；下载前请在 Release 页面核对 SHA-256、驱动要求（如 `v0.20.poly2` 中 RTX 50 需 CUDA 13 驱动 `>= 580`，RTX 20/30/40、V100 与*实验性* GTX 10/16、P100/P40 需 CUDA 12 驱动 `>= 525`，AMD RX 6000/7000/9000 与 Strix Halo 需最新 Adrenalin 驱动；**Pre-release** 为预览版；**模型权重需自行下载**）。Qwen4 256K 已在 NVIDIA 平台完成实机验证；AMD `v0.20.poly2` HIP 整合包已通过全量编译与 clean-PATH 依赖校验。详见 [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [PolyStrata](docs/polystrata-integration.md) · [Radiance](docs/radiance-integration.md) · [ROCm](docs/rocm.md)。
 
 ---
 
@@ -79,7 +80,7 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 3. **启动与监控：** 点击 **检查配置 → 启动服务**，随后进入 **聊天** 或 **监控** 查看实时遥测（运行期间请勿关闭启动窗口）。
 
 > [!NOTE]
-> **Qwen4-35B-A3B（`v0.20.poly1`）选型提示：** 可从 [Hugging Face (`unsloth/Qwen4-35B-A3B-GGUF`)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) 或 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 按内存与硬盘空间自选量化版本（如 `UD-Q3_K_XL`、`UD-Q4_K_M`、`UD-Q4_K_XL`、`Q8_0` 等），控制台会自动适配 `Q8_0` KV、思考分档与内置 MTP。6 GB+ 默认即 **极速档**（`16K/2K`，`Prefill=512`，6 GB 显存紧张时改 `256`）；Agent 长系统提示词或更广历史召回请切 **质量档**（`32K/4K + 10K 保留前缀`，6 GB+ 通用）。如需识图，同仓库下载 `mmproj-F16/BF16.gguf` 并在 **模板与图像** 开启（NVIDIA 单卡推荐 **`GPU Overlay`**，AMD 或 6 GB 紧张选 **`CPU`**）。
+> **Qwen4-35B-A3B（`v0.20.poly2`）选型提示：** 可从 [Hugging Face (`unsloth/Qwen4-35B-A3B-GGUF`)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) 或 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 按内存与硬盘空间自选量化版本（如 `UD-Q3_K_XL`、`UD-Q4_K_M`、`UD-Q4_K_XL`、`Q8_0` 等），控制台会自动适配 `Q8_0` KV、思考分档、自适应 WDDM 显存借用（`auto`）与 `MTP=3`。6 GB+ 显卡均可在 **极速档**（`16K/2K`，`Prefill=1024`，**8K** 思考上限）与 **质量档**（`32K/4K`，`8K+8K` 首尾保留，`CacheMin=2048`，`Prefill=2048`，**16K** 思考上限，侧重 Agent 多轮与长思考）间自由切换。在模型同目录放置 `mmproj-F16.gguf` 或 [Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) 即可零配置自动启用识图（≥ 8 GB NVIDIA 单卡自动 **`GPU Overlay`**，6 GB 或 AMD 自动 **`CPU`**）与 DMTP（≥ 10 GB 显存自动开启）。
 
 模型格式：`.gguf`（**PolyStrata / llama.cpp**）、`.ninfer`（**NInfer**）、`.rad`（**Radiance**）。详见 [Windows 指南](docs/windows-one-click.md) · [Linux 启动](docs/linux-launcher.md) · [控制台](docs/unified-console.md)。
 
@@ -90,41 +91,50 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 
 ## 实测性能与效果演示
 
-### 6–16 GB 显存跑满 256K：Qwen4-35B-A3B（v0.20.poly1 实测）
+### 8–16 GB 显存跑满 256K：Qwen4-35B-A3B（v0.20.poly2 实测）
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-qwen4-256k-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-qwen4-256k-zh-light.svg">
-  <img alt="6–16 GB 显存跑满 256K：Qwen4-35B-A3B 阶梯实测与 8 GB 同卡对照" src="docs/assets/benchmarks/bench-qwen4-256k-zh-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks/bench-qwen4-256k-poly2-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks/bench-qwen4-256k-poly2-zh-light.svg">
+  <img alt="Qwen4-35B-A3B 256K 实测（v0.20.poly2）：8 GB RTX 5050 相对 v0.20.poly1 与原版跃升及 8/16 GB 稳态曲线" src="docs/assets/benchmarks/bench-qwen4-256k-poly2-zh-light.svg" width="100%">
 </picture>
 
 <details>
-<summary>展开 Qwen4-35B-A3B 256K 原始数据 · 6 / 8 / 16 GB 阶梯实测与 8 GB 同卡对照原版 PolyStrata</summary>
+<summary>展开 Qwen4-35B-A3B 256K 原始数据 · v0.20.poly2（RTX 5050 8 GB &amp; RTX 3080 Ti 16 GB）与 v0.20.poly1 6 GB / BasinKV 基线</summary>
 
-#### 6 GB / 8 GB / 16 GB 256K 阶梯实测（`Qwen4-35B-A3B-UD-Q4_K_M`，`Q8_0` KV，内置 MTP-2，Thinking `high`）
+#### RTX 5050 Laptop 8 GB (35 W) 同机复测（`UD-Q4_K_M`，`Q8_0` KV，`16K/2K`，`high` 思考，每轮 160 token，内置 MTP；增幅均相对 `v0.20.poly1`）
 
-| 显存档位与预设 | 64K→256K 读入 | 64K→256K 生成 | 256K 三段大海捞针召回 | 峰值 / 稳态显存 | 初始 GPU 专家 |
-| --- | ---: | ---: | --- | ---: | ---: |
-| **6 GB 模拟（极速档 `16K/2K`，`Prefill=256`）** | `323.6–325.5 tok/s` | `33.5–37.9 tok/s` | **3/3 (100%)** · TTFT `5.28 s` · `37.3 tok/s` | **5.13** / `5.03 GiB` | `763 / 10,496`（`1.4 GiB`） |
-| **6 GB 模拟（质量档 `32K/4K + 10K Sink`，`P=256`）** | `319.9–324.8 tok/s` | `33.1–34.7 tok/s` | **3/3 (100%)** · TTFT `5.82 s` · `37.8 tok/s` | **5.18** / `5.04 GiB` | `745 / 10,496`（`1.4 GiB`） |
-| **8 GB RTX 5050 35 W（极速档 `16K/2K`，`P=512`）** | `375.5–379.2 tok/s` | `39.0–42.9 tok/s` | **3/3 (100%)** · TTFT `3.97 s` · `40.4 tok/s` | **6.66** / `6.32 GiB` | `1,771 / 10,496`（`3.3 GiB`） |
-| **8 GB RTX 5050 35 W（质量档 `32K/4K + 10K Sink`，`P=256`）** | `323.1–327.2 tok/s` | `33.3–44.2 tok/s` | **3/3 (100%)** · TTFT `5.16 s` · `37.5 tok/s` | **6.66** / `6.29 GiB` | `1,834 / 10,496`（`3.4 GiB`） |
-| **16 GB RTX 3080 Ti（极速档 `16K/2K`，`P=512`）** | `567.5–677.5 tok/s` | `49.6–60.9 tok/s` | **3/3 (100%)** · TTFT `3.20 s` · `55.3 tok/s` | **14.70** / `14.33 GiB` | `6,102 / 10,496`（`11.2 GiB`） |
+| 测试版本与配置 | 256K 续读 Prefill | 64K–256K 稳态 Decode | 32K 首轮冷启动 | 64K–256K 四轮耗时 | 256K 三针召回 / `ramP` | 峰值显存 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **v0.20.poly2 极速档（`P=1024, MTP-3, auto`）** | **950.8 tok/s**（`2.54×`） | **49.53 tok/s**（`+21.6%`） | 42.36 tok/s（`+63.4%`） | **4 分 13.4 秒**（`-59.2%`） | **3/3（`2.71 s`）/ 0 次** | **7.13 GiB** |
+| **v0.20.poly2 同参数（`P=512, MTP-2, 128 MiB`）** | **772.7 tok/s**（`2.06×`） | **48.69 tok/s**（`+19.5%`） | **45.37 tok/s**（`+75.0%`） | **5 分 26.1 秒**（`-47.6%`） | **3/3（`2.82 s`）/ 0 次** | **7.11 GiB** |
+| v0.20.poly1 正式包（`P=512, MTP-2, 128 MiB`） | 374.5 tok/s | 40.73 tok/s | 25.92 tok/s | 10 分 21.9 秒 | 3/3（`3.67 s`）/ 116 次 | 6.66 GiB |
+| 原版 PolyStrata `--kv-resident 32K`（`v0.20.poly1` 对照） | 167.8 tok/s | 21.40 tok/s | — | 21 分 03 秒 | — | 仅 24 个 GPU 专家 |
 
-#### 8 GB 同卡严格对照（同一台 RTX 5050 35 W · 同一 `strata-poly.exe` · `Qwen4-35B-A3B-UD-Q4_K_M`）
+#### RTX 3080 Ti Laptop 16 GB · `v0.20.poly2`（`UD-Q4_K_M`，`Q8_0` KV，`16K/2K`，`high` 思考，极速档常驻 `6,102` 专家；倍数均相对 `v0.20.poly1`）
 
-| 测试场景与方案 | 256K 读入 | 生成速度 | 总耗时（稳态 / 全程） | 启动预锁页内存 | 初始 GPU 专家 |
+| 模式 | 32K 首轮冷启动 | 64K / 128K / 192K / 256K Decode | 64K–256K 稳态 | 256K 读入 | 256K 三针召回 | 峰值显存 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **v0.20.poly2 · 极速档（`P=1024, MTP-3, auto`）** | **43.05 tok/s**（`2.58×`） | `54.0 / 55.5 / 60.0 / 61.3` | **57.52 tok/s**（`3m 39.6s`） | **1,097.1 tok/s**（`1.64×`） | **3/3（`2.79 s`）/ `ramP 0`** | **15.26 GiB** |
+| v0.20.poly2 · MTP-3（`P=512`，两轮合并） | 45.16 tok/s | `54.4 / 57.1 / 62.1 / 55.8` | 57.20 tok/s | 855.6 tok/s | **3/3（`2.69–2.82 s`）** | 15.16 GiB |
+| v0.20.poly2 · MTP-2（`P=512`，两轮合并） | 36.04 tok/s | `54.3 / 59.0 / 58.0 / 58.9` | 57.50 tok/s | 857.4 tok/s | **3/3（`2.59–2.79 s`）** | 15.19 GiB |
+| v0.20.poly2 · DMTP-7（`P=512`，Q8，少约 400 专家） | 43.77 tok/s | `51.4 / 51.0 / 55.6 / 53.2` | 52.74 tok/s | 803.4 tok/s | **3/3（`2.81–2.99 s`）** | 15.19 GiB |
+| v0.20.poly1 · MTP-2（`P=512`，历史基线） | 16.68 tok/s | `49.6 / 56.2 / 52.5 / 60.9` | 54.49 tok/s | 670.2 tok/s | 3/3（`3.20 s`） | 14.70 GiB |
+
+#### 历史 `v0.20.poly1` 基线：6 GB 模拟显存与单轮 256K 对照 BasinKV / 原版
+
+| 档位 / 方案（`v0.20.poly1`） | 256K 读入 | 生成速度 | 耗时 / 召回 | 峰值显存 / 锁页内存 | 初始 GPU 专家 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **多轮 256K + MTP + High · KVMem（`16K/2K`）** | **375.5 tok/s**（`2.24×`） | 均值 **40.5 tok/s**（`1.89×`） | **10m 19s**（快 `2.04×`） | **0 MiB** | **1,771 / 10,496**（`73.8×`） |
-| 多轮 256K + MTP + High · 原版 `--kv-resident 32K` | `167.8 tok/s` | 均值 `21.4 tok/s` | `21m 03s` | 静态锁 262K cells | `24 / 10,496` |
-| **单轮 256K（`--no-draft`）· KVMem（`B=2K, R=1K`）** | **418.3 tok/s** | **21.75 tok/s**（`1.51×–2.89×`） | **10m 28s** | **0 MiB** | **1,775 / 10,240** |
-| 单轮 256K（`--no-draft`）· BasinKV（`sphere+INT4`） | `187.6 tok/s` | `14.38 tok/s` | `23m 00s` | `1,320 MiB` | `1,073 / 10,240` |
-| 单轮 256K（`--no-draft`）· 原版 `--kv-resident 2K` | `187.0 tok/s` | `8.27 tok/s` | `23m 05s` | `~2,720 MiB` | `138 / 10,240` |
-| 单轮 256K（`--no-draft`）· BasinKV（`quest+INT8`） | `185.1 tok/s` | `7.52 tok/s` | `23m 19s` | `2,600 MiB` | `327 / 10,240` |
+| **6 GB 模拟（极速档 `16K/2K`，`P=256`，MTP-2）** | `323.6 tok/s` | `33.5–37.9 tok/s` | **3/3 (100%)** · TTFT `5.28 s` | **5.13 GiB** / **0 MiB** | `763 / 10,496` |
+| **6 GB 模拟（质量档 `32K/4K`，`P=256`，MTP-2）** | `319.9 tok/s` | `33.1–34.7 tok/s` | **3/3 (100%)** · TTFT `5.82 s` | **5.18 GiB** / **0 MiB** | `745 / 10,496` |
+| **8 GB 单轮（`--no-draft`）· KVMem（`B=2K, R=1K`）** | **418.3 tok/s** | **21.75 tok/s**（`1.51×–2.89×`） | **10m 28s** | **0 MiB** 锁页 | **1,775 / 10,240** |
+| 8 GB 单轮（`--no-draft`）· BasinKV（`sphere+INT4`） | `187.6 tok/s` | `14.38 tok/s` | `23m 00s` | `1,320 MiB` 锁页 | `1,073 / 10,240` |
+| 8 GB 单轮（`--no-draft`）· 原版 `--kv-resident 2K` | `187.0 tok/s` | `8.27 tok/s` | `23m 05s` | `~2,720 MiB` 锁页 | `138 / 10,240` |
+| 8 GB 单轮（`--no-draft`）· BasinKV（`quest+INT8`） | `185.1 tok/s` | `7.52 tok/s` | `23m 19s` | `2,600 MiB` 锁页 | `327 / 10,240` |
 
 </details>
 
-[Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md) · [原始 JSON 数据](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)
+[v0.20.poly2 发布说明](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2) · [v0.20.poly1 Qwen4 256K 实测报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md) · [原始 JSON 数据](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)
 
 ### 16 GB 显存跑满 256K：Qwen3.8-27B 稠密模型（AMD Radiance & NVIDIA NInfer）
 
@@ -141,7 +151,7 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 | --- | --- | ---: | ---: | --- |
 | **Radiance** | RX 9070 XT 16 GB · Qwen3.8-27B `IQ3R-v4` + DFlash2-7（`FP8` KV · Task 2） | **764.9 / 103.9** tok/s（终轮 **109.2**） | **14.31 GiB** | [Task 2 日志](docs/radiance/evidence/windows-gfx1201-dflash7-task2-256k.json) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) |
 | **NInfer** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ3_S` + DFlash2-5 `Q4_K_M`（`INT8` KV · Task 2）<br>RTX 5060 Ti 16 GB · Qwen3.8-27B `GSQ-RCO IQ3_S` + 自适应 MTP（`INT8` KV · 256K 对比） | — / **62.1** tok/s（终轮 **67.5–84.3**）<br>**568.8 / 52.2** tok/s（**3/3** 召回，召回 **78.6**） | **14.83 GiB**<br>**13.50 GiB** | [DFlash2 报告](docs/dflash2-kvmem-integration.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) |
-| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV · `v0.20.poly1`）<br>RTX 5050 Laptop 8 GB (35 W) · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV · `v0.20.poly1`）<br>RTX 5050 模拟 6 GB（`Prefill=256`）· Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV）<br>RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV · 256K 对比）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **670.2 / 60.9** tok/s（**3/3** 召回）<br>**375.5 / 39.1** tok/s（**3/3** 召回）<br>**323.6 / 33.5** tok/s（**3/3** 召回）<br>**677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **14.70 GiB**<br>**6.66 GiB**<br>**5.13 GiB**<br>**14.72 GiB**<br>< 12 GB | [Qwen4 256K 报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)<br>[Qwen4 256K JSON](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.json)<br>[v0.20.poly1 说明](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly1)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
+| **PolyStrata** | RTX 3080 Ti Laptop 16 GB · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-3（`Q8_0` KV · `v0.20.poly2` 极速档）<br>RTX 5050 Laptop 8 GB (35 W) · Qwen4-35B-A3B `UD-Q4_K_M` + MTP-3（`Q8_0` KV · `v0.20.poly2` 极速档）<br>RTX 5050 模拟 6 GB（`Prefill=256`）· Qwen4-35B-A3B `UD-Q4_K_M` + MTP-2（`Q8_0` KV · `v0.20.poly1`）<br>RTX 3080 Ti Laptop 16 GB · Inkling 2 Mini `IQ3_S`，无草稿（`FP8` KV · 256K 对比）<br>RX 7800M 12 GB · Inkling 2 Mini `IQ3_S`，无草稿（`Q8_0` KV） | **1,097.1 / 57.5** tok/s（**3/3** 召回）<br>**950.8 / 49.5** tok/s（**3/3** 召回）<br>**323.6 / 33.5** tok/s（**3/3** 召回）<br>**677.2 / 48.9** tok/s（**3/3** 召回）<br>**205.8 / 43.7** tok/s（**3/3** 召回） | **15.26 GiB**<br>**7.13 GiB**<br>**5.13 GiB**<br>**14.72 GiB**<br>< 12 GB | [v0.20.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2)<br>[v0.20.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.20.poly2)<br>[Qwen4 256K 报告](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md)<br>[256K A/B 报告](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md)<br>[v0.19.poly2 说明](https://github.com/kvmem/kvmem/releases/tag/v0.19.poly2) |
 | **llama.cpp** | RTX 5060 Ti 16 GB · Qwen3.8-27B `IQ4_XS` + MTP3（`Q5_0` KV · Task 2） | **253.4 / 33.3** tok/s（终轮 **38.2**） | **15.23 GiB** | [性能报告](docs/recommended-config-performance.md) |
 
 </details>

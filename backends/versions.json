@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.13",
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 16-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "cd0a287d61acddc8a72de10d6d1a30dd88f2c8ff",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 17-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "7813d9fab7b67c69bcd1d0a77a7d54005a1de19c",
     "patches": [
       {
         "id": "kvmem-core",
@@ -365,33 +365,43 @@
         "source": "Split pure prefill compute time from KVMem management overhead (restore, paging/eviction, checkpoint, recall/tool-refresh) in strata-poly PP/DONE lines, serve timings, and monitor snapshots while preserving end-to-end prompt_ms."
       },
       {
+        "id": "qwen4-kvmem-batch-prefix",
+        "path": "backends/patches/polystrata-poly13-qwen4-kvmem-batch-prefix.patch",
+        "sha256": "308c4e9535772c7f38c8662b9b22c66220e66b0eb7d7487937bae86db4158b65",
+        "requires": [
+          "prefill-kvmem-timing"
+        ],
+        "after_tree": "ab6eeabe4cb5bc4af818fc309795ef54a5a8c035",
+        "source": "Resolve Qwen4 batch positions and capture keys and sampled feedback per sequence. Transfer the managed draft cursor with its KV and validate draft gap offsets."
+      },
+      {
         "id": "async-capture",
         "path": "backends/patches/polystrata-poly13-async-capture.patch",
         "sha256": "ac0a80d96777f3569c9acf67e7db3fa5e652cdc7e77a60d172baeb943614a875",
         "requires": [
-          "prefill-kvmem-timing"
+          "qwen4-kvmem-batch-prefix"
         ],
-        "after_tree": "dac114e7d333ec98b00823c5e7b60df8db0ff149",
+        "after_tree": "258a44ce031fbf239688d7fafd10634b20ba0a72",
         "source": "Use MemorySession capture queues, NativeKvArchive writers and GraphSnapshot acceptance for asynchronous KV publication, continuous archival and host-backed refresh."
       },
       {
         "id": "bounded-kv-growth",
         "path": "backends/patches/polystrata-poly13-bounded-kv-growth.patch",
-        "sha256": "6993e7ba83b6c6f10ab48abdd299478da192fedec778bdd9b55734cecc4f0910",
+        "sha256": "d77505ac2124f27186e8c604f46352df6217f3465ff2ee4249210bdebb459161",
         "requires": [
           "async-capture"
         ],
-        "after_tree": "58f403977044e6d45f3ac7404e50b758b0b6adb8",
+        "after_tree": "b697f9445c1eef322b6bd8ac47a2e874f60884c6",
         "source": "Grow native KV mappings within the managed window. Allow the expert cache to use idle KV space and preserve compact addressing during paging and speculation."
       },
       {
         "id": "batched-kv-capture",
         "path": "backends/patches/polystrata-poly13-batched-kv-capture.patch",
-        "sha256": "bf472ec06098f0cc3211e90f35e047dcebd0cca4bb0c8f12a6154fd62cb754ab",
+        "sha256": "08426df7f0db2375d9cff3238f9aa7482cc5c7460ea18f0403e3a34c25cfba1b",
         "requires": [
           "bounded-kv-growth"
         ],
-        "after_tree": "d19d765f07383321822b891875dcbea45dbfc245",
+        "after_tree": "f8ca9394f20e62c6dae33988edc0e6644c98889b",
         "source": "Reuse native Q8 rows and batch accepted statistics at the logits barrier. Replay CUDA steps across staggered samples and account for decode steps between managed prompt chunks."
       },
       {
@@ -401,7 +411,7 @@
         "requires": [
           "batched-kv-capture"
         ],
-        "after_tree": "cadf2e1f2cc618376b21772866bce5ff00b951c5",
+        "after_tree": "7a48c581466a1a63c282b18e8e63c6928e8e19a2",
         "source": "Allow direct prefill into a managed slot. Reuse exact immutable checkpoint rows across slot continuations and replay verified compact decode buckets."
       },
       {
@@ -411,7 +421,7 @@
         "requires": [
           "resident-session-reuse"
         ],
-        "after_tree": "774e1cafe880dfa61a9c7092846fd67e00f0323f",
+        "after_tree": "3935f533731cf375f40b07b44cc1e4c39570b1d9",
         "source": "Use the existing register top-k for managed segmented decode and fill long continuation batches sooner. Invalidate retained views on native writes and preserve yielded slot ownership."
       },
       {
@@ -421,7 +431,7 @@
         "requires": [
           "batched-continuations"
         ],
-        "after_tree": "cd0a287d61acddc8a72de10d6d1a30dd88f2c8ff",
+        "after_tree": "7813d9fab7b67c69bcd1d0a77a7d54005a1de19c",
         "source": "Fill private state records through KVMem storage and reuse available pinned staging on restore."
       }
     ]
