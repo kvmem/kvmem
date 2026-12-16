@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.13",
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 19-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "dc05b3678f19f4eb42ed35ae97157dbb4fb2b849",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 23-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "b77fa2b402a39aacd5cf0e69a440bc339b43694c",
     "patches": [
       {
         "id": "kvmem-core",
@@ -455,13 +455,23 @@
         "source": "Retain resident query boundaries for edits and retries. Account for cache admission under pressure and park the last eligible prefix when the final batch checkpoint does not fit."
       },
       {
+        "id": "worker-spin",
+        "path": "backends/patches/polystrata-poly13-worker-spin.patch",
+        "sha256": "0bc5e7a7737b30e516643a2f6ada1041d21e42363ec4a6ac1a89c11ef09be805",
+        "requires": [
+          "resident-query-checkpoint"
+        ],
+        "after_tree": "f255e4bcf1f049a8650c6939e95348de2b76c264",
+        "source": "Shorten CPU expert waits in Windows CUDA builds and allow KVMEM_POLY_SPINS to tune them. Test worker and helper wakeups after idle intervals."
+      },
+      {
         "id": "elastic-kv-slots",
         "path": "backends/patches/polystrata-poly13-elastic-kv-slots.patch",
         "sha256": "9c0917440c16078baddfb7ef1f806e18549bed678935d970718e7064736f1656",
         "requires": [
           "resident-query-checkpoint"
         ],
-        "after_tree": "ac425016e2ceefd21d5ae5300d10da799dc6dab3",
+        "after_tree": "b92f96bb24b0d6cffbff71362fcffb5be90cf0d4",
         "source": "Keep idle managed Qwen4 CUDA batch slots unmapped, preflight handoffs and release KV pages after capture and retention."
       },
       {
@@ -471,7 +481,7 @@
         "requires": [
           "elastic-kv-slots"
         ],
-        "after_tree": "760c571b974c9f1cdcd41650a3203b6362f7ed0c",
+        "after_tree": "e23b5292a97f06782c70eda89cced8ca46092702",
         "source": "Recover the latest sealed history checkpoint after solo decode KV exhaustion, including speculative acceptance."
       },
       {
@@ -481,7 +491,7 @@
         "requires": [
           "decode-kv-recovery"
         ],
-        "after_tree": "dc05b3678f19f4eb42ed35ae97157dbb4fb2b849",
+        "after_tree": "b77fa2b402a39aacd5cf0e69a440bc339b43694c",
         "source": "Restore the latest sealed primary history checkpoint after KV exhaustion during prompt evaluation."
       }
     ]

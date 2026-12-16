@@ -34,6 +34,19 @@ eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
 KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
 `KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
 
+## CPU expert waits on Windows CUDA
+
+The KVMem Windows CUDA worker spins for up to 8,000 iterations between
+CPU expert batches before it blocks. This also applies to the helper
+that runs alongside the caller. Both keep normal thread priority.
+The thread count still follows `--threads` and the existing CPU defaults.
+
+Set `KVMEM_POLY_SPINS` before starting the worker to tune this tradeoff.
+Use `4000` for shorter waits, `0` to park immediately or `20000` for the
+v0.20.poly2 wait policy. The worker reads the value once at startup.
+Malformed values and values outside 0–20,000 select the default. Shorter
+waits can reduce CPU use at the cost of more wakeups.
+
 ## Automatic settings for concurrent Qwen4 requests
 
 The console and `tools/polystrata/server.py` choose worker settings at launch

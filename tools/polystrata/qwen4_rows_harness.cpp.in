@@ -151,6 +151,8 @@ struct Engine {
         int64_t pos = 0, draft_pos = 0, ahead_pos = -1;
     };
     Slot seqs_[2];
+    bool elastic_slots_ = false;
+    int releases = 0;
     bool memory_ready_ = true, draft_ = true, memory_window_ = false, memory_drafting_ = false;
     int win_ = 0, bound_ = 0, st_ = 0, state_n_ = 1, images_ = 0, images_set_ = 0;
     int64_t pos_ = 1740, draft_pos_ = 1740, ahead_pos_ = -1;
@@ -175,6 +177,11 @@ struct Engine {
     void init_memory() {}
     void on_copy_seq(int, int) {}
     void cover(int64_t end) { check(end <= cache_capacity(), "draft exceeded capacity"); }
+    size_t release_kv() {
+        check(bound_ == 1 && !pos_ && !draft_pos_, "release must target the vacated batch slot");
+        ++releases;
+        return 0;
+    }
     int clears = 0;
     void zero_vram(void* dst, size_t n) {
         check(dst == kv + 1132 && n == 1, "wrong draft gap address");
@@ -186,15 +193,18 @@ struct Engine {
 };
 @TRANSFER@
 @GAP@
-void check_transfer() {
+void check_transfer(bool elastic) {
     Engine e;
+    e.elastic_slots_ = elastic;
     e.memory_->frontier = e.pos_;
     e.memory_->visible = 1132;
     e.seqs_[1].draft_pos = 83;
     e.move_memory_seq(0, 1);
+    check(e.releases == 0, "primary KV released on handoff");
     check(e.bound_ == 0 && !e.pos_ && !e.draft_pos_, "source cursor not reset");
     check(e.seqs_[1].pos == 1740 && e.seqs_[1].draft_pos == 1740, "draft cursor not transferred");
     e.move_memory_seq(1, 0);
+    check(e.releases == int(elastic), "unexpected batch KV release count");
     check(e.pos_ == 1740 && e.draft_pos_ == 1740 && !e.seqs_[1].draft_pos, "return transfer");
     e.zero_draft_gap(1740, 1741);
     bool rejected = false;
@@ -206,7 +216,8 @@ void check_transfer() {
 
 int main() try {
 #ifdef STRATA_KVMEM
-    check_transfer();
+    check_transfer(false);
+    check_transfer(true);
 #endif
     int tests = 0;
 #ifdef STRATA_KVMEM
