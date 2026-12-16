@@ -2,6 +2,9 @@
 #include "kvmem/raw_kv_store.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT)
+#include <cuda.h>
+#endif
 #include <math_constants.h>
 #include <algorithm>
 #include <array>
@@ -316,6 +319,16 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
     int stream_device=-1;
 #if defined(__HIP_PLATFORM_AMD__)
     checked(hipStreamGetDevice(stream,&stream_device));
+#elif defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT)
+    // Opt-in for native owners of explicit streams. On older CUDA 12
+    // drivers the runtime may export cudaStreamGetDevice but return
+    // cudaErrorCallRequiresNewerDriver. Check both the actual context and
+    // its bound device before touching any producer or scorer storage.
+    CUcontext owner=nullptr,current=nullptr;
+    if (!stream || cuStreamGetCtx(stream,&owner)!=CUDA_SUCCESS ||
+        cuCtxGetCurrent(&current)!=CUDA_SUCCESS || !current || owner!=current ||
+        cuCtxGetDevice(&stream_device)!=CUDA_SUCCESS)
+        throw std::invalid_argument("native Query stream must belong to the current CUDA context");
 #else
     checked(cudaStreamGetDevice(stream,&stream_device));
 #endif

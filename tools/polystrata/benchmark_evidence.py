@@ -73,6 +73,65 @@ def verify_question_query(text, prompt_tokens, cached_tokens, query_limit, repla
     return {'query_span': list(spans[0]), 'replay_span': list(replays[0]), 'scope': 'question_turn_only'}
 
 
+def verify_layerwise_question(text, prompt_tokens, cached_tokens, block_tokens, model_layers, expected_span):
+    """Check one question turn against independent tokenizer and model geometry."""
+    records = []
+    for line in text.splitlines():
+        if line.startswith('KVMEM_'):
+            tag, *fields = line.split()
+            records.append((tag[6:], dict(field.split('=', 1) for field in fields if '=' in field)))
+
+    def rows(tag):
+        return [row for event, row in records if event == tag]
+
+    def one(tag):
+        found = rows(tag)
+        if len(found) != 1:
+            raise ValueError(f'Expected one question-turn KVMEM_{tag}')
+        return found[0]
+
+    def match(row, **required):
+        for field, value in required.items():
+            if row.get(field) != str(value):
+                raise ValueError(f'Unexpected Layerwise {field}, expected {value}')
+
+    begin, end = expected_span
+    layers = list(model_layers)
+    if (block_tokens not in (32, 64) or not layers or layers != sorted(set(layers))
+            or not 0 < cached_tokens <= begin < end <= prompt_tokens):
+        raise ValueError('Invalid Layerwise question geometry')
+    aligned = begin // block_tokens * block_tokens
+    if cached_tokens > aligned or any(r.get('phase') in ('probe', 'replay') for r in rows('PROFILE')) \
+            or any(r.get('replay') == '1' for r in rows('QUERY')):
+        raise ValueError('Question crossed its aligned boundary or used probe/replay')
+    match(one('LAYER_REUSE'), bound=aligned, resume=cached_tokens)
+    match(one('LAYER_REQUEST'), mode='current_q', reuse=cached_tokens, query_begin=begin,
+          query_end=end, evaluation_begin=aligned, prompt_end=prompt_tokens, probe=0, replay=0)
+    match(one('REUSE'), actual_tokens=cached_tokens, query_begin=begin, query_end=end,
+          requested_query_begin=begin, requested_query_end=end)
+    projected = prompt_tokens - aligned
+    match(one('LAYER_ACCEPT'), layers=len(layers), frontier=prompt_tokens, probe=0, replay=0,
+          projected=projected * len(layers), attended=projected * len(layers), scored=(end - begin) * len(layers))
+    queries = rows('LAYER_Q')
+    moves = [r for r in rows('LAYER_TRANSFER') if r.get('event') == 'query']
+    # Each projection logs its timing immediately after its transfer fence.
+    sequence = [tag for tag, row in records if tag in ('LAYER_REQUEST', 'LAYER_Q', 'LAYER_ACCEPT')
+                or (tag == 'LAYER_TRANSFER' and row.get('event') == 'query')]
+    if sequence != ['LAYER_REQUEST'] + ['LAYER_TRANSFER', 'LAYER_Q'] * len(layers) + ['LAYER_ACCEPT']:
+        raise ValueError('Incomplete or out-of-order Layerwise projection or restore evidence')
+    for index, layer in enumerate(layers):
+        match(queries[index], layer=layer, ordinal=index, projection_begin=aligned,
+              rows=projected, user_rows=end - begin, source='pre_rope_gpu', picks=1)
+        history = int(queries[index].get('history', '0'))
+        if not 0 < history <= aligned or history % block_tokens or not moves[index].get('digest'):
+            raise ValueError('Invalid Layerwise resident view')
+        match(moves[index], layer=layer, visible=history, pages=history // block_tokens)
+    if len({r['visible'] for r in moves}) != 1 or any(r.get('cold') != '0' for r in rows('LAYER_PRESSURE')):
+        raise ValueError('Inconsistent Layerwise geometry or cold Pressure')
+    return {'query_span': [begin, end], 'evaluation_span': [aligned, prompt_tokens],
+            'distinct_maps': len({r['digest'] for r in moves}), 'layers': layers, 'scope': 'question_turn_only'}
+
+
 def validate_performance_input(raw):
     if raw.get('smoke_only') or raw.get('measurement_kind') == 'smoke':
         raise ValueError('Smoke-only runs are runner validation, not performance samples')

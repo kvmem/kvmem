@@ -19,7 +19,7 @@ and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
 
-For managed KV on one GPU with virtual memory management (VMM) and
+For Legacy managed KV on one GPU with virtual memory management (VMM) and
 resizable expert placement, PolyStrata maps KV pages on demand by default.
 Each sequence can grow to `--kvmem-budget` plus `--kvmem-gen-reserve` rows.
 Both values count tokens. The latter also provides space for transfers and
@@ -73,7 +73,7 @@ Use `server.py --dry-run` with the same arguments to inspect `env`. Direct
 still checks each operation for eligibility. With MTP configured, retained
 checkpoints can use direct state staging even when the KV view needs a restore.
 
-## Capture and session reuse
+## Legacy capture and session reuse
 
 For Qwen4 batched decode on CUDA, a single accepted token per active
 sequence can use the existing logits synchronization point for K statistics.
@@ -120,6 +120,96 @@ bytes before publishing the next view.
 The shared page scorer packs FP16 operands in batches on x86 hosts with
 AVX and F16C when built with GCC or Clang. Other hosts use the same scalar
 rounding rules. The host tests check every finite binary16 value and rounding boundaries.
+
+## Layerwise on CUDA Qwen4
+
+The patch series installs `native-layerwise` after `worker-spin`.
+Legacy remains the default in the worker, launcher and UI. Discovering
+Layerwise support leaves the selected strategy unchanged. The profile qualifies
+one CUDA device, one active text request, `qwen4exp`, F16 or Q8_0 KV,
+32/64-token pages, RAM history and ordinary decoding. The managed owner
+uses original logical RoPE positions and eager execution. Check
+`--kvmem-capabilities` on the actual worker. Look for
+`recall_strategies.layerwise.current_layer_q=true` and `query_replay=false`.
+The launch preview can describe other workers. This profile rejects HIP,
+drafting, multiple active sequences, split devices, vision, lazy KV growth
+and SSD, including activation spill. Retained histories share one GPU slot.
+Layerwise uses fixed KV allocations and synchronous capture. Leave
+`STRATA_KVMEM_LAZY_KV` and `KVMEM_ASYNC_CAPTURE` unset or set both to
+`0`. Explicitly enabling either option is rejected. The automatic settings
+for concurrent Legacy requests do not apply to Layerwise.
+
+For an existing Qwen4 launch, set `RecallStrategy=layerwise` and
+`SpeculativeMode=none`. The Python frontend accepts
+`--recall-strategy layerwise --draft-method none --concurrency 1 --history-reuse`.
+An example of the corresponding native options follows.
+
+```text
+--kvmem-recall-strategy layerwise --kv q8_0 --window 1 --no-draft --lookup 0
+--kvmem-budget 4096 --kvmem-gen-reserve 2048 --prompt-batch 2048
+--kvmem-block-tokens 32 --kvmem-history-reuse --kvmem-sessions 4 --kvmem-host-mib 12288
+```
+
+Set the context to cover both messages and the desired output. Reserve at
+least three pages. The five existing Layerwise resource flags control
+Mean-K staging, activation spill (must be zero), native stripe staging,
+catalog/retained map metadata and feedback descriptors. Default sizes
+are 256/0/16/256/128 MiB respectively. The native KV and model state
+archives use the ordinary shared Host quota. Resource limits do not
+bound total process RSS, model mappings or all CUDA allocations.
+
+Let H be the user start rounded down to a physical page, B the history
+budget and R the reserve. With H below B, ordinary streaming prefill admits
+the initial document. With H at least B, both live and parked prefix
+searches stop at H. The worker restores the exact state and sealed KV at
+an eligible checkpoint and computes any gap. The evaluation from H
+through the last template token must fit one native prompt batch and
+leave one page of R. Question pages and sink must leave a rolling page
+in B. The worker rejects oversized evaluations before changing owner.
+It never clips the user interval to the Legacy query limit.
+
+A first message containing both a long archive and a trailing instruction
+starts near the beginning of the prompt. It takes the streaming
+`mode=prefill` path, with no cold selection at the trailing instruction.
+For question-driven recall, send the archive first and ask the question
+in a separate user turn in the same conversation. Check actual prefix
+reuse, `mode=current_q` and the per-layer Q records. See the
+[dense enumeration comparison](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)
+for measured differences and the limits of sparse-index coverage.
+
+Each attention layer consumes its normalized pre-RoPE Q on the producer
+stream. The common page-softmax scorer reads only real question rows.
+Each layer gets one independent chronological view. Retained stripes
+move on device and only missing K, V, scales and pooled index bytes
+are uploaded. The indexer writes current keys after restoration. Native
+QSA still selects individual keys for actual attention. Feedback samples
+use the same selected IDs, with one distribution per layer and accepted
+row. A tool continuation has no cold selection. Its Pressure preserves
+accepted question pins and operates only on that layer's resident pages.
+Checkpoints retain the maps, pins and pressure snapshots with the same
+sealed history and recurrent state. Recovery discards partial GPU moves.
+
+The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
+`KVMEM_LAYER_Q`, `KVMEM_LAYER_TRANSFER`, `KVMEM_LAYER_ACCEPT` and
+`KVMEM_LAYER_PRESSURE`. Use `KVMEM_POLY_LAYER_TRACE=1` for page IDs
+and half-open QSA token ranges, `KVMEM_POLY_STORAGE_METRICS=1` for process
+transfer counters and `KVMEM_POLY_PROFILE=1` for phase timing. Transfer
+verification reads device bytes back and should be disabled for timing.
+With an idle local server, no thinking, a fresh worker log and a document
+larger than B+R, run the ordinary two-turn check below. It records both
+requests, responses and per-turn native logs, including failures.
+
+```sh
+python tools/polystrata/layerwise_probe.py --model MODEL.gguf --port 8080 \
+  --worker-log worker.log --length 32768 --seed 1391 --distractors --output evidence.json
+```
+
+Use `--strategy legacy` on the matched Legacy server, and supply
+`--block 64` for a 64-token page configuration. See the
+[Qwen4 qualification record](benchmarks/polystrata-layerwise-qwen4-20261215.md)
+for the CUDA and host targets, measurements and limits of the comparison.
+
+## Legacy model support
 
 `qwen4exp` under KVMem preserves its QSA sparse indexer (`idx_pool` managed as a
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE

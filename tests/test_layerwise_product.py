@@ -271,6 +271,33 @@ class LayerwiseProductTest(unittest.TestCase):
         for flag in ('--kvmem-sink-tokens', '--kvmem-recent-tokens', '--kvmem-layerwise-mtp-history'):
             self.assertNotIn(flag, output['native_argv'])
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows Poly frontend and worker preview')
+    def test_windows_poly_layerwise_no_thinking_sampling_reaches_worker(self):
+        base = self.poly_args()
+        data = self.config('llamacpp')['parameters']
+        data.update(Backend='polystrata', PolystrataSource=base[base.index('--source') + 1],
+                    Tokenizer=base[base.index('--tokenizer') + 1], Python=sys.executable,
+                    SpeculativeMode='none', KvType='q8_0', BlockTokens=64, Reserve=1024,
+                    LayerwiseSampleThinking=False, LayerwiseStagingMiB=17)
+        config = self.directory / 'poly-text-input.json'
+        config.write_text(json.dumps(data), encoding='utf-8')
+        run = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(ROOT / 'scripts/windows/describe-launch-json.ps1'), '-BackendRoot', str(ROOT),
+            '-ConfigFile', str(config)], capture_output=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr.decode('utf-8', 'replace'))
+        output = json.loads(run.stdout.decode('utf-8-sig'))
+        self.assertIn('--no-layerwise-sample-thinking', output['argv'])
+        self.assertNotIn('--no-kvmem-layerwise-sample-thinking', output['argv'])
+        argv = output['native_argv']
+        self.assertEqual(argv.count('--no-kvmem-layerwise-sample-thinking'), 1)
+        self.assertEqual(argv[argv.index('--kvmem-recall-strategy') + 1], 'layerwise')
+        self.assertEqual(argv[argv.index('--kvmem-layerwise-staging-mib') + 1], '17')
+        self.assertEqual(argv[argv.index('--kvmem-block-tokens') + 1], '64')
+        self.assertIn('--no-draft', argv)
+        for flag in ('--kvmem-layerwise-sample-thinking', '--kvmem-query-max-tokens',
+                     '--kvmem-query-replay-max-tokens', '--kvmem-mtp'):
+            self.assertNotIn(flag, argv)
+
     def test_poly_frontend_preserves_legacy_and_layerwise_auto_provenance(self):
         legacy_run = self.poly()
         self.assertEqual(legacy_run.returncode, 0, legacy_run.stderr)
