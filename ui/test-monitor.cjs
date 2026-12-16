@@ -480,6 +480,43 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     fixtureScenario.active = [{...finalPrefill,id:polyPrefill.id}];
     await expectPrefill('1,234');
     assert.equal(await page.locator('[data-prefill-progress]').isVisible(),false);
+    // Split pure-compute prefill vs KVMem overhead: live & completed, plus Proposal B table columns & detail breakdown.
+    const polySplitLive = {
+      ...polyPrefill, id:'poly-split-live',
+      prompt_processed_tokens:10240, prefill_elapsed_ms:2000,
+      prefill_compute_ms:1024, kvmem_ms:976,
+    };
+    fixtureScenario = {backend:'polystrata', active:[polySplitLive], recent:[]};
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('poly-split-live'));
+    await expectPrefill('2,000');
+    assert.equal(await page.locator('[data-kvmem-time]').isVisible(), true);
+    assert.equal(await page.locator('[data-value="kvmem-time"]').textContent(), '0.98');
+    assert.match(await page.locator('[data-value="prefill-times"]').textContent(), /预填充中 · 纯计算 1\.02s · KVMem 0\.98s/);
+    const polySplitDone = {
+      ...record(), id:'poly-split-done', status:'completed',
+      prompt_tokens:16384, cached_tokens:8192, prompt_new_tokens:8192, generated_tokens:128,
+      prefill_ms:5000, ttft_ms:5000, prefill_tps:1638.4,
+      prefill_compute_ms:3200, prefill_compute_tps:2560,
+      kvmem_ms:1800, kvmem_restore_ms:200, kvmem_paging_ms:900, kvmem_checkpoint_ms:100, kvmem_recall_ms:600,
+    };
+    const savedRecent = recent;
+    recent = [polySplitDone];
+    fixtureScenario = {backend:'polystrata', active:[]};
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('poly-split-done'));
+    await expectPrefill('2,560');
+    assert.equal(await page.locator('[data-value="kvmem-time"]').textContent(), '1.80');
+    assert.equal(await page.locator('[data-kvmem-split-bar]').isVisible(), true);
+    assert.equal(await page.locator('[data-value="prefill-times"]').textContent(), '预填充 3.20s · KVMem 1.80s · 首 token 5.00s');
+    const rowCells = await page.locator('[data-requests] tr').first().locator('td').allTextContents();
+    assert.equal(rowCells.length, 8);
+    assert.equal(rowCells[4], '2,560');
+    assert.equal(rowCells[5], '1.80s');
+    await page.locator('[data-requests] tr').first().locator('button').click();
+    const detailText = await page.locator('[data-detail-body]').textContent();
+    assert.match(detailText, /纯预填充 2,560\.0 tok\/s（3\.20s） · 端到端有效 1,638\.4 tok\/s/);
+    assert.match(detailText, /KVMem 处理 1\.80s（恢复 0\.20s · 换页\/驱逐 0\.90s · 检查点 0\.10s · 召回\/刷新 0\.60s）/);
+    await page.locator('[data-close]').click();
+    recent = savedRecent;
     fixtureScenario = {backend:'polystrata'};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '8.0');
     await expectPrefill('50');
@@ -576,6 +613,20 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     assert.equal(await value('ThinkingMode'),'关闭');
     assert.equal(await value('PreserveThinking'),'关闭');
     assert.equal(await value('VramReserveMiB'),'256 MiB');
+
+    fixtureScenario={backend:'polystrata',props:{kvmem:{budget_tokens:32768,reserve_tokens:4096,kv_type:'q8_0',block_tokens:32,
+      host_mib:12288,disk_mib:0,ssd:false,retained_sessions:2,mtp:true,mtp_drafts:7,vram_reserve_mib:256},
+      effective_settings:{effective:{max_tokens:0,reasoning_effort:'medium',reasoning_budget_tokens:0,preserve_thinking:true}},total_slots:1}};
+    await runtime({state:'ready',instance:'config-poly-dmtp',active_config:{parameters:{Backend:'polystrata',Budget:32768,Reserve:4096,
+      KvType:'q8_0',RetainedSessions:2,SpeculativeMode:'dmtp',DraftTokens:7,DraftPolicy:'adaptive',DmtpDir:'auto',DmtpWeights:'q8',
+      DraftScreen:true,Leviathan:true}}});
+    await page.waitForFunction(()=>document.querySelector('[data-runtime-key="SpeculativeMode"] .s-runtime-value')?.textContent==='DMTP');
+    assert.equal(await setting('SpeculativeMode').getAttribute('data-differs'),null);
+    assert.equal(await value('DraftTokens'),'7 tokens');
+    assert.equal(await value('DmtpDir'),'auto');
+    assert.equal(await value('DmtpWeights'),'q8');
+    assert.equal(await value('DraftScreen'),'开启');
+    assert.equal(await value('Leviathan'),'开启');
 
     fixtureScenario={backend:'ninfer',props:{kvmem:{selected_tokens:16384,reserve_tokens:1024,sink_tokens:64,recent_tokens:128,
       host_payload_budget_bytes:4*1024**3,capabilities:{disk_budget_bytes:8*1024**3,ssd_enabled:true,max_active_requests:2,ngram_min_match:12}},

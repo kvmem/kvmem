@@ -1,7 +1,7 @@
 # 分层召回的启动与配置
 
-当前完成接入与模型验证的后端为 **NInfer dense Qwen 27B**。其他后端尚未交付分层实现；
-下述公共配置和能力协议为通用接口，启动器有字段或模板不代表所选后端已经支持。
+当前已完成接入与模型验证的组合包括 **NInfer dense Qwen 27B** 和 **PolyStrata CUDA Qwen4-35B-A3B**。
+下述公共配置和能力协议为通用接口，具体支持范围以所选 worker 的能力声明和运行时检查为准。
 未声明分层能力的 worker 会在启动前拒绝该策略。
 NInfer Layerwise 暂不支持同时加载 LoRA 或 control-vector，启动时会明确拒绝该组合；Legacy 保留原有支持。
 
@@ -19,6 +19,33 @@ Legacy 的评分器、聚合、graph alpha、LRFU 和 Query/replay 上限保存�
 检测中或检测失败时也暂不可选；检测失败后重新聚焦策略选择框会自动重试。
 可选只代表程序声明了分层能力，模型、KV 格式或草稿组合仍需检查配置。
 旧配置中的不可用策略（包括旧版 NInfer）保持原值并阻止启动；可切回 Legacy，已填写的参数仍会保留。
+
+## PolyStrata 上的 Qwen4
+
+**默认使用 Legacy。** 即使 worker 已声明分层能力，省略策略时也不会启用 Layerwise。
+新配置与未指定策略的旧配置保留原有评分参数。显式保存的策略仍按原配置执行。
+
+将 `RecallStrategy` 设为 `layerwise`，选单张 CUDA 显卡、`qwen4exp`、纯文本、并发 1、无草稿、RAM 历史。
+KV 支持 `q8_0` 和 `f16`，物理页为 32 或 64 token。建议从 4,096 的历史预算、2,048 的
+Reserve 和 2,048 的 Prefill 起步。Reserve 至少留三页。控制台可单独设置思考期采样。
+PolyStrata 的保留会话数可以超过 1，这些会话轮流使用同一个 GPU 执行槽。
+分层模式使用固定 KV 分配和同步采集。请保持 `STRATA_KVMEM_LAZY_KV` 和
+`KVMEM_ASYNC_CAPTURE` 未设置或为 `0`，显式指定 `1` 会在启动时被拒绝。
+
+使用普通多轮对话和原有历史复用。新问题所在页之前的完整历史达到预算时，对齐到该页起点，
+一次前向算到提示末尾，仅给真实用户问题打分。对齐后整段必须能装入一个原生 Prefill 批次，
+且长度不能超过 Reserve 减一页，超限会明确拒绝。起始长文档和未达到此历史门槛的输入走流式预填充。
+普通工具续写保留已接受的问题页，只在各层现有驻留页中整理。QSA 仍会在本层选页内进行稀疏筛选。
+
+**长文枚举要区分两种提问方式。** 把正文和末尾问题放在同一条首轮用户消息里时，
+消息起点前没有可供重选的长历史，日志为 `mode=prefill`，模型只能使用流式整理后的视图。
+应用若需要按独立问题重选冷页，可先发送档案并取得简短确认，再在同一对话发送问题。
+确认原生日志有实际历史复用、`mode=current_q` 和逐层的 `KVMEM_LAYER_Q`。
+单轮与双轮结果、跨页缺失和实际稀疏索引覆盖见[密集多针专项](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)。
+
+本路径使用原始位置 RoPE 和 eager 执行，暂不支持 HIP、SSD、视觉、批处理、多卡、MTP、DMTP 或 DFlash。
+启动命令、日志字段和测试方法见 [PolyStrata 集成说明](polystrata-integration.md#layerwise-on-cuda-qwen4)，
+实测结果见 [3080 Ti 验证记录](benchmarks/polystrata-layerwise-qwen4-20261215.md)。
 
 ## 紧凑 RoPE
 

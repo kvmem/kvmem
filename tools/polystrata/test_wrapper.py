@@ -27,6 +27,7 @@ class WrapperTest(unittest.TestCase):
             env.pop("STRATA_API_KEY", None)
             env.pop("STRATA_FATTN", None)
             env.pop("STRATA_FDEC", None)
+            env.pop("STRATA_POLY_MIRROR", None)
             def run(extra):
                 return subprocess.run(command+extra, capture_output=True, text=True, env=env,
                                       creationflags=0x08000000 if os.name == "nt" else 0)
@@ -34,6 +35,7 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(valid.returncode, 0, valid.stderr)
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FATTN'], '1')
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FDEC'], '1')
+            self.assertEqual(json.loads(valid.stdout)['env']['STRATA_POLY_MIRROR'], '0')
             native_args = json.loads(valid.stdout)['args']
             self.assertNotIn('--kvmem-cache-min-tokens',native_args)
             for minimum in ('0','4095','4096','4097','2147483647'):
@@ -55,13 +57,15 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(joined.returncode, 0, joined.stderr)
                 self.assertIn(option, json.loads(joined.stdout)['args'])
                 self.assertNotIn('--ram-experts-mib', json.loads(joined.stdout)['args'])
-            env.update(STRATA_FATTN='0', STRATA_FDEC='0')
+            env.update(STRATA_FATTN='0', STRATA_FDEC='0', STRATA_POLY_MIRROR='1')
             disabled = run([])
             self.assertEqual(disabled.returncode, 0, disabled.stderr)
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FATTN'], '0')
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FDEC'], '0')
+            self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_POLY_MIRROR'], '1')
             env.pop('STRATA_FATTN')
             env.pop('STRATA_FDEC')
+            env.pop('STRATA_POLY_MIRROR')
             for scorer in ('page-softmax', 'meanq-cosine'):
                 for alpha in ('0', '0.2'):
                     for history in ('--lrfu', '--no-lrfu'):
@@ -214,6 +218,63 @@ class WrapperTest(unittest.TestCase):
             # Incomplete exports must not fall back to another model's template.
             (tokenizer/"chat_template.jinja").unlink()
             self.assertEqual(run([]).returncode, 2)
+
+    def test_dmtp_admission_and_auto_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="polystrata dmtp ") as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "serve").mkdir(parents=True)
+            tokenizer = root / "tokenizer"
+            tokenizer.mkdir()
+            for path in (root/"worker.exe", root/"model.gguf", root/"mtp.gguf",
+                         source/"serve/server.py", source/"serve/kvmem.py",
+                         *(tokenizer/name for name in ("vocab.json","merges.txt","tokenizer.json","token_type.json","chat_template.jinja"))):
+                path.touch()
+            dmtp_dir = root / "dmtp"
+            dmtp_dir.mkdir()
+            (dmtp_dir / "config.json").write_text(json.dumps({"block_size": 8, "hidden_size": 2048, "tap_layers": [3, 19, 39]}), encoding="utf-8")
+            (dmtp_dir / "model.safetensors").write_bytes(b"{}")
+            command = [sys.executable, str(Path(__file__).with_name("server.py")), "--dry-run",
+                       "--source", str(source), "--worker", str(root/"worker.exe"), "--model", str(root/"model.gguf"),
+                       "--tokenizer", str(tokenizer), "--gpu", "GPU-12345678", "--context", "16384", "--budget", "4096", "--reserve", "8192"]
+            env = dict(os.environ)
+            env.pop("STRATA_API_KEY", None)
+            def run(extra):
+                return subprocess.run(command + extra, capture_output=True, text=True, env=env,
+                                      creationflags=0x08000000 if os.name == "nt" else 0)
+            # Explicit DMTP dir allows up to 7 drafts (window=8), composable with external MTP GGUF, draft-screen, leviathan.
+            ok = run(["--dmtp-dir", str(dmtp_dir), "--draft-model", str(root/"mtp.gguf"),
+                      "--dmtp-weights", "nvfp4", "--draft-screen", "--leviathan"])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            cfg = json.loads(ok.stdout)
+            self.assertTrue(cfg["kvmem_dmtp"])
+            self.assertEqual(cfg["kvmem_mtp_drafts_max"], 7)
+            argv = cfg["args"]
+            self.assertEqual(argv[argv.index("--window") + 1], "8")
+            self.assertIn("--kvmem-mtp", argv)
+            self.assertEqual(argv[argv.index("--dmtp") + 1], str(dmtp_dir.resolve()))
+            self.assertEqual(argv[argv.index("--dmtp-weights") + 1], "nvfp4")
+            self.assertEqual(argv[argv.index("--draft-model") + 1], str((root/"mtp.gguf").resolve()))
+            self.assertIn("--draft-screen", argv)
+            self.assertIn("--leviathan", argv)
+            # DMTP auto-detection finds adjacent dmtp/ directory.
+            auto_hit = run(["--dmtp-dir", "auto"])
+            self.assertEqual(auto_hit.returncode, 0, auto_hit.stderr)
+            self.assertTrue(json.loads(auto_hit.stdout)["kvmem_dmtp"])
+            # DMTP is solo-only and refuses concurrency > 1 or reserved raw --dmtp override.
+            self.assertEqual(run(["--dmtp-dir", str(dmtp_dir), "--concurrency", "2"]).returncode, 2)
+            self.assertEqual(run(["--", "--dmtp", str(dmtp_dir)]).returncode, 2)
+            self.assertEqual(run(["--", f"--dmtp={dmtp_dir}"]).returncode, 2)
+            self.assertEqual(run(["--mtp-drafts", "4"]).returncode, 2)
+            # When adjacent DMTP dir is removed, --dmtp-dir auto gracefully falls back to MTP-3.
+            (dmtp_dir / "model.safetensors").unlink()
+            auto_miss = run(["--dmtp-dir", "auto"])
+            self.assertEqual(auto_miss.returncode, 0, auto_miss.stderr)
+            miss_cfg = json.loads(auto_miss.stdout)
+            self.assertFalse(miss_cfg["kvmem_dmtp"])
+            self.assertEqual(miss_cfg["kvmem_mtp_drafts_max"], 3)
+            self.assertEqual(miss_cfg["args"][miss_cfg["args"].index("--window") + 1], "4")
+            self.assertIn("KVMEM_DMTP fallback=mtp", auto_miss.stderr)
 
 
 if __name__ == "__main__":

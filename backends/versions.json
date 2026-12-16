@@ -260,229 +260,249 @@
   },
   "polystrata": {
     "path": "backends/polystrata",
-    "upstream": "v0.2.20-poly.11",
-    "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
+    "upstream": "v0.2.20-poly.13",
+    "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "9ba9d2cd681099dd59e458526aec447d377e964e",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 24-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend. Opt-in native Layerwise for single-device CUDA qwen4exp with text, RAM, original positions, F16/Q8_0 and ordinary decode. Opt-in Windows HIP single-request Qwen4 decode for discrete wave32 RDNA 3 and 4.",
+    "patched_tree": "1bd26ad53d61b632dab7308fb7a2e9a623b1d1b6",
     "patches": [
       {
-        "id": "kvmem",
-        "path": "backends/patches/polystrata-poly11-kvmem.patch",
-        "sha256": "2eadc59f3f4cbc3103c91b5f9d8537dd900701e0350a347a544c86087391a244",
+        "id": "kvmem-core",
+        "path": "backends/patches/polystrata-poly13-kvmem-core.patch",
+        "sha256": "f6229be8b205ced9fe502bb0c4bcbfc857b363ca77e2b9019d3df35b916093e8",
         "requires": [],
-        "after_tree": "2d17219d6fa23ecdc8f80137fe2e2ed97b24b616",
-        "source": "KVMem engine integration rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3), preserving Qwen35MoE, Gemma 4, Inkling 2 Mini (FP16/FP8/Q8_0, Tier-2 attend_batch, dSpark graph replay), elastic experts, in-place D2D compaction, and live prefill progress."
+        "after_tree": "efc68d24fc9967270ba08201408d4907687411e1",
+        "source": "Core KVMem runtime (including QSA incomplete idx_pool tail clearing), CMake target integration, capture kernels, WDDM headroom budget policy, and GGUF special-token reader on PolyStrata v0.2.20-poly.13."
+      },
+      {
+        "id": "engine-runtime",
+        "path": "backends/patches/polystrata-poly13-engine-runtime.patch",
+        "sha256": "12e841daf1291e15b41a419516ac9d9d983d38d99f594916150fdecc2710594b",
+        "requires": [
+          "kvmem-core"
+        ],
+        "after_tree": "eaa74c5932ccde4714181d3858ed2f6359ffb05a",
+        "source": "Shared Engine lifecycle, KVMem draft/window/keep/read/reset boundaries (including target-MTP block drafter support for DMTP), bit-exact 8-row AVX2/VNNI IQ CPU experts for window 5..8, Windows WDDM shared-memory cap on pinned cold-expert mirrors, two_scratch_ lending, SoloHold/tool-refresh serve loop, --kvmem-plan-budget, --kvmem-capabilities, and --kv nvfp4 refusal under KVMem."
+      },
+      {
+        "id": "qwen4-kvmem-dmtp",
+        "path": "backends/patches/polystrata-poly13-qwen4-kvmem-dmtp.patch",
+        "sha256": "4b439e44373251c5f83533266ada281c7c6b5c4a196bafeb9da74f755e6ef73a",
+        "requires": [
+          "engine-runtime"
+        ],
+        "after_tree": "4d81033ea00da9b75f41c23d654ad40a83ca9e8f",
+        "source": "Qwen4-35B-A3B (qwen4exp) native KVMem planes, QSA indexer pool and PLE state checkpointing, plus KVMem + DMTP (--dmtp, window 2..8, compact-position cover, restore_extra_only DMTP reset)."
+      },
+      {
+        "id": "qwen35-gemma4-kvmem",
+        "path": "backends/patches/polystrata-poly13-qwen35-gemma4-kvmem.patch",
+        "sha256": "6c9f4a5c451849fb71b39ea30469d2fbd08859d0f50d91741711df87520959fb",
+        "requires": [
+          "qwen4-kvmem-dmtp"
+        ],
+        "after_tree": "0663f391897c853481e74be73afa1329f800d588",
+        "source": "Qwen3.5 MoE (qwen35moe) and Gemma 4 (gemma4) native KVMem integration."
+      },
+      {
+        "id": "inkling2-kvmem",
+        "path": "backends/patches/polystrata-poly13-inkling2-kvmem.patch",
+        "sha256": "73839f7942419b4494c1b92cb3b0deb8c9d20f950cfa670e60c8df88f29c5f7e",
+        "requires": [
+          "qwen35-gemma4-kvmem"
+        ],
+        "after_tree": "8bc6a7242a48014b5cca2f7fca1d72b6b51a79d2",
+        "source": "Inkling 2 Mini (inkling2_loop / inkling2) FP16/FP8/Q8_0 KVMem, Tier-2 attend_batch, dSpark, and vision integration."
+      },
+      {
+        "id": "kvmem-tests",
+        "path": "backends/patches/polystrata-poly13-kvmem-tests.patch",
+        "sha256": "3bacf5aba3caf88a96d6dfecac202b0ccd775970dc5289af86f957ab8a835504",
+        "requires": [
+          "inkling2-kvmem"
+        ],
+        "after_tree": "a1c615e96728626fef2ec28f54176024e9477634",
+        "source": "Native C++ KVMem qualification and parity test tools (including window 2..8 DMTP parity in poly_kvmem_mtp_test)."
       },
       {
         "id": "kvmem-frontend",
-        "path": "backends/patches/polystrata-poly11-kvmem-frontend.patch",
-        "sha256": "d4ba1831bcc6208d789f9b1b2e04437056656cb30d6260dc072903e67a80e370",
+        "path": "backends/patches/polystrata-poly13-kvmem-frontend.patch",
+        "sha256": "3307f2bca4264cf85e1345a52d07b90817dd547a878a6efdc65de30462570a71",
         "requires": [
-          "kvmem"
+          "kvmem-tests"
         ],
-        "after_tree": "13406388c825c134a10432f0a9637e14bb60d2c0",
-        "source": "KVMem Terminal frontend, monitor, live prefill progress, unified auto keep /props, multimodal GeneratedHistory, binary token IPC compatibility, and Windows non-elevated CreatePipe fix."
+        "after_tree": "9ca9389d349da83c44b05192a13cbc6166f897a6",
+        "source": "KVMem Terminal frontend, monitor, live prefill progress, unified auto keep /props, multimodal GeneratedHistory, HIP-only vision elastic guard, and serve Python test suites."
       },
       {
-        "id": "polystrata-qwen4-kvmem",
-        "path": "backends/patches/polystrata-poly11-polystrata-qwen4-kvmem.patch",
-        "sha256": "63409453124d1a702fef0032aaa8b666ac21a4d52ca7bfd84ca940b8aa522ef5",
+        "id": "kvmem-generic-user-anchor",
+        "path": "backends/patches/polystrata-poly13-kvmem-generic-user-anchor.patch",
+        "sha256": "50bbd92e20907d0dd8cb948f2e759cb348b7fae5a0c7af189d178abd55981ae6",
         "requires": [
           "kvmem-frontend"
         ],
-        "after_tree": "67408ff115a8fad9b710a4cea5d5dfba57d7ed68",
-        "source": "Qwen4 KVMem on poly.11's slot-ized caches: the planes and the page mass read the slot that owns the KV, and init_memory() refuses the looped model."
+        "after_tree": "9e08e6f643d16ccbf9c159fa95c6e09a71231b1b",
+        "source": "Client-agnostic multi-candidate user anchor fallback, unified cold-rebuild capture across tool/resident/pressure paths, ultra-short/multimodal anchor protection, and prompt/image anchor span remapping."
       },
       {
-        "id": "polystrata-kvmem-thinking-pressure",
-        "path": "backends/patches/polystrata-poly11-polystrata-kvmem-thinking-pressure.patch",
-        "sha256": "0ec103042bdd0b56f495e09db0dba15f992b52cb2fa7e4e4ba7a54ec52f7f8bc",
+        "id": "pascal-gtx16-compat",
+        "path": "backends/patches/polystrata-poly13-pascal-gtx16-compat.patch",
+        "sha256": "e41bfc4c8b1177156a9a40802725c3f13c199ae6c302144b74fd90db7a66ed88",
         "requires": [
-          "polystrata-qwen4-kvmem"
+          "kvmem-generic-user-anchor"
         ],
-        "after_tree": "ba0e5a8472138aca797afeee4ea634a4ec714442",
-        "source": "Index <...> special tokens across full GGUF vocabularies in gguf_reader.hpp, enable KVMem attention sampling inside <think> (--[no-]kvmem-sample-thinking, default on), protect active user query and trailing gen/tail blocks during decode pressure eviction, align ChatML default EOS with <|endoftext|> for zero-re-prefill #1053 reasoning_close_retry, and detect --kvmem-mtp/INFO mtp=1 in Service.has_mtp without forcing greedy sampling on PolyStrata KVMem."
+        "after_tree": "82742704d30fbb522e91a78760aa047550d31c6e",
+        "source": "Enable Pascal sm_60 (Tesla P100) and sm_61 (GTX 10-series / P40) CUDA 12 builds (guard __grid_constant__ and SM90 TMA under STRATA_EXPERIMENTAL_SM60; use STRATA_DP4A in inkling2.cu) and skip emulated sm_75 WMMA/MMA paths on Turing GPUs without physical Tensor Cores (GTX 16xx / MX450 / MX550) in strata-poly and strata-vision."
       },
       {
-        "id": "polystrata-vision-overlay",
-        "path": "backends/patches/polystrata-poly11-polystrata-vision-overlay.patch",
-        "sha256": "e8f6c717df1232149da0673aca1095fa6551c2e0314e881c5de64b0518d7045a",
+        "id": "prefill-kvmem-timing",
+        "path": "backends/patches/polystrata-poly13-prefill-kvmem-timing.patch",
+        "sha256": "5082aacf77d45ced9432d2a1929facc24ddac49a685d9279300b8c89ae698deb",
         "requires": [
-          "polystrata-kvmem-thinking-pressure"
+          "pascal-gtx16-compat"
         ],
-        "after_tree": "093b4a05b105c65e59c6832de5a9a6ab878b9ecb",
-        "source": "Unlock GPU elastic (on-demand) vision on CUDA strata-poly (restricting the stale non-elastic guard to HIP), guard PolyStrata tight-VRAM headroom with 16 MiB floor-rounding tolerance and clean CPU fallback + expert restore, add a 200 ms WDDM settle delay before expert refill on idle unload, report vision_residency/vision_elastic in /props, and add PolyElasticVision unit tests."
+        "after_tree": "79e316d350fb444a34e00cad89bb9e1f7e1fb9c0",
+        "source": "Split pure prefill compute time from KVMem management overhead (restore, paging/eviction, checkpoint, recall/tool-refresh) in strata-poly PP/DONE lines, serve timings, and monitor snapshots while preserving end-to-end prompt_ms."
       },
       {
-        "id": "kvmem-kv-ownership",
-        "path": "backends/patches/polystrata-poly11-kvmem-kv-ownership.patch",
-        "sha256": "92ce7917f3b21549e5408b713785a4d4a7a9002e6ec8012eb4ee5b54a4fa750d",
+        "id": "qwen4-kvmem-batch-prefix",
+        "path": "backends/patches/polystrata-poly13-qwen4-kvmem-batch-prefix.patch",
+        "sha256": "308c4e9535772c7f38c8662b9b22c66220e66b0eb7d7487937bae86db4158b65",
         "requires": [
-          "polystrata-vision-overlay"
+          "prefill-kvmem-timing"
         ],
-        "after_tree": "0631ad042abb83b16f4c4d244b09f5c78a74e2a3",
-        "source": "KVMem owns the KV budget: upstream KV growth and --vram-pool stay out under KVMem (STRATA_KVMEM_LAZY_KV=1 remains an explicit opt-in whose VRAM is not in the KVMem ledger)."
+        "after_tree": "ab6eeabe4cb5bc4af818fc309795ef54a5a8c035",
+        "source": "Resolve Qwen4 batch positions and capture keys and sampled feedback per sequence. Transfer the managed draft cursor with its KV and validate draft gap offsets."
       },
       {
-        "id": "kvmem-ledger",
-        "path": "backends/patches/polystrata-poly11-kvmem-ledger.patch",
-        "sha256": "3fd514a74f1fbfac27c0e1072f106675f5f5df2d54bd66da73a17d8accf10368",
+        "id": "async-capture",
+        "path": "backends/patches/polystrata-poly13-async-capture.patch",
+        "sha256": "ac0a80d96777f3569c9acf67e7db3fa5e652cdc7e77a60d172baeb943614a875",
         "requires": [
-          "kvmem-kv-ownership"
+          "qwen4-kvmem-batch-prefix"
         ],
-        "after_tree": "980a637848ddf8013a1cda972a33f97c3e02ffdc",
-        "source": "KVMem's memory ledger in one layer: the host tier and the SSD spill are reported against the RAM the load left, init_memory()'s own device/host buffers are accounted (KVMEM_AUX) and warned against upstream's margin, the base init_memory() states its real condition and Inkling 2's guard accepts HIP, and the whole KV payload plus those buffers are reserved before the expert arena is sized (KVMEM_LEDGER)."
+        "after_tree": "258a44ce031fbf239688d7fafd10634b20ba0a72",
+        "source": "Use MemorySession capture queues, NativeKvArchive writers and GraphSnapshot acceptance for asynchronous KV publication, continuous archival and host-backed refresh."
       },
       {
-        "id": "kvmem-budget-plan",
-        "path": "backends/patches/polystrata-poly11-kvmem-budget-plan.patch",
-        "sha256": "3c1ca59abc73f1d35007e3c1788605e79b3883fa52455240901f058771b94df9",
+        "id": "bounded-kv-growth",
+        "path": "backends/patches/polystrata-poly13-bounded-kv-growth.patch",
+        "sha256": "d77505ac2124f27186e8c604f46352df6217f3465ff2ee4249210bdebb459161",
         "requires": [
-          "kvmem-ledger"
+          "async-capture"
         ],
-        "after_tree": "5e85b9c73d8d64d2f8c9b58378f51369be44df09",
-        "source": "--kvmem-plan-budget loads once and quotes KVMEM_BUDGET_PLAN from the loaded card (budget, policy minimum, largest budget beside the expert arena and with it yielding, payload bytes per token, safety), then exits without a server; --kvmem-capabilities reports budget_planning_version."
+        "after_tree": "b697f9445c1eef322b6bd8ac47a2e874f60884c6",
+        "source": "Grow native KV mappings within the managed window. Allow the expert cache to use idle KV space and preserve compact addressing during paging and speculation."
       },
       {
-        "id": "kvmem-plane-q8",
-        "path": "backends/patches/polystrata-poly11-kvmem-plane-q8.patch",
-        "sha256": "783f04180cde3725c77212bc41256df8d2b5b0b497f75a713414c2e4f462d846",
+        "id": "batched-kv-capture",
+        "path": "backends/patches/polystrata-poly13-batched-kv-capture.patch",
+        "sha256": "08426df7f0db2375d9cff3238f9aa7482cc5c7460ea18f0403e3a34c25cfba1b",
         "requires": [
-          "kvmem-budget-plan"
+          "bounded-kv-growth"
         ],
-        "after_tree": "ba0a64d350e26f5368368c4706a4722029b825f5",
-        "source": "Qwen3.5 and Qwen4 attention read the q8 path a plane declares: the piece calls take upstream's stricter (kq8.codes && vq8.codes) test and the slot-ized Qwen4 paths read the slot's planes."
+        "after_tree": "f8ca9394f20e62c6dae33988edc0e6644c98889b",
+        "source": "Reuse native Q8 rows and batch accepted statistics at the logits barrier. Replay CUDA steps across staggered samples and account for decode steps between managed prompt chunks."
       },
       {
-        "id": "kvmem-admit",
-        "path": "backends/patches/polystrata-poly11-kvmem-admit.patch",
-        "sha256": "77b7189905ebf227327f5834656cc2ae455d65466b8fb62c5fe540c7fcfd2894",
+        "id": "resident-session-reuse",
+        "path": "backends/patches/polystrata-poly13-resident-session-reuse.patch",
+        "sha256": "0e11c49310ffd40722fad5f05b716d5833d0ae977c90e773a5aecf5f063daba8",
         "requires": [
-          "kvmem-plane-q8"
+          "batched-kv-capture"
         ],
-        "after_tree": "1ebb9fdd3235e50a03569d4f40bc2e2b28c13230",
-        "source": "Every request says at its admission whether it fits the card's KV cache or is answered from the bounded selected view (KVMEM_ADMIT), and a request over the Host tier is refused with its token and byte counts."
+        "after_tree": "7a48c581466a1a63c282b18e8e63c6928e8e19a2",
+        "source": "Allow direct prefill into a managed slot. Reuse exact immutable checkpoint rows across slot continuations and replay verified compact decode buckets."
       },
       {
-        "id": "kvmem-isolation",
-        "path": "backends/patches/polystrata-poly11-kvmem-isolation.patch",
-        "sha256": "0c4ecfacf42f145b953018962465632bc9ea2316f4a3199c5ba718ab17b0d993",
+        "id": "batched-continuations",
+        "path": "backends/patches/polystrata-poly14-batched-continuations.patch",
+        "sha256": "db1780669fe68b7f8b74ea82a16c7101db0cc290f1cf4c1f25a1880d128f08c8",
         "requires": [
-          "kvmem-admit"
+          "resident-session-reuse"
         ],
-        "after_tree": "3575aff474b4639a9369af2db33178bc93635936",
-        "source": "KVMem's own constructor refuses BasinKV, --kv-resident, Q4_0 and a layer split, so a bypassed option pass cannot run a cache KVMem cannot read; --kv-resident is no longer silently dropped before that refusal."
+        "after_tree": "3935f533731cf375f40b07b44cc1e4c39570b1d9",
+        "source": "Use the existing register top-k for managed segmented decode and fill long continuation batches sooner. Invalidate retained views on native writes and preserve yielded slot ownership."
       },
       {
-        "id": "kvmem-inkling-hip-capability",
-        "path": "backends/patches/polystrata-poly11-kvmem-inkling-hip-capability.patch",
-        "sha256": "36d73ebca683872d1327aa975332677c493e4f60841906a519209a2b3b318a7e",
+        "id": "state-staging",
+        "path": "backends/patches/polystrata-poly15-state-staging.patch",
+        "sha256": "191df6fc511f71df77881b55799ab1acc98aa7558ab82fafbc26b87703587525",
         "requires": [
-          "kvmem-isolation"
+          "batched-continuations"
         ],
-        "after_tree": "03198fb3b5c394fd12e37d361163feb3c6e7dfd7",
-        "source": "--kvmem-capabilities reports Inkling 2 with FP16/Q8_0 KV and the dSpark draft on HIP, which the engine's own guard already accepts there; the unqualified modes stay off."
+        "after_tree": "7813d9fab7b67c69bcd1d0a77a7d54005a1de19c",
+        "source": "Fill private state records through KVMem storage and reuse available pinned staging on restore."
       },
       {
-        "id": "kvmem-loop-refusal",
-        "path": "backends/patches/polystrata-poly11-kvmem-loop-refusal.patch",
-        "sha256": "67e000d3406ed9dd7b4576af609fc73e0a9525729f77fecf82f5780b82d2d3db",
+        "id": "qwen4-fast-batch",
+        "path": "backends/patches/polystrata-poly15-qwen4-fast-batch.patch",
+        "sha256": "515eac29300d0c40bf8aecb0a40e309a1b1d8a487ed99aec3e5f50710dfce2ed",
         "requires": [
-          "kvmem-inkling-hip-capability"
+          "state-staging"
         ],
-        "after_tree": "c3a8eec3e39dfc4dd361c0a3139a407055ea10a2",
-        "source": "KVMem refuses the looped Qwen4 model outright (--loop-adapter / --loop-passes / --loopcd-ref, and --loopcd-hidden for qwen4exp) at the option pass; --loopcd-hidden stays Inkling 2's own feature."
+        "after_tree": "105163f2f39ba1ae47684b94f8108b4791856408",
+        "source": "Opt-in Windows CUDA Qwen4 Q8_0 managed batched decode with sequence-aware whole-step graphs, buffered PLE reads, compact CPU expert transfers and exact top-k sampling candidates."
       },
       {
-        "id": "kvmem-regression-target",
-        "path": "backends/patches/polystrata-poly11-kvmem-regression-target.patch",
-        "sha256": "359760d04a4212cfaa8a288bd321a20e90b1435194cd8b13c042cfca42882624",
+        "id": "resident-query-checkpoint",
+        "path": "backends/patches/polystrata-poly13-resident-query-checkpoint.patch",
+        "sha256": "0065a07fc6fe7d01e2e8517e99a438e488a457faefad5beb032d3afa96968452",
         "requires": [
-          "kvmem-loop-refusal"
+          "qwen4-fast-batch"
         ],
-        "after_tree": "a27c167dd6a17ca8d634ac29a0d38ba0ee07fcf6",
-        "source": "poly_regression_test is built whenever a GPU backend is enabled, whatever STRATA_BUILD_TESTS says, so the CI jobs that configure it OFF still compile and link the cross-TU ABI / Inkling 2 / route_rows regression."
+        "after_tree": "98f2625a02733fc293c4949b28aadbcc752219cb",
+        "source": "Retain resident query boundaries for edits and retries. Account for cache admission under pressure and park the last eligible prefix when the final batch checkpoint does not fit."
       },
       {
-        "id": "kvmem-cuda-fixes",
-        "path": "backends/patches/polystrata-poly11-kvmem-cuda-fixes.patch",
-        "sha256": "cf24e75860e34aad41c8f768bec591152e16fecfd071a32deb663791386fa1ea",
+        "id": "worker-spin",
+        "path": "backends/patches/polystrata-poly13-worker-spin.patch",
+        "sha256": "6b3b0f41503a379ad8601150bd4b52f909228e94dfe2f7cb6e621c8209c60184",
         "requires": [
-          "kvmem-regression-target"
+          "resident-query-checkpoint"
         ],
-        "after_tree": "0f6fd64e051eb54bcf3dc23aa350bfa656d18df9",
-        "source": "Windows/CUDA fixes for poly.11: guard Qwen4::head_key KVMem branch against GDN layers to prevent 30-layer CUDA graph multiplication across buckets/MTP, keep kv_grow active only when CUDA elastic_enabled_ is true (preserving poly_elastic_test reclaim/headroom without affecting non-elastic archs), and let --kvmem-plan-budget borrow safety margin from the expert arena when DXGI/post-arena staging leaves free_b < safety."
+        "after_tree": "000ebb3ce3a8d8d1b215347d38b28ade8bb59e3b",
+        "source": "Shorten CPU expert waits in Windows CUDA and HIP builds and allow KVMEM_POLY_SPINS to tune them. Test worker and helper wakeups after idle intervals."
       },
       {
-        "id": "kvmem-external-mtp",
-        "path": "backends/patches/polystrata-poly11-kvmem-external-mtp.patch",
-        "sha256": "6bd237699a4a2ff1bd4e899517e1f50e64addcfa95c97b9195d1ff61d469f818",
+        "id": "native-layerwise",
+        "path": "backends/patches/polystrata-poly13-layerwise.patch",
+        "sha256": "d19fbd4761ca622a17f4cc6683438b3a3695190f2b5eae9ddccbcc885567be08",
         "requires": [
-          "kvmem-cuda-fixes"
+          "worker-spin"
         ],
-        "after_tree": "5e40af75d405277b770b3378484b6d4c36c1a93a",
-        "source": "Allow external homogeneous MTP GGUFs (both blk.<n_layer> and standalone blk.0 sidecar layout) to override embedded MTP heads on qwen4exp and qwen35moe under PolyStrata KVMem, preserve Qwen4 QSA compress_ratios on external MTP blocks, and advertise external_mtp_gguf in --kvmem-capabilities."
+        "after_tree": "baeee7568eff55347ea50d19a3f91dd4508c1085",
+        "source": "Opt-in CUDA qwen4exp current-layer Q, layer-local native KV/QSA and resident-only Pressure, history snapshots and QSA feedback tests."
       },
       {
-        "id": "kvmem-prefill-sampling",
-        "path": "backends/patches/polystrata-poly11-kvmem-prefill-sampling.patch",
-        "sha256": "998a28adf362f86303c049f1dafc5be630141913303bcad70b5d356382019507",
+        "id": "qwen4-fast-solo",
+        "path": "backends/patches/polystrata-poly13-qwen4-fast-solo.patch",
+        "sha256": "47fd9ec8abd701c9ee1dc3c537b24fae04865203e699b11e028f26dff3adb7f7",
         "requires": [
-          "kvmem-external-mtp"
+          "native-layerwise"
         ],
-        "after_tree": "ad6cb0c1c5f60373195f750d33d31b1320e48dee",
-        "source": "Relax KVMem prefill page_mass sampling stride from 32 to 128 and pass actual block_tokens in KvmemMemory::prepare_capture()."
+        "after_tree": "7ca28d2b067576dcb89a8aa9493920a609fd9077",
+        "source": "Accelerate managed Qwen4 single-request decode and small-batch projections on qualified Windows CUDA profiles. Separate host PLE and expert refill policies from per-operation device capabilities."
       },
       {
-        "id": "kvmem-checkpoint-retention",
-        "path": "backends/patches/polystrata-poly11-kvmem-checkpoint-retention.patch",
-        "sha256": "12d0d96ab89852258d8ec57bc5c275770d48cc5e0d2f646d44ab34e3ec3e3759",
+        "id": "hip-qwen4-solo",
+        "path": "backends/patches/polystrata-poly13-hip-qwen4-solo.patch",
+        "sha256": "5b9d84f1d33bd2fe8dea5e7a07f2352d03716305609d86d5f117eb1981183078",
         "requires": [
-          "kvmem-prefill-sampling"
+          "qwen4-fast-solo"
         ],
-        "after_tree": "92c562b8b5702371bacccde30474318c22e51437",
-        "source": "Raise PolyStrata KvmemHistory checkpoint slot limit from 3 to 5, clear stale QueryReplay flags on fork() and after freeze_and_rewind(), release non-Gemma query_checkpoint lease after rewind, guard optional captures with would_retain(), and add PolyStrata history/session fork+continuation regression tests."
+        "after_tree": "d019ac0ce4f8261fc864f12ce62ce0e47da71386",
+        "source": "Opt-in Windows HIP Qwen4 single-writer decode with buffered PLE, DMTP prefetch, wave32 Top-K, packed CPU expert rows, GR and output projections. Keep AMD memory policy."
       },
       {
-        "id": "kvmem-qwen4-two-scratch",
-        "path": "backends/patches/polystrata-poly11-kvmem-qwen4-two-scratch.patch",
-        "sha256": "8f0b8ecfe5bfb18a4529787a092a7ab3cdd32d5100532194a416ab01d57c7efe",
+        "id": "qwen4-batch-mtp",
+        "path": "backends/patches/polystrata-poly13-qwen4-batch-mtp.patch",
+        "sha256": "f45f1e627384ef64c45458a66225af184c241112e0f20db77967d20e91378a32",
         "requires": [
-          "kvmem-checkpoint-retention"
+          "hip-qwen4-solo"
         ],
-        "after_tree": "a70b76af37ec7a580967ee35decc0e628c6d60a7",
-        "source": "Enable two_scratch_ prefill scratch reclamation on qwen4exp under CUDA KVMem (including retained host sessions and homogeneous MTP), move xq_/q8_ batch buffers into prompt_map_, guard shared_scratch()/q8_few_ by card_rows() for 4-token MTP windows, and enforce WDDM/explicit vram-reserve headroom in take_prompt()/widen_stage()/carry_take()."
-      },
-      {
-        "id": "kvmem-prefill-cancel-recovery",
-        "path": "backends/patches/polystrata-poly11-kvmem-prefill-cancel-recovery.patch",
-        "sha256": "08b9ef6e8f27498d8c47016e57f970f9ab14a89f008b444f69c4cb2cd64c9039",
-        "requires": [
-          "kvmem-qwen4-two-scratch"
-        ],
-        "after_tree": "6fa38fb59739df2d06944675ac9366d1baeed2bd",
-        "source": "Periodic rolling PrefillProgress checkpoints (default 16384 tokens, env KVMEM_POLY_PREFILL_CHECKPOINT_INTERVAL), safe invalidated-session KvmemMemory::recover_checkpoint() without archiving half-written GPU rows, cancel-path recovery/preservation and engine.reset() host payload cleanup, plus history/session/snapshot cancel-recovery regression tests."
-      },
-      {
-        "id": "kvmem-thinking-hold",
-        "path": "backends/patches/polystrata-poly11-kvmem-thinking-hold.patch",
-        "sha256": "17f4eee052eacb0618888a5dbbd42830ab5b50d26662eee7ad0c7bbc1a64e6ad",
-        "requires": [
-          "kvmem-prefill-cancel-recovery"
-        ],
-        "after_tree": "66fe0074b63112d463de0f7b9ed18d883cda08a6",
-        "source": "Implement GEN/BGEN hold=N:ID and READY hold/holdb in strata-poly (solo decode + MTP window/fused-draft clamping + --batch slot SlotHold/dspark_step) so thinking-budget wrap-up stops at exact budget without overshooting managed_history and preserves zero-rollback live continuation and KVMEM_QUERY follow_up=1, with host unit tests, serve tests, and E2E verification harness."
-      },
-      {
-        "id": "kvmem-wddm-headroom-ram-guard",
-        "path": "backends/patches/polystrata-poly11-kvmem-wddm-headroom-ram-guard.patch",
-        "sha256": "c39cecf5ed19be7c637668b0ab4295fd8aead8b7f9ae6ed68544662975e59b50",
-        "requires": [
-          "kvmem-thinking-hold"
-        ],
-        "after_tree": "9ba9d2cd681099dd59e458526aec447d377e964e",
-        "source": "Preserve hot mapped cold-expert pages in shrink_host_ram() under default --ram-experts-mib -1 (guarding Windows KVMem h_res_ release by OS commit headroom >= 2 GiB), lower fixed-budget KVMem WDDM floor in vram_budget_config() from 1 GiB to 256 MiB (honoring larger explicit --vram-reserve-mib), and add bounded Windows steady-decode VRAM headroom borrowing for two_scratch_ under --elastic-experts-headroom with shared-memory spill and alloc backoff."
+        "after_tree": "1bd26ad53d61b632dab7308fb7a2e9a623b1d1b6",
+        "source": "Opt-in managed Qwen4 batch MTP for 2 to 8 CUDA slots with Q8_0 KV. Commit only accepted rows and keep per-request draft counters across slot transitions."
       }
     ]
   }

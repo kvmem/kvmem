@@ -28,6 +28,8 @@ module.exports=async({browser,base,info,stage})=>{
   await page.locator('[data-draft-state]').filter({hasText:'已自动保存'}).waitFor();await page.reload();await mode.waitFor({state:'attached'});await page.getByRole('tab',{name:'弹性专家'}).click();assert.equal(await ceiling.inputValue(),'512');assert.equal(await mode.inputValue(),'headroom');
   await page.locator('.l-native').evaluate(e=>e.open=true);await page.locator('[data-engine-arguments]').evaluate(e=>e.open=true);await raw.fill('[');assert.equal(await mode.isDisabled(),true);assert.equal(await raw.inputValue(),'[');
   await raw.fill('["--threads","4","--elastic-experts-headroom"]');assert.equal(await mode.inputValue(),'headroom');assert.equal(await ceiling.inputValue(),'128');assert.equal(await reserve.inputValue(),'512');
+  await raw.fill('["--threads","4","--elastic-experts-headroom","--elastic-headroom-mib","auto","--elastic-physical-reserve-mib","640"]');assert.equal(await mode.inputValue(),'headroom-auto');assert.equal(await ceiling.isDisabled(),true);assert.equal(await reserve.inputValue(),'640');
+  await mode.selectOption('headroom-auto');assert.deepEqual(await preview(),['--threads','4','--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','640']);
   await raw.fill('["--elastic-experts","--elastic-experts"]');assert.equal(await mode.isDisabled(),true);
   await raw.fill('["--threads","4","--elastic-experts"]');assert.equal(await mode.inputValue(),'workspace');assert.equal(await mode.isEnabled(),true);
   for(const backend of ['ninfer','llamacpp']){

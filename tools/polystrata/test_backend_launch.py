@@ -5,11 +5,24 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+
+
+CAPTURE = "KVMEM_ASYNC_CAPTURE"
+RETAIN = "KVMEM_POLY_RETAIN_VIEW"
+DIRECT = "KVMEM_POLY_DIRECT_SLOTS"
+COMPACT = "KVMEM_POLY_COMPACT_STEP"
+FAST = "KVMEM_POLY_QWEN4_FAST_BATCH"
+BATCH_KEYS = {CAPTURE, RETAIN, DIRECT, COMPACT, FAST}
+
+
+def batch_env(config):
+    return {k: v for k, v in config["env"].items() if k in BATCH_KEYS}
 
 
 class BackendLaunch(unittest.TestCase):
@@ -57,6 +70,63 @@ class BackendLaunch(unittest.TestCase):
         self.assertNotIn(str(path), cfg["args"])
         index = cfg["args"].index("--elastic-experts-headroom")
         self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
+
+    def test_layerwise_is_opt_in_even_for_supported_qwen4(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        base = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--draft-method", "none"]
+        profile = {
+            "available": True, "current_layer_q": True, "query_replay": False, "position_policy": "original",
+            "model_architectures": ["qwen4exp"], "max_devices": 1, "max_concurrency": 1,
+            "minimum_reserve_blocks": 3, "parallel_modes": ["single"], "kv_formats": ["f16", "q8_0"],
+            "speculative": {"none": {"available": True}},
+        }
+        caps = {"model_architectures": ["qwen4exp"], "recall_strategy_revision": 1,
+                "recall_strategies": {"legacy": {"available": True}, "layerwise": profile}}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for dry in (True, False):
+                with self.subTest(dry=dry):
+                    implicit = self.invoke(base, dry=dry, devices="0, GPU-12345678\n")
+                    legacy = self.invoke(base + ["--recall-strategy", "legacy"], dry=dry,
+                                         devices="0, GPU-12345678\n")
+                    argv = implicit["args"]
+                    self.assertEqual(argv, legacy["args"])
+                    self.assertEqual(implicit["env"], legacy["env"])
+                    self.assertNotIn("--kvmem-recall-strategy", argv)
+                    self.assertFalse(any("layerwise" in arg for arg in argv if arg.startswith("--")))
+                    for flag, value in (("--kvmem-score-agg", "mean"), ("--kvmem-query-scorer", "page-softmax"),
+                                        ("--kvmem-graph-alpha", "0.2")):
+                        self.assertEqual(argv[argv.index(flag) + 1], value)
+                    enabled = self.invoke(base + ["--recall-strategy", "layerwise"], dry=dry,
+                                          devices="0, GPU-12345678\n")["args"]
+                    self.assertEqual(enabled[enabled.index("--kvmem-recall-strategy") + 1], "layerwise")
+                    self.assertNotIn("--kvmem-query-scorer", enabled)
+                    self.assertNotIn("--kvmem-graph-alpha", enabled)
+
+    def test_layerwise_single_cuda_options(self):
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
+                "--recall-strategy", "layerwise", "--draft-method", "none", "--kv-type", "q8_0",
+                "--kvmem-block-tokens", "64", "--reserve", "1024", "--prefill", "2048",
+                "--layerwise-staging-mib", "8", "--layerwise-metadata-mib", "128"]
+        for enabled in (True, False):
+            flag = "--layerwise-sample-thinking" if enabled else "--no-layerwise-sample-thinking"
+            native = "--kvmem-layerwise-sample-thinking" if enabled else "--no-kvmem-layerwise-sample-thinking"
+            argv = self.invoke(base + [flag])["args"]
+            self.assertIn(native, argv)
+            self.assertIn("--no-draft", argv)
+            for key, value in (("recall-strategy", "layerwise"), ("layerwise-staging-mib", "8"),
+                               ("layerwise-metadata-mib", "128"), ("block-tokens", "64")):
+                self.assertEqual(argv[argv.index("--kvmem-" + key) + 1], value)
+            for key in ("query-max-tokens", "query-replay-max-tokens", "graph-alpha", "sample-thinking",
+                        "score-agg", "lrfu", "query-scorer"):
+                self.assertNotIn("--kvmem-" + key, argv)
+                self.assertNotIn("--no-kvmem-" + key, argv)
+        for extra in (["--concurrency", "2"], ["--kv-type", "int8"], ["--reserve", "128"],
+                      ["--layerwise-activation-disk-mib", "1"], ["--backend", "hip", "--gpu", "0"],
+                      ["--draft-method", "mtp", "--mtp-drafts", "2"],
+                      ["--", "--no-kvmem-layerwise-sample-thinking"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit) as err:
+                self.invoke(base + extra, dry=False)
+            self.assertEqual(err.exception.code, 2)
 
     def test_hip_handoff_skips_nvidia_and_keeps_ordinal(self):
         for dry in (True, False):
@@ -241,24 +311,160 @@ class BackendLaunch(unittest.TestCase):
                     self.invoke(bad)
                 self.assertEqual(err.exception.code, 2)
 
-    def test_qwen4_preserves_xhigh_sets_arch_and_enforces_guards(self):
-        import struct
+    def write_arch(self, arch, *, tensor=None):
         model = Path(self.directory.name) / 'model.gguf'
-        def write_arch(arch):
-            key = b'general.architecture'
-            val = arch.encode('utf-8')
-            raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
-                   + struct.pack('<Q', len(key)) + key
-                   + struct.pack('<IQ', 8, len(val)) + val)
-            model.write_bytes(raw)
+        key = b'general.architecture'
+        val = arch.encode('utf-8')
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, int(tensor is not None), 1)
+               + struct.pack('<Q', len(key)) + key
+               + struct.pack('<IQ', 8, len(val)) + val)
+        if tensor is not None:
+            # Layerwise checks the model through Inspection, including the tensor table.
+            name = tensor.encode('utf-8')
+            raw += struct.pack('<Q', len(name)) + name + struct.pack('<IQIQ', 1, 1, 0, 0)
+            raw += b'\0' * (-len(raw) % 32 + 4)
+        model.write_bytes(raw)
+
+    def test_async_capture_follows_worker_capacity_and_preserves_drafting(self):
+        self.write_arch("qwen4exp")
+        uuid = "GPU-12345678"
+        options = ["--gpu", uuid, "--kv-type", "q8_0", "--mtp-drafts", "3"]
+        caps = {"model_architectures": ["qwen4exp"]}
+        with mock.patch.dict(os.environ), mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for key in BATCH_KEYS:
+                os.environ.pop(key, None)
+            for n in (1, 2, 4, 8, 1):
+                with self.subTest(concurrency=n):
+                    argv = options + ["--concurrency", str(n)]
+                    preview = self.invoke(argv)
+                    live = self.invoke(argv, dry=False, devices="0, " + uuid + "\n")
+                    expected = {}
+                    if n > 1:
+                        expected = {CAPTURE: "1", RETAIN: "1"}
+                        if os.name == "nt":
+                            expected.update({FAST: "1", COMPACT: "1"})
+                    for cfg in (preview, live):
+                        self.assertEqual(batch_env(cfg), expected)
+                        self.assertIn("--kvmem-mtp", cfg["args"])
+                        self.assertNotIn("--batch-mtp", cfg["args"])
+                        i = cfg["args"].index("--kvmem-sessions")
+                        self.assertEqual(int(cfg["args"][i+1]), max(4, n+1))
+                    self.assertTrue(BATCH_KEYS.isdisjoint(os.environ))
+
+    def test_qwen4_batch_mtp_launch(self):
+        self.write_arch("qwen4exp")
+        base = ["--gpu", "GPU-12345678", "--kv-type", "q8_0"]
+        caps = {"model_architectures": ["qwen4exp"]}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for n in (2, 4, 8):
+                options = base + ["--concurrency", str(n), "--mtp-drafts", "3"]
+                preview = self.invoke(options + ["--batch-mtp"])
+                self.assertIs(preview["kvmem_batch_mtp"], True)
+                self.assertEqual(preview["args"].count("--batch-mtp"), 1)
+                self.assertIn("--kvmem-mtp", preview["args"])
+                self.assertEqual(preview["args"][preview["args"].index("--window") + 1], "4")
+            with self.assertRaises(SystemExit):
+                self.invoke(options + ["--batch-mtp"], dry=False)
+            caps["qwen4_batch_mtp"] = True
+            for extra in (["--batch-mtp"], ["--", "--batch-mtp", "--batch-mtp-cap", "4"]):
+                live = self.invoke(options + extra, dry=False, devices="0, GPU-12345678\n")
+                self.assertEqual(live["args"].count("--batch-mtp"), 1)
+                self.assertIn("--kvmem-mtp", live["args"])
+            self.assertIn("--batch-mtp-cap", live["args"])
+
+    def test_batch_mtp_console_contract(self):
+        from launcher.config import normalize
+        from launcher.worker import require_launch_features
+
+        def validate(backend, args):
+            payload = {"schema_version": 1, "parameters": {"Backend": backend, "WorkerArgs": args}}
+            return normalize(payload, ["polystrata", "llamacpp", "ninfer"])["parameters"]
+
+        flags = ["--elastic-experts-headroom", "--batch-mtp"]
+        params = validate("polystrata", flags)
+        self.assertEqual(params["WorkerArgs"], flags)
+        with self.assertRaisesRegex(ValueError, "batch-mtp"):
+            require_launch_features({}, params)
+        require_launch_features({"qwen4_batch_mtp": True}, params)
+        for backend in ("llamacpp", "ninfer"):
+            with self.assertRaises(ValueError):
+                validate(backend, ["--batch-mtp"])
+        with self.assertRaises(ValueError):
+            validate("polystrata", flags + ["--batch-mtp"])
+
+    def test_batch_mtp_requires_compatible_model_and_options(self):
+        gpu = ["--gpu", "GPU-12345678"]
+        base = gpu + ["--batch-mtp", "--concurrency", "2", "--kv-type", "q8_0", "--mtp-drafts", "1"]
+        self.write_arch("qwen35moe")
+        with self.assertRaises(SystemExit):
+            self.invoke(base)
+        self.write_arch("qwen4exp")
+        for extra in (["--concurrency", "1"], ["--kv-type", "f16"], ["--mtp-drafts", "0"],
+                      ["--backend", "hip", "--gpu", "0"], ["--prefill", "2"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.invoke(base + extra)
+        with mock.patch.dict(os.environ, STRATA_BATCH_MTP="1"):
+            with self.assertRaises(SystemExit):
+                self.invoke(gpu)
+            self.assertIn("--batch-mtp", self.invoke(base)["args"])
+
+    def test_async_capture_exclusions_and_overrides(self):
+        gpu = ["--gpu", "GPU-12345678"]
+        batch = ["--concurrency", "4", "--kv-type", "q8_0"]
+        with mock.patch.dict(os.environ):
+            for key in BATCH_KEYS:
+                os.environ.pop(key, None)
+            for arch in (None, "gemma4", "qwen35moe"):
+                if arch:
+                    self.write_arch(arch)
+                self.assertEqual(batch_env(self.invoke(gpu + batch)), {})
+            self.write_arch("qwen4exp")
+            for argv in (gpu + ["--concurrency", "2", "--kv-type", "f16"],
+                         ["--backend", "hip", "--gpu", "0"] + batch,
+                         gpu + batch + ["--disk-path", self.directory.name, "--disk-mib", "512"]):
+                with self.subTest(args=argv):
+                    self.assertEqual(batch_env(self.invoke(argv)), {})
+            expected = {CAPTURE: "1", COMPACT: "1"}
+            if os.name == "nt":
+                expected[FAST] = "1"
+            self.assertEqual(batch_env(self.invoke(gpu + batch + ["--retained-sessions", "1"])), expected)
+            expected.update({DIRECT: "1", RETAIN: "1"})
+            self.assertEqual(batch_env(self.invoke(gpu + batch)), expected)
+            os.environ.update({RETAIN: "0", DIRECT: "0", COMPACT: "0", FAST: "0"})
+            self.assertEqual(batch_env(self.invoke(gpu + batch)),
+                             {k: "1" if k == CAPTURE else "0" for k in BATCH_KEYS})
+            for key in BATCH_KEYS:
+                os.environ.pop(key, None)
+            os.environ[CAPTURE] = "0"
+            self.assertEqual(batch_env(self.invoke(gpu + batch)), {CAPTURE: "0"})
+            os.environ[FAST] = "1"
+            self.assertEqual(batch_env(self.invoke(gpu + batch)), {CAPTURE: "0", FAST: "1"})
+            os.environ[CAPTURE] = "1"
+            self.assertEqual(batch_env(self.invoke(gpu)), {CAPTURE: "1", FAST: "1"})
+
+    def test_compact_mtp_replay_requires_windows_fast_batch(self):
+        args = SimpleNamespace(concurrency=2, backend="cuda", kv_type="q8_0", disk_mib=0,
+                               recall_strategy="legacy", draft_model=None, mtp_drafts=3,
+                               history_reuse=True, retained_sessions=4)
+        resolve = self.launcher.batch_optimization_env
+        with mock.patch.dict(os.environ, {}, clear=True):
+            common = {CAPTURE: "1", RETAIN: "1"}
+            self.assertEqual(resolve(args, "qwen4exp", windows=False), common)
+            self.assertEqual(resolve(args, "qwen4exp", windows=True), {**common, FAST: "1", COMPACT: "1"})
+            os.environ[FAST] = "0"
+            self.assertEqual(resolve(args, "qwen4exp", windows=True), {**common, FAST: "0"})
+            os.environ[COMPACT] = "1"
+            self.assertEqual(resolve(args, "qwen4exp", windows=True), {**common, FAST: "0", COMPACT: "1"})
+
+    def test_qwen4_preserves_xhigh_sets_arch_and_enforces_guards(self):
         for arch, expected_alias in (('qwen4exp', 'kvmem-polystrata-qwen4'),
                                      ('gemma4', 'kvmem-polystrata-gemma4'),
                                      ('inkling2_loop', 'kvmem-polystrata-inkling2'),
                                      ('qwen35moe', 'kvmem-polystrata-qwen35')):
-            write_arch(arch)
+            self.write_arch(arch)
             cfg_alias = self.invoke(['--backend', 'hip', '--gpu', '0'])
             self.assertEqual(cfg_alias['model_name'], expected_alias)
-        write_arch('qwen4exp')
+        self.write_arch('qwen4exp')
         self.assertEqual(self.invoke(['--backend', 'hip', '--gpu', '0', '--model-alias', 'custom-q4'])['model_name'], 'custom-q4')
         for requested, expected in (('xhigh', 'xhigh'), ('max', 'xhigh'), ('medium', 'high'), ('minimal', 'low')):
             cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--reasoning-effort', requested])

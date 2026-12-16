@@ -105,6 +105,10 @@ class EngineSettingsTests(unittest.TestCase):
                 self.assertEqual(cpu['argv'][cpu['argv'].index('--vision-device') + 1], 'cpu')
                 self.assertNotIn('--vision-elastic', cpu['argv'])
 
+                mtp_default = self.plan(run_poly(shell, ['-SpeculativeMode', 'mtp']))
+                self.assertEqual(mtp_default['argv'][mtp_default['argv'].index('--mtp-drafts') + 1], '3')
+                self.assertEqual(mtp_default['effective_parameters']['DraftTokens'], 3)
+
                 # Reject overlay without -Vision, on AMD HIP, or with layerwise recall
                 self.assertNotEqual(run_poly(shell, ['-VisionResidency', 'overlay']).returncode, 0)
                 self.assertNotEqual(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',

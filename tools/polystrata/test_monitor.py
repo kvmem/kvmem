@@ -214,5 +214,80 @@ class MonitorTest(unittest.TestCase):
         finally:
             control.close()
 
+    def test_prefill_compute_and_kvmem_timing_split_live_and_recent(self):
+        from serve.server import Service, StrataEngine
+
+        class ScriptedLines:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            def get(self, *, timeout):
+                return self._lines.pop(0)
+
+        engine = StrataEngine.__new__(StrataEngine)
+        engine.batch, engine.gen = 0, 1
+        engine.cache_reuse = {}
+        engine.prefill_progress = None
+        engine.last = {}
+        engine._ctl_mode = 'solo'
+        engine.lines = ScriptedLines([
+            'CACHE_REUSE planned_cached_tokens=8192 actual_cached_tokens=8192 cache_source=own restore_path=continuation\n',
+            'RESUME 8192\n',
+            'PP 10240 16384 2000 1024.0 compute_ms=1024.0 kvmem_ms=976.0\n',
+            'T 42\n',
+            'DONE 16 16384 5000.0 320.0 stop 8 10 8192 50 60 0 0 0.0 8192 0 '
+            'planned_cached_tokens=8192 actual_cached_tokens=8192 cache_source=own cache_semantics_revision=2 '
+            'restore_path=continuation prefill_compute_ms=3200.0 kvmem_ms=1800.0 '
+            'kvmem_restore_ms=200.0 kvmem_paging_ms=900.0 kvmem_checkpoint_ms=100.0 kvmem_recall_ms=600.0\n',
+        ])
+        service = Service.__new__(Service)
+        service.engine = engine
+        service.status_lock = threading.Lock()
+        st = {'busy': True, 'started': time.time(), 'first_token': None, 'generated': 0,
+              'prompt_tokens': 16384, 'max_tokens': 64, 'kvmem_monitor_id': 'split-1',
+              '_kvmem_prefill_tracked': True}
+        service._begin_native_cache_observation(st)
+        tokens = []
+        control = engine._control(threading.Event(), tokens.append)
+        try:
+            self.assertIsNone(next(control))  # CACHE_REUSE
+            service._observe_native_cache(st, {})
+            self.assertIsNone(next(control))  # PP with compute_ms / kvmem_ms
+            service._observe_prefill_progress(st)
+            self.assertEqual(st['prefill_compute_ms'], 1024.0)
+            self.assertEqual(st['kvmem_ms'], 976.0)
+            self.assertFalse(next(control))   # T 42
+            with self.assertRaises(StopIteration):
+                next(control)                 # DONE
+        finally:
+            control.close()
+
+        self.assertEqual(engine.last['prefill_compute_ms'], 3200.0)
+        self.assertEqual(engine.last['kvmem_ms'], 1800.0)
+        self.assertEqual(engine.last['kvmem_restore_ms'], 200.0)
+        self.assertEqual(engine.last['kvmem_paging_ms'], 900.0)
+        self.assertEqual(engine.last['kvmem_checkpoint_ms'], 100.0)
+        self.assertEqual(engine.last['kvmem_recall_ms'], 600.0)
+
+        s = self.service()
+        now = time.time()
+        s.history = [{
+            'time': now - 5, 'duration_s': 5.3, 'finish': 'stop', 'output_tokens': 16,
+            'decode_tok_s': 50.0, 'kvmem_monitor_id': 'split-1',
+            'prompt_tokens': 16384, 'reused': 8192, 'prompt_read': 8192, 'prompt_ms': 5000.0,
+            'prefill_compute_ms': 3200.0, 'kvmem_ms': 1800.0,
+            'kvmem_restore_ms': 200.0, 'kvmem_paging_ms': 900.0,
+            'kvmem_checkpoint_ms': 100.0, 'kvmem_recall_ms': 600.0,
+        }]
+        rec = snapshot(s)['recent'][0]
+        self.assertAlmostEqual(rec['prefill_tps'], 8192 * 1000 / 5000.0)
+        self.assertAlmostEqual(rec['prefill_compute_tps'], 8192 * 1000 / 3200.0)
+        self.assertEqual(rec['prefill_compute_ms'], 3200.0)
+        self.assertEqual(rec['kvmem_ms'], 1800.0)
+        self.assertEqual(rec['kvmem_restore_ms'], 200.0)
+        self.assertEqual(rec['kvmem_paging_ms'], 900.0)
+        self.assertEqual(rec['kvmem_checkpoint_ms'], 100.0)
+        self.assertEqual(rec['kvmem_recall_ms'], 600.0)
+
 
 if __name__ == '__main__':unittest.main()

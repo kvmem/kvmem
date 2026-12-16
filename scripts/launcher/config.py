@@ -76,7 +76,7 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'Budget': 16384,
                 'Reserve': 2048,
                 'MaxTokens': 0,
-                'ThinkingBudget': 0,
+                'ThinkingBudget': 8192,
                 'ReasoningEffort': 'medium',
                 'PreserveThinking': True,
                 'HostMiB': 12288,
@@ -99,7 +99,7 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'RetainedSessions': 2,
                 'WorkerArgs': ['--elastic-experts-headroom',
                                '--elastic-headroom-mib',
-                               '128',
+                               'auto',
                                '--elastic-physical-reserve-mib',
                                '512']}}
 # Backward-compatible fallback for partial requests; the UI sends its full recipe.
@@ -116,12 +116,14 @@ ENGINE_DEFAULTS['radiance'] = {'Backend': 'radiance', 'Context': 262144, 'Budget
 STRINGS = {'StateCacheType', 'EmbeddingPlacement', 'WeightPlacement', 'RadianceHome', 'RocmPath', 'Tokenizer','PolystrataSource','Python','VisionWorker','Mmproj','Lora','QueryScorer','Backend', 'Model', 'Worker', 'Gpu', 'ListenHost', 'KvType', 'KvTypeK', 'KvTypeV', 'DiskPath',
            'VisionResidency',
            'DeviceProfile', 'ScoreAggregation', 'QueryScorer', 'ApiKey', 'ModelAlias', 'LogLevel',
-           'ChatTemplateFile', 'ThinkingMode', 'ReasoningEffort', 'SpeculativeMode', 'DraftPolicy', 'DraftModel'}
+           'ChatTemplateFile', 'ThinkingMode', 'ReasoningEffort', 'SpeculativeMode', 'DraftPolicy', 'DraftModel',
+           'DmtpDir', 'DmtpWeights'}
 INTEGERS = {'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'VramReserveMiB', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'Port',
             'MtpDrafts', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions',
             'VisionTokens', 'ThinkingBudget', 'SinkTokens', 'RecentTokens', 'DiskMiB', 'DraftTokens',
             'QueryMaxTokens', 'QueryReplayMaxTokens', 'ReplayMaxTokens', 'CheckpointExtraRecomputeTokens', 'CacheMinTokens'}
-BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel'}
+BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel',
+            'DraftScreen', 'Leviathan'}
 DECIMALS = {'LrfuLambda', 'LrfuTopFraction', 'GraphAlpha'}
 STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory'))
 INTEGERS.add("LayerwiseCheckpointTarget")
@@ -133,7 +135,7 @@ NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPT
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
                         '--attn-requant', '--expert-swaps', MCP_OPTIONS['polystrata']}}
-NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
+NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16', '--batch-mtp'}}
 
 
 def without_secrets(data):
@@ -252,12 +254,22 @@ def normalize(data, backends, *, path_root=None):
         raise ValueError('Concurrency must be 1..8')
     if p.get('ChatTemplateFile') and not Path(p['ChatTemplateFile']).is_file():
         raise ValueError('ChatTemplateFile must be an existing template file')
-    if 'SpeculativeMode' in p or 'DraftTokens' in p or 'DraftPolicy' in p or 'DraftModel' in p:
-        mode = p.get('SpeculativeMode', 'mtp' if p.get('MtpDrafts', 0) else 'none')
+    if p['Backend'] != 'polystrata' and {'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
+        raise ValueError('DMTP options configure PolyStrata only')
+    if 'DmtpWeights' in p and p['DmtpWeights'] not in {'auto', 'nvfp4', 'q8', 'bf16'}:
+        raise ValueError('DmtpWeights must be auto, nvfp4, q8 or bf16')
+    if p.get('DmtpDir'):
+        dmtp_raw = p['DmtpDir'].strip()
+        if dmtp_raw.lower() == 'auto':
+            p['DmtpDir'] = 'auto'
+        elif not Path(dmtp_raw).is_dir():
+            raise ValueError('DmtpDir must be an existing DMTP directory or "auto"')
+    if {'SpeculativeMode', 'DraftTokens', 'DraftPolicy', 'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
+        mode = p.get('SpeculativeMode', 'dmtp' if p.get('DmtpDir') else ('mtp' if p.get('MtpDrafts', 0) else 'none'))
         profile = SPECULATIVE_PROFILES[p['Backend']].get(mode)
         if profile is None:
             raise ValueError('Unsupported SpeculativeMode')
-        count = p.get('DraftTokens', p.get('MtpDrafts', 2 if mode == 'guess' else 5 if mode == 'dflash2' else (3 if p['Backend']=='radiance' else 4) if mode == 'mtp' else 0))
+        count = p.get('DraftTokens', p.get('MtpDrafts', 7 if mode == 'dmtp' else 2 if mode == 'guess' else 5 if mode == 'dflash2' else (3 if p['Backend'] in ('radiance', 'polystrata') else 4) if mode == 'mtp' else 0))
         if (p.get('RecallStrategy') == 'layerwise' and mode != 'none'
                 and 'DraftTokens' not in p and 'MtpDrafts' not in p):
             raise ValueError('Layerwise speculative decoding requires an explicit draft width')
@@ -268,12 +280,13 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('DraftTokens conflicts with MtpDrafts')
         if 'DraftPolicy' in p and 'AdaptiveMtp' in p and (policy == 'adaptive') != p['AdaptiveMtp']:
             raise ValueError('DraftPolicy conflicts with AdaptiveMtp')
-        if p['Backend'] == 'polystrata' and mode in ('mtp', 'guess'):
+        if p['Backend'] == 'polystrata' and mode in ('mtp', 'dmtp', 'guess'):
             policy = 'adaptive'
             p['DraftPolicy'] = policy
             p.pop('AdaptiveMtp', None)
         if mode == 'none':
-            if count or policy == 'adaptive' or p.get('NgramDrafts') or p.get('DraftModel'):
+            if (count or policy == 'adaptive' or p.get('NgramDrafts') or p.get('DraftModel')
+                    or p.get('DmtpDir') or p.get('DraftScreen') or p.get('Leviathan')):
                 raise ValueError('Disabled speculative decoding cannot have active draft options')
         else:
             if not 1 <= count <= profile['max_draft_tokens']:
@@ -364,10 +377,13 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('Attention requantization must use q5_0, q4_0 or iq4_nl')
             index += 1
             continue
+        if flag == '--elastic-headroom-mib' and args[index] == 'auto':
+            index += 1
+            continue
         if not re.fullmatch(r'\d{1,6}', args[index]):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
         if flag == '--elastic-headroom-mib' and not 0 <= int(args[index]) <= 1024:
-            raise ValueError('Elastic headroom must be 0..1024 MiB')
+            raise ValueError('Elastic headroom must be 0..1024 MiB or auto')
         if flag == '--elastic-physical-reserve-mib' and not 256 <= int(args[index]) <= 4096:
             raise ValueError('Elastic physical reserve must be 256..4096 MiB')
         index += 1

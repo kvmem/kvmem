@@ -2,6 +2,11 @@
 #include "kvmem/raw_kv_store.hpp"
 
 #include <algorithm>
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <cpuid.h>
+#include <immintrin.h>
+#define KVMEM_RECALL_F16C 1
+#endif
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -327,6 +332,54 @@ float recall_fp16(float value) {
     return value;
 }
 
+namespace {
+// Keep the scalar qualification path as the authority for exceptional
+// values, subnormal rounding, and platforms without vector conversion.
+uint16_t recall_bits(float value) {
+    const float rounded = recall_fp16(value);
+    uint32_t bits;
+    std::memcpy(&bits, &rounded, sizeof(bits));
+    const uint16_t sign = uint16_t((bits >> 16) & 0x8000u);
+    const uint32_t magnitude = bits & 0x7fffffffu;
+    if (magnitude < 0x38800000u)
+        return uint16_t(sign | uint16_t(std::ldexp(std::abs(rounded), 24)));
+    return uint16_t(sign | ((magnitude - 0x38000000u) >> 13));
+}
+
+#if defined(KVMEM_RECALL_F16C)
+bool have_recall_f16c() {
+    unsigned a, b, c, d;
+    return __builtin_cpu_supports("avx") && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
+}
+
+__attribute__((target("avx,f16c")))
+size_t convert_recall_vectors(const float* src, uint16_t* dst, size_t count) {
+    const __m256 sign = _mm256_set1_ps(-0.f);
+    // 65520 is the first magnitude that rounds to infinity in binary16.
+    const __m256 limit = _mm256_set1_ps(65520.f);
+    size_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        const __m256 valid = _mm256_cmp_ps(_mm256_andnot_ps(sign, v), limit, _CMP_LT_OQ);
+        if (_mm256_movemask_ps(valid) != 255) break;
+        const __m128i packed = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+        std::memcpy(dst + i, &packed, sizeof(packed));
+    }
+    return i;
+}
+#endif
+} // namespace
+
+void pack_recall_fp16(const float* src, uint16_t* dst, size_t count) {
+    check(!count || (src && dst), "missing FP16 recall operands");
+    size_t i = 0;
+#if defined(KVMEM_RECALL_F16C)
+    static const bool vectorized = have_recall_f16c();
+    if (vectorized) i = convert_recall_vectors(src, dst, count);
+#endif
+    for (; i < count; ++i) dst[i] = recall_bits(src[i]);
+}
+
 std::vector<double> page_softmax_scores(const RawKvStore& keys, PageQueryView q,
                                       const QueryScoreFrame& frame, GqaScoreAggregation aggregation) {
     check(aggregation == GqaScoreAggregation::Mean || aggregation == GqaScoreAggregation::Max,
@@ -499,6 +552,46 @@ GraphSnapshot prepare_graph_accept(const GraphSnapshot& before, uint64_t begin, 
     if (next.bytes() > max_bytes) throw std::length_error("graph session budget exceeded before publication");
     next.reserve_extra(0);
     return next;
+}
+
+void GraphSnapshot::accept(RawKvStore& store, uint64_t begin, uint32_t accepted, size_t feedback_bytes,
+    const std::vector<AcceptedAttentionRow>& attention, const float* keys,
+    size_t layer_stride, uint32_t rows_per_layer, size_t graph_budget) {
+    const auto& cfg = store.config();
+    check(keys && accepted && begin <= UINT32_MAX - accepted && begin == accepted_through &&
+          cfg.block_tokens && block_tokens == cfg.block_tokens && (!rows_per_layer || accepted <= rows_per_layer),
+          "invalid accepted KV prefix");
+    const uint32_t end = uint32_t(begin) + accepted;
+    const uint32_t blocks = (end - 1) / block_tokens + 1;
+    const size_t width = cfg.n_embd_k;
+    const size_t groups = blocks - begin / block_tokens;
+    check(width && layer_stride / width >= (rows_per_layer ? rows_per_layer : groups),
+          "short key staging stride");
+    check(cfg.n_layer && layer_stride <= SIZE_MAX / sizeof(float) / cfg.n_layer,
+          "invalid key staging size");
+
+    // Validate the attention rows and graph budget before touching the key index.
+    auto next = prepare_graph_accept(*this, begin, end, attention, graph_budget);
+    next.include_feedback(feedback_bytes);
+    store.ensure_blocks(blocks);
+    std::vector<float> sum(rows_per_layer ? width : 0);
+    for (uint32_t layer = 0; layer < cfg.n_layer; ++layer) {
+        const float* data = keys + layer * layer_stride;
+        for (uint32_t at = uint32_t(begin); at < end;) {
+            const auto take = std::min(block_tokens - at % block_tokens, end - at);
+            if (rows_per_layer) {
+                // Match pre-reduced packets even for an existing partial block:
+                // round the new rows together before adding to the saved sum.
+                std::fill(sum.begin(), sum.end(), 0.f);
+                for (uint32_t row = 0; row < take; ++row)
+                    for (size_t d = 0; d < width; ++d) sum[d] += data[row * width + d];
+            }
+            store.write_layer_mean_sum(at, take, layer, rows_per_layer ? sum.data() : data);
+            data += (rows_per_layer ? take : 1) * width;
+            at += take;
+        }
+    }
+    *this = std::move(next);
 }
 
 std::vector<double> propagate_query_scores(const std::vector<double>& raw,

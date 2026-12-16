@@ -139,6 +139,17 @@
     "{0} · {1}%": "{0} · {1}%",
     "新算 {0} / {1} tokens": "New {0} / {1} tokens"
   });
+  Object.assign(en, {
+    "KVMem 耗时": "KVMem time",
+    "预填充 tok/s": "Prefill tok/s",
+    "KV耗时": "KV time",
+    "开启 KVMem 时，预填充速度仅计模型纯前向计算；KVMem 耗时包含历史恢复、换页/驱逐、检查点与召回刷新。": "With KVMem enabled, prefill speed measures pure forward compute; KVMem time covers history restore, paging/eviction, checkpoints, and recall/tool refresh.",
+    "预填充 {0}s · KVMem {1}s · 首 token {2}s": "Prefill {0}s · KVMem {1}s · First token {2}s",
+    "预填充中 · 纯计算 {0}s · KVMem {1}s": "Prefilling · Compute {0}s · KVMem {1}s",
+    "纯预填充 {0} tok/s（{1}s） · 端到端有效 {2} tok/s": "Pure prefill {0} tok/s ({1}s) · Effective end-to-end {2} tok/s",
+    "KVMem 处理 {0}s（恢复 {1}s · 换页/驱逐 {2}s · 检查点 {3}s · 召回/刷新 {4}s）": "KVMem overhead {0}s (restore {1}s · paging/eviction {2}s · checkpoints {3}s · recall/refresh {4}s)",
+    "KVMem 处理 {0}s": "KVMem overhead {0}s"
+  });
   let language = "zh-CN";
   try { if (localStorage.getItem("kvmem-monitor-language") === "en") language = "en"; } catch {}
   // A language-specific launcher overrides a saved preference for this opening.

@@ -1173,6 +1173,155 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
                 self.assertFalse(bad['can_start'], bad)
                 self.assertIn('poly_vision_overlay_hip', {c['code'] for c in bad['checks'] if c['status'] == 'error'})
 
+    def test_polystrata_qwen4_dmtp_validation(self):
+        q4_with_mtp = self.root / 'qwen4-mtp.gguf'
+        gguf(q4_with_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
+                                'qwen4exp.block_count': 41, 'qwen4exp.nextn_predict_layers': 1},
+             tensor='blk.40.nextn.eh_proj.weight')
+        q4_no_mtp = self.root / 'qwen4-plain.gguf'
+        gguf(q4_no_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
+                              'qwen4exp.block_count': 40})
+        ext_mtp = self.root / 'mtp-qwen4.gguf'
+        gguf(ext_mtp, meta={'general.architecture': 'qwen4exp'}, tensor='blk.0.nextn.eh_proj.weight')
+        dmtp_dir = self.root / 'dmtp'
+        dmtp_dir.mkdir()
+        (dmtp_dir / 'config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'],
+            'hidden_size': 2048,
+            'block_size': 8,
+            'dflash_config': {'mtp_prefix': True, 'mtp': True},
+        }), encoding='utf-8')
+        (dmtp_dir / 'model.safetensors').write_bytes(b'{}')
+
+        # request_parameters accepts DraftScreen/Leviathan booleans and rejects non-bool values
+        poly = health.request_parameters({
+            'schema_version': 1,
+            'parameters': {
+                'Backend': 'polystrata', 'SpeculativeMode': 'dmtp', 'DraftTokens': 7,
+                'DmtpDir': 'auto', 'DmtpWeights': 'auto', 'DraftScreen': False, 'Leviathan': True,
+            },
+        })
+        self.assertIs(poly['DraftScreen'], False)
+        self.assertIs(poly['Leviathan'], True)
+        for bad in ({'DraftScreen': 'false'}, {'DraftScreen': 1}, {'Leviathan': 'true'}, {'Leviathan': 0}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                health.request_parameters({'schema_version': 1, 'parameters': {'Backend': 'polystrata', **bad}})
+
+        # Embedded MTP + valid DMTP directory + UI checkbox booleans passes
+        ok = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                          DmtpDir=str(dmtp_dir), DmtpWeights='auto', DraftScreen=False, Leviathan=True)
+        self.assertTrue(ok['can_start'], ok)
+        self.assertEqual(ok['features'].get('dmtp'), 'present')
+        self.assertIn('poly_dmtp', {c['code'] for c in ok['checks'] if c['status'] == 'pass'})
+
+        # External MTP GGUF + DMTP directory on a plain Qwen4 GGUF passes
+        ok_ext = self.inspect(q4_no_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                              DraftModel=str(ext_mtp), DmtpDir=str(dmtp_dir))
+        self.assertTrue(ok_ext['can_start'], ok_ext)
+        self.assertEqual(ok_ext['features'].get('mtp'), 'external')
+        self.assertEqual(ok_ext['features'].get('dmtp'), 'present')
+
+        # Plain Qwen4 without embedded or external MTP rejects DMTP
+        no_mtp = self.inspect(q4_no_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                              DmtpDir=str(dmtp_dir))
+        self.assertFalse(no_mtp['can_start'])
+        self.assertIn('poly_dmtp_requires_mtp', {c['code'] for c in no_mtp['checks'] if c['status'] == 'error'})
+
+        # Geometry mismatch is rejected
+        bad_geo_dir = self.root / 'other' / 'dmtp_bad_geo'
+        bad_geo_dir.mkdir(parents=True)
+        (bad_geo_dir / 'config.json').write_text(json.dumps({
+            'hidden_size': 4096, 'dflash_config': {'mtp_prefix': True},
+        }), encoding='utf-8')
+        (bad_geo_dir / 'model.safetensors').write_bytes(b'{}')
+        bad_geo = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                               DmtpDir=str(bad_geo_dir))
+        self.assertFalse(bad_geo['can_start'])
+        self.assertIn('poly_dmtp_geometry_mismatch', {c['code'] for c in bad_geo['checks'] if c['status'] == 'error'})
+
+        # Non-Qwen4 architecture rejects DMTP
+        q35 = self.root / 'q35.gguf'
+        gguf(q35, meta={'general.architecture': 'qwen35moe'})
+        bad_arch = self.inspect(q35, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                                DmtpDir=str(dmtp_dir))
+        self.assertFalse(bad_arch['can_start'])
+        self.assertIn('poly_dmtp_arch_unsupported', {c['code'] for c in bad_arch['checks'] if c['status'] == 'error'})
+
+        # Auto discovery finds adjacent dmtp/, and gracefully warns/falls back when absent
+        ok_auto = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                               DmtpDir='auto')
+        self.assertTrue(ok_auto['can_start'], ok_auto)
+        self.assertEqual(ok_auto['features'].get('dmtp'), 'present')
+        (dmtp_dir / 'model.safetensors').unlink()
+        auto_fallback = self.inspect(q4_with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='dmtp', DraftTokens=7,
+                                     DmtpDir='auto')
+        self.assertTrue(auto_fallback['can_start'], auto_fallback)
+        self.assertIn('poly_dmtp_auto_fallback', {c['code'] for c in auto_fallback['checks'] if c['status'] == 'warning'})
+
+    def test_polystrata_passive_vision_auto_detection(self):
+        model_dir = self.root / 'qwen4_vis'
+        model_dir.mkdir()
+        model = model_dir / 'qwen4.gguf'
+        gguf(model, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048})
+        proj = model_dir / 'mmproj-F16.gguf'
+        gguf(proj, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                         'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 2048})
+        cuda_dir = self.root / 'cuda_bin'
+        cuda_dir.mkdir()
+        cuda_worker = cuda_dir / 'strata-poly.exe'
+        cuda_worker.write_bytes(b'worker')
+        # Missing strata-vision.exe -> passive probe stays external, never errors
+        no_vworker = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                                  Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(no_vworker['can_start'], no_vworker)
+        self.assertEqual(no_vworker['features']['vision'], 'external')
+        self.assertFalse(no_vworker['model'].get('vision_auto_ready'))
+
+        # Present strata-vision.exe + matching mmproj -> vision_auto_ready + overlay supported on single NVIDIA GPU
+        (cuda_dir / 'strata-vision.exe').write_bytes(b'vision')
+        ready = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                             Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(ready['can_start'], ready)
+        self.assertEqual(ready['features']['vision'], 'present')
+        self.assertTrue(ready['model'].get('vision_auto_ready'))
+        self.assertTrue(ready['model'].get('vision_overlay_supported'))
+        self.assertEqual(ready['model'].get('mmproj'), str(proj))
+
+        # AMD HIP worker -> vision_auto_ready=True but vision_overlay_supported=False
+        hip_dir = self.root / 'hip_bin'
+        hip_dir.mkdir()
+        hip_worker = hip_dir / 'strata-poly.exe'
+        hip_worker.write_bytes(b'worker')
+        (hip_dir / 'amdhip64_7.dll').write_bytes(b'hip')
+        (hip_dir / 'strata-vision.exe').write_bytes(b'vision')
+        hip_ready = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                                 Worker=str(hip_worker), Gpu='GPU-00000000000000000000000000000001')
+        self.assertTrue(hip_ready['can_start'], hip_ready)
+        self.assertTrue(hip_ready['model'].get('vision_auto_ready'))
+        self.assertFalse(hip_ready['model'].get('vision_overlay_supported'))
+
+        # Incompatible mmproj (wrong projection_dim) -> passive probe stays external and never blocks text launch
+        bad_dir = self.root / 'qwen4_bad_vis'
+        bad_dir.mkdir()
+        bad_model = bad_dir / 'qwen4.gguf'
+        gguf(bad_model, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048})
+        gguf(bad_dir / 'mmproj-wrong.gguf', meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                                                  'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 4096})
+        bad_probe = self.inspect(bad_model, 'polystrata', KvType='q8_0', Vision=False,
+                                 Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(bad_probe['can_start'], bad_probe)
+        self.assertEqual(bad_probe['features']['vision'], 'external')
+        self.assertFalse(bad_probe['model'].get('vision_auto_ready'))
+
+        # Ambiguous multiple mmproj files -> passive probe stays external
+        gguf(model_dir / 'mmproj-BF16.gguf', meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                                                   'clip.projector_type': 'qwen3vl_merger', 'clip.vision.projection_dim': 2048})
+        ambig = self.inspect(model, 'polystrata', KvType='q8_0', Vision=False,
+                             Worker=str(cuda_worker), Gpu='GPU-00000000-0000-0000-0000-000000000001')
+        self.assertTrue(ambig['can_start'], ambig)
+        self.assertEqual(ambig['features']['vision'], 'external')
+        self.assertFalse(ambig['model'].get('vision_auto_ready'))
+
 
 if __name__ == '__main__':
     unittest.main()

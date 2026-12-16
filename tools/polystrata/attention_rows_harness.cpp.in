@@ -46,7 +46,7 @@ struct Memory {
 struct Row { int seq; int64_t pos; void* snap = nullptr; };
 struct Block {
     bool gdn = false;
-    int wq = 0, wk = 0, wv = 0, wo = 0, q_norm = 0, k_norm = 0, memory_layer = 0;
+    int wq = 0, wk = 0, wv = 0, wo = 0, q_norm = 0, k_norm = 0, memory_layer = 0, basin_layer = -1;
     uint16_t* keys = nullptr; uint16_t* vals = nullptr;
     int8_t* k_codes = nullptr; int8_t* v_codes = nullptr;
     uint16_t* k_scales = nullptr; uint16_t* v_scales = nullptr;
@@ -76,18 +76,19 @@ template<class... A> void store_q8_at(A...) {}
 template<class... A> void store_f16_at(A...) {}
 template<class... A> void mul_sigmoid(A...) {}
 float* fp(int) { return nullptr; }
-template<class... A> bool fdec_f16(float* q, uint16_t*, uint16_t*, int64_t pos, int n,
+template<class... A> bool fdec_f16(const float* q, uint16_t*, uint16_t*, int64_t pos, int n,
                                   const long long*, int room, A...) {
     launches.push_back({int(q-query_base), n, room, pos, true});
     return accept_fast;
 }
-template<class... A> bool fdec_q8(float* q, Kvq8, Kvq8, int64_t pos, int n,
+template<class... A> bool fdec_q8(const float* q, Kvq8, Kvq8, int64_t pos, int n,
                                 const long long*, int room, A...) {
     launches.push_back({int(q-query_base), n, room, pos, true});
     return accept_fast;
 }
-void attend(float* q, uint16_t*, uint16_t*, int64_t pos, int n, float*, int, float*,
-            int, int, int, float, void*, int, int, bool, const long long*, int room, int, Kvq8, Kvq8) {
+void attend(const float* q, uint16_t*, uint16_t*, int64_t pos, int n, float*, int, float*,
+            int, int, int, float, void*, int, int, bool, const long long*, int room, int, Kvq8, Kvq8,
+            void* = nullptr, size_t = 0) {
     launches.push_back({int(q-query_base), n, room, pos, false});
 }
 
@@ -95,6 +96,8 @@ struct Engine {
     int capacity = 2048, bound_ = 0;
     int64_t pos_ = 0;
     bool memory_ready_ = false;
+    bool memory_step_capture_ = false;
+    std::array<int, 1> layers_{};
     Memory memories[3]; Memory* memory_ = nullptr;
     int cache_capacity() const { return capacity; }
     int64_t cache_position() const { return memory_ ? memory_->compact_position(pos_) : pos_; }
@@ -113,7 +116,7 @@ struct Qwen35 : Engine {
         memory_stats_stride_=1, memory_groups_=1, memory_page_stride_=1, n_layer_=1;
     float theta_scale_=1, rms_eps_=1;
     void* st_=nullptr;
-    bool draft_=false, fdec_=true, memory_drafting_=false;
+    bool draft_=false, fdec_=true, memory_drafting_=false, recording_=false, direct_=false;
     int64_t fdec_from_=0;
     struct {
         KvFmt kv_format=KvFmt::kFp16;
@@ -121,8 +124,23 @@ struct Qwen35 : Engine {
         struct { int block_tokens=32, budget=0; } memory;
     } opt_;
     size_t kv_rs_ = 0;
-    struct BasinKv { int64_t resident_tokens() const { return 0; } };
-    BasinKv* basinkv_ = nullptr;
+    struct BasinKvPool {
+        struct Config { int block_size = 64; };
+        int resident_tokens() const { return 0; }
+        uint16_t* hot_k(int) { return nullptr; }
+        uint16_t* hot_v(int) { return nullptr; }
+        const long long* d_eff_pos(int) { return nullptr; }
+        Config config() const { return {}; }
+        int64_t effective_pos(int64_t p) const { return p; }
+        template<class... A> void pad_zeros_to(A...) {}
+        template<class... A> void append_decode_token_graph_f32(A...) {}
+        template<class... A> void append_decode_token_f32(A...) {}
+        template<class... A> void submit_lookahead_graph_f32(A...) {}
+        template<class... A> void submit_lookahead_f32(A...) {}
+    };
+    BasinKvPool* basinkv_ = nullptr;
+    const BasinKvPool* basinkv_cur() const { return basinkv_; }
+    BasinKvPool* basinkv_of(int) { return basinkv_; }
     bool basinkv_on() const { return false; }
     int kv_ring() const { return 0; }
     template<class... A> void store_ring(A...) { throw std::logic_error("unexpected streaming cache"); }
@@ -131,7 +149,8 @@ struct Qwen35 : Engine {
     void* seq_buf(int, const void* p) { return const_cast<void*>(p); }
     int head_key(int il, int n) const;
     void attn_rows(Block& B, int il, int n);
-    std::vector<int> graph_key(const std::vector<Row>& rows, bool with_guesses) {
+    std::vector<int> graph_key(const std::vector<Row>& rows, bool with_guesses,
+                               const std::vector<int>& step_head_keys = {}) {
         const int R=int(rows.size()), il=0;
         std::vector<int> key, rseq;
         std::vector<int64_t> at;
@@ -188,6 +207,21 @@ int main() {
                     engine.bound_=rows.back().seq; engine.memory_=engine.sequence_memory(engine.bound_);
                     engine.pos_=rows.back().pos-(window-1);
                     const auto key=engine.graph_key(rows,window==2);
+                    if (memory) {
+                        std::vector<int> heads;
+                        for (const auto& row : rows) {
+                            engine.memory_=engine.sequence_memory(row.seq);
+                            engine.pos_=row.pos;
+                            heads.push_back(engine.head_key(0,1));
+                        }
+                        engine.memory_step_capture_=true;
+                        auto cached=engine.graph_key(rows,false,heads);
+                        engine.memory_step_capture_=false;
+                        if (cached.size()!=key.size() || key.at(1)!=0 || cached.at(1)!=1)
+                            throw std::runtime_error("step capture must use a separate graph");
+                        cached[1]=0;
+                        if (cached!=key) throw std::runtime_error("precomputed per-slot key mismatch");
+                    }
                     launches.clear();
                     engine.attn_rows(engine.blocks_[0],0,int(rows.size()));
                     const int per_sequence=path==1?2:1;

@@ -85,6 +85,10 @@ def render_script(plan, lock_path, secret_ref=None):
         if value:
             lines.append('[[ -f ' + shlex.quote(value) + ' && -r ' + shlex.quote(value)
                          + ' ]] || fail ' + shlex.quote(key + ' is missing or unreadable.'))
+    dmtp_dir = plan['effective_parameters'].get('DmtpDir')
+    if dmtp_dir and dmtp_dir.lower() != 'auto':
+        lines.append('[[ -d ' + shlex.quote(dmtp_dir) + ' && -r ' + shlex.quote(dmtp_dir)
+                     + ' ]] || fail ' + shlex.quote('DmtpDir is missing or unreadable.'))
     if secret_index is not None or secret_env:
         if secret_ref['kind'] == 'file':
             path = shlex.quote(secret_ref['path'])

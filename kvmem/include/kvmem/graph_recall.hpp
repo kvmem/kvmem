@@ -39,12 +39,19 @@ struct PageQueryView {
 
 // Explicit FP16 operand boundary shared by CPU qualification and CUDA staging.
 float recall_fp16(float value);
+// Same finite, ties-to-even FP16 boundary, written as the binary16 bit pattern.
+// Source and destination must not overlap. Invalid operands throw as in recall_fp16.
+void pack_recall_fp16(const float* src, uint16_t* dst, size_t count);
 std::vector<double> page_softmax_scores(const RawKvStore&, PageQueryView,
                                       const QueryScoreFrame&, GqaScoreAggregation = GqaScoreAggregation::Mean);
 std::vector<double> mean_query_cosine_scores(const RawKvStore&, PageQueryView,
                                            uint32_t blocks, GqaScoreAggregation);
 
 struct GraphEdge { uint64_t target = 0; double mass = 0; };
+struct AcceptedAttentionRow {
+    uint64_t source_position = 0;
+    std::vector<GraphEdge> mass; // complete active-window mass, including self
+};
 struct GraphRow {
     uint64_t source = 0, samples = 0;
     std::vector<GraphEdge> edges;
@@ -87,6 +94,12 @@ public:
     std::shared_ptr<GraphStatisticsBudget> budget() const {return budget_;}
     void reserve_extra(size_t);
     void include_feedback(size_t);
+    // Extend the graph and Mean-K together under the caller's exclusive ownership.
+    // The stride counts floats. Each layer holds one sum per touched block, or
+    // rows_per_layer speculative keys of which only the accepted prefix is used.
+    void accept(RawKvStore& store, uint64_t begin, uint32_t accepted, size_t feedback_bytes,
+        const std::vector<AcceptedAttentionRow>& attention, const float* keys,
+        size_t layer_stride, uint32_t rows_per_layer, size_t graph_budget);
     void set_messages(const std::vector<GraphMessageSpan>&);
     void set_messages(std::shared_ptr<const std::vector<GraphMessageSpan>>);
     uint64_t accepted_through = 0, completed_through = 0, revision = 0, epoch = 0;
@@ -96,10 +109,6 @@ public:
     GraphPartial partial;
     std::shared_ptr<const std::vector<GraphMessageSpan>> messages;
     size_t bytes() const;
-};
-struct AcceptedAttentionRow {
-    uint64_t source_position = 0;
-    std::vector<GraphEdge> mass; // complete active-window mass, including self
 };
 struct OutputSampleState { bool thinking = false; uint64_t eligible_tokens = 0; };
 struct OutputSamplePlan { OutputSampleState state; std::vector<uint32_t> rows; };

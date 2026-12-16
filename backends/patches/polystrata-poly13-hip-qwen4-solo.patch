@@ -1,0 +1,645 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 5e36e77c05244c0c6a98bc9da128112520a23ed5..4f925b2322dd7f71905d873cdd551799ab357eb7 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -410,13 +410,21 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     endif()
+     target_sources(strata-poly PRIVATE src/poly/kvmem.cpp src/poly/kvmem_sessions.cpp src/poly/kvmem_capture.cu
+                                       src/poly/kvmem_layerwise.cpp)
+-    if(WIN32 AND STRATA_ENABLE_CUDA)
++    # These two translation units only assume a 32-lane wave. Build them in
++    # the supported Windows RDNA bundles, then check the selected device at load.
++    set(_q4_hip_solo OFF)
++    if(WIN32 AND STRATA_ENABLE_HIP AND CMAKE_HIP_ARCHITECTURES MATCHES "(^|;)gfx(110[012]|120[01])($|;)")
++      set(_q4_hip_solo ON)
++      set_source_files_properties(src/poly/qwen4_solo.cu src/poly/qwen4_batch.cu PROPERTIES LANGUAGE HIP)
++      target_compile_definitions(strata-poly PRIVATE KVMEM_Q4_HIP_SOLO=1)
++    endif()
++    if(WIN32 AND (STRATA_ENABLE_CUDA OR _q4_hip_solo))
+       target_sources(strata_poly_kernels PRIVATE src/poly/qwen4_solo.cu)
+       add_executable(poly_qwen4_solo_test EXCLUDE_FROM_ALL src/poly/qwen4_solo_test.cpp)
+       target_include_directories(poly_qwen4_solo_test PRIVATE include ${_strata_gpu_include_directories})
+       target_link_libraries(poly_qwen4_solo_test PRIVATE strata_poly_kernels ${_strata_gpu_runtime_target})
+ 
+-      # Reuse the same CUDA code in strata-poly, its qualification tools and the standalone device checks.
++      # Use the same candidate and transport kernels for the worker and device checks.
+       add_library(strata_poly_qwen4_batch OBJECT src/poly/qwen4_batch.cu)
+       target_compile_definitions(strata_poly_qwen4_batch PRIVATE STRATA_KVMEM=1)
+       target_include_directories(strata_poly_qwen4_batch PRIVATE include ${_strata_gpu_include_directories})
+@@ -431,6 +439,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+       target_compile_definitions(poly_qwen4_batch_test PRIVATE STRATA_KVMEM=1)
+       target_include_directories(poly_qwen4_batch_test PRIVATE include ${_strata_gpu_include_directories})
+       target_link_libraries(poly_qwen4_batch_test PRIVATE ${_strata_gpu_runtime_target})
++      if(_q4_hip_solo)
++        target_compile_definitions(strata_poly_qwen4_batch PRIVATE KVMEM_Q4_HIP_SOLO=1)
++        target_link_libraries(poly_qwen4_solo_test PRIVATE strata_kernels strata_quant)
++      endif()
+     endif()
+     if(STRATA_ENABLE_HIP)
+       set_source_files_properties(src/poly/kvmem_capture.cu PROPERTIES LANGUAGE HIP)
+@@ -467,16 +479,24 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     get_target_property(_poly_kvmem_sources strata-poly SOURCES)
+     list(REMOVE_ITEM _poly_kvmem_sources src/poly/main.cpp)
+     set(_poly_kvmem_tests poly_elastic_test poly_kvmem_mtp_test poly_gemma_kvmem_test poly_kvmem_snapshot_test)
++    if(_q4_hip_solo)
++      list(APPEND _poly_kvmem_tests poly_qwen4_solo_replay_test)
++    endif()
+     if(STRATA_ENABLE_CUDA)
+       list(APPEND _poly_kvmem_tests poly_kvmem_layerwise_model_test)
+     endif()
+     foreach(_test IN LISTS _poly_kvmem_tests)
+-      if(_test STREQUAL "poly_elastic_test" OR _test STREQUAL "poly_kvmem_mtp_test")
++      if(_test STREQUAL "poly_qwen4_solo_replay_test")
++        add_executable(${_test} EXCLUDE_FROM_ALL src/poly/qwen4_solo_replay_test.cpp ${_poly_kvmem_sources})
++      elseif(_test STREQUAL "poly_elastic_test" OR _test STREQUAL "poly_kvmem_mtp_test")
+         add_executable(${_test} tools/${_test}.cpp ${_poly_kvmem_sources})
+       else()
+         add_executable(${_test} EXCLUDE_FROM_ALL tools/${_test}.cpp ${_poly_kvmem_sources})
+       endif()
+       target_compile_definitions(${_test} PRIVATE STRATA_KVMEM=1)
++      if(_q4_hip_solo)
++        target_compile_definitions(${_test} PRIVATE KVMEM_Q4_HIP_SOLO=1)
++      endif()
+       target_include_directories(${_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+       target_link_libraries(${_test} PRIVATE kvmem strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${_strata_poly_driver} Threads::Threads)
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 822f3daadb0d63c583d99a7892d8d3b6889cac70..bb26e028499e84f1feb4c5b036efdf48073d5ce0 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -10208,6 +10208,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void*
+         !(reinterpret_cast<uintptr_t>(w.p) & 3) && kernels::native_mmvq_multi_exact()) {
+         if (const auto* q = dynamic_cast<const Qwen4*>(this); q && q->use_narrow_head(int(w.type), n)) {
+             q4_solo_head(int(w.type), n, w.n_out, w.p, xq, y, st_);
++#ifdef KVMEM_Q4_HIP_PROFILE
++            if (opt_.memory.verify)
++                std::fprintf(stderr, "KVMEM_POLY hip_solo_head rows=%d type=%d\n", n, int(w.type));
++#endif
+             return;
+         }
+     }
+@@ -12065,6 +12069,9 @@ bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defe
+ #ifdef KVMEM_Q4_HAS_PACK
+     } else if (Qwen4::pack_cpu_rows(*this, n)) {
+         q4_send_rows(table, d_ids_, d_wts_, n_expert_, il, xn_, h_x_, n_embd_, n, h_bell_, d_bell_seq_, st_);
++#ifdef KVMEM_Q4_HIP_PROFILE
++        if (opt_.memory.verify && il == 0) std::fprintf(stderr, "KVMEM_POLY hip_solo_pack rows=%d\n", n);
++#endif
+ #endif
+     } else {
+         bell_ring(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_,
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 2c94618fc0c28d160a33928d12829c9994553219..47c911ffd6e329e1ccaa8e9da6e9eaf1be4a4b85 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -57,15 +57,23 @@ namespace {
+ // Scope the hardware allowlist to the new helpers. It does not change
+ // admission to the existing batch graph, Top-K or CPU worker protocol.
+ bool q4_compute_supported(bool dmtp, int window, bool batch) {
+-#ifdef KVMEM_Q4_CUDA_PROFILE
++#if defined(KVMEM_Q4_CUDA_PROFILE) || defined(KVMEM_Q4_HIP_PROFILE)
++#ifdef KVMEM_Q4_HIP_PROFILE
++    const char* opt = std::getenv("KVMEM_POLY_QWEN4_HIP_SOLO");
++    if (batch || !opt || std::strcmp(opt, "1") != 0) return false;
++#endif
+     int device = 0;
+     cudaDeviceProp prop{};
+     if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+         (void) cudaGetLastError();
+         return false;
+     }
++#ifdef KVMEM_Q4_HIP_PROFILE
++    return q4_hip_supported(prop.gcnArchName, prop.warpSize, prop.totalGlobalMem, dmtp, window);
++#else
+     if (batch) return q4_cuda_desktop(prop.name, prop.totalGlobalMem);
+     return q4_cuda_supported(prop.name, prop.totalGlobalMem, dmtp, window);
++#endif
+ #else
+     (void) batch;
+     (void) dmtp;
+@@ -386,6 +394,11 @@ void Qwen4::load_geometry() {
+     const bool dmtp = !opt_.dmtp_dir.empty();
+     fast_solo_ = solo_shape && Q4Features::enabled("KVMEM_POLY_QWEN4_FAST_SOLO") &&
+                  q4_compute_supported(dmtp, opt_.window, false);
++#ifdef KVMEM_Q4_HIP_PROFILE
++    fast_solo_ &= !opt_.memory.disk_mib && opt_.layer_split.empty() && opt_.expert_gpu < 0 &&
++                  opt_.loop_adapter.empty() && !opt_.dump && !opt_.tail_skip && opt_.defer_rank < 0 &&
++                  opt_.skip_weight == 0.f && !opt_.route_top;
++#endif
+     fast_batch_ = false;
+ #ifdef KVMEM_Q4_CUDA_PROFILE
+     const char* fast = std::getenv("KVMEM_POLY_QWEN4_FAST_BATCH");
+@@ -396,6 +409,11 @@ void Qwen4::load_geometry() {
+                                q4_compute_supported(dmtp, opt_.window, true);
+     features_ = q4_capabilities();
+     features_.configure(fast_solo_, fast_batch_, dmtp, batch_compute);
++#ifdef KVMEM_Q4_HIP_PROFILE
++    // Let explicit RDNA MMVQ layout overrides retain control of the head.
++    if (std::getenv("STRATA_RDNA_Q6K") || std::getenv("STRATA_HIP_FAST_DEC") ||
++        std::getenv("STRATA_RDNA_Q80_WMMA")) features_.head = false;
++#endif
+     fast_solo_ &= features_.any();
+     if (fast_solo_)
+         std::fprintf(stderr, "strata-poly: managed Qwen4 fast solo enabled (%s window %d)\n",
+@@ -411,6 +429,9 @@ void Qwen4::load_geometry() {
+     pending_ple_ids_.clear();
+ #ifdef KVMEM_Q4_HAS_TOPK
+     h_top_ = nullptr;
++#ifdef KVMEM_Q4_HIP_PROFILE
++    d_hip_top_ = nullptr;
++#endif
+ #endif
+     buffered_ple_verify_ = nullptr;
+ #endif
+@@ -1872,11 +1893,16 @@ void Qwen4::alloc_caches() {
+ #endif
+ #ifdef KVMEM_Q4_HAS_TOPK
+     const int candidate_rows = fast_batch_ ? opt_.batch : (fast_solo_ ? opt_.window : 0);
++    const size_t candidate_bytes = size_t(candidate_rows) * sizeof(Q4Candidates);
+     if (features_.topk && candidate_rows >= 2 && n_vocab_ >= Q4Candidates::kSize &&
+-        n_vocab_ <= Q4Candidates::kMaxVocab &&
+-        score_floats_ * sizeof(float) >= size_t(candidate_rows) * sizeof(Q4Candidates))
+-        h_top_ = static_cast<Q4Candidates*>(hmalloc(size_t(candidate_rows) * sizeof(Q4Candidates),
+-                                                         "Qwen4 candidate rows"));
++        n_vocab_ <= Q4Candidates::kMaxVocab && score_floats_ * sizeof(float) >= candidate_bytes) {
++#ifdef KVMEM_Q4_HIP_PROFILE
++        // score_ aliases the HIP scratch arena. Its address can change on a
++        // rebind, so captured D2H copies use a small, stable device buffer.
++        d_hip_top_ = static_cast<Q4Candidates*>(dmalloc(candidate_bytes, "HIP Qwen4 candidate rows"));
++#endif
++        h_top_ = static_cast<Q4Candidates*>(hmalloc(candidate_bytes, "Qwen4 candidate rows"));
++    }
+ #endif
+ 
+     if (has_ple_ && runs(ple_layer_)) {
+@@ -2684,8 +2710,12 @@ const Q4Candidates* Qwen4::checked_candidates(int n) {
+ }
+ 
+ void Qwen4::collect_candidates(const float* logits, int n) {
++#ifdef KVMEM_Q4_HIP_PROFILE
++    auto* tmp = d_hip_top_;
++#else
+     // The attention scratch is idle between finishing the head and staging the draft.
+     auto* tmp = reinterpret_cast<Q4Candidates*>(score_);
++#endif
+     q4_collect_candidates(logits, n_vocab_, n, tmp, st_);
+     ck(cudaMemcpyAsync(h_top_, tmp, size_t(n) * sizeof(Q4Candidates), cudaMemcpyDeviceToHost, cs(st_)),
+        "Qwen4 sampling candidates");
+@@ -2906,6 +2936,9 @@ bool Qwen4::try_narrow_gr(const GrWeights& w, float* state, const float* block_o
+     if (!eligible(w.down_inject) || !eligible(w.up)) return false;
+     q4_solo_gr(n, state, block_out, prev_inj, fp(w.norm), w.down_inject.p, w.up.p,
+                gr_xn_, q8_, gr_lo_, gr_lo_q8_, mixed, mixed_q, inject, rms_eps_, st_);
++#ifdef KVMEM_Q4_HIP_PROFILE
++    if (opt_.memory.verify && !block_out) std::fprintf(stderr, "KVMEM_POLY hip_solo_gr rows=%d\n", n);
++#endif
+     return true;
+ }
+ #endif
+@@ -6136,6 +6169,9 @@ void Qwen4::reset_dmtp_state() {
+ }
+ 
+ void Qwen4::on_reset() {
++#ifdef KVMEM_Q4_HIP_PROFILE
++    pending_ple_ids_.clear();
++#endif
+ #if !defined(STRATA_GPU_METAL)
+     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+ #endif
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 09c3395366e5589e4ec1ef051a32d182e020e2ac..1a38ccf5360b680332e2e9241736cbdc5cd57ae3 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -526,6 +526,10 @@ private:
+ #ifdef KVMEM_Q4_HAS_TOPK
+     const Q4Candidates* checked_candidates(int n);
+     Q4Candidates* h_top_ = nullptr;
++#ifdef KVMEM_Q4_HIP_PROFILE
++    friend struct Q4SoloTestAccess;
++    Q4Candidates* d_hip_top_ = nullptr;
++#endif
+     bool top_requested_ = false, top_selected_ = false;
+ #endif
+ #endif
+diff --git a/engine/src/poly/qwen4_backend.hpp b/engine/src/poly/qwen4_backend.hpp
+index a5e319de58ac40f24ba92c682b9c3bc55a803be7..ee83851180b3ca6e246fa6011937dc9da85e59f0 100644
+--- a/engine/src/poly/qwen4_backend.hpp
++++ b/engine/src/poly/qwen4_backend.hpp
+@@ -10,6 +10,11 @@
+ #ifndef KVMEM_Q4_NO_BATCH_GRAPH
+ #define KVMEM_Q4_HAS_BATCH_GRAPH 1
+ #endif
++#elif defined(STRATA_KVMEM) && defined(_WIN32) && defined(STRATA_USE_HIP) && defined(KVMEM_Q4_HIP_SOLO)
++#define KVMEM_Q4_HIP_PROFILE 1
++#endif
++
++#if defined(KVMEM_Q4_CUDA_PROFILE) || defined(KVMEM_Q4_HIP_PROFILE)
+ #ifndef KVMEM_Q4_NO_TOPK
+ #define KVMEM_Q4_HAS_TOPK 1
+ #endif
+@@ -26,6 +31,19 @@
+ 
+ namespace strata::poly {
+ 
++#ifdef KVMEM_Q4_HIP_PROFILE
++// Only the discrete RDNA 3/4 wave32 targets packaged by this build.
++// The gfx1151 APU shares a bundle with gfx11, but has a different memory model.
++inline bool q4_hip_supported(const char* arch, int wave, size_t bytes, bool dmtp, int window) {
++    if (!arch || wave != 32 || window < 2 || window > 8) return false;
++    const size_t n = std::strcspn(arch, ":");
++    if (n != 7 || (std::strncmp(arch, "gfx1100", n) && std::strncmp(arch, "gfx1101", n) &&
++                   std::strncmp(arch, "gfx1102", n) && std::strncmp(arch, "gfx1200", n) &&
++                   std::strncmp(arch, "gfx1201", n))) return false;
++    return dmtp ? bytes >= (size_t(15) << 30) : (window == 4 && bytes >= (size_t(7) << 30));
++}
++#endif
++
+ #ifdef KVMEM_Q4_CUDA_PROFILE
+ inline bool q4_cuda_desktop(const char* name, size_t bytes) {
+     return std::strstr(name, "RTX 5060 Ti") && bytes >= (size_t(15) << 30);
+diff --git a/engine/src/poly/qwen4_batch.cu b/engine/src/poly/qwen4_batch.cu
+index a93a61efeb73656291c362b2a583ba3c0bbe2a2b..9bcdff81c31283484da278f8d70ece8c91404984 100644
+--- a/engine/src/poly/qwen4_batch.cu
++++ b/engine/src/poly/qwen4_batch.cu
+@@ -1,7 +1,28 @@
+-// CUDA transport for batched Qwen4 steps with eight routed experts per sequence.
++// Wave32 transport for Qwen4 verification windows and ordinary batched steps.
++#if defined(KVMEM_Q4_HIP_SOLO)
++// The build force-includes Strata's CUDA shim. Keep its shuffle macros out
++// of hipCUB's native bf16 overload declarations, then restore wave32 operations.
++#pragma push_macro("__shfl_sync")
++#pragma push_macro("__shfl_up_sync")
++#pragma push_macro("__shfl_down_sync")
++#pragma push_macro("__shfl_xor_sync")
++#undef __shfl_sync
++#undef __shfl_up_sync
++#undef __shfl_down_sync
++#undef __shfl_xor_sync
++#include <hipcub/block/block_radix_sort.hpp>
++#pragma pop_macro("__shfl_xor_sync")
++#pragma pop_macro("__shfl_down_sync")
++#pragma pop_macro("__shfl_up_sync")
++#pragma pop_macro("__shfl_sync")
++namespace q4_primitives = hipcub;
++#else
++#include <cub/block/block_radix_sort.cuh>
++namespace q4_primitives = cub;
++#endif
++
+ #include "bell.cuh"
+ #include "qwen4_batch.hpp"
+-#include <cub/block/block_radix_sort.cuh>
+ 
+ #include <cuda_runtime.h>
+ #include <math_constants.h>
+@@ -89,7 +110,7 @@ __global__ void select_candidates(const float* logits, int vocab, Q4Candidates*
+     // Load in blocked ID order. A stable descending radix sort then breaks equal
+     // scores by token ID, just like Sampler. Keep the unmodified float as the payload.
+     constexpr int n = Q4Candidates::kKeys;
+-    using Sort = cub::BlockRadixSort<float, Q4Candidates::kThreads, n, int>;
++    using Sort = q4_primitives::BlockRadixSort<float, Q4Candidates::kThreads, n, int>;
+     __shared__ typename Sort::TempStorage storage;
+     const int part = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+     const int lo = vocab * part / Q4Candidates::kRanges, hi = vocab * (part + 1) / Q4Candidates::kRanges;
+diff --git a/engine/src/poly/qwen4_batch_test.cpp b/engine/src/poly/qwen4_batch_test.cpp
+index 3d75b22878eddd3e26c030ba3c67530657085137..b6fd76129634baaecc1fb2db77ebcde1ff6180d6 100644
+--- a/engine/src/poly/qwen4_batch_test.cpp
++++ b/engine/src/poly/qwen4_batch_test.cpp
+@@ -150,8 +150,11 @@ static void transport_test() {
+ int main() {
+     try {
+         int count=0; check(cudaGetDeviceCount(&count));
+-        require(count==1,"select one CUDA device by UUID");
++        require(count==1,"select one GPU");
+         cudaDeviceProp p{};check(cudaGetDeviceProperties(&p,0));
++#ifdef STRATA_USE_HIP
++        if (p.warpSize != 32) return 77;
++#endif
+         std::printf("device %s\n",p.name);
+         transport_test();
+         select_test(2,Q4Candidates::kSize);
+diff --git a/engine/src/poly/qwen4_solo.cu b/engine/src/poly/qwen4_solo.cu
+index 28c7a446364124b2d672c6158ef2e6f6aaaed980..c8b9ecd06323c3f18874fa6e334c68437a95ff69 100644
+--- a/engine/src/poly/qwen4_solo.cu
++++ b/engine/src/poly/qwen4_solo.cu
+@@ -27,8 +27,15 @@ struct Input {
+ static_assert(sizeof(Weight) == 34 && alignof(Weight) == 2 && sizeof(Input) == 36);
+ 
+ __device__ __forceinline__ int load_pair(const int8_t* src, int i) {
++#if defined(__HIP_PLATFORM_AMD__)
++    // Let clang select an unaligned dword load. Q8_0 blocks have a 34-byte stride.
++    int word;
++    __builtin_memcpy(&word, src + 4 * i, sizeof(word));
++    return word;
++#else
+     const auto* p = reinterpret_cast<const uint16_t*>(src);
+     return int(uint32_t(p[2 * i]) | (uint32_t(p[2 * i + 1]) << 16));
++#endif
+ }
+ 
+ template <int W> __device__ __forceinline__ float reduce(float x) {
+@@ -217,9 +224,15 @@ void project(const Weight* down, const Input* xq, float* lo, Input* lo_q, float*
+ // A warp owns a row. Its four accumulators have exactly the ownership and
+ // reduction order of the four original warps (even when n_out is large).
+ template <int B> __device__ __forceinline__ uint32_t head_word(const uint32_t* row, int i) {
++#if defined(__HIP_PLATFORM_AMD__)
++    uint32_t word;
++    __builtin_memcpy(&word, reinterpret_cast<const uint8_t*>(row) + B * 210 + 4 * i, sizeof(word));
++    return word;
++#else
+     const uint32_t* p = row + (B * 210) / 4;
+     if constexpr (B & 1) return __funnelshift_r(p[i], p[i + 1], 16);
+     return p[i];
++#endif
+ }
+ 
+ template <int N, int B>
+@@ -253,6 +266,10 @@ template <int N, int B> __device__ __forceinline__ void head_dot(const Weight* r
+     const int b = B * 8 + lane / 4;
+     const int i = 2 * (lane % 4);
+     int q0, q1;
++#if defined(__HIP_PLATFORM_AMD__)
++    q0 = load_pair(row[b].qs, i);
++    q1 = load_pair(row[b].qs, i + 1);
++#else
+     // Two adjacent Q8_0 blocks occupy 17 aligned words. In an even
+     // block the signed bytes start halfway through the first word.
+     {
+@@ -260,6 +277,7 @@ template <int N, int B> __device__ __forceinline__ void head_dot(const Weight* r
+         q0 = b & 1 ? int(src[0]) : int(__funnelshift_r(src[0], src[1], 16));
+         q1 = b & 1 ? int(src[1]) : int(__funnelshift_r(src[1], src[2], 16));
+     }
++#endif
+     const float d = __half2float(row[b].d);
+ #pragma unroll
+     for (int j = 0; j < N; ++j) {
+diff --git a/engine/src/poly/qwen4_solo_replay_test.cpp b/engine/src/poly/qwen4_solo_replay_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..18e4cf8cad4cfb5eee8be194931ed8e69ed2a5a5
+--- /dev/null
++++ b/engine/src/poly/qwen4_solo_replay_test.cpp
+@@ -0,0 +1,190 @@
++// Compare the native and HIP solo paths with one set of frozen expert slots.
++// The timing covers draft + window + sampling + keep, excluding state inspection.
++#include "qwen4.hpp"
++#include "sampler.hpp"
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cstdio>
++#include <numeric>
++#include <stdexcept>
++#include <vector>
++
++#if defined(KVMEM_Q4_HIP_PROFILE) && defined(KVMEM_Q4_HAS_TOPK)
++namespace strata::poly {
++struct Q4SoloTestAccess {
++    static void select(Qwen4& q, bool fast) {
++        q.reset();
++        q.freeze_experts_ = true;
++        // A replay must not retain an earlier variant's kernel arguments.
++        ++q.rec_call_;
++        q.drop_recordings();
++        q.fast_solo_ = fast;
++    }
++    static int slots(const Qwen4& q) { return q.cached_; }
++    static bool ready(const Qwen4& q) {
++        return q.fast_solo_ && q.features_.topk && q.h_top_ && q.d_hip_top_ && !q.features_.defer_refill;
++    }
++};
++
++struct KvmemTestAccess {
++    static std::vector<uint8_t> view(KvmemMemory& m) {
++        std::vector<uint8_t> bytes(m.visible_ * (m.descriptor_.layout.record_bytes / m.block_tokens));
++        m.save_view(bytes.data());
++        return bytes;
++    }
++};
++}  // namespace strata::poly
++
++using namespace strata::poly;
++namespace {
++using Clock = std::chrono::steady_clock;
++void require(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++struct Result {
++    std::vector<int32_t> guesses, samples;
++    std::vector<std::pair<int32_t, uint32_t>> best;
++    std::vector<uint8_t> kv, state;
++    std::array<double, 9> time{};
++    int kept = 0, windows = 0;
++};
++
++void inspect(Result& r, const float* p, const int32_t* ids, int count) {
++    std::vector<int> order(count);
++    std::iota(order.begin(), order.end(), 0);
++    std::partial_sort(order.begin(), order.begin() + 20, order.end(), [p](int a, int b) {
++        return p[a] == p[b] ? a < b : p[a] > p[b];
++    });
++    for (int i = 0; i < 20; ++i) {
++        const int j = order[i];
++        r.best.emplace_back(ids ? ids[j] : j, std::bit_cast<uint32_t>(p[j]));
++    }
++}
++
++using Window = std::array<int32_t, 8>;
++Result run(Qwen4& q, bool fast, int width, std::vector<Window>& script) {
++    Q4SoloTestAccess::select(q, fast);
++    Result r;
++    std::vector<int32_t> prefix(96);
++    for (int j = 0; j < int(prefix.size()); ++j) prefix[j] = 100 + j % 32;
++    q.eval(prefix.data(), int(prefix.size()), false);
++    q.memory().finish_query();
++    Sampling s;
++    s.temperature = 1.f;
++    s.top_p = 0.95f;
++    s.top_k = 20;
++    std::mt19937_64 rng(1031);
++    Sampler sampler;
++    const bool dmtp = static_cast<Engine&>(q).dmtp_active();
++    const int shapes = width - 1;
++    const int warm = shapes * 2;
++    const int count = shapes * 10;
++    for (int i = 0; i < warm + count; ++i) {
++        const int n = 2 + i % shapes;
++        // Include full acceptance, rejecting every draft, and partial acceptance.
++        const int take = 1 + (i / shapes) % n;
++        Window w{};
++        for (int j = 0; j < n; ++j) w[j] = 1000 + (i * 11 + j * 103) % 512;
++        const auto frontier = q.memory().stamp().frontier;
++        const auto begin = Clock::now();
++        float prob = 0;
++        const auto guess = q.draft(w[0], 0, &prob);
++        r.guesses.push_back(guess);
++        if (!fast) {
++            // Exercise both PLE reuse and a deliberately changed second token.
++            if (i % 2 == 0) w[1] = guess;
++            script.push_back(w);
++        } else {
++            w = script.at(i);
++        }
++        if (!dmtp)
++            for (int t = 1; t < n - 1; ++t) r.guesses.push_back(q.draft(w[t], t, &prob));
++        const auto* compact = q4_window_for_sampling(q, w.data(), n);
++        require(bool(compact) == fast, "unexpected sampling path");
++        require(q.memory().stamp().frontier == frontier, "provisional KV was committed");
++        for (int j = 0; j < take; ++j) {
++            const int token = compact ? compact[j].ids[sampler.pick(compact[j].values, Q4Candidates::kSize, s, {}, rng)]
++                                      : sampler.pick(q.logits_of(j), q.n_vocab(), s, {}, rng);
++            r.samples.push_back(token);
++        }
++        q.keep(take);
++        const auto end = Clock::now();
++        require(q.memory().stamp().frontier == frontier + take, "accepted frontier differs");
++        if (i >= warm) {
++            r.time[n] += std::chrono::duration<double, std::milli>(end - begin).count();
++            ++r.windows;
++            r.kept += take;
++        } else {
++            // Inspect the whole vocabulary on the reference path outside the timed section.
++            for (int j = 0; j < n; ++j) {
++                if (compact) inspect(r, compact[j].values, compact[j].ids, Q4Candidates::kSize);
++                else inspect(r, q.logits_of(j), nullptr, q.n_vocab());
++            }
++        }
++    }
++    const auto cp = q.memory().checkpoint();
++    const auto& root = cp.state_root();
++    if (root.state_record) {
++        r.state.resize(root.state_size());
++        root.state_record.read(0, r.state.data(), r.state.size());
++    } else {
++        r.state = root.state;
++    }
++    r.kv = KvmemTestAccess::view(q.memory());
++    const double ms = std::accumulate(r.time.begin(), r.time.end(), 0.);
++    std::printf("fast=%d slots=%d windows=%d kept=%d total_ms=%.3f ms_per_window=%.3f\n",
++                int(fast), Q4SoloTestAccess::slots(q), r.windows, r.kept, ms, ms / r.windows);
++    std::fflush(stdout);
++    return r;
++}
++}  // namespace
++
++int main(int argc, char** argv) try {
++    require(argc == 2 || argc == 3, "usage: poly_qwen4_solo_replay_test MODEL.gguf [DMTP_DIR]");
++    Options opt;
++    opt.model = argv[1];
++    if (argc == 3) opt.dmtp_dir = argv[2];
++    opt.draft = true;
++    opt.window = argc == 3 ? 8 : 4;
++    opt.max_context = 262144;
++    opt.prompt_batch = 2048;
++    opt.threads = 9;
++    opt.expert_swaps = 0;
++    opt.graphs = true;
++    opt.ple_direct = true;
++    opt.vram_reserve_mib = 256;
++    opt.ram_experts_mib = -1;
++    opt.memory.budget = 32768;
++    opt.memory.reserve = 4096;
++    opt.memory.host_mib = 12288;
++    opt.memory.mtp = true;
++    opt.memory.sink = opt.memory.recent = 8192;
++    opt.memory.sink_source = opt.memory.recent_source = kvmem::KvMemKeepSource::Tokens;
++    opt.kv_format = KvFmt::kQ8_0;
++    auto model = Engine::open(opt);
++    auto* q = dynamic_cast<Qwen4*>(model.get());
++    require(q && Q4SoloTestAccess::ready(*q), "select a supported device and enable HIP solo with Top-K");
++    require(q->drafts() && model->dmtp_active() == (argc == 3), "wrong draft method");
++    const int slots = Q4SoloTestAccess::slots(*q);
++    std::vector<Window> script;
++    const auto ref = run(*q, false, opt.window, script);
++    const auto actual = run(*q, true, opt.window, script);
++    require(slots == Q4SoloTestAccess::slots(*q), "expert placement changed");
++    require(ref.guesses == actual.guesses, "draft token mismatch");
++    require(ref.best == actual.best, "top-20 IDs or logits differ");
++    require(ref.samples == actual.samples, "seeded samples differ");
++    require(!ref.kv.empty() && ref.kv == actual.kv, "accepted native KV bytes differ");
++    require(!ref.state.empty() && ref.state == actual.state, "checkpoint bytes differ");
++    std::printf("PASS fixed proposals=%zu top20_rows=%zu samples=%zu kv_bytes=%zu state_bytes=%zu\n",
++                script.size(), ref.best.size() / 20, ref.samples.size(), ref.kv.size(), ref.state.size());
++    return 0;
++} catch (const std::exception& e) {
++    std::fprintf(stderr, "%s\n", e.what());
++    return 1;
++}
++#else
++int main() { return 77; }
++#endif
+diff --git a/engine/src/poly/qwen4_solo_test.cpp b/engine/src/poly/qwen4_solo_test.cpp
+index dce8ef14bd843d2bef3238a44ed135a2de8660f2..3e1cca4f4b468121638dab2b218f1ad011655321 100644
+--- a/engine/src/poly/qwen4_solo_test.cpp
++++ b/engine/src/poly/qwen4_solo_test.cpp
+@@ -1,5 +1,5 @@
+ // Compare every intermediate and the unused tail of each buffer against
+-// the ordinary Qwen4 Q8_0 fast kernels, both directly and in a CUDA graph.
++// the reference Qwen4 kernels, both directly and in a CUDA or HIP graph.
+ #include "qwen4_kernels.hpp"
+ #include "qwen4_solo.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+@@ -61,7 +61,9 @@ static void check_head(cudaStream_t stream) {
+     Buf<uint8_t> x(64 * 36 * cols);
+     Buf<float> dst(vocab * cols);
+     int tests = 0;
++#ifndef STRATA_USE_HIP
+     strata::kernels::native_mmvq_set_b6_rows(2);
++#endif
+     for (int type : {14, 8}) {
+         const int block = type == 14 ? 210 : 34;
+         Buf<uint8_t> w(size_t(vocab) * (type == 14 ? 8 : 64) * block);
+@@ -92,7 +94,13 @@ static void check_head(cudaStream_t stream) {
+                     q4_solo_head(type, n, vocab, w.p, x.p, dst.p, stream);
+                     if (capture) replay(stream);
+                     check(cudaStreamSynchronize(stream));
+-                    if (ref != dst.get()) throw std::runtime_error("Qwen4 head differs from native_mmvq");
++                    const auto actual = dst.get();
++                    if (ref != actual) {
++                        const auto diff = std::mismatch(ref.begin(), ref.end(), actual.begin());
++                        std::fprintf(stderr, "head type=%d seed=%d rows=%d graph=%d byte=%zu\n", type, seed, n,
++                                     int(capture), size_t(diff.first - ref.begin()));
++                        throw std::runtime_error("Qwen4 head differs from native_mmvq");
++                    }
+                     ++tests;
+                 }
+             }
+@@ -107,6 +115,9 @@ int main() try {
+     cudaDeviceProp prop{};
+     check(cudaGetDeviceProperties(&prop, 0));
+     std::printf("device %s\n", prop.name);
++#ifdef STRATA_USE_HIP
++    if (prop.warpSize != 32) return 77;
++#endif
+     cudaStream_t stream = nullptr;
+     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+     constexpr int width = 2048, hc = 4, dim = width * hc, rank = 256, rows = 8;
+@@ -116,7 +127,16 @@ int main() try {
+         inject(rows * hc), mixed(rows * width);
+     std::mt19937 rng(2057);
+     int tests = 0;
++#ifdef STRATA_USE_HIP
++    // HIP normally uses the counters in gr_down/uppers, unlike CUDA's GR_FAST.
++    Buf<unsigned> counts(width / 32);
++    unsigned* counters = counts.p;
++    check(cudaMemsetAsync(counters, 0, counts.bytes, stream));
++    q4_gr_fast_override(0);
++#else
++    unsigned* counters = nullptr;
+     q4_gr_fast_override(1);
++#endif
+     for (int seed = 0; seed < 8; ++seed) {
+         auto weights = [&](size_t bytes) {
+             std::vector<uint8_t> data(bytes);
+@@ -161,9 +181,9 @@ int main() try {
+                     q4_gr_write_norm_quant(state.p, block.p, prev.p, norm.p, xn.p, xq.p, width, hc, n, eps, stream);
+                 else
+                     q4_gr_norm_quant(state.p, norm.p, xn.p, xq.p, width, hc, n, eps, stream);
+-                if (!q4_gr_down_silu_quant(8, down.p, xq.p, xn.p, lo.p, lo_q.p, inject.p, nullptr, dim, rank, hc,
++                if (!q4_gr_down_silu_quant(8, down.p, xq.p, xn.p, lo.p, lo_q.p, inject.p, counters, dim, rank, hc,
+                                            true, n, stream) ||
+-                    !q4_gr_up_gate_mean_quant(8, up.p, lo_q.p, lo.p, xn.p, mixed.p, mixed_q.p, nullptr, width, hc,
++                    !q4_gr_up_gate_mean_quant(8, up.p, lo_q.p, lo.p, xn.p, mixed.p, mixed_q.p, counters, width, hc,
+                                               rank, n, stream))
+                     throw std::runtime_error("Q8_0 reference kernels were skipped");
+                 const auto reference = snapshot();

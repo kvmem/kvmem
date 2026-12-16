@@ -126,6 +126,10 @@ def supports_qwen4(capabilities):
     return isinstance(arches, list) and 'qwen4exp' in arches
 
 
+def supports_qwen4_dmtp(capabilities):
+    return capabilities.get('qwen4_dmtp') is True
+
+
 def supports_vision_overlay(capabilities):
     # The KVMem Vision overlay patch advertises this mode in the layerwise
     # profile and enables it on the legacy path as well.
@@ -153,6 +157,10 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('Update the llama.cpp worker to a version with native stdio MCP support')
     if parameters.get('Lora') and capabilities.get('fixed_lora') is not True:
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
+    if (parameters.get('Backend') == 'polystrata' and '--batch-mtp' in (parameters.get('WorkerArgs') or [])
+            and capabilities.get('qwen4_batch_mtp') is not True):
+        raise ValueError('当前 PolyStrata 后端不支持 Qwen4 并发 MTP，请更新后端。 / '
+                         'Update the PolyStrata worker to use Qwen4 --batch-mtp')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
     if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'
@@ -163,6 +171,11 @@ def require_launch_features(capabilities, parameters):
             and not supports_qwen4(capabilities)):
         raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 (qwen4exp)，请更新后端程序。 / '
                          'This PolyStrata worker does not support Qwen4 (qwen4exp); update the worker.')
+    if (parameters.get('Backend') == 'polystrata'
+            and (parameters.get('SpeculativeMode') == 'dmtp' or parameters.get('DmtpDir'))
+            and not supports_qwen4_dmtp(capabilities)):
+        raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 DMTP，请升级到 poly.13+ 后端程序。 / '
+                         'This PolyStrata worker does not support Qwen4 DMTP; update to poly.13+.')
     require_recall_features(capabilities, parameters)
     if (parameters.get('Backend') == 'ninfer' and parameters.get('RecallStrategy', 'legacy') == 'legacy'
             and any(parameters.get(key, 0) == 0 for key in ('QueryMaxTokens', 'QueryReplayMaxTokens'))):

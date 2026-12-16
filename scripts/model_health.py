@@ -18,7 +18,8 @@ MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
 FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
-          'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel', 'KvType',
+          'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
+          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType',
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
@@ -91,6 +92,146 @@ def validate_polystrata_external_mtp(target_arch, target_meta, draft_info):
             f'blk.{src_layer}',
         )
     return True, src_layer, None
+
+
+def _is_dmtp_dir_candidate(directory):
+    try:
+        path = Path(directory)
+        if not path.is_dir():
+            return False
+        cfg_path = path / 'config.json'
+        if not cfg_path.is_file():
+            return False
+        has_weights = (path / 'model.safetensors').is_file() or any(
+            p.is_file() and p.suffix.lower() == '.safetensors' for p in path.iterdir()
+        )
+        if not has_weights:
+            return False
+        raw = cfg_path.read_bytes()
+        if len(raw) > MAX_RESOURCE:
+            return False
+        cfg = json.loads(raw.decode('utf-8'))
+        if not isinstance(cfg, dict):
+            return False
+        dflash_cfg = cfg.get('dflash_config') if isinstance(cfg.get('dflash_config'), dict) else {}
+        return bool(
+            dflash_cfg.get('mtp_prefix')
+            or dflash_cfg.get('mtp')
+            or cfg.get('tap_layers')
+            or 'dmtp' in str(cfg.get('model_type', '')).lower()
+            or any('dmtp' in str(a).lower() for a in (cfg.get('architectures') or ()))
+        )
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return False
+
+
+def find_adjacent_polystrata_dmtp_dir(model_path):
+    """Locate a unique adjacent Qwen4 DMTP safetensors directory next to a GGUF model, or None."""
+    try:
+        model = Path(model_path).resolve()
+    except OSError:
+        return None
+    parent = model.parent
+    direct = [parent / 'dmtp', parent / 'Qwen4-35B-A3B-dmtp']
+    found = [p for p in direct if _is_dmtp_dir_candidate(p)]
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        return None
+    try:
+        children = [
+            p for p in sorted(parent.iterdir())
+            if p.is_dir() and 'dmtp' in p.name.lower() and _is_dmtp_dir_candidate(p)
+        ]
+    except OSError:
+        children = []
+    if len(children) == 1:
+        return children[0]
+    if len(children) > 1:
+        return None
+    grandparent = parent.parent
+    if grandparent and grandparent != parent:
+        try:
+            siblings = [
+                p for p in sorted(grandparent.iterdir())
+                if p.is_dir() and p != parent and 'dmtp' in p.name.lower()
+                and 'qwen4' in p.name.lower() and _is_dmtp_dir_candidate(p)
+            ]
+        except OSError:
+            siblings = []
+        if len(siblings) == 1:
+            return siblings[0]
+    return None
+
+
+def validate_polystrata_dmtp_dir(target_arch, target_meta, dmtp_dir, has_mtp=True):
+    """Validate a Qwen4 DMTP safetensors directory for PolyStrata KVMem.
+
+    Returns (True, config_dict, None) on success, or (False, None, (code, zh, en, detail)) on error.
+    """
+    arch = str(target_arch or '').strip().lower()
+    if arch != 'qwen4exp':
+        return False, None, (
+            'poly_dmtp_arch_unsupported',
+            f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch or "unknown"}',
+            f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch or "unknown"}',
+            f'arch={arch or "unknown"}',
+        )
+    if not has_mtp:
+        return False, None, (
+            'poly_dmtp_requires_mtp',
+            'Qwen4 DMTP 需要原生 MTP 层（模型自带 blk.40 或通过外部 --draft-model 提供 mtp-*.gguf）',
+            'Qwen4 DMTP requires native MTP (embedded blk.40 or external --draft-model mtp-*.gguf)',
+            'missing native/external Qwen4 MTP',
+        )
+    path = Path(dmtp_dir)
+    if not path.is_dir():
+        return False, None, (
+            'poly_dmtp_dir_missing',
+            'DMTP 目录不存在（可从 Piggy12/Qwen4-35B-A3B-dmtp 下载或回退到 MTP-3）',
+            'DMTP directory does not exist (download Piggy12/Qwen4-35B-A3B-dmtp or fall back to MTP-3)',
+            str(path),
+        )
+    cfg_path = path / 'config.json'
+    if not cfg_path.is_file():
+        return False, None, (
+            'poly_dmtp_config_missing',
+            'DMTP 目录缺少 config.json',
+            'DMTP directory is missing config.json',
+            str(cfg_path),
+        )
+    has_weights = (path / 'model.safetensors').is_file() or any(
+        p.is_file() and p.suffix.lower() == '.safetensors' for p in path.iterdir()
+    )
+    if not has_weights:
+        return False, None, (
+            'poly_dmtp_weights_missing',
+            'DMTP 目录缺少 model.safetensors 权重文件',
+            'DMTP directory is missing model.safetensors weights',
+            str(path),
+        )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        if not isinstance(cfg, dict):
+            raise ValueError('config.json is not a JSON object')
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return False, None, (
+            'poly_dmtp_config_invalid',
+            'DMTP config.json 无法解析',
+            'DMTP config.json could not be parsed',
+            str(error),
+        )
+    if isinstance(target_meta, dict):
+        target_embd = target_meta.get('qwen4exp.embedding_length')
+        dmtp_embd = cfg.get('hidden_size')
+        if isinstance(target_embd, int) and isinstance(dmtp_embd, int) and target_embd != dmtp_embd:
+            return False, None, (
+                'poly_dmtp_geometry_mismatch',
+                f'DMTP hidden_size ({dmtp_embd}) 与目标模型 ({target_embd}) 不匹配',
+                f'DMTP hidden_size ({dmtp_embd}) does not match target model ({target_embd})',
+                f'target={target_embd}, dmtp={dmtp_embd}',
+            )
+    return True, cfg, None
 
 
 def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
@@ -330,7 +471,7 @@ def request_parameters(data):
     if p.get('Backend') not in {'llamacpp', 'ninfer', 'polystrata', 'radiance'}:
         raise ValueError('Unsupported inspection backend')
     for k, v in p.items():
-        if k in ('Vision', 'DiskEnabled'):
+        if k in ('Vision', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
             valid = type(v) is bool
         elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions',
                    'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
@@ -653,6 +794,55 @@ class Inspection:
                             'External MTP GGUF configured; embedded MTP head will be ignored' if had_embedded else 'External MTP GGUF configured',
                             f'blk.{src_layer} ({draft_path.name})', 'config',
                         )
+            if arch == 'qwen4exp':
+                dmtp_raw = str(self.p.get('DmtpDir') or '').strip()
+                drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
+                mode = self.p.get('SpeculativeMode') or ('dmtp' if dmtp_raw else ('mtp' if drafts else 'none'))
+                has_mtp = self.report['features'].get('mtp') in ('present', 'external')
+                auto_dmtp = find_adjacent_polystrata_dmtp_dir(path)
+                if auto_dmtp is not None:
+                    self.report['features']['dmtp'] = 'present'
+                    self.report['model']['dmtp_dir'] = str(auto_dmtp)
+                else:
+                    self.report['features']['dmtp'] = 'missing'
+                if mode == 'dmtp' or dmtp_raw:
+                    resolved_dmtp = auto_dmtp if dmtp_raw.lower() == 'auto' else (self.path(dmtp_raw) if dmtp_raw else auto_dmtp)
+                    if resolved_dmtp is None:
+                        if dmtp_raw.lower() == 'auto':
+                            self.check(
+                                'poly_dmtp_auto_fallback', 'warning',
+                                '未检测到本地 Qwen4 DMTP 目录，将自动回退到 MTP-3（可下载 Piggy12/Qwen4-35B-A3B-dmtp 启用 DMTP）',
+                                'No local Qwen4 DMTP directory detected; falling back to MTP-3 (download Piggy12/Qwen4-35B-A3B-dmtp to enable DMTP)',
+                                'Piggy12/Qwen4-35B-A3B-dmtp', 'config',
+                            )
+                        else:
+                            self.check(
+                                'poly_dmtp_dir_missing', 'error',
+                                'DMTP 模式需要指定本地 DMTP 权重目录（如 Piggy12/Qwen4-35B-A3B-dmtp）',
+                                'DMTP mode requires a local DMTP safetensors directory (e.g. Piggy12/Qwen4-35B-A3B-dmtp)',
+                                'DmtpDir', 'config', 'disable_speculative',
+                            )
+                    else:
+                        ok_dmtp, _cfg, err = validate_polystrata_dmtp_dir(arch, meta, resolved_dmtp, has_mtp=has_mtp)
+                        if not ok_dmtp:
+                            code, zh, en, detail = err
+                            self.check(code, 'error', zh, en, detail, 'config', 'disable_speculative')
+                        else:
+                            self.report['features']['dmtp'] = 'present'
+                            self.report['model']['dmtp_dir'] = str(resolved_dmtp)
+                            self.check(
+                                'poly_dmtp', 'pass',
+                                '已就绪 Qwen4 DMTP 级联草稿目录',
+                                'Qwen4 DMTP cascade drafter directory validated',
+                                str(resolved_dmtp.name), 'config',
+                            )
+            elif self.p.get('SpeculativeMode') == 'dmtp' or self.p.get('DmtpDir'):
+                self.check(
+                    'poly_dmtp_arch_unsupported', 'error',
+                    f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch}',
+                    f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch}',
+                    f'arch={arch}', 'config', 'disable_speculative',
+                )
             if arch=='gemma4':
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
@@ -689,15 +879,16 @@ class Inspection:
                         asset = self.gguf(self.path(draft))
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
-        if self.p.get('Vision'):
-            if self.p['Backend'] == 'polystrata':
-                explicit = self.p.get('Mmproj')
-                if explicit:
-                    projector = self.path(explicit)
-                else:
-                    exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-                    candidates = exact or sorted(p for p in path.parent.iterdir() if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
-                    projector = candidates[0] if len(candidates) == 1 else None
+        if self.p['Backend'] == 'polystrata':
+            projector = self._resolve_polystrata_projector(path)
+            vision_worker, worker_is_hip = self._resolve_polystrata_vision_worker()
+            gpu = self.p.get('Gpu', '')
+            overlay_supported = (
+                not worker_is_hip
+                and ',' not in gpu
+                and self.p.get('RecallStrategy', 'legacy') != 'layerwise'
+            )
+            if self.p.get('Vision'):
                 proj_info = None
                 if projector is None:
                     self.check('projector_missing', 'error', '请在“模板与图像 → 图像配套文件”选择匹配的视觉投影文件', 'Select the matching projector in Templates & vision > Vision assets', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
@@ -709,31 +900,7 @@ class Inspection:
                         self.report['features']['vision'] = 'present'
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
-                worker = self.path(self.p.get('Worker', ''))
-                gpu = self.p.get('Gpu', '')
-                worker_dir = worker.parent if self.p.get('Worker') else None
-                worker_is_hip = (
-                    (worker_dir is not None and (
-                        (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
-                        or (worker_dir / 'amdhip64_7.dll').is_file()))
-                    or bool(self.p.get('RocmPath'))
-                    or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
-                )
-                if self.p.get('VisionWorker'):
-                    vision_worker = self.path(self.p['VisionWorker'])
-                    if vision_worker.stem.lower() == 'strata-vision-hip':
-                        worker_is_hip = True
-                else:
-                    cpu_vision = worker.parent / 'strata-vision.exe'
-                    hip_vision = worker.parent / 'strata-vision-hip.exe'
-                    if worker_is_hip:
-                        if self.p.get('VisionResidency') == 'cpu':
-                            vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
-                        else:
-                            vision_worker = hip_vision if hip_vision.is_file() else cpu_vision
-                    else:
-                        vision_worker = cpu_vision
-                self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
+                worker_ok = vision_worker is not None and self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
                 if self.p.get('VisionResidency') == 'overlay':
                     if worker_is_hip:
                         self.check('poly_vision_overlay_hip', 'error',
@@ -757,21 +924,99 @@ class Inspection:
                                    'VisionResidency=overlay', 'config')
                 if proj_info is not None:
                     self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
+                    if worker_ok and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                        self.report['model']['vision_auto_ready'] = True
+                        self.report['model']['mmproj'] = str(projector)
+                        self.report['model']['vision_overlay_supported'] = overlay_supported
+            elif (projector is not None and projector.is_file() and projector.suffix.lower() == '.gguf'
+                  and vision_worker is not None and vision_worker.is_file()):
+                try:
+                    proj_info = self.gguf(projector)
+                except (Invalid, UnicodeError, OSError):
+                    proj_info = None
+                if proj_info is not None and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                    self.report['features']['vision'] = 'present'
+                    self.report['model']['vision_auto_ready'] = True
+                    self.report['model']['mmproj'] = str(projector)
+                    self.report['model']['vision_overlay_supported'] = overlay_supported
+        elif self.p.get('Vision'):
+            explicit = self.p.get('Mmproj')
+            exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
+            candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+            if not explicit and len(candidates) != 1:
+                self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
             else:
-                explicit = self.p.get('Mmproj')
-                exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-                candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
-                if not explicit and len(candidates) != 1:
-                    self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
-                else:
-                    projector = self.path(explicit) if explicit else candidates[0]
-                    if self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
-                        try:
-                            proj_info = self.gguf(projector)
-                            self.report['features']['vision'] = 'present'
-                            self.check_projector_pair(meta, arch, proj_info['metadata'], self.p['Backend'], str(projector))
-                        except (Invalid, UnicodeError) as e:
-                            self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+                projector = self.path(explicit) if explicit else candidates[0]
+                if self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
+                    try:
+                        proj_info = self.gguf(projector)
+                        self.report['features']['vision'] = 'present'
+                        self.check_projector_pair(meta, arch, proj_info['metadata'], self.p['Backend'], str(projector))
+                    except (Invalid, UnicodeError) as e:
+                        self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+
+    def _resolve_polystrata_projector(self, path):
+        explicit = self.p.get('Mmproj')
+        if explicit:
+            return self.path(explicit)
+        exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
+        candidates = exact or sorted(p for p in path.parent.iterdir() if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _resolve_polystrata_vision_worker(self):
+        worker_raw = self.p.get('Worker', '')
+        worker = self.path(worker_raw)
+        gpu = self.p.get('Gpu', '')
+        worker_dir = worker.parent if worker_raw else None
+        worker_is_hip = (
+            (worker_dir is not None and (
+                (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                or (worker_dir / 'amdhip64_7.dll').is_file()
+                or (worker_dir / 'rocm' / 'lib' / 'libamdhip64.so').is_file()))
+            or bool(self.p.get('RocmPath'))
+            or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
+        )
+        if self.p.get('VisionWorker'):
+            vision_worker = self.path(self.p['VisionWorker'])
+            if vision_worker.stem.lower() == 'strata-vision-hip':
+                worker_is_hip = True
+            return vision_worker, worker_is_hip
+        if worker_dir is None and not self.p.get('Vision'):
+            return None, worker_is_hip
+        search_dir = worker.parent
+        def pick_bin(stem):
+            exe = search_dir / (stem + '.exe')
+            plain = search_dir / stem
+            if os.name != 'nt' and plain.is_file():
+                return plain
+            if exe.is_file():
+                return exe
+            return exe if (os.name == 'nt' or worker.suffix.lower() == '.exe' or not worker_raw) else plain
+        cpu_vision = pick_bin('strata-vision')
+        hip_vision = pick_bin('strata-vision-hip')
+        if worker_is_hip:
+            if self.p.get('VisionResidency') == 'cpu':
+                vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
+            else:
+                vision_worker = hip_vision if hip_vision.is_file() else cpu_vision
+        else:
+            vision_worker = cpu_vision
+        return vision_worker, worker_is_hip
+
+    def _projector_is_compatible(self, text_meta, arch, proj_meta, backend):
+        if proj_meta.get('general.architecture') != 'clip':
+            return False
+        if 'clip.has_vision_encoder' in proj_meta and not proj_meta['clip.has_vision_encoder']:
+            return False
+        proj_type = proj_meta.get('clip.projector_type') or proj_meta.get('clip.vision.projector_type') or ''
+        proj_dim = proj_meta.get('clip.vision.projection_dim')
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        if type(proj_dim) is int and type(text_embd) is int and proj_dim != text_embd:
+            return False
+        expected_types = self.POLY_PROJECTORS.get(arch) if backend == 'polystrata' else None
+        if expected_types and isinstance(proj_type, str) and proj_type and proj_type not in expected_types:
+            return False
+        return True
 
     def check_projector_pair(self, text_meta, arch, proj_meta, backend, label=''):
         proj_arch = proj_meta.get('general.architecture')
