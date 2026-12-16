@@ -7,6 +7,7 @@ MoE/Gemma model supported by the pinned PolyStrata worker; downloads nothing.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -23,6 +24,8 @@ def main():
     parser.add_argument('--mtp-drafts',type=int,choices=range(4),default=0)
     parser.add_argument('--long',action='store_true')
     parser.add_argument('--batch-only',action='store_true')
+    parser.add_argument('--decode-oom-only',action='store_true',help='Inject one decode KV failure and retry in the same worker')
+    parser.add_argument('--prefill-oom-only',action='store_true',help='Fail a prompt read after a periodic checkpoint and retry without shared history')
     batch_case=parser.add_mutually_exclusive_group()
     batch_case.add_argument('--pressure-host-mib',type=int,
         help='With --batch-only, fit one Qwen4 state plus KV but not two (144 MiB for Qwen4-35B Q8_0 KV)')
@@ -30,6 +33,9 @@ def main():
         help='With --batch-only, edit two independently retained resident inputs after overlapping decode')
     parser.add_argument('--mtp-only',action='store_true',help='Require real MTP verification on longer outputs')
     args=parser.parse_args()
+    if (args.decode_oom_only or args.prefill_oom_only) and sum((
+            args.decode_oom_only,args.prefill_oom_only,args.batch_only,args.mtp_only,args.long))!=1:
+        parser.error('KV exhaustion tests require a standalone run')
     if args.mtp_only and (not args.mtp_drafts or args.minimum!=4096 or args.batch_only):
         parser.error('--mtp-only requires --mtp-drafts > 0, --minimum 4096 and no --batch-only')
     if args.pressure_host_mib is not None or args.resident_overlap:
@@ -45,9 +51,24 @@ def main():
         sessions=2,session_metrics=True,fault=None,profile=False,mtp_drafts=args.mtp_drafts,
         cache_min_tokens=args.minimum,vram_reserve_mib=512,kv_type='q8_0')
     config.batch_slots=2 if args.batch_only else 0
-    config.ignore_eos=args.mtp_only or args.resident_overlap or args.pressure_host_mib is not None
+    config.ignore_eos=args.mtp_only or (args.batch_only and args.mtp_drafts>0) or args.resident_overlap or args.pressure_host_mib is not None
     if args.pressure_host_mib is not None:config.host_mib=args.pressure_host_mib
     if args.resident_overlap:config.sessions=3
+    if args.decode_oom_only:
+        config.budget=8192
+        config.batch_slots=2
+        config.ignore_eos=True
+        config.fault='mtp_keep_kv_full' if args.mtp_drafts else 'decode_kv_full'
+    if args.prefill_oom_only:
+        config.budget=24576
+        config.reserve=4096
+        config.sessions=1
+        config.batch_slots=2
+        config.ignore_eos=True
+        config.fault='prefill_kv_full'
+        os.environ['KVMEM_POLY_PREFILL_CHECKPOINT_INTERVAL']='16384'
+    elastic=config.batch_slots>0 and os.environ.get('STRATA_KVMEM_ELASTIC_SLOTS')=='1'
+    if elastic:config.whole=False
     log=args.out/'native.log';worker=None;checks=[]
     report=dict(status='running',minimum=args.minimum,checks=checks,
         worker_sha256=hashlib.sha256(args.worker.read_bytes()).hexdigest())
@@ -67,6 +88,40 @@ def main():
         return row
     try:
         worker=Worker(config,log);report.update(command=worker.command,info=worker.info);save()
+        if args.prefill_oom_only:
+            prompt=tokens(24576,101)
+            failed=worker.request(prompt,(24560,24576),8)
+            assert failed.get('error')=='ERR injected KVMem prefill KV exhaustion',failed
+            text=log.read_text(encoding='utf-8',errors='replace')
+            saved=re.findall(r'^KVMEM_PREFILL_CHECKPOINT frontier=(\d+) ',text,re.M)
+            recovered=re.search(r'^KVMEM_PREFILL_RECOVER frontier=(\d+) prev_frontier=(\d+)',text,re.M)
+            assert saved and recovered and recovered[1]==saved[-1],(saved,recovered)
+            frontier=int(recovered[1])
+            assert 16384<=frontier<=int(recovered[2])<len(prompt)
+            report['recovered_frontier']=frontier
+            retry=run('retry_after_prefill_oom',prompt,8)['response']
+            assert retry['resume']==frontier and retry['read_tokens']==len(prompt)-frontier,retry
+            assert retry['finish']=='length' and len(retry['tokens'])==8,retry
+            report['status']='PASS'
+            return
+        if args.decode_oom_only:
+            prompt=tokens(7500,100)
+            # Allow adaptive drafting to start, but never count an ordinary
+            # eval commit as coverage of a speculative keep.
+            failed=worker.request(prompt,(7484,7500),64 if args.mtp_drafts else 8)
+            stage='MTP keep' if args.mtp_drafts else 'eval'
+            report['injected_error']=failed.get('error')
+            assert failed.get('error')==f'ERR injected KVMem {stage} KV exhaustion',failed
+            retry=run('retry_after_decode_oom',prompt,8)['response']
+            assert retry['finish']=='length' and len(retry['tokens'])==8,retry
+            assert retry['resume']==7484 and retry['read_tokens']==16,retry
+            # The latest sealed image can be newer than the retry's query boundary.
+            recovered=re.search(r'^KVMEM_DECODE_RECOVER frontier=(\d+) prev_frontier=(\d+)',
+                                log.read_text(encoding='utf-8',errors='replace'),re.M)
+            assert recovered and retry['resume']<=int(recovered[1])<=int(recovered[2])
+            report['recovered_frontier']=int(recovered[1])
+            report['status']='PASS'
+            return
         if args.mtp_only:
             # One-token fixtures do not exercise the native adaptive drafter.
             # Keep EOS out of these bounded output fixtures, and prove that
@@ -94,7 +149,14 @@ def main():
             return
         if args.batch_only:
             assert args.minimum==4096, 'batch regression requires --minimum 4096'
-            def batch(requests):
+            if elastic:
+                # Check before any batch request can release pre-mapped pages.
+                startup=re.search(r'^KVMEM_ELASTIC_SLOTS startup all_cached=([01]) mapped_bytes=(\d+)',
+                                  log.read_text(encoding='utf-8',errors='replace'),re.M)
+                assert startup, 'missing initial batch KV metrics'
+                report['all_experts_cached']=startup[1]=='1'
+                assert startup[2]=='0',startup[0]
+            def batch(requests,fail_slot=None):
                 pending=set();events=[]
                 for slot,ids,count in requests:
                     pending.add(slot)
@@ -103,7 +165,11 @@ def main():
                 admitted=set()
                 while pending or len(admitted)<len(requests):
                     line=worker.take();events.append(line)
-                    assert not line.startswith('ERR '),line
+                    if line.startswith('ERR '):
+                        assert fail_slot is not None and line=='ERR injected KVMem slot admission failure',line
+                        assert fail_slot not in admitted and pending=={0,fail_slot},events
+                        admitted.add(fail_slot);pending.remove(fail_slot)
+                        continue
                     if line.startswith('BADM '):
                         fields=line.split();slot=int(fields[1]);admitted.add(slot)
                         if fields[2]=='0':pending.discard(slot)
@@ -147,6 +213,40 @@ def main():
             run('switch_after_batch_crossing',tokens(64,22))
             restored=run('restore_batch_crossing',document+[44]*32)
             assert restored['response']['resume']>=4094,restored
+            if args.mtp_drafts:
+                # Move a compacted prompt into a batch slot. Losing the draft
+                # cursor would zero a logical gap larger than the physical KV.
+                document=tokens(16384,27)
+                assert len(document)>config.budget+config.reserve
+                events=batch([(0,document,8)])
+                assert 'BADM 0 1' in events,events
+                assert any(line.startswith('BDONE 0 8 length ') for line in events),events
+                assert sum(line.startswith('BT 0 ') for line in events)==7,events
+            if elastic:
+                single=batch([(1,tokens(96,23),1)])
+                assert 'BADM 1 0' in single,single
+                text=log.read_text(encoding='utf-8',errors='replace')
+                assert 'KVMEM_ELASTIC_SLOTS slots=2 primary=grow' in text
+                if args.mtp_drafts or os.environ.get('KVMEM_POLY_DIRECT_SLOTS')!='1':
+                    assert 'KVMEM_ELASTIC_SLOTS slot=2 skipped=1 mapped_bytes=0' in text
+                releases=re.findall(r'^KVMEM_ELASTIC_SLOTS slot=(\d+) released_bytes=(\d+) mapped_bytes=(\d+)',text,re.M)
+                assert {s for s,size,_ in releases if int(size)>0}=={'1','2'},releases
+                assert sum(s=='1' and int(size)>0 for s,size,_ in releases)>=2,releases
+                assert releases[-1][2]=='0',releases
+                report['slot_releases']=releases
+                worker.close();worker=None
+                # Exercise the primary-to-slot handoff, even when direct prefill is enabled.
+                os.environ['KVMEM_POLY_DIRECT_SLOTS']='0'
+                config.fault='slot_admission'
+                config.ignore_eos=True
+                log=args.out/'admission-fault.log'
+                worker=Worker(config,log)
+                events=batch([(0,tokens(64,24),64),(1,tokens(96,25),32)],fail_slot=1)
+                failure=events.index('ERR injected KVMem slot admission failure')
+                assert 'BADM 0 1' in events[:failure],events
+                assert any(line.startswith('BT 0 ') for line in events[failure:]),events
+                assert any(line.startswith('BDONE 0 64 length ') for line in events[failure:]),events
+                run('after_failed_admission',tokens(64,26))
             report['status']='PASS'
             return
         # Cold, fully resident input. The last 16 tokens are the query, and

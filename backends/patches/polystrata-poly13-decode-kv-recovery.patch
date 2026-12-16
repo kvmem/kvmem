@@ -1,0 +1,71 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index e36592054f84d7d17321cce5598d0bdadc098963..e01a651220ef48025924725a321848bef3d84da7 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1215,6 +1215,14 @@ void KvmemMemory::commit_statistics(int n, const float* keys, size_t stride, uin
+ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* query, const float* query_rows,
+                          size_t query_stride, uint32_t device_window, bool index_tail_cleared) {
+     if (engine_.memory_window_) check_fault("accept");
++    // Fail after device execution, before publishing accepted history. This
++    // exercises recovery with invalidated state for both eval and MTP keep.
++    if (output_phase_ && !fault_used_ &&
++        fault_ == (engine_.memory_window_ ? "mtp_keep_kv_full" : "decode_kv_full")) {
++        fault_used_ = true;
++        throw KvFull(engine_.memory_window_ ? "injected KVMem MTP keep KV exhaustion"
++                                            : "injected KVMem eval KV exhaustion");
++    }
+     require(stamp_.valid && !transaction_ && engine_.pos_ == int64_t(stamp_.frontier) + n,
+             "KVMem commit is not a complete evaluated prefix");
+     const uint64_t first = stamp_.frontier, end = first + uint64_t(n);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 781170d81291ff901023ba844e3fb1dcbbff831c..a1116d42bafd71ce8abcb6da6bbf735f71aefca3 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -584,6 +584,30 @@ struct Session {
+     // request still clears Query capture and does not authorize cold recall.
+     int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
+     kvmem::SessionIdentity prev_session{};
++
++    bool recover_decode_kv_full() {
++        prev_query_tokens = 0;
++        managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
++        const auto cp = managed_history.latest();
++        const auto stamp = engine.memory().stamp();
++        if (!cp || !cp->identity.stamp.valid || !(cp->identity.stamp.session == stamp.session)) return false;
++        const auto frontier = cp->identity.stamp.frontier;
++        if (!frontier || frontier > stamp.frontier || frontier > managed_history.size()) return false;
++        try {
++            // A speculative window may already have invalidated device rows.
++            // Only the sealed KV and recurrent image are safe to reuse.
++            engine.clear_fused_draft();
++            engine.memory().recover_checkpoint(*cp);
++            managed_history.truncate(int64_t(frontier));
++            std::fprintf(stderr, "KVMEM_DECODE_RECOVER frontier=%llu prev_frontier=%llu\n",
++                         (unsigned long long) frontier, (unsigned long long) stamp.frontier);
++            return true;
++        } catch (const std::exception& error) {
++            if (is_fatal_gpu_exception(error)) exit_poly_fatal_gpu(error.what());
++            std::fprintf(stderr, "KVMEM_DECODE_RECOVER failed: %s\n", error.what());
++            return false;
++        }
++    }
+ #endif
+     Sampler sampler;
+     std::mt19937_64 rng{std::random_device{}()};
+@@ -3596,6 +3620,16 @@ int serve(Session& ss) {
+             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+             pictures.release_views();
+             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
++#ifdef STRATA_KVMEM
++            // Only solo decode has emitted a token without transferring ownership.
++            // Keep reporting the failed generation even when its prefix survives.
++            if (admit < 0 && first >= 0 && dynamic_cast<const strata::poly::KvFull*>(&e) &&
++                engine.kvmem_enabled() && engine.memory_options().history_reuse && ss.recover_decode_kv_full()) {
++                std::printf("ERR %s\n", e.what());
++                std::fflush(stdout);
++                continue;
++            }
++#endif
+             // the engine's state is unknown now: the conversation it was reading is lost
+             ss.kept.drop();
+ #ifdef STRATA_KVMEM

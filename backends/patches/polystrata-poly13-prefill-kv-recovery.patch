@@ -1,0 +1,98 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index e01a651220ef48025924725a321848bef3d84da7..9f24ea7a4df79173c8f011d729cf72a116fbcfea 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1217,6 +1217,10 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
+     if (engine_.memory_window_) check_fault("accept");
+     // Fail after device execution, before publishing accepted history. This
+     // exercises recovery with invalidated state for both eval and MTP keep.
++    if (!output_phase_ && !fault_used_ && fault_ == "prefill_kv_full" && stamp_.frontier >= 16384) {
++        fault_used_ = true;
++        throw KvFull("injected KVMem prefill KV exhaustion");
++    }
+     if (output_phase_ && !fault_used_ &&
+         fault_ == (engine_.memory_window_ ? "mtp_keep_kv_full" : "decode_kv_full")) {
+         fault_used_ = true;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index a1116d42bafd71ce8abcb6da6bbf735f71aefca3..1519c887a63c4cae8c8acb70a87de19087b34a12 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -585,7 +585,8 @@ struct Session {
+     int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
+     kvmem::SessionIdentity prev_session{};
+ 
+-    bool recover_decode_kv_full() {
++    bool recover_kv_full(bool prefill) {
++        const char* phase = prefill ? "PREFILL" : "DECODE";
+         prev_query_tokens = 0;
+         managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
+         const auto cp = managed_history.latest();
+@@ -594,17 +595,18 @@ struct Session {
+         const auto frontier = cp->identity.stamp.frontier;
+         if (!frontier || frontier > stamp.frontier || frontier > managed_history.size()) return false;
+         try {
+-            // A speculative window may already have invalidated device rows.
++            // A failed read or speculative window may invalidate device rows.
++            if (prefill) engine.end_read();
+             // Only the sealed KV and recurrent image are safe to reuse.
+             engine.clear_fused_draft();
+             engine.memory().recover_checkpoint(*cp);
+             managed_history.truncate(int64_t(frontier));
+-            std::fprintf(stderr, "KVMEM_DECODE_RECOVER frontier=%llu prev_frontier=%llu\n",
++            std::fprintf(stderr, "KVMEM_%s_RECOVER frontier=%llu prev_frontier=%llu\n", phase,
+                          (unsigned long long) frontier, (unsigned long long) stamp.frontier);
+             return true;
+         } catch (const std::exception& error) {
+             if (is_fatal_gpu_exception(error)) exit_poly_fatal_gpu(error.what());
+-            std::fprintf(stderr, "KVMEM_DECODE_RECOVER failed: %s\n", error.what());
++            std::fprintf(stderr, "KVMEM_%s_RECOVER failed: %s\n", phase, error.what());
+             return false;
+         }
+     }
+@@ -3461,6 +3463,9 @@ int serve(Session& ss) {
+         Session::Result r;
+         bool goes_on = false;
+         int32_t first = -1;   // the token BGEN's read picks
++#ifdef STRATA_KVMEM
++        bool reading_primary = false;
++#endif
+         std::vector<const CoReq*> co_used;
+         bool co_ok = false;   // and the BCO prompts went with it: their last tokens go in a step after its BADM
+         // A BGEN whose slot holds its whole prompt, read with another's and its last token in the step after that
+@@ -3548,6 +3553,9 @@ int serve(Session& ss) {
+                             }
+ #ifdef STRATA_KVMEM
+                             if (engine.kvmem_enabled()) {
++                                // The history now belongs to this request. Do not
++                                // recover failures in selection or slot handoff.
++                                reading_primary = !read_in_slot;
+                                 const auto& cache = ss.cache_observation;
+                                 std::printf("CACHE_REUSE planned_cached_tokens=%lld actual_cached_tokens=%lld cache_source=%s cache_semantics_revision=2 restore_path=%s\n",
+                                     (long long) cache.planned, (long long) cache.actual, cache.source, Session::restore_path(cache.source));
+@@ -3578,6 +3586,9 @@ int serve(Session& ss) {
+                     query_begin, query_end, cache_owner, canonical_end,
+                     hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
+                     user_anchors);
++#ifdef STRATA_KVMEM
++                reading_primary = false;
++#endif
+                 co_ok = ss.co_done;
+                 ss.co_read.clear();
+                 if (!engine.kvmem_enabled() && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
+@@ -3621,10 +3632,12 @@ int serve(Session& ss) {
+             pictures.release_views();
+             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+ #ifdef STRATA_KVMEM
+-            // Only solo decode has emitted a token without transferring ownership.
+-            // Keep reporting the failed generation even when its prefix survives.
+-            if (admit < 0 && first >= 0 && dynamic_cast<const strata::poly::KvFull*>(&e) &&
+-                engine.kvmem_enabled() && engine.memory_options().history_reuse && ss.recover_decode_kv_full()) {
++            // Before the first token, GEN and BGEN can both be reading on
++            // sequence zero. Once emitted, only solo decode retains ownership.
++            const bool prefill = reading_primary && first < 0;
++            const bool decode = admit < 0 && first >= 0;
++            if ((prefill || decode) && dynamic_cast<const strata::poly::KvFull*>(&e) &&
++                engine.kvmem_enabled() && engine.memory_options().history_reuse && ss.recover_kv_full(prefill)) {
+                 std::printf("ERR %s\n", e.what());
+                 std::fflush(stdout);
+                 continue;

@@ -563,6 +563,44 @@ CPU/GPU scheduling made the original repeated-prefix byte comparison unstable
 at both block sizes. Fixed routing produced identical accepted KV, recurrent
 state and Mean-K, including the additional 31- and 159-token prefix cases.
 
+## Qwen4 batch KV allocation
+
+Set `STRATA_KVMEM_ELASTIC_SLOTS=1` to leave idle Qwen4 batch slots
+unmapped on a single CUDA GPU. This requires history reuse, a positive
+native `--batch` count and growable KV. Avoid `--kv-whole`,
+`STRATA_KVMEM_LAZY_KV=0` and frozen expert placement. The primary sequence follows the
+standard bounded KV growth policy.
+
+Completed slots release their mapped KV pages after pending captures
+drain and history retention finishes. A slot transferred back to sequence
+zero also releases its pages. A yielded slot can still own a live prefix.
+Recurrent buffers stay allocated. Reclaiming pages lets routed experts
+use the spare capacity, but remapping can add latency on the next request.
+Metrics below exclude the primary sequence.
+
+Idle batch slots start with zero mapped KV bytes even when all experts fit
+in VRAM. With `KVMEM_POLY_SESSION_METRICS=1`, `KVMEM_ELASTIC_SLOTS` reports
+initial batch KV usage and whether all experts are cached, as well as bytes
+released at completion and the remaining mapped KV bytes across batch slots.
+Run `tools/polystrata/cache_admission_test.py --batch-only --mtp-drafts 2`
+with the switch enabled and the usual `--worker`, `--model`, `--gpu` and
+`--out` arguments to check release, remapping and history restoration.
+
+With history reuse enabled, KV exhaustion during primary prompt evaluation
+or solo decoding still returns `ERR`. The worker first tries to restore the
+latest sealed checkpoint from the same session. `KVMEM_PREFILL_RECOVER`
+or `KVMEM_DECODE_RECOVER` reports the restored token count. A retry can
+reuse a shorter prefix when it must reread the query. Without a usable
+checkpoint, or if the restore fails, the worker resets the affected state.
+
+Run `tools/polystrata/cache_admission_test.py` with the same worker, model,
+GPU and output arguments and either `--prefill-oom-only` or
+`--decode-oom-only` to inject a failure and check reuse on retry. The
+prefill test uses one history slot to exclude hits from shared snapshots.
+Run `--decode-oom-only` without drafts to test ordinary evaluation, then
+repeat with `--mtp-drafts 2` to inject the failure during speculative
+acceptance. The second run fails if no speculative window is committed.
+
 ## Attention acceleration
 
 The Python launcher, also used by the Windows console, enables upstream
