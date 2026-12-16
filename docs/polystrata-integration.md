@@ -235,8 +235,8 @@ On Windows CUDA workers with Qwen4 and Q8_0 KVMem,
 `KVMEM_POLY_QWEN4_FAST_BATCH=1` enables faster batched decode.
 Set it to `0` for the standard path.
 The quality preset, expert selection, KV policy and draft settings stay
-unchanged. Single-request DMTP, speculative batches, split execution and
-looped models keep their existing paths.
+unchanged. This switch has no effect on single-request DMTP, speculative
+batches, split execution or looped models.
 
 For eligible steps the worker reads the same PLE rows through the Windows
 file cache and packs only rows with CPU expert work. Whole-step CUDA graph
@@ -255,6 +255,80 @@ With `--kvmem-verify-transfers` the worker checks PLE bytes against the mapped
 table and compares candidate IDs and scores with a full CPU top-20 sort.
 For device checks build the explicit `poly_qwen4_batch_test` target and run
 it with `CUDA_VISIBLE_DEVICES` set to one GPU UUID.
+
+### Qwen4 single-request and small-batch decode
+
+The Windows CUDA worker can shorten managed Qwen4-35B-A3B verification
+windows. It keeps the model's template, sampling, number of drafts, verifier,
+expert selection and KV policy. Set `KVMEM_POLY_QWEN4_FAST_SOLO=0` before
+launch to return to the original single-request path. The default requires
+Q8_0 KV, embedded MTP, one writer without batch slots, the 40-layer
+2048-wide model with eight active experts out of 256 and one of these profiles.
+
+| Device and reported memory | Draft path |
+| --- | --- |
+| RTX 5060 Ti, at least 15 GiB | DMTP, window 2 through 8 |
+| RTX 5050 Laptop, at least 7 GiB | Embedded MTP alone, window 4 |
+
+On the 5060 Ti profile only, the existing managed fast batch can also
+use the same GR and output kernels for 2 to 8 rows. This requires the
+same model dimensions, Q8_0 KV, embedded MTP, a capacity of 2 to 8,
+no DMTP and no batch speculation. Small Q8_0 output batches below
+four rows retain the native projection. The single-request toggle
+does not control this path. Use the independent GR and HEAD switches
+to return to the original batch kernels. The policy does not expand
+admission to the existing batch graph or to expert memory management.
+
+Split execution, loops, an external draft model, the mega graph and
+speculative batches stay on their original paths. The
+`KVMEM_POLY qwen4_features` log line shows the upper bounds resolved at
+load. Each operation also checks the actual layout and execution mode.
+Use the following switches individually with value `0` to disable features.
+A value of `1` still requires a supported build, device and request.
+
+| Environment variable | Scope and fallback |
+| --- | --- |
+| `KVMEM_POLY_QWEN4_BUFFERED_PLE` | Solo and batch. On a missing or failed buffered reader, fetch all rows with the existing reader. |
+| `KVMEM_POLY_QWEN4_PREFETCH_PLE` | Solo DMTP with host embeddings and buffered PLE. Read two known tokens during drafting. Match the actual row IDs before reuse and advance history only in the target pass. |
+| `KVMEM_POLY_QWEN4_DEFER_REFILL` | Solo. Keep optional expert growth reserved for four decode ticks per 64 MiB, at most 16 ticks. Ordinary swaps still settle. Pressure, a path change or an error can force an earlier drain. |
+| `KVMEM_POLY_QWEN4_TOPK` | Solo and batch. Use the existing sampler on ordered candidates. Copy all logits for unsupported sampling, consumers of full scores and invalid rows. |
+| `KVMEM_POLY_QWEN4_PACK` | Solo and batch. Pack CPU expert rows only when both sides support the same doorbell protocol. |
+| `KVMEM_POLY_QWEN4_GR` | Solo and qualified batches. Use the native gated residual path outside the Q8_0 layout with four channels and rank 256, or with an explicit GR override. |
+| `KVMEM_POLY_QWEN4_HEAD` | Solo and qualified batches. Require aligned Q6_K or Q8_0 and 2 through 8 rows, with at least 4 for a Q8_0 batch. |
+
+For a reduced CUDA build define any of `KVMEM_Q4_NO_TOPK`,
+`KVMEM_Q4_NO_PACK`, `KVMEM_Q4_NO_GR`, `KVMEM_Q4_NO_HEAD` and
+`KVMEM_Q4_NO_BATCH_GRAPH` consistently across the worker's translation
+units to remove the corresponding call sites. In batch mode the candidate
+copy still requires an eligible whole-step graph. Direct steps copy all logits.
+
+For verification use `--kvmem-verify-transfers` on the worker or
+`--verify-transfers` on the wrapper. Check PLE bytes, top-k IDs and scores,
+paired `solo_refill` and `solo_drain` records, and the accepted frontier
+after a hold and resume. Run the explicit `poly_qwen4_solo_test` target
+on one device to compare GR and output projections against native operations.
+
+### HIP adaptation checklist
+
+- Keep the CPU policy in `qwen4_fast.hpp` and backend availability in
+  `qwen4_backend.hpp`. Before admitting a HIP profile, validate the platform
+  reader's buffering, short-read fallback and draft stream ordering. Check
+  that rejected prefixes and retries leave the n-gram history intact.
+- Supply each linked implementation separately. In `qwen4_batch.hpp`
+  implement `q4_collect_candidates` with stable ID ties, non-finite fallback
+  and the same candidate layout. Port `q4_send_rows` and `q4_receive_rows`
+  together and verify host visibility and completion ordering on HIP.
+- In `qwen4_solo.hpp` implement `q4_solo_gr` and `q4_solo_head` separately.
+  Check the device's wave size, reductions, quantization and stream ordering
+  against the native path in direct execution and graph replay.
+- Enable only the corresponding `KVMEM_Q4_HAS_TOPK`, `KVMEM_Q4_HAS_PACK`,
+  `KVMEM_Q4_HAS_GR` or `KVMEM_Q4_HAS_HEAD` with a matching build target.
+  Qualify `KVMEM_Q4_HAS_BATCH_GRAPH` separately. Preserve AMD memory
+  restrictions until residency, pressure, cancellation and transfer failure
+  have independent device evidence. A kernel capability grants no VRAM policy.
+- Compare each fallback, fixed proposals, accepted and rejected rows, KV
+  state, and 1/2/4/8 throughput on the same HIP device for IQ3_S and Q4_K_M
+  before enabling a device profile. CUDA measurements do not qualify HIP.
 
 Windows CUDA qualification on `v0.2.20-poly.10` (`v0.20.poly1`) verified
 Qwen4-35B-A3B (`qwen4exp`) 256K multi-turn ladders and 3-needle recall across

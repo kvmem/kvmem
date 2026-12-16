@@ -61,7 +61,7 @@ endfunction()
 
 
 class BuildContract(unittest.TestCase):
-    def graph(self, backend):
+    def graph(self, backend, windows=None):
         cmake = os.environ.get("CMAKE_COMMAND") or shutil.which("cmake")
         if not cmake:
             self.skipTest("CMake is required to evaluate target declarations")
@@ -73,11 +73,14 @@ class BuildContract(unittest.TestCase):
             (root/"include/kvmem").mkdir(parents=True)
             (root/"include/kvmem/memory_contract.hpp").touch()
             script = RECORDER + f'\nset(STRATA_KVMEM_SOURCE_DIR "{root.as_posix()}")\n'
+            if windows is not None:
+                script += f'set(WIN32 {"ON" if windows else "OFF"})\n'
             script += f'set(STRATA_ENABLE_CUDA {"ON" if backend == "cuda" else "OFF"})\n'
             script += f'set(STRATA_ENABLE_HIP {"ON" if backend == "hip" else "OFF"})\n'
             script += 'set(_strata_gpu_runtime_target gpu_runtime)\nset(_strata_gpu_blas_target gpu_blas)\n'
             script += source[begin:end].replace("STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma", "STRATA_ENABLE_CUDA") + '''
-foreach(t strata-poly kvmem kvmem_recall_hip poly_gdn_mma_state_test poly_elastic_test poly_kvmem_mtp_test)
+foreach(t strata-poly kvmem kvmem_recall_hip poly_gdn_mma_state_test poly_elastic_test poly_kvmem_mtp_test
+          strata_poly_kernels strata_poly_qwen4_batch poly_qwen4_solo_test)
   foreach(p sources links)
     get_property(v GLOBAL PROPERTY "${t}_${p}")
     message("CONTRACT|${t}|${p}|${v}")
@@ -100,6 +103,16 @@ endforeach()
         self.assertIn("CUDA::cuda_driver", graph["poly_gdn_mma_state_test"]["links"])
         for target in ("strata-poly", "poly_elastic_test", "poly_kvmem_mtp_test"):
             self.assertIn("CUDA::cuda_driver", graph[target]["links"])
+
+    def test_qwen4_device_helpers_require_windows_cuda(self):
+        for backend in ("cuda", "hip"):
+            for windows in (True, False):
+                with self.subTest(backend=backend, windows=windows):
+                    graph = self.graph(backend, windows)
+                    enabled = windows and backend == "cuda"
+                    self.assertEqual("src/poly/qwen4_solo.cu" in graph["strata_poly_kernels"]["sources"], enabled)
+                    self.assertEqual("src/poly/qwen4_batch.cu" in graph["strata_poly_qwen4_batch"]["sources"], enabled)
+                    self.assertEqual("strata_poly_kernels" in graph["poly_qwen4_solo_test"]["links"], enabled)
 
     def test_hip_scorer_is_owned_by_the_shared_core(self):
         graph = self.graph("hip")
