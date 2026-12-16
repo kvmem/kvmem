@@ -134,7 +134,7 @@ MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
 NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPTIONS['llamacpp']},
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
-                        '--attn-requant', '--expert-swaps', MCP_OPTIONS['polystrata']}}
+                        '--attn-requant', '--expert-swaps', '--ram-experts-mib', MCP_OPTIONS['polystrata']}}
 NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
 
 
@@ -378,6 +378,10 @@ def normalize(data, backends, *, path_root=None):
             index += 1
             continue
         if flag == '--elastic-headroom-mib' and args[index] == 'auto':
+            index += 1
+            continue
+        if flag == '--ram-experts-mib' and args[index] in ('-2', '-1'):
+            # Native automatic budget and mmap-only modes use these sentinels.
             index += 1
             continue
         if not re.fullmatch(r'\d{1,6}', args[index]):

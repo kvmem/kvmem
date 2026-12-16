@@ -807,6 +807,30 @@ class ConsoleTests(unittest.TestCase):
             selected.parent.mkdir(); selected.touch()
             self.assertEqual(self.controller.worker_defaults()['ninfer']['path'], str(selected))
 
+    def test_polystrata_ram_experts_mib_preserves_native_values(self):
+        flag = '--ram-experts-mib'
+
+        def normalize(backend, args):
+            return console.normalize({
+                'schema_version': 1, 'parameters': {'Backend': backend, 'WorkerArgs': args},
+            }, ['polystrata', 'llamacpp'])['parameters'].get('WorkerArgs', [])
+
+        self.assertEqual(normalize('polystrata', []), [])
+        for value in ('-2', '-1', '0', '8192'):
+            with self.subTest(value=value):
+                self.assertEqual(normalize('polystrata', [flag, value]), [flag, value])
+
+        for backend, args in (
+            ('polystrata', [flag]),
+            ('polystrata', [flag, '-3']),
+            ('polystrata', [flag, 'auto']),
+            ('polystrata', [flag, '1000000']),
+            ('polystrata', [flag, '8192', flag, '-1']),
+            ('llamacpp', [flag, '8192']),
+        ):
+            with self.subTest(backend=backend, args=args), self.assertRaises(ValueError):
+                normalize(backend, args)
+
     def test_rejects_command_injection_and_common_native_conflicts(self):
         for key, value in [('WorkerArgs', ['--port', '80']), ('WorkerArgs', ['--threads', '$(calc)']),
                            ('WorkerArgs', ['--threads', '8', '--threads', '4']),
