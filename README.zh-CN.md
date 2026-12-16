@@ -243,7 +243,7 @@ python scripts/prepare-backends.py --check
 ## 社区、隐私、致谢与论文引用
 
 - **社区反馈：** **QQ 交流群 `1040777853`** · [GitHub Issues](https://github.com/kvmem/kvmem/issues)（请附版本、GPU、驱动、模型、启动参数与脱敏日志）。
-- **检查更新与隐私：** 控制台每 24 小时最多向 `updates.kvmem.ai` 查询一次更新，仅上传版本号、渠道、系统、检查模式及 `first_install` / `first_version` 去重标记（**不含设备标识、硬件、模型路径或对话内容**；边缘剥离 IP，不自动下载）。可在界面关闭或设 `KVMEM_NO_UPDATE_CHECK=1` / `DO_NOT_TRACK=1`（[说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) · [源码](scripts/launcher/update_check.py)）。
+- **检查更新与隐私**　手动或自动检查成功后，控制台在 UTC+8 当天不再自动检查。发往 `updates.kvmem.ai` 的请求仅含版本号、渠道、系统、检查模式、首次标记和活跃间隔 `active_gap_days`（`new` 或 `0`–`31`），**不含设备标识、硬件信息、日期、路径或对话内容**。边缘节点剥离 IP。控制台不会自动下载更新。可在界面关闭自动检查，或设置 `KVMEM_NO_UPDATE_CHECK=1` 或 `DO_NOT_TRACK=1`（[说明](scripts/windows/README.md#automatic-update-checks--自动检查更新) · [源码](scripts/launcher/update_check.py)）。
 - **致谢与协议：** KVMem 自有代码与文档采用 [Apache License 2.0](LICENSE)。感谢 [PolyStrata](https://github.com/simplexai-labs/PolyStrata)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[Neroued/ninfer](https://github.com/Neroued/ninfer)、[ninfer-all](https://github.com/iamwavecut/ninfer-all)、Ryan-gsq、[kvmem-actkv](https://github.com/melis2023/kvmem-actkv) 及各位社区贡献者与测试者（含 melis、redsnow23 等）。各后端、cuBLAS 与模型权重分别遵循各自许可（[backends/versions.json](backends/versions.json)）。
 
 <a id="paper"></a>

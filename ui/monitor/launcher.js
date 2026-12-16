@@ -1863,8 +1863,8 @@
     const title = make('h2', {class:'s-title'}, tr('检查更新','Update check'));
     panel.append(title);
     const helpText = tr(
-      '默认开启。控制台每 24 小时最多自动向 updates.kvmem.ai 查询一次最新版本，请求仅包含当前版本号、安装包类型、操作系统、检查方式以及用于首次去重的布尔标记（first_install / first_version），不含设备 ID、硬件信息、模型路径或对话内容。服务端在边缘剥离客户端 IP，仅用于返回新版信息并聚合版本分布；不会自动下载或安装更新。',
-      'Enabled by default. At most once every 24 hours, the console queries updates.kvmem.ai for the latest version. Only the KVMem version, package channel, OS platform, check mode, and boolean first-run flags (first_install / first_version) are sent—never device IDs, hardware info, model paths, or prompts. The edge proxy strips client IPs and only returns release info and aggregates version distribution. Updates are never downloaded or installed automatically.');
+      '手动或自动检查成功后，UTC+8 当天不再自动检查。自动检查失败时，控制台会等待一小时再自动重试。请求只包含版本号、安装包类型、系统、检查方式、首次标记和用于活跃统计的间隔天数（active_gap_days，无历史记录时为 new，其余为 0–31）。不上传设备标识、硬件信息、日期、时间戳、路径或对话内容。边缘节点剥离 IP。不会自动下载或安装更新。',
+      'After a successful manual or automatic check, background checks pause until midnight UTC+8. Failed automatic checks can retry after an hour. Requests contain only version, package channel, OS, mode, first-run flags and the gap used to count activity (active_gap_days, new or 0–31). They exclude device IDs, hardware, dates, timestamps, paths and conversations. The edge strips IPs. Updates are never downloaded or installed automatically.');
     if (isAbout) {
       panel.append(make('p', {class:'s-small s-muted', style:'margin:6px 0 8px;line-height:1.55'}, helpText));
     } else {
@@ -1879,7 +1879,7 @@
     alertBox.append(alertTitle, alertNote, alertLink);
     const label = make('label', {style:'display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;margin:10px 0 8px'});
     const toggle = make('input', {type:'checkbox', 'data-update-check-toggle':'', style:'flex:none;margin:2px 0 0;width:16px;height:16px;accent-color:var(--s-info)'});
-    label.append(toggle, make('span', {}, tr('自动检查更新（每 24 小时最多 1 次）','Check for updates automatically (at most once per 24 h)')));
+    label.append(toggle, make('span', {}, tr('每天自动检查更新（UTC+8）','Check for updates daily (UTC+8)')));
     const actionRow = make('div', {style:'display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:wrap;margin:6px 0'});
     const checkBtn = make('button', {type:'button', class:'s-button', 'data-update-check-now':''}, tr('立即检查','Check now'));
     actionRow.append(checkBtn);
@@ -1918,8 +1918,8 @@
         invalid_endpoint: ['环境变量 KVMEM_UPDATE_CHECK_URL 无效，当前已停用。','Disabled because KVMEM_UPDATE_CHECK_URL is invalid.'],
         opt_out_file: ['自动检查已由本地 no_update_check 标记文件关闭。','Automatic checks disabled by local no_update_check marker file.'],
         preference_off: ['自动检查已关闭（跨版本保存；未开启时不发起后台请求）。','Automatic checks off (saved across releases; no background requests).'],
-        preference_on: ['自动检查已开启（跨版本保存；每 24 小时最多 1 次）。','Automatic checks enabled (saved across releases; at most once per 24 h).'],
-        default_on: ['默认开启（每 24 小时最多自动检查 1 次；可随时关闭）。','Enabled by default (at most once per 24 h; disable anytime).'],
+        preference_on: ['自动检查已开启，设置跨版本保存。','Automatic checks enabled. This setting applies across releases.'],
+        default_on: ['默认开启，可随时关闭。','Enabled by default. You can turn it off anytime.'],
       };
       const parts = [];
       if (state.checking) {
@@ -1934,8 +1934,8 @@
       parts.push(tr(...(policyNotes[state.source] || policyNotes.default_on)));
       statusEl.textContent = parts.join(' ');
       metaEl.textContent = state.endpoint_host
-        ? tr(`更新源：${state.endpoint_host} · 仅含版本、安装包类型与平台，无设备标识`,
-             `Endpoint: ${state.endpoint_host} · Version, package channel, and platform only; no device ID`)
+        ? tr(`更新源：${state.endpoint_host} · 不上传设备标识或时间戳`,
+             `Endpoint: ${state.endpoint_host} · No device IDs or timestamps sent`)
         : '';
       if (state.last_request) {
         jsonPre.textContent = JSON.stringify({
