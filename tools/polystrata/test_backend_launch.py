@@ -103,7 +103,7 @@ class BackendLaunch(unittest.TestCase):
                     self.assertNotIn("--kvmem-graph-alpha", enabled)
 
     def test_layerwise_single_cuda_options(self):
-        base = ["--gpu", "GPU-abcdef12-0000-1111-2222-000000000001",
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
                 "--recall-strategy", "layerwise", "--draft-method", "none", "--kv-type", "q8_0",
                 "--kvmem-block-tokens", "64", "--reserve", "1024", "--prefill", "2048",
                 "--layerwise-staging-mib", "8", "--layerwise-metadata-mib", "128"]

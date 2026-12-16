@@ -63,7 +63,7 @@ IQ3_S、Q8_0、32 token 页、4,096 历史预算、2,048 Reserve、无草稿、�
 
 - 主仓库基线 `5d095b9b22041fcca7b8fb50225df42ca7e7f4d2`。参考 NInfer `5fe3107796c0` 加 17 个补丁。PolyStrata `v0.2.20-poly.13`，上游 `7c055a76967ea96006c82a996472f66daf0cad96`，新增第 12 个补丁 `native-layerwise`，前置树 `ab6eeabe4cb5bc4af818fc309795ef54a5a8c035`。
 - 补丁 SHA-256 为 `89b433ed5084eaafe5046812ebd687346d542fadec7cc47e904970e166d994b9`，最终树为 `4f01d801212134983bb6193634f1830a55e9341c`。在另一份干净的上游副本上按序实际应用 12 个补丁，再执行 `--check`。逐步树和开发副本一致，真实索引保持不变。
-- Windows、MSVC 19.44、SDK 10.0.26100.0、CUDA 12.9.86、Release、共享 CUDA runtime、`sm_86`。GPU UUID 为 `GPU-efccbf18-69bb-6d42-5bea-b6b70e26524e`，驱动 555.97，总显存 16,384 MiB。开始时空闲 16,160 MiB、利用率 0%。每次启动前复核型号、UUID、可用显存和占用。
+- Windows、MSVC 19.44、SDK 10.0.26100.0、CUDA 12.9.86、Release、共享 CUDA runtime、`sm_86`。设备代号为 `GPU-A`，驱动 555.97，总显存 16,384 MiB。开始时空闲 16,160 MiB、利用率 0%。每次启动前复核型号、UUID、可用显存和占用。
 - 本地 `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` 的两片 GGUF v3 共 38,374,437,344 字节，清单中 911 + 1 个张量。第二片单独存放 `per_layer_token_embd.weight`。本机重算两片 SHA-256 均匹配随附清单。第二片清单的来源路径误指 ngram，分片编号、名称、尺寸、张量和本地哈希一致。本次未更改下载清单，未独立核验远端来源。
 - 下面的 48 次质量和 12 次性能对照使用 `--max-context 262144 --prompt-batch 2048 --kv q8_0 --no-draft --window 1 --lookup 0 --no-graphs --cpu-share 0 --expert-swaps 0 --vram-reserve-mib 512`，设置 `STRATA_GPU_EXPERTS=6400`。检查每个进程的专家集合 FNV 均为 `ee6b880a627ef7e5`。既有自动放置数据单列。多针专项另用 IQ3_XXS 和 64 token 页。
 - 两种 KVMem 策略均用 32 token 页、Reserve 2,048、Host 12,288 MiB、自动 sink/recent、历史复用、四份可轮换会话。每个独立进程只处理一对请求。Layerwise 增加 `--kvmem-recall-strategy layerwise`。完整历史参考去掉 KVMem 选项，保留原生 QSA、同样的采样参数和对话缓存。RAM 归档只约束 KVMem 历史，模型仍会从本机文件读取 PLE 表和其他权重。三种配置都保留原生 PLE 读取策略。
