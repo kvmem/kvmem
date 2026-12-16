@@ -183,6 +183,8 @@ def main():
     parser.add_argument("--cache-min-tokens", type=int, default=0, help="Minimum complete restorable history to retain; 0 disables filtering")
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=1,
                         help="1..8 active requests in one GPU worker; each slot owns B+R KV")
+    parser.add_argument("--batch-mtp", action="store_true",
+                        help="verify one embedded Qwen4 MTP prediction per active slot (CUDA, Q8_0, concurrency 2..8)")
     parser.add_argument("--draft-model", type=Path,
                         help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
     parser.add_argument("--dmtp-dir", type=str, default=None,
@@ -399,6 +401,13 @@ def main():
     if args.host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("STRATA_API_KEY"):
         parser.error("a non-loopback listener requires STRATA_API_KEY")
     extra = args.worker_args[1:] if args.worker_args[:1] == ["--"] else args.worker_args
+    # Accept the console's WorkerArgs spelling, but validate it through
+    # the same capability check as a direct wrapper launch.
+    if "--batch-mtp" in extra:
+        args.batch_mtp = True
+        extra = [option for option in extra if option != "--batch-mtp"]
+    if os.environ.get("STRATA_BATCH_MTP") == "1":
+        args.batch_mtp = True
     # The console's native options cover both processes. Only serve.server owns MCP.
     frontend_args = []
     if "--mcp-config" in extra:
@@ -505,6 +514,13 @@ def main():
             model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
+    if args.batch_mtp:
+        if (model_arch != "qwen4exp" or args.backend != "cuda" or args.kv_type != "q8_0"
+                or args.recall_strategy != "legacy" or args.concurrency < 2 or args.prefill < 2 * args.concurrency
+                or draft_method != "mtp" or args.draft_model or dmtp_active or os.environ.get("STRATA_POLY_DMTP_DIR")):
+            parser.error("--batch-mtp requires Qwen4 with embedded MTP, CUDA, legacy Q8_0 KV, "
+                         "2..8 concurrent slots and at least two prefill rows per slot")
+        worker_args.append("--batch-mtp")
     is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
     if is_homogeneous_mtp_arch and args.draft_model:
         try:
@@ -550,6 +566,8 @@ def main():
                     launch_params['ModelArchitecture'] = model_arch
                 if dmtp_active:
                     launch_params['DmtpDir'] = str(resolved_dmtp_dir)
+                if args.batch_mtp:
+                    launch_params['WorkerArgs'] = ['--batch-mtp']
                 require_launch_features(capabilities, launch_params)
                 if args.draft_model and is_homogeneous_mtp_arch:
                     if capabilities.get('external_mtp_gguf') is not True:
@@ -670,7 +688,8 @@ def main():
         if args.vision_idle_s is not None:
             config["vision"]["elastic_idle_s"] = args.vision_idle_s
     if args.dry_run:
-        config["kvmem_batch_mtp"] = bool(args.draft_model and args.concurrency > 1)
+        config["kvmem_batch_mtp"] = args.batch_mtp or bool(
+            args.draft_model and model_arch in ("inkling2", "inkling2_loop") and args.concurrency > 1)
         config["tokenizer_preparation"] = "automatic_from_model_on_start" if automatic_tokenizer else "explicit_export"
         print(json.dumps(config, ensure_ascii=False, indent=2))
         return 0
