@@ -264,7 +264,7 @@
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 20-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "f255e4bcf1f049a8650c6939e95348de2b76c264",
+    "patched_tree": "000ebb3ce3a8d8d1b215347d38b28ade8bb59e3b",
     "patches": [
       {
         "id": "kvmem-core",
@@ -457,12 +457,12 @@
       {
         "id": "worker-spin",
         "path": "backends/patches/polystrata-poly13-worker-spin.patch",
-        "sha256": "0bc5e7a7737b30e516643a2f6ada1041d21e42363ec4a6ac1a89c11ef09be805",
+        "sha256": "6b3b0f41503a379ad8601150bd4b52f909228e94dfe2f7cb6e621c8209c60184",
         "requires": [
           "resident-query-checkpoint"
         ],
-        "after_tree": "f255e4bcf1f049a8650c6939e95348de2b76c264",
-        "source": "Shorten CPU expert waits in Windows CUDA builds and allow KVMEM_POLY_SPINS to tune them. Test worker and helper wakeups after idle intervals."
+        "after_tree": "000ebb3ce3a8d8d1b215347d38b28ade8bb59e3b",
+        "source": "Shorten CPU expert waits in Windows CUDA and HIP builds and allow KVMEM_POLY_SPINS to tune them. Test worker and helper wakeups after idle intervals."
       }
     ]
   }

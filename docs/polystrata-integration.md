@@ -34,11 +34,12 @@ eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
 KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
 `KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
 
-## CPU expert waits on Windows CUDA
+## CPU expert waits on Windows CUDA and HIP
 
-The KVMem Windows CUDA worker spins for up to 8,000 iterations between
-CPU expert batches before it blocks. This also applies to the helper
-that runs alongside the caller. Both keep normal thread priority.
+On Windows, KVMem uses the same wait policy for NVIDIA CUDA and AMD HIP.
+CPU expert workers and the helper running alongside the caller spin for
+up to 8,000 iterations between batches before blocking. Both keep normal
+thread priority.
 The thread count still follows `--threads` and the existing CPU defaults.
 
 Set `KVMEM_POLY_SPINS` before starting the worker to tune this tradeoff.
