@@ -168,8 +168,9 @@ To skip opening a browser: START-HERE-CN.bat -NoBrowser
 
 The console controls only services it starts. It never replaces a running worker.
 API keys are not stored in drafts or templates. Browser settings remain browser-local.
-By default the console checks updates.kvmem.ai at most once every 24 hours for new releases
-(sending only KVMem version, package channel, and OS platform; no device ID, model, or prompt).
+By default the console checks updates.kvmem.ai daily (UTC+8). Failed automatic checks can retry after an hour.
+It sends only version, package channel, OS, mode, first-run flags and active_gap_days (new or 0-31).
+Requests exclude device IDs, hardware, dates, timestamps, local paths and conversation content.
 Updates are never installed automatically. Disable in the UI or set KVMEM_NO_UPDATE_CHECK=1 / DO_NOT_TRACK=1.
 '@
 if ($Backend -eq 'ninfer') {

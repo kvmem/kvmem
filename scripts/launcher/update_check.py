@@ -2,13 +2,14 @@
 
 Privacy invariants:
 - No persistent install ID, device ID, hardware metadata, model path, or prompt data.
-- Sends only current KVMem version, release package channel, OS platform, check mode, and boolean first_install / first_version flags.
-- At most one automatic check attempt per 24 hours across release folders.
+- Sends only version, channel, platform, mode, first-run flags and a bounded activity gap.
+- After a successful check, skip automatic checks for the rest of the UTC+8 day.
 - Never downloads or executes updates automatically; displays a release link only.
 """
 
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,8 @@ import urllib.request
 
 DEFAULT_ENDPOINT = 'https://updates.kvmem.ai/v1/kvmem/latest'
 SCHEMA_VERSION = 1
-AUTO_CHECK_INTERVAL = timedelta(hours=24)
+ACTIVITY_TIMEZONE = timezone(timedelta(hours=8))
+AUTO_RETRY_COOLDOWN = timedelta(hours=1)
 REQUEST_TIMEOUT_SECONDS = 2.0
 MAX_RESPONSE_BYTES = 16384
 MAX_NOTE_CHARS = 280
@@ -81,7 +83,9 @@ def validate_endpoint(url):
 
 
 def validate_release_url(url):
-    text = (url or '').strip()
+    if not isinstance(url, str):
+        return None
+    text = url.strip()
     if not text or len(text) > 512 or any(ch.isspace() for ch in text):
         return None
     parsed = urlsplit(text)
@@ -343,6 +347,58 @@ def _format_iso_utc(value):
     return value.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
+def _read_activity(db):
+    """Load the shared calendar day and retry timer inside the check transaction."""
+    db.execute(
+        'CREATE TABLE IF NOT EXISTS update_check_state ('
+        'id INTEGER PRIMARY KEY CHECK (id = 1), last_auto_attempt_at TEXT NOT NULL, '
+        'last_active_day TEXT, last_auto_failure_at TEXT)'
+    )
+    columns = {row[1] for row in db.execute('PRAGMA table_info(update_check_state)')}
+    if 'last_active_day' not in columns:
+        db.execute('ALTER TABLE update_check_state ADD COLUMN last_active_day TEXT')
+    if 'last_auto_failure_at' not in columns:
+        db.execute('ALTER TABLE update_check_state ADD COLUMN last_auto_failure_at TEXT')
+    db.execute(
+        "INSERT OR IGNORE INTO update_check_state (id, last_auto_attempt_at) VALUES (1, '')"
+    )
+    day, attempt, failure = db.execute(
+        'SELECT last_active_day, last_auto_attempt_at, last_auto_failure_at '
+        'FROM update_check_state WHERE id = 1'
+    ).fetchone()
+    # Legacy clients recorded attempts before sending. Use that time only as an
+    # in-memory seed. A failed retry must neither replace it nor create a seed.
+    try:
+        last_active_day = date.fromisoformat(day) if day else None
+    except (TypeError, ValueError):
+        last_active_day = None
+    if last_active_day is None:
+        legacy = _parse_iso_utc(attempt)
+        if legacy is not None:
+            last_active_day = legacy.astimezone(ACTIVITY_TIMEZONE).date()
+    return last_active_day, _parse_iso_utc(failure)
+
+
+def _active_gap_days(today_bj, last_active_day):
+    if last_active_day is None:
+        return 'new'
+    return str(max(0, min(31, (today_bj - last_active_day).days)))
+
+
+def _record_success(db, version, mode, now, today_bj, last_active_day):
+    db.execute('INSERT OR IGNORE INTO update_check_seen_versions (version) VALUES (?)', (version,))
+    if last_active_day is None or today_bj > last_active_day:
+        db.execute(
+            'UPDATE update_check_state SET last_active_day = ?, last_auto_failure_at = NULL WHERE id = 1',
+            (today_bj.isoformat(),),
+        )
+    if mode == 'auto':
+        db.execute(
+            'UPDATE update_check_state SET last_auto_attempt_at = ? WHERE id = 1',
+            (_format_iso_utc(now),),
+        )
+
+
 def _read_last_check(root, current_version, channel=None):
     if root is None:
         return None
@@ -377,12 +433,17 @@ def _read_last_check(root, current_version, channel=None):
     }
 
 
+def _reject_json_constant(value):
+    # Python otherwise accepts NaN and Infinity, which are not JSON numbers.
+    raise ValueError(f'Invalid JSON constant {value}')
+
+
 def parse_server_response(raw_bytes, current_version):
     if not raw_bytes or len(raw_bytes) > MAX_RESPONSE_BYTES:
         return None
     try:
-        data = json.loads(raw_bytes.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
+        data = json.loads(raw_bytes.decode('utf-8'), parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -516,114 +577,87 @@ class UpdateChecker:
             return None
         return cls(package_root, root, info['endpoint'])
 
-    def reserve_auto_check(self, now):
-        """Claim the 24-hour automatic check slot safely across processes and releases."""
-        _ensure_updates_directory(self.state_root)
-        now_iso = _format_iso_utc(now)
-        with closing(sqlite3.connect(self.state_path, timeout=0.5, isolation_level=None)) as db:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                db.execute(
-                    'CREATE TABLE IF NOT EXISTS update_check_state ('
-                    'id INTEGER PRIMARY KEY CHECK (id = 1), last_auto_attempt_at TEXT NOT NULL)'
-                )
-                row = db.execute('SELECT last_auto_attempt_at FROM update_check_state WHERE id = 1').fetchone()
-                if row is not None:
-                    previous = _parse_iso_utc(row[0])
-                    if previous is not None and timedelta(0) <= (now - previous) < AUTO_CHECK_INTERVAL:
-                        db.execute('ROLLBACK')
-                        return False
-                    db.execute('UPDATE update_check_state SET last_auto_attempt_at = ? WHERE id = 1', (now_iso,))
-                else:
-                    db.execute('INSERT INTO update_check_state VALUES (1, ?)', (now_iso,))
-                db.execute('COMMIT')
-                return True
-            except Exception:
-                try:
-                    db.execute('ROLLBACK')
-                except sqlite3.Error:
-                    pass
-                raise
-
-    def read_first_run_flags(self, version):
-        """Return (first_install, first_version) booleans from ID-free local state."""
+    def _first_run_flags(self, db, version):
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS update_check_seen_versions (version TEXT PRIMARY KEY)'
+        )
+        seen_any, seen_version = db.execute(
+            'SELECT EXISTS(SELECT 1 FROM update_check_seen_versions), '
+            'EXISTS(SELECT 1 FROM update_check_seen_versions WHERE version = ?)',
+            (version,),
+        ).fetchone()
         previous = _read_last_check(self.state_root, version)
-        prior_from_last = bool(previous and (previous.get('ok') or previous.get('result') is not None))
-        total_seen = 0
-        version_seen = 0
-        if self.state_path.is_file():
-            try:
-                with closing(sqlite3.connect(self.state_path, timeout=0.5)) as db:
-                    try:
-                        total_seen = db.execute(
-                            'SELECT COUNT(*) FROM update_check_seen_versions'
-                        ).fetchone()[0]
-                        version_seen = db.execute(
-                            'SELECT COUNT(*) FROM update_check_seen_versions WHERE version = ?',
-                            (version,),
-                        ).fetchone()[0]
-                    except sqlite3.OperationalError:
-                        # Existing pre-upgrade DB created before update_check_seen_versions existed.
-                        pass
-            except sqlite3.Error:
-                pass
-        first_install = not (total_seen > 0 or prior_from_last)
-        first_version = version_seen == 0
-        return first_install, first_version
-
-    def mark_version_seen(self, version):
-        """Record only the KVMem version string once a check succeeds, storing no IDs."""
-        _ensure_updates_directory(self.state_root)
-        with closing(sqlite3.connect(self.state_path, timeout=0.5, isolation_level=None)) as db:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                db.execute(
-                    'CREATE TABLE IF NOT EXISTS update_check_seen_versions ('
-                    'version TEXT PRIMARY KEY)'
-                )
-                db.execute(
-                    'INSERT OR IGNORE INTO update_check_seen_versions (version) VALUES (?)',
-                    (version,),
-                )
-                db.execute('COMMIT')
-            except Exception:
-                try:
-                    db.execute('ROLLBACK')
-                except sqlite3.Error:
-                    pass
-                raise
+        prior_from_last = previous and (previous['ok'] or previous['result'] is not None)
+        return not (seen_any or prior_from_last), not seen_version
 
     def check(self, mode='auto'):
         if mode not in ALLOWED_MODES:
             raise ValueError('mode must be auto or manual')
 
-        version = read_current_version(self.package_root)
-        if not version:
-            return self.status(self.package_root)
+        current = self.status(self.package_root)
+        version = current['current_version']
+        if not version or (mode == 'auto' and not current['enabled']):
+            return current
 
-        channel = detect_channel(self.package_root)
-        platform_name = current_platform()
-        now = _utc_now()
+        # Serialize the decision, request and success across release folders.
+        # Otherwise a concurrent manual check could send the same nonzero gap.
+        timeout = 0.5 if mode == 'auto' else REQUEST_TIMEOUT_SECONDS + 0.5
+        try:
+            _ensure_updates_directory(self.state_root)
+            with closing(sqlite3.connect(self.state_path, timeout=timeout)) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                now = _utc_now()
+                today_bj = now.astimezone(ACTIVITY_TIMEZONE).date()
+                last_active_day, last_failure = _read_activity(db)
+                if mode == 'auto':
+                    if last_active_day is not None and last_active_day >= today_bj:
+                        return current
+                    if last_failure is not None and timedelta(0) <= now - last_failure < AUTO_RETRY_COOLDOWN:
+                        return current
 
-        if mode == 'auto':
-            current = self.status(self.package_root)
-            if not current['enabled']:
-                return current
-            try:
-                if not self.reserve_auto_check(now):
-                    return current
-            except (OSError, sqlite3.Error):
-                return current
+                first_install, first_version = self._first_run_flags(db, version)
+                params = {
+                    'v': version,
+                    'channel': current['channel'],
+                    'platform': current['platform'],
+                    'mode': mode,
+                    'first_install': '1' if first_install else '0',
+                    'first_version': '1' if first_version else '0',
+                    'active_gap_days': _active_gap_days(today_bj, last_active_day),
+                }
+                request_summary, result, error_code = self._request(params)
+                if result is not None:
+                    _record_success(db, version, mode, now, today_bj, last_active_day)
+                elif mode == 'auto':
+                    db.execute(
+                        'UPDATE update_check_state SET last_auto_failure_at = ? WHERE id = 1',
+                        (_format_iso_utc(now),),
+                    )
+        except (OSError, sqlite3.Error) as error:
+            if mode == 'manual':
+                raise RuntimeError('Update check state is unavailable. Please try again.') from error
+            return current
 
-        first_install, first_version = self.read_first_run_flags(version)
-        params = {
-            'v': version,
-            'channel': channel,
-            'platform': platform_name,
+        previous = _read_last_check(self.state_root, version, channel=current['channel'])
+        # Preserve the last known valid release info on transient offline errors.
+        persisted_result = result if result is not None else (previous['result'] if previous else None)
+        record = {
+            'schema_version': SCHEMA_VERSION,
+            'checked_at': _format_iso_utc(now),
             'mode': mode,
-            'first_install': '1' if first_install else '0',
-            'first_version': '1' if first_version else '0',
+            'ok': result is not None,
+            'error': error_code,
+            'request': request_summary,
+            'result': persisted_result,
         }
+        try:
+            _atomic_write_json(self.last_check_path, record)
+        except OSError:
+            pass
+        return self.status(self.package_root)
+
+    def _request(self, params):
+        version = params['v']
         target_url = f'{self.endpoint}?{urlencode(params)}'
         request_summary = {
             'method': 'GET',
@@ -665,36 +699,15 @@ class UpdateChecker:
                 else urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS)
             )
             with cm as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-            result = parse_server_response(raw, version)
-            if result is None:
-                error_code = 'invalid_response'
+                if response.status != 200:
+                    error_code = f'http_{response.status}'
+                else:
+                    result = parse_server_response(response.read(MAX_RESPONSE_BYTES + 1), version)
+                    if result is None:
+                        error_code = 'invalid_response'
         except urllib.error.HTTPError as error:
             error.close()
             error_code = f'http_{error.code}'
-        except (OSError, urllib.error.URLError, ValueError):
+        except (OSError, HTTPException, ValueError):
             error_code = 'network_error'
-
-        if result is not None:
-            try:
-                self.mark_version_seen(version)
-            except (OSError, sqlite3.Error):
-                pass
-
-        previous = _read_last_check(self.state_root, version, channel=channel)
-        # Preserve the last known valid release info on transient offline errors.
-        persisted_result = result if result is not None else (previous['result'] if previous else None)
-        record = {
-            'schema_version': SCHEMA_VERSION,
-            'checked_at': _format_iso_utc(now),
-            'mode': mode,
-            'ok': result is not None,
-            'error': error_code,
-            'request': request_summary,
-            'result': persisted_result,
-        }
-        try:
-            _atomic_write_json(self.last_check_path, record)
-        except OSError:
-            pass
-        return self.status(self.package_root)
+        return request_summary, result, error_code

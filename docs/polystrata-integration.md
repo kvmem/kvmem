@@ -1,7 +1,7 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.10` at
-`df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.13` at
+`7c055a76967ea96006c82a996472f66daf0cad96`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
 Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
@@ -19,6 +19,94 @@ and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
 
+For managed KV on one GPU with virtual memory management (VMM) and
+resizable expert placement, PolyStrata maps KV pages on demand by default.
+Each sequence can grow to `--kvmem-budget` plus `--kvmem-gen-reserve` rows.
+Both values count tokens. The latter also provides space for transfers and
+provisional writes. The native allocator can reclaim expert memory as it
+maps pages. KVMem controls the compact view and page transfers within that
+limit. Physical page rounding, other slots, and auxiliary buffers also use
+VRAM.
+
+Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Frozen
+expert placement, budget planning, and configurations without VMM also use
+eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
+KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
+`KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
+
+## Automatic settings for concurrent Qwen4 requests
+
+The console and `tools/polystrata/server.py` choose worker settings at launch
+from the configured concurrency. They keep the existing single-request
+defaults, including DMTP selection. At concurrency 2–8, automatic settings
+apply to Qwen4 (`qwen4exp` in the GGUF metadata) with CUDA, Q8_0 KV, legacy
+recall, RAM-only storage and no external draft model. The number of active
+requests can change without reconfiguring the worker.
+
+| Worker environment variable | Enabled automatically for eligible launches |
+| --- | --- |
+| `KVMEM_ASYNC_CAPTURE` | All |
+| `KVMEM_POLY_QWEN4_FAST_BATCH` | Windows |
+| `KVMEM_POLY_COMPACT_STEP` | Drafting off, or Windows fast batch enabled |
+| `KVMEM_POLY_RETAIN_VIEW` | History reuse with at least one idle session |
+| `KVMEM_POLY_DIRECT_SLOTS` | Same history conditions, with drafting off |
+
+Each explicit environment value wins. Set `KVMEM_ASYNC_CAPTURE=0` before
+launch to suppress all automatic settings while keeping any individually
+specified flags. Set a single flag to `0` to disable just that optimization.
+Use `server.py --dry-run` with the same arguments to inspect `env`. Direct
+`strata-poly` invocations keep their existing opt-in behavior. The worker
+still checks each operation for eligibility. With MTP configured, retained
+checkpoints can use direct state staging even when the KV view needs a restore.
+
+## Capture and session reuse
+
+For Qwen4 batched decode on CUDA, a single accepted token per active
+sequence can use the existing logits synchronization point for K statistics.
+The backend keeps the query rows on the GPU until replay finishes and
+samples page feedback outside the graph. Speculative steps and query
+capture use the existing per-sequence path. With dynamic Q8_0 rows and no
+draft, KVMem uses the native cross-layer strides. Set
+`KVMEM_ASYNC_CAPTURE=1` for background publication. The bulk worker unpacks
+interleaved Q8 rows before publishing CPU records. Its reusable host scratch
+holds at most one transfer slice in addition to the pinned staging memory.
+
+Between managed prompt chunks, active slots receive at least one decode
+step when there is time to run. The engine uses the mean step duration
+in that burst to decide whether another step fits. This can admit later
+requests earlier at some cost to the first request's token latency.
+
+For multi-session continuations, enable `--kvmem-history-reuse`, reserve at
+least one more session than the number of idle histories to retain, and
+provide enough Host space for their checkpoint images and KV records.
+
+- `KVMEM_POLY_DIRECT_SLOTS=1` allows eligible non-speculative BGEN prompts
+  to prefill into the destination slot. When resuming at or above the
+  selection budget, active writers take one step per prompt piece.
+- `KVMEM_POLY_COMPACT_STEP=1` permits Qwen4 CUDA step graph reuse after
+  compaction. Slot-specific positions and RoPE turns remain separate.
+- `KVMEM_POLY_RETAIN_VIEW=1` can reuse native cross-layer Q8 pages in
+  the same idle slot. Enable `KVMEM_ASYNC_CAPTURE=1` and use RAM storage
+  with no SSD tier or draft model. The checkpoint, resident pages and KV
+  versions must match exactly. A miss uses the ordinary restore path.
+  Eligible RAM checkpoints fill an accounted private record directly
+  and reuse the engine's pinned buffer when available.
+
+The engine shares two queues for accepted statistics and bulk transfers.
+Each request uses [MemorySession::Capture](../kvmem/include/kvmem/memory_contract.hpp)
+to publish its accepted prefix in order across working-set changes. Both
+inline and background updates call [GraphSnapshot::accept](../kvmem/include/kvmem/graph_recall.hpp)
+to advance Mean-K and the attention graph together.
+[NativeKvArchive::Writer](../kvmem/include/kvmem/native_kv_payload.hpp)
+keeps partially filled records private until the engine confirms the
+session, frontier and versions. The adapter supplies layout constraints,
+GPU buffers and completion events. An exchange still waits for any required
+bytes before publishing the next view.
+
+The shared page scorer packs FP16 operands in batches on x86 hosts with
+AVX and F16C when built with GCC or Clang. Other hosts use the same scalar
+rounding rules. The host tests check every finite binary16 value and rounding boundaries.
+
 `qwen4exp` under KVMem preserves its QSA sparse indexer (`idx_pool` managed as a
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE
 recurrent state (`qwen4-gdn-ple-f32-v1`), embedded MTP (`blk.40`), and multi-session
@@ -28,6 +116,41 @@ combinations at startup (`--basinkv`, `--kv-resident`, `--kv q4_0`, and external
 launching, ADLX telemetry and ROCm packaging are available for compatible
 RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
 targets and local validation.
+
+Qwen4 segmented batch attention sizes each row from its sequence's compact KV
+position. The RoPE turn still uses the logical position. A managed slot transfer
+moves both target and draft cursors with the accepted state. With
+`--kvmem-verify-transfers`, `KVMEM_POLY batch_capture` reports the sequence,
+logical and compact positions, nonzero target key layers, key L1 norm and
+sampled attention mass for each ordinary decode step. Unsampled rows have
+zero mass. Run `python tools/polystrata/test_attention_rows.py --qwen4` in a
+C++ developer shell for CPU coverage of the segmented launch, its internal
+fallback, the prefix guard and compressed slot transfers.
+
+On Windows CUDA workers with Qwen4 and Q8_0 KVMem,
+`KVMEM_POLY_QWEN4_FAST_BATCH=1` enables faster batched decode.
+Set it to `0` for the standard path.
+The quality preset, expert selection, KV policy and draft settings stay
+unchanged. Single-request DMTP, speculative batches, split execution and
+looped models keep their existing paths.
+
+For eligible steps the worker reads the same PLE rows through the Windows
+file cache and packs only rows with CPU expert work. Whole-step CUDA graph
+replay supports ordinary batches even when single-writer MTP is configured.
+It keeps the `KVMEM_POLY_COMPACT_STEP` guard after compaction. Graph keys
+distinguish the ordered sequence IDs, compact attention buckets, capture
+modes and output mode. A failed PLE read uses the normal reader. A failed
+step recording runs the step directly.
+
+For positive-temperature sampling with top-k from 1 through 20, no penalties
+and no logit bias, the GPU copies the best 20 entries per vocabulary range.
+The CPU applies the original sampler to these candidates. Other sampling
+settings and non-finite rows retain the normal output path.
+
+With `--kvmem-verify-transfers` the worker checks PLE bytes against the mapped
+table and compares candidate IDs and scores with a full CPU top-20 sort.
+For device checks build the explicit `poly_qwen4_batch_test` target and run
+it with `CUDA_VISIBLE_DEVICES` set to one GPU UUID.
 
 Windows CUDA qualification on `v0.2.20-poly.10` (`v0.20.poly1`) verified
 Qwen4-35B-A3B (`qwen4exp`) 256K multi-turn ladders and 3-needle recall across
@@ -429,28 +552,18 @@ state and Mean-K, including the additional 31- and 159-token prefix cases.
 
 ## Qwen4 batch KV allocation
 
-On a single CUDA GPU with virtual memory management, set
-`STRATA_KVMEM_ELASTIC_SLOTS=1` to map the attention cache of each additional
-Qwen4 batch sequence as it grows. This requires KVMem history reuse and a
-positive native `--batch` count. Leave `STRATA_KVMEM_LAZY_KV` and frozen
-expert placement disabled. The default allocation policy is unchanged.
+Set `STRATA_KVMEM_ELASTIC_SLOTS=1` to leave idle Qwen4 batch slots
+unmapped on a single CUDA GPU. This requires history reuse, a positive
+native `--batch` count and growable KV. Avoid `--kv-whole`,
+`STRATA_KVMEM_LAZY_KV=0` and frozen expert placement. The primary sequence follows the
+standard bounded KV growth policy.
 
-Sequence zero keeps its full KV allocation by default. Completed batch sequences release
-their mapped KV pages after history retention, as do sequences transferred
-back to sequence zero. A suspended sequence can still hold a live prefix.
-Recurrent state and other per-slot buffers stay allocated. The expert cache
-can use the freed space and shrink again as requests arrive. Mapping and
-transferring experts can add latency when switching between solo and batch
-generation. Session limits and the minimum history length still apply.
-
-With elastic slots enabled, set `STRATA_KVMEM_ELASTIC_PRIMARY=1` to also
-grow the primary sequence on demand. This lets the expert cache use spare
-capacity when the active context is shorter than the configured KV budget.
-Transfers cover the larger of the old and incoming views plus the plan's
-generation reserve, capped at KV capacity. Checkpoint restores reserve no
-future rows. A growing context may reclaim expert
-space or run out of VRAM during generation. The configured VRAM reserve
-still applies. The batch slot metrics below exclude the primary sequence.
+Completed slots release their mapped KV pages after pending captures
+drain and history retention finishes. A slot transferred back to sequence
+zero also releases its pages. A yielded slot can still own a live prefix.
+Recurrent buffers stay allocated. Reclaiming pages lets routed experts
+use the spare capacity, but remapping can add latency on the next request.
+Metrics below exclude the primary sequence.
 
 Idle batch slots start with zero mapped KV bytes even when all experts fit
 in VRAM. With `KVMEM_POLY_SESSION_METRICS=1`, `KVMEM_ELASTIC_SLOTS` reports
@@ -476,9 +589,6 @@ repeat with `--mtp-drafts 2` to inject the failure during speculative
 acceptance. The second run fails if no speculative window is committed.
 
 ## Attention acceleration
-
-Managed Qwen4 batch attention uses the per-slot path so that each row uses
-its own compact KV positions and records its own key sums and page feedback.
 
 The Python launcher, also used by the Windows console, enables upstream
 `STRATA_FATTN=1` and `STRATA_FDEC=1` by default. These select flash attention

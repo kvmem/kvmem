@@ -8,6 +8,29 @@ int main() {
     HostKvStorage storage(16);
     std::array<uint8_t, 8> bytes{{1, 2, 3, 4, 5, 6, 7, 8}}, copy{};
     {
+        HostKvStorage r(8);
+        rejects(MemoryErrorCode::InvalidPlan, [&] { r.allocate_filled(8, {}); });
+        rejects(MemoryErrorCode::BudgetExceeded, [&] {
+            r.allocate_filled(9, [](uint8_t *, size_t) { CHECK(false); });
+        });
+        rejects(MemoryErrorCode::Pending, [&] {
+            r.allocate_filled(8, [](uint8_t *, size_t) {
+                throw MemoryError(MemoryErrorCode::Pending, "incomplete capture");
+            });
+        });
+        CHECK(r.charged_bytes() == 0);
+        auto image = r.allocate_filled(8, [&](uint8_t * dst, size_t n) {
+            CHECK(n == bytes.size());
+            rejects(MemoryErrorCode::BudgetExceeded, [&] { r.allocate(1); });
+            std::memcpy(dst, bytes.data(), n);
+        });
+        image.seal();
+        CHECK(r.charged_bytes() == 8);
+        image.read(0, copy.data(), copy.size());
+        CHECK(copy == bytes);
+    }
+    CHECK(storage.charged_bytes() == 0);
+    {
         auto reserved = storage.reserve(16);
         rejects(MemoryErrorCode::BudgetExceeded, [&] { storage.reserve(1); });
         auto first = reserved.allocate(8, bytes.data());
