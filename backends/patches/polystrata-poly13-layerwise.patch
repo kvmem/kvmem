@@ -1,0 +1,2652 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 720f506dcae42cc78f47767f270155db5ffdcfb4..7fb84d65fac6a965567b6bdf6b042efdb1c555cb 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -404,8 +404,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+       target_link_libraries(kvmem PUBLIC hip::host)
+     else()
+       kvmem_enable_cuda_recall()
++      # The native worker always supplies a real eager producer stream.
++      target_compile_definitions(kvmem-recall-cuda PRIVATE KVMEM_CUDA_CHECK_STREAM_CONTEXT=1)
++      target_link_libraries(kvmem INTERFACE CUDA::cuda_driver)
+     endif()
+-    target_sources(strata-poly PRIVATE src/poly/kvmem.cpp src/poly/kvmem_sessions.cpp src/poly/kvmem_capture.cu)
++    target_sources(strata-poly PRIVATE src/poly/kvmem.cpp src/poly/kvmem_sessions.cpp src/poly/kvmem_capture.cu
++                                      src/poly/kvmem_layerwise.cpp)
+     if(WIN32 AND STRATA_ENABLE_CUDA)
+       # Reuse the same CUDA code in strata-poly, its qualification tools and the standalone device checks.
+       add_library(strata_poly_qwen4_batch OBJECT src/poly/qwen4_batch.cu)
+@@ -428,6 +432,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     endif()
+     target_compile_definitions(strata-poly PRIVATE STRATA_KVMEM=1)
+     target_link_libraries(strata-poly PRIVATE kvmem)
++    if(STRATA_ENABLE_CUDA AND EXISTS "${STRATA_KVMEM_SOURCE_DIR}/tests/layerwise_scoring_cuda_test.cpp")
++      # Exercise the common GPU/CPU numerical oracle with this worker's
++      # producer-stream validation and toolkit. Run explicitly on a CUDA host.
++      add_executable(poly_kvmem_layerwise_scoring_test EXCLUDE_FROM_ALL
++        "${STRATA_KVMEM_SOURCE_DIR}/tests/layerwise_scoring_cuda_test.cpp")
++      target_link_libraries(poly_kvmem_layerwise_scoring_test PRIVATE kvmem CUDA::cudart)
++    endif()
++    add_executable(poly_kvmem_layerwise_test tools/poly_kvmem_layerwise_test.cpp)
++    target_link_libraries(poly_kvmem_layerwise_test PRIVATE kvmem)
+     add_executable(poly_kvmem_history_test tools/poly_kvmem_history_test.cpp)
+     target_link_libraries(poly_kvmem_history_test PRIVATE kvmem)
+     add_executable(poly_kvmem_sessions_test tools/poly_kvmem_sessions_test.cpp)
+@@ -441,13 +454,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     target_include_directories(poly_kvmem_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+     target_link_libraries(poly_kvmem_kernel_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+     enable_testing()
++    add_test(NAME poly_kvmem_layerwise_test COMMAND poly_kvmem_layerwise_test)
+     add_test(NAME poly_kvmem_kernel_test COMMAND poly_kvmem_kernel_test)
+     add_test(NAME poly_kvmem_history_test COMMAND poly_kvmem_history_test)
+     add_test(NAME poly_kvmem_sessions_test COMMAND poly_kvmem_sessions_test)
+     # These explicit qualification targets exercise the same native implementation as strata-poly.
+     get_target_property(_poly_kvmem_sources strata-poly SOURCES)
+     list(REMOVE_ITEM _poly_kvmem_sources src/poly/main.cpp)
+-    foreach(_test IN ITEMS poly_elastic_test poly_kvmem_mtp_test poly_gemma_kvmem_test poly_kvmem_snapshot_test)
++    set(_poly_kvmem_tests poly_elastic_test poly_kvmem_mtp_test poly_gemma_kvmem_test poly_kvmem_snapshot_test)
++    if(STRATA_ENABLE_CUDA)
++      list(APPEND _poly_kvmem_tests poly_kvmem_layerwise_model_test)
++    endif()
++    foreach(_test IN LISTS _poly_kvmem_tests)
+       if(_test STREQUAL "poly_elastic_test" OR _test STREQUAL "poly_kvmem_mtp_test")
+         add_executable(${_test} tools/${_test}.cpp ${_poly_kvmem_sources})
+       else()
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index ef8b2961526b21a537a510c6cb7efd5b85de13a6..3ae2e3ab30afce9c6beb9dc21f513fbbffc6c2bf 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4188,6 +4188,16 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
+ #ifdef STRATA_KVMEM
+     const bool kvmem_inkling = name == "inkling2_loop" || name == "inkling2";
++    if (o.memory.layerwise()) {
++#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
++        throw std::invalid_argument("PolyStrata Layerwise requires CUDA");
++#endif
++        if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0))
++            throw std::invalid_argument("PolyStrata Layerwise requires qwen4exp and --kv fp16 or q8_0");
++        if (o.batch || o.expert_gpu >= 0 || !o.layer_split.empty() || o.draft ||
++            o.memory.mtp || !o.draft_model.empty() || o.window != 1)
++            throw std::invalid_argument("PolyStrata Layerwise requires one GPU, no --batch and --no-draft --window 1");
++    }
+     const bool kvmem_mtp_gguf_arch = qwen35 || qwen4;
+     if (o.memory.budget && name != "qwen35moe" && name != "gemma4" && !kvmem_inkling && !qwen4)
+         throw std::runtime_error("KVMem requires qwen35moe, qwen4exp, gemma4, inkling2_loop or inkling2; this file declares '" + name + "'");
+@@ -4231,6 +4241,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+         throw std::invalid_argument("--kv nvfp4 cannot be combined with KVMem (use --kv q8_0 or --kv f16)");
+     const char* env_dmtp_open = std::getenv("STRATA_POLY_DMTP_DIR");
+     const bool has_dmtp_open = !o.dmtp_dir.empty() || (env_dmtp_open && *env_dmtp_open);
++    if (o.memory.layerwise() && has_dmtp_open)
++        throw std::invalid_argument("PolyStrata Layerwise rejects --dmtp and STRATA_POLY_DMTP_DIR");
+     if (o.memory.budget && !o.dmtp_dir.empty()) {
+         if (!qwen4)
+             throw std::runtime_error("--dmtp under KVMem is supported only for qwen4exp; this file declares '" + name + "'");
+@@ -7554,9 +7566,16 @@ void Engine::load(const Options& o) {
+     if (opt_.memory.budget && opt_.kv_resident > 0)
+         throw std::invalid_argument("--kv-resident cannot be combined with KVMem");
+     if (opt_.memory.budget) {
+-        // KVMem bounds virtual rows. The native allocator backs them as the
+-        // compact view grows. An explicit --kv-whole always takes priority.
+-        if (const char* lazy = std::getenv("STRATA_KVMEM_LAZY_KV"); lazy && *lazy)
++        // Per-layer copies use fixed, individually addressable KV planes.
++        // Keep the native bounded VMM default for all other strategies.
++        const char* lazy = std::getenv("STRATA_KVMEM_LAZY_KV");
++        if (opt_.memory.layerwise()) {
++            if (lazy && std::atoi(lazy) == 1)
++                throw std::invalid_argument("Layerwise requires a fixed KV allocation");
++            if (const char* async = std::getenv("KVMEM_ASYNC_CAPTURE"); async && std::strcmp(async, "1") == 0)
++                throw std::invalid_argument("Layerwise requires synchronous capture (KVMEM_ASYNC_CAPTURE=0)");
++            opt_.kv_grow = false;
++        } else if (lazy && *lazy)
+             opt_.kv_grow = opt_.kv_grow && std::atoi(lazy) == 1;
+         if (opt_.vram_pool)
+             std::fprintf(stderr, "strata-poly: --vram-pool is off under KVMem: the pool would claim VRAM beside the "
+@@ -8174,6 +8193,11 @@ void Engine::load(const Options& o) {
+     }
+ #endif
+     fill_expert_cache();
++#ifdef STRATA_KVMEM
++    // Keep the native startup headroom calculation. Dynamic per-layer
++    // sample buffers and private restore maps require eager execution.
++    if (opt_.memory.layerwise()) opt_.graphs = false;
++#endif
+     started_all_cached_ = all_cached();
+ #if !defined(STRATA_GPU_METAL)
+     fill_expert_card();
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index e8a96ac7f133ed2204fa8792b25f33a7d58ec2d1..69d9690d7b2eb647ada20a4fd66e6223ef12ff43 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -745,6 +745,7 @@ protected:
+     void check_tu_abi(const char* tu_name) const;
+ #ifdef STRATA_KVMEM
+     friend class KvmemMemory;
++    friend struct PolyLayerwise;
+     friend class KvmemTransfer;
+     virtual void init_memory() { throw std::runtime_error("KVMem is not wired for this architecture"); }
+     virtual void clear_memory_capture() {}
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index e36592054f84d7d17321cce5598d0bdadc098963..c7e1193085a6c689e7b5c0cacd45cfaaa052f6b8 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1,5 +1,6 @@
+ #include "kvmem.hpp"
+ #include "kvmem/detail/cuda_transfer.hpp"
++#include "kvmem_layerwise.hpp"
+ #include "kvmem_capture.hpp"
+ #include "engine.hpp"
+ #include "inkling2_kernels.hpp"
+@@ -27,6 +28,7 @@ using ArchiveWriter = kvmem::NativeKvArchive::Writer;
+ constexpr uint32_t capture_slots = 2;
+ std::atomic<uint64_t> next_session{1};
+ std::atomic<uint64_t> archive_dma{0},view_download_dma{0},view_upload_dma{0},state_images{0};
++std::atomic<uint64_t> state_loads{0};
+ void require(bool ok, const char* message) {
+     if (!ok) throw kvmem::MemoryError(kvmem::MemoryErrorCode::InvalidPlan, message);
+ }
+@@ -37,6 +39,11 @@ std::shared_ptr<kvmem::HostKvStorage> storage(const KvmemOptions& opt) {
+ }
+ }
+ 
++void PolyLayerwise::account_upload(uint64_t bytes) {
++    view_upload_dma.fetch_add(bytes,std::memory_order_relaxed);
++    m.restored_bytes_+=bytes;
++}
++
+ void KvmemOptions::normalize(int & batch) {
+     require(block_tokens == 32 || block_tokens == 64, "KVMem block tokens must be 32 or 64");
+     if (!budget) return;
+@@ -44,10 +51,18 @@ void KvmemOptions::normalize(int & batch) {
+     sink_source = sink > 0 ? kvmem::KvMemKeepSource::Tokens : kvmem::KvMemKeepSource::Auto;
+     recent_source = recent > 0 ? kvmem::KvMemKeepSource::Tokens : kvmem::KvMemKeepSource::Auto;
+     kvmem::normalize_memory_tokens(budget, reserve, sink, recent, block_tokens, false, true);
+-    batch = int(kvmem::normalize_prefill(uint32_t(batch), reserve, 1));
++    if (!layerwise()) batch = int(kvmem::normalize_prefill(uint32_t(batch), reserve, 1));
+ }
+ 
+ void KvmemOptions::validate(int context, int batch, int window, bool draft) const {
++    if (layerwise()) {
++        kvmem::validate_layerwise_options(layer_limits);
++        require(budget && reserve >= 3 * block_tokens, "Layerwise requires a budget and at least three reserve pages");
++        require(!disk_mib && disk_path.empty() && !layer_limits.activation_disk_bytes,
++                "PolyStrata Layerwise supports RAM history only");
++        require(!draft && !mtp && window == 1 && !lrfu && scorer == kvmem::QueryScorer::PageSoftmax,
++                "Layerwise requires current-layer page-softmax, --window 1 and --no-draft");
++    }
+     require(cache_min_tokens <= INT32_MAX, "KVMem cache minimum exceeds 2147483647");
+     require(block_tokens == 32 || block_tokens == 64, "KVMem block tokens must be 32 or 64");
+     require(sessions >= 1 && sessions <= 16 && (sessions == 1 || (history_reuse && budget)),
+@@ -62,7 +77,7 @@ void KvmemOptions::validate(int context, int batch, int window, bool draft) cons
+     require(budget >= 2u * block_tokens && budget % block_tokens == 0 && reserve >= block_tokens && reserve % block_tokens == 0,
+             "KVMem B/R must align to block tokens, B >= two blocks and R >= one block");
+     require(uint64_t(budget) + reserve <= uint64_t(context), "KVMem B+R exceeds the logical context");
+-    require(batch > 0 && uint64_t(batch) <= reserve, "KVMem prompt batch must not exceed R");
++    require(batch > 0 && (layerwise() || uint64_t(batch) <= reserve), "KVMem prompt batch must not exceed R");
+     require(sink >= block_tokens && sink % block_tokens == 0 && recent >= block_tokens && recent % block_tokens == 0 && uint64_t(sink) + recent <= budget,
+             "KVMem sink/recent must align to block tokens, be at least one block each, and fit B");
+     require(host_mib > 0 && host_mib <= (uint64_t(1) << 24), "invalid KVMem Host MiB budget");
+@@ -163,15 +178,7 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+         payload_.push_back(static_cast<uint8_t*>(pointer));
+     };
+     for (const auto& plane : planes_) {
+-        if (q8) {
+-            add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.key_codes,key_width_,1);
+-            add(plane.layer,kvmem::PayloadPlaneKind::KeyScale,plane.key_scales,key_width_/32*2,2);
+-            if (mixed) add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,uint64_t(key_width_)*2,2);
+-            else {
+-                add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.value_codes,key_width_,1);
+-                add(plane.layer,kvmem::PayloadPlaneKind::ValueScale,plane.value_scales,key_width_/32*2,2);
+-            }
+-        } else if (fp8) {
++        if (fp8) {
+             // Inkling stores each row's E4M3 codes and per-head float scales together.
+             const size_t row = ink_kv8_row(kv_heads_, dim_);
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,row,alignof(float));
+@@ -181,17 +188,7 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+             const size_t row = ink_kvq8_row(kv_heads_, dim_);
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,row,alignof(uint16_t));
+             add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,row,alignof(uint16_t));
+-        } else {
+-            add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,uint64_t(key_width_)*2,2);
+-            add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,uint64_t(key_width_)*2,2);
+-        }
+-        if (plane.idx_pool != nullptr) {
+-            require(plane.idx_block > 0 && block_tokens % plane.idx_block == 0 &&
+-                    (uint64_t(plane.idx_dim) * sizeof(float)) % plane.idx_block == 0,
+-                    "KVMem QSA indexer pool must divide block tokens cleanly");
+-            const uint64_t idx_row_stride = (uint64_t(plane.idx_dim) * sizeof(float)) / plane.idx_block;
+-            add(plane.layer,kvmem::PayloadPlaneKind::RawKey,plane.idx_pool,idx_row_stride,alignof(float));
+-        }
++        } else native_kv_planes(plane,key_width_,block_tokens,q8,mixed,add);
+     }
+     descriptor_.capabilities = {block_tokens, uint64_t(engine.max_context()), true, true, true, true, true, false};
+     descriptor_.validate();
+@@ -256,7 +253,10 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+         }
+         cuda_recall_=engine_.shared_recall_;
+     }
+-    tool_refresh_ = kvmem::ToolRefreshConfig::from_env();
++    if (options_.layerwise()) {
++        layers_ = std::make_unique<PolyLayerwise>(*this);
++        tool_refresh_.mode = kvmem::ToolRefreshMode::Off;
++    } else tool_refresh_ = kvmem::ToolRefreshConfig::from_env();
+     std::fprintf(stderr, "KVMEM_TOOL_REFRESH mode=%s stride=%u input_trigger=%u max_skip=%u tail=%u user_rows=%u user_keep_short=%u user_replace_min=%u asst_rows=%u min_swap=%u weights=%.2f/%.2f/%.2f\n",
+         kvmem::tool_refresh_mode_name(tool_refresh_.mode), tool_refresh_.stride_tokens,
+         tool_refresh_.input_trigger_tokens, tool_refresh_.max_skip_turns,
+@@ -310,6 +310,13 @@ void KvmemMemory::ensure_staging(uint64_t out_rows,uint64_t in_rows) {
+         // Allocation failure leaves the old storage and accepted KV intact.
+         owner.reset(replacement);pointer=replacement;allocated=bytes;
+     };
++    if (layers_) {
++        const auto half_rows = options_.layer_limits.staging_bytes/2/descriptor_.layout.record_bytes*block_tokens;
++        require(out_rows <= half_rows && in_rows <= half_rows, "Layerwise staging limit exceeded");
++        grow(out_rows,out_owner_,out_,out_bytes_);
++        grow(in_rows,in_owner_,in_,in_bytes_);
++        return;
++    }
+     grow(std::min<uint64_t>(capacity(),(out_rows+4095)/4096*4096),out_owner_,out_,out_bytes_);
+     const uint64_t row_bytes = descriptor_.layout.record_bytes / block_tokens;
+     const uint64_t aligned_slice = std::max<uint64_t>(block_tokens, (restore_slice_bytes_ / row_bytes) / block_tokens * block_tokens);
+@@ -360,6 +367,7 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+ }
+ int KvmemMemory::capacity() const { return int(options_.budget + options_.reserve); }
+ int KvmemMemory::append_room() const {
++    if (layers_) return int(options_.reserve);
+     return resident_.size() == versions_.size() ? std::max(int(options_.reserve), capacity() - int(visible_))
+                                                : int(options_.reserve);
+ }
+@@ -370,6 +378,7 @@ void KvmemMemory::reset() {
+     parked_view_.reset();
+     require(!transaction_, "cannot reset a pending KVMem transaction");
+     if (download_) download_->reset();
++    if (layers_) layers_->abort();
+     archive_.clear(); origins_.clear(); versions_.clear(); host_versions_.clear(); resident_.clear();
+     if (publication_) publication_->reset();
+     statistics_->clear();
+@@ -379,6 +388,7 @@ void KvmemMemory::reset() {
+     // ID must not collide with another parked incarnation from that past.
+     const auto id = options_.sessions > 1 || !stamp_.session.id ? next_session.fetch_add(1) : stamp_.session.id;
+     stamp_ = {true, {id, incarnation}, 1, 0, 0, 1};
++    if (layers_) layers_->reset();
+     graph_=kvmem::GraphSnapshot{};
+     graph_.block_tokens=block_tokens;
+     if(!engine_.shared_graph_budget_) engine_.shared_graph_budget_=std::make_shared<kvmem::GraphStatisticsBudget>(256u<<20);
+@@ -405,6 +415,7 @@ void KvmemMemory::reset() {
+ }
+ void KvmemMemory::invalidate() noexcept {
+     parked_view_.reset();
++    if (layers_) layers_->abort();
+     stamp_.valid = false;
+     ++stamp_.history_revision;
+     if (download_) download_->reset(); // cancel private slices before the GPU rows can be overwritten
+@@ -424,7 +435,7 @@ kvmem::MemorySnapshot KvmemMemory::snapshot() const {
+ }
+ int64_t KvmemMemory::compact_position(int64_t logical) const {
+     require(stamp_.valid && logical >= int64_t(stamp_.frontier), "KVMem execution is outside its committed prefix");
+-    const uint64_t result = visible_ + uint64_t(logical) - stamp_.frontier;
++    const uint64_t result = (layers_ ? layers_->extent() : visible_) + uint64_t(logical) - stamp_.frontier;
+     require(result <= uint64_t(capacity()), "KVMem compact address exceeds B+R");
+     return int64_t(result);
+ }
+@@ -1005,6 +1016,17 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+         auto scores=options_.scorer==kvmem::QueryScorer::PageSoftmax
+             ? cuda_recall_->score(*statistics_,query,query_frame_,options_.aggregation)
+             : kvmem::mean_query_cosine_scores(*statistics_,query,count,options_.aggregation);
++        if (options_.scorer==kvmem::QueryScorer::PageSoftmax && std::getenv("KVMEM_POLY_LAYER_TRACE")) {
++            // Legacy stages FP16 Mean-K and Q for each active layer and
++            // downloads one aggregate FP32 score vector. No diagnostic DMA.
++            const auto enabled=[](auto x) {return x!=0;};
++            const size_t blocks=std::count_if(query_frame_.score_mask.begin(),query_frame_.score_mask.end(),enabled);
++            const size_t active=std::count_if(rows.begin(),rows.end(),enabled);
++            std::fprintf(stderr,"KVMEM_LEGACY_SCORER mean_h2d=%zu query_h2d=%zu scores_d2h=%zu\n",
++                         blocks*active*key_width_*sizeof(uint16_t),
++                         blocks ? active*query_tokens_*query_width_*sizeof(uint16_t) : 0,
++                         active ? blocks*sizeof(float) : 0);
++        }
+         if (options_.graph_alpha)
+             scores=kvmem::propagate_query_scores(scores,query_frame_,graph_,options_.graph_alpha);
+         selector_->set_retrieval_scores(scores);
+@@ -1030,7 +1052,7 @@ void KvmemMemory::before(int n) {
+     require(stamp_.valid && !transaction_, "KVMem session is invalid or busy");
+     require(n > 0 && engine_.pos_ == int64_t(stamp_.frontier) &&
+             (uint32_t(n) <= options_.reserve ||
+-             (resident_.size() == versions_.size() && visible_ + uint64_t(n) <= uint64_t(capacity()))),
++             (!layers_ && resident_.size() == versions_.size() && visible_ + uint64_t(n) <= uint64_t(capacity()))),
+             "KVMem append must fit R or unused capacity of a full resident prefix");
+     const uint64_t end = stamp_.frontier + uint64_t(n);
+     require(end <= descriptor_.capabilities.max_position, "KVMem logical context is full");
+@@ -1051,9 +1073,19 @@ void KvmemMemory::before(int n) {
+     // Tight quotas, tiered storage and verification retain exact accounting.
+     if (!fits && required > host_entitlement())
+         throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded, "KVMem history exceeds Host payload budget");
++    if (layers_) {
++        try { layers_->before(uint32_t(n)); }
++        catch (...) { invalidate(); throw; }
++        return;
++    }
+     if (visible_+uint64_t(n)>uint64_t(capacity())) {
+         require(!replaying_,"Query replay exceeded its admitted fixed working set");
++        const auto started=std::chrono::steady_clock::now();
+         exchange(select(false));
++        if (std::getenv("KVMEM_POLY_PROFILE"))
++            std::fprintf(stderr,"KVMEM_LEGACY_PRESSURE stage=%s frontier=%llu ms=%.3f\n",
++                output_phase_?"output":"prefill",(unsigned long long)stamp_.frontier,
++                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+     }
+     require(visible_ + uint64_t(n) <= uint64_t(capacity()), "KVMem selected view leaves insufficient append space");
+ }
+@@ -1252,6 +1284,13 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
+     accepted_attention_.clear();
+     selector_->register_append(uint32_t(n));
+     for (uint32_t id = uint32_t(first / block_tokens); id < count; ++id) ++versions_[id];
++    if (layers_) {
++        stamp_.frontier = end;
++        ++stamp_.history_revision; ++stamp_.view_version; ++stamp_.execution_history;
++        layers_->commit(first, uint32_t(n));
++        clear_incomplete_idx_pool();
++        return;
++    }
+     for (uint32_t id = old_count; id < count; ++id) {
+         resident_.push_back(id);
+         selector_->set_block_gpu_slot(id, int32_t(resident_.size() - 1));
+@@ -1385,13 +1424,15 @@ void KvmemMemory::copy_to_record(uint32_t id, kvmem::HostKvRecord& record, const
+ }
+ void KvmemMemory::archive_resident() {
+     publish_archive();
++    if (layers_) layers_->check_dirty();
+     uint64_t missing = 0;
+     for (auto id : resident_) if (host_versions_[size_t(id)] != versions_[size_t(id)]) missing += descriptor_.layout.record_bytes;
+     if (!missing) return;
+     // Checkpoints need no simultaneous full-view copy. Reuse a bounded pinned
+     // slice so a long resident prefix does not evict hundreds of MiB of model
+     // pages from RAM. Actual view exchanges still stage their complete view.
+-    constexpr uint64_t staging_rows = 4096;
++    const uint64_t staging_rows = layers_ ? std::min<uint64_t>(4096,
++        (options_.layer_limits.staging_bytes/2/descriptor_.layout.record_bytes)*block_tokens) : 4096;
+     ensure_staging(std::min(visible_,staging_rows),0);
+     if (options_.verify) std::fprintf(stderr, "KVMEM_POLY archive frontier=%llu missing_bytes=%llu rows=%llu\n",
+         (unsigned long long)stamp_.frontier, (unsigned long long)missing, (unsigned long long)visible_);
+@@ -1923,6 +1964,7 @@ private:
+ };
+ 
+ std::unique_ptr<kvmem::MemoryTransfer> KvmemMemory::prepare(const kvmem::WorkingSetPlan& plan) {
++    require(!layers_, "Layerwise cannot exchange a shared view");
+     require(!engine_.memory_window_ && !engine_.memory_drafting_, "cannot exchange a provisional KVMem window");
+     require(plan.budget.selected_tokens == (restoring_view_?uint64_t(capacity()):options_.budget) &&
+             plan.budget.reserve_tokens == (restoring_view_?0:options_.reserve) &&
+@@ -2269,6 +2311,7 @@ void KvmemMemory::set_active_query(int64_t first, int64_t last) {
+     active_query_end_ = last;
+ }
+ void KvmemMemory::start_request(bool preserve_output) {
++    if (layers_) layers_->start();
+     if (!preserve_output) feedback_.finish_output();
+     replaying_=output_phase_=false;
+     query_rows_.clear();
+@@ -2286,7 +2329,7 @@ void KvmemMemory::start_request(bool preserve_output) {
+     std::fill(query_sum_.begin(), query_sum_.end(), 0.f);
+ }
+ KvmemCheckpoint KvmemMemory::checkpoint() {
+-    require(stamp_.valid && !transaction_ && !engine_.memory_window_ && !engine_.memory_drafting_ &&
++    require(stamp_.valid && !transaction_ && !current_layer_query() && !engine_.memory_window_ && !engine_.memory_drafting_ &&
+             engine_.pos_ == int64_t(stamp_.frontier), "cannot checkpoint incomplete KVMem execution");
+     archive_resident();
+     KvmemCheckpoint cp;
+@@ -2367,6 +2410,7 @@ KvmemCheckpoint KvmemMemory::checkpoint() {
+     cp.retrieval = selector_->retrieval_checkpoint();
+     cp.transfers = transfers_;
+     cp.resident=resident_;cp.graph=graph_;cp.feedback=feedback_.snapshot();cp.output_samples=output_samples_;
++    if (layers_) layers_->checkpoint(cp);
+     cp.saved_user_query=user_anchor_state_.primary;
+     cp.user_anchor_state=user_anchor_state_;
+     cp.output_q_ring=output_q_ring_;
+@@ -2402,7 +2446,23 @@ bool KvmemMemory::freeze_and_rewind(const KvmemCheckpoint& cp,uint64_t prompt_en
+         if (captured_anchor_state.has_primary()) user_anchor_state_ = captured_anchor_state;
+         selector_->begin_retrieval_round();
+         query_frozen_=true;
+-        exchange(select(true));
++        const auto start=std::chrono::steady_clock::now();
++        const auto selected=select(true);
++        const auto scored=std::chrono::steady_clock::now();
++        exchange(selected);
++        if (std::getenv("KVMEM_POLY_PROFILE"))
++            std::fprintf(stderr,"KVMEM_LEGACY_QUERY score_ms=%.3f restore_ms=%.3f pages=%zu\n",
++                std::chrono::duration<double,std::milli>(scored-start).count(),
++                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-scored).count(),selected.size());
++        if (std::getenv("KVMEM_POLY_LAYER_TRACE")) {
++            std::string ids;
++            for (auto id : resident_) {
++                if (!ids.empty()) ids+=',';
++                ids+=std::to_string(id);
++            }
++            std::fprintf(stderr,"KVMEM_LAYER_MAP event=query frontier=%llu layer=all ids=%s\n",
++                         (unsigned long long)stamp_.frontier,ids.c_str());
++        }
+         last_recall_frontier_ = cp.identity.stamp.frontier;
+         skipped_tool_turns_ = 0;
+     } catch (...) {
+@@ -2426,6 +2486,11 @@ void KvmemMemory::restore_prefix(const KvmemCheckpoint& cp) {
+     try {
+         rewind_state(cp);
+         check_fault("history_restore");
++        if (layers_) {
++            layers_->restore(cp);
++            trace("history_rewind");
++            return;
++        }
+         std::vector<uint64_t> chosen;
+         for (auto id:cp.resident) if (id<versions_.size()) chosen.push_back(id);
+         // This restores an already accepted view, including any occupied R
+@@ -2462,8 +2527,14 @@ void KvmemMemory::recover_checkpoint(const KvmemCheckpoint& cp) {
+         rewind_state(cp, false);
+         accepted_attention_.clear();
+         stamp_.valid = true;
+-        start_request(true);
++        if (!layers_) start_request(true);
+         check_fault("cancel_recover");
++        if (layers_) {
++            layers_->restore(cp);
++            start_request(true);
++            trace("cancel_recover");
++            return;
++        }
+         std::vector<uint64_t> chosen;
+         for (auto id : cp.resident) if (id < versions_.size()) chosen.push_back(id);
+         restoring_view_ = true;
+@@ -2493,6 +2564,7 @@ void KvmemMemory::rewind_state(const KvmemCheckpoint& cp, bool archive_current)
+             bytes = engine_.h_state_;
+         }
+         engine_.load_state(bytes, int64_t(stamp_.frontier));
++        state_loads.fetch_add(cp.state_size(),std::memory_order_relaxed);
+         if (options_.verify && cp.state_size()) {
+             std::vector<uint8_t> restored(engine_.state_bytes());
+             engine_.save_state(restored.data());
+@@ -2519,6 +2591,8 @@ void KvmemMemory::rewind_state(const KvmemCheckpoint& cp, bool archive_current)
+ }
+ void KvmemMemory::truncate_catalog(const KvmemCheckpoint& cp) {
+     drain_capture();
++    require(bool(layers_) == bool(cp.layers), "KVMem checkpoint uses a different recall strategy");
++    if (layers_) cp.layers->validate(cp, layers_->models, block_tokens, capacity());
+     const uint64_t frontier = cp.identity.stamp.frontier;
+     const auto count = pages(frontier);
+     resident_.erase(std::remove_if(resident_.begin(), resident_.end(), [count](uint64_t id) { return id >= count; }), resident_.end());
+@@ -2687,6 +2761,7 @@ void KvmemMemory::freeze_full_query() {
+ }
+ void KvmemMemory::finish_query() {
+     drain_capture();
++    if (layers_) layers_->finish_prompt();
+     if (query_frozen_) {
+         require(stamp_.frontier>=uint64_t(query_end_),"KVMem Query replay is incomplete");
+         selector_->commit_retrieval_round();
+@@ -2708,6 +2783,10 @@ void KvmemMemory::prepare_capture(const int32_t* tokens,int n) {
+     capture_tokens_.assign(tokens,tokens+n);
+     capture_map_.assign(size_t(n),-1);
+     capture_pages_.clear();accepted_attention_.clear();capture_samples_.clear();
++    if (layers_) {
++        layers_->prepare(uint32_t(n));
++        return;
++    }
+     for(auto id:resident_)capture_pages_.push_back(id*block_tokens);
+     for(uint32_t id=pages(stamp_.frontier);id<pages(stamp_.frontier+uint64_t(n));++id)
+         capture_pages_.push_back(uint64_t(id)*block_tokens);
+@@ -2722,6 +2801,12 @@ void KvmemMemory::prepare_capture(const int32_t* tokens,int n) {
+ void KvmemMemory::accept_capture(int n,const float* mass,uint32_t stride) {
+     require(n>0 && size_t(n)<=capture_tokens_.size() && capture_begin_==int64_t(stamp_.frontier),
+             "native attention statistics do not match accepted tokens");
++    if (layers_) {
++        require(size_t(n)==capture_tokens_.size() && stride==capture_pages_.size(), "incomplete Layerwise capture");
++        layers_->captured_mass=mass;
++        layers_->captured_stride=stride;
++        return;
++    }
+     for(size_t sample=0;sample<capture_samples_.size();++sample) {
+         if(capture_samples_[sample]>=uint32_t(n))continue;
+         kvmem::AcceptedAttentionRow row;
+@@ -2766,9 +2851,11 @@ void KvmemMemory::storage_metrics() const {
+                      engine_.bound_, (long long)engine_.kv_rows_, capacity(), (unsigned long long)visible_,
+                      (unsigned long long)engine_.total_kv_mapped_bytes(), engine_.cached_experts());
+     const auto io=io_stats();
+-    std::fprintf(stderr,"KVMEM_NATIVE_IO scope=process archive_d2h_bytes=%llu view_d2h_bytes=%llu view_h2d_bytes=%llu state_image_bytes=%llu\n",
++    std::fprintf(stderr,"KVMEM_NATIVE_IO scope=process archive_d2h_bytes=%llu view_d2h_bytes=%llu view_h2d_bytes=%llu "
++                        "state_image_bytes=%llu state_load_bytes=%llu\n",
+         (unsigned long long)archive_dma.load(),(unsigned long long)view_download_dma.load(),
+-        (unsigned long long)view_upload_dma.load(),(unsigned long long)state_images.load());
++        (unsigned long long)view_upload_dma.load(),(unsigned long long)state_images.load(),
++        (unsigned long long)state_loads.load());
+     std::fprintf(stderr,"KVMEM_SNAPSHOT capture_bytes=%llu logical_view_bytes=%llu state_capture_bytes=%llu staging_bytes=%llu restore_staging=bounded_rows state_storage=%s\n",
+         (unsigned long long)captured_bytes_,(unsigned long long)checkpoint_view_bytes_,
+         (unsigned long long)state_capture_bytes_,(unsigned long long)(out_bytes_+in_bytes_),tiered_state()?"tiered_record":"reserved_ram");
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 8ed7516692f02dac3818ed6492ea386a21360c52..b617aa177d7f4facabae6a30b863bae09092671b 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -16,6 +16,8 @@
+ #include "kvmem/graph_recall.hpp"
+ #include "kvmem/native_kv_payload.hpp"
+ #include "kvmem/page_softmax_cuda.hpp"
++#include "kvmem/layerwise_options.hpp"
++#include "kvmem/layerwise_window.hpp"
+ 
+ #include <cstdint>
+ #include <memory>
+@@ -25,6 +27,8 @@
+ namespace strata::poly {
+ class Engine;
+ struct KvmemRowMove;
++struct PolyLayerwise;
++struct PolyLayerwiseCheckpoint;
+ 
+ struct KvmemCapturePool;
+ 
+@@ -47,6 +51,9 @@ struct KvmemOptions {
+     uint32_t query_max_tokens = kvmem::default_query_tokens;
+     uint32_t replay_max_tokens = kvmem::default_query_replay_tokens;
+     int64_t query_begin = -1, query_end = -1;
++    kvmem::RecallStrategy strategy = kvmem::RecallStrategy::Legacy;
++    kvmem::LayerwiseOptions layer_limits;
++    bool layerwise() const { return strategy == kvmem::RecallStrategy::Layerwise; }
+     void normalize(int & batch);
+     void validate(int context, int batch, int window, bool draft) const;
+ };
+@@ -117,6 +124,8 @@ struct KvmemCheckpoint {
+     kvmem::LrfuState retrieval;
+     uint64_t transfers = 0;
+     std::vector<uint64_t> resident;
++    std::shared_ptr<const PolyLayerwiseCheckpoint> layers;
++    uint64_t layer_bytes = 0;
+     kvmem::GraphSnapshot graph;
+     kvmem::AttentionFeedbackSnapshot feedback;
+     kvmem::OutputSampleState output_samples;
+@@ -192,6 +201,16 @@ public:
+     int capacity() const;
+     int append_room() const;
+     bool complete_prefix() const noexcept { return resident_.size() == versions_.size(); }
++    bool layerwise() const noexcept { return bool(layers_); }
++    bool current_layer_query() const noexcept;
++    void plan_layerwise(kvmem::LayerwiseWindowPlan, int64_t first, int64_t last);
++    int layerwise_rows(int desired);
++    void project_layer(uint32_t model, uint32_t ordinal, int64_t pos, int n, const float* normalized);
++    void complete_layer(uint32_t model, int64_t pos, int n);
++    void trace_sparse(uint32_t ordinal, int64_t pos, int n, const int32_t* ids, const int32_t* counts, int cap);
++    double layer_recall_ms() const noexcept;
++    void begin_layer_metrics();
++    void layer_metrics() const;
+     int query_first(int64_t first, int n) const;
+     int query_last(int64_t first, int n) const;
+     using PassiveCaptureKind = kvmem::PassiveCaptureRole;
+@@ -279,6 +298,7 @@ private:
+     int parked_slot_ = -1;
+     const std::vector<uint64_t>* restoring_same_view_ = nullptr;
+     bool matches_parked_rows(const kvmem::ExecutionView&) const;
++    friend struct PolyLayerwise;
+     friend struct KvmemTestAccess;
+     kvmem::BlockDescriptor block(uint32_t id) const;
+     std::vector<double> score_query_tensor(const StoredQueryTensor& qt, const kvmem::QueryScoreFrame& frame) const;
+@@ -321,6 +341,7 @@ private:
+     std::vector<kvmem::HostKvRecord> archive_;
+     std::vector<std::shared_ptr<kvmem::SealedKvBlock>> origins_;
+     std::vector<uint64_t> versions_, host_versions_, resident_;
++    std::unique_ptr<PolyLayerwise> layers_;
+     uint64_t visible_ = 0, transfers_ = 0, restored_bytes_ = 0;
+     uint64_t captured_bytes_ = 0, checkpoint_view_bytes_ = 0, state_capture_bytes_ = 0;
+     uint8_t *out_ = nullptr, *in_ = nullptr;
+diff --git a/engine/src/poly/kvmem_capture.cu b/engine/src/poly/kvmem_capture.cu
+index 665fc6e1fc168bfa5dcc97b7224e9f8a19a2bdb2..53c23e5e9a6a8ebc00593a236933c3318fc8f6de 100644
+--- a/engine/src/poly/kvmem_capture.cu
++++ b/engine/src/poly/kvmem_capture.cu
+@@ -30,9 +30,14 @@ __device__ float max_warp(float value) {
+     for(int offset=16;offset;offset>>=1)value=fmaxf(value,__shfl_down_sync(0xffffffff,value,offset));
+     return __shfl_sync(0xffffffff,value,0);
+ }
+-template<int BlockTokens>
++struct QsaRows {
++    const int32_t* ids;
++    const int32_t* counts;
++    int cap, offset, chunk;
++};
++template<int BlockTokens,bool Sparse=false>
+ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim,int heads,int kv_heads,
+-    const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,float scale) {
++    const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,float scale,QsaRows sparse) {
+     const int head=int(blockIdx.x),lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
+     if(int64_t(blockIdx.y)>=cfg[6])return;
+     const int sample=int(cfg[5])+int(blockIdx.y);
+@@ -40,6 +45,10 @@ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim
+     const int row=int(relative-(cfg[0]-cfg[2]));
+     if(relative<0 || relative>=cfg[3] || row<0)return;
+     const int end=int(cfg[1])+row+1,pages=int(cfg[4]),kv=head/(heads/kv_heads);
++    const int local=row-sparse.offset;
++    if(Sparse && (local<0 || local>=sparse.chunk))return;
++    const int length=Sparse ? sparse.counts[local] : end;
++    if(Sparse && (length<=0 || length>sparse.cap))return;
+     extern __shared__ float shared[];
+     float* query=shared;
+     float* page=shared+dim;
+@@ -49,7 +58,9 @@ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim
+     for(int p=int(threadIdx.x);p<pages;p+=256)page[p]=0;
+     __syncthreads();
+     float biggest=-CUDART_INF_F;
+-    for(int key=warp;key<end;key+=8) {
++    for(int i=warp;i<length;i+=8) {
++        const int key=Sparse ? sparse.ids[size_t(local)*sparse.cap+i] : i;
++        if(Sparse && (key<0 || key>=end))continue;
+         float dot=0;
+         const size_t base=size_t(key)*(quant.rs ? quant.rs : size_t(kv_heads)*dim)+size_t(kv)*dim;
+         for(int d=lane;d<dim;d+=32) {
+@@ -69,7 +80,9 @@ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim
+     }
+     __syncthreads();
+     float total=0;
+-    for(int key=warp;key<end;key+=8) {
++    for(int i=warp;i<length;i+=8) {
++        const int key=Sparse ? sparse.ids[size_t(local)*sparse.cap+i] : i;
++        if(Sparse && (key<0 || key>=end))continue;
+         float dot=0;
+         const size_t base=size_t(key)*(quant.rs ? quant.rs : size_t(kv_heads)*dim)+size_t(kv)*dim;
+         for(int d=lane;d<dim;d+=32) {
+@@ -351,7 +364,41 @@ void dispatch_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,
+         return;
+     }
+     page_mass<BlockTokens><<<dim3(heads,rows),256,size_t(dim+stride)*sizeof(float),static_cast<cudaStream_t>(stream)>>>(
+-        query,keys,q8,dim,heads,kv_heads,cfg,map,mass,stride,layers,scale);
++        query,keys,q8,dim,heads,kv_heads,cfg,map,mass,stride,layers,scale,{});
++}
++size_t kvmem_layer_mass_max_pages(int dim,int block_tokens) {
++#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
++    throw std::invalid_argument("Layerwise feedback requires CUDA");
++#else
++    // The dense fallback and sparse sampler both request (dim+stride)
++    // floats on top of the compiled block's static reduction buffers.
++    cudaFuncAttributes dense{}, sparse{};
++    int device=0, bytes=0;
++    if (dim<=0 || (block_tokens!=32 && block_tokens!=64))
++        throw std::invalid_argument("invalid Layerwise page-mass geometry");
++    if (cudaGetDevice(&device)!=cudaSuccess ||
++        cudaDeviceGetAttribute(&bytes,cudaDevAttrMaxSharedMemoryPerBlock,device)!=cudaSuccess ||
++        cudaFuncGetAttributes(&dense,block_tokens==32 ? page_mass<32> : page_mass<64>)!=cudaSuccess ||
++        cudaFuncGetAttributes(&sparse,block_tokens==32 ? page_mass<32,true> : page_mass<64,true>)!=cudaSuccess)
++        throw std::runtime_error("cannot query CUDA Layerwise feedback shared memory");
++    const auto fixed=std::max(dense.sharedSizeBytes,sparse.sharedSizeBytes)+size_t(dim)*sizeof(float);
++    return bytes>0 && size_t(bytes)>fixed ? (size_t(bytes)-fixed)/sizeof(float) : 0;
++#endif
++}
++void kvmem_qsa_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
++    int rows,const int64_t* cfg,const int32_t* samples,float* mass,int stride,int block_tokens,void* stream,
++    const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale) {
++    const float scale=attention_scale>0 ? attention_scale : 1.f/std::sqrt(float(dim));
++    const QsaRows sparse{ids,counts,cap,offset,chunk};
++    const size_t bytes=size_t(dim+stride)*sizeof(float);
++    const auto st=static_cast<cudaStream_t>(stream);
++    if(block_tokens==32)
++        page_mass<32,true><<<dim3(heads,rows),256,bytes,st>>>(
++            query,keys,q8,dim,heads,kv_heads,cfg,samples,mass,stride,1,scale,sparse);
++    else if(block_tokens==64)
++        page_mass<64,true><<<dim3(heads,rows),256,bytes,st>>>(
++            query,keys,q8,dim,heads,kv_heads,cfg,samples,mass,stride,1,scale,sparse);
++    else throw std::invalid_argument("KVMem QSA block tokens must be 32 or 64");
+ }
+ void kvmem_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
+     int rows,const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,int block_tokens,void* stream,
+diff --git a/engine/src/poly/kvmem_capture.hpp b/engine/src/poly/kvmem_capture.hpp
+index 83b8c0a3c4ee77b800618e4f0a28ccd96733d011..36f1ec92f32b38cbd2843da75a9821caf09fb060 100644
+--- a/engine/src/poly/kvmem_capture.hpp
++++ b/engine/src/poly/kvmem_capture.hpp
+@@ -11,6 +11,16 @@ void kvmem_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int
+     int rows,const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,int block_tokens,void* stream,
+     float* scratch=nullptr,size_t scratch_floats=0,float attention_scale=0);
+ 
++// Maximum physical page stride for the dynamic shared arrays in page_mass.
++// Query on the current CUDA device before admitting a Layerwise window.
++size_t kvmem_layer_mass_max_pages(int dim,int block_tokens);
++
++// Evaluate only the causal token IDs selected by the native second-stage
++// QSA indexer. Each call owns [offset, offset+chunk) rows of the projection.
++void kvmem_qsa_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
++    int rows,const int64_t* cfg,const int32_t* samples,float* mass,int stride,int block_tokens,void* stream,
++    const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale);
++
+ enum class InklingKvMode : int { F16 = 0, Fp8 = 1, Q8_0 = 2 };
+ 
+ // Inkling conditional attention mass over visible KV pages (the non-KV sink is excluded).
+diff --git a/engine/src/poly/kvmem_history.hpp b/engine/src/poly/kvmem_history.hpp
+index dddca1bfa3948aa2ebc536023440f0890efd3551..6a7af0f415ff8cd61d2b89413302863eb1466966 100644
+--- a/engine/src/poly/kvmem_history.hpp
++++ b/engine/src/poly/kvmem_history.hpp
+@@ -90,7 +90,7 @@ class KvmemHistory {
+         kvmem::CheckpointInfo checkpoint_info() const {
+             return {data->identity.stamp.frontier, purposes, data.get(),
+                     data->state_size() + data->mean_tail.size() * sizeof(float) +
+-                    data->resident.capacity()*sizeof(uint64_t) + data->graph.bytes() + data->feedback.bytes()};
++                    data->resident.capacity()*sizeof(uint64_t) + data->graph.bytes() + data->feedback.bytes() + data->layer_bytes};
+         }
+     };
+ public:
+@@ -176,6 +176,7 @@ public:
+             cp->metadata_reservation = old.metadata_reservation;
+             cp->shared_state = old.shared_state ? old.shared_state : mark.data;
+             cp->mean_tail = old.mean_tail; cp->retrieval = old.retrieval; cp->resident = old.resident;
++            cp->layers = old.layers; cp->layer_bytes = old.layer_bytes;
+             cp->transfers = old.transfers; cp->graph = old.graph; cp->feedback = old.feedback; cp->output_samples = old.output_samples;
+             cp->saved_user_query = old.saved_user_query;
+             cp->user_anchor_state = old.user_anchor_state;
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b7f069800ead8cacd1aa1ef50f00b44108459c4
+--- /dev/null
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -0,0 +1,628 @@
++#include "kvmem_layerwise.hpp"
++#include "kvmem_capture.hpp"
++#include "engine.hpp"
++#include "runtime.hpp"
++#include "kvmem_prompt_timing.hpp"
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++
++namespace strata::poly {
++namespace {
++using Timer = std::chrono::steady_clock;
++double elapsed(Timer::time_point t) {
++    return std::chrono::duration<double,std::milli>(Timer::now()-t).count();
++}
++uint64_t page_digest(const std::vector<uint64_t>& ids) {
++    uint64_t h=14695981039346656037ull;
++    for (auto id : ids) h=(h^id)*1099511628211ull;
++    return h;
++}
++void log_map(const char* event, uint64_t frontier, const PolyLayerMap& map) {
++    std::string ids;
++    for (auto id : map.pages) {
++        if (!ids.empty()) ids += ',';
++        ids += std::to_string(id);
++    }
++    std::fprintf(stderr, "KVMEM_LAYER_MAP event=%s frontier=%llu layer=%u version=%llu ids=%s\n",
++                 event, (unsigned long long)frontier, map.model, (unsigned long long)map.version, ids.c_str());
++}
++}
++
++uint64_t PolyLayerwise::capacity_limit(const KvmemMemory& owner) {
++    return owner.layers_ ? owner.layers_->max_capacity : uint64_t(owner.engine_.max_context());
++}
++
++PolyLayerwise::PolyLayerwise(KvmemMemory& owner) : m(owner) {
++    const auto& o=m.options_;
++    for (const auto& plane : m.planes_) models.push_back(plane.layer);
++    layer_check(std::is_sorted(models.begin(),models.end()) &&
++                std::adjacent_find(models.begin(),models.end())==models.end(), "invalid attention layer ordinals");
++    const auto& limits=o.layer_limits;
++    const uint64_t record=m.descriptor_.layout.record_bytes;
++    layer_check(record && record<=limits.staging_bytes/2, "Layerwise staging needs two native records",
++                kvmem::MemoryErrorCode::BudgetExceeded);
++    // HostKvStorage charges reservations even without an allocated payload.
++    // Admit the maximum active maps, feedback, catalog and temporary plans
++    // once. Each retained checkpoint then owns its own immutable lease.
++    const uint64_t blocks=m.pages(m.engine_.max_context());
++    const uint64_t active=m.pages(m.capacity());
++    const uint64_t base=(blocks*384 + 16384)*models.size(), per_page=512*models.size();
++    const uint64_t bound=base+active*per_page;
++    layer_check(bound<=limits.metadata_bytes, "Layerwise metadata budget cannot hold the live catalog and layer maps",
++                kvmem::MemoryErrorCode::BudgetExceeded);
++    const uint64_t samples=(uint64_t(o.reserve)+31)/32+1;
++    const uint64_t packet_page=models.size()*(samples*sizeof(double)+64);
++    const uint64_t packet=active*packet_page;
++    layer_check(packet <= limits.activation_metadata_bytes &&
++                (blocks*uint64_t(m.key_width_)*2 + blocks*16 + m.key_width_*4) <= limits.activation_ram_bytes,
++                "Layerwise capture or Mean-K staging exceeds activation limits", kvmem::MemoryErrorCode::BudgetExceeded);
++    const uint64_t max_stride=kvmem_layer_mass_max_pages(m.dim_,m.block_tokens);
++    layer_check(active<=max_stride, "Layerwise feedback exceeds CUDA shared memory per block",
++                kvmem::MemoryErrorCode::BudgetExceeded);
++    // Bound the planning quote by the same resources as this request.
++    max_capacity=std::min({max_stride,(limits.metadata_bytes-base)/per_page,
++                           limits.activation_metadata_bytes/packet_page,
++                           uint64_t(m.engine_.max_context())/m.block_tokens})*m.block_tokens;
++    metadata=std::make_shared<kvmem::HostKvStorage>(limits.metadata_bytes);
++    live_charge=std::make_shared<kvmem::HostKvReservation>(metadata->reserve(bound));
++    report=std::getenv("KVMEM_POLY_LAYER_TRACE") != nullptr;
++    std::fprintf(stderr,"KVMEM_LAYER_MEMORY active_metadata=%llu packet_bound=%llu staging_limit=%llu layers=%zu "
++                 "max_capacity=%llu max_feedback_pages=%llu\n",
++        (unsigned long long)bound,(unsigned long long)packet,(unsigned long long)limits.staging_bytes,models.size(),
++        (unsigned long long)max_capacity,(unsigned long long)max_stride);
++}
++
++void PolyLayerwise::abort() noexcept {
++    if (query) query->abort();
++    query.reset();
++    pending.clear();
++    captured_mass=nullptr;
++    window.reset();
++}
++
++void PolyLayerwise::reset() {
++    abort();
++    maps.clear();
++    pins.clear();
++    for (auto model : models) maps.push_back({model,m.stamp_.view_version,{}});
++    kvmem::LayerwisePrefillOptions p{m.block_tokens,m.options_.budget,m.options_.reserve};
++    prefill=std::make_unique<kvmem::LayerwisePrefillPressure>(m.stamp_.session,models,p);
++    kvmem::LayerwiseOutputOptions o;
++    o.scope=m.options_.sample_thinking ? kvmem::LayerwiseOutputScope::All : kvmem::LayerwiseOutputScope::NonThinking;
++    output=std::make_unique<kvmem::LayerwiseOutputPressure>(m.stamp_.session,models,p,kvmem::LayerwiseExternalOutputScope{},o);
++}
++void PolyLayerwise::start() {
++    layer_check(!query, "unfinished native Layerwise Query");
++    // An idle session has a different owner and is about to replace the
++    // entire state from its own checkpoint. Never finalize another session.
++    const auto& prev=output->snapshot();
++    if (prev.active && prev.session==m.stamp_.session && m.stamp_.valid)
++        output->finish(prev.request,catalog());
++    window.reset();
++    // A cancelled partial prefill may have scheduled future user pages.
++    pins.erase(std::lower_bound(pins.begin(),pins.end(),m.versions_.size()),pins.end());
++}
++
++std::vector<kvmem::LayerMemorySnapshot> PolyLayerwise::snapshots(const std::vector<PolyLayerMap>& views) const {
++    std::vector<kvmem::LayerMemorySnapshot> result;
++    result.reserve(views.size());
++    const auto base=m.snapshot();
++    for (const auto& v : views) {
++        result.push_back({v.model,base});
++        auto& state=result.back().memory;
++        state.stamp.view_version=v.version;
++        state.resident=v.pages;
++    }
++    return result;
++}
++kvmem::LayerwiseMemoryCatalog PolyLayerwise::catalog() const {
++    return kvmem::LayerwiseMemoryCatalog(m.descriptor_,snapshots(maps));
++}
++
++void PolyLayerwise::check_dirty() const {
++    // A divergent view is always based on a sealed prefix. All subsequent
++    // writes are a common suffix in exactly the same slots on every layer.
++    // Only that suffix may use the ordinary whole-record archive writer.
++    layer_check(!query, "cannot archive an in-flight Layerwise projection");
++    for (size_t id=0; id<m.versions_.size(); ++id) {
++        if (m.host_versions_[id]==m.versions_[id]) continue;
++        const auto it=std::lower_bound(m.resident_.begin(),m.resident_.end(),id);
++        const auto slot=size_t(it-m.resident_.begin());
++        for (const auto& map : maps)
++            layer_check(slot<map.pages.size() && map.pages[slot]==id,
++                        "dirty KV does not have common physical coverage", kvmem::MemoryErrorCode::Stale);
++    }
++}
++
++void PolyLayerwise::publish(std::vector<PolyLayerMap> next, uint64_t tokens) {
++    layer_check(tokens<=uint64_t(m.capacity()) && next.size()==models.size(), "Layerwise capacity mismatch");
++    for (size_t l=0;l<next.size();++l)
++        layer_check(next[l].model==models[l] && next[l].extent(m.stamp_.frontier,m.block_tokens)==tokens,
++                    "Layerwise append boundary mismatch");
++    // The compatibility mirror is only used for length, prefix detection
++    // and archiving the common dirty suffix. It never drives a selection.
++    m.resident_=next.front().pages;
++    m.visible_=tokens;
++    maps=std::move(next);
++}
++
++kvmem::ExecutionView PolyLayerwise::transfer(PolyLayerMap& v, const kvmem::LayerWorkingSetPlan& plan,
++                                            const char* reason) {
++    const auto started=Timer::now();
++    auto expected=m.stamp_;
++    expected.view_version=v.version;
++    layer_check(expected==plan.plan.expected, "layer transfer uses an old source", kvmem::MemoryErrorCode::Stale);
++    const auto recipe=layer_copy(v,plan);
++    const auto& next=plan.plan.next;
++    const auto& regions=plan.payload.regions();
++    std::vector<uint8_t*> device;
++    for (size_t p=0;p<m.payload_.size();++p)
++        if (m.descriptor_.layout.planes[p].layer==v.model) device.push_back(m.payload_[p]);
++    layer_check(!regions.empty() && regions.size()==device.size(), "missing native layer plane");
++    const auto stream=cs(m.engine_.st_);
++    const auto record=m.descriptor_.layout.record_bytes;
++    const auto block=m.block_tokens;
++    const auto& cold=recipe.cold_slots;
++    const size_t slice=std::min<uint64_t>(m.pages(m.capacity()),m.options_.layer_limits.staging_bytes/2/record);
++    const auto packed=plan.payload.plane_bytes();
++    // One pinned slice reused after a stream fence. Only requested planes
++    // leave the immutable RAM records. No all-layer device swap is involved.
++    if (!cold.empty() || m.options_.verify)
++        m.ensure_staging(0,slice*block);
++    const auto per_slice=m.in_bytes_/packed;
++    const auto source=[&](size_t slot) {
++        const auto& b=next.blocks.at(slot).block;
++        layer_check(b.id<m.archive_.size() && m.block(uint32_t(b.id))==b &&
++                    m.host_versions_[b.id]==b.content_version && m.archive_[b.id].size()==record,
++                    "stale or incomplete Layerwise KV record", kvmem::MemoryErrorCode::Stale);
++        return m.archive_[b.id].data();
++    };
++    for (auto slot : cold) (void)source(slot);
++    m.check_fault("layer_before_copy");
++    uint64_t moved=0;
++    for (const auto& move : recipe.moves) {
++        for (size_t p=0;p<regions.size();++p) {
++            const auto bytes=regions[p].plane.bytes;
++            ck(cudaMemcpyAsync(device[p]+move.to*bytes,device[p]+move.from*bytes,move.count*bytes,
++                               cudaMemcpyDeviceToDevice,stream),"Layerwise resident shift");
++        }
++        moved+=move.count*packed;
++    }
++    for (size_t first=0;first<cold.size();) {
++        const auto count=std::min<size_t>(per_slice,cold.size()-first);
++        auto* stage=m.in_;
++        for (size_t p=0;p<regions.size();++p) {
++            const auto& plane=regions[p].plane;
++            for (size_t i=0;i<count;++i)
++                std::memcpy(stage+i*plane.bytes,source(cold[first+i])+plane.offset,plane.bytes);
++            for (size_t i=0;i<count;) {
++                size_t end=i+1;
++                while (end<count && cold[first+end]==cold[first+i]+end-i) ++end;
++                ck(cudaMemcpyAsync(device[p]+cold[first+i]*plane.bytes,stage+i*plane.bytes,(end-i)*plane.bytes,
++                                   cudaMemcpyHostToDevice,stream),"Layerwise cold stripe");
++                i=end;
++            }
++            stage+=count*plane.bytes;
++        }
++        ck(cudaStreamSynchronize(stream),"Layerwise stripe visibility");
++        first+=count;
++    }
++    if (cold.empty()) ck(cudaStreamSynchronize(stream),"Layerwise resident visibility");
++    if (query && query->work().completed_layers==1) m.check_fault("layer_query_copy");
++    m.check_fault("layer_after_copy");
++    if (m.options_.verify) {
++        for (size_t p=0;p<regions.size();++p) {
++            const auto& plane=regions[p].plane;
++            for (size_t first=0;first<next.blocks.size();) {
++                const size_t count=std::min<size_t>(m.in_bytes_/plane.bytes,next.blocks.size()-first);
++                ck(cudaMemcpyAsync(m.in_,device[p]+first*plane.bytes,count*plane.bytes,
++                                   cudaMemcpyDeviceToHost,stream),"Layerwise native readback");
++                ck(cudaStreamSynchronize(stream),"Layerwise readback fence");
++                for (size_t i=0;i<count;++i) {
++                    const auto bytes=next.blocks[first+i].block.valid_tokens*plane.token_stride;
++                    layer_check(!std::memcmp(m.in_+i*plane.bytes,source(first+i)+plane.offset,bytes),
++                                "Layerwise device KV, scale or QSA bytes differ", kvmem::MemoryErrorCode::TransferFailed);
++                }
++                first+=count;
++            }
++        }
++    }
++    v.pages.clear();
++    for (const auto& b : next.blocks) v.pages.push_back(b.block.id);
++    ++v.version;
++    kvmem::ExecutionView actual;
++    actual.stamp=m.stamp_;
++    actual.stamp.view_version=v.version;
++    for (auto id : v.pages) {
++        auto b=m.block(uint32_t(id));
++        actual.blocks.push_back({b,actual.visible_tokens});
++        actual.visible_tokens+=b.valid_tokens;
++    }
++    layer_check(actual.stamp==next.stamp && actual.visible_tokens==next.visible_tokens, "invalid native post-fence view");
++    const auto ms=elapsed(started);
++    const bool selecting=query!=nullptr;
++    if (selecting) metrics.restore_ms+=ms;
++    metrics.h2d+=cold.size()*packed;
++    metrics.d2d+=moved;
++    account_upload(cold.size()*packed);
++    ++m.transfers_;
++    if (selecting || m.options_.verify)
++        std::fprintf(stderr,"KVMEM_LAYER_TRANSFER event=%s layer=%u visible=%llu pages=%zu digest=%llx kept=%llu "
++                     "d2d_bytes=%llu cold=%zu h2d_bytes=%llu planes=%zu verified=%d ms=%.3f\n",
++                     reason,v.model,(unsigned long long)actual.visible_tokens,v.pages.size(),
++                     (unsigned long long)page_digest(v.pages),(unsigned long long)recipe.kept,
++                     (unsigned long long)moved,cold.size(),(unsigned long long)(cold.size()*packed),regions.size(),
++                     int(m.options_.verify),ms);
++    if ((report && selecting) || m.options_.verify) log_map(reason,m.stamp_.frontier,v);
++    return actual;
++}
++
++void PolyLayerwise::checkpoint(KvmemCheckpoint& cp) const {
++    auto saved=std::make_shared<PolyLayerwiseCheckpoint>();
++    saved->stamp=m.stamp_;
++    saved->maps=maps;
++    saved->pins.assign(pins.begin(),std::lower_bound(pins.begin(),pins.end(),m.versions_.size()));
++    saved->prefill=prefill->snapshot();
++    saved->output=output->snapshot();
++    cp.layer_bytes=saved->bytes();
++    saved->charge=std::make_shared<kvmem::HostKvReservation>(metadata->reserve(cp.layer_bytes));
++    cp.layers=std::move(saved);
++}
++
++void PolyLayerwise::restore(const KvmemCheckpoint& cp) {
++    const auto t=Timer::now();
++    const auto& saved=*cp.layers;
++    saved.validate(cp,models,m.block_tokens,m.capacity());
++    reset();
++    pins=saved.pins;
++    auto pre=saved.prefill;
++    auto out=saved.output;
++    pre.session=out.session=m.stamp_.session;
++    prefill->restore(std::move(pre),m.stamp_.frontier);
++    output->restore(std::move(out),m.stamp_.frontier);
++    request=std::max(request,saved.output.request);
++    const uint64_t capacity=m.capacity();
++    // Recurrent state was already loaded at this exact logical frontier.
++    // No old GPU slot survives cancellation, reset, a fork or a rewind.
++    for (size_t l=0;l<maps.size();++l)
++        maps[l].version=std::max(maps[l].version,saved.maps[l].version);
++    const auto source=catalog();
++    auto next=maps;
++    for (size_t l=0;l<next.size();++l) {
++        const auto model=next[l].model;
++        const auto plan=source.plan_layer({model,source.snapshot(model).stamp,saved.maps[l].pages,{},
++                                          {capacity,0,capacity,m.host_entitlement()}});
++        transfer(next[l],plan,"checkpoint");
++    }
++    publish(std::move(next),saved.maps.front().extent(m.stamp_.frontier,m.block_tokens));
++    m.clear_incomplete_idx_pool();
++    ck(cudaStreamSynchronize(cs(m.engine_.st_)),"Layerwise restored checkpoint");
++    metrics.checkpoint_restore_ms+=elapsed(t);
++    metrics.state_h2d+=cp.state_size();
++    std::fprintf(stderr,"KVMEM_LAYER_CHECKPOINT frontier=%llu visible=%llu layers=%zu state_bytes=%zu state_verified=%d\n",
++                 (unsigned long long)m.stamp_.frontier,(unsigned long long)m.visible_,models.size(),
++                 cp.state_size(),int(m.options_.verify));
++}
++
++void KvmemMemory::plan_layerwise(kvmem::LayerwiseWindowPlan plan, int64_t first, int64_t last) {
++    auto& s=*layers_;
++    const auto eval=plan.query_evaluation();
++    layer_check(!s.query && (!eval || stamp_.frontier<=eval->begin), "Layerwise reuse crossed the aligned Query");
++    s.window=std::move(plan);
++    ++s.request;
++    if (first>=0 && last>first) {
++        s.pins.clear();
++        const uint64_t start=uint64_t(first)/block_tokens, end=pages(uint64_t(last));
++        // A long document is streamed as prefill. A genuine selectable user
++        // question has already been admitted with enough rolling headroom.
++        if (end-start+options_.sink/block_tokens < options_.budget/block_tokens)
++            for (auto page=start;page<end;++page) s.pins.push_back(page);
++    }
++    std::fprintf(stderr,"KVMEM_LAYER_REQUEST request=%llu reuse=%llu query_begin=%lld query_end=%lld "
++                 "evaluation_begin=%lld prompt_end=%llu mode=%s pins=%zu probe=0 replay=0\n",
++                 (unsigned long long)s.request,(unsigned long long)stamp_.frontier,
++                 (long long)first,(long long)last,eval?(long long)eval->begin:-1LL,
++                 (unsigned long long)s.window->envelope().prompt_end,
++                 eval?"current_q":last>first?"prefill":"append",s.pins.size());
++}
++
++int KvmemMemory::layerwise_rows(int desired) {
++    auto& s=*layers_;
++    const auto& window=*s.window;
++    const auto at=stamp_.frontier, end=window.envelope().prompt_end;
++    const auto action=window.action({at,visible_});
++    if (action==kvmem::LayerwiseWindowAction::Query)
++        return int(window.admit({at,window.selection_budget(at)},end-at));
++    const auto used=action==kvmem::LayerwiseWindowAction::Pressure ? uint64_t(options_.budget) : visible_;
++    // The ordinary last row supplies logits; the atomic Query instead
++    // includes that row. Include it in the policy's final-tile calculation.
++    const auto rows=uint64_t(desired);
++    auto n=window.admit({at,used},rows+(at+rows==end-1));
++    if (!n && rows && at+rows<end && rows<block_tokens)
++        n=std::min(rows,uint64_t(capacity())-used);
++    layer_check(n>0 && rows, "Layerwise prefill made no progress");
++    return int(std::min(rows,n));
++}
++
++void PolyLayerwise::before(uint32_t n) {
++    layer_check(window && !query, "missing Layerwise request envelope or unfinished Query");
++    const auto at=m.stamp_.frontier;
++    const auto& o=m.options_;
++    const auto action=window->action({at,m.visible_});
++    if (action==kvmem::LayerwiseWindowAction::Query) {
++        const auto eval=*window->query_evaluation();
++        layer_check(at==eval.begin && at+n==eval.end && at%m.block_tokens==0 && !m.output_phase_,
++                    "Layerwise Query must be a complete aligned projection");
++        m.archive_resident();
++        selected_tokens=window->selection_budget(at);
++        layer_check(selected_tokens==o.budget && at>=selected_tokens && n<=o.reserve-m.block_tokens,
++                    "Layerwise Query has no admitted history or append headroom");
++        std::vector<kvmem::LayerwiseRequestLayer> specs;
++        for (size_t l=0;l<models.size();++l)
++            specs.push_back({models[l],{uint32_t(l),m.heads_,m.kv_heads_,m.dim_,m.attention_scale},
++                             {selected_tokens,o.reserve,uint64_t(m.capacity()),m.host_entitlement()},{}});
++        const kvmem::LayerwiseQueryIdentity identity{m.stamp_,request,eval,*window->envelope().query};
++        pending=maps;
++        query=std::make_unique<kvmem::LayerwiseQueryRequest>(identity,catalog(),*m.selector_,*m.statistics_,
++                std::move(specs),selected_tokens,[this] {return m.stamp_;});
++    } else {
++        const auto eval=window->query_evaluation();
++        layer_check(!eval || at>=eval->end || at+n<=eval->begin, "unaligned append across Layerwise Query");
++        if (action==kvmem::LayerwiseWindowAction::Pressure || m.visible_+n>uint64_t(m.capacity()))
++            pressure();
++    }
++    layer_check(extent()+n<=uint64_t(m.capacity()), "Layerwise append exceeds allocation");
++}
++
++void PolyLayerwise::pressure() {
++    const auto t=Timer::now();
++    m.archive_resident();
++    const auto source=catalog();
++    const auto& o=m.options_;
++    const auto block=m.block_tokens;
++    std::vector<uint64_t> fixed;
++    for (auto id : pins) if (id<m.versions_.size()) fixed.push_back(id);
++    if (m.stamp_.frontier%block && (fixed.empty() || fixed.back()!=m.stamp_.frontier/block))
++        fixed.push_back(m.stamp_.frontier/block);
++    const auto choices=m.output_phase_
++        ? output->select(source,*prefill,fixed,o.budget,o.sink/block,o.recent/block)
++        : prefill->select(source,fixed,o.budget,o.sink/block,o.recent/block);
++    auto next=maps;
++    for (size_t l=0;l<next.size();++l) {
++        const auto& choice=choices.at(l);
++        layer_check(choice.model_layer==next[l].model && choice.candidates==maps[l].pages,
++                    "Pressure candidate lineage mismatch",kvmem::MemoryErrorCode::Stale);
++        const auto plan=source.plan_layer({choice.model_layer,source.snapshot(choice.model_layer).stamp,
++                                         choice.selected,choice.fixed,
++                                         {o.budget,o.reserve,uint64_t(m.capacity()),m.host_entitlement()}});
++        layer_check(plan.plan.restore.empty(), "Layerwise Pressure attempted a cold restore");
++        transfer(next[l],plan,m.output_phase_?"output":"prefill");
++    }
++    publish(std::move(next),choices.front().selected_tokens);
++    ++m.stamp_.view_version;
++    ++metrics.pressure;
++    const auto ms=elapsed(t);
++    metrics.pressure_ms+=ms;
++    std::fprintf(stderr,"KVMEM_LAYER_PRESSURE stage=%s frontier=%llu visible=%llu layers=%zu cold=0 fixed=%zu "
++                 "samples=%llu output_samples=%llu ms=%.3f\n",m.output_phase_?"output":"prefill",
++                 (unsigned long long)m.stamp_.frontier,(unsigned long long)m.visible_,models.size(),fixed.size(),
++                 (unsigned long long)choices.front().samples,(unsigned long long)choices.front().output_samples,ms);
++}
++
++bool KvmemMemory::current_layer_query() const noexcept { return layers_ && layers_->query; }
++
++void KvmemMemory::project_layer(uint32_t model, uint32_t ordinal, int64_t pos, int n, const float* normalized) {
++    auto& s=*layers_;
++    auto& q=*s.query;
++    const auto& id=q.identity();
++    layer_check(ordinal<s.models.size() && s.models[ordinal]==model &&
++                pos==int64_t(id.evaluation.begin) && pos+n==int64_t(id.evaluation.end),
++                "native Layerwise model/statistics ordinal or projection span mismatch");
++    // Attribute the model's Q projection to compute, not the scorer's
++    // first synchronization on its producer stream.
++    ck(cudaStreamSynchronize(cs(engine_.st_)),"Layerwise projected Q");
++    const auto t=Timer::now();
++    q.begin_layer(id,model);
++    const size_t row=query_width_*sizeof(float);
++    const kvmem::NativeCurrentLayerQuery tile{normalized,size_t(n)*row,ordinal,uint32_t(n),heads_,kv_heads_,dim_,
++        attention_scale,kvmem::NativeQueryScalar::Float32,row,dim_*sizeof(float),sizeof(float)};
++    q.projected_native(id,uint64_t(pos),tile,[&](const kvmem::RawKvStore& keys,kvmem::NativeCurrentLayerQuery rows,
++                                                const kvmem::QueryScoreFrame& frame) {
++        auto scores=cuda_recall_->score_current_layer(keys,rows,frame,engine_.st_);
++        const auto pages=std::count_if(frame.score_mask.begin(),frame.score_mask.end(),[](auto v){return v!=0;});
++        s.metrics.query_h2d+=pages*uint64_t(key_width_)*2;
++        s.metrics.query_d2h+=pages*sizeof(float);
++        s.metrics.q_rows+=rows.rows;
++        return scores;
++    });
++    const auto& plan=q.prepare_restore(id);
++    const auto ms=elapsed(t);
++    s.metrics.score_ms+=ms;
++    ++s.metrics.scored;
++    const auto view=s.transfer(s.pending.at(ordinal),plan,"query");
++    q.restored(id,view);
++    ++s.metrics.restored;
++    std::fprintf(stderr,"KVMEM_LAYER_Q layer=%u ordinal=%u projection_begin=%lld rows=%d user_rows=%llu "
++                 "history=%llu source=pre_rope_gpu picks=1 score_ms=%.3f\n",
++                 model,ordinal,(long long)pos,n,(unsigned long long)(id.query.end-id.query.begin),
++                 (unsigned long long)view.visible_tokens,ms);
++}
++
++void KvmemMemory::complete_layer(uint32_t model, int64_t pos, int n) {
++    auto& s=*layers_;
++    auto& q=*s.query;
++    layer_check(s.models.at(q.work().completed_layers)==model, "native Layerwise attention out of order");
++    ck(cudaStreamSynchronize(cs(engine_.st_)),"Layerwise attention and FFN completion");
++    q.attended(q.identity(),uint64_t(pos),uint64_t(n));
++    q.complete_layer(q.identity());
++}
++
++void PolyLayerwise::prepare(uint32_t n) {
++    local_begin=extent();
++    captured_mass=nullptr;
++    captured_stride=0;
++    // All layers share the column count, never the logical identities.
++    m.capture_pages_.resize(m.pages(local_begin+n));
++    if (m.output_phase_) {
++        layer_check(n==1, "Layerwise requires ordinary single-token decode");
++        const auto token=m.capture_tokens_.front();
++        const bool open=token==m.think_open_, close=token==m.think_close_;
++        const bool thinking=open || (!close && output->snapshot().parser.thinking);
++        if (output->prepare_scope(request,m.stamp_.frontier,{{thinking,false,!open && !close}}))
++            m.capture_samples_.push_back(0);
++    } else {
++        m.capture_samples_=prefill->rows(m.stamp_.frontier,n,local_begin);
++    }
++    for (size_t i=0;i<m.capture_samples_.size();++i) m.capture_map_[m.capture_samples_[i]]=int32_t(i);
++}
++
++void PolyLayerwise::accept_feedback(uint64_t first, uint32_t n) {
++    const auto& rows=m.capture_samples_;
++    layer_check(m.capture_begin_==int64_t(first) && captured_stride==m.pages(local_begin+n) &&
++                (rows.empty() || captured_mass), "missing accepted layer feedback");
++    kvmem::LayerwisePrefillAcceptance p{m.stamp_,n,n,local_begin,rows,{}};
++    kvmem::LayerwiseOutputAcceptance o{m.stamp_,request,n,rows,{}};
++    const auto& views=query?pending:maps;
++    if (!rows.empty()) {
++        const size_t size=rows.size()*captured_stride;
++        for (size_t l=0;l<views.size();++l) {
++            const auto& v=views[l];
++            layer_check(v.pages.size()==captured_stride, "layer capture column mismatch");
++            std::vector<uint64_t> history;
++            history.reserve(captured_stride);
++            for (auto id : v.pages) history.push_back(id*m.block_tokens);
++            const auto* values=captured_mass+l*size;
++            std::vector<double> masses(values,values+size);
++            if (m.output_phase_) o.layers.push_back({v.model,std::move(history),std::move(masses)});
++            else {
++                std::vector<uint64_t> starts;
++                starts.reserve(captured_stride);
++                for (uint64_t i=0;i<captured_stride;++i) starts.push_back(i*m.block_tokens);
++                p.layers.push_back({v.model,std::move(starts),std::move(history),std::move(masses)});
++            }
++        }
++        metrics.feedback+=size*sizeof(float)*models.size();
++        if (m.output_phase_) metrics.output_rows+=rows.size();
++    }
++    // Both public acceptors validate per-layer probability mass and publish
++    // atomically. No decoded prediction or unconsumed verifier row is input.
++    if (m.output_phase_) {
++        output->accept(o);
++        m.output_samples_.thinking=output->snapshot().parser.thinking;
++    } else {
++        if (!rows.empty()) layer_check(prefill->accept(p), "Layerwise prefill packet was not accepted");
++        for (auto token : m.capture_tokens_) {
++            if (token==m.think_open_) m.output_samples_.thinking=true;
++            if (token==m.think_close_) m.output_samples_.thinking=false;
++        }
++    }
++    metrics.d2h+=uint64_t(m.pages(first%m.block_tokens+n))*models.size()*m.key_width_*sizeof(float);
++    captured_mass=nullptr;
++}
++
++void PolyLayerwise::commit(uint64_t first, uint32_t n) {
++    auto& views=query?pending:maps;
++    for (auto& v : views) {
++        for (auto id=m.pages(first);id<m.versions_.size();++id) v.pages.push_back(id);
++        ++v.version;
++    }
++    if (query) {
++        m.check_fault("layer_accept");
++        query->accepted(query->identity(),snapshots(pending));
++    }
++    accept_feedback(first,n);
++    if (query) {
++        const auto work=query->work();
++        publish(std::move(pending),local_begin+n);
++        std::fprintf(stderr,"KVMEM_LAYER_ACCEPT layers=%u projected=%llu attended=%llu scored=%llu "
++                     "probe=0 replay=0 frontier=%llu visible=%llu\n",work.completed_layers,
++                     (unsigned long long)work.projected_rows,(unsigned long long)work.attended_rows,
++                     (unsigned long long)metrics.q_rows,(unsigned long long)m.stamp_.frontier,(unsigned long long)m.visible_);
++        query.reset();
++    } else {
++        for (auto id=m.pages(first);id<m.versions_.size();++id) m.resident_.push_back(id);
++        m.visible_+=n;
++        for (const auto& v : maps)
++            layer_check(v.pages.size()==m.pages(m.visible_) && v.pages.back()==m.versions_.size()-1,
++                        "inconsistent native append frontier");
++    }
++}
++void PolyLayerwise::finish_prompt() {
++    layer_check(!query && window && window->envelope().prompt_end==m.stamp_.frontier,
++                "incomplete Layerwise prompt");
++    output->begin_scope(m.stamp_,request,{m.output_samples_.thinking,false});
++}
++
++double KvmemMemory::layer_recall_ms() const noexcept {
++    return layers_ ? layers_->metrics.score_ms+layers_->metrics.restore_ms : 0;
++}
++void KvmemMemory::begin_layer_metrics() {
++    if (!layers_) return;
++    layers_->metrics={};
++    layers_->metrics.archive_start=captured_bytes_;
++    layers_->metrics.state_start=state_capture_bytes_;
++}
++void KvmemMemory::layer_metrics() const {
++    if (!layers_) return;
++    const auto& s=layers_->metrics;
++    std::fprintf(stderr,"KVMEM_LAYER_METRICS request=%llu score_ms=%.3f restore_ms=%.3f pressure_ms=%.3f "
++                 "checkpoint_restore_ms=%.3f pressure=%llu scored_layers=%llu restored_layers=%llu "
++                 "kv_h2d=%llu kv_d2d=%llu archive_d2h=%llu state_d2h=%llu state_h2d=%llu "
++                 "mean_h2d=%llu scores_d2h=%llu sums_d2h=%llu feedback_d2h=%llu output_samples=%llu "
++                 "host_bytes=%llu metadata_bytes=%llu probe=0 replay=0\n",
++                 (unsigned long long)layers_->request,s.score_ms,s.restore_ms,s.pressure_ms,s.checkpoint_restore_ms,
++                 (unsigned long long)s.pressure,(unsigned long long)s.scored,(unsigned long long)s.restored,
++                 (unsigned long long)s.h2d,(unsigned long long)s.d2d,(unsigned long long)(captured_bytes_-s.archive_start),
++                 (unsigned long long)(state_capture_bytes_-s.state_start),(unsigned long long)s.state_h2d,
++                 (unsigned long long)s.query_h2d,(unsigned long long)s.query_d2h,(unsigned long long)s.d2h,
++                 (unsigned long long)s.feedback,(unsigned long long)s.output_rows,(unsigned long long)host_bytes(),
++                 (unsigned long long)layers_->metadata->charged_bytes());
++}
++
++// Optional diagnostic. Read the actual second-stage QSA IDs for user rows
++// before the next chunk overwrites them. Report their union in original token
++// coordinates, so membership in the first TopK and in QSA can be audited apart.
++void KvmemMemory::trace_sparse(uint32_t ordinal, int64_t pos, int n, const int32_t* ids,
++                               const int32_t* counts, int cap) {
++    if (layers_ ? (!layers_->report || !current_layer_query()) :
++        (!std::getenv("KVMEM_POLY_LAYER_TRACE") || (query_capture_ && !passive_query_capture()) || output_phase_ ||
++         active_query_begin_<0 || active_query_end_-active_query_begin_>2048)) return;
++    const auto first=std::max(pos,active_query_begin_), end=std::min(pos+n,active_query_end_);
++    if (first>=end) return;
++    const auto& pages=layers_ ? layers_->pending.at(ordinal).pages : resident_;
++    const auto model=planes_.at(ordinal).layer;
++    const uint64_t visible=layers_ ? layers_->selected_tokens : visible_;
++    const auto stride=size_t(cap);
++    std::vector<int32_t> sizes(size_t(end-first)), indices(sizes.size()*stride);
++    ck(cudaMemcpyAsync(sizes.data(),counts+(first-pos),sizes.size()*sizeof(int32_t),cudaMemcpyDeviceToHost,
++                       cs(engine_.st_)),"Layerwise QSA counts");
++    ck(cudaMemcpyAsync(indices.data(),ids+(first-pos)*stride,indices.size()*sizeof(int32_t),cudaMemcpyDeviceToHost,
++                       cs(engine_.st_)),"Layerwise QSA indices");
++    ck(cudaStreamSynchronize(cs(engine_.st_)),"Layerwise QSA audit");
++    std::vector<bool> cells(visible,false);
++    for (size_t r=0;r<sizes.size();++r) {
++        layer_check(sizes[r]>0 && sizes[r]<=cap,"invalid QSA selection count");
++        for (int i=0;i<sizes[r];++i) {
++            const auto cell=indices[r*stride+i];
++            layer_check(cell>=0 && uint64_t(cell)<visible+first+r-stamp_.frontier+1,
++                        "noncausal QSA index");
++            if (uint64_t(cell)<cells.size()) cells[cell]=true;
++        }
++    }
++    std::string ranges;
++    for (size_t i=0;i<cells.size();) {
++        if (!cells[i]) { ++i; continue; }
++        const uint64_t start=pages.at(i/block_tokens)*block_tokens + i%block_tokens;
++        size_t j=i+1;
++        while (j<cells.size() && cells[j] && pages[j/block_tokens]*block_tokens+j%block_tokens==start+j-i) ++j;
++        if (!ranges.empty()) ranges+=',';
++        ranges+=std::to_string(start)+"-"+std::to_string(start+j-i);
++        i=j;
++    }
++    std::fprintf(stderr,"KVMEM_LAYER_QSA layer=%u first=%lld end=%lld intervals=%s\n",
++                 model,(long long)first,(long long)end,ranges.c_str());
++}
++} // namespace strata::poly
+diff --git a/engine/src/poly/kvmem_layerwise.hpp b/engine/src/poly/kvmem_layerwise.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..06e9b5fcd01ee8b10cff291e4540fdb99e26f929
+--- /dev/null
++++ b/engine/src/poly/kvmem_layerwise.hpp
+@@ -0,0 +1,225 @@
++// CPU-side geometry and transfer recipe shared by the native adapter and host tests.
++// KVMem's common selectors own every ranking and admission decision.
++#pragma once
++#include "kvmem.hpp"
++#include "kvmem/layerwise_pressure.hpp"
++#include "kvmem/layerwise_request.hpp"
++#include <algorithm>
++#include <optional>
++
++namespace strata::poly {
++// An admission error occurs before touching an existing GPU owner.
++struct LayerwiseAdmissionError : std::runtime_error { using std::runtime_error::runtime_error; };
++inline void layer_check(bool ok, const char* what, kvmem::MemoryErrorCode code = kvmem::MemoryErrorCode::InvalidPlan) {
++    if (!ok) throw kvmem::MemoryError(code, what);
++}
++
++// Native planar F16/Q8 storage shared by the Qwen adapters. The same builder
++// is used by host-only tests, including the QSA pool's fractional row stride.
++template<class Add>
++void native_kv_planes(const KvmemPlane& p, uint32_t width, uint32_t block,
++                      bool q8, bool mixed, Add add) {
++    using Kind = kvmem::PayloadPlaneKind;
++    if (q8) {
++        add(p.layer,Kind::Key,p.key_codes,width,1);
++        add(p.layer,Kind::KeyScale,p.key_scales,width/32*2,2);
++        if (mixed) add(p.layer,Kind::Value,p.values,uint64_t(width)*2,2);
++        else {
++            add(p.layer,Kind::Value,p.value_codes,width,1);
++            add(p.layer,Kind::ValueScale,p.value_scales,width/32*2,2);
++        }
++    } else {
++        add(p.layer,Kind::Key,p.keys,uint64_t(width)*2,2);
++        add(p.layer,Kind::Value,p.values,uint64_t(width)*2,2);
++    }
++    if (p.idx_pool) {
++        layer_check(p.idx_block && block%p.idx_block==0 && uint64_t(p.idx_dim)*sizeof(float)%p.idx_block==0,
++                    "KVMem QSA indexer pool must divide block tokens cleanly");
++        add(p.layer,Kind::RawKey,p.idx_pool,uint64_t(p.idx_dim)*sizeof(float)/p.idx_block,alignof(float));
++    }
++}
++
++// Without enough history to select, e.g. the first long user document, use
++// ordinary streaming prefill. A tool/continuation has no fresh user range.
++inline kvmem::LayerwiseWindowPlan layerwise_prompt(const KvmemOptions& o, uint64_t end,
++        std::optional<kvmem::QueryRange> user, uint32_t max_rows) {
++    kvmem::LayerwiseRequestEnvelope e;
++    e.prompt_end = end;
++    e.block_tokens = o.block_tokens;
++    e.generation_tokens = o.reserve;
++    e.rolling_active_window = true;
++    if (user) {
++        layer_check(!user->empty() && user->end <= end, "invalid Layerwise user range");
++        const auto start = user->begin / o.block_tokens * o.block_tokens;
++        if (start >= o.budget) {
++            // Native eval() holds one complete projection (including template
++            // trailer) and returns the last row's logits. Never split the Q.
++            layer_check(end-start <= max_rows, "Layerwise aligned Query exceeds one native prompt batch",
++                        kvmem::MemoryErrorCode::Unsupported);
++            layer_check((user->end-1)/o.block_tokens-start/o.block_tokens+1 + o.sink/o.block_tokens
++                            < o.budget/o.block_tokens,
++                        "Layerwise Query leaves no page for rolling generation", kvmem::MemoryErrorCode::BudgetExceeded);
++            e.query = user;
++            e.replay = kvmem::QueryRange{user->begin, end}; // public evaluation extent, no probe or replay
++        }
++    }
++    return kvmem::LayerwiseWindowPlan(e, uint64_t(o.budget)+o.reserve);
++}
++
++// The sorted vector is the physical slot -> logical ID map. Inverse lookups
++// use lower_bound. The shared append boundary is checked at every publication.
++struct PolyLayerMap {
++    uint32_t model = 0;
++    uint64_t version = 0;
++    std::vector<uint64_t> pages;
++    uint64_t extent(uint64_t frontier, uint32_t block) const {
++        layer_check(block && std::is_sorted(pages.begin(), pages.end()) &&
++                    std::adjacent_find(pages.begin(), pages.end()) == pages.end() &&
++                    (pages.empty() || pages.back() < (frontier+block-1)/block),
++                    "invalid native layer slot map");
++        const auto tail = frontier % block;
++        layer_check(!tail || (!pages.empty() && pages.back() == frontier/block),
++                    "native layer lost its live tail");
++        return pages.size()*uint64_t(block) - (tail ? block-tail : 0);
++    }
++};
++
++struct PolyLayerMove { uint32_t from, to, count; };
++struct PolyLayerCopy {
++    std::vector<PolyLayerMove> moves;
++    std::vector<uint32_t> cold_slots;
++    uint64_t kept = 0;
++};
++
++// Match two chronological maps. Left shifts in ascending order and right
++// shifts in descending order cannot clobber an unread source. Split a run
++// into non-overlapping copies for cudaMemcpyAsync. Fill cold slots last.
++inline PolyLayerCopy layer_copy(const PolyLayerMap& old, const kvmem::LayerWorkingSetPlan& plan) {
++    const auto& p = plan.plan;
++    layer_check(old.model == plan.model_layer && old.version == p.expected.view_version &&
++                std::is_sorted(old.pages.begin(), old.pages.end()) &&
++                std::adjacent_find(old.pages.begin(), old.pages.end()) == old.pages.end(),
++                "obsolete native layer transfer", kvmem::MemoryErrorCode::Stale);
++    PolyLayerCopy out;
++    std::vector<PolyLayerMove> right;
++    const auto block = plan.descriptor.layout.block_tokens;
++    size_t src = 0;
++    for (size_t dst = 0; dst < p.next.blocks.size(); ++dst) {
++        const auto& b = p.next.blocks[dst];
++        layer_check(b.compact_start == dst*block && (!dst || b.block.id > p.next.blocks[dst-1].block.id),
++                    "noncompact native layer selection");
++        while (src < old.pages.size() && old.pages[src] < b.block.id) ++src;
++        if (src == old.pages.size() || old.pages[src] != b.block.id) {
++            const auto i = out.cold_slots.size();
++            layer_check(i < p.restore.size() && p.restore[i] == b.block,
++                        "missing current archive source", kvmem::MemoryErrorCode::Stale);
++            out.cold_slots.push_back(uint32_t(dst));
++        } else if (src == dst) {
++            ++out.kept;
++        } else {
++            auto& moves = src > dst ? out.moves : right;
++            const auto distance = src > dst ? src-dst : dst-src;
++            if (!moves.empty() && moves.back().from+moves.back().count == src &&
++                moves.back().to+moves.back().count == dst && moves.back().count < distance)
++                ++moves.back().count;
++            else moves.push_back({uint32_t(src),uint32_t(dst),1});
++        }
++    }
++    layer_check(out.cold_slots.size() == p.restore.size() && p.spill.empty(),
++                "unsealed or extraneous layer transfer");
++    out.moves.insert(out.moves.end(), right.rbegin(), right.rend());
++    return out;
++}
++
++// Immutable sidecar of an ordinary history mark. A fork shares the sidecar
++// with the sealed record manifest; session rebinding happens on restore only.
++struct PolyLayerwiseCheckpoint {
++    kvmem::MemoryStamp stamp;
++    std::vector<PolyLayerMap> maps;
++    // Only already accepted question pages. A tool continuation inherits
++    // these constraints, never Q or a new cold selection.
++    std::vector<uint64_t> pins;
++    kvmem::LayerwisePrefillSnapshot prefill;
++    kvmem::LayerwiseOutputSnapshot output;
++    std::shared_ptr<kvmem::HostKvReservation> charge;
++    uint64_t bytes() const {
++        uint64_t n = sizeof(*this) + maps.capacity()*sizeof(PolyLayerMap) + pins.capacity()*sizeof(uint64_t) +
++            prefill.layers.capacity()*sizeof(kvmem::LayerwisePrefillState) +
++            output.layers.capacity()*sizeof(kvmem::LayerwiseOutputState);
++        for (const auto& v : maps) n += v.pages.capacity()*sizeof(uint64_t);
++        for (const auto& v : prefill.layers) n += v.values.capacity()*sizeof(kvmem::LayerwisePrefillValue);
++        for (const auto& v : output.layers) n += (v.scores.capacity()+v.pending.capacity())*sizeof(std::pair<uint64_t,double>);
++        return n;
++    }
++    void validate(const KvmemCheckpoint& cp, const std::vector<uint32_t>& models,
++                  uint32_t block, uint64_t capacity) const {
++        auto owner = cp.identity.stamp;
++        if (cp.shared_state) {
++            layer_check(cp.shared_state->layers.get() == this && cp.shared_state->kv == cp.kv &&
++                        cp.shared_state->kv_versions == cp.kv_versions, "foreign Layerwise fork manifest",
++                        kvmem::MemoryErrorCode::Stale);
++            owner.session = cp.shared_state->identity.stamp.session;
++        }
++        layer_check(stamp == owner && stamp.valid && maps.size() == models.size() && !maps.empty() &&
++                    cp.resident == maps.front().pages && prefill.session == stamp.session &&
++                    output.session == stamp.session && prefill.layers.size() == maps.size() &&
++                    output.layers.size() == maps.size() && output.accepted_end <= stamp.frontier,
++                    "stale Layerwise checkpoint", kvmem::MemoryErrorCode::Stale);
++        const auto extent = maps.front().extent(stamp.frontier, block);
++        layer_check(extent <= capacity, "Layerwise checkpoint exceeds native allocation");
++        layer_check(std::is_sorted(pins.begin(),pins.end()) &&
++                    std::adjacent_find(pins.begin(),pins.end())==pins.end(), "invalid Layerwise checkpoint pins");
++        for (size_t l=0; l<maps.size(); ++l)
++            layer_check(maps[l].model == models[l] && maps[l].extent(stamp.frontier,block) == extent &&
++                        std::includes(maps[l].pages.begin(),maps[l].pages.end(),pins.begin(),pins.end()) &&
++                        prefill.layers[l].model_layer == models[l] && prefill.layers[l].end <= stamp.frontier &&
++                        output.layers[l].model_layer == models[l], "incompatible Layerwise checkpoint geometry");
++    }
++};
++
++// State is local to one GPU owner. A pending Query holds the unchanged
++// canonical stamp/index and private maps until the entire model has finished.
++struct PolyLayerwise {
++    explicit PolyLayerwise(KvmemMemory&);
++    KvmemMemory& m;
++    std::vector<uint32_t> models;
++    std::vector<PolyLayerMap> maps, pending;
++    std::unique_ptr<kvmem::LayerwisePrefillPressure> prefill;
++    std::unique_ptr<kvmem::LayerwiseOutputPressure> output;
++    std::optional<kvmem::LayerwiseWindowPlan> window;
++    std::unique_ptr<kvmem::LayerwiseQueryRequest> query;
++    std::shared_ptr<kvmem::HostKvStorage> metadata;
++    std::shared_ptr<kvmem::HostKvReservation> live_charge;
++    uint64_t max_capacity = 0;
++    static uint64_t capacity_limit(const KvmemMemory& owner);
++    uint64_t request = 0, local_begin = 0, selected_tokens = 0;
++    const float* captured_mass = nullptr;
++    uint32_t captured_stride = 0;
++    std::vector<uint64_t> pins;
++    bool report = false;
++    struct Metrics {
++        uint64_t archive_start = 0, state_start = 0, state_h2d = 0;
++        uint64_t h2d = 0, d2h = 0, d2d = 0, query_h2d = 0, query_d2h = 0;
++        uint64_t pressure = 0, scored = 0, restored = 0, q_rows = 0, feedback = 0, output_rows = 0;
++        double score_ms = 0, restore_ms = 0, pressure_ms = 0, checkpoint_restore_ms = 0;
++    } metrics;
++    void reset();
++    void abort() noexcept;
++    void start();
++    void before(uint32_t n);
++    void prepare(uint32_t n);
++    void commit(uint64_t first, uint32_t n);
++    void finish_prompt();
++    void pressure();
++    void checkpoint(KvmemCheckpoint&) const;
++    void restore(const KvmemCheckpoint&);
++    void account_upload(uint64_t);
++    void check_dirty() const;
++    void accept_feedback(uint64_t first, uint32_t n);
++    uint64_t extent() const { return query ? selected_tokens : m.visible_; }
++    std::vector<kvmem::LayerMemorySnapshot> snapshots(const std::vector<PolyLayerMap>&) const;
++    kvmem::LayerwiseMemoryCatalog catalog() const;
++    kvmem::ExecutionView transfer(PolyLayerMap&, const kvmem::LayerWorkingSetPlan&, const char* reason);
++    void publish(std::vector<PolyLayerMap>, uint64_t extent);
++};
++} // namespace strata::poly
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 03c109ca3e19dc3ac7832f02fbecc8107d91a88f..f06081a85b2baad5c199dacdfe93b3144668e550 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -16,6 +16,7 @@
+ #include "kvmem/keep_bands.hpp"
+ #include "kvmem/launch_contract.hpp"
+ #include "kvmem_history.hpp"
++#include "kvmem_layerwise.hpp"
+ #include "kvmem_prompt_timing.hpp"
+ #include "kvmem_sessions.hpp"
+ #endif
+@@ -768,6 +769,17 @@ struct Session {
+ #ifdef STRATA_KVMEM
+         const bool managed = engine.kvmem_enabled();
+         const bool history_reuse = managed && engine.memory_options().history_reuse;
++        const bool layerwise = managed && engine.memory().layerwise();
++        std::optional<kvmem::LayerwiseWindowPlan> layer_window;
++        int64_t layer_eval = -1;
++        struct LayerMetrics {
++            strata::poly::KvmemMemory* memory;
++            ~LayerMetrics() { if (memory) memory->layer_metrics(); }
++        } layer_metrics{layerwise ? &engine.memory() : nullptr};
++        if (layerwise) {
++            engine.memory().begin_layer_metrics();
++            if (!pictures.at.empty()) throw std::runtime_error("PolyStrata Layerwise supports text only");
++        }
+         const bool gemma_window = managed && engine.memory().descriptor().identity.state_schema == "gemma4-swa-v1";
+         const bool generation_anchor_valid = gemma_window && turn_at > 0 && turn_at < n &&
+             std::none_of(pictures.at.begin(), pictures.at.end(), [turn_at](const auto& image) { return turn_at > image.at && turn_at < image.at + image.n; });
+@@ -799,7 +811,7 @@ struct Session {
+             has_query = query_end > query_begin;
+             if (query_begin < 0 || query_end < query_begin || query_end > n || (!has_query && (query_begin || query_end)))
+                 throw std::runtime_error("invalid KVMem query span");
+-            if (has_query) {
++            if (has_query && !layerwise) {
+                 const auto bounded = kvmem::bounded_query(uint64_t(query_begin), uint64_t(query_end - query_begin), uint64_t(n),
+                     engine.memory_options().query_max_tokens);
+                 query_begin = int64_t(bounded.begin);
+@@ -819,7 +831,33 @@ struct Session {
+             // Bound idle candidates at the live frontier too: the active exact
+             // prefix wins ties and cannot be replaced by a longer parked branch.
+             if (follow_up) history_bound = int64_t(managed_history.size());
+-            engine.memory().admit(uint64_t(n) + uint64_t(max_new));
++            if (layerwise) {
++                std::optional<kvmem::QueryRange> user;
++                if (has_query && !follow_up) user = kvmem::QueryRange{uint64_t(query_begin), uint64_t(query_end)};
++                try {
++                    layer_window = strata::poly::layerwise_prompt(engine.memory_options(), uint64_t(n), user, engine.max_rows());
++                } catch (const kvmem::MemoryError& error) {
++                    throw strata::poly::LayerwiseAdmissionError(error.what());
++                }
++                // Cap BOTH live and parked searches before selecting a prefix.
++                // A KV-only rewind cannot reconstruct GDN, PLE and the raw ring.
++                if (const auto eval = layer_window->query_evaluation()) {
++                    layer_eval = int64_t(eval->begin);
++                    history_bound = layer_eval;
++                } else if (user && user->end - user->begin >= engine.memory_options().budget) {
++                    // A streamed document has neither a projection to recapture
++                    // nor question pins. A retry can use a verified checkpoint
++                    // inside it. Leave the final row for the native logits.
++                    history_bound = n - 1;
++                }
++            }
++            try {
++                engine.memory().admit(uint64_t(n) + uint64_t(max_new));
++            } catch (const kvmem::MemoryError& error) {
++                // No history or device owner has changed during admission.
++                if (layerwise) throw strata::poly::LayerwiseAdmissionError(error.what());
++                throw;
++            }
+             // The card's cache holds capacity() tokens.  A larger request is not refused: before() keeps the selected
+             // view within the budget and the Host tier keeps the history, so name which of the two this request takes
+             // here, at its admission, rather than at the append that first has to exchange.
+@@ -833,6 +871,7 @@ struct Session {
+         }
+ #else
+         constexpr bool managed = false;
++        constexpr int64_t layer_eval = -1;
+ #endif
+         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
+ #ifdef STRATA_KVMEM
+@@ -853,11 +892,12 @@ struct Session {
+         const auto finalize_prompt_timing = [&]() {
+             prompt_timing_guard.release();
+             if (!managed) return;
+-            r.prefill_compute_ms = std::min(prompt_timing.compute_ms, r.prompt_ms);
++            const double nested = engine.memory().layer_recall_ms();
++            r.prefill_compute_ms = std::min(std::max(0.0, prompt_timing.compute_ms - nested), r.prompt_ms);
+             r.kvmem_restore_ms = prompt_timing.restore_ms;
+             r.kvmem_paging_ms = prompt_timing.paging_ms;
+             r.kvmem_checkpoint_ms = prompt_timing.checkpoint_ms;
+-            r.kvmem_recall_ms = prompt_timing.recall_ms;
++            r.kvmem_recall_ms = prompt_timing.recall_ms + nested;
+             r.kvmem_ms = r.kvmem_restore_ms + r.kvmem_paging_ms + r.kvmem_checkpoint_ms + r.kvmem_recall_ms;
+         };
+ #endif
+@@ -903,6 +943,12 @@ struct Session {
+                     groups.push_back({uint64_t(image.at), uint64_t(image.at + image.n)});
+                 reuse_anchor = int64_t(kvmem::prefix_anchor(r.resume, observed,
+                     std::max(r.resume, history_bound), groups));
++                if (layerwise) {
++                    reuse_anchor = int64_t(layer_window->prefill_checkpoint().value_or(0));
++                    std::fprintf(stderr, "KVMEM_LAYER_REUSE observed=%llu bound=%lld resume=%lld anchor=%lld\n",
++                                 (unsigned long long)observed, (long long)history_bound, (long long)r.resume,
++                                 (long long)reuse_anchor);
++                }
+                 const bool live_follow_up = follow_up && r.resume == history_bound
+                     && engine.memory().stamp().session == prev_session;
+                 engine.memory().start_request(live_follow_up);
+@@ -912,7 +958,7 @@ struct Session {
+             else engine.memory().clear_active_query();
+             const int workspace = engine.memory_options().mtp ? engine.max_window() : 0;
+             full_prefix = n + workspace <= engine.memory().capacity() && engine.memory().complete_prefix();
+-            query_replayed = !has_query || full_prefix;
++            query_replayed = layerwise || !has_query || full_prefix;
+             if (follow_up && r.resume == history_bound && engine.memory().stamp().session == prev_session) {
+                 // Continue the accepted live view, without recapturing or recalling an old Query.
+                 query_replayed = true;
+@@ -954,7 +1000,10 @@ struct Session {
+                 }
+                 return std::move(plan.segments);
+             };
+-            if (!has_query) {
++            if (layerwise) {
++                const bool fresh = has_query && !follow_up;
++                engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1);
++            } else if (!has_query) {
+                 if (engine.memory().tool_refresh_config().enabled()) {
+                     tool_new_input_tokens = uint64_t(std::max<int64_t>(0, (n - 1) - r.resume));
+                     const bool will_be_complete_prefix = engine.memory().complete_prefix() && (n - 1) <= engine.memory().capacity();
+@@ -1164,7 +1213,7 @@ struct Session {
+                 prompt_timing.checkpoint_ms += cp_ms;
+                 if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE checkpoint_ms=%.3f\n", cp_ms);
+             }
+-            if (history_reuse && !query_replayed && reuse_anchor > 0 && i == reuse_anchor && !anchor_saved) {
++            if (history_reuse && (layerwise || !query_replayed) && reuse_anchor > 0 && i == reuse_anchor && !anchor_saved) {
+                 strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                 try {
+                     const auto existing = managed_history.latest();
+@@ -1200,7 +1249,7 @@ struct Session {
+                         (long long) i, refresh_ms);
+                 tool_refresh_done = true;
+             }
+-            if (managed && i == n - 1) engine.memory().log_resident_intervals();
++            if (managed && !layerwise && i == n - 1) engine.memory().log_resident_intervals();
+             if (history_reuse && i == n - 1 && i != query_begin) {
+                 strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                 if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false))
+@@ -1222,7 +1271,7 @@ struct Session {
+                 next_periodic_cp = i + periodic_interval;
+             }
+ #endif
+-            const bool last = i == n - 1;
++            const bool last = i == n - 1 || i == layer_eval;
+             const int64_t most =
+                 between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
+                         : INT64_MAX;
+@@ -1257,6 +1306,9 @@ struct Session {
+                 if (!passive_capture_started && i < seg.begin) m = std::min(m, seg.begin - i);
+                 else if (passive_capture_started && i < seg.end) m = std::min(m, seg.end - i);
+             }
++            // At the aligned boundary eval() projects every row together and
++            // returns the last row's logits. No isolated last token or probe.
++            if (layerwise) m = engine.memory().layerwise_rows(int(m));
+ #endif
+             if (!managed) kept.before(i, last);
+ #ifdef STRATA_KVMEM
+@@ -1301,6 +1353,7 @@ struct Session {
+ #ifdef STRATA_KVMEM
+             if (history_reuse) managed_history.append(ids.data() + i, size_t(m));
+             if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE phase=%s first=%lld rows=%lld ms=%.3f\n",
++                layerwise ? (i == layer_eval ? "current_layer_q" : "append") :
+                 full_prefix ? "resident" : i < query_begin ? "prefix" : i < query_end ? (query_replayed ? "replay" : "probe") : "suffix",
+                 (long long) i, (long long) m, ms_since(memory_timing));
+ #endif
+@@ -1499,6 +1552,31 @@ struct Session {
+             bool prefetched_draft = false;
+             int32_t prefetched_anchor = -1;
+             int64_t prefetched_pos = -1;
++#ifdef STRATA_KVMEM
++            // Model parity diagnostics for a real request (also available
++            // without managed KV). Do not alter the sampler or its logits.
++            if (std::getenv("KVMEM_POLY_LOGITS_TRACE")) {
++                const auto* logits = engine.logits();
++                uint64_t hash = 14695981039346656037ull;
++                double norm = 0;
++                std::vector<int32_t> order(engine.n_vocab());
++                for (int v = 0; v < engine.n_vocab(); ++v) {
++                    uint32_t bits;
++                    std::memcpy(&bits, logits+v, sizeof(bits));
++                    hash=(hash^bits)*1099511628211ull;
++                    norm+=double(logits[v])*logits[v];
++                    order[v]=v;
++                }
++                const int count=std::min(16,engine.n_vocab());
++                std::partial_sort(order.begin(),order.begin()+count,order.end(),[&](int a,int b) {
++                    return logits[a]>logits[b];
++                });
++                std::fprintf(stderr,"KVMEM_LOGITS prompt=%lld vocab=%d hash=%llx l2=%.12g top=",
++                             (long long)n,engine.n_vocab(),(unsigned long long)hash,std::sqrt(norm));
++                for (int j=0;j<count;++j) std::fprintf(stderr,"%s%d:%.9g",j?",":"",order[j],logits[order[j]]);
++                std::fputc('\n',stderr);
++            }
++#endif
+             int32_t t = pick(engine.logits());   // picked, and not shown yet
+             while (show(t)) {
+                 maybe_shrink_host_ram(false);
+@@ -2385,13 +2463,14 @@ static int plan_kvmem_budget(Engine& engine, const Options& o) {
+     const uint64_t envelope = free_b + payload + aux;
+     const uint64_t safety = std::max<uint64_t>(128ull << 20, envelope / 20);
+     const uint32_t context = uint32_t(engine.max_context());
++    const auto window_limit = strata::poly::PolyLayerwise::capacity_limit(mem);
+     const uint32_t minimum = kvmem::minimum_budget_for_keep_bands(block, int64_t(m.sink), int64_t(m.recent));
+     // The largest budget whose payload and buffers fit `room`: the capacity first, then the reserve the answers take.
+     const auto fit = [&](uint64_t room) -> uint32_t {
+         if (room <= aux || per_token == 0) return 0;
+         const uint64_t capacity = (room - aux) / per_token;
+         if (capacity <= m.reserve) return 0;
+-        const uint64_t cap = context > m.reserve ? context - m.reserve : 0;
++        const uint64_t cap = window_limit > m.reserve ? window_limit - m.reserve : 0;
+         return uint32_t(std::min<uint64_t>((capacity - m.reserve) / block * block, cap));
+     };
+     // If the expert arena greedily filled VRAM down below `safety` (e.g. Windows DXGI with post-arena staging),
+@@ -2449,9 +2528,17 @@ int serve(Session& ss) {
+     if (engine.kvmem_enabled()) {
+         const auto& m = engine.memory_options();
+         std::fprintf(stderr, "KVMEM_BLOCKS block_tokens=%u\n", m.block_tokens);
++        char scoring[384];
++        if (m.layerwise())
++            std::snprintf(scoring, sizeof(scoring), "recall_strategy=layerwise current_layer_q=1 query_replay=0 "
++                          "position_policy=original max_evaluation_tokens=%u",
++                          std::min(uint32_t(engine.max_rows()), m.reserve - m.block_tokens));
++        else
++            std::snprintf(scoring, sizeof(scoring), "query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u",
++                          kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens);
+         std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+                     "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
+-                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d vision=%d ssd=%d kvmem_disk_mib=%llu query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
++                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+@@ -2459,8 +2546,8 @@ int serve(Session& ss) {
+                     engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+                     m.mtp ? engine.max_window() - 1 : 0, int(engine.dmtp_active()),
+-                    int(engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+-                    kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens,
++                    int(!m.layerwise() && engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
++                    scoring,
+                     int(m.sample_thinking), int(dspark_slots));
+     }
+ #endif
+@@ -3567,6 +3654,35 @@ int serve(Session& ss) {
+             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+             pictures.release_views();
+             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
++#ifdef STRATA_KVMEM
++            if (dynamic_cast<const strata::poly::LayerwiseAdmissionError*>(&e)) {
++                std::printf("ERR %s\n", e.what());
++                std::fflush(stdout);
++                continue;
++            }
++            if (engine.kvmem_enabled() && engine.memory().layerwise() && !engine.memory().stamp().valid) {
++                // A partially moved stripe is never an archive source. Resume
++                // only from the current owner's immutable state + KV pair.
++                const auto cp = ss.managed_history.latest();
++                ss.prev_query_tokens = 0;
++                if (cp && cp->layers && cp->identity.stamp.session==engine.memory().stamp().session &&
++                    cp->identity.stamp.frontier<=engine.memory().stamp().frontier) {
++                    try {
++                        engine.end_read();
++                        engine.memory().recover_checkpoint(*cp);
++                        ss.managed_history.truncate(int64_t(cp->identity.stamp.frontier));
++                        std::fprintf(stderr,"KVMEM_LAYER_RECOVER frontier=%llu\n",
++                            (unsigned long long)cp->identity.stamp.frontier);
++                        std::printf("ERR %s\n", e.what());
++                        std::fflush(stdout);
++                        continue;
++                    } catch (const std::exception& recovery) {
++                        if (is_fatal_gpu_exception(recovery)) exit_poly_fatal_gpu(recovery.what());
++                        std::fprintf(stderr,"KVMEM_LAYER_RECOVER reset=1 reason=%s\n",recovery.what());
++                    }
++                }
++            }
++#endif
+             // the engine's state is unknown now: the conversation it was reading is lost
+             ss.kept.drop();
+ #ifdef STRATA_KVMEM
+@@ -3958,6 +4074,10 @@ void usage() {
+     std::fprintf(stderr,
+         "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8 KV, native batch 1..8):\n"
+         "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
++        "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
++        "  Layerwise: single CUDA qwen4exp, text, F16/Q8_0, RAM, --window 1 --no-draft, R >= 3 pages\n"
++        "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
++        "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
+         "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
+         "  --kvmem-block-tokens 32|64 (default 32; fixed at startup)\n"
+         "  --kvmem-query-begin N --kvmem-query-end N (raw token prompt span)\n"
+@@ -4284,6 +4404,20 @@ int main(int argc, char** argv) {
+         // and that external homogeneous MTP GGUFs can override embedded MTP heads.
+         capabilities.insert(capabilities.size() - 1,
+             ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++        const kvmem::LayerwiseOptions limits;
++        capabilities.insert(capabilities.size() - 1,
++            R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
++            R"("layerwise":{"available":true,"current_layer_q":true,"query_replay":false,"position_policy":"original",)"
++            R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
++            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0"],"vision_residency":[],)"
++            R"("speculative":{"none":{"available":true}},"sample_thinking_default":true,"default_resources":{)"
++            R"("activation_ram_bytes":)" + std::to_string(limits.activation_ram_bytes) +
++            R"(,"activation_disk_bytes":)" + std::to_string(limits.activation_disk_bytes) +
++            R"(,"staging_bytes":)" + std::to_string(limits.staging_bytes) +
++            R"(,"metadata_bytes":)" + std::to_string(limits.metadata_bytes) +
++            R"(,"activation_metadata_bytes":)" + std::to_string(limits.activation_metadata_bytes) + "}}}");
++#endif
+         std::puts(capabilities.c_str());
+         return 0;
+     }
+@@ -4381,6 +4515,17 @@ int main(int argc, char** argv) {
+         };
+         bool kvmem_opt = true;
+         if (a == "--kvmem-plan-budget") plan_budget = true;
++        else if (a == "--kvmem-recall-strategy") {
++            try { o.memory.strategy = kvmem::parse_recall_strategy(val()); }
++            catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: %s\n", e.what()); return 2; }
++        }
++        else if (a == "--kvmem-layerwise-activation-ram-mib") o.memory.layer_limits.activation_ram_bytes = integer(INT32_MAX) << 20;
++        else if (a == "--kvmem-layerwise-activation-disk-mib") o.memory.layer_limits.activation_disk_bytes = integer(INT32_MAX) << 20;
++        else if (a == "--kvmem-layerwise-staging-mib") o.memory.layer_limits.staging_bytes = integer(INT32_MAX) << 20;
++        else if (a == "--kvmem-layerwise-metadata-mib") o.memory.layer_limits.metadata_bytes = integer(INT32_MAX) << 20;
++        else if (a == "--kvmem-layerwise-activation-metadata-mib") o.memory.layer_limits.activation_metadata_bytes = integer(INT32_MAX) << 20;
++        else if (a == "--kvmem-layerwise-sample-thinking") o.memory.sample_thinking = true;
++        else if (a == "--no-kvmem-layerwise-sample-thinking") o.memory.sample_thinking = false;
+         else if (a == "--kvmem-block-tokens") o.memory.block_tokens = uint32_t(integer(64));
+         else if (a == "--kvmem-budget") o.memory.budget = uint32_t(integer(INT32_MAX));
+         else if (a == "--kvmem-gen-reserve") o.memory.reserve = uint32_t(integer(INT32_MAX));
+@@ -4774,12 +4919,22 @@ int main(int argc, char** argv) {
+ 
+ #ifdef STRATA_KVMEM
+     bool scorer_explicit=false,agg_explicit=false,lrfu_explicit=false,alpha_explicit=false;
++    bool legacy_only=false, layer_only=false;
+     for (int i=1;i<argc;++i) {
+         const std::string a=argv[i];
+         scorer_explicit|=a=="--kvmem-query-scorer";
+         agg_explicit|=a=="--kvmem-score-agg";
+         lrfu_explicit|=a=="--kvmem-lrfu" || a=="--no-kvmem-lrfu";
+         alpha_explicit|=a=="--kvmem-graph-alpha";
++        legacy_only |= a=="--kvmem-query-max-tokens" || a=="--kvmem-query-replay-max-tokens" ||
++                       a=="--kvmem-sample-thinking" || a=="--no-kvmem-sample-thinking" ||
++                       a=="--kvmem-lrfu-lambda" || a=="--kvmem-lrfu-top-frac";
++        layer_only |= a.rfind("--kvmem-layerwise-",0)==0 || a=="--no-kvmem-layerwise-sample-thinking";
++    }
++    if (o.memory.layerwise() ? (legacy_only || scorer_explicit || agg_explicit || lrfu_explicit || alpha_explicit)
++                             : layer_only) {
++        std::fprintf(stderr, "strata-poly: options do not match --kvmem-recall-strategy\n");
++        return 2;
+     }
+     if (o.memory.scorer==kvmem::QueryScorer::MeanQCosine) {
+         if (!agg_explicit) o.memory.aggregation=kvmem::GqaScoreAggregation::Max;
+@@ -4807,11 +4962,21 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_KVMEM
+         if (o.memory.budget) {
+             const auto& m = engine.memory_options();
+-            std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g sample_thinking=%d\n",
++            if (m.layerwise()) {
++                const auto& limits = m.layer_limits;
++                std::fprintf(stderr,"INFO backend=polystrata recall_strategy=layerwise current_layer_q=1 query_replay=0 "
++                    "position_policy=original sample_thinking=%d max_evaluation_tokens=%u activation_ram_bytes=%llu "
++                    "activation_disk_bytes=0 staging_bytes=%llu metadata_bytes=%llu activation_metadata_bytes=%llu\n",
++                    int(m.sample_thinking),std::min(uint32_t(engine.max_rows()),m.reserve-m.block_tokens),
++                    (unsigned long long)limits.activation_ram_bytes,(unsigned long long)limits.staging_bytes,
++                    (unsigned long long)limits.metadata_bytes,(unsigned long long)limits.activation_metadata_bytes);
++            } else {
++                std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g sample_thinking=%d\n",
+                 m.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
+                 m.aggregation==kvmem::GqaScoreAggregation::Mean?"mean":"max",
+                 int(m.lrfu),m.lrfu_lambda,m.lrfu_top_fraction,m.graph_alpha,int(m.sample_thinking));
+-            std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",m.query_max_tokens,m.replay_max_tokens);
++                std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",m.query_max_tokens,m.replay_max_tokens);
++            }
+             std::fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
+                 m.sink,m.recent,kvmem::keep_source_name(m.sink_source),kvmem::keep_source_name(m.recent_source));
+         }
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 82df4ee971189adceee88ded11046e7ff35f28ad..4907b7aa913b24441fa20fe53151b79533927e7c 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2190,9 +2190,12 @@ void Qwen4::init_memory() {
+         // Prefill samples every 128 rows. Accepted output can sample every 16,
+         // and each simultaneous step slot can contribute at most one sample.
+         memory_page_stride_ = uint32_t((size_t(cache_capacity()) + block - 1) / block);
+-        memory_samples_ = (rows + 15) / 16;
++        // Single-slot Layerwise keeps a separate distribution per layer.
++        // Its prefill stride is 32 and ordinary decode accepts one row.
++        memory_samples_ = memory_->layerwise() ? (std::min<size_t>(rows, opt_.memory.reserve) + 31) / 32
++                                             : (rows + 15) / 16;
+         const size_t samples = memory_samples_ + size_t(opt_.batch);
+-        const size_t mass_bytes = samples * memory_page_stride_ * sizeof(float);
++        const size_t mass_bytes = samples * memory_page_stride_ * sizeof(float) * (memory_->layerwise() ? n_attn_ : 1);
+         auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
+         auto* mass = static_cast<float*>(dmalloc(mass_bytes, "KVMem sampled attention mass"));
+         auto* host = static_cast<float*>(hmalloc(mass_bytes, "KVMem attention feedback staging"));
+@@ -2250,7 +2253,8 @@ void Qwen4::prepare_memory_capture(const int32_t* tokens, int n) {
+     if (!rows.empty()) {
+         ck(cudaMemcpyAsync(capture.rows, rows.data(), rows.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, cs(st_)),
+            "KVMem attention sample rows");
+-        ck(cudaMemsetAsync(capture.mass, 0, rows.size() * memory_page_stride_ * sizeof(float), cs(st_)),
++        const size_t count = rows.size() * (memory_->layerwise() ? n_attn_ : 1);
++        ck(cudaMemsetAsync(capture.mass, 0, count * memory_page_stride_ * sizeof(float), cs(st_)),
+            "KVMem attention feedback clear");
+     }
+     feedback_call(*memory_, bound_, pos_, n);
+@@ -2374,15 +2378,29 @@ void Qwen4::stage_memory_capture(int n) {
+     const auto& attention = memory_feedback_.at(size_t(bound_));
+     const size_t samples = memory_->capture_samples().size(), pages = memory_->capture_pages().size();
+     if (samples) ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
+-                                      memory_page_stride_ * sizeof(float), pages * sizeof(float), samples,
++                                      memory_page_stride_ * sizeof(float), pages * sizeof(float),
++                                      samples * (memory_->layerwise() ? n_attn_ : 1),
+                                       cudaMemcpyDeviceToHost, cs(st_)), "KVMem native attention feedback");
+     const int active_layers = n_attn_ - int(draft_);
+-    if (samples && memory_output_q_ready_ && memory_->capture_output_q() && memory_output_q_ && h_memory_output_q_ && active_layers > 0) {
++    const bool sample_q = samples && memory_output_q_ready_ && memory_->capture_output_q() &&
++                          memory_output_q_ && h_memory_output_q_ && active_layers > 0;
++    if (sample_q) {
+         const size_t win = size_t(std::max(1, opt_.window));
+         ck(cudaMemcpyAsync(h_memory_output_q_, memory_output_q_,
+                            size_t(active_layers) * win * n_head_ * head_dim_ * sizeof(float),
+                            cudaMemcpyDeviceToHost, cs(st_)), "KVMem sampled output Q copy");
+     }
++    if (!draft_ && !opt_.batch && std::getenv("KVMEM_POLY_LAYER_TRACE")) {
++        // Payloads of this solo capture, including the per-layer pre-RoPE
++        // copies in attn(). Excludes verification, sparse trace and controls.
++        const auto q_rows = capture ? std::max(0, memory_->query_last(memory_batch_start_, n) -
++                                                  memory_->query_first(memory_batch_start_, n)) : 0;
++        const size_t q_bytes = size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float);
++        std::fprintf(stderr, "KVMEM_CAPTURE_IO rows=%d sums_d2h=%zu feedback_d2h=%zu query_d2h=%zu "
++                     "query_sum_d2h=%zu output_q_d2h=%zu\n", n, count * sizeof(float),
++                     samples * pages * sizeof(float) * (memory_->layerwise() ? n_attn_ : 1),
++                     q_rows * q_bytes, capture ? q_bytes : 0, sample_q ? std::max(1, opt_.window) * q_bytes : 0);
++    }
+     memory_capture_staged_ = true;
+ }
+ 
+@@ -4740,7 +4758,12 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     if (memory_) compact = memory_->compact_position(pos);
+ #endif
+ 
+-    const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (compact + n > qsa_dense_limit(B.idx_block)));
++#ifdef STRATA_KVMEM
++    const bool layer_query = memory_ && memory_->current_layer_query();
++#else
++    constexpr bool layer_query = false;
++#endif
++    bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (compact + n > qsa_dense_limit(B.idx_block)));
+     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
+ #if defined(STRATA_GPU_METAL)
+     if (B.idx_block > 0) {
+@@ -4765,7 +4788,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     }
+     if (B.idx_block > 0) {
+         if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+-        idx_store_pool(B, S, pos, n);
++        if (!layer_query) idx_store_pool(B, S, pos, n);
+     }
+     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+ #endif
+@@ -4780,7 +4803,18 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                                memory_feedback_.at(size_t(bound_)).last[6] > 0 &&
+                                pos >= memory_batch_start_ &&
+                                (pos - memory_batch_start_) + n <= std::max(1, opt_.window);
+-    if (capture_q) {
++    if (layer_query) {
++        // turns() supplies original logical RoPE positions. Consume the
++        // pre-RoPE Q now, before K capture and QSA scoring reuse score_.
++        head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
++                               theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++        memory_->project_layer(uint32_t(il), uint32_t(B.memory_layer), pos, n, memory_qpre_);
++        compact = memory_->compact_position(pos);
++        use_qsa = B.idx_block > 0 && compact + n > qsa_dense_limit(B.idx_block);
++        // A restore can move the pooled index. Write the current keys only
++        // after this layer's entire historical stripe is visible.
++        if (B.idx_block > 0) idx_store_pool(B, S, pos, n);
++    } else if (capture_q) {
+         head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
+                                theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+         kvmem_query_sum(memory_qpre_, memory_qsums_ + size_t(B.memory_layer) * n_head_ * head_dim_,
+@@ -4834,6 +4868,19 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                          idx_heads_, idx_dim_, B.idx_block, compact + off, m, st_, at);
+             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                         top_blocks, B.idx_block, compact + off, m, st_, at);
++#ifdef STRATA_KVMEM
++            if (memory_ && !recording_ && !memory_drafting_ && !memory_->capture_samples().empty() && memory_->layerwise()) {
++                const auto& c = memory_feedback_.at(size_t(bound_));
++                if (c.last[6] > 0) {
++                    float* dst = c.mass + size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_;
++                    kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, int(c.last[6]), c.config, c.rows,
++                                        dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
++                                        qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_);
++                }
++            }
++            if (memory_ && !recording_ && !memory_drafting_ && !in_step_ && !memory_window_ && n>1)
++                memory_->trace_sparse(uint32_t(B.memory_layer), pos + off, m, qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_);
++#endif
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+             if (try_v3_fused) {
+                 const float* qg_sub = qg_ + (size_t) off * (2 * hq);
+@@ -4928,11 +4975,14 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     if (memory_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_)) {
+         if (!recording_) memory_capture_call(pos, n);
+         const auto& capture = memory_feedback_.at(size_t(bound_));
+-        if (capture.last[6] > 0)
++        const bool per_layer = memory_->layerwise();
++        if (capture.last[6] > 0 && !(per_layer && use_qsa)) {
++            const size_t offset = per_layer ? size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_ : 0;
+             kvmem_page_mass(q_, S.keys, kq8, head_dim_, n_head_, n_kv_,
+-                            std::max(1, int(capture.last[6])), capture.config, capture.rows, capture.mass,
+-                            int(memory_page_stride_), n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
++                            std::max(1, int(capture.last[6])), capture.config, capture.rows, capture.mass + offset,
++                            int(memory_page_stride_), per_layer ? 1 : n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
+                             score_, score_floats_, attn_scale_);
++        }
+     }
+ #endif
+ 
+@@ -5693,6 +5743,10 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
+         gr_read(out_hc_, r_, ao_, nullptr, nullptr, n);
+         dmtp_record_prompt_tap(ao_, dmtp_l39_slot_, pos_, n);
+     }
++#ifdef STRATA_KVMEM
++    if (memory_ && memory_->current_layer_query() && !blocks_[il].gdn)
++        memory_->complete_layer(uint32_t(il), pos_, n);
++#endif
+ }
+ 
+ void Qwen4::apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) {
+diff --git a/engine/tools/poly_kvmem_kernel_test.cpp b/engine/tools/poly_kvmem_kernel_test.cpp
+index d3540fa9b074c97b193f0295913328d9a59f9fc1..3544a2d4c3fdafc5289d0d50292944e61f5a6cc5 100644
+--- a/engine/tools/poly_kvmem_kernel_test.cpp
++++ b/engine/tools/poly_kvmem_kernel_test.cpp
+@@ -21,8 +21,11 @@ void close(float a, float b, float tolerance, const char* label) {
+         throw std::runtime_error(label);
+ }
+ }
+-void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_tokens=64,float scale=0,int q8_planes=1) {
++void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_tokens=64,float scale=0,int q8_planes=1,bool max_stride=false) {
+     const int kvheads=2,rows=3,kw=dim*kvheads,qw=dim*heads,pages=(count+block_tokens-1)/block_tokens;
++    const int stride=max_stride ? int(strata::poly::kvmem_layer_mass_max_pages(dim,block_tokens)) : pages;
++    if(stride<pages)throw std::runtime_error("insufficient page mass stride");
++    if(max_stride)std::printf("Layerwise CUDA feedback block=%d dim=%d max_pages=%d\n",block_tokens,dim,stride);
+     std::vector<float> queries(rows*qw),keys(count*kw);
+     for(size_t i=0;i<queries.size();++i)queries[i]=float(int(i%29)-14)/20;
+     for(size_t i=0;i<keys.size();++i)keys[i]=float(int(i%43)-21)/18;
+@@ -35,8 +38,8 @@ void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_toke
+         check(cudaMemset(codes,0,keys.size()*q8_planes));
+         check(cudaMemset(scales,0,keys.size()/32*q8_planes*sizeof(uint16_t)));
+     }
+-    auto* samples=allocate<int32_t>(2);auto* mass=allocate<float>(2*pages);
+-    const size_t scratch_count=size_t(2)*heads*pages*2;
++    auto* samples=allocate<int32_t>(2);auto* mass=allocate<float>(2*stride);
++    const size_t scratch_count=size_t(2)*heads*stride*2;
+     auto* scratch=allocate<float>(scratch_count);
+     check(cudaMemcpy(dq,queries.data(),queries.size()*4,cudaMemcpyHostToDevice));
+     check(cudaMemcpy(dk,keys.data(),keys.size()*4,cudaMemcpyHostToDevice));
+@@ -56,19 +59,37 @@ void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_toke
+             check(cudaMemcpy(host.data(),hk,host.size()*2,cudaMemcpyDeviceToHost));
+             for(size_t i=0;i<host.size();++i)actual_keys[i]=__half2float(host[i]);
+         }
+-        for(int compact:{1,count/2,count-3}) for(bool fast:{false,true}) {
++        // QSA token IDs vary by row. Partition the call at row 1 so the
++        // sparse feedback kernel has to translate both sample and chunk offsets.
++        for(int compact:{1,count/2,count-3}) for(int path:{0,1,2}) {
++            const bool fast=path==1, sparse=path==2;
+             const int64_t cfg[7]={4096,compact,4096,rows,pages,0,2};
+             strata::poly::kvmem_capture_config(config,cfg,nullptr);
+-            check(cudaMemset(mass,0,2*pages*sizeof(float)));
+-            strata::poly::kvmem_page_mass(dq,quantized?nullptr:hk,
++            check(cudaMemset(mass,0,2*stride*sizeof(float)));
++            if (sparse) {
++                std::vector<int32_t> ids(rows*count,-1),counts(rows);
++                for (int r=0;r<rows;++r)
++                    for (int k=compact+r;k>=0;k-=3+r) ids[r*count+counts[r]++]=k;
++                auto* di=allocate<int32_t>(ids.size());
++                auto* dc=allocate<int32_t>(counts.size());
++                check(cudaMemcpy(di,ids.data(),ids.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
++                check(cudaMemcpy(dc,counts.data(),counts.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
++                for (int off:{0,1})
++                    strata::poly::kvmem_qsa_page_mass(dq,quantized?nullptr:hk,
++                        quantized?strata::poly::Kvq8{codes+offset,scales+offset/32,rs}:strata::poly::Kvq8{},
++                        dim,heads,kvheads,2,config,samples,mass,stride,block_tokens,nullptr,
++                        di+off*count,dc+off,count,off,off?rows-1:1,scale);
++                check(cudaFree(di));check(cudaFree(dc));
++            } else strata::poly::kvmem_page_mass(dq,quantized?nullptr:hk,
+                 quantized?strata::poly::Kvq8{codes+offset,scales+offset/32,rs}:strata::poly::Kvq8{},
+-                dim,heads,kvheads,2,config,samples,mass,pages,1,block_tokens,nullptr,fast?scratch:nullptr,scratch_count,scale);
+-            std::vector<float> got(2*pages);check(cudaMemcpy(got.data(),mass,got.size()*4,cudaMemcpyDeviceToHost));
++                dim,heads,kvheads,2,config,samples,mass,stride,1,block_tokens,nullptr,fast?scratch:nullptr,scratch_count,scale);
++            std::vector<float> got(2*stride);check(cudaMemcpy(got.data(),mass,got.size()*4,cudaMemcpyDeviceToHost));
+             for(int sample=0;sample<2;++sample) {
+                 std::vector<double> expected(pages,0.);const int row=sample_rows[sample],end=compact+row+1;
+                 for(int head=0;head<heads;++head) {
+                     std::vector<double> weights(end);double top=-1e300,total=0;
+                     for(int key=0;key<end;++key) {
++                        if(sparse && (end-1-key)%(3+row)) { weights[key]=-1e300;continue; }
+                         double dot=0;for(int d=0;d<dim;++d)
+                             dot+=double(queries[(row*heads+head)*dim+d])*actual_keys[(key*kvheads+head/(heads/kvheads))*dim+d];
+                         weights[key]=dot*(scale>0 ? double(scale) : 1/std::sqrt(double(dim)));top=std::max(top,weights[key]);
+@@ -76,7 +97,7 @@ void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_toke
+                     for(auto& value:weights){value=std::exp(value-top);total+=value;}
+                     for(int key=0;key<end;++key)expected[key/block_tokens]+=weights[key]/total/heads;
+                 }
+-                for(int page=0;page<pages;++page)close(got[sample*pages+page],float(expected[page]),3e-5f,
++                for(int page=0;page<pages;++page)close(got[sample*stride+page],float(expected[page]),3e-5f,
+                     "native sampled attention differs from independent causal softmax");
+             }
+         }
+@@ -333,6 +354,9 @@ int main(int argc,char** argv) {
+         feedback_reference_test(512,128,16,32,1.f);
+         feedback_reference_test(512,128,16,64,1.f);
+         for(int block_tokens:{32,64}) {
++#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
++            feedback_reference_test(256,2*block_tokens+1,16,block_tokens,0,1,true);
++#endif
+             for(int heads:{4,8,16})feedback_reference_test(512,2*block_tokens+1,heads,block_tokens,1.f);
+             feedback_reference_test(512,8192,16,block_tokens,1.f);
+             feedback_graph_test(block_tokens,512,16);
+@@ -634,7 +658,7 @@ int main(int argc,char** argv) {
+             }
+             (void)cudaFree(d_planes); (void)cudaFree(d_strides); (void)cudaFree(d_moves);
+         }
+-        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
++        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 dense and sparse QSA causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
+         return 0;
+     } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+ }
+diff --git a/engine/tools/poly_kvmem_layerwise_model_test.cpp b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bddfc00b195d83999e818d3153746a64c8f9ae92
+--- /dev/null
++++ b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+@@ -0,0 +1,164 @@
++// Explicit CUDA qualification with a local qwen4exp GGUF. Use a fixed
++// STRATA_GPU_EXPERTS count so all passes have the same routing/cache split.
++#include "../src/poly/engine.hpp"
++#include "../src/poly/kvmem_layerwise.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++
++namespace strata::poly {
++struct KvmemTestAccess {
++    static std::vector<uint8_t> read_kv(KvmemMemory& m) {
++        std::vector<uint8_t> bytes(m.visible_*m.descriptor_.layout.record_bytes/m.block_tokens);
++        m.save_view(bytes.data());
++        return bytes;
++    }
++};
++}
++
++namespace {
++using namespace strata::poly;
++constexpr int history=4096, reserve=1024, tile=512, query_rows=159;
++using Tokens=std::vector<int32_t>;
++
++void check(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++struct Sample {
++    std::vector<float> logits;
++    std::vector<uint8_t> state;
++    void collect(Engine& engine) {
++        auto* p=engine.logits();
++        check(p && std::all_of(p,p+engine.n_vocab(),[](float x){return std::isfinite(x);}),"invalid logits");
++        logits.insert(logits.end(),p,p+engine.n_vocab());
++    }
++    void capture(Engine& engine) {
++        state.resize(engine.state_bytes());
++        engine.save_state(state.data());
++    }
++    void compare(const Sample& other) const {
++        check(logits.size()==other.logits.size() && !logits.empty(),"missing model output");
++        check(!std::memcmp(logits.data(),other.logits.data(),logits.size()*sizeof(float)),
++              "logit mismatch with identical rows and expert placement");
++        check(!state.empty() && state==other.state,"GDN, PLE or QSA raw-ring state mismatch");
++    }
++};
++
++void begin(Engine& engine, int end, int first=-1, int last=-1) {
++    auto& memory=engine.memory();
++    memory.start_request();
++    std::optional<kvmem::QueryRange> user;
++    if (first>=0) {
++        memory.set_active_query(first,last);
++        user=kvmem::QueryRange{uint64_t(first),uint64_t(last)};
++    }
++    memory.plan_layerwise(layerwise_prompt(engine.memory_options(),end,user,tile),first,last);
++}
++void prefix(Engine& engine, const Tokens& tokens) {
++    for (int i=0;i<history;i+=tile) engine.eval(tokens.data()+i,tile,false);
++}
++Sample evaluate(Engine& engine, const Tokens& tokens, bool managed) {
++    Sample out;
++    engine.eval(tokens.data()+history,query_rows,true);
++    out.collect(engine);
++    if (managed) engine.memory().finish_query();
++    for (int i=0;i<3;++i) {
++        engine.eval(tokens.data()+history+query_rows+i,1,true);
++        out.collect(engine);
++    }
++    out.capture(engine);
++    return out;
++}
++Sample append(Engine& engine, const Tokens& tokens, int end) {
++    auto& m=engine.memory();
++    begin(engine,end);
++    int at=int(m.stamp().frontier);
++    Sample out;
++    while (at<end) {
++        const int rows=m.layerwise_rows(std::min(tile,end-at));
++        check(rows>0 && rows<=tile,"bad append extent");
++        engine.eval(tokens.data()+at,rows,at+rows==end);
++        at+=rows;
++    }
++    m.finish_query();
++    out.collect(engine);
++    out.capture(engine);
++    return out;
++}
++}
++
++int main(int argc, char** argv) {
++    try {
++        check(argc==4,"usage: poly_kvmem_layerwise_model_test MODEL.gguf q8_0|f16 32|64");
++        const auto* experts=std::getenv("STRATA_GPU_EXPERTS");
++        check(experts && std::atoi(experts)>0,"set STRATA_GPU_EXPERTS to a fixed count that fits both engines");
++        Options o;
++        o.model=argv[1];
++        check(!std::strcmp(argv[2],"q8_0") || !std::strcmp(argv[2],"f16"),"unsupported test KV");
++        o.kv_format=!std::strcmp(argv[2],"q8_0") ? KvFmt::kQ8_0 : KvFmt::kFp16;
++        const int block=std::atoi(argv[3]);
++        check(block==32 || block==64,"unsupported test block");
++        o.max_context=8192;
++        o.prompt_batch=tile;
++        o.draft=false; o.window=1; o.graphs=false;
++        o.cpu_share=0; o.expert_swaps=0; o.freeze_experts=true;
++        o.vram_reserve_mib=512;
++        Tokens tokens(o.max_context);
++        for (int i=0;i<o.max_context;++i) tokens[i]=100+(i*1777+i%7)%30000;
++
++        Sample reference;
++        int cached=0;
++        {
++            auto native=Engine::open(o);
++            cached=native->cached_experts();
++            prefix(*native,tokens);
++            reference=evaluate(*native,tokens,false);
++        }
++        o.memory.strategy=kvmem::RecallStrategy::Layerwise;
++        o.memory.block_tokens=block;
++        o.memory.budget=history; o.memory.reserve=reserve; o.memory.host_mib=2048;
++        o.memory.verify=true;
++        auto e=Engine::open(o);
++        check(e->cached_experts()==cached,"expert placement differs");
++        auto& m=e->memory();
++        const auto start=[&]{begin(*e,history+query_rows,history+20,history+150);};
++        start();
++        prefix(*e,tokens);
++        const auto before=m.checkpoint();
++        const auto result=evaluate(*e,tokens,true);
++        reference.compare(result);
++        const auto kv=KvmemTestAccess::read_kv(m);
++        m.restore_prefix(before);
++        start();
++        result.compare(evaluate(*e,tokens,true));
++        check(KvmemTestAccess::read_kv(m)==kv,"repeat after Query rewind changed native KV");
++
++        // Force multiple independent, resident-only reorganizations. Rewind
++        // a partly filled page after extending that very same native record.
++        constexpr int tail=history+query_rows+3+2*reserve+13;
++        const auto tool=append(*e,tokens,tail);
++        const auto cp=m.checkpoint();
++        check(cp.layers && cp.identity.stamp.frontier==tail && tail%block,"missing partial checkpoint");
++        check(cp.layers->maps.front().pages.size()*block<tail,"Pressure was not exercised");
++        const auto compact=KvmemTestAccess::read_kv(m);
++        const auto continued=append(*e,tokens,tail+19);
++        m.restore_prefix(cp);
++        Sample restored;
++        restored.capture(*e);
++        check(!compact.empty() && compact==KvmemTestAccess::read_kv(m),"partial native KV changed");
++        check(restored.state==tool.state,"partial recurrent or index state changed");
++        continued.compare(append(*e,tokens,tail+19));
++        std::cout<<"PASS kv="<<argv[2]<<" block="<<block<<" logits="<<result.logits.size()
++                 <<" state_bytes="<<result.state.size()<<" kv_bytes="<<kv.size()
++                 <<" partial_kv_bytes="<<compact.size()<<" tail="<<tail%block<<"\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr<<error.what()<<'\n';
++        return 1;
++    }
++}
+diff --git a/engine/tools/poly_kvmem_layerwise_test.cpp b/engine/tools/poly_kvmem_layerwise_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c1ab279c4b578b78aa80d17976dccfef7cfcc48
+--- /dev/null
++++ b/engine/tools/poly_kvmem_layerwise_test.cpp
+@@ -0,0 +1,241 @@
++// Host-only tests of the native PolyStrata layout, rolling view and history.
++#include "../src/poly/kvmem_layerwise.hpp"
++#include "../src/poly/kvmem_history.hpp"
++#include <cstring>
++#include <cstdio>
++#include <stdexcept>
++using namespace strata::poly;
++using namespace kvmem;
++namespace {
++#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
++template<typename F> void rejected(F f) {
++    try { f(); } catch (const MemoryError&) { return; }
++    throw std::runtime_error("expected native rejection");
++}
++const std::vector<uint32_t> models{3,11};
++using Pages = std::vector<uint64_t>;
++MemoryDescriptor descriptor(uint32_t block, bool q8) {
++    MemoryDescriptor d;
++    d.identity={"polystrata","test","qwen4exp","qwen4-gdn-ple-f32-v1"};
++    auto& layout=d.layout;
++    layout={q8?"polystrata-qwen4-native-q8_0-v1":"polystrata-qwen4-native-f16-v1",1,block,0,4,{}};
++    d.capabilities={block,65536,true,true,true,true,true,false};
++    float pool=0;
++    for (auto model : models) {
++        KvmemPlane plane{model,nullptr,nullptr};
++        plane.idx_pool=&pool;
++        plane.idx_dim=128;
++        plane.idx_block=model==3 ? 4 : 16;
++        native_kv_planes(plane,512,block,q8,false,[&](uint32_t layer,PayloadPlaneKind kind,void*,uint64_t row,uint64_t align){
++            layout.planes.push_back({layer,kind,layout.record_bytes,row*block,align,row});
++            layout.record_bytes+=row*block;
++        });
++    }
++    d.validate();
++    return d;
++}
++
++void exercise(uint32_t block,bool q8) {
++    const auto d=descriptor(block,q8);
++    const uint64_t at=6*block, budget=3*block;
++    const MemoryBudget limits{budget,budget,2*budget,12*d.layout.record_bytes};
++    const LayerwiseQueryIdentity id{{true,{21,2},3,9,at,5},1,{at,at+7},{at+2,at+5}};
++    auto revision=id.history;
++    MemorySnapshot base;
++    base.stamp=id.history;
++    base.resident={0,4,5};
++    KvMemStoreConfig cfg;
++    cfg.block_tokens=block; cfg.select_budget=uint32_t(budget);
++    cfg.sink_blocks=cfg.recent_blocks=1;
++    KvMemStore policy(cfg);
++    policy.register_append(uint32_t(at));
++    RawKvStore keys({2,1,0,block});
++    HostKvStorage storage(limits.host_payload_bytes);
++    std::vector<HostKvRecord> archive;
++    for (uint64_t i=0;i<6;++i) {
++        base.blocks.push_back({{id.history.session,i,i*block,block,i+1,2},i+1});
++        const float sum=i==1 ? float(block) : i==2 ? -float(block) : 0.f;
++        for (uint32_t layer=0;layer<2;++layer) keys.write_layer_mean_sum(i*block,block,layer,&sum);
++        std::vector<uint8_t> bytes(d.layout.record_bytes);
++        for (size_t j=0;j<bytes.size();++j) bytes[j]=uint8_t(i*37+j*7+j/256);
++        auto record=storage.allocate(bytes.size(),bytes.data()); record.seal();
++        archive.push_back(std::move(record));
++    }
++    std::vector<LayerMemorySnapshot> states;
++    std::vector<LayerwiseRequestLayer> specs;
++    for (uint32_t i=0;i<2;++i) {
++        states.push_back({models[i],base});
++        states.back().memory.stamp.view_version+=i;
++        specs.push_back({models[i],{i,1,1,1,1.f},limits,{}});
++    }
++    auto make_request=[&](){
++        return std::make_unique<LayerwiseQueryRequest>(id,LayerwiseMemoryCatalog(d,states),
++            policy,keys,specs,budget,[&](){return revision;});
++    };
++    auto request=make_request();
++    std::vector<PolyLayerMap> views;
++    auto accepted=states;
++    for (uint32_t i=0;i<2;++i) {
++        // A header/trailer with the wrong sign must not enter scoring.
++        const float sign=i ? -1.f:1.f;
++        const float q[]={-100*sign,-100*sign,sign,sign,sign,-100*sign,-100*sign};
++        request->begin_layer(id,models[i]);
++        request->projected(id,at,{q,i,7,1,1,1,1.f});
++        const auto& plan=request->prepare_restore(id);
++        PolyLayerMap old{models[i],states[i].memory.stamp.view_version,base.resident};
++        const auto copy=layer_copy(old,plan);
++        CHECK(copy.cold_slots==std::vector<uint32_t>{1} && copy.kept==2);
++        CHECK(plan.plan.restore.at(0).id==1+i && plan.plan.next.visible_tokens==budget);
++        CHECK(plan.payload.regions().size()==(q8?5:3));
++        CHECK(plan.payload.regions().back().plane.kind==PayloadPlaneKind::RawKey);
++        std::vector<uint8_t> packed(plan.payload.packed_bytes(),0xff);
++        plan.payload.read(archive[1+i].source(),0,packed.data(),packed.size(),137);
++        for (const auto& region:plan.payload.regions()) {
++            const auto& p=region.plane;
++            CHECK(p.layer==models[i]);
++            CHECK(!std::memcmp(packed.data()+region.packed_offset,archive[1+i].data()+p.offset,p.bytes));
++            if (p.kind==PayloadPlaneKind::KeyScale || p.kind==PayloadPlaneKind::ValueScale)
++                CHECK(q8 && p.bytes==32*block);
++            if (p.kind==PayloadPlaneKind::RawKey) CHECK(p.bytes==block*128*4/(i?16:4));
++        }
++        ++old.version;
++        rejected([&]{(void)layer_copy(old,plan);});
++        request->restored(id,plan.plan.next);
++        request->attended(id,at,7);
++        request->complete_layer(id);
++        auto& mem=accepted[i].memory;
++        mem.resident={0,1+i,5,6};
++        mem.blocks.push_back({{id.history.session,6,at,7,1,1},1});
++        mem.stamp.frontier+=7; ++mem.stamp.history_revision; ++mem.stamp.execution_history;
++        mem.stamp.view_version+=2;
++        views.push_back({models[i],mem.stamp.view_version,mem.resident});
++        CHECK(views.back().extent(at+7,block)==budget+7);
++    }
++    request->accepted(id,accepted);
++    CHECK(request->work().projected_rows==14 && request->work().attended_rows==14);
++    CHECK(request->accepted_layers()[0].memory.resident!=request->accepted_layers()[1].memory.resident);
++    auto broken=views.back(); broken.pages.pop_back();
++    rejected([&]{(void)broken.extent(at+7,block);});
++
++    auto stale=make_request();
++    stale->begin_layer(id,3);
++    ++revision.history_revision;
++    float q[7]={};
++    rejected([&]{stale->projected(id,at,{q,0,7,1,1,1,1.f});});
++    CHECK(stale->phase()==LayerwiseRequestPhase::Aborted && states.front().memory.resident==base.resident);
++    auto bad=states; bad[1].memory.blocks[2].host_version=0;
++    rejected([&]{LayerwiseQueryRequest old(id,LayerwiseMemoryCatalog(d,bad),policy,keys,specs,budget,[&]{return id.history;});});
++
++    const auto& stamp=accepted.front().memory.stamp;
++    LayerwisePrefillOptions opts{block,budget,budget};
++    LayerwisePrefillPressure pre(stamp.session,models,opts);
++    LayerwiseOutputPressure out(stamp.session,models,opts,LayerwiseExternalOutputScope{});
++    LayerwisePrefillAcceptance packet{stamp,7,7,budget,pre.rows(at,7,budget),{}};
++    CHECK(packet.rows==std::vector<uint32_t>{6});
++    for (uint32_t i=0;i<2;++i)
++        packet.layers.push_back({models[i],{0,block,2*block,3*block},{0,(1+i)*block,5*block,6*block},{0.1,0.7,0.1,0.1}});
++    auto incomplete=packet; incomplete.accepted=6;
++    CHECK(!pre.accept(incomplete) && pre.snapshot().layers[0].samples==0);
++    CHECK(pre.accept(packet));
++    LayerwiseMemoryCatalog source(d,accepted);
++    const auto choices=pre.select(source,{6},budget,1);
++    for (uint32_t i=0;i<2;++i) {
++        CHECK(choices[i].selected==Pages({0,1+i,6}));
++        CHECK(choices[i].selected_tokens==2*block+7);
++        CHECK(source.plan_layer({models[i],accepted[i].memory.stamp,choices[i].selected,{6},limits}).plan.restore.empty());
++    }
++    rejected([&]{pre.select(source,{1},budget,1);});
++    auto saved=std::make_shared<PolyLayerwiseCheckpoint>();
++    saved->maps=views; saved->stamp=stamp; saved->prefill=pre.snapshot(); saved->output=out.snapshot();
++    saved->pins={5,6};
++    auto cp=std::make_shared<KvmemCheckpoint>();
++    cp->identity.stamp=stamp; cp->resident=views.front().pages; cp->layers=saved;
++    cp->layer_bytes=saved->bytes();
++    saved->validate(*cp,models,block,budget*2);
++    KvmemHistory history;
++    std::vector<int32_t> tokens(stamp.frontier,42);
++    history.bind(stamp); history.append(tokens.data(),tokens.size()); history.remember(cp);
++    auto other=stamp; ++other.session.incarnation;
++    auto fork=history.fork(other);
++    CHECK(fork.latest()->layers==saved && fork.latest()->layer_bytes==cp->layer_bytes);
++    saved->validate(*fork.latest(),models,block,budget*2);
++    saved->pins={1};  // resident on layer 0 only
++    rejected([&]{saved->validate(*fork.latest(),models,block,budget*2);});
++    saved->pins={5,6};
++    LayerwisePrefillPressure restored(stamp.session,models,opts);
++    restored.restore(saved->prefill,stamp.frontier);
++    CHECK(restored.select(source,{6},budget,1)[1].selected==choices[1].selected);
++    ++cp->identity.stamp.history_revision;
++    rejected([&]{saved->validate(*cp,models,block,budget*2);});
++}
++
++void moves() {
++    // Exhaust all small sorted transitions, including simultaneous shifts
++    // in both directions and long, potentially overlapping in-place runs.
++    const auto d=descriptor(32,true);
++    LayerWorkingSetPlan plan{3,d,NativeKvLayerRegions(d.layout,3),{}};
++    auto ids=[](int mask) {
++        Pages p;
++        for (int j=0;j<8;++j) if ((mask>>j)&1) p.push_back(j);
++        return p;
++    };
++    for (int a=0;a<256;++a) for (int b=0;b<256;++b) {
++        PolyLayerMap old{3,0,ids(a)};
++        const auto expected=ids(b);
++        auto slots=old.pages; slots.resize(8,UINT64_MAX);
++        plan.plan.next.blocks.clear();plan.plan.restore.clear();
++        for (auto id:expected) {
++            BlockDescriptor page{{1,1},id,id*32,32,1,1};
++            plan.plan.next.blocks.push_back({page,plan.plan.next.blocks.size()*32});
++            if (!((a>>id)&1)) plan.plan.restore.push_back(page);
++        }
++        const auto recipe=layer_copy(old,plan);
++        for (const auto& m:recipe.moves) {
++            CHECK(m.to+m.count<=m.from || m.from+m.count<=m.to);
++            std::memcpy(&slots[m.to],&slots[m.from],m.count*sizeof(uint64_t));
++        }
++        for (auto dst:recipe.cold_slots) slots[dst]=expected[dst];
++        CHECK(std::equal(expected.begin(),expected.end(),slots.begin()));
++    }
++}
++
++void boundaries() {
++    KvmemOptions o;
++    CHECK(!o.layerwise() && o.strategy == kvmem::RecallStrategy::Legacy);
++    o.strategy = kvmem::RecallStrategy::Layerwise;
++    CHECK(o.layerwise());
++    o.budget=4096; o.reserve=1024; o.sink=512; o.block_tokens=32;
++    const auto plan=layerwise_prompt(o,47199,QueryRange{47060,47190},512);
++    CHECK(plan.query_evaluation()->begin==47040 && plan.query_evaluation()->end==47199);
++    CHECK(plan.envelope().query->begin==47060 && plan.envelope().query->end==47190);
++    CHECK(plan.admit({47008,4096},512)==32 && plan.admit({47040,4096},159)==159);
++    KvmemHistory h;
++    std::vector<int32_t> input(47199,13);
++    MemoryStamp live{true,{2,3},9,7,47054,5};
++    h.bind(live);
++    h.append(input.data(),47008);
++    auto cp=std::make_shared<KvmemCheckpoint>();
++    cp->identity.stamp=live; cp->identity.stamp.frontier=47008;
++    h.remember(cp,CheckpointPurpose::ReuseAnchor);
++    h.append(input.data()+47008,46);
++    CHECK(h.choose(input,47060,live).at==47054);
++    const auto chosen=h.choose(input,plan.query_evaluation()->begin,live);
++    CHECK(chosen.at==47008 && chosen.checkpoint==cp);
++    rejected([&]{(void)layerwise_prompt(o,47199,QueryRange{47060,47190},158);});
++    rejected([&]{(void)layerwise_prompt(o,49000,QueryRange{47060,48980},4096);});
++    CHECK(layerwise_prompt(o,47700,QueryRange{47060,47699},1024).query_evaluation()->end==47700);
++    CHECK(!layerwise_prompt(o,47199,QueryRange{8,47190},512).query_evaluation());
++    CHECK(!layerwise_prompt(o,47199,{},512).query_evaluation());
++}
++}
++int main() {
++    try {
++        boundaries(); moves();
++        for (uint32_t b:{32u,64u}) for (bool q8:{false,true}) exercise(b,q8);
++        std::puts("PolyStrata Layerwise host tests passed");
++        return 0;
++    } catch (const std::exception& e) {
++        std::fprintf(stderr,"PolyStrata Layerwise host failure: %s\n",e.what());
++        return 1;
++    }
++}

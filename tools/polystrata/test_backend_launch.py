@@ -71,6 +71,63 @@ class BackendLaunch(unittest.TestCase):
         index = cfg["args"].index("--elastic-experts-headroom")
         self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
 
+    def test_layerwise_is_opt_in_even_for_supported_qwen4(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        base = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--draft-method", "none"]
+        profile = {
+            "available": True, "current_layer_q": True, "query_replay": False, "position_policy": "original",
+            "model_architectures": ["qwen4exp"], "max_devices": 1, "max_concurrency": 1,
+            "minimum_reserve_blocks": 3, "parallel_modes": ["single"], "kv_formats": ["f16", "q8_0"],
+            "speculative": {"none": {"available": True}},
+        }
+        caps = {"model_architectures": ["qwen4exp"], "recall_strategy_revision": 1,
+                "recall_strategies": {"legacy": {"available": True}, "layerwise": profile}}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for dry in (True, False):
+                with self.subTest(dry=dry):
+                    implicit = self.invoke(base, dry=dry, devices="0, GPU-12345678\n")
+                    legacy = self.invoke(base + ["--recall-strategy", "legacy"], dry=dry,
+                                         devices="0, GPU-12345678\n")
+                    argv = implicit["args"]
+                    self.assertEqual(argv, legacy["args"])
+                    self.assertEqual(implicit["env"], legacy["env"])
+                    self.assertNotIn("--kvmem-recall-strategy", argv)
+                    self.assertFalse(any("layerwise" in arg for arg in argv if arg.startswith("--")))
+                    for flag, value in (("--kvmem-score-agg", "mean"), ("--kvmem-query-scorer", "page-softmax"),
+                                        ("--kvmem-graph-alpha", "0.2")):
+                        self.assertEqual(argv[argv.index(flag) + 1], value)
+                    enabled = self.invoke(base + ["--recall-strategy", "layerwise"], dry=dry,
+                                          devices="0, GPU-12345678\n")["args"]
+                    self.assertEqual(enabled[enabled.index("--kvmem-recall-strategy") + 1], "layerwise")
+                    self.assertNotIn("--kvmem-query-scorer", enabled)
+                    self.assertNotIn("--kvmem-graph-alpha", enabled)
+
+    def test_layerwise_single_cuda_options(self):
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
+                "--recall-strategy", "layerwise", "--draft-method", "none", "--kv-type", "q8_0",
+                "--kvmem-block-tokens", "64", "--reserve", "1024", "--prefill", "2048",
+                "--layerwise-staging-mib", "8", "--layerwise-metadata-mib", "128"]
+        for enabled in (True, False):
+            flag = "--layerwise-sample-thinking" if enabled else "--no-layerwise-sample-thinking"
+            native = "--kvmem-layerwise-sample-thinking" if enabled else "--no-kvmem-layerwise-sample-thinking"
+            argv = self.invoke(base + [flag])["args"]
+            self.assertIn(native, argv)
+            self.assertIn("--no-draft", argv)
+            for key, value in (("recall-strategy", "layerwise"), ("layerwise-staging-mib", "8"),
+                               ("layerwise-metadata-mib", "128"), ("block-tokens", "64")):
+                self.assertEqual(argv[argv.index("--kvmem-" + key) + 1], value)
+            for key in ("query-max-tokens", "query-replay-max-tokens", "graph-alpha", "sample-thinking",
+                        "score-agg", "lrfu", "query-scorer"):
+                self.assertNotIn("--kvmem-" + key, argv)
+                self.assertNotIn("--no-kvmem-" + key, argv)
+        for extra in (["--concurrency", "2"], ["--kv-type", "int8"], ["--reserve", "128"],
+                      ["--layerwise-activation-disk-mib", "1"], ["--backend", "hip", "--gpu", "0"],
+                      ["--draft-method", "mtp", "--mtp-drafts", "2"],
+                      ["--", "--no-kvmem-layerwise-sample-thinking"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit) as err:
+                self.invoke(base + extra, dry=False)
+            self.assertEqual(err.exception.code, 2)
+
     def test_hip_handoff_skips_nvidia_and_keeps_ordinal(self):
         for dry in (True, False):
             for gpu in ("0", "1"):
@@ -254,13 +311,18 @@ class BackendLaunch(unittest.TestCase):
                     self.invoke(bad)
                 self.assertEqual(err.exception.code, 2)
 
-    def write_arch(self, arch):
+    def write_arch(self, arch, *, tensor=None):
         model = Path(self.directory.name) / 'model.gguf'
         key = b'general.architecture'
         val = arch.encode('utf-8')
-        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, int(tensor is not None), 1)
                + struct.pack('<Q', len(key)) + key
                + struct.pack('<IQ', 8, len(val)) + val)
+        if tensor is not None:
+            # Layerwise checks the model through Inspection, including the tensor table.
+            name = tensor.encode('utf-8')
+            raw += struct.pack('<Q', len(name)) + name + struct.pack('<IQIQ', 1, 1, 0, 0)
+            raw += b'\0' * (-len(raw) % 32 + 4)
         model.write_bytes(raw)
 
     def test_async_capture_follows_worker_capacity_and_preserves_drafting(self):

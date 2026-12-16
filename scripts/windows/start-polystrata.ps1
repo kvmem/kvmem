@@ -145,6 +145,7 @@ if($leviathan) { $arguments+='--leviathan' }
 $scoring=@(Get-KVMemQueryScoringArgs $Parameters)
 foreach($value in $scoring) {
     if($value -eq '--no-kvmem-lrfu') { $arguments+='--no-lrfu' }
+    elseif($value -eq '--no-kvmem-layerwise-sample-thinking') { $arguments+='--no-layerwise-sample-thinking' }
     elseif($value -eq '--kvmem-query-replay-max-tokens') { $arguments+='--replay-max-tokens' }
     elseif($value -like '--kvmem-*') { $arguments+=($value -replace '^--kvmem-','--') }
     else { $arguments+=$value }
