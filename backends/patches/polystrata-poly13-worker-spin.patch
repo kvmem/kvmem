@@ -1,12 +1,12 @@
 diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
-index 5b31b54bfdc967e3249fd20c4df129f18de692cd..6a497b1b180095c9e979865fa64f26957668c6c5 100644
+index 5b31b54bfdc967e3249fd20c4df129f18de692cd..720f506dcae42cc78f47767f270155db5ffdcfb4 100644
 --- a/engine/cmake/strata_poly.cmake
 +++ b/engine/cmake/strata_poly.cmake
 @@ -739,6 +739,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
    add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
    target_link_libraries(poly_workers_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
    add_test(NAME poly_workers_test COMMAND poly_workers_test)
-+  if(WIN32 AND STRATA_ENABLE_CUDA AND STRATA_KVMEM_SOURCE_DIR)
++  if(WIN32 AND STRATA_KVMEM_SOURCE_DIR)
 +    target_compile_definitions(poly_workers_test PRIVATE STRATA_KVMEM=1)
 +    add_test(NAME poly_workers_park_test COMMAND poly_workers_test)
 +    set_tests_properties(poly_workers_park_test PROPERTIES ENVIRONMENT "KVMEM_POLY_SPINS=0")
@@ -15,7 +15,7 @@ index 5b31b54bfdc967e3249fd20c4df129f18de692cd..6a497b1b180095c9e979865fa64f2695
    add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
    target_link_libraries(poly_cpu_x4_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
 diff --git a/engine/src/poly/cpu_experts.cpp b/engine/src/poly/cpu_experts.cpp
-index 5a1e5b52730a025de7c424bf9f9e837f062f75d7..5dd8df4db95a703dbbcec328ea0c5404d2ccf9b4 100644
+index 5a1e5b52730a025de7c424bf9f9e837f062f75d7..9aa6e2105ece1b26930466f017dc0d2aa9fe4487 100644
 --- a/engine/src/poly/cpu_experts.cpp
 +++ b/engine/src/poly/cpu_experts.cpp
 @@ -15,6 +15,7 @@
@@ -34,7 +34,7 @@ index 5a1e5b52730a025de7c424bf9f9e837f062f75d7..5dd8df4db95a703dbbcec328ea0c5404
 +
 +// Read once outside the polling loops. Shorten idle spinning between CPU
 +// expert batches without lowering the priority of Workers or Aside.
-+#if defined(STRATA_KVMEM) && defined(_WIN32) && !defined(STRATA_USE_HIP)
++#if defined(STRATA_KVMEM) && defined(_WIN32)
 +const int kSpinsBeforeSleep = [] {
 +    constexpr int fallback = 8000;
 +    const char* value = std::getenv("KVMEM_POLY_SPINS");
