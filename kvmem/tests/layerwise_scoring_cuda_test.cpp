@@ -130,6 +130,32 @@ void qualify(kvmem::NativeQueryScalar type,bool token_minor,uint32_t rows,uint32
     try { scorer.score_current_layer(keys,view,frame,stream); } catch (const std::invalid_argument&) { rejected=true; }
     cudaGraph_t graph=nullptr;cuda_check(cudaStreamEndCapture(stream,&graph));cuda_check(cudaGraphDestroy(graph));
     check(rejected,"captured native Query scoring was accepted");
+    check(scorer.score_current_layer(keys,view,frame,stream)==actual,"capture rejection poisoned scorer retry");
+
+    // Exercise device ownership once, using a valid query on the scoring GPU.
+    if (type==kvmem::NativeQueryScalar::Float32 && !token_minor) {
+        int count=0;cuda_check(cudaGetDeviceCount(&count));
+        if (count>1) {
+            {
+                cuda_check(cudaSetDevice(1));
+                struct RestoreDevice { ~RestoreDevice(){cudaSetDevice(0);} } restore;
+                cudaStream_t other;
+                cuda_check(cudaStreamCreateWithFlags(&other,cudaStreamNonBlocking));
+                Stream foreign{other};
+                rejected=false;
+                try { scorer.score_current_layer(keys,view,frame,other); }
+                catch (const std::invalid_argument&) { rejected=true; }
+                check(rejected,"foreign native Query stream was accepted");
+                int current=-1;cuda_check(cudaGetDevice(&current));
+                check(current==1,"foreign stream rejection changed the caller device");
+            }
+            cuda_check(cudaGetLastError());
+            check(scorer.score_current_layer(keys,view,frame,stream)==actual,"foreign stream poisoned scorer retry");
+            std::cout<<"cross-device stream rejection and retry passed\n";
+        } else {
+            std::cout<<"cross-device stream check skipped (one visible GPU)\n";
+        }
+    }
     std::cout<<"scalar="<<int(type)<<" token_minor="<<token_minor<<" rows="<<rows<<" blocks="<<blocks
         <<" worst_abs="<<worst<<" workspace="<<scorer.device_bytes()<<'\n';
 }
