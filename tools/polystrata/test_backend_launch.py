@@ -72,9 +72,16 @@ class BackendLaunch(unittest.TestCase):
         self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
 
     def test_layerwise_is_opt_in_even_for_supported_qwen4(self):
-        self.write_arch("qwen4exp")
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
         base = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--draft-method", "none"]
-        caps = {"model_architectures": ["qwen4exp"], "recall_strategies": {"layerwise": {"supported": True}}}
+        profile = {
+            "available": True, "current_layer_q": True, "query_replay": False, "position_policy": "original",
+            "model_architectures": ["qwen4exp"], "max_devices": 1, "max_concurrency": 1,
+            "minimum_reserve_blocks": 3, "parallel_modes": ["single"], "kv_formats": ["f16", "q8_0"],
+            "speculative": {"none": {"available": True}},
+        }
+        caps = {"model_architectures": ["qwen4exp"], "recall_strategy_revision": 1,
+                "recall_strategies": {"legacy": {"available": True}, "layerwise": profile}}
         with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
             for dry in (True, False):
                 with self.subTest(dry=dry):
@@ -89,6 +96,11 @@ class BackendLaunch(unittest.TestCase):
                     for flag, value in (("--kvmem-score-agg", "mean"), ("--kvmem-query-scorer", "page-softmax"),
                                         ("--kvmem-graph-alpha", "0.2")):
                         self.assertEqual(argv[argv.index(flag) + 1], value)
+                    enabled = self.invoke(base + ["--recall-strategy", "layerwise"], dry=dry,
+                                          devices="0, GPU-12345678\n")["args"]
+                    self.assertEqual(enabled[enabled.index("--kvmem-recall-strategy") + 1], "layerwise")
+                    self.assertNotIn("--kvmem-query-scorer", enabled)
+                    self.assertNotIn("--kvmem-graph-alpha", enabled)
 
     def test_layerwise_single_cuda_options(self):
         base = ["--gpu", "GPU-abcdef12-0000-1111-2222-000000000001",
@@ -299,13 +311,18 @@ class BackendLaunch(unittest.TestCase):
                     self.invoke(bad)
                 self.assertEqual(err.exception.code, 2)
 
-    def write_arch(self, arch):
+    def write_arch(self, arch, *, tensor=None):
         model = Path(self.directory.name) / 'model.gguf'
         key = b'general.architecture'
         val = arch.encode('utf-8')
-        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, int(tensor is not None), 1)
                + struct.pack('<Q', len(key)) + key
                + struct.pack('<IQ', 8, len(val)) + val)
+        if tensor is not None:
+            # Layerwise checks the model through Inspection, including the tensor table.
+            name = tensor.encode('utf-8')
+            raw += struct.pack('<Q', len(name)) + name + struct.pack('<IQIQ', 1, 1, 0, 0)
+            raw += b'\0' * (-len(raw) % 32 + 4)
         model.write_bytes(raw)
 
     def test_async_capture_follows_worker_capacity_and_preserves_drafting(self):
