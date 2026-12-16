@@ -308,7 +308,35 @@ paired `solo_refill` and `solo_drain` records, and the accepted frontier
 after a hold and resume. Run the explicit `poly_qwen4_solo_test` target
 on one device to compare GR and output projections against native operations.
 
-### HIP adaptation checklist
+### Windows HIP single-request decode (opt-in)
+
+Set `KVMEM_POLY_QWEN4_HIP_SOLO=1` before starting the HIP worker. Leave
+the variable unset or set `KVMEM_POLY_QWEN4_FAST_SOLO=0` to use the
+original path. The Q8_0 KV, managed Qwen4-35B-A3B geometry and sampling
+checks above still apply. Use one writer with no batch slots or disk tier.
+The loader accepts wave32 gfx1100/1101/1102 and gfx1200/1201 with at
+least 15 GiB for DMTP windows 2 to 8, or 7 GiB for embedded MTP window 4.
+The gfx1151 APU in mixed builds stays on the original path.
+
+The HIP profile uses buffered PLE reads, matching DMTP prefix prefetch,
+hipCUB Top-K, packed CPU expert rows, Q8_0 gated residuals and Q6_K/Q8_0
+output projection. Each operation has its own fallback. For packed rows
+use `STRATA_QWEN4_BELL=1` and `STRATA_POLY_BELL_MULTI=1`. The loader
+does not enable these switches globally. Candidate copies use a fixed
+device buffer independent of the HIP attention scratch arena. AMD expert
+memory policy, deferred growth and batch graph admission are unchanged.
+
+Check `KVMEM_POLY qwen4_features` at startup. The explicit device targets
+are `poly_qwen4_solo_test` and `poly_qwen4_batch_test`. With the HIP
+switches set, `poly_qwen4_solo_replay_test MODEL.gguf [DMTP_DIR]` compares
+fixed proposals, seeded samples, accepted KV and checkpoint bytes with
+frozen expert slots. Its window time is separate from application throughput.
+
+RX 9070 XT (gfx1201) was tested with IQ3_S and Q4_K_M on Windows. The
+other targets remain experimental. A default profile requires separate
+hardware validation.
+
+### HIP qualification checklist before changing defaults
 
 - Keep the CPU policy in `qwen4_fast.hpp` and backend availability in
   `qwen4_backend.hpp`. Before admitting a HIP profile, validate the platform
