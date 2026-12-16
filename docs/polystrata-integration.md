@@ -73,14 +73,47 @@ Use `server.py --dry-run` with the same arguments to inspect `env`. Direct
 still checks each operation for eligibility. With MTP configured, retained
 checkpoints can use direct state staging even when the KV view needs a restore.
 
+## Qwen4 batch MTP (opt-in)
+
+Choosing MTP alone preserves the single-writer behavior. To also speculate
+during concurrent decode, select embedded MTP and add `"--batch-mtp"` to
+the console's native launch argument array. Keep other arguments in the
+array. With `tools/polystrata/server.py`, for example, add
+`--concurrency 4 --kv-type q8_0 --mtp-drafts 3 --batch-mtp` to an existing
+Qwen4 CUDA command. The worker must advertise `qwen4_batch_mtp`. Direct
+worker launches also need `--kvmem-mtp`, `--batch 2` through `--batch 8` and
+`--window 2` through `--window 4`. The native `STRATA_BATCH_MTP=1` override
+is equivalent to passing the batch flag. Remove both to disable batch MTP.
+Use `--mtp-drafts 0` with neither override to disable all MTP in the wrapper.
+
+This path requires one CUDA device, Qwen4 with its own embedded head,
+legacy recall, Q8_0 KV and at least two prefill rows per slot. External
+draft models and DMTP are unsupported. No active-request threshold changes
+the user's choice. The existing solo path can still use its full window.
+In a batch each eligible slot proposes at most one token. A slot near a
+stop, a hold or a memory limit can verify just its ordinary input.
+Only accepted rows advance recurrent state, KV, page statistics and
+feedback. Look for `batch_mtp=1` at startup and `draft_n` and
+`draft_n_accepted` in HTTP timings. Use `--verify-transfers` in the
+wrapper for per-slot `KVMEM_POLY batch_keep` diagnostics.
+
+Windows fast batch can sample a proposal from compact top-k scores and
+verify it with the target distribution, including residual sampling on
+rejection. This can change the random draws for a fixed seed. Set
+`KVMEM_POLY_QWEN4_DRAFT_SAMPLE=0` for greedy proposals. Explicit
+`--leviathan` keeps the full-logit verification path. Compare throughput
+on your own prompts, especially at high concurrency where verification
+and extra state can outweigh the accepted drafts.
+
 ## Legacy capture and session reuse
 
 For Qwen4 batched decode on CUDA, a single accepted token per active
 sequence can use the existing logits synchronization point for K statistics.
 The backend keeps the query rows on the GPU until replay finishes and
-samples page feedback outside the graph. Speculative steps and query
-capture use the existing per-sequence path. With dynamic Q8_0 rows and no
-draft, KVMem uses the native cross-layer strides. Set
+samples page feedback outside the graph. Batch MTP stages draft and
+target keys separately until acceptance. Query capture stays per sequence.
+With dynamic Q8_0 rows and either no draft or batch MTP, KVMem uses the
+native cross-layer strides. Set
 `KVMEM_ASYNC_CAPTURE=1` for background publication. The bulk worker unpacks
 interleaved Q8 rows before publishing CPU records. Its reusable host scratch
 holds at most one transfer slice in addition to the pinned staging memory.
@@ -235,8 +268,8 @@ On Windows CUDA workers with Qwen4 and Q8_0 KVMem,
 `KVMEM_POLY_QWEN4_FAST_BATCH=1` enables faster batched decode.
 Set it to `0` for the standard path.
 The quality preset, expert selection, KV policy and draft settings stay
-unchanged. This switch has no effect on single-request DMTP, speculative
-batches, split execution or looped models.
+unchanged. This switch has no effect on single-request DMTP, split
+execution or looped models.
 
 For eligible steps the worker reads the same PLE rows through the Windows
 file cache and packs only rows with CPU expert work. Whole-step CUDA graph
@@ -273,14 +306,16 @@ Q8_0 KV, embedded MTP, one writer without batch slots, the 40-layer
 On the 5060 Ti profile only, the existing managed fast batch can also
 use the same GR and output kernels for 2 to 8 rows. This requires the
 same model dimensions, Q8_0 KV, embedded MTP, a capacity of 2 to 8,
-no DMTP and no batch speculation. Small Q8_0 output batches below
+and no DMTP. With explicit batch MTP, 9 to 16 verification rows can
+use two tiles or wide MMVQ kernels. An explicit `STRATA_POLY_WIDE_MMA`
+setting takes precedence. Small Q8_0 output batches below
 four rows retain the native projection. The single-request toggle
 does not control this path. Use the independent GR and HEAD switches
 to return to the original batch kernels. The policy does not expand
 admission to the existing batch graph or to expert memory management.
 
-Split execution, loops, an external draft model, the mega graph and
-speculative batches stay on their original paths. The
+Split execution, loops, external drafts and the mega graph stay on
+their original paths. The
 `KVMEM_POLY qwen4_features` log line shows the upper bounds resolved at
 load. Each operation also checks the actual layout and execution mode.
 Use the following switches individually with value `0` to disable features.
@@ -900,7 +935,8 @@ median prefill throughput was 279.8 tokens/s upstream and 259.3 tokens/s integra
 (-7.3%). Decode was 37.96 versus 37.70 tokens/s (-0.7%). The prefill difference remains
 unresolved and does not establish a general throughput regression across configurations.
 
-Multi-GPU is unsupported in this integration. Batch MTP remains ordinary decode
+Multi-GPU is unsupported in this integration. Qwen4 supports opt-in
+CUDA batch MTP as described above. Batch MTP remains ordinary decode
 for Qwen35MoE and Gemma 4; Inkling 2 Mini supports per-slot batch drafting on
 workers declaring `inkling2_dspark_batch`. AMD HIP has recorded functional
 checks on tested RDNA 3 GPUs, while SYCL has not been validated. SSD history is

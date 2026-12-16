@@ -157,6 +157,10 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('Update the llama.cpp worker to a version with native stdio MCP support')
     if parameters.get('Lora') and capabilities.get('fixed_lora') is not True:
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
+    if (parameters.get('Backend') == 'polystrata' and '--batch-mtp' in (parameters.get('WorkerArgs') or [])
+            and capabilities.get('qwen4_batch_mtp') is not True):
+        raise ValueError('当前 PolyStrata 后端不支持 Qwen4 并发 MTP，请更新后端。 / '
+                         'Update the PolyStrata worker to use Qwen4 --batch-mtp')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
     if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'

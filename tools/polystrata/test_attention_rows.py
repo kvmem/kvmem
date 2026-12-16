@@ -34,6 +34,7 @@ def generate_qwen4(source, output):
     output.mkdir(parents=True, exist_ok=True)
     path = output / "qwen4_rows.cpp"
     code = harness.replace("@SEGMENTED@", prefix)
+    code = code.replace("@BATCH_COMMIT@", function(qwen, "void Qwen4::commit_batch_window("))
     code = code.replace("@TRANSFER@", function(engine, "void Engine::move_memory_seq("))
     code = code.replace("@GAP@", function(engine, "void Engine::zero_draft_gap("))
     path.write_text(code, encoding="utf-8", newline="\n")
