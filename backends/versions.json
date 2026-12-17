@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
+    "patched_tree": "3b0bb3b18997504016442c30e7122d7f2f4c969a",
     "patches": [
       {
         "id": "kvmem",
@@ -92,6 +92,16 @@
         ],
         "after_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
         "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path."
+      },
+      {
+        "id": "qwen35moe-kvmem-capture",
+        "path": "backends/patches/llamacpp-qwen35moe-kvmem-capture.patch",
+        "sha256": "fb3f030f984f1a53ebc65ec5b1a8a49f444804984e4f19ef32efb676e9413255",
+        "requires": [
+          "nariq-mtp-shared-output"
+        ],
+        "after_tree": "3b0bb3b18997504016442c30e7122d7f2f4c969a",
+        "source": "Capture pre-RoPE Q/K and V in the Qwen3.5 MoE attention builder, as qwen35.cpp does; without it KVMem scores no query and falls back to sink+recent blocks."
       }
     ]
   },
