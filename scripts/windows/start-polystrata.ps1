@@ -221,7 +221,7 @@ if(Setting 'DryRun' $false) {
         $resolved=$checkedOutput | ConvertFrom-Json
         $safeEnv.STRATA_FATTN=$resolved.env.STRATA_FATTN
         $safeEnv.STRATA_FDEC=$resolved.env.STRATA_FDEC
-        foreach($key in @('KVMEM_ASYNC_CAPTURE','KVMEM_POLY_DIRECT_SLOTS','KVMEM_POLY_COMPACT_STEP',
+        foreach($key in @('STRATA_POLY_AUTO_PLE_DIRECT','KVMEM_ASYNC_CAPTURE','KVMEM_POLY_DIRECT_SLOTS','KVMEM_POLY_COMPACT_STEP',
                           'KVMEM_POLY_RETAIN_VIEW','KVMEM_POLY_QWEN4_FAST_BATCH')) {
             $setting=$resolved.env.PSObject.Properties[$key]
             if($null -ne $setting) { $safeEnv[$key]=$setting.Value }
