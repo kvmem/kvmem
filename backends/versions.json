@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.15",
     "base_commit": "d729601e0ee36f772df3b39a35c6ef296f0e8745",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with an 8-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "da9f586a94f25450db51e14d5856f307b220cc21",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with a 9-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend. Automatic first-turn Layerwise task spans, optional native QSA scoring, embedded Qwen4 MTP with first-layer history, optional working-set pins and separately opt-in tool-time selection.",
+    "patched_tree": "4e85c4c1f8afed01259b72bccf04d5d67806e867",
     "patches": [
       {
         "id": "kvmem-core",
@@ -343,6 +343,18 @@
         ],
         "after_tree": "da9f586a94f25450db51e14d5856f307b220cc21",
         "source": "Limit automatic CUDA expert uploads to one in flight after two H2D probes below 10 GB/s."
+      },
+      {
+        "id": "qsa-indexer",
+        "path": "backends/patches/polystrata-poly15-qsa-indexer.patch",
+        "sha256": "63a763b8d6c3a4c35353d0b5e9132e422340482565bb08ddb5cba38d4a0657d7",
+        "requires": [
+          "low-h2d-swaps",
+          "qwen4-kvmem",
+          "kvmem-frontend"
+        ],
+        "after_tree": "4e85c4c1f8afed01259b72bccf04d5d67806e867",
+        "source": "Bounded first-turn Layerwise Query spans, QSA indexer scoring, raw or decayed prefill Pressure, first-layer MTP, per-layer working-set pins and optional tool-time prepared windows for CUDA Qwen4."
       }
     ]
   }

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from launcher.keep_bands import resolve_keep_bands, worker_supports_unified_keep
 from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
 from launcher.worker import probe_worker
+from launcher.working_set_pins import add_pin_args, pin_config_from_args
 
 
 def batch_optimization_env(args, model_arch, *, windows):
@@ -164,6 +165,15 @@ def main():
     parser.add_argument("--sink", type=keep_tokens_arg)
     parser.add_argument("--recent", type=keep_tokens_arg)
     parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    add_pin_args(parser)
+    parser.add_argument("--layerwise-query-scorer", choices=("mean_k", "qsa_indexer"))
+    parser.add_argument("--layerwise-prefill-scorer", choices=("attention", "indexer_raw"))
+    parser.add_argument("--layerwise-indexer-half-life", type=int,
+                        help="use a decayed mean per visible indexer_raw sample (half-life in tokens, default 0 keeps the raw sum)")
+    parser.add_argument("--layerwise-pressure-policy", choices=("keep_tail", "vllm"),
+                        help="vllm reserves Query space in the last window and drops fixed prefill tail pages")
+    parser.add_argument("--layerwise-decode-query-rows", type=int, default=None,
+                        help="prepare per-layer windows during tool execution (0 disables, default off)")
     parser.add_argument("--layerwise-sample-thinking", action=argparse.BooleanOptionalAction, default=None,
                         help="include accepted thinking tokens in Layerwise output attention sampling")
     parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
@@ -216,6 +226,12 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("worker_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    try:
+        pins = pin_config_from_args(args, args.kvmem_block_tokens)
+    except ValueError as error:
+        parser.error(str(error))
+    if pins.enabled and args.recall_strategy != "layerwise":
+        parser.error("working-set pins require --recall-strategy layerwise")
     if args.host_mib is None:
         args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 12288
     dmtp_raw = (args.dmtp_dir or '').strip()
@@ -286,6 +302,22 @@ def main():
         SpeculativeMode=draft_method, DraftTokens=args.mtp_drafts, DraftPolicy='adaptive',
         KvType=args.kv_type, BlockTokens=args.kvmem_block_tokens, Reserve=args.reserve,
         Vision=bool(args.vision_worker), VisionResidency=vision_residency)
+    indexer_args = {
+        "query-scorer": args.layerwise_query_scorer,
+        "prefill-scorer": args.layerwise_prefill_scorer,
+        "indexer-half-life": args.layerwise_indexer_half_life,
+        "pressure-policy": args.layerwise_pressure_policy,
+        "decode-query-rows": args.layerwise_decode_query_rows,
+    }
+    if args.recall_strategy != "layerwise" and any(value is not None for value in indexer_args.values()):
+        parser.error("Layerwise indexer options require --recall-strategy layerwise")
+    if args.layerwise_indexer_half_life is not None and not (
+            args.layerwise_prefill_scorer == "indexer_raw" and 0 <= args.layerwise_indexer_half_life <= 0xffffffff):
+        parser.error("--layerwise-indexer-half-life requires indexer_raw and a nonnegative 32-bit token count")
+    if args.layerwise_decode_query_rows and not (
+            args.layerwise_query_scorer == "qsa_indexer" and args.history_reuse
+            and 1 <= args.layerwise_decode_query_rows <= 512):
+        parser.error("tool-time selection needs --history-reuse, --layerwise-query-scorer qsa_indexer and 1..512 rows")
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
     if args.layerwise_sample_thinking is not None:
@@ -298,8 +330,12 @@ def main():
     # A preview translates the generic strategy contract even for packages
     # that have not been installed yet. Gate this native profile at launch.
     if args.recall_strategy == 'layerwise' and not args.dry_run:
-        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker or draft_method != 'none':
-            parser.error('PolyStrata Layerwise requires one CUDA GPU, text, concurrency 1 and no draft')
+        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker:
+            parser.error('PolyStrata Layerwise requires one CUDA GPU, text and concurrency 1')
+        if draft_method not in ('none', 'mtp') or args.draft_model:
+            parser.error('PolyStrata Layerwise supports embedded Qwen4 MTP only')
+        if draft_method == 'mtp' and args.layerwise_decode_query_rows:
+            parser.error('PolyStrata Layerwise MTP does not support tool-time selection')
         if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
             parser.error('PolyStrata Layerwise supports RAM history only')
         if args.kv_type not in ('f16', 'q8_0') or args.reserve < 3 * args.kvmem_block_tokens:
@@ -456,12 +492,24 @@ def main():
             else:
                 filtered.append(worker_args[index]); index += 1
         worker_args = filtered + recall_args(recall_parameters)
+        for name, value in indexer_args.items():
+            if value is not None:
+                worker_args += ["--kvmem-layerwise-" + name, str(value)]
         if any(re.match(r'^--(?:(?:no-)?kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
             parser.error('Use named layerwise settings; worker arguments cannot override the recall or draft owner')
         if not args.dry_run:
             try:
                 probed_caps = probe_worker(args.worker, 'polystrata')
                 require_recall_features(probed_caps, recall_parameters)
+                if pins.enabled and probed_caps["recall_strategies"]["layerwise"].get("working_set_pins") is not True:
+                    raise ValueError("this worker lacks working-set pin support")
+                if any(value is not None for value in indexer_args.values()):
+                    profile = probed_caps["recall_strategies"]["layerwise"]
+                    if profile.get("qsa_indexer") is not True:
+                        raise ValueError("this worker lacks native QSA indexer support")
+                    for name in ("indexer-half-life", "pressure-policy"):
+                        if indexer_args[name] is not None and profile.get(name.replace("-", "_")) is not True:
+                            raise ValueError(f"this worker lacks --layerwise-{name} support")
             except ValueError as error:
                 parser.error(str(error))
     if args.concurrency>1:
@@ -644,6 +692,8 @@ def main():
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
     config["preserve_thinking"] = args.preserve_thinking
     config["reasoning_close_retry"] = args.reasoning_close_retry
+    if pins.enabled:
+        config["kvmem_working_set"] = vars(pins)
     config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
     config["kvmem_mtp_drafts_max"] = args.mtp_drafts
     config["kvmem_dmtp"] = dmtp_active

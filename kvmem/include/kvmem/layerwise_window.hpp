@@ -3,6 +3,8 @@
 #include "memory_contract.hpp"
 #include "query_policy.hpp"
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace kvmem {
 
@@ -23,6 +25,9 @@ struct LayerwiseRequestEnvelope {
     bool reserve_query_output = false;
     uint64_t probe_tokens = 0, pressure_probe_tokens = 0;
     bool has_query_mandatory = false;
+    // vLLM KVMEM_QUERY_RESERVE_FINAL_WINDOW. Earlier windows must undergo
+    // Pressure before the aligned Query can start, so need no Query space.
+    bool reserve_query_final_window = false;
 };
 struct LayerwiseWindowState {
     uint64_t history = 0; // complete accepted original-coordinate frontier
@@ -36,12 +41,16 @@ struct LayerwiseWindowState {
 class LayerwiseWindowPlan {
 public:
     LayerwiseWindowPlan(LayerwiseRequestEnvelope, uint64_t capacity);
+    // Convert optional gateway token spans into hard history pages. Account for
+    // sink, question pins and one rolling page before admitting a whole span.
+    std::vector<uint64_t> working_set_pages(const std::vector<std::pair<int64_t,int64_t>>& spans,
+        const std::vector<uint64_t>& question, uint64_t sink_blocks) const;
     LayerwiseWindowAction action(LayerwiseWindowState) const;
     uint64_t admit(LayerwiseWindowState, uint64_t desired) const;
     uint64_t selection_budget(uint64_t history) const;
     std::optional<uint64_t> prefill_checkpoint() const;
     uint64_t generation_checkpoint() const;
-    int64_t prefill_boundary(uint64_t history) const;
+    int64_t prefill_boundary(uint64_t history, std::optional<uint64_t> offset = {}) const;
     std::optional<QueryRange> query_evaluation() const noexcept { return evaluation_; }
     const LayerwiseRequestEnvelope & envelope() const noexcept { return envelope_; }
     uint64_t capacity() const noexcept { return capacity_; }

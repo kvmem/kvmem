@@ -102,6 +102,90 @@ class BackendLaunch(unittest.TestCase):
                     self.assertNotIn("--kvmem-query-scorer", enabled)
                     self.assertNotIn("--kvmem-graph-alpha", enabled)
 
+    def test_layerwise_embedded_mtp_uses_verified_window(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        options = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--recall-strategy", "layerwise",
+                   "--draft-method", "mtp", "--mtp-drafts", "3", "--history-reuse",
+                   "--layerwise-query-scorer", "qsa_indexer", "--layerwise-prefill-scorer", "indexer_raw",
+                   "--layerwise-indexer-half-life", "4096", "--layerwise-decode-query-rows", "0"]
+        mtp = {"available": True, "max_draft_tokens": 3, "adaptive": True, "state_modes": ["native"],
+               "history_policies": ["first-layer"], "default_history_policy": "first-layer"}
+        profile = {
+            "available": True, "current_layer_q": True, "query_replay": False, "position_policy": "original",
+            "model_architectures": ["qwen4exp"], "max_devices": 1, "max_concurrency": 1,
+            "minimum_reserve_blocks": 3, "parallel_modes": ["single"], "kv_formats": ["f16", "q8_0"],
+            "qsa_indexer": True, "indexer_half_life": True, "speculative": {"mtp": mtp},
+        }
+        caps = {"model_architectures": ["qwen4exp"], "recall_strategy_revision": 1,
+                "recall_strategies": {"legacy": {"available": True}, "layerwise": profile}}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            def launch(extra):
+                return self.invoke(options + extra, dry=False, devices="0, GPU-12345678\n")
+            for extra in ([], ["--layerwise-mtp-history", "first-layer"]):
+                config = launch(extra)
+                argv = config["args"]
+                self.assertEqual(argv[argv.index("--window") + 1], "4")
+                self.assertIn("--kvmem-mtp", argv)
+                self.assertNotIn("--no-draft", argv)
+                self.assertEqual(config["kvmem_mtp_drafts_max"], 3)
+                if extra:
+                    self.assertEqual(argv[argv.index("--kvmem-layerwise-mtp-history") + 1], "first-layer")
+            for extra in (["--layerwise-mtp-history", "upstream-global"], ["--layerwise-decode-query-rows", "16"],
+                          ["--draft-model", str(Path(self.directory.name) / "model.gguf")]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    launch(extra)
+            self.assertNotIn("kvmem_working_set", config)
+            pins = ["--pin-read-steps", "20", "--pin-reread-steps", "40", "--pin-edit-steps", "20", "--pin-cap", "8192"]
+            with self.assertRaises(SystemExit):
+                launch(pins)
+            profile["working_set_pins"] = True
+            cfg = launch(pins)
+            self.assertEqual(cfg["kvmem_working_set"], {"read_steps": 20, "reread_steps": 40,
+                             "edit_steps": 20, "cap_tokens": 8192, "block_tokens": 32})
+            self.assertNotIn("--pin-read-steps", cfg["args"])
+            with self.assertRaises(SystemExit):
+                launch(["--pin-read-steps", "-1"])
+            profile["speculative"].pop("mtp")
+            with self.assertRaises(SystemExit):
+                launch([])
+
+
+    def test_indexer_tool_selection_is_independently_opt_in(self):
+        opts = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001", "--recall-strategy", "layerwise",
+                "--draft-method", "none", "--kv-type", "q8_0"]
+        indexer = ["--layerwise-query-scorer", "qsa_indexer", "--layerwise-prefill-scorer", "indexer_raw"]
+        flag = "--layerwise-decode-query-rows"
+        native = "--kvmem-layerwise-decode-query-rows"
+        self.assertNotIn(native, self.invoke(opts + indexer)["args"])
+        disabled = self.invoke(opts + indexer + [flag, "0"])["args"]
+        self.assertEqual(disabled[disabled.index(native)+1], "0")
+        argv = self.invoke(opts + indexer + [flag, "8"])["args"]
+        self.assertEqual(argv[argv.index(native)+1], "8")
+        self.assertIn("qsa_indexer", argv)
+        self.assertIn("indexer_raw", argv)
+        for extra in ([flag, "8"], indexer + [flag, "513"], indexer + [flag, "-1"],
+                      indexer + [flag, "8", "--no-history-reuse"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(opts + extra)
+
+    def test_layerwise_pressure_options(self):
+        opts = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001", "--recall-strategy", "layerwise",
+                "--draft-method", "none", "--kv-type", "q8_0"]
+        raw = ["--layerwise-prefill-scorer", "indexer_raw"]
+        flag = "--layerwise-indexer-half-life"
+        policy = "--layerwise-pressure-policy"
+        default = self.invoke(opts + raw)["args"]
+        for name in (flag, policy):
+            self.assertNotIn("--kvmem-" + name[2:], default)
+        for life in ("0", "2048"):
+            args = self.invoke(opts + raw + [flag, life, policy, "vllm"])["args"]
+            for name, value in ((flag, life), (policy, "vllm")):
+                self.assertEqual(args[args.index("--kvmem-" + name[2:]) + 1], value)
+            self.assertNotIn("--kvmem-layerwise-decode-query-rows", args)
+        for extra in ([flag, "32"], raw + [flag, "-1"], raw + [flag, "4294967296"], [policy, "unknown"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(opts + extra)
+
     def test_layerwise_single_cuda_options(self):
         base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
                 "--recall-strategy", "layerwise", "--draft-method", "none", "--kv-type", "q8_0",
@@ -122,7 +206,7 @@ class BackendLaunch(unittest.TestCase):
                 self.assertNotIn("--no-kvmem-" + key, argv)
         for extra in (["--concurrency", "2"], ["--kv-type", "int8"], ["--reserve", "128"],
                       ["--layerwise-activation-disk-mib", "1"], ["--backend", "hip", "--gpu", "0"],
-                      ["--draft-method", "mtp", "--mtp-drafts", "2"],
+                      ["--draft-method", "mtp", "--mtp-drafts", "2", "--layerwise-decode-query-rows", "8"],
                       ["--", "--no-kvmem-layerwise-sample-thinking"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit) as err:
                 self.invoke(base + extra, dry=False)

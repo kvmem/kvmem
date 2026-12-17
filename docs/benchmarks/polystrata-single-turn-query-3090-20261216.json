@@ -1,0 +1,654 @@
+{
+  "base": "835e132defc4da9add927be3c0680c3b1ae33ad1",
+  "vllm_reference": "c452f9f3",
+  "device": "NVIDIA GeForce RTX 3090",
+  "native_worker_sha256": "b8367726d1cc071bb8ae567c4fa2eef76e1ea145d25107e18e238fa378244624",
+  "frontend_before_sha256": {
+    "kvmem.py": "c3cbd2704afab4a2efd77315b868a6c55de221433d0e4ea5169472859fb6236a",
+    "server.py": "2cce6f07b4a75610d90f8b248ac41ac811bdcd1dea5775d88bbea640adf1432e"
+  },
+  "frontend_after_sha256": {
+    "kvmem.py": "ef9784323f7d2d2e28f3048c57161016d9111024731cf03953a2907fae1e2ed0",
+    "server.py": "93a4b24a707c2034aa465193617fcca20838aae4aaf42875fe3acc5686200ebb"
+  },
+  "patched_tree": "c8775c18c6a3c5dc39658ac0ebc6108cb8ae32be",
+  "query_scorer": "qsa_indexer",
+  "prefill_scorer": "indexer_raw",
+  "decode_query_rows": 0,
+  "fit_comparisons": 3840,
+  "admission_checks": 8000,
+  "fixture": {
+    "filler": "The storage controller maintains a local queue for pending requests. Every entry records its position, the number of bytes to transfer, and the address of its destination. When a transfer completes, the controller updates its internal counters and writes a short message to the log. Entries are processed in order unless a higher priority request arrives. If a device is temporarily unavailable, the controller waits for a response and tries the operation again. The status page provides a summary of the queue and reports the last successful operation for each of the disk drives.\n\n",
+    "records": [
+      [
+        158,
+        "wind-43821"
+      ],
+      [
+        156,
+        "anvil-99038"
+      ],
+      [
+        156,
+        "owl-7294"
+      ],
+      [
+        156,
+        "river-33339"
+      ],
+      [
+        157,
+        "reed-16470"
+      ],
+      [
+        156,
+        "sunset-35207"
+      ],
+      [
+        156,
+        "delta-27909"
+      ],
+      [
+        156,
+        "maple-77873"
+      ],
+      [
+        156,
+        "storm-26260"
+      ],
+      [
+        157,
+        "quartz-50847"
+      ],
+      [
+        156,
+        "wren-68412"
+      ],
+      [
+        156,
+        "clover-87900"
+      ],
+      [
+        156,
+        "lagoon-51460"
+      ],
+      [
+        156,
+        "silk-11210"
+      ],
+      [
+        157,
+        "flint-68966"
+      ],
+      [
+        156,
+        "shell-35018"
+      ],
+      [
+        156,
+        "orchid-30912"
+      ],
+      [
+        156,
+        "plum-20376"
+      ],
+      [
+        157,
+        "topaz-14359"
+      ],
+      [
+        156,
+        "lantern-56606"
+      ]
+    ],
+    "final_count": 157,
+    "task": "按出现顺序列出档案中的全部20个验证码，空格分隔。只输出验证码。",
+    "content_sha256": "6146e704a45f76a51b79ea493be45dd91507466c700ebfcc4c8c341bba129836",
+    "body_sha256": "df17674ee1abff0224fdf72b752fea8ca39c307656c53ae01266424973ec5e1f",
+    "historical_body_sha256": "f251241d9304eeef20cb87bcb3741c382bf8f4c46842b483478c6005925e7fe4"
+  },
+  "paired_http": [
+    {
+      "case": "32k-off",
+      "prompt_sha256": "346c57a019f5b29bd26587361deed00491f7a8b13073011b01e1c9310290ed30",
+      "tokens": 345004,
+      "question": [
+        344978,
+        344997
+      ],
+      "before": {
+        "native_passes": 1,
+        "query": [
+          16,
+          344997
+        ],
+        "mode": "prefill",
+        "evaluation_begin": -1,
+        "scored_layers": 0,
+        "cold_layer_pages": 0,
+        "prefill_pressure_total": 19,
+        "output_pressure": 0,
+        "map_coverage": null,
+        "qsa_coverage": null,
+        "hits": 3,
+        "exact_order": false,
+        "completion_tokens": 138,
+        "finish": "stop",
+        "answer": "wind-43821 anvil-99038 owl-7294 river-33841 sunset-58276 maple-14693 stone-86520 cloud-29174 ember-61038 frost-47295 birch-73816 cedar-92451 dawn-38672 dusk-50149 fern-11823 grove-64730 harbor-27591 ivy-83046 jasper-45918",
+        "log_sha256": "cdd4d9ef8ba8ccfc2cb7ee265402aa2216993e99faf0b0fc696fd2f5a34c4bbe"
+      },
+      "after": {
+        "native_passes": 1,
+        "query": [
+          344978,
+          344997
+        ],
+        "mode": "current_q",
+        "evaluation_begin": 344960,
+        "scored_layers": 10,
+        "cold_layer_pages": 7238,
+        "prefill_pressure_total": 19,
+        "output_pressure": 0,
+        "map_coverage": {
+          "codes": 20,
+          "pairs": 200,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "qsa_coverage": {
+          "codes": 20,
+          "pairs": 199,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            9,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "hits": 20,
+        "exact_order": true,
+        "completion_tokens": 148,
+        "finish": "stop",
+        "answer": "wind-43821 anvil-99038 owl-7294 river-33339 reed-16470 sunset-35207 delta-27909 maple-77873 storm-26260 quartz-50847 wren-68412 clover-87900 lagoon-51460 silk-11210 flint-68966 shell-35018 orchid-30912 plum-20376 topaz-14359 lantern-56606",
+        "log_sha256": "22ec651a001a2a2cfe13161697c10c0283616617f71ae21c9716ed31df2a65a0"
+      },
+      "request": {
+        "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+        "temperature": 0,
+        "seed": 17,
+        "max_tokens": 8192,
+        "reasoning_effort": "off",
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "repeat": {
+        "hits": 20,
+        "exact_order": true,
+        "finish": "stop",
+        "same_answer": true,
+        "log_sha256": "a16a68694615ac51d0efb0830a7efb07fc05621d04f6cfaa8a90dd64a0a6a7dc"
+      }
+    },
+    {
+      "case": "32k-xhigh",
+      "prompt_sha256": "b1c1dca066b1377d66b2498e731e7ef8f29fdd4ee66eb99ebd58c78566469765",
+      "tokens": 345004,
+      "question": [
+        344979,
+        344998
+      ],
+      "before": {
+        "native_passes": 2,
+        "query": [
+          17,
+          344998
+        ],
+        "mode": "prefill",
+        "evaluation_begin": -1,
+        "scored_layers": 0,
+        "cold_layer_pages": 0,
+        "prefill_pressure_total": 38,
+        "output_pressure": 0,
+        "map_coverage": null,
+        "qsa_coverage": null,
+        "hits": 6,
+        "exact_order": false,
+        "completion_tokens": 6304,
+        "finish": "stop",
+        "answer": "wind-43821 anvil-99038 owl-7294 river-33339 reed-16470 delta-27909 maple-72909 storm-25209 quartz-85209 larch-68209 birch-41265 cedar-58374 aspen-19730 rowan-86412 willow-33058 juniper-70941 hazel-25683 alder-94127 flint-61508",
+        "log_sha256": "b1e3bfb50aa90072c861c480e772e32ae40fc5e22e9776919d52d9de02e274e2"
+      },
+      "after": {
+        "native_passes": 1,
+        "query": [
+          344979,
+          344998
+        ],
+        "mode": "current_q",
+        "evaluation_begin": 344960,
+        "scored_layers": 10,
+        "cold_layer_pages": 7036,
+        "prefill_pressure_total": 19,
+        "output_pressure": 0,
+        "map_coverage": {
+          "codes": 20,
+          "pairs": 200,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "qsa_coverage": {
+          "codes": 20,
+          "pairs": 191,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            6,
+            9,
+            9,
+            9,
+            9,
+            9,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "hits": 20,
+        "exact_order": true,
+        "completion_tokens": 398,
+        "finish": "stop",
+        "answer": "wind-43821 anvil-99038 owl-7294 river-33339 reed-16470 sunset-35207 delta-27909 maple-77873 storm-26260 quartz-50847 wren-68412 clover-87900 lagoon-51460 silk-11210 flint-68966 shell-35018 orchid-30912 plum-20376 topaz-14359 lantern-56606",
+        "log_sha256": "2a65d0499c4624a82d87e87218f92619aacd98aa930b627cf7012288e6d82d6a"
+      },
+      "request": {
+        "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+        "temperature": 0,
+        "seed": 17,
+        "max_tokens": 8192,
+        "reasoning_effort": "xhigh",
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        }
+      },
+      "repeat": {
+        "hits": 20,
+        "exact_order": true,
+        "finish": "stop",
+        "same_answer": true,
+        "log_sha256": "7bff77a2d8f1c6f8ccfea9516446ce230a3f18f474fd8dc6360d7804fd7ee578"
+      }
+    },
+    {
+      "case": "16k-off",
+      "prompt_sha256": "346c57a019f5b29bd26587361deed00491f7a8b13073011b01e1c9310290ed30",
+      "tokens": 345004,
+      "question": [
+        344978,
+        344997
+      ],
+      "before": {
+        "native_passes": 1,
+        "query": [
+          16,
+          344997
+        ],
+        "mode": "prefill",
+        "evaluation_begin": -1,
+        "scored_layers": 0,
+        "cold_layer_pages": 0,
+        "prefill_pressure_total": 171,
+        "output_pressure": 0,
+        "map_coverage": null,
+        "qsa_coverage": null,
+        "hits": 0,
+        "exact_order": false,
+        "completion_tokens": 103,
+        "finish": "stop",
+        "answer": "windy 4471 2839 7714 3058 6620 9183 5547 8206 1394 7762 4015 6683 2951 8830 3476 5109 7248 1635 9902 4587",
+        "log_sha256": "9532a40f2e82a260b7f9153a42efb7ccaee7d49a42ec82471cafba0b7b88fe8b"
+      },
+      "after": {
+        "native_passes": 1,
+        "query": [
+          344978,
+          344997
+        ],
+        "mode": "current_q",
+        "evaluation_begin": 344960,
+        "scored_layers": 10,
+        "cold_layer_pages": 2070,
+        "prefill_pressure_total": 171,
+        "output_pressure": 0,
+        "map_coverage": {
+          "codes": 20,
+          "pairs": 200,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "qsa_coverage": {
+          "codes": 20,
+          "pairs": 200,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "hits": 4,
+        "exact_order": false,
+        "completion_tokens": 30,
+        "finish": "stop",
+        "answer": "wind-43821 storm-26260 lantern-56606 topaz-14359",
+        "log_sha256": "a200850958b430dfd57b2baf83205065f95cca190df23ca0244a7fd88f11c359"
+      },
+      "request": {
+        "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+        "temperature": 0,
+        "seed": 17,
+        "max_tokens": 8192,
+        "reasoning_effort": "off",
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    },
+    {
+      "case": "16k-xhigh",
+      "prompt_sha256": "b1c1dca066b1377d66b2498e731e7ef8f29fdd4ee66eb99ebd58c78566469765",
+      "tokens": 345004,
+      "question": [
+        344979,
+        344998
+      ],
+      "before": {
+        "native_passes": 1,
+        "query": [
+          17,
+          344998
+        ],
+        "mode": "prefill",
+        "evaluation_begin": -1,
+        "scored_layers": 0,
+        "cold_layer_pages": 0,
+        "prefill_pressure_total": 171,
+        "output_pressure": 0,
+        "map_coverage": null,
+        "qsa_coverage": null,
+        "hits": 0,
+        "exact_order": false,
+        "completion_tokens": 459,
+        "finish": "stop",
+        "answer": "wind 43821\n\n（档案中只出现了 1 个验证码，未找到其余 19 个。）",
+        "log_sha256": "16319838df5ae77ac26e722dd7ad3367d6fb66328d8a2879a9b0a6e1b40ded30"
+      },
+      "after": {
+        "native_passes": 1,
+        "query": [
+          344979,
+          344998
+        ],
+        "mode": "current_q",
+        "evaluation_begin": 344960,
+        "scored_layers": 10,
+        "cold_layer_pages": 2076,
+        "prefill_pressure_total": 171,
+        "output_pressure": 0,
+        "map_coverage": {
+          "codes": 20,
+          "pairs": 200,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "qsa_coverage": {
+          "codes": 20,
+          "pairs": 200,
+          "layers": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
+        },
+        "hits": 4,
+        "exact_order": false,
+        "completion_tokens": 378,
+        "finish": "stop",
+        "answer": "wind-43821 orchid-30912 topaz-14359 lantern-56606",
+        "log_sha256": "e59b90041c6211230786b5bdc7255a74066c7ade6862401046339e74c2b4d488"
+      },
+      "request": {
+        "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+        "temperature": 0,
+        "seed": 17,
+        "max_tokens": 8192,
+        "reasoning_effort": "xhigh",
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        }
+      }
+    }
+  ],
+  "ruler": {
+    "fixture_sha256": "57ee64ad488d475f42ea7529cfa9e17a5a23c3c976eeb47c5437098114569e77",
+    "checked_prompts": 130,
+    "identical_inputs": 130,
+    "identical_query_spans": 130,
+    "live_http": {
+      "cases": 13,
+      "same_answers": 13,
+      "explicit": 93.846154,
+      "auto": 93.846154,
+      "tasks": {
+        "niah_single_1": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "niah_single_2": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "niah_single_3": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "niah_multikey_1": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "niah_multikey_2": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "niah_multikey_3": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "niah_multivalue": {
+          "auto": 50.0,
+          "explicit": 50.0
+        },
+        "niah_multiquery": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "vt": {
+          "auto": 80.0,
+          "explicit": 80.0
+        },
+        "cwe": {
+          "auto": 90.0,
+          "explicit": 90.0
+        },
+        "fwe": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "qa_1": {
+          "auto": 100.0,
+          "explicit": 100.0
+        },
+        "qa_2": {
+          "auto": 100.0,
+          "explicit": 100.0
+        }
+      }
+    }
+  },
+  "wrap": [
+    {
+      "history_reuse": false,
+      "requests": [
+        "KVMEM_LAYER_REQUEST request=1 reuse=0 query_begin=53001 query_end=53049 evaluation_begin=52992 prompt_end=53055 mode=current_q pins=2 probe=0 replay=0",
+        "KVMEM_LAYER_REQUEST request=2 reuse=0 query_begin=-1 query_end=-1 evaluation_begin=-1 prompt_end=53199 mode=append pins=0 probe=0 replay=0"
+      ],
+      "finish": "length"
+    },
+    {
+      "history_reuse": true,
+      "requests": [
+        "KVMEM_LAYER_REQUEST request=1 reuse=0 query_begin=53001 query_end=53049 evaluation_begin=52992 prompt_end=53055 mode=current_q pins=2 probe=0 replay=0",
+        "KVMEM_LAYER_REQUEST request=2 reuse=53182 query_begin=-1 query_end=-1 evaluation_begin=-1 prompt_end=53199 mode=append pins=2 probe=0 replay=0"
+      ],
+      "finish": "length"
+    }
+  ]
+}

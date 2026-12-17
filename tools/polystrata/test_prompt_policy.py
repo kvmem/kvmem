@@ -11,9 +11,11 @@ from unittest import mock
 
 SOURCE = Path(os.environ.get("POLYSTRATA_SOURCE", Path(__file__).resolve().parents[2] / "backends/polystrata/terminal"))
 sys.path.insert(0, str(SOURCE))
-from serve import runconfig, server
+from serve import kvmem, runconfig, server
 from serve.frontend import ChatTemplate
 from serve.kvmem import Prompt
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 
 class PromptPolicy(unittest.TestCase):
@@ -22,6 +24,54 @@ class PromptPolicy(unittest.TestCase):
         self.engine = server.MockEngine(self.tok, "ok", max_context=512)
         self.svc = server.Service(self.engine, self.tok, ChatTemplate(SOURCE / "serve/chat_template.jinja"))
         self.addCleanup(self.svc.drop_embeddings)
+
+    def test_working_set_exact_spans_and_continuation(self):
+        self.engine.info = {"kvmem": 1}
+        turns = [("user", "look at demo.py"), ("assistant", "read"), ("tool", "port=10870"),
+                 ("assistant", "done"), ("user", "Which port?")]
+        messages = [dict(role=role, content=body) for role, body in turns]
+        messages[1]["tool_calls"] = [{"function": {"name": "read", "arguments": '{"path":"demo.py"}'}}]
+        text = "".join(f"<|im_start|>{role}\n{body}<|im_end|>\n" for role, body in turns)
+        ids = Prompt(self.tok.encode(text + "<|im_start|>assistant\n", parse_special=True), (0, 0), "alice")
+        pins = kvmem.WorkingSet(self.tok, {"read_steps": 20})
+        pins.attach(ids, messages)
+        (b, e), = ids.kvmem_working_set
+        self.assertEqual(self.tok.decode(ids[b:e]), "<|im_start|>tool\nport=10870<|im_end|>")
+        self.assertEqual(ids[b:e].kvmem_working_set, ((0, e-b),))
+        self.assertFalse(ids[b+1:].kvmem_working_set)
+        self.engine.turn_ids = set()
+        for continuation in (False, True):
+            key = server.StrataEngine.turn_key(self.engine, ids + [1], continuation=continuation)
+            self.assertIn(f" working_set={b}:{e}", key)
+            self.assertNotIn("tool_result=1", key)
+        # A same-size history rewrite or unmatched markers must clear the old plan.
+        messages[1]["tool_calls"][0]["function"]["name"] = "noop"
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+        pins.attach(ids, messages[:-2])
+        self.assertFalse(ids.kvmem_working_set)
+
+    def test_working_set_reads_wait_until_history_and_preserve_parallel_order(self):
+        calls = [{"function": {"name": name, "arguments": {"file_path": "demo.py"}}}
+                 for name in ("noop", "read")]
+        messages = [{"role": "assistant", "tool_calls": calls}, {"role": "tool"}, {"role": "tool"}]
+        text = "<|im_start|>assistant\ncalls<|im_end|>\n<|im_start|>tool\nfirst<|im_end|>\n<|im_start|>tool\nsecond<|im_end|>\n"
+        ids = Prompt(self.tok.encode(text, parse_special=True), (0, 0))
+        pins = kvmem.WorkingSet(self.tok, {"read_steps": 2})
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+        tail = self.tok.encode("<|im_start|>assistant\n<parameter=command>sed -i test</parameter><|im_end|>\n",
+                               parse_special=True)
+        ids += tail
+        messages.append({"role": "assistant"})
+        pins.attach(ids, messages)
+        (b, e), = ids.kvmem_working_set
+        self.assertIn("second", self.tok.decode(ids[b:e]))
+        ids += tail
+        messages.append({"role": "assistant"})
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+
 
     def test_startup_settings_reject_even_lazy_kvmem(self):
         for lazy in (False, True):
@@ -130,6 +180,101 @@ class PromptPolicy(unittest.TestCase):
                     server.model_settings(server.run_config(path))
 
 
+class SingleTurnQuery(unittest.TestCase):
+    def setUp(self):
+        self.tok = server.ByteTokenizer()
+        self.engine = server.MockEngine(self.tok, "ok", max_context=4096)
+        self.engine.info = dict(kvmem=1, recall_strategy="layerwise", kvmem_budget=512,
+                                kvmem_reserve=192, kvmem_block_tokens=32, kvmem_sink_tokens=32,
+                                max_evaluation_tokens=128)
+        self.svc = server.Service(self.engine, self.tok, ChatTemplate(SOURCE / "serve/chat_template.jinja"))
+        self.addCleanup(self.svc.drop_embeddings)
+
+    def prepare(self, text, *, prefix=(), role="user", **options):
+        messages = [*prefix, {"role": role, "content": text}]
+        req = {"prompt_cache_key": "doc", **options}
+        ids, _, _ = self.svc.prepare(messages, None, {"enable_thinking": False}, 32, req=req)
+        return ids
+
+    def query(self, ids):
+        return self.tok.decode(ids[slice(*ids.kvmem_query)])
+
+    def test_only_metadata_changes_and_explicit_query_wins(self):
+        text = "x" * 900 + "\n\n请按顺序列出全部编号。"
+        auto = self.prepare(text)
+        whole = self.prepare(text, kvmem_query=dict(message=0, start=0, end=len(text)))
+        self.assertEqual(self.query(whole), text)
+        self.assertEqual(self.query(auto), "请按顺序列出全部编号。")
+        self.assertEqual(auto, whole)
+        self.assertEqual(auto.kvmem_owner, "doc")
+        self.assertEqual(auto.kvmem_canonical_end, whole.kvmem_canonical_end)
+        self.assertEqual(auto.kvmem_user_anchor_spans, whole.kvmem_user_anchor_spans)
+        forced = self.prepare(text, kvmem_query={"tokens": [800, 807]})
+        self.assertEqual(forced.kvmem_query, (800, 807))
+        self.assertEqual(forced, auto)
+
+    def test_task_boundaries_after_system_prefix(self):
+        for separator, task in [("\n", "Who signed it?"), ("\n", "第几页？"),
+                                ("\r\n", "Question: where?\r\nAnswer in JSON."),
+                                ("\n", "问题：谁负责？\n只输出人名。"),
+                                ("\r\n \r\n", "List the IDs.\nUse commas.")]:
+            with self.subTest(task=task):
+                text = "x" * 900 + separator + task
+                ids = self.prepare(text, prefix=[{"role": "system", "content": "Be concise."}])
+                self.assertEqual(self.query(ids), task)
+
+    def test_aligned_fallback_accounts_for_the_template_and_rolling_page(self):
+        ids = self.prepare("x" * 900)
+        begin, end = ids.kvmem_query
+        self.assertGreaterEqual(begin, 512)
+        self.assertEqual(begin % 32, 0)
+        self.assertLess(end, len(ids))
+        self.assertLessEqual(len(ids) - begin, 128)
+        self.assertGreater(len(ids) - begin + 32, 128)
+        self.engine.info["kvmem_sink_tokens"] = 448
+        ids = self.prepare("x" * 900)
+        begin, end = ids.kvmem_query
+        self.assertEqual((end - 1) // 32, begin // 32)
+        self.engine.info["max_evaluation_tokens"] = 16
+        self.assertEqual(self.query(self.prepare("x" * 900)), "x" * 900)
+
+    def test_keep_bpe_token_straddling_task_and_partial_utf8_at_tile_start(self):
+        # The first byte in the tile completes a character from an earlier page.
+        pieces = {0: b"x", 1: b"\x80", 2: b"\n\nWhat", 3: b"?"}
+        tok = mock.Mock()
+        tok.token_bytes.side_effect = pieces.__getitem__
+        ids = Prompt([0] * 896 + [1] + [0] * 95 + [2, 3] + [0] * 30, (6, 994))
+        kvmem.single_turn_query(tok, ids, self.engine.info)
+        self.assertEqual(ids.kvmem_query, (992, 994))
+        self.assertEqual(tok.token_bytes.call_count, 98)
+        tok.encode.assert_not_called()
+
+    def test_reasoning_wrap_cannot_extend_the_projection_past_the_worker_limit(self):
+        text = "x" * 900 + "\n\nWho?"
+        original = self.prepare(text)
+        begin, end = original.kvmem_query
+        room = begin // 32 * 32 + 128 - len(original)
+        at_limit = original + [42] * room
+        self.assertEqual(at_limit.kvmem_query, (begin, end))
+        continuation = at_limit + [42]
+        self.assertEqual(continuation.kvmem_query, (0, 0))
+        self.assertEqual(continuation.kvmem_owner, original.kvmem_owner)
+        self.assertFalse(continuation.kvmem_tool_result)
+        self.assertEqual(original.kvmem_query, (begin, end))
+        explicit = self.prepare(text, kvmem_query={"tokens": [begin, end]})
+        self.assertEqual((explicit + [42] * (room + 1)).kvmem_query, (begin, end))
+
+    def test_short_multiturn_tool_and_legacy_are_unchanged(self):
+        short = "x" * 550 + "\n\nWho?"
+        self.assertEqual(self.query(self.prepare(short)), short)
+        text = "x" * 900 + "\n\nWho?"
+        prior = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+        self.assertEqual(self.query(self.prepare(text, prefix=prior)), text)
+        self.assertEqual(self.prepare(text, prefix=prior, role="tool").kvmem_query, (0, 0))
+        self.engine.info["recall_strategy"] = "legacy"
+        self.assertEqual(self.query(self.prepare(text)), text)
+
+
 class PromptPolicyHTTP(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="poly-prompt-policy-")
@@ -154,6 +299,24 @@ class PromptPolicyHTTP(unittest.TestCase):
             response = error
         with response:
             return response.code, json.load(response)
+
+    def test_single_turn_task_reaches_engine_without_client_hint(self):
+        self.engine.max_context = 4096
+        self.engine.info.update(recall_strategy="layerwise", kvmem_budget=512, kvmem_reserve=192,
+                                kvmem_block_tokens=32, kvmem_sink_tokens=32, max_evaluation_tokens=128)
+        text = "x" * 900 + "\n\nList all names."
+        messages = [{"role": "user", "content": text}]
+        for path, request in (
+            ("/v1/chat/completions", {"messages": messages, "max_tokens": 32}),
+            ("/v1/messages", {"messages": messages, "max_tokens": 32}),
+            ("/v1/responses", {"input": text, "store": False, "max_output_tokens": 32}),
+        ):
+            with self.subTest(path=path), mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as run:
+                status, response = self.request(path, request)
+                self.assertEqual(status, 200, response)
+                ids = run.call_args.args[0]
+                self.assertIn(text, self.engine.tok.decode(ids))
+                self.assertEqual(self.engine.tok.decode(ids[slice(*ids.kvmem_query)]), "List all names.")
 
     def test_config_rejection_does_not_write_config_or_backup(self):
         for args in ([], ["--kvmem-budget", "128"]):

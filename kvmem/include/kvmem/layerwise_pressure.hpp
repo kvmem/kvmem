@@ -8,7 +8,7 @@
 
 namespace kvmem {
 
-enum class LayerwisePrefillScorer { Attention, Lift };
+enum class LayerwisePrefillScorer { Attention, Lift, IndexerRaw };
 inline constexpr size_t layerwise_lift_buckets = 14;
 
 struct LayerwisePrefillOptions {
@@ -18,6 +18,11 @@ struct LayerwisePrefillOptions {
     uint32_t stride = 32; // zero samples the last row only, as upstream
     double half_life = 8192;
     LayerwisePrefillScorer scorer = LayerwisePrefillScorer::Attention;
+    // First local causal length with more complete groups than native top-k.
+    uint64_t competitive_tokens = 0;
+    // IndexerRaw only. Zero keeps the original vLLM sum. Positive selects
+    // a decayed mean per visible sample. Age is measured in original tokens.
+    uint32_t indexer_half_life = 0;
 };
 struct LayerwisePrefillValue {
     uint64_t original_start = 0;
@@ -35,6 +40,7 @@ struct LayerwisePrefillSnapshot {
     SessionIdentity session;
     std::vector<LayerwisePrefillState> layers;
     LayerwisePrefillScorer scorer = LayerwisePrefillScorer::Attention;
+    uint32_t indexer_half_life = 0;
 };
 struct LayerwisePrefillMass {
     uint32_t model_layer = 0;
@@ -83,6 +89,11 @@ public:
     // Optional tail_blocks pins up to that many trailing resident blocks per
     // layer within the remaining budget (clamped after sink/mandatory blocks).
     std::vector<LayerwisePressureChoice> select(const LayerwiseMemoryCatalog&,
+        const std::vector<uint64_t>& mandatory, uint64_t budget_tokens,
+        uint32_t sink_blocks = 0, uint32_t tail_blocks = 0) const;
+    // At import only, admit newly mandatory, sealed archive pages alongside
+    // the previous view. Ordinary Pressure remains strictly resident-only.
+    std::vector<LayerwisePressureChoice> select_restore(const LayerwiseMemoryCatalog&,
         const std::vector<uint64_t>& mandatory, uint64_t budget_tokens,
         uint32_t sink_blocks = 0, uint32_t tail_blocks = 0) const;
 private:

@@ -7,6 +7,7 @@ add_library(kvmem
     src/host/layerwise_scoring.cpp
     src/host/layerwise_query.cpp
     src/host/layerwise_request.cpp
+    src/host/qsa_indexer.cpp
     src/host/layerwise_selection.cpp
     src/host/layerwise_probe_selection.cpp
     src/host/layerwise_memory.cpp
@@ -135,6 +136,7 @@ kvmem_add_test(graph_recall_test)
 kvmem_add_test(layerwise_scoring_test)
 kvmem_add_test(layerwise_query_test)
 kvmem_add_test(layerwise_request_test)
+kvmem_add_test(qsa_indexer_test)
 kvmem_add_test(layerwise_pressure_test)
 kvmem_add_test(layerwise_lift_test)
 kvmem_add_test(layerwise_output_scope_test)
