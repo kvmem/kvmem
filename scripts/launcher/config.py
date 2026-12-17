@@ -135,7 +135,7 @@ NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPT
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
                         '--attn-requant', '--expert-swaps', '--ram-experts-mib', MCP_OPTIONS['polystrata']}}
-NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
+NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16', '--batch-mtp'}}
 
 
 def without_secrets(data):
@@ -380,8 +380,10 @@ def normalize(data, backends, *, path_root=None):
         if flag == '--elastic-headroom-mib' and args[index] == 'auto':
             index += 1
             continue
-        if flag == '--ram-experts-mib' and args[index] in ('-2', '-1'):
-            # Native automatic budget and mmap-only modes use these sentinels.
+        if flag == '--ram-experts-mib':
+            # Native atoll accepts ASCII digits. Preserve auto (-2) and mapped (-1) modes.
+            if args[index] not in ('-2', '-1') and not re.fullmatch(r'[0-9]{1,6}', args[index]):
+                raise ValueError('--ram-experts-mib must be -2, -1 or 0..999999 in ASCII digits')
             index += 1
             continue
         if not re.fullmatch(r'\d{1,6}', args[index]):

@@ -263,8 +263,8 @@
     "upstream": "v0.2.20-poly.13",
     "base_commit": "7c055a76967ea96006c82a996472f66daf0cad96",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 22-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend. Opt-in native Layerwise for single-device CUDA qwen4exp with text, RAM, original positions, F16/Q8_0 and ordinary decode.",
-    "patched_tree": "7ca28d2b067576dcb89a8aa9493920a609fd9077",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.13 (7c055a76) with a 24-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend. Opt-in native Layerwise for single-device CUDA qwen4exp with text, RAM, original positions, F16/Q8_0 and ordinary decode. Opt-in Windows HIP single-request Qwen4 decode for discrete wave32 RDNA 3 and 4.",
+    "patched_tree": "1bd26ad53d61b632dab7308fb7a2e9a623b1d1b6",
     "patches": [
       {
         "id": "kvmem-core",
@@ -483,6 +483,26 @@
         ],
         "after_tree": "7ca28d2b067576dcb89a8aa9493920a609fd9077",
         "source": "Accelerate managed Qwen4 single-request decode and small-batch projections on qualified Windows CUDA profiles. Separate host PLE and expert refill policies from per-operation device capabilities."
+      },
+      {
+        "id": "hip-qwen4-solo",
+        "path": "backends/patches/polystrata-poly13-hip-qwen4-solo.patch",
+        "sha256": "5b9d84f1d33bd2fe8dea5e7a07f2352d03716305609d86d5f117eb1981183078",
+        "requires": [
+          "qwen4-fast-solo"
+        ],
+        "after_tree": "d019ac0ce4f8261fc864f12ce62ce0e47da71386",
+        "source": "Opt-in Windows HIP Qwen4 single-writer decode with buffered PLE, DMTP prefetch, wave32 Top-K, packed CPU expert rows, GR and output projections. Keep AMD memory policy."
+      },
+      {
+        "id": "qwen4-batch-mtp",
+        "path": "backends/patches/polystrata-poly13-qwen4-batch-mtp.patch",
+        "sha256": "f45f1e627384ef64c45458a66225af184c241112e0f20db77967d20e91378a32",
+        "requires": [
+          "hip-qwen4-solo"
+        ],
+        "after_tree": "1bd26ad53d61b632dab7308fb7a2e9a623b1d1b6",
+        "source": "Opt-in managed Qwen4 batch MTP for 2 to 8 CUDA slots with Q8_0 KV. Commit only accepted rows and keep per-request draft counters across slot transitions."
       }
     ]
   }

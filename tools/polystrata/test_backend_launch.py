@@ -351,6 +351,63 @@ class BackendLaunch(unittest.TestCase):
                         self.assertEqual(int(cfg["args"][i+1]), max(4, n+1))
                     self.assertTrue(BATCH_KEYS.isdisjoint(os.environ))
 
+    def test_qwen4_batch_mtp_launch(self):
+        self.write_arch("qwen4exp")
+        base = ["--gpu", "GPU-12345678", "--kv-type", "q8_0"]
+        caps = {"model_architectures": ["qwen4exp"]}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for n in (2, 4, 8):
+                options = base + ["--concurrency", str(n), "--mtp-drafts", "3"]
+                preview = self.invoke(options + ["--batch-mtp"])
+                self.assertIs(preview["kvmem_batch_mtp"], True)
+                self.assertEqual(preview["args"].count("--batch-mtp"), 1)
+                self.assertIn("--kvmem-mtp", preview["args"])
+                self.assertEqual(preview["args"][preview["args"].index("--window") + 1], "4")
+            with self.assertRaises(SystemExit):
+                self.invoke(options + ["--batch-mtp"], dry=False)
+            caps["qwen4_batch_mtp"] = True
+            for extra in (["--batch-mtp"], ["--", "--batch-mtp", "--batch-mtp-cap", "4"]):
+                live = self.invoke(options + extra, dry=False, devices="0, GPU-12345678\n")
+                self.assertEqual(live["args"].count("--batch-mtp"), 1)
+                self.assertIn("--kvmem-mtp", live["args"])
+            self.assertIn("--batch-mtp-cap", live["args"])
+
+    def test_batch_mtp_console_contract(self):
+        from launcher.config import normalize
+        from launcher.worker import require_launch_features
+
+        def validate(backend, args):
+            payload = {"schema_version": 1, "parameters": {"Backend": backend, "WorkerArgs": args}}
+            return normalize(payload, ["polystrata", "llamacpp", "ninfer"])["parameters"]
+
+        flags = ["--elastic-experts-headroom", "--batch-mtp"]
+        params = validate("polystrata", flags)
+        self.assertEqual(params["WorkerArgs"], flags)
+        with self.assertRaisesRegex(ValueError, "batch-mtp"):
+            require_launch_features({}, params)
+        require_launch_features({"qwen4_batch_mtp": True}, params)
+        for backend in ("llamacpp", "ninfer"):
+            with self.assertRaises(ValueError):
+                validate(backend, ["--batch-mtp"])
+        with self.assertRaises(ValueError):
+            validate("polystrata", flags + ["--batch-mtp"])
+
+    def test_batch_mtp_requires_compatible_model_and_options(self):
+        gpu = ["--gpu", "GPU-12345678"]
+        base = gpu + ["--batch-mtp", "--concurrency", "2", "--kv-type", "q8_0", "--mtp-drafts", "1"]
+        self.write_arch("qwen35moe")
+        with self.assertRaises(SystemExit):
+            self.invoke(base)
+        self.write_arch("qwen4exp")
+        for extra in (["--concurrency", "1"], ["--kv-type", "f16"], ["--mtp-drafts", "0"],
+                      ["--backend", "hip", "--gpu", "0"], ["--prefill", "2"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.invoke(base + extra)
+        with mock.patch.dict(os.environ, STRATA_BATCH_MTP="1"):
+            with self.assertRaises(SystemExit):
+                self.invoke(gpu)
+            self.assertIn("--batch-mtp", self.invoke(base)["args"])
+
     def test_async_capture_exclusions_and_overrides(self):
         gpu = ["--gpu", "GPU-12345678"]
         batch = ["--concurrency", "4", "--kv-type", "q8_0"]

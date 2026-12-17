@@ -5,6 +5,10 @@
 #if defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT)
 #include <cuda.h>
 #endif
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT) && \
+    (!defined(CUDART_VERSION) || CUDART_VERSION < 12080)
+#define KVMEM_CUDA_STREAM_EVENT_PROBE 1
+#endif
 #include <math_constants.h>
 #include <algorithm>
 #include <array>
@@ -159,10 +163,22 @@ __global__ void pack_current_query(const unsigned char* input, half* output, uns
 struct PageSoftmaxCuda::Impl {
     int device;
     cudaStream_t stream=nullptr;
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+    cudaEvent_t probe=nullptr;
+#endif
     Buffer queries,means,logits,norms,output;
     uint32_t max_batch=64;
     explicit Impl(int device):device(device) {
-        DeviceBinding binding(device); checked(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        DeviceBinding binding(device);
+        checked(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+        const cudaError_t err=cudaEventCreateWithFlags(&probe,cudaEventDisableTiming);
+        if (err!=cudaSuccess) {
+            cudaStreamDestroy(stream);
+            stream=nullptr;
+            checked(err);
+        }
+#endif
     }
     ~Impl() {
         DeviceBinding binding(device);
@@ -172,6 +188,9 @@ struct PageSoftmaxCuda::Impl {
             if(buffer->data && !buffer->borrowed) cudaFree(buffer->data);
             buffer->data=nullptr; buffer->capacity=0;
         }
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+        if (probe) cudaEventDestroy(probe);
+#endif
         cudaStreamDestroy(stream);
     }
 };
@@ -316,6 +335,16 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
     checked(cudaStreamIsCapturing(stream,&capture));
     if (capture!=cudaStreamCaptureStatusNone)
         throw std::invalid_argument("native Query selection requires an eager CUDA boundary");
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+    // Older runtimes cannot query the stream device. Recording requires the
+    // stream and the event created on the scorer device to share a context.
+    const cudaError_t err=cudaEventRecord(w.probe,stream);
+    if (err==cudaErrorInvalidResourceHandle) {
+        (void)cudaGetLastError();
+        throw std::invalid_argument("native Query stream does not match the scoring CUDA context");
+    }
+    checked(err);
+#else
     int stream_device=-1;
 #if defined(__HIP_PLATFORM_AMD__)
     checked(hipStreamGetDevice(stream,&stream_device));
@@ -333,6 +362,7 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
     checked(cudaStreamGetDevice(stream,&stream_device));
 #endif
     if (stream_device!=w.device) throw std::invalid_argument("native Query stream belongs to a different device");
+#endif
 #if defined(__HIP_PLATFORM_AMD__)
     hipPointerAttribute_t attributes{};
     checked(hipPointerGetAttributes(&attributes,q.data));

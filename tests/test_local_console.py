@@ -816,7 +816,7 @@ class ConsoleTests(unittest.TestCase):
             }, ['polystrata', 'llamacpp'])['parameters'].get('WorkerArgs', [])
 
         self.assertEqual(normalize('polystrata', []), [])
-        for value in ('-2', '-1', '0', '8192'):
+        for value in ('-2', '-1', '0', '8192', '999999'):
             with self.subTest(value=value):
                 self.assertEqual(normalize('polystrata', [flag, value]), [flag, value])
 
@@ -825,6 +825,9 @@ class ConsoleTests(unittest.TestCase):
             ('polystrata', [flag, '-3']),
             ('polystrata', [flag, 'auto']),
             ('polystrata', [flag, '1000000']),
+            ('polystrata', [flag, '８１９２']),
+            ('polystrata', [flag, '12３4']),
+            ('polystrata', [flag, '-１']),
             ('polystrata', [flag, '8192', flag, '-1']),
             ('llamacpp', [flag, '8192']),
         ):
