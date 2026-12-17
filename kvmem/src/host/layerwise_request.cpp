@@ -1,4 +1,5 @@
 #include "kvmem/layerwise_request.hpp"
+#include <chrono>
 #include "kvmem/raw_kv_store.hpp"
 #include "kvmem/layerwise_pressure.hpp"
 #include "kvmem/layerwise_probe_selection.hpp"
@@ -8,6 +9,40 @@
 #include <set>
 
 namespace kvmem {
+bool LayerwiseRestoreKey::operator==(const LayerwiseRestoreKey& other) const {
+    return history==other.history && window==other.window && budget==other.budget &&
+           versions==other.versions && mandatory==other.mandatory && layers==other.layers;
+}
+
+PreparedLayerwiseRestore::PreparedLayerwiseRestore(LayerwiseRestoreKey key,
+                                                   std::function<LayerwiseWindows()> compute)
+    : key_(std::move(key)) {
+    if (!key_.history.valid || key_.layers.empty() || !key_.budget || key_.window<key_.budget ||
+        key_.versions.empty() || !compute)
+        throw std::invalid_argument("invalid prepared restore key");
+    result_=std::async(std::launch::async,[job=std::move(compute)]() mutable {
+        // Release snapshot leases as soon as the job finishes, even when
+        // its result remains parked until a later request.
+        auto run=std::move(job);
+        return run();
+    });
+}
+bool PreparedLayerwiseRestore::ready() const {
+    return result_.valid() && result_.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+}
+LayerwiseWindows PreparedLayerwiseRestore::claim(const LayerwiseRestoreKey& key) {
+    if (!result_.valid() || !(key==key_)) return {};
+    auto windows=result_.get();
+    if (windows.size()!=key.layers.size() || windows.front().empty()) return {};
+    for (const auto& pages:windows) {
+        if (pages.size()!=windows.front().size() || pages.back()>=key.versions.size() ||
+            !std::is_sorted(pages.begin(),pages.end()) ||
+            std::adjacent_find(pages.begin(),pages.end())!=pages.end() ||
+            !std::includes(pages.begin(),pages.end(),key.mandatory.begin(),key.mandatory.end())) return {};
+    }
+    return windows;
+}
+
 namespace {
 [[noreturn]] void fail(MemoryErrorCode c, const char* text) { throw MemoryError(c, text); }
 bool same_history(const MemoryStamp& a, const MemoryStamp& b) {
@@ -160,6 +195,17 @@ void LayerwiseQueryRequest::projected(const LayerwiseQueryIdentity& i, uint64_t 
         }
     } catch (...) { abort(); throw; }
 }
+void LayerwiseQueryRequest::projected_indexer(const LayerwiseQueryIdentity& i, uint32_t model,
+                                                const IndexerScores& scores) {
+    check(i); require(LayerwiseRequestPhase::Projecting);
+    if (current().model_layer != model || !scoring_)
+        fail(MemoryErrorCode::InvalidPlan,"unexpected native indexer layer");
+    try {
+        progress_.projected(i,model,i.evaluation.begin,i.evaluation.end-i.evaluation.begin);
+        scoring_->indexer(i,scores);
+    } catch (...) { abort(); throw; }
+}
+
 void LayerwiseQueryRequest::projected_native(const LayerwiseQueryIdentity& i, uint64_t begin,
     NativeCurrentLayerQuery q, const LayerwiseQuerySelection::NativeScorer& scorer) {
     check(i); require(LayerwiseRequestPhase::Projecting);

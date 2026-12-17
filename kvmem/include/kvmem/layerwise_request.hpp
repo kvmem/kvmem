@@ -3,10 +3,34 @@
 #include "layerwise_memory.hpp"
 #include "layerwise_selection.hpp"
 #include <memory>
+#include <future>
 
 namespace kvmem {
 
 struct LayerwiseProbeHistorySelection;
+
+// A prediction is tied to one accepted prefix. None of the background
+// closures may borrow a mutable engine or its current resident maps.
+struct LayerwiseRestoreKey {
+    MemoryStamp history;
+    uint64_t window = 0, budget = 0;
+    std::vector<uint64_t> versions, mandatory;
+    std::vector<uint32_t> layers;
+    bool operator==(const LayerwiseRestoreKey&) const;
+};
+using LayerwiseWindows = std::vector<std::vector<uint64_t>>;
+
+// Mirrors decode_query_capture._precompute and prepared_restore._precomputed.
+// The worker only ranks and picks. The engine claims once before any KV move.
+class PreparedLayerwiseRestore {
+public:
+    PreparedLayerwiseRestore(LayerwiseRestoreKey, std::function<LayerwiseWindows()>);
+    LayerwiseWindows claim(const LayerwiseRestoreKey&);
+    bool ready() const;
+private:
+    LayerwiseRestoreKey key_;
+    std::future<LayerwiseWindows> result_;
+};
 
 struct LayerwiseRequestLayer {
     uint32_t model_layer = 0;
@@ -51,6 +75,7 @@ public:
     // Full native evaluation tile. Only its intersection with the explicit
     // user Query enters scoring; template/header/trailer rows remain unscored.
     void projected(const LayerwiseQueryIdentity&, uint64_t begin, CurrentLayerQuery);
+    void projected_indexer(const LayerwiseQueryIdentity&, uint32_t model, const IndexerScores&);
     void projected_native(const LayerwiseQueryIdentity&, uint64_t begin,
                           NativeCurrentLayerQuery, const LayerwiseQuerySelection::NativeScorer&);
     const LayerWorkingSetPlan& prepare_restore(const LayerwiseQueryIdentity&);

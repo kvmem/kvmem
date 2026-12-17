@@ -188,16 +188,18 @@ rounding rules. The host tests check every finite binary16 value and rounding bo
 
 ## Layerwise on CUDA Qwen4
 
-The patch series installs `native-layerwise` after `worker-spin`.
+The poly.15 integration includes native Layerwise support. The final
+`qsa-indexer` patch adds the scoring paths and working-set pins below.
+The linked 2026-12-16 GPU comparisons used the earlier poly.13 build.
 Legacy remains the default in the worker, launcher and UI. Discovering
 Layerwise support leaves the selected strategy unchanged. The profile qualifies
 one CUDA device, one active text request, `qwen4exp`, F16 or Q8_0 KV,
-32/64-token pages, RAM history and ordinary decoding. The managed owner
+32/64-token pages, RAM history and optional embedded MTP. The managed owner
 uses original logical RoPE positions and eager execution. Check
 `--kvmem-capabilities` on the actual worker. Look for
 `recall_strategies.layerwise.current_layer_q=true` and `query_replay=false`.
 The launch preview can describe other workers. This profile rejects HIP,
-drafting, multiple active sequences, split devices, vision, lazy KV growth
+external drafts, DMTP, multiple active sequences, split devices, vision, lazy KV growth
 and SSD, including activation spill. Retained histories share one GPU slot.
 Layerwise uses fixed KV allocations and synchronous capture. Leave
 `STRATA_KVMEM_LAZY_KV` and `KVMEM_ASYNC_CAPTURE` unset or set both to
@@ -215,6 +217,35 @@ An example of the corresponding native options follows.
 --kvmem-block-tokens 32 --kvmem-history-reuse --kvmem-sessions 4 --kvmem-host-mib 12288
 ```
 
+### Embedded Qwen4 MTP with Layerwise
+
+For an adaptive four-token verification window, use the following frontend
+options with the same budget and model. This enables up to three draft
+tokens alongside the target token. Leave tool-time reselection off.
+
+```text
+--recall-strategy layerwise --draft-method mtp --mtp-drafts 3
+--layerwise-mtp-history first-layer --history-reuse --concurrency 1
+--layerwise-query-scorer qsa_indexer --layerwise-prefill-scorer indexer_raw
+--layerwise-indexer-half-life 4096 --layerwise-decode-query-rows 0
+```
+
+The worker takes `--window 4 --kvmem-mtp --kvmem-layerwise-mtp-history first-layer`.
+Its capability profile must advertise `speculative.mtp` under Layerwise.
+The first target layer supplies the page IDs for the embedded draft
+layer. That layer moves its own keys, values, scales and index data.
+Each target layer still computes its own scores. Output sampling and
+thinking state advance only over accepted rows. When a rejected draft
+crosses a page boundary, the worker drops its extra column from each
+accepted attention row before updating the Layerwise scores.
+
+Set `KVMEM_POLY_DECODE_METRICS=1` to log offered and accepted drafts.
+The [QSA tool replay](benchmarks/polystrata-qsa-tool-gap-3090-20261216.md)
+supports this window with `--worker-log` and tool-time reselection off.
+It checks both the accepted draft count and the first layer's additional
+transfer planes. See the [prefill comparison](benchmarks/polystrata-qsa-prefill-decay-3090-20261216.md)
+for the separate accuracy and throughput results with ordinary decoding.
+
 Set the context to cover both messages and the desired output. Reserve at
 least three pages. The five existing Layerwise resource flags control
 Mean-K staging, activation spill (must be zero), native stripe staging,
@@ -223,7 +254,7 @@ are 256/0/16/256/128 MiB respectively. The native KV and model state
 archives use the ordinary shared Host quota. Resource limits do not
 bound total process RSS, model mappings or all CUDA allocations.
 
-Let H be the user start rounded down to a physical page, B the history
+Let H be the Query start rounded down to a physical page, B the history
 budget and R the reserve. With H below B, ordinary streaming prefill admits
 the initial document. With H at least B, both live and parked prefix
 searches stop at H. The worker restores the exact state and sealed KV at
@@ -231,28 +262,160 @@ an eligible checkpoint and computes any gap. The evaluation from H
 through the last template token must fit one native prompt batch and
 leave one page of R. Question pages and sink must leave a rolling page
 in B. The worker rejects oversized evaluations before changing owner.
-It never clips the user interval to the Legacy query limit.
+It never clips an explicit interval to the Legacy query limit.
 
-A first message containing both a long archive and a trailing instruction
-starts near the beginning of the prompt. It takes the streaming
-`mode=prefill` path, with no cold selection at the trailing instruction.
-For question-driven recall, send the archive first and ask the question
-in a separate user turn in the same conversation. Check actual prefix
-reuse, `mode=current_q` and the per-layer Q records. See the
-[dense enumeration comparison](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)
-for measured differences and the limits of sparse-index coverage.
+### Single-turn document questions
 
-Each attention layer consumes its normalized pre-RoPE Q on the producer
+For a text-only first user turn (optionally preceded by system or developer
+messages) longer than B + R, the chat frontend can now select a trailing
+task within the user message. This applies to both Layerwise scorers. It
+changes only the implicit Query span. The worker still sees every rendered
+token at its original position and accumulates prefill feedback on the
+document. The resulting `mode=current_q` evaluates the aligned suffix once
+and scores only the chosen user rows.
+
+The frontend uses the worker's page size and `max_evaluation_tokens`. The
+window includes the template trailer and leaves room for the sink and a
+rolling page. Within this window it prefers a task label in the final
+paragraph, then a final question line, then the last paragraph. Without
+a delimiter it uses the bounded suffix. A token straddling the boundary
+belongs to the task. If no user token fits, the original span is preserved.
+
+This heuristic cannot identify every task, particularly a question before
+the document. For a known trailing task, a client can still set
+`"kvmem_query": {"message": 0, "start": 90000, "end": 90045}` in the request.
+The half-open character offsets count Unicode code points inside message 0.
+An explicit range takes precedence and follows the usual admission rules.
+The native token protocol still takes `query_begin` and `query_end` from its
+caller. Multi-turn, tool-result, image and Legacy requests retain their policies.
+
+If a reasoning limit forces the frontend to append generated tokens beyond
+the inferred projection window, it sends the next pass as an assistant
+continuation without a new Query. The same HTTP request can therefore have
+multiple native passes. Without history reuse the continuation recomputes
+its prompt, which can affect answer quality.
+
+See the [single-turn Query comparison](benchmarks/polystrata-single-turn-query-3090-20261216.md)
+and the [original dense enumeration study](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)
+for the scope and limits of these results.
+
+By default each layer consumes its normalized pre-RoPE Q on the producer
 stream. The common page-softmax scorer reads only real question rows.
 Each layer gets one independent chronological view. Retained stripes
 move on device and only missing K, V, scales and pooled index bytes
 are uploaded. The indexer writes current keys after restoration. Native
 QSA still selects individual keys for actual attention. Feedback samples
 use the same selected IDs, with one distribution per layer and accepted
-row. A tool continuation has no cold selection. Its Pressure preserves
+row. By default a tool continuation has no cold selection. Pressure preserves
 accepted question pins and operates only on that layer's resident pages.
 Checkpoints retain the maps, pins and pressure snapshots with the same
 sealed history and recurrent state. Recovery discards partial GPU moves.
+
+### Optional native QSA scoring and tool results
+
+For the Python server, add the following to the Layerwise launch above.
+
+```text
+--layerwise-query-scorer qsa_indexer --layerwise-prefill-scorer indexer_raw
+```
+
+For the worker, prefix these options with `--kvmem-` in place of `--`.
+Check `recall_strategies.layerwise.qsa_indexer` in the worker capabilities.
+The two choices are independent. Omitting them keeps `mean_k` and `attention`.
+
+* `qsa_indexer` uses the last 1,024 real user rows at most, with original
+  positions, the model's indexer Q projection and archived pooled index keys.
+  Complete public groups compete with history in the causal top-k. Each page
+  receives the peak normalized winner mass per row. All visible scores break
+  ties, then earlier pages win. Existing sink, recent and pinned pages still
+  take priority. The full evaluation and its batch limits are unchanged.
+* `indexer_raw` uses the native selected groups on accepted, competitive
+  prefill rows. Each page accumulates its largest selected raw logit per
+  sampled row. Under pressure the pool remains the layer's resident pages.
+  A layer without positive evidence can borrow scores from the other layers.
+  Output Pressure still uses attention feedback.
+
+For long prompts, `--layerwise-indexer-half-life 4096` opts into an
+exponentially weighted mean of the same native `indexer_raw` observations.
+The half-life is measured in **accepted original tokens**. A sampled row
+at age *t* has weight `2^(-t / half_life)`. The common pressure tracker
+decays both the sum and its visible-row weight across batches. A visible
+page that wins nothing contributes a zero. Each logical page counts once
+per row even when its columns are split. Hidden pages receive no new
+observations. Omitting the flag or setting it to zero preserves the vLLM
+raw sum. Positive values require `--layerwise-prefill-scorer indexer_raw`.
+
+The separate `--layerwise-pressure-policy vllm` option removes the fixed
+recent-page quota during prefill and reserves Query replay space only when
+its start fits the current window. The default `keep_tail` keeps the recent
+quota and reserves replay space in every prefill window. Neither option
+changes the final Query scorer, the decode feedback source or the tool-time
+switch. See the [3090 accuracy comparison](benchmarks/polystrata-qsa-prefill-decay-3090-20261216.md)
+for the paired inputs and limits of this experiment.
+
+Tool-time reselection is **off by default**, even with both scorers enabled.
+Omit `--layerwise-decode-query-rows` or set it to `0` to skip the decode Q
+ring and background job. To opt in, use `--history-reuse` and
+`--layerwise-query-scorer qsa_indexer --layerwise-decode-query-rows 8`.
+The accepted range when enabled is 1 to 512. The worker spelling is
+`--kvmem-layerwise-decode-query-rows 8`.
+
+With this option, eligible turns above budget snapshot the last accepted
+decode rows and start a background selection before the next role is known.
+The worker scores immutable history on a separate CUDA stream. It leaves
+the live KV slots untouched. Only a matching tool response without a new
+user query can claim the single-use result. The Python frontend derives
+`tool_result=1` from the message role. The worker checks the exact prefix,
+history versions, layer list, pins and budget before applying the selection.
+A tool that returns early may wait for scoring. KV uploads and the resulting
+attention changes take effect on resume. Look for `KVMEM_INDEXER`,
+`KVMEM_INDEXER_PRESSURE` and `KVMEM_TOOL_GAP` in the native log.
+The [Qwen4 replay](benchmarks/polystrata-qsa-tool-gap-3090-20261216.md)
+describes the comparison with kvmem-vllm and how to reproduce the checks.
+
+### Recent file reads and edits
+
+The Layerwise gateway can keep recent tool activity in the selected history.
+This uses the working-set policy from `kvmem-vllm` at `d7a4bf4c`. All step
+windows default to zero. For example, with a 32K history budget, run the
+PolyStrata server with these additional arguments.
+
+```sh
+--pin-read-steps 20 --pin-reread-steps 40 --pin-edit-steps 20 --pin-cap 8192
+```
+
+An assistant turn advances the step counter. The policy prefers edit calls,
+then redundant re-reads, then other read results. A re-read matches at least
+half of five or more nontrivial lines from earlier output or commands. Reads
+that verify a recent edit stay in the ordinary read group. A tool result
+becomes eligible after the next assistant turn. Large spans are skipped
+whole. Each span is charged in full KV blocks against the cap inside the
+history budget. The generation reserve stays unchanged.
+
+The ChatML adapter uses structured tool calls and final prompt coordinates,
+including reused generation history. It supports shell commands and native
+read, write and edit tools. The worker combines these pages with the user
+question, leaves space for rolling appends and applies them to every layer
+during Query and Pressure. On resume it can restore newly required pages from
+the sealed CPU archive. Empty plans clear expired file pins. Tool-time
+selection stays independently opt-in. Check `KVMEM_WORKING_SET` for counts,
+`KVMEM_PIN_COVERAGE` for per-layer Query checks and
+`KVMEM_LAYER_PRESSURE stage=pin_restore` for repairs on resume.
+
+To exercise both paths on an idle Qwen4 server, use 32K selected tokens,
+16K reserved tokens, 32-token blocks, history reuse, the pin options above
+and zero decode Query rows. Run on the worker host with access to its log.
+
+```sh
+python tools/polystrata/working_set_smoke.py --url http://127.0.0.1:18387 --worker-log /path/to/worker.log
+```
+
+The test sends synthetic Chat Completions histories. It checks the answer
+and all ten layer maps after a prefill overflow, then sends parallel tool
+results and checks archive restoration when the read becomes eligible on
+the following turn. It does not execute the example commands.
+
+### Layerwise logs and probes
 
 The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
 `KVMEM_LAYER_Q`, `KVMEM_LAYER_TRANSFER`, `KVMEM_LAYER_ACCEPT` and

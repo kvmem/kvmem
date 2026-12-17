@@ -47,6 +47,21 @@ void fixtures(const char * path) {
 
 int main(int argc,char ** argv) {
     try {
+        {
+            kvmem::LayerwiseRequestEnvelope env;
+            env.block_tokens=32; env.generation_tokens=128; env.prompt_end=1024;
+            kvmem::LayerwiseWindowPlan plan(env,128+32*6);
+            using Pages=std::vector<uint64_t>;
+            require(plan.working_set_pages({{33,47},{47,80},{95,120}},{6},1)==Pages({1,2,3,6}),
+                    "shared boundaries and question pin");
+            require(plan.working_set_pages({{32,99},{160,190}},{6},1)==Pages({5,6}),
+                    "whole spans must fit alongside sink, question and one rolling page");
+            require(plan.working_set_pages({},{6},1)==Pages({6}),"stale pins survive expiry");
+            require(result([&]{return plan.working_set_pages({{1,33},{31,64}},{},1).size();})==-1,
+                    "overlapping pin spans");
+            require(result([&]{return plan.working_set_pages({{32,1025}},{},1).size();})==-1,
+                    "pin outside prompt");
+        }
         if (argc==2 && std::string(argv[1])=="--native-reference-stream") {
             unsigned kind;uint64_t a,b,c;
             while(std::cin>>kind>>a>>b>>c)
@@ -79,6 +94,23 @@ int main(int argc,char ** argv) {
         kvmem::LayerwiseWindowPlan query(e,256);
         require(query.query_evaluation()->begin==384 && query.query_evaluation()->end==439,"Query/header origin was shortened");
         require(query.admit({384,64},54)==0 && query.admit({384,64},55)==55,"atomic Query was split");
+        // Current vLLM reserves Query room only once its original start
+        // fits in the resident window. Equality is already the final window.
+        e.reserve_query_final_window=true;
+        kvmem::LayerwiseWindowPlan final_only(e,256);
+        require(final_only.prefill_boundary(0)==160,
+                "import without an offset must reserve the full Query");
+        require(query.admit({0,0},256)==160 && final_only.admit({0,0},256)==192,
+                "early window still charged for a distant Query");
+        require(final_only.action({160,160})==kvmem::LayerwiseWindowAction::None &&
+                final_only.action({192,192})==kvmem::LayerwiseWindowAction::Pressure,
+                "deferred reservation missed the ordinary pressure boundary");
+        require(final_only.admit({320,128},64)==32 &&
+                final_only.action({352,160})==kvmem::LayerwiseWindowAction::Pressure,
+                "final window did not reserve the aligned Query");
+        require(final_only.action({384,160})==kvmem::LayerwiseWindowAction::Query &&
+                final_only.admit({384,160},55)==55,"reserved Query was split");
+        require(result([&]{return final_only.prefill_boundary(320,321);})==-1,"invalid history offset");
         require(result([&]{return query.admit({385,65},64);})==-1,"accepted origin inside complete Query was allowed");
         require(result([&]{return query.admit({384,224},55);})==-2,"atomic Query bypassed native capacity proof");
         require(result([&]{return plan.admit({100,101},32);})==-1,"foreign physical extent was accepted");

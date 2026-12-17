@@ -7,7 +7,7 @@
 namespace kvmem {
 
 // The execution strategy is independent of the legacy Query scorer. Layerwise
-// always uses its reference current-layer-Q page-softmax selection/Pressure.
+// defaults to page softmax. A backend can opt into native indexer scores.
 enum class RecallStrategy : uint8_t { Legacy = 0, Layerwise = 1 };
 
 inline const char * recall_strategy_name(RecallStrategy value) {

@@ -101,6 +101,19 @@ void pinned_python_oracle_and_candidates() {
         CHECK(c.accepted_score_end==12 && c.samples==6 && c.chunks==3);
     }
     const auto before=p.snapshot();
+    // Layer 2 lost page 900, layer 7 still has it. Import can repair a
+    // newly pinned read while normal resident-only pressure must reject it.
+    const auto restored=p.select_restore(catalog(),{900,500},8);
+    for (const auto& c:restored) CHECK(c.selected==std::vector<uint64_t>({900,500}));
+    CHECK(restored[1].candidates==std::vector<uint64_t>({900,500}));
+    bool stale=false;
+    try { (void)p.select(catalog(),{900,500},8); }
+    catch (const MemoryError& e) { stale=e.code()==MemoryErrorCode::Stale; }
+    CHECK(stale);
+    stale=false;
+    try { (void)p.select_restore(catalog(),{999},8); }
+    catch (const MemoryError& e) { stale=e.code()==MemoryErrorCode::Stale; }
+    CHECK(stale);
     const auto fixed=p.select(catalog(true),{500},8,1);
     for (const auto& c:fixed) {
         CHECK(c.fixed==std::vector<uint64_t>({900,500}));

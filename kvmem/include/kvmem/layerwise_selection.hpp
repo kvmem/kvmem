@@ -4,6 +4,7 @@
 #include "layerwise_query.hpp"
 #include "native_layer_query.hpp"
 #include "kvmem_store.hpp"
+#include "qsa_indexer.hpp"
 #include <functional>
 
 namespace kvmem {
@@ -88,6 +89,8 @@ public:
     // Scorer sees exactly this transaction's frozen denominator. It must score
     // the supplied fresh native rows with the qualified Mean-K formula; native
     // stream completion must precede return. No external score cache is input.
+    // Indexer ranks are meaningful only after pooling the whole public Query.
+    void indexer(const LayerwiseQueryIdentity&, const IndexerScores&);
     void append_native(const LayerwiseQueryIdentity&, uint64_t begin,
                        NativeCurrentLayerQuery, const NativeScorer&);
     LayerwiseHistorySelection finish(const LayerwiseQueryIdentity&);
@@ -106,6 +109,7 @@ private:
     SourceRevision revision_;
     LayerwiseHistorySelection result_;
     uint64_t next_ = 0;
+    bool ranked_ = false;
     LayerwiseSelectionPhase phase_ = LayerwiseSelectionPhase::Collecting;
 };
 

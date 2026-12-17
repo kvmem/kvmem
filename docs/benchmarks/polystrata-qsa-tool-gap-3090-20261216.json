@@ -1,0 +1,485 @@
+{
+  "base": "835e132",
+  "vllm_reference": "f6ea96b1",
+  "engine_sha256": "b8367726d1cc071bb8ae567c4fa2eef76e1ea145d25107e18e238fa378244624",
+  "device": "NVIDIA GeForce RTX 3090",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "history_tokens": 65536,
+  "block_tokens": 32,
+  "budget_tokens": 32768,
+  "gen_reserve_tokens": 16384,
+  "kv": "q8_0",
+  "sink_tokens": 32,
+  "recent_tokens": 32,
+  "query_scorer": "qsa_indexer",
+  "prefill_scorer": "indexer_raw",
+  "tool": "warehouse_lookup",
+  "expected_tool_answer": "ORCHID",
+  "samples_per_run": 1,
+  "runs": {
+    "default": {
+      "decode_rows": 0,
+      "park": false,
+      "gap_s": 1,
+      "verify_transfers": false,
+      "needle_position": null,
+      "expected_tool_args": {},
+      "exact_call": true,
+      "exact_answer": true,
+      "query_rows": 290,
+      "pressure_frontiers": [
+        49056,
+        65344
+      ],
+      "query_cold_layer_pages": 3583,
+      "query_layer_digests": [
+        "a1822e54fec5fd17",
+        "85112002ad582531",
+        "89952d970762e0cc",
+        "8a0cba44f97a5bc4",
+        "ff0f0344c149b383",
+        "fbd2693c0cf949fb",
+        "94811637ad62121",
+        "49f48d29e3e2e8cf",
+        "ca91012e6725a5c3",
+        "e5f094fca1f015f0"
+      ],
+      "tool_restore_hits": 0,
+      "tool_gap_events": [],
+      "turns": {
+        "query": {
+          "prompt": 65572,
+          "cached": 0,
+          "ttft_ms": 19587.82,
+          "prompt_ms": 19582.1,
+          "decode_ms": 126.4,
+          "sha256": "97d82ab35a47123be2a4e5d926ad8068138d529fa97acb394f844898273c0516"
+        },
+        "tool": {
+          "prompt": 65615,
+          "cached": 65586,
+          "ttft_ms": 112.77,
+          "prompt_ms": 102.7,
+          "decode_ms": 31.3,
+          "sha256": "dcd89496138f08ff9a588c9f3ba8e5c2c2fb05dfe1f878064069df970ecd1b06"
+        },
+        "plain": {
+          "prompt": 65626,
+          "cached": 65618,
+          "ttft_ms": 57.12,
+          "prompt_ms": 50.3,
+          "decode_ms": 30.7,
+          "sha256": "5574eb904788b4bf4b525222e9fa7ad476a2768602983c3e6a4df8e441a21394"
+        }
+      }
+    },
+    "enabled": {
+      "decode_rows": 8,
+      "park": false,
+      "gap_s": 1,
+      "verify_transfers": false,
+      "needle_position": null,
+      "expected_tool_args": {},
+      "exact_call": true,
+      "exact_answer": true,
+      "query_rows": 290,
+      "pressure_frontiers": [
+        49056,
+        65344
+      ],
+      "query_cold_layer_pages": 3583,
+      "query_layer_digests": [
+        "a1822e54fec5fd17",
+        "85112002ad582531",
+        "89952d970762e0cc",
+        "8a0cba44f97a5bc4",
+        "ff0f0344c149b383",
+        "fbd2693c0cf949fb",
+        "94811637ad62121",
+        "49f48d29e3e2e8cf",
+        "ca91012e6725a5c3",
+        "e5f094fca1f015f0"
+      ],
+      "tool_restore_hits": 1,
+      "tool_gap_events": [
+        {
+          "launched": "1",
+          "frontier": "65586",
+          "rows": "8",
+          "snapshot_ms": "0.437"
+        },
+        {
+          "ready": "1",
+          "frontier": "65586",
+          "rows": "8",
+          "layers": "10",
+          "ms": "28.273"
+        },
+        {
+          "hit": "1",
+          "ready_at_claim": "1",
+          "frontier": "65586",
+          "layers": "10",
+          "cold": "1807",
+          "wait_ms": "0.039",
+          "restore_ms": "43.194"
+        }
+      ],
+      "turns": {
+        "query": {
+          "prompt": 65572,
+          "cached": 0,
+          "ttft_ms": 19507.83,
+          "prompt_ms": 19502.3,
+          "decode_ms": 126.9,
+          "sha256": "97d82ab35a47123be2a4e5d926ad8068138d529fa97acb394f844898273c0516"
+        },
+        "tool": {
+          "prompt": 65615,
+          "cached": 65586,
+          "ttft_ms": 156.12,
+          "prompt_ms": 146.5,
+          "decode_ms": 31.3,
+          "sha256": "dcd89496138f08ff9a588c9f3ba8e5c2c2fb05dfe1f878064069df970ecd1b06"
+        },
+        "plain": {
+          "prompt": 65626,
+          "cached": 65618,
+          "ttft_ms": 64.0,
+          "prompt_ms": 57.2,
+          "decode_ms": 31.3,
+          "sha256": "dc9fbb0dc411ad49a7f466fe6055e2b829a711c8c879c2b810a0eb5442000dd9"
+        }
+      }
+    },
+    "parked": {
+      "decode_rows": 8,
+      "park": true,
+      "gap_s": 1,
+      "verify_transfers": true,
+      "needle_position": null,
+      "expected_tool_args": {},
+      "exact_call": true,
+      "exact_answer": true,
+      "query_rows": 290,
+      "pressure_frontiers": [
+        49056,
+        65344
+      ],
+      "query_cold_layer_pages": 3583,
+      "query_layer_digests": [
+        "a1822e54fec5fd17",
+        "85112002ad582531",
+        "89952d970762e0cc",
+        "8a0cba44f97a5bc4",
+        "ff0f0344c149b383",
+        "fbd2693c0cf949fb",
+        "94811637ad62121",
+        "49f48d29e3e2e8cf",
+        "ca91012e6725a5c3",
+        "e5f094fca1f015f0"
+      ],
+      "tool_restore_hits": 1,
+      "tool_gap_events": [
+        {
+          "launched": "1",
+          "frontier": "65586",
+          "rows": "8",
+          "snapshot_ms": "0.452"
+        },
+        {
+          "ready": "1",
+          "frontier": "65586",
+          "rows": "8",
+          "layers": "10",
+          "ms": "31.833"
+        },
+        {
+          "hit": "1",
+          "parked": "1",
+          "frontier": "65586",
+          "layers": "10"
+        }
+      ],
+      "turns": {
+        "query": {
+          "prompt": 65572,
+          "cached": 0,
+          "ttft_ms": 19771.85,
+          "prompt_ms": 19765.9,
+          "decode_ms": 126.7,
+          "sha256": "97d82ab35a47123be2a4e5d926ad8068138d529fa97acb394f844898273c0516"
+        },
+        "interloper": {
+          "prompt": 14,
+          "cached": 0,
+          "ttft_ms": 86.55,
+          "prompt_ms": 80.8,
+          "decode_ms": 17.2,
+          "sha256": "6b3819279c14bd05c09fde64f03a50f446794235480231f09dfa5bb4df5dcbd5"
+        },
+        "tool": {
+          "prompt": 65615,
+          "cached": 65586,
+          "ttft_ms": 259.12,
+          "prompt_ms": 250.0,
+          "decode_ms": 30.9,
+          "sha256": "dcd89496138f08ff9a588c9f3ba8e5c2c2fb05dfe1f878064069df970ecd1b06"
+        },
+        "plain": {
+          "prompt": 65626,
+          "cached": 65618,
+          "ttft_ms": 80.65,
+          "prompt_ms": 73.8,
+          "decode_ms": 30.9,
+          "sha256": "dc9fbb0dc411ad49a7f466fe6055e2b829a711c8c879c2b810a0eb5442000dd9"
+        }
+      },
+      "restored_layer_digests": [
+        "23ef8b81640395e2",
+        "81831b109e933f38",
+        "f4c24002024197e1",
+        "da7a611c4a7f4791",
+        "fd9ebb2dc882c551",
+        "37e601b9381cf007",
+        "157a824fecd1eebf",
+        "6a709dfc144c764",
+        "441b86239e5b9be8",
+        "f0432167e39667c5"
+      ],
+      "restored_cold_layer_pages": 10240
+    },
+    "immediate": {
+      "decode_rows": 8,
+      "park": false,
+      "gap_s": 0,
+      "verify_transfers": true,
+      "needle_position": null,
+      "expected_tool_args": {},
+      "exact_call": true,
+      "exact_answer": true,
+      "query_rows": 290,
+      "pressure_frontiers": [
+        49056,
+        65344
+      ],
+      "query_cold_layer_pages": 3583,
+      "query_layer_digests": [
+        "a1822e54fec5fd17",
+        "85112002ad582531",
+        "89952d970762e0cc",
+        "8a0cba44f97a5bc4",
+        "ff0f0344c149b383",
+        "fbd2693c0cf949fb",
+        "94811637ad62121",
+        "49f48d29e3e2e8cf",
+        "ca91012e6725a5c3",
+        "e5f094fca1f015f0"
+      ],
+      "tool_restore_hits": 1,
+      "tool_gap_events": [
+        {
+          "launched": "1",
+          "frontier": "65586",
+          "rows": "8",
+          "snapshot_ms": "0.446"
+        },
+        {
+          "ready": "1",
+          "frontier": "65586",
+          "rows": "8",
+          "layers": "10",
+          "ms": "28.747"
+        },
+        {
+          "hit": "1",
+          "ready_at_claim": "0",
+          "frontier": "65586",
+          "layers": "10",
+          "cold": "1807",
+          "wait_ms": "16.528",
+          "restore_ms": "85.341"
+        }
+      ],
+      "turns": {
+        "query": {
+          "prompt": 65572,
+          "cached": 0,
+          "ttft_ms": 19769.71,
+          "prompt_ms": 19763.9,
+          "decode_ms": 126.9,
+          "sha256": "97d82ab35a47123be2a4e5d926ad8068138d529fa97acb394f844898273c0516"
+        },
+        "tool": {
+          "prompt": 65615,
+          "cached": 65586,
+          "ttft_ms": 231.02,
+          "prompt_ms": 224.2,
+          "decode_ms": 31.1,
+          "sha256": "dcd89496138f08ff9a588c9f3ba8e5c2c2fb05dfe1f878064069df970ecd1b06"
+        },
+        "plain": {
+          "prompt": 65626,
+          "cached": 65618,
+          "ttft_ms": 87.53,
+          "prompt_ms": 80.1,
+          "decode_ms": 30.9,
+          "sha256": "dc9fbb0dc411ad49a7f466fe6055e2b829a711c8c879c2b810a0eb5442000dd9"
+        }
+      },
+      "restored_layer_digests": [
+        "23ef8b81640395e2",
+        "81831b109e933f38",
+        "f4c24002024197e1",
+        "da7a611c4a7f4791",
+        "fd9ebb2dc882c551",
+        "37e601b9381cf007",
+        "157a824fecd1eebf",
+        "6a709dfc144c764",
+        "441b86239e5b9be8",
+        "f0432167e39667c5"
+      ],
+      "restored_cold_layer_pages": 1807
+    },
+    "needle_default": {
+      "decode_rows": 0,
+      "park": false,
+      "gap_s": 1,
+      "verify_transfers": false,
+      "needle_position": 32768,
+      "expected_tool_args": {
+        "code": "VIOLET"
+      },
+      "exact_call": true,
+      "exact_answer": true,
+      "query_rows": 360,
+      "pressure_frontiers": [
+        49056,
+        65344
+      ],
+      "query_cold_layer_pages": 3408,
+      "query_layer_digests": [
+        "ae88cf45a0321e8c",
+        "1fe9ba591d52229f",
+        "6c62a4e59aebbeeb",
+        "9095e5008c3b6a35",
+        "114eeeafcebf53f4",
+        "4df8bf824076d77e",
+        "bb59cc100e0f72b",
+        "4a710e740a4fa81c",
+        "6a2b5d014f153a9e",
+        "c73a19b4233777f"
+      ],
+      "tool_restore_hits": 0,
+      "tool_gap_events": [],
+      "turns": {
+        "query": {
+          "prompt": 65579,
+          "cached": 0,
+          "ttft_ms": 19559.1,
+          "prompt_ms": 19553.4,
+          "decode_ms": 252.6,
+          "sha256": "23bd717458bb913343a7255f4627607a0dc1fed4c0210a4bd558ab9e13868496"
+        },
+        "tool": {
+          "prompt": 65636,
+          "cached": 65607,
+          "ttft_ms": 113.65,
+          "prompt_ms": 104.1,
+          "decode_ms": 31.3,
+          "sha256": "dcd89496138f08ff9a588c9f3ba8e5c2c2fb05dfe1f878064069df970ecd1b06"
+        },
+        "plain": {
+          "prompt": 65647,
+          "cached": 65639,
+          "ttft_ms": 56.68,
+          "prompt_ms": 50.3,
+          "decode_ms": 31.0,
+          "sha256": "16aa657ba7a18a1d1b14d4e437dffe2c7b9fbb5aa0db84836f0ea50be524a940"
+        }
+      }
+    },
+    "needle_enabled": {
+      "decode_rows": 8,
+      "park": false,
+      "gap_s": 1,
+      "verify_transfers": false,
+      "needle_position": 32768,
+      "expected_tool_args": {
+        "code": "VIOLET"
+      },
+      "exact_call": true,
+      "exact_answer": true,
+      "query_rows": 360,
+      "pressure_frontiers": [
+        49056,
+        65344
+      ],
+      "query_cold_layer_pages": 3408,
+      "query_layer_digests": [
+        "ae88cf45a0321e8c",
+        "1fe9ba591d52229f",
+        "6c62a4e59aebbeeb",
+        "9095e5008c3b6a35",
+        "114eeeafcebf53f4",
+        "4df8bf824076d77e",
+        "bb59cc100e0f72b",
+        "4a710e740a4fa81c",
+        "6a2b5d014f153a9e",
+        "c73a19b4233777f"
+      ],
+      "tool_restore_hits": 1,
+      "tool_gap_events": [
+        {
+          "launched": "1",
+          "frontier": "65607",
+          "rows": "8",
+          "snapshot_ms": "0.547"
+        },
+        {
+          "ready": "1",
+          "frontier": "65607",
+          "rows": "8",
+          "layers": "10",
+          "ms": "27.905"
+        },
+        {
+          "hit": "1",
+          "ready_at_claim": "1",
+          "frontier": "65607",
+          "layers": "10",
+          "cold": "1836",
+          "wait_ms": "0.035",
+          "restore_ms": "44.115"
+        }
+      ],
+      "turns": {
+        "query": {
+          "prompt": 65579,
+          "cached": 0,
+          "ttft_ms": 19628.92,
+          "prompt_ms": 19623.7,
+          "decode_ms": 253.4,
+          "sha256": "23bd717458bb913343a7255f4627607a0dc1fed4c0210a4bd558ab9e13868496"
+        },
+        "tool": {
+          "prompt": 65636,
+          "cached": 65607,
+          "ttft_ms": 156.1,
+          "prompt_ms": 147.1,
+          "decode_ms": 31.4,
+          "sha256": "dcd89496138f08ff9a588c9f3ba8e5c2c2fb05dfe1f878064069df970ecd1b06"
+        },
+        "plain": {
+          "prompt": 65647,
+          "cached": 65639,
+          "ttft_ms": 63.79,
+          "prompt_ms": 56.6,
+          "decode_ms": 31.3,
+          "sha256": "16aa657ba7a18a1d1b14d4e437dffe2c7b9fbb5aa0db84836f0ea50be524a940"
+        }
+      }
+    }
+  },
+  "equal_live_and_parked_layer_pages": 10240
+}
