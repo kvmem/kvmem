@@ -273,8 +273,8 @@
     "upstream": "v0.2.20-poly.15",
     "base_commit": "d729601e0ee36f772df3b39a35c6ef296f0e8745",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with an 8-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "da9f586a94f25450db51e14d5856f307b220cc21",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with a 10-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "e00bff49930e8e3f915ba1aa9be69377a7bb359e",
     "patches": [
       {
         "id": "kvmem-core",
@@ -353,6 +353,29 @@
         ],
         "after_tree": "da9f586a94f25450db51e14d5856f307b220cc21",
         "source": "Limit automatic CUDA expert uploads to one in flight after two H2D probes below 10 GB/s."
+      },
+      {
+        "id": "lazy-batch-slots",
+        "path": "backends/patches/polystrata-poly15-lazy-batch-slots.patch",
+        "sha256": "784b740211deeddbdc82f1f7fee664e73ed6a6c31353641dedd4baed4bf36aa6",
+        "requires": [
+          "engine-runtime",
+          "qwen4-kvmem"
+        ],
+        "after_tree": "b323553a55304868ab148b72bd2d8f142623ba22",
+        "source": "Adapted from BiFangKNT (#480). Optionally leave secondary Qwen4 CUDA KV unmapped at startup without changing slot retention or transfer policy."
+      },
+      {
+        "id": "kv-full-recovery",
+        "path": "backends/patches/polystrata-poly15-kv-full-recovery.patch",
+        "sha256": "aa59aae6a8f57b0849c1da74b8e580a823fe68282f549d0c9886177bf7e58f09",
+        "requires": [
+          "kvmem-core",
+          "engine-runtime",
+          "qwen4-kvmem"
+        ],
+        "after_tree": "e00bff49930e8e3f915ba1aa9be69377a7bb359e",
+        "source": "Adapted from BiFangKNT (#480). Restore a sealed same-session Qwen4 Legacy prefix on primary prefill or solo decode KvFull, including speculative acceptance. The failed request still returns ERR."
       }
     ]
   }

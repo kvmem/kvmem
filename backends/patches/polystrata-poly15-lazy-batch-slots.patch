@@ -1,0 +1,41 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 09b9dd3f70b1f2916c9eaa905b363b53b6b711c0..b23471aaa01e86b2d2ffd14fbfdc5ac0822edd28 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -10432,6 +10432,16 @@ void Engine::alloc() {
+     h_picks_ = (Likeliest*) hmalloc(pick_rows * sizeof(Likeliest), "pinned memory");
+     alloc_caches();
+     cover(1);   // a short conversation's rows, before the expert cache is sized
++
++    // #480: defer only the initial mapping. Existing transfers and direct
++    // prefill cover the destination before writing it. Retained views stay warm.
++    bool lazy_batch_slots = false;
++#if defined(STRATA_KVMEM) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++    const char* lazy_slots = std::getenv("STRATA_KVMEM_ELASTIC_SLOTS");
++    lazy_batch_slots = lazy_slots && std::strcmp(lazy_slots, "1") == 0 && opt_.memory.budget &&
++                       opt_.batch > 0 && opt_.kv_grow && opt_.memory.history_reuse &&
++                       gg_->get("general.architecture")->s == "qwen4exp";
++#endif
+     // --batch: the other sequences, each with a state and caches of its own (bind())
+     seqs_.resize((size_t) opt_.batch + 1);
+     for (int s = 1; s <= opt_.batch; ++s) {
+@@ -10443,12 +10453,18 @@ void Engine::alloc() {
+         ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
+         if (draft_) hn_ = state_ + rec_n_;
+         alloc_caches();
+-        cover(1);
++        if (!lazy_batch_slots) cover(1);
+     }
+     if (bound_ != 0) {
+         park_bound();
+         take_bound(0);
+     }
++    if (lazy_batch_slots && std::getenv("KVMEM_POLY_SESSION_METRICS")) {
++        size_t mapped = 0;
++        for (size_t s = 1; s < seqs_.size(); ++s)
++            for (const Kv& k : seqs_[s].kv) mapped += k.mapped;
++        std::fprintf(stderr, "KVMEM_ELASTIC_SLOTS startup slots=%d mapped_bytes=%zu\n", opt_.batch, mapped);
++    }
+     alloc_ro_verify();
+ 
+     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types

@@ -52,6 +52,31 @@ eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
 KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
 `KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
 
+### Qwen4 batch startup and checkpoint recovery
+
+With Legacy recall, history reuse and growable KV on a single CUDA GPU,
+set `STRATA_KVMEM_ELASTIC_SLOTS=1` to start secondary Qwen4 batch slots
+without mapping physical KV pages. The primary keeps its initial mapping.
+Virtual reservations and recurrent buffers still exist. The first use of a
+slot can incur mapping latency. Other configurations keep their usual
+allocation policy. This option leaves completion, handoff and retained
+views unchanged. Set `KVMEM_POLY_SESSION_METRICS=1` to check the startup
+`KVMEM_ELASTIC_SLOTS` line for `mapped_bytes=0` across secondary slots.
+
+Independently of this switch, a Qwen4 Legacy worker with history reuse
+tries to recover the latest sealed checkpoint from the same session on
+`KvFull` during primary prefill or solo decode, including MTP acceptance.
+The request still returns `ERR`. A retry can reuse the recovered prefix
+and may replay the query. If the checkpoint is missing, invalid or
+unrestorable, the worker follows the usual reset path. This does not
+recover arbitrary device failures or active batch decode.
+
+Run `tools/polystrata/cache_admission_test.py` with `--worker`, `--model`,
+`--gpu` and a fresh `--out` per case. Use `--batch-only` with the switch
+above to check startup and reuse. Run `--prefill-oom-only`,
+`--decode-oom-only` and `--decode-oom-only --mtp-drafts 2` separately
+to inject one failure and check the retry in the same worker.
+
 ## Automatic expert uploads on CUDA
 
 When stack trimming is active and the expert cache is partial and unfrozen,
