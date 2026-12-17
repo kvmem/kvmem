@@ -1,3 +1,1257 @@
+diff --git a/engine/src/kernels/cuda_tc_test.cpp b/engine/src/kernels/cuda_tc_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6c1b3f19ceea340c19c886a706a2e8fed8dadec
+--- /dev/null
++++ b/engine/src/kernels/cuda_tc_test.cpp
+@@ -0,0 +1,49 @@
++// Host-only unit test for Turing no-Tensor-Core GPU detection (GTX 16xx / MX450 / MX550).
++#include "strata/kernels/cuda_tc.hpp"
++
++#include <cstdio>
++
++namespace {
++
++int g_failed = 0;
++
++void check(bool cond, const char* expr) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", expr);
++        ++g_failed;
++    }
++}
++
++}  // namespace
++
++int main() {
++    using strata::kernels::is_turing_no_tensor_core_name;
++
++    // TU116 / TU117 sm_75 GPUs without hardware Tensor Cores.
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1660"), "GTX 1660");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1660 SUPER"), "GTX 1660 SUPER");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1660 Ti"), "GTX 1660 Ti");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1650"), "GTX 1650");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1650 SUPER"), "GTX 1650 SUPER");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1650 Ti with Max-Q Design"), "GTX 1650 Ti Max-Q");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce MX450"), "MX450");
++    check(is_turing_no_tensor_core_name("NVIDIA GeForce MX550"), "MX550");
++
++    // GPUs WITH hardware Tensor Cores or non-sm_75 cards must NOT match.
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 2060"), "RTX 2060");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 2080 Ti"), "RTX 2080 Ti");
++    check(!is_turing_no_tensor_core_name("NVIDIA TITAN RTX"), "TITAN RTX");
++    check(!is_turing_no_tensor_core_name("Tesla T4"), "Tesla T4");
++    check(!is_turing_no_tensor_core_name("Tesla V100-PCIE-32GB"), "V100");
++    check(!is_turing_no_tensor_core_name("Tesla P100-PCIE-16GB"), "P100");
++    check(!is_turing_no_tensor_core_name("Tesla P40"), "P40");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce GTX 1080 Ti"), "GTX 1080 Ti");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 3080 Ti Laptop GPU"), "RTX 3080 Ti");
++    check(!is_turing_no_tensor_core_name("NVIDIA GeForce RTX 5050 Laptop GPU"), "RTX 5050");
++    check(!is_turing_no_tensor_core_name(""), "empty");
++    check(!is_turing_no_tensor_core_name(nullptr), "nullptr");
++
++    if (g_failed) return 1;
++    std::puts("PASS: cuda_tc_test");
++    return 0;
++}
+diff --git a/engine/src/poly/moe_grouped_test.cu b/engine/src/poly/moe_grouped_test.cu
+index 283569eec7cfce2959e62bddef74f23025559b7f..cb0c29d4b33cd4fcbb374a53fef063f3a57e139e 100644
+--- a/engine/src/poly/moe_grouped_test.cu
++++ b/engine/src/poly/moe_grouped_test.cu
+@@ -234,6 +234,9 @@ void run_case(const FormatCase& fc, int n_embd, int n_ff, int n_expert, int n_us
+                 else h_ids[static_cast<size_t>(t * n_used + u)] = static_cast<int32_t>((t * 3 + u) % n_expert);
+             }
+         }
++        if (n_expert == rr) {
++            for (int i = 0; i < rr; ++i) h_ids[size_t(i)] = i;
++        }
+         int32_t* d_ids = upload(h_ids);
+ 
+         // Reference: existing moe_card() sequence (native_mmvq_ids -> swiglu_clamp_q8_rows -> native_mmvq_ids).
+@@ -443,6 +446,11 @@ int main(int argc, char** argv) {
+     for (const FormatCase& fc : kCases) {
+         run_case(fc, 2048, 512, 10, 8, {1, 2, 4, 8}, inf, false, rng, st);
+     }
++    // Mixed single and paired rows, all eight pairs and the maximum
++    // number of distinct experts exercise the 64-to-128 transition.
++    run_case({21, 21, "IQ3_S(pairs)"}, 2048, 512, 10, 8, {9, 15, 16}, inf, false, rng, st);
++    run_case({12, 12, "Q4_K(pairs)"}, 2048, 512, 10, 8, {9, 16}, inf, false, rng, st);
++    run_case({8, 8, "Q8_0(distinct)"}, 512, 256, 128, 8, {16}, inf, false, rng, st);
+     // Finite clamp + per-expert gate/up scales check on IQ2_XS and Q4_K.
+     run_case({17, 17, "IQ2_XS(clamp+sc)"}, 512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
+     run_case({12, 12, "Q4_K(clamp+sc)"},   512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
+diff --git a/engine/src/poly/qsa_gdn_opt_test.cu b/engine/src/poly/qsa_gdn_opt_test.cu
+index fda39c338161555e8490d06a7c181db80cccad2d..1a20647e8f8e6fe12bf3cf9674e4ef37d65af71c 100644
+--- a/engine/src/poly/qsa_gdn_opt_test.cu
++++ b/engine/src/poly/qsa_gdn_opt_test.cu
+@@ -951,6 +951,44 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
+     std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
+ }
+ 
++void test_segmented_topk(std::mt19937& rng, cudaStream_t st) {
++    constexpr int rows = 6, block = 8, top = 512, cap = (top + 1) * block;
++    q4_qsa_select_v2_override(1);
++    for (int stride : {8192, 12288, 12289, 33792}) {
++        // Mixed dense/sparse, ties, partial last block and independent RoPE positions.
++        long long* at = d_upload(std::vector<long long>{
++            127, 65536, stride * block - 1, 55, 32771, 150001, 4095, 0, 4109, 101, 5147, 60000});
++        for (int mode : {0, 1, 2}) {
++            auto scores = make_randn(rows * stride, rng);
++            for (float& v : scores) {
++                if (mode == 1) v = (float) (rng() % 5);
++                if (mode == 2 && rng() % 8 == 0) v = std::numeric_limits<float>::quiet_NaN();
++            }
++            float* sc = d_upload(scores);
++            int32_t* ids = d_alloc<int32_t>(rows * cap);
++            int32_t* count = d_alloc<int32_t>(rows);
++            ck(cudaMemsetAsync(ids, 0xff, rows * cap * sizeof(int32_t), st), "reset reference");
++            q4_qsa_topk_seg(sc, stride, ids, cap, count, top, block, at, rows, st);
++            ck(cudaStreamSynchronize(st), "reference top-k");
++            const auto ref_ids = d_download(ids, rows * cap);
++            const auto ref_count = d_download(count, rows);
++            ck(cudaMemsetAsync(ids, 0xff, rows * cap * sizeof(int32_t), st), "reset ids");
++            ck(cudaMemsetAsync(count, 0, rows * sizeof(int32_t), st), "reset counts");
++            if (!q4_qsa_topk_seg_v2(sc, stride, ids, cap, count, top, block, at, rows, st))
++                fail("segmented top-k did not launch");
++            ck(cudaStreamSynchronize(st), "segmented top-k");
++            if (ref_count != d_download(count, rows) || ref_ids != d_download(ids, rows * cap))
++                fail("segmented top-k differs from stock");
++            cudaFree(sc);
++            cudaFree(ids);
++            cudaFree(count);
++        }
++        cudaFree(at);
++    }
++    q4_qsa_select_v2_override(-1);
++    std::printf("[PASS] segmented top-k matches stock counts and indices\n");
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -974,6 +1012,7 @@ int main() {
+     ck(cudaStreamCreate(&st), "cudaStreamCreate");
+     std::mt19937 rng(20261207u);
+ 
++    test_segmented_topk(rng, st);
+     test_default_on_and_override();
+     test_qsa_v3(rng, st);
+     test_fdec_xor(rng, st);
+diff --git a/engine/src/poly/qwen4_batch_test.cpp b/engine/src/poly/qwen4_batch_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6fd76129634baaecc1fb2db77ebcde1ff6180d6
+--- /dev/null
++++ b/engine/src/poly/qwen4_batch_test.cpp
+@@ -0,0 +1,168 @@
++// Device-level checks for the optional Windows Qwen4 batched decode path.
++#include "qwen4_batch.hpp"
++#include "strata/poly/kernels.hpp"
++
++#include <cuda_runtime_api.h>
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <numeric>
++#include <random>
++#include <stdexcept>
++#include <vector>
++
++using namespace strata::poly;
++static void check(cudaError_t s) {
++    if (s != cudaSuccess) throw std::runtime_error(cudaGetErrorString(s));
++}
++static void require(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++template<class T> struct DevBuf {
++    T* p = nullptr;
++    explicit DevBuf(size_t n) { void* mem = nullptr; check(cudaMalloc(&mem, n*sizeof(T))); p=static_cast<T*>(mem); }
++    ~DevBuf() { cudaFree(p); }
++    void put(const T* in, size_t n) { check(cudaMemcpy(p, in, n*sizeof(T), cudaMemcpyHostToDevice)); }
++    void get(T* out, size_t n) { check(cudaMemcpy(out, p, n*sizeof(T), cudaMemcpyDeviceToHost)); }
++};
++template<class T> struct HostBuf {
++    T* p = nullptr;
++    explicit HostBuf(size_t n) { check(cudaHostAlloc(reinterpret_cast<void**>(&p), n*sizeof(T), cudaHostAllocMapped)); }
++    ~HostBuf() { cudaFreeHost(p); }
++};
++static std::vector<int> best(const float* v, int n) {
++    std::vector<int> ids(n);
++    std::iota(ids.begin(), ids.end(), 0);
++    std::partial_sort(ids.begin(), ids.begin()+20, ids.end(), [v](int a, int b) {
++        return v[a] == v[b] ? a < b : v[a] > v[b];
++    });
++    return ids;
++}
++static void select_test(int rows, int vocab) {
++    using C = Q4Candidates;
++    std::vector<float> logits(size_t(vocab)*rows);
++    std::mt19937 rng(9821);
++    DevBuf<float> device(logits.size());
++    DevBuf<C> dst(rows);
++    std::vector<C> out(rows);
++    for (int kind=0; kind<5; ++kind) {
++        for (size_t i=0; i<logits.size(); ++i) {
++            float& x=logits[i];
++            x=float(int(rng()%601)-300)/16.f;
++            if (kind==1) x=(i%2) ? -0.0f : 0.0f;
++            if (kind==2) x=(i%vocab)<20 ? 4.f : -10.f;
++            if (kind==3) x=(i%vocab)>=size_t(vocab-25) ? 4.f : -10.f;
++            if (kind==4) x=std::bit_cast<float>(uint32_t(1u+rng()%0x7f7fffffu));
++        }
++        device.put(logits.data(), logits.size());
++        q4_collect_candidates(device.p, vocab, rows, dst.p, nullptr);
++        dst.get(out.data(), rows);
++        for (int r=0; r<rows; ++r) {
++            const C& c=out[r];
++            for (int flag:c.invalid) require(!flag,"unexpected nonfinite flag");
++            const float* p=logits.data()+size_t(r)*vocab;
++            const auto dense=best(p,vocab), small=best(c.values,C::kSize);
++            for (int i=0;i<20;++i) {
++                require(c.ids[small[i]]==dense[i],"candidate id or tie order");
++                require(std::memcmp(c.values+small[i],p+dense[i],sizeof(float))==0,"candidate bits");
++            }
++        }
++    }
++    logits[0]=std::numeric_limits<float>::quiet_NaN();
++    logits.back()=-std::numeric_limits<float>::infinity();
++    device.put(logits.data(),logits.size());
++    q4_collect_candidates(device.p,vocab,rows,dst.p,nullptr);
++    dst.get(out.data(),rows);
++    require(out.front().invalid[0] && out.back().invalid[C::kRanges-1],"missing dense fallback");
++    std::printf("top-k rows=%d vocab=%d passed\n",rows,vocab);
++}
++static void transport_test() {
++    constexpr int width=2048, max_rows=kBellJobs/8, ne=kBellJobs;
++    DevBuf<float> x(width*max_rows), y(width*max_rows), w(ne);
++    DevBuf<int32_t> ids(ne);
++    DevBuf<uint32_t> seq(4);
++    DevBuf<const void*> slots(ne);
++    HostBuf<ExpertBell> bell(1);
++    HostBuf<float> hx(width*max_rows), hy(width*max_rows);
++    std::vector<float> data(width*max_rows), acc(data.size()), weights(ne);
++    std::vector<int32_t> picks(ne);
++    std::vector<const void*> table(ne);
++    std::iota(data.begin(),data.end(),1.f);
++    std::iota(picks.begin(),picks.end(),0);
++    for (int i=0;i<ne;++i) weights[i]=i*.125f;
++    ids.put(picks.data(),ne);
++    x.put(data.data(),data.size());
++    w.put(weights.data(),ne);
++    std::memset(bell.p,0,sizeof(ExpertBell));
++    uint32_t words[4]={UINT32_MAX,0,0,0};
++    seq.put(words,4);
++    int cases=0;
++    for (int rows=2;rows<=max_rows;++rows) {
++        const unsigned full=(1u<<rows)-1;
++        const unsigned tests=rows<=8 ? full+1 : 16;
++        for (unsigned test=0;test<tests+2;++test) {
++            const bool abort=test==tests+1;
++            const unsigned active=test>=tests ? full : rows<=8 ? test : (test*0x8889u)&full;
++            std::vector<int> expected;
++            for (int i=0;i<ne;++i) {
++                const bool missing=(active&(1u<<(i/8))) && (test==tests || i%8==0 || i%3==0);
++                if (missing && !abort) expected.push_back(i);
++                table[i]=missing ? nullptr : data.data();
++            }
++            slots.put(table.data(),ne);
++            y.put(data.data(),data.size());
++            bell.p->abort=abort ? 1u : 0u;
++            const uint32_t prior=bell.p->ring;
++            q4_send_rows(slots.p,ids.p,w.p,ne,5,x.p,hx.p,width,rows,bell.p,seq.p,nullptr);
++            check(cudaDeviceSynchronize());
++            if (expected.empty()) {
++                require(prior==bell.p->ring,"unexpected CPU work");
++            } else {
++                require(bell.p->ring!=0 && bell.p->ring!=prior,"missing CPU notification");
++                require(bell.p->layer==5 && bell.p->n==int(expected.size()),"job count");
++                require(bell.p->rows==std::popcount(active),"row count");
++                for (int j=0;j<int(expected.size());++j) {
++                    const int id=expected[j], r=id/8, k=std::popcount(active&((1u<<r)-1));
++                    require(bell.p->e[j]==id && bell.p->row[j]==k && bell.p->w[j]==weights[id],"expert order");
++                    for (int col=0;col<width;++col) {
++                        require(hx.p[k*width+col]==data[r*width+col],"packed CPU input");
++                        hy.p[k*width+col]=float(r+1);
++                    }
++                }
++                bell.p->ack=bell.p->ring;
++            }
++            q4_receive_rows(bell.p,seq.p,hy.p,y.p,width,rows,nullptr);
++            y.get(acc.data(),acc.size());
++            for (int r=0;r<max_rows;++r)
++                for (int j=0;j<width;++j) {
++                    const int i=r*width+j;
++                    require(acc[i]==data[i]+float((!abort && (active&(1u<<r))) ? r+1 : 0),"CPU output scatter");
++                }
++            ++cases;
++        }
++    }
++    std::printf("transport cases=%d passed\n",cases);
++}
++int main() {
++    try {
++        int count=0; check(cudaGetDeviceCount(&count));
++        require(count==1,"select one GPU");
++        cudaDeviceProp p{};check(cudaGetDeviceProperties(&p,0));
++#ifdef STRATA_USE_HIP
++        if (p.warpSize != 32) return 77;
++#endif
++        std::printf("device %s\n",p.name);
++        transport_test();
++        select_test(2,Q4Candidates::kSize);
++        select_test(3,248319);
++        select_test(4,248320);
++        select_test(8,262144);
++        return 0;
++    } catch (const std::exception& e) {
++        std::fprintf(stderr,"%s\n",e.what());return 1;
++    }
++}
+diff --git a/engine/src/poly/qwen4_solo_replay_test.cpp b/engine/src/poly/qwen4_solo_replay_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..18e4cf8cad4cfb5eee8be194931ed8e69ed2a5a5
+--- /dev/null
++++ b/engine/src/poly/qwen4_solo_replay_test.cpp
+@@ -0,0 +1,190 @@
++// Compare the native and HIP solo paths with one set of frozen expert slots.
++// The timing covers draft + window + sampling + keep, excluding state inspection.
++#include "qwen4.hpp"
++#include "sampler.hpp"
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cstdio>
++#include <numeric>
++#include <stdexcept>
++#include <vector>
++
++#if defined(KVMEM_Q4_HIP_PROFILE) && defined(KVMEM_Q4_HAS_TOPK)
++namespace strata::poly {
++struct Q4SoloTestAccess {
++    static void select(Qwen4& q, bool fast) {
++        q.reset();
++        q.freeze_experts_ = true;
++        // A replay must not retain an earlier variant's kernel arguments.
++        ++q.rec_call_;
++        q.drop_recordings();
++        q.fast_solo_ = fast;
++    }
++    static int slots(const Qwen4& q) { return q.cached_; }
++    static bool ready(const Qwen4& q) {
++        return q.fast_solo_ && q.features_.topk && q.h_top_ && q.d_hip_top_ && !q.features_.defer_refill;
++    }
++};
++
++struct KvmemTestAccess {
++    static std::vector<uint8_t> view(KvmemMemory& m) {
++        std::vector<uint8_t> bytes(m.visible_ * (m.descriptor_.layout.record_bytes / m.block_tokens));
++        m.save_view(bytes.data());
++        return bytes;
++    }
++};
++}  // namespace strata::poly
++
++using namespace strata::poly;
++namespace {
++using Clock = std::chrono::steady_clock;
++void require(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++struct Result {
++    std::vector<int32_t> guesses, samples;
++    std::vector<std::pair<int32_t, uint32_t>> best;
++    std::vector<uint8_t> kv, state;
++    std::array<double, 9> time{};
++    int kept = 0, windows = 0;
++};
++
++void inspect(Result& r, const float* p, const int32_t* ids, int count) {
++    std::vector<int> order(count);
++    std::iota(order.begin(), order.end(), 0);
++    std::partial_sort(order.begin(), order.begin() + 20, order.end(), [p](int a, int b) {
++        return p[a] == p[b] ? a < b : p[a] > p[b];
++    });
++    for (int i = 0; i < 20; ++i) {
++        const int j = order[i];
++        r.best.emplace_back(ids ? ids[j] : j, std::bit_cast<uint32_t>(p[j]));
++    }
++}
++
++using Window = std::array<int32_t, 8>;
++Result run(Qwen4& q, bool fast, int width, std::vector<Window>& script) {
++    Q4SoloTestAccess::select(q, fast);
++    Result r;
++    std::vector<int32_t> prefix(96);
++    for (int j = 0; j < int(prefix.size()); ++j) prefix[j] = 100 + j % 32;
++    q.eval(prefix.data(), int(prefix.size()), false);
++    q.memory().finish_query();
++    Sampling s;
++    s.temperature = 1.f;
++    s.top_p = 0.95f;
++    s.top_k = 20;
++    std::mt19937_64 rng(1031);
++    Sampler sampler;
++    const bool dmtp = static_cast<Engine&>(q).dmtp_active();
++    const int shapes = width - 1;
++    const int warm = shapes * 2;
++    const int count = shapes * 10;
++    for (int i = 0; i < warm + count; ++i) {
++        const int n = 2 + i % shapes;
++        // Include full acceptance, rejecting every draft, and partial acceptance.
++        const int take = 1 + (i / shapes) % n;
++        Window w{};
++        for (int j = 0; j < n; ++j) w[j] = 1000 + (i * 11 + j * 103) % 512;
++        const auto frontier = q.memory().stamp().frontier;
++        const auto begin = Clock::now();
++        float prob = 0;
++        const auto guess = q.draft(w[0], 0, &prob);
++        r.guesses.push_back(guess);
++        if (!fast) {
++            // Exercise both PLE reuse and a deliberately changed second token.
++            if (i % 2 == 0) w[1] = guess;
++            script.push_back(w);
++        } else {
++            w = script.at(i);
++        }
++        if (!dmtp)
++            for (int t = 1; t < n - 1; ++t) r.guesses.push_back(q.draft(w[t], t, &prob));
++        const auto* compact = q4_window_for_sampling(q, w.data(), n);
++        require(bool(compact) == fast, "unexpected sampling path");
++        require(q.memory().stamp().frontier == frontier, "provisional KV was committed");
++        for (int j = 0; j < take; ++j) {
++            const int token = compact ? compact[j].ids[sampler.pick(compact[j].values, Q4Candidates::kSize, s, {}, rng)]
++                                      : sampler.pick(q.logits_of(j), q.n_vocab(), s, {}, rng);
++            r.samples.push_back(token);
++        }
++        q.keep(take);
++        const auto end = Clock::now();
++        require(q.memory().stamp().frontier == frontier + take, "accepted frontier differs");
++        if (i >= warm) {
++            r.time[n] += std::chrono::duration<double, std::milli>(end - begin).count();
++            ++r.windows;
++            r.kept += take;
++        } else {
++            // Inspect the whole vocabulary on the reference path outside the timed section.
++            for (int j = 0; j < n; ++j) {
++                if (compact) inspect(r, compact[j].values, compact[j].ids, Q4Candidates::kSize);
++                else inspect(r, q.logits_of(j), nullptr, q.n_vocab());
++            }
++        }
++    }
++    const auto cp = q.memory().checkpoint();
++    const auto& root = cp.state_root();
++    if (root.state_record) {
++        r.state.resize(root.state_size());
++        root.state_record.read(0, r.state.data(), r.state.size());
++    } else {
++        r.state = root.state;
++    }
++    r.kv = KvmemTestAccess::view(q.memory());
++    const double ms = std::accumulate(r.time.begin(), r.time.end(), 0.);
++    std::printf("fast=%d slots=%d windows=%d kept=%d total_ms=%.3f ms_per_window=%.3f\n",
++                int(fast), Q4SoloTestAccess::slots(q), r.windows, r.kept, ms, ms / r.windows);
++    std::fflush(stdout);
++    return r;
++}
++}  // namespace
++
++int main(int argc, char** argv) try {
++    require(argc == 2 || argc == 3, "usage: poly_qwen4_solo_replay_test MODEL.gguf [DMTP_DIR]");
++    Options opt;
++    opt.model = argv[1];
++    if (argc == 3) opt.dmtp_dir = argv[2];
++    opt.draft = true;
++    opt.window = argc == 3 ? 8 : 4;
++    opt.max_context = 262144;
++    opt.prompt_batch = 2048;
++    opt.threads = 9;
++    opt.expert_swaps = 0;
++    opt.graphs = true;
++    opt.ple_direct = true;
++    opt.vram_reserve_mib = 256;
++    opt.ram_experts_mib = -1;
++    opt.memory.budget = 32768;
++    opt.memory.reserve = 4096;
++    opt.memory.host_mib = 12288;
++    opt.memory.mtp = true;
++    opt.memory.sink = opt.memory.recent = 8192;
++    opt.memory.sink_source = opt.memory.recent_source = kvmem::KvMemKeepSource::Tokens;
++    opt.kv_format = KvFmt::kQ8_0;
++    auto model = Engine::open(opt);
++    auto* q = dynamic_cast<Qwen4*>(model.get());
++    require(q && Q4SoloTestAccess::ready(*q), "select a supported device and enable HIP solo with Top-K");
++    require(q->drafts() && model->dmtp_active() == (argc == 3), "wrong draft method");
++    const int slots = Q4SoloTestAccess::slots(*q);
++    std::vector<Window> script;
++    const auto ref = run(*q, false, opt.window, script);
++    const auto actual = run(*q, true, opt.window, script);
++    require(slots == Q4SoloTestAccess::slots(*q), "expert placement changed");
++    require(ref.guesses == actual.guesses, "draft token mismatch");
++    require(ref.best == actual.best, "top-20 IDs or logits differ");
++    require(ref.samples == actual.samples, "seeded samples differ");
++    require(!ref.kv.empty() && ref.kv == actual.kv, "accepted native KV bytes differ");
++    require(!ref.state.empty() && ref.state == actual.state, "checkpoint bytes differ");
++    std::printf("PASS fixed proposals=%zu top20_rows=%zu samples=%zu kv_bytes=%zu state_bytes=%zu\n",
++                script.size(), ref.best.size() / 20, ref.samples.size(), ref.kv.size(), ref.state.size());
++    return 0;
++} catch (const std::exception& e) {
++    std::fprintf(stderr, "%s\n", e.what());
++    return 1;
++}
++#else
++int main() { return 77; }
++#endif
+diff --git a/engine/src/poly/qwen4_solo_test.cpp b/engine/src/poly/qwen4_solo_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e1cca4f4b468121638dab2b218f1ad011655321
+--- /dev/null
++++ b/engine/src/poly/qwen4_solo_test.cpp
+@@ -0,0 +1,217 @@
++// Compare every intermediate and the unused tail of each buffer against
++// the reference Qwen4 kernels, both directly and in a CUDA or HIP graph.
++#include "qwen4_kernels.hpp"
++#include "qwen4_solo.hpp"
++#include "strata/kernels/native_mmvq.hpp"
++
++#include <cuda_runtime_api.h>
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <stdexcept>
++#include <vector>
++
++using namespace strata::poly;
++
++static void check(cudaError_t status) {
++    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
++}
++
++static void replay(cudaStream_t stream) {
++    cudaGraph_t graph = nullptr;
++    cudaGraphExec_t exec = nullptr;
++    check(cudaStreamEndCapture(stream, &graph));
++    check(cudaGraphInstantiate(&exec, graph, 0));
++    check(cudaGraphLaunch(exec, stream));
++    check(cudaStreamSynchronize(stream));
++    check(cudaGraphExecDestroy(exec));
++    check(cudaGraphDestroy(graph));
++}
++
++template <class T> struct Buf {
++    T* p = nullptr;
++    size_t bytes;
++
++    explicit Buf(size_t n) : bytes(n * sizeof(T)) { check(cudaMalloc(reinterpret_cast<void**>(&p), bytes)); }
++
++    ~Buf() { cudaFree(p); }
++
++    Buf(const Buf&) = delete;
++    Buf& operator=(const Buf&) = delete;
++
++    void put(const std::vector<T>& data) {
++        if (data.size() * sizeof(T) != bytes) throw std::runtime_error("wrong device buffer size");
++        check(cudaMemcpy(p, data.data(), bytes, cudaMemcpyHostToDevice));
++    }
++
++    std::vector<uint8_t> get() const {
++        std::vector<uint8_t> result(bytes);
++        check(cudaMemcpy(result.data(), p, bytes, cudaMemcpyDeviceToHost));
++        return result;
++    }
++};
++
++// Check the Q6_K and Q8_0 output projections independently of the GR
++// outputs. Include zero, signed scales, all positive bytes and unused rows.
++static void check_head(cudaStream_t stream) {
++    constexpr int vocab = 4096, cols = 8;
++    std::mt19937 rng(17003);
++    Buf<uint8_t> x(64 * 36 * cols);
++    Buf<float> dst(vocab * cols);
++    int tests = 0;
++#ifndef STRATA_USE_HIP
++    strata::kernels::native_mmvq_set_b6_rows(2);
++#endif
++    for (int type : {14, 8}) {
++        const int block = type == 14 ? 210 : 34;
++        Buf<uint8_t> w(size_t(vocab) * (type == 14 ? 8 : 64) * block);
++        std::vector<uint8_t> weights(w.bytes), activation(x.bytes);
++        for (auto& b : weights) b = uint8_t(rng());
++        for (size_t i = 0; i < weights.size(); i += block) {
++            uint16_t scale = uint16_t((rng() & 1 ? 0x8000 : 0) + 0x0800 + rng() % 4096);
++            std::memcpy(&weights[i + (type == 14 ? 208 : 0)], &scale, 2);
++        }
++        w.put(weights);
++        for (int seed = 0; seed < 4; ++seed) {
++            for (auto& b : activation) b = uint8_t(rng());
++            for (size_t i = 0; i < x.bytes; i += 36) {
++                uint16_t scale = seed == 1 ? 0 : uint16_t(0x1900 + rng() % 2048);
++                if (seed == 2) std::memset(&activation[i + 4], 0x7f, 32);
++                std::memcpy(&activation[i], &scale, 2);
++            }
++            x.put(activation);
++            check(cudaDeviceSynchronize()); // This stream is non-blocking with respect to the host uploads.
++            for (int n = 2; n <= cols; ++n) {
++                check(cudaMemsetAsync(dst.p, 0x55, dst.bytes, stream));
++                strata::kernels::native_mmvq(type, w.p, x.p, dst.p, 2048, vocab, n, stream);
++                check(cudaStreamSynchronize(stream));
++                const auto ref = dst.get();
++                for (bool capture : {false, true}) {
++                    check(cudaMemsetAsync(dst.p, 0x55, dst.bytes, stream));
++                    if (capture) check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
++                    q4_solo_head(type, n, vocab, w.p, x.p, dst.p, stream);
++                    if (capture) replay(stream);
++                    check(cudaStreamSynchronize(stream));
++                    const auto actual = dst.get();
++                    if (ref != actual) {
++                        const auto diff = std::mismatch(ref.begin(), ref.end(), actual.begin());
++                        std::fprintf(stderr, "head type=%d seed=%d rows=%d graph=%d byte=%zu\n", type, seed, n,
++                                     int(capture), size_t(diff.first - ref.begin()));
++                        throw std::runtime_error("Qwen4 head differs from native_mmvq");
++                    }
++                    ++tests;
++                }
++            }
++        }
++    }
++    std::printf("Qwen4 solo head bitwise checks=%d\n", tests);
++}
++
++int main() try {
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
++    cudaDeviceProp prop{};
++    check(cudaGetDeviceProperties(&prop, 0));
++    std::printf("device %s\n", prop.name);
++#ifdef STRATA_USE_HIP
++    if (prop.warpSize != 32) return 77;
++#endif
++    cudaStream_t stream = nullptr;
++    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
++    constexpr int width = 2048, hc = 4, dim = width * hc, rank = 256, rows = 8;
++    Buf<uint8_t> up(dim * (rank / 32) * 34), down((rank + hc) * (dim / 32) * 34);
++    Buf<uint8_t> lo_q(rows * (rank / 32) * 36), xq(rows * (dim / 32) * 36), mixed_q(rows * (width / 32) * 36);
++    Buf<float> state(rows * dim), prev(rows * hc), block(rows * width), norm(dim), xn(rows * dim), lo(rows * rank),
++        inject(rows * hc), mixed(rows * width);
++    std::mt19937 rng(2057);
++    int tests = 0;
++#ifdef STRATA_USE_HIP
++    // HIP normally uses the counters in gr_down/uppers, unlike CUDA's GR_FAST.
++    Buf<unsigned> counts(width / 32);
++    unsigned* counters = counts.p;
++    check(cudaMemsetAsync(counters, 0, counts.bytes, stream));
++    q4_gr_fast_override(0);
++#else
++    unsigned* counters = nullptr;
++    q4_gr_fast_override(1);
++#endif
++    for (int seed = 0; seed < 8; ++seed) {
++        auto weights = [&](size_t bytes) {
++            std::vector<uint8_t> data(bytes);
++            for (size_t i = 0; i < bytes; i += 34) {
++                uint16_t scale = static_cast<uint16_t>(0x0b00 + rng() % 2048);
++                if (rng() & 1) scale |= 0x8000;
++                if (seed == 1) scale = 0;
++                if (seed == 2) scale = 0x1000;
++                std::memcpy(data.data() + i, &scale, sizeof(scale));
++                for (int j = 2; j < 34; ++j) data[i + j] = uint8_t(seed == 2 ? 127 : rng());
++            }
++            return data;
++        };
++        auto floats = [&](size_t count, float magnitude) {
++            std::vector<float> data(count);
++            for (float& x : data) x = float(int(rng() % 4096) - 2048) * magnitude / 2048.f;
++            return data;
++        };
++        up.put(weights(up.bytes));
++        down.put(weights(down.bytes));
++        const auto initial = floats(rows * dim, seed == 1 ? 0.f : 3.f);
++        block.put(floats(rows * width, seed == 1 ? 0.f : 2.f));
++        prev.put(floats(rows * hc, 5.f));
++        norm.put(floats(dim, 1.f));
++        const float eps = (seed % 2) ? 1e-6f : 1e-5f;
++        const auto reset = [&] {
++            state.put(initial);
++            check(cudaDeviceSynchronize()); // Non-blocking stream must see the host uploads.
++            for (auto* b : {&xn, &mixed, &lo, &inject}) check(cudaMemsetAsync(b->p, 0x55, b->bytes, stream));
++            for (auto* b : {&xq, &lo_q, &mixed_q}) check(cudaMemsetAsync(b->p, 0x55, b->bytes, stream));
++        };
++        const auto snapshot = [&] {
++            check(cudaGetLastError());
++            check(cudaStreamSynchronize(stream));
++            return std::vector<std::vector<uint8_t>>{state.get(), xn.get(),     xq.get(),    lo.get(),
++                                                     lo_q.get(),  inject.get(), mixed.get(), mixed_q.get()};
++        };
++        for (int n = 1; n <= rows; ++n)
++            for (bool write : {false, true}) {
++                reset();
++                if (write)
++                    q4_gr_write_norm_quant(state.p, block.p, prev.p, norm.p, xn.p, xq.p, width, hc, n, eps, stream);
++                else
++                    q4_gr_norm_quant(state.p, norm.p, xn.p, xq.p, width, hc, n, eps, stream);
++                if (!q4_gr_down_silu_quant(8, down.p, xq.p, xn.p, lo.p, lo_q.p, inject.p, counters, dim, rank, hc,
++                                           true, n, stream) ||
++                    !q4_gr_up_gate_mean_quant(8, up.p, lo_q.p, lo.p, xn.p, mixed.p, mixed_q.p, counters, width, hc,
++                                              rank, n, stream))
++                    throw std::runtime_error("Q8_0 reference kernels were skipped");
++                const auto reference = snapshot();
++                for (bool capture : {false, true}) {
++                    reset();
++                    if (capture) check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
++                    q4_solo_gr(n, state.p, write ? block.p : nullptr, write ? prev.p : nullptr, norm.p, down.p, up.p,
++                               xn.p, xq.p, lo.p, lo_q.p, mixed.p, mixed_q.p, inject.p, eps, stream);
++                    if (capture) replay(stream);
++                    const auto actual = snapshot();
++                    for (size_t i = 0; i < reference.size(); ++i)
++                        if (actual[i] != reference[i]) {
++                            const auto diff =
++                                std::mismatch(reference[i].begin(), reference[i].end(), actual[i].begin());
++                            std::fprintf(stderr, "seed=%d rows=%d write=%d graph=%d buffer=%zu byte=%zu\n", seed, n,
++                                         int(write), int(capture), i, size_t(diff.first - reference[i].begin()));
++                            return 1;
++                        }
++                    ++tests;
++                }
++            }
++    }
++    q4_gr_fast_override(-1);
++    check_head(stream);
++    check(cudaStreamDestroy(stream));
++    std::printf("Qwen4 solo GR bitwise checks=%d\n", tests);
++    return 0;
++} catch (const std::exception& e) {
++    std::fprintf(stderr, "%s\n", e.what());
++    return 1;
++}
+diff --git a/engine/src/poly/serve_hold_test.cpp b/engine/src/poly/serve_hold_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..12889bb565985930df461a1dd35319b09b8f2417
+--- /dev/null
++++ b/engine/src/poly/serve_hold_test.cpp
+@@ -0,0 +1,371 @@
++// src/poly/serve_hold_test.cpp - Unit tests for strata-poly GEN/BGEN hold=N:ID protocol and MTP/batch stop control.
++#undef NDEBUG
++#include "serve_hold.hpp"
++
++#include <algorithm>
++#include <cassert>
++#include <climits>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <string>
++#include <vector>
++
++using strata::core::SlotHold;
++using strata::core::slot_cap;
++using strata::core::slot_hold_emitted;
++using strata::core::slot_hold_from;
++using strata::poly::SoloHold;
++using strata::poly::parse_hold;
++using strata::poly::slot_finish_reason;
++
++namespace {
++
++constexpr int32_t kEos = 2;
++constexpr int32_t kThinkEnd = 248069;
++
++enum class DraftMode {
++    AllHit,
++    PartialOne,
++    PartialTwo,
++    AllMiss,
++    Alternating,
++};
++
++struct SimOutcome {
++    std::vector<int32_t> emitted;
++    std::vector<int32_t> committed;
++    std::string finish;
++    int max_window_used = 0;
++    bool drafted_when_rem_one = false;
++    bool fused_at_or_past_cap = false;
++};
++
++// Mirrors main.cpp Session::generate() solo decode loop verbatim (with configurable MTP draft hit patterns).
++SimOutcome run_solo_sim(const std::vector<int32_t>& prompt, const std::vector<int32_t>& stream,
++                        int64_t max_new, int64_t hold_budget, int32_t hold_end,
++                        int most, DraftMode mode, int64_t cancel_at = -1, int64_t total_max = -1) {
++    SimOutcome out;
++    out.committed = prompt;
++    int64_t produced = 0;
++    SoloHold hold = SoloHold::make(hold_budget, hold_end, max_new, total_max);
++    out.finish = "length";
++
++    auto show = [&](int32_t tok) -> bool {
++        out.emitted.push_back(tok);
++        ++produced;
++        const bool cancelled = cancel_at > 0 && produced >= cancel_at;
++        if (const char* fin = hold.on_emit(tok, produced, tok == kEos, cancelled)) {
++            out.finish = fin;
++            return false;
++        }
++        return true;
++    };
++
++    if (max_new <= 0) return out;
++
++    size_t cursor = 0;  // index into `stream` of next token to pick
++    int32_t t = stream[cursor++];
++    int round_idx = 0;
++    while (show(t)) {
++        const int round_most = hold.window_limit(most, produced);
++        if (hold.active) {
++            const int64_t rem = std::min(max_new, hold_budget) - produced;
++            if (rem <= 1 && round_most != 1) out.drafted_when_rem_one = true;
++            assert(round_most <= std::max<int64_t>(1, rem));
++        }
++        const int use_t = round_most;
++        out.max_window_used = std::max(out.max_window_used, use_t);
++        ++round_idx;
++
++        if (use_t == 1) {
++            out.committed.push_back(t);
++            t = stream[cursor++];
++            continue;
++        }
++
++        // Build draft window w[0..use_t-1]
++        std::vector<int32_t> w(static_cast<size_t>(use_t));
++        w[0] = t;
++        for (int i = 1; i < use_t; ++i) {
++            const int32_t truth = stream[cursor + size_t(i - 1)];
++            bool hit = false;
++            switch (mode) {
++                case DraftMode::AllHit: hit = true; break;
++                case DraftMode::PartialOne: hit = (i == 1); break;
++                case DraftMode::PartialTwo: hit = (i <= 2); break;
++                case DraftMode::AllMiss: hit = false; break;
++                case DraftMode::Alternating: hit = ((round_idx % 2 == 1) ? true : (i == 1)); break;
++            }
++            w[size_t(i)] = hit ? truth : (truth + 77777);
++        }
++
++        const bool fused = hold.allow_fuse_draft(produced, use_t);
++        if (fused) {
++            if (produced + use_t >= max_new || (hold.active && produced + use_t >= hold_budget))
++                out.fused_at_or_past_cap = true;
++        }
++
++        int right = 0;
++        bool more = true;
++        t = stream[cursor++];
++        while (right < use_t - 1 && t == w[size_t(right + 1)] && (more = show(t))) {
++            ++right;
++            t = stream[cursor++];
++        }
++        for (int i = 0; i < right + 1; ++i) out.committed.push_back(w[size_t(i)]);
++        if (!more) break;
++    }
++    return out;
++}
++
++// Single-token reference implementation for exact equivalence checking.
++SimOutcome run_reference(const std::vector<int32_t>& prompt, const std::vector<int32_t>& stream,
++                         int64_t max_new, int64_t hold_budget, int32_t hold_end,
++                         int64_t cancel_at = -1, int64_t total_max = -1) {
++    return run_solo_sim(prompt, stream, max_new, hold_budget, hold_end, 1, DraftMode::AllMiss, cancel_at, total_max);
++}
++
++void test_parse_hold() {
++    int64_t budget = 123;
++    int32_t end_id = 456;
++
++    assert(parse_hold("1:0", budget, end_id) && budget == 1 && end_id == 0);
++    assert(parse_hold("6144:248069", budget, end_id) && budget == 6144 && end_id == 248069);
++    assert(parse_hold("16:151668", budget, end_id) && budget == 16 && end_id == 151668);
++    assert(parse_hold("5:2147483647", budget, end_id) && budget == 5 && end_id == INT32_MAX);
++    assert(parse_hold("9223372036854775807:10", budget, end_id) && budget == LLONG_MAX && end_id == 10);
++
++    const char* bad[] = {
++        nullptr, "", "0:10", "-1:10", "+5:10", "5:-1", "5:+1", "5:", ":10", "5",
++        "5:10:1", "5:10x", "5x:10", " 5:10", "5: 10", "abc:10", "5:abc",
++        "999999999999999999999999:10", "5:2147483648", "5:999999999999999999999999",
++    };
++    budget = 77;
++    end_id = 88;
++    for (const char* s : bad) {
++        assert(!parse_hold(s, budget, end_id));
++        assert(budget == 77 && end_id == 88);
++    }
++}
++
++void test_solo_exact_hold_and_mtp() {
++    const std::vector<int32_t> prompt = {10, 11, 12, 13, 14, 15, 16, 17};
++    std::vector<int32_t> stream(64);
++    for (size_t i = 0; i < stream.size(); ++i) stream[i] = int32_t(1000 + i);
++    stream[40] = kEos;
++
++    const DraftMode modes[] = {
++        DraftMode::AllHit, DraftMode::PartialOne, DraftMode::PartialTwo, DraftMode::AllMiss, DraftMode::Alternating
++    };
++
++    // Exact hold stop across K = 1, 2, 3, 4, 16 for serial (window=1) and MTP (window=4).
++    for (int64_t K : {int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(16)}) {
++        const auto ref = run_reference(prompt, stream, 32, K, kThinkEnd);
++        assert(ref.finish == "hold");
++        assert(int64_t(ref.emitted.size()) == K);
++        assert(int64_t(ref.committed.size()) == int64_t(prompt.size()) + K - 1);
++        for (int i = 0; i < K - 1; ++i)
++            assert(ref.committed[prompt.size() + size_t(i)] == ref.emitted[size_t(i)]);
++
++        for (int most : {1, 4}) {
++            for (DraftMode mode : modes) {
++                const auto got = run_solo_sim(prompt, stream, 32, K, kThinkEnd, most, mode);
++                assert(got.finish == "hold");
++                assert(got.emitted == ref.emitted);
++                assert(got.committed == ref.committed);
++                assert(!got.drafted_when_rem_one);
++                assert(!got.fused_at_or_past_cap);
++            }
++        }
++    }
++
++    // Natural closure: hold_end appears BEFORE K or AT EXACT K -> hold clears and continues until EOS.
++    for (int64_t K : {int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(16)}) {
++        std::vector<int64_t> positions = {K - 1};  // exact K-th token (0-based index K-1)
++        if (K >= 2) positions.push_back(0);
++        if (K >= 4) positions.push_back(K / 2);
++        for (int64_t pos : positions) {
++            auto s = stream;
++            s[size_t(pos)] = kThinkEnd;
++            const auto ref = run_reference(prompt, s, 60, K, kThinkEnd);
++            assert(ref.finish == "stop");
++            assert(ref.emitted.size() == 41);  // up to kEos at index 40 inclusive
++            assert(ref.committed.size() == prompt.size() + 40);
++            for (int most : {1, 4}) {
++                for (DraftMode mode : modes) {
++                    const auto got = run_solo_sim(prompt, s, 60, K, kThinkEnd, most, mode);
++                    assert(got.finish == "stop");
++                    assert(got.emitted == ref.emitted);
++                    assert(got.committed == ref.committed);
++                    assert(!got.fused_at_or_past_cap);
++                }
++            }
++        }
++    }
++
++    // Natural closure continuing until max_new ("length").
++    {
++        auto s = stream;
++        s[3] = kThinkEnd;   // exact 4th token
++        s[40] = 5000;       // remove EOS
++        const auto got = run_solo_sim(prompt, s, 20, 4, kThinkEnd, 4, DraftMode::AllHit);
++        assert(got.finish == "length");
++        assert(got.emitted.size() == 20);
++        assert(got.committed.size() == prompt.size() + 19);
++    }
++
++    // Priority: hold_budget >= max_new -> "length" wins over "hold".
++    for (int64_t max_new : {int64_t(1), int64_t(4), int64_t(8)}) {
++        for (int64_t hold_b : {max_new, max_new + 5}) {
++            for (int most : {1, 4}) {
++                for (DraftMode mode : modes) {
++                    const auto got = run_solo_sim(prompt, stream, max_new, hold_b, kThinkEnd, most, mode);
++                    assert(got.finish == "length");
++                    assert(int64_t(got.emitted.size()) == max_new);
++                    assert(int64_t(got.committed.size()) == int64_t(prompt.size()) + max_new - 1);
++                }
++            }
++        }
++    }
++
++    // Priority: EOS before hold and EOS at exact hold -> "stop" wins over "hold".
++    for (int64_t eos_idx : {int64_t(0), int64_t(2), int64_t(3)}) {
++        auto s = stream;
++        s[size_t(eos_idx)] = kEos;
++        for (int most : {1, 4}) {
++            for (DraftMode mode : modes) {
++                const auto got = run_solo_sim(prompt, s, 32, 4, kThinkEnd, most, mode);
++                assert(got.finish == "stop");
++                assert(int64_t(got.emitted.size()) == eos_idx + 1);
++                assert(int64_t(got.committed.size()) == int64_t(prompt.size()) + eos_idx);
++            }
++        }
++    }
++
++    // Priority: STOP (cancel) before hold and at exact hold -> "cancel" wins over "hold".
++    for (int64_t cancel_at : {int64_t(1), int64_t(2), int64_t(4)}) {
++        for (int most : {1, 4}) {
++            for (DraftMode mode : modes) {
++                const auto got = run_solo_sim(prompt, stream, 32, 4, kThinkEnd, most, mode, cancel_at);
++                assert(got.finish == "cancel");
++                assert(int64_t(got.emitted.size()) == cancel_at);
++                assert(int64_t(got.committed.size()) == int64_t(prompt.size()) + cancel_at - 1);
++            }
++        }
++    }
++}
++
++void test_batch_hold_and_bgen() {
++    // BGEN admission (pass_max_new=1, total_max_new=admit_max):
++    {
++        // hold=1 with admit_max=64 and first != hold_end -> "hold" (BADM slot 0)
++        SoloHold h = SoloHold::make(1, kThinkEnd, 1, 64);
++        const char* fin = h.on_emit(100, 1, false, false);
++        assert(fin && std::strcmp(fin, "hold") == 0);
++    }
++    {
++        // hold=1 with admit_max=1 -> "length" wins over "hold"
++        SoloHold h = SoloHold::make(1, kThinkEnd, 1, 1);
++        const char* fin = h.on_emit(100, 1, false, false);
++        assert(fin && std::strcmp(fin, "length") == 0);
++    }
++    {
++        // hold=1 with admit_max=64 and first == hold_end -> hold clears, returns "length" so slot continues with hold.on=false
++        SoloHold h = SoloHold::make(1, kThinkEnd, 1, 64);
++        const char* fin = h.on_emit(kThinkEnd, 1, false, false);
++        assert(!h.active);
++        assert(fin && std::strcmp(fin, "length") == 0);
++        assert(!slot_hold_from(1, kThinkEnd, false).on);
++    }
++    {
++        // hold=16 with admit_max=64 and first != hold_end -> returns "length" (pass_max_new=1), slot starts with hold.on=true
++        SoloHold h = SoloHold::make(16, kThinkEnd, 1, 64);
++        const char* fin = h.on_emit(100, 1, false, false);
++        assert(h.active);
++        assert(fin && std::strcmp(fin, "length") == 0);
++        const SlotHold sh = slot_hold_from(16, kThinkEnd, true);
++        assert(sh.on && sh.n == 16 && sh.id == kThinkEnd);
++    }
++
++    // Batch slot step simulation (1-row step, 2-row --batch-mtp, and 4-row dspark_step).
++    std::vector<int32_t> stream(48);
++    for (size_t i = 0; i < stream.size(); ++i) stream[i] = int32_t(2000 + i);
++    stream[30] = kEos;
++
++    for (int64_t K : {int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(16)}) {
++        for (int max_rows : {1, 2, 4}) {
++            for (int64_t id_pos : {int64_t(-1), int64_t(0), K - 1}) {
++                auto s = stream;
++                if (id_pos >= 0) s[size_t(id_pos)] = kThinkEnd;
++                const auto ref = run_reference({1, 2, 3}, s, 40, K, kThinkEnd);
++
++                // Admission (token 1)
++                std::vector<int32_t> emitted = {s[0]};
++                std::vector<int32_t> held = {1, 2, 3};
++                SoloHold adm = SoloHold::make(K, kThinkEnd, 1, 40);
++                const char* adm_fin = adm.on_emit(s[0], 1, s[0] == kEos, false);
++                assert(adm_fin != nullptr);
++                std::string fin = adm_fin;
++                bool active = (fin == "length" && 40 > 1);
++                SlotHold sh = slot_hold_from(K, kThinkEnd, s[0] != kThinkEnd);
++                long long produced = 1;
++                int32_t next = s[0];
++                size_t cursor = 1;
++
++                while (active) {
++                    const long long cap = slot_cap(40, sh);
++                    const int rows = int(std::min<long long>({max_rows, std::max<long long>(1, cap - produced)}));
++                    std::vector<int32_t> win(static_cast<size_t>(rows));
++                    win[0] = next;
++                    for (int r = 1; r < rows; ++r) win[size_t(r)] = s[cursor + size_t(r - 1)];
++
++                    int committed = 1;
++                    next = s[cursor++];
++                    SlotHold sim_hold = sh;
++                    while (committed < rows && next == win[size_t(committed)]) {
++                        slot_hold_emitted(sim_hold, next);
++                        if (slot_finish_reason(next == kEos, false, produced + committed, 40,
++                                               (long long) held.size() + committed, 4096, sim_hold))
++                            break;
++                        next = s[cursor++];
++                        ++committed;
++                    }
++                    for (int i = 0; i < committed; ++i) {
++                        held.push_back(win[size_t(i)]);
++                        if (i != 0) {
++                            ++produced;
++                            slot_hold_emitted(sh, win[size_t(i)]);
++                            emitted.push_back(win[size_t(i)]);
++                            const char* f = slot_finish_reason(win[size_t(i)] == kEos, false, produced, 40,
++                                                               (long long) held.size(), 4096, sh);
++                            assert(f == nullptr);
++                        }
++                    }
++                    ++produced;
++                    slot_hold_emitted(sh, next);
++                    emitted.push_back(next);
++                    if (const char* f = slot_finish_reason(next == kEos, false, produced, 40,
++                                                           (long long) held.size(), 4096, sh)) {
++                        fin = f;
++                        active = false;
++                    }
++                }
++
++                assert(fin == ref.finish);
++                assert(emitted == ref.emitted);
++                assert(held == ref.committed);
++            }
++        }
++    }
++}
++
++}  // namespace
++
++int main() {
++    test_parse_hold();
++    test_solo_exact_hold_and_mtp();
++    test_batch_hold_and_bgen();
++    std::cout << "poly_serve_hold_test PASS\n";
++    return 0;
++}
+diff --git a/engine/src/poly/vram_budget_test.cpp b/engine/src/poly/vram_budget_test.cpp
+index 8f9aefd83bdeb65d53dce40b6a4f5dc0a3045a34..14c6f60727c0156053e87d2ff99ae2c6c61c0a14 100644
+--- a/engine/src/poly/vram_budget_test.cpp
++++ b/engine/src/poly/vram_budget_test.cpp
+@@ -814,6 +814,96 @@ void test_kv_growth_fallback_low_vram_742() {
+     CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
+ }
+ 
++void test_adaptive_wddm_headroom() {
++    // 1. Explicit numeric ceiling is preserved verbatim and clamped by learned backoff.
++    {
++        AdaptiveHeadroomInput in{};
++        in.valid = true;
++        in.physical_total_bytes = 8123 * int64_t(MiB);
++        in.physical_free_bytes = 700 * int64_t(MiB);
++        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
++        in.dxgi_local_bytes = 7195 * int64_t(MiB);
++        in.requested_headroom_mib = 128;
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 128);
++        in.learned_limit_mib = 96;
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 96);
++    }
++
++    // 2. Clean 8 GB RTX 5050 Laptop (total=8123, budget=7195, other=150, phys_res=512):
++    //    slack=928 - (512 + 150 + 64) = 202 MiB -> quantized to 192 MiB (below ~250 MiB WDDM cliff).
++    {
++        AdaptiveHeadroomInput in{};
++        in.valid = true;
++        in.requested_headroom_mib = kElasticHeadroomAuto;
++        in.physical_reserve_mib = 512;
++        in.physical_total_bytes = 8123 * int64_t(MiB);
++        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
++        in.dxgi_budget_peak_bytes = 7195 * int64_t(MiB);
++        in.dxgi_local_bytes = 6940 * int64_t(MiB);
++        in.physical_free_bytes = (8123 - 6940 - 150) * int64_t(MiB);  // other = 150 MiB
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 192);
++
++        // Light browser load (other = 280 MiB): 928 - (512 + 280 + 64) = 72 MiB -> 64 MiB.
++        in.physical_free_bytes = (8123 - 6940 - 280) * int64_t(MiB);
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 64);
++
++        // Heavy browser/video load (other = 500 MiB): yields completely to 0 MiB.
++        in.physical_free_bytes = (8123 - 6940 - 500) * int64_t(MiB);
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
++    }
++
++    // 3. Live DXGI budget drop (Windows preempts 200 MiB before competing app allocates):
++    //    must immediately shrink instead of treating lower budget as extra WDDM slack.
++    {
++        AdaptiveHeadroomInput in{};
++        in.valid = true;
++        in.requested_headroom_mib = kElasticHeadroomAuto;
++        in.physical_reserve_mib = 512;
++        in.physical_total_bytes = 8123 * int64_t(MiB);
++        in.dxgi_budget_peak_bytes = 7195 * int64_t(MiB);
++        in.dxgi_budget_bytes = 6995 * int64_t(MiB);  // dropped by 200 MiB
++        in.dxgi_local_bytes = 6940 * int64_t(MiB);
++        in.physical_free_bytes = (8123 - 6940 - 150) * int64_t(MiB);
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
++
++        // Once competing app exits and budget restores to peak, headroom recovers cleanly.
++        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 192);
++    }
++
++    // 4. Tier caps: 12 GB card capped at 384 MiB, 16 GB / 24 GB cards capped at 512 MiB.
++    {
++        AdaptiveHeadroomInput in{};
++        in.valid = true;
++        in.requested_headroom_mib = kElasticHeadroomAuto;
++        in.physical_reserve_mib = 512;
++        in.physical_total_bytes = 12288 * int64_t(MiB);
++        in.dxgi_budget_bytes = 10800 * int64_t(MiB);
++        in.dxgi_budget_peak_bytes = 10800 * int64_t(MiB);
++        in.dxgi_local_bytes = 10000 * int64_t(MiB);
++        in.physical_free_bytes = (12288 - 10000 - 200) * int64_t(MiB);  // slack=1488, unclaimed=712 -> cap 384
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 384);
++
++        in.physical_total_bytes = 16384 * int64_t(MiB);
++        in.dxgi_budget_bytes = 14745 * int64_t(MiB);
++        in.dxgi_budget_peak_bytes = 14745 * int64_t(MiB);
++        in.dxgi_local_bytes = 14000 * int64_t(MiB);
++        in.physical_free_bytes = (16384 - 14000 - 300) * int64_t(MiB);  // slack=1639, unclaimed=763 -> cap 512
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 512);
++
++        // Learned backoff cap still dominates auto.
++        in.learned_limit_mib = 256;
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 256);
++    }
++
++    // 5. Missing telemetry fails closed to 0 MiB.
++    {
++        AdaptiveHeadroomInput in{};
++        in.valid = false;
++        in.requested_headroom_mib = kElasticHeadroomAuto;
++        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
++    }
++}
+ }  // namespace
+ 
+ int main() {
+@@ -835,6 +925,7 @@ int main() {
+     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
+     test_vpool_post_prompt_expert_cache_recovery_677();
+     test_kv_growth_fallback_low_vram_742();
++    test_adaptive_wddm_headroom();
+     if (failed) {
+         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
+         return 1;
+diff --git a/engine/src/poly/workers_test.cpp b/engine/src/poly/workers_test.cpp
+index 333de04ffa4fec3983f0b837ad02b37ac79f73d1..02a8a4be76fa59db28784609f535d591c306630e 100644
+--- a/engine/src/poly/workers_test.cpp
++++ b/engine/src/poly/workers_test.cpp
+@@ -6,6 +6,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <functional>
+ #include <thread>
+ #include <vector>
+ 
+@@ -70,6 +71,24 @@ int main() {
+     }
+ #endif
+     int checks = 0;
++    // Give both loops time to park between batches. The callable must live
++    // until finish() returns, even when Aside wakes after the caller.
++    {
++        strata::poly::Aside aside;
++        std::atomic<int> ran{0};
++        const std::function<void()> job = [&] { ++ran; };
++        for (int i = 1; i <= 32; ++i) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(3));
++            aside.start(job);
++            pool.run(16, [&](int) { ++ran; });
++            aside.finish();
++            if (ran.load() != 17 * i) {
++                std::fprintf(stderr, "FAIL: missing or repeated work after idle round %d\n", i);
++                std::_Exit(1);
++            }
++            ++checks;
++        }
++    }
+     for (int round = 0; round < 2000; ++round) {
+         std::atomic<int> outer{0}, inner{0};
+         pool.run(16, [&](int) {
 diff --git a/engine/tools/msvc_includes_probe.cpp b/engine/tools/msvc_includes_probe.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..5add3d108c2e833678ec605e4fa563208a0779fb
@@ -8,10 +1262,10 @@ index 0000000000000000000000000000000000000000..5add3d108c2e833678ec605e4fa56320
 +#include <stddef.h>
 diff --git a/engine/tools/poly_elastic_test.cpp b/engine/tools/poly_elastic_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..17f1a9b6a06676a148bac5087af6631b836ce7f4
+index 0000000000000000000000000000000000000000..c58169334922ab0c4d5a1e6682b578d272e041c7
 --- /dev/null
 +++ b/engine/tools/poly_elastic_test.cpp
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,254 @@
 +#include "../src/poly/engine.hpp"
 +#include <cuda_runtime.h>
 +#include <algorithm>
@@ -33,6 +1287,7 @@ index 0000000000000000000000000000000000000000..17f1a9b6a06676a148bac5087af6631b
 +        return result;
 +    }
 +    static std::vector<float> means(KvmemMemory& m) {
++        m.drain_capture();
 +        std::vector<float> result(m.versions_.size() * m.planes_.size() * m.key_width_);
 +        for (uint32_t b=0; b<m.versions_.size(); ++b)
 +            for (uint32_t il=0; il<m.planes_.size(); ++il)
@@ -455,10 +1710,10 @@ index 0000000000000000000000000000000000000000..341c806ce2acd216d232e0931da4e2d1
 +}
 diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f7eaaa34ce56abfc737e24490869fde60c58a1a
+index 0000000000000000000000000000000000000000..e8860fb92dbcc25409ea426b87187b0ce9d8cbe2
 --- /dev/null
 +++ b/engine/tools/poly_kvmem_history_test.cpp
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,491 @@
 +#include "../src/poly/kvmem_history.hpp"
 +#include <iostream>
 +#include <numeric>
@@ -856,12 +2111,18 @@ index 0000000000000000000000000000000000000000..4f7eaaa34ce56abfc737e24490869fde
 +            parent.remember(std::move(anchor_cp), kvmem::CheckpointPurpose::ReuseAnchor);
 +
 +            const auto endpoint_user_q = make_qt(4, 3, 8, 10.0f);
++            const auto endpoint_cand_q = make_qt(4, 2, 8, 50.0f);
 +            const auto endpoint_ring_0 = make_ring_row(32, 20.0f);
 +            const auto endpoint_ring_1 = make_ring_row(32, 40.0f);
 +            parent.append(tr_ids.data() + 128, 128);
 +            parent_stamp.frontier = 256;
 +            auto endpoint_cp = mark(parent_stamp, 256);
 +            endpoint_cp->saved_user_query = endpoint_user_q;
++            endpoint_cp->user_anchor_state.primary = endpoint_user_q;
++            endpoint_cp->user_anchor_state.primary_meta = {120, 3, 2, 128, false};
++            endpoint_cp->user_anchor_state.candidates.push_back(
++                {endpoint_cand_q, {80, 2, 2, 0, 2, 220, 7}});
++            endpoint_cp->user_anchor_state.next_seq = 8;
 +            endpoint_cp->output_q_ring = {endpoint_ring_0, endpoint_ring_1};
 +            endpoint_cp->output_q_layers = 4;
 +            endpoint_cp->last_recall_frontier = 37000;
@@ -889,6 +2150,15 @@ index 0000000000000000000000000000000000000000..4f7eaaa34ce56abfc737e24490869fde
 +                check(cp->saved_user_query->layers == 4 && cp->saved_user_query->rows == 3 &&
 +                      cp->saved_user_query->width == 8 && cp->saved_user_query->data == endpoint_user_q->data,
 +                      "fork corrupted saved_user_query payload");
++                check(cp->user_anchor_state.primary != nullptr &&
++                      cp->user_anchor_state.primary->data == endpoint_user_q->data &&
++                      cp->user_anchor_state.primary_meta.eval_count == 2 &&
++                      cp->user_anchor_state.candidates.size() == 1 &&
++                      cp->user_anchor_state.candidates[0].query != nullptr &&
++                      cp->user_anchor_state.candidates[0].query->data == endpoint_cand_q->data &&
++                      cp->user_anchor_state.candidates[0].meta.win_streak == 2 &&
++                      cp->user_anchor_state.next_seq == 8,
++                      "fork lost or corrupted user_anchor_state candidates");
 +                check(cp->output_q_ring.size() == 2 && cp->output_q_ring[0] != nullptr &&
 +                      cp->output_q_ring[1] != nullptr && *cp->output_q_ring[0] == *endpoint_ring_0 &&
 +                      *cp->output_q_ring[1] == *endpoint_ring_1,
@@ -937,10 +2207,10 @@ index 0000000000000000000000000000000000000000..4f7eaaa34ce56abfc737e24490869fde
 +}
 diff --git a/engine/tools/poly_kvmem_kernel_test.cpp b/engine/tools/poly_kvmem_kernel_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e17b13830
+index 0000000000000000000000000000000000000000..3544a2d4c3fdafc5289d0d50292944e61f5a6cc5
 --- /dev/null
 +++ b/engine/tools/poly_kvmem_kernel_test.cpp
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,664 @@
 +#include "strata/poly/kernels.hpp"
 +#include <cublas_v2.h>
 +#include <cuda_runtime.h>
@@ -964,16 +2234,25 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +        throw std::runtime_error(label);
 +}
 +}
-+void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_tokens=64,float scale=0) {
++void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_tokens=64,float scale=0,int q8_planes=1,bool max_stride=false) {
 +    const int kvheads=2,rows=3,kw=dim*kvheads,qw=dim*heads,pages=(count+block_tokens-1)/block_tokens;
++    const int stride=max_stride ? int(strata::poly::kvmem_layer_mass_max_pages(dim,block_tokens)) : pages;
++    if(stride<pages)throw std::runtime_error("insufficient page mass stride");
++    if(max_stride)std::printf("Layerwise CUDA feedback block=%d dim=%d max_pages=%d\n",block_tokens,dim,stride);
 +    std::vector<float> queries(rows*qw),keys(count*kw);
 +    for(size_t i=0;i<queries.size();++i)queries[i]=float(int(i%29)-14)/20;
 +    for(size_t i=0;i<keys.size();++i)keys[i]=float(int(i%43)-21)/18;
 +    auto* dq=allocate<float>(queries.size());auto* dk=allocate<float>(keys.size());
-+    auto* hk=allocate<uint16_t>(keys.size());auto* codes=allocate<int8_t>(keys.size());
-+    auto* scales=allocate<uint16_t>(keys.size()/32);auto* config=allocate<int64_t>(7);
-+    auto* samples=allocate<int32_t>(2);auto* mass=allocate<float>(2*pages);
-+    const size_t scratch_count=size_t(2)*heads*pages*2;
++    auto* hk=allocate<uint16_t>(keys.size());auto* codes=allocate<int8_t>(keys.size()*q8_planes);
++    auto* scales=allocate<uint16_t>(keys.size()/32*q8_planes);auto* config=allocate<int64_t>(7);
++    const size_t pitch=size_t(kw)*q8_planes, offset=q8_planes>1?pitch-2*kw:0;
++    const size_t rs=q8_planes>1?pitch:0;
++    if(rs) {
++        check(cudaMemset(codes,0,keys.size()*q8_planes));
++        check(cudaMemset(scales,0,keys.size()/32*q8_planes*sizeof(uint16_t)));
++    }
++    auto* samples=allocate<int32_t>(2);auto* mass=allocate<float>(2*stride);
++    const size_t scratch_count=size_t(2)*heads*stride*2;
 +    auto* scratch=allocate<float>(scratch_count);
 +    check(cudaMemcpy(dq,queries.data(),queries.size()*4,cudaMemcpyHostToDevice));
 +    check(cudaMemcpy(dk,keys.data(),keys.size()*4,cudaMemcpyHostToDevice));
@@ -982,10 +2261,10 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +    for(bool quantized:{false,true}) {
 +        std::vector<float> actual_keys(keys.size());
 +        if(quantized) {
-+            strata::poly::store_q8(dk,codes,scales,kw,0,count,nullptr);
++            strata::poly::store_q8(dk,codes+offset,scales+offset/32,kw,0,count,nullptr,rs);
 +            std::vector<int8_t> hc(keys.size());std::vector<__half> hs(keys.size()/32);
-+            check(cudaMemcpy(hc.data(),codes,hc.size(),cudaMemcpyDeviceToHost));
-+            check(cudaMemcpy(hs.data(),scales,hs.size()*2,cudaMemcpyDeviceToHost));
++            check(cudaMemcpy2D(hc.data(),kw,codes+offset,pitch,kw,count,cudaMemcpyDeviceToHost));
++            check(cudaMemcpy2D(hs.data(),kw/16,scales+offset/32,pitch/16,kw/16,count,cudaMemcpyDeviceToHost));
 +            for(size_t i=0;i<hc.size();++i)actual_keys[i]=float(hc[i])*__half2float(hs[i/32]);
 +        } else {
 +            strata::poly::store_f16(dk,hk,kw,0,count,nullptr);
@@ -993,19 +2272,37 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +            check(cudaMemcpy(host.data(),hk,host.size()*2,cudaMemcpyDeviceToHost));
 +            for(size_t i=0;i<host.size();++i)actual_keys[i]=__half2float(host[i]);
 +        }
-+        for(int compact:{1,count/2,count-3}) for(bool fast:{false,true}) {
++        // QSA token IDs vary by row. Partition the call at row 1 so the
++        // sparse feedback kernel has to translate both sample and chunk offsets.
++        for(int compact:{1,count/2,count-3}) for(int path:{0,1,2}) {
++            const bool fast=path==1, sparse=path==2;
 +            const int64_t cfg[7]={4096,compact,4096,rows,pages,0,2};
 +            strata::poly::kvmem_capture_config(config,cfg,nullptr);
-+            check(cudaMemset(mass,0,2*pages*sizeof(float)));
-+            strata::poly::kvmem_page_mass(dq,quantized?nullptr:hk,
-+                quantized?strata::poly::Kvq8{codes,scales}:strata::poly::Kvq8{},
-+                dim,heads,kvheads,2,config,samples,mass,pages,1,block_tokens,nullptr,fast?scratch:nullptr,scratch_count,scale);
-+            std::vector<float> got(2*pages);check(cudaMemcpy(got.data(),mass,got.size()*4,cudaMemcpyDeviceToHost));
++            check(cudaMemset(mass,0,2*stride*sizeof(float)));
++            if (sparse) {
++                std::vector<int32_t> ids(rows*count,-1),counts(rows);
++                for (int r=0;r<rows;++r)
++                    for (int k=compact+r;k>=0;k-=3+r) ids[r*count+counts[r]++]=k;
++                auto* di=allocate<int32_t>(ids.size());
++                auto* dc=allocate<int32_t>(counts.size());
++                check(cudaMemcpy(di,ids.data(),ids.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
++                check(cudaMemcpy(dc,counts.data(),counts.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
++                for (int off:{0,1})
++                    strata::poly::kvmem_qsa_page_mass(dq,quantized?nullptr:hk,
++                        quantized?strata::poly::Kvq8{codes+offset,scales+offset/32,rs}:strata::poly::Kvq8{},
++                        dim,heads,kvheads,2,config,samples,mass,stride,block_tokens,nullptr,
++                        di+off*count,dc+off,count,off,off?rows-1:1,scale);
++                check(cudaFree(di));check(cudaFree(dc));
++            } else strata::poly::kvmem_page_mass(dq,quantized?nullptr:hk,
++                quantized?strata::poly::Kvq8{codes+offset,scales+offset/32,rs}:strata::poly::Kvq8{},
++                dim,heads,kvheads,2,config,samples,mass,stride,1,block_tokens,nullptr,fast?scratch:nullptr,scratch_count,scale);
++            std::vector<float> got(2*stride);check(cudaMemcpy(got.data(),mass,got.size()*4,cudaMemcpyDeviceToHost));
 +            for(int sample=0;sample<2;++sample) {
 +                std::vector<double> expected(pages,0.);const int row=sample_rows[sample],end=compact+row+1;
 +                for(int head=0;head<heads;++head) {
 +                    std::vector<double> weights(end);double top=-1e300,total=0;
 +                    for(int key=0;key<end;++key) {
++                        if(sparse && (end-1-key)%(3+row)) { weights[key]=-1e300;continue; }
 +                        double dot=0;for(int d=0;d<dim;++d)
 +                            dot+=double(queries[(row*heads+head)*dim+d])*actual_keys[(key*kvheads+head/(heads/kvheads))*dim+d];
 +                        weights[key]=dot*(scale>0 ? double(scale) : 1/std::sqrt(double(dim)));top=std::max(top,weights[key]);
@@ -1013,7 +2310,7 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +                    for(auto& value:weights){value=std::exp(value-top);total+=value;}
 +                    for(int key=0;key<end;++key)expected[key/block_tokens]+=weights[key]/total/heads;
 +                }
-+                for(int page=0;page<pages;++page)close(got[sample*pages+page],float(expected[page]),3e-5f,
++                for(int page=0;page<pages;++page)close(got[sample*stride+page],float(expected[page]),3e-5f,
 +                    "native sampled attention differs from independent causal softmax");
 +            }
 +        }
@@ -1270,6 +2567,9 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +        feedback_reference_test(512,128,16,32,1.f);
 +        feedback_reference_test(512,128,16,64,1.f);
 +        for(int block_tokens:{32,64}) {
++#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
++            feedback_reference_test(256,2*block_tokens+1,16,block_tokens,0,1,true);
++#endif
 +            for(int heads:{4,8,16})feedback_reference_test(512,2*block_tokens+1,heads,block_tokens,1.f);
 +            feedback_reference_test(512,8192,16,block_tokens,1.f);
 +            feedback_graph_test(block_tokens,512,16);
@@ -1278,6 +2578,8 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +                feedback_reference_test(32,count,8,block_tokens);
 +                for(int heads:{4,8,16}) feedback_reference_test(256,count,heads,block_tokens);
 +            }
++            // Last K column of ten interleaved layers, including a partial page.
++            for(int heads:{8,16}) feedback_reference_test(256,131,heads,block_tokens,0,20);
 +            feedback_reference_test(256,32768,16,block_tokens);
 +            feedback_graph_test(block_tokens);
 +            if(benchmark)feedback_benchmark(block_tokens);
@@ -1291,6 +2593,36 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +              *s = allocate<float>(groups * width), *q = allocate<float>(width);
 +        check(cudaMemcpy(x, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
 +        check(cudaMemcpy(w, weight.data(), dim * sizeof(float), cudaMemcpyHostToDevice));
++        // Independent positions, nontrivial layer stride and guard columns.
++        // Compare each accepted row against a separate one-token capture.
++        {
++            constexpr int batch = 8, pitch = 3 * width;
++            std::vector<long long> coords(2 * batch);
++            for (int i = 0; i < batch; ++i) {
++                coords[2 * i] = i * 7;
++                coords[2 * i + 1] = 66001 - i * 3251;
++            }
++            auto* turns = allocate<long long>(coords.size());
++            check(cudaMemcpy(turns, coords.data(), coords.size() * sizeof(long long), cudaMemcpyHostToDevice));
++            check(cudaMemset(r, 0, batch * pitch * sizeof(float)));
++            strata::poly::head_norm_rope_capture_rows(x, dim, w, a, r + width, pitch, dim, heads, 64,
++                                                       0.9f, batch, 1e-6f, nullptr, 1, turns + 1);
++            check(cudaMemcpy(native.data(), a, batch * width * sizeof(float), cudaMemcpyDeviceToHost));
++            check(cudaMemcpy(raw.data(), r, batch * pitch * sizeof(float), cudaMemcpyDeviceToHost));
++            for (int i = 0; i < batch; ++i) {
++                strata::poly::head_norm_rope_capture(x + i * width, dim, w, b, q, dim, heads, 64,
++                                                      0.9f, coords[2 * i + 1], 1, 1e-6f, nullptr);
++                check(cudaMemcpy(rotated.data(), b, width * sizeof(float), cudaMemcpyDeviceToHost));
++                check(cudaMemcpy(rotated.data() + width, q, width * sizeof(float), cudaMemcpyDeviceToHost));
++                for (int j = 0; j < width; ++j) {
++                    close(native[i * width + j], rotated[j], 0.f, "multi-slot RoPE turn differs");
++                    close(raw[i * pitch + width + j], rotated[width + j], 0.f, "multi-slot K differs");
++                    if (raw[i * pitch + j] != 0 || raw[i * pitch + 2 * width + j] != 0)
++                        throw std::runtime_error("multi-slot K overwrote another layer");
++                }
++            }
++            check(cudaFree(turns));
++        }
 +        for (int rows : {1, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129}) {
 +            strata::poly::head_norm_rope(x, dim, w, a, dim, heads, 64, 0.9f, 4097, rows, 1e-6f, nullptr);
 +            strata::poly::head_norm_rope_capture(x, dim, w, b, r, dim, heads, 64, 0.9f, 4097, rows, 1e-6f, nullptr);
@@ -1539,16 +2871,433 @@ index 0000000000000000000000000000000000000000..a3c61b935131ea38401d23c98049c78e
 +            }
 +            (void)cudaFree(d_planes); (void)cudaFree(d_strides); (void)cudaFree(d_moves);
 +        }
-+        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
++        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 dense and sparse QSA causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
 +        return 0;
 +    } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
 +}
+diff --git a/engine/tools/poly_kvmem_layerwise_model_test.cpp b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bddfc00b195d83999e818d3153746a64c8f9ae92
+--- /dev/null
++++ b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+@@ -0,0 +1,164 @@
++// Explicit CUDA qualification with a local qwen4exp GGUF. Use a fixed
++// STRATA_GPU_EXPERTS count so all passes have the same routing/cache split.
++#include "../src/poly/engine.hpp"
++#include "../src/poly/kvmem_layerwise.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++
++namespace strata::poly {
++struct KvmemTestAccess {
++    static std::vector<uint8_t> read_kv(KvmemMemory& m) {
++        std::vector<uint8_t> bytes(m.visible_*m.descriptor_.layout.record_bytes/m.block_tokens);
++        m.save_view(bytes.data());
++        return bytes;
++    }
++};
++}
++
++namespace {
++using namespace strata::poly;
++constexpr int history=4096, reserve=1024, tile=512, query_rows=159;
++using Tokens=std::vector<int32_t>;
++
++void check(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++struct Sample {
++    std::vector<float> logits;
++    std::vector<uint8_t> state;
++    void collect(Engine& engine) {
++        auto* p=engine.logits();
++        check(p && std::all_of(p,p+engine.n_vocab(),[](float x){return std::isfinite(x);}),"invalid logits");
++        logits.insert(logits.end(),p,p+engine.n_vocab());
++    }
++    void capture(Engine& engine) {
++        state.resize(engine.state_bytes());
++        engine.save_state(state.data());
++    }
++    void compare(const Sample& other) const {
++        check(logits.size()==other.logits.size() && !logits.empty(),"missing model output");
++        check(!std::memcmp(logits.data(),other.logits.data(),logits.size()*sizeof(float)),
++              "logit mismatch with identical rows and expert placement");
++        check(!state.empty() && state==other.state,"GDN, PLE or QSA raw-ring state mismatch");
++    }
++};
++
++void begin(Engine& engine, int end, int first=-1, int last=-1) {
++    auto& memory=engine.memory();
++    memory.start_request();
++    std::optional<kvmem::QueryRange> user;
++    if (first>=0) {
++        memory.set_active_query(first,last);
++        user=kvmem::QueryRange{uint64_t(first),uint64_t(last)};
++    }
++    memory.plan_layerwise(layerwise_prompt(engine.memory_options(),end,user,tile),first,last);
++}
++void prefix(Engine& engine, const Tokens& tokens) {
++    for (int i=0;i<history;i+=tile) engine.eval(tokens.data()+i,tile,false);
++}
++Sample evaluate(Engine& engine, const Tokens& tokens, bool managed) {
++    Sample out;
++    engine.eval(tokens.data()+history,query_rows,true);
++    out.collect(engine);
++    if (managed) engine.memory().finish_query();
++    for (int i=0;i<3;++i) {
++        engine.eval(tokens.data()+history+query_rows+i,1,true);
++        out.collect(engine);
++    }
++    out.capture(engine);
++    return out;
++}
++Sample append(Engine& engine, const Tokens& tokens, int end) {
++    auto& m=engine.memory();
++    begin(engine,end);
++    int at=int(m.stamp().frontier);
++    Sample out;
++    while (at<end) {
++        const int rows=m.layerwise_rows(std::min(tile,end-at));
++        check(rows>0 && rows<=tile,"bad append extent");
++        engine.eval(tokens.data()+at,rows,at+rows==end);
++        at+=rows;
++    }
++    m.finish_query();
++    out.collect(engine);
++    out.capture(engine);
++    return out;
++}
++}
++
++int main(int argc, char** argv) {
++    try {
++        check(argc==4,"usage: poly_kvmem_layerwise_model_test MODEL.gguf q8_0|f16 32|64");
++        const auto* experts=std::getenv("STRATA_GPU_EXPERTS");
++        check(experts && std::atoi(experts)>0,"set STRATA_GPU_EXPERTS to a fixed count that fits both engines");
++        Options o;
++        o.model=argv[1];
++        check(!std::strcmp(argv[2],"q8_0") || !std::strcmp(argv[2],"f16"),"unsupported test KV");
++        o.kv_format=!std::strcmp(argv[2],"q8_0") ? KvFmt::kQ8_0 : KvFmt::kFp16;
++        const int block=std::atoi(argv[3]);
++        check(block==32 || block==64,"unsupported test block");
++        o.max_context=8192;
++        o.prompt_batch=tile;
++        o.draft=false; o.window=1; o.graphs=false;
++        o.cpu_share=0; o.expert_swaps=0; o.freeze_experts=true;
++        o.vram_reserve_mib=512;
++        Tokens tokens(o.max_context);
++        for (int i=0;i<o.max_context;++i) tokens[i]=100+(i*1777+i%7)%30000;
++
++        Sample reference;
++        int cached=0;
++        {
++            auto native=Engine::open(o);
++            cached=native->cached_experts();
++            prefix(*native,tokens);
++            reference=evaluate(*native,tokens,false);
++        }
++        o.memory.strategy=kvmem::RecallStrategy::Layerwise;
++        o.memory.block_tokens=block;
++        o.memory.budget=history; o.memory.reserve=reserve; o.memory.host_mib=2048;
++        o.memory.verify=true;
++        auto e=Engine::open(o);
++        check(e->cached_experts()==cached,"expert placement differs");
++        auto& m=e->memory();
++        const auto start=[&]{begin(*e,history+query_rows,history+20,history+150);};
++        start();
++        prefix(*e,tokens);
++        const auto before=m.checkpoint();
++        const auto result=evaluate(*e,tokens,true);
++        reference.compare(result);
++        const auto kv=KvmemTestAccess::read_kv(m);
++        m.restore_prefix(before);
++        start();
++        result.compare(evaluate(*e,tokens,true));
++        check(KvmemTestAccess::read_kv(m)==kv,"repeat after Query rewind changed native KV");
++
++        // Force multiple independent, resident-only reorganizations. Rewind
++        // a partly filled page after extending that very same native record.
++        constexpr int tail=history+query_rows+3+2*reserve+13;
++        const auto tool=append(*e,tokens,tail);
++        const auto cp=m.checkpoint();
++        check(cp.layers && cp.identity.stamp.frontier==tail && tail%block,"missing partial checkpoint");
++        check(cp.layers->maps.front().pages.size()*block<tail,"Pressure was not exercised");
++        const auto compact=KvmemTestAccess::read_kv(m);
++        const auto continued=append(*e,tokens,tail+19);
++        m.restore_prefix(cp);
++        Sample restored;
++        restored.capture(*e);
++        check(!compact.empty() && compact==KvmemTestAccess::read_kv(m),"partial native KV changed");
++        check(restored.state==tool.state,"partial recurrent or index state changed");
++        continued.compare(append(*e,tokens,tail+19));
++        std::cout<<"PASS kv="<<argv[2]<<" block="<<block<<" logits="<<result.logits.size()
++                 <<" state_bytes="<<result.state.size()<<" kv_bytes="<<kv.size()
++                 <<" partial_kv_bytes="<<compact.size()<<" tail="<<tail%block<<"\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr<<error.what()<<'\n';
++        return 1;
++    }
++}
+diff --git a/engine/tools/poly_kvmem_layerwise_test.cpp b/engine/tools/poly_kvmem_layerwise_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c1ab279c4b578b78aa80d17976dccfef7cfcc48
+--- /dev/null
++++ b/engine/tools/poly_kvmem_layerwise_test.cpp
+@@ -0,0 +1,241 @@
++// Host-only tests of the native PolyStrata layout, rolling view and history.
++#include "../src/poly/kvmem_layerwise.hpp"
++#include "../src/poly/kvmem_history.hpp"
++#include <cstring>
++#include <cstdio>
++#include <stdexcept>
++using namespace strata::poly;
++using namespace kvmem;
++namespace {
++#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
++template<typename F> void rejected(F f) {
++    try { f(); } catch (const MemoryError&) { return; }
++    throw std::runtime_error("expected native rejection");
++}
++const std::vector<uint32_t> models{3,11};
++using Pages = std::vector<uint64_t>;
++MemoryDescriptor descriptor(uint32_t block, bool q8) {
++    MemoryDescriptor d;
++    d.identity={"polystrata","test","qwen4exp","qwen4-gdn-ple-f32-v1"};
++    auto& layout=d.layout;
++    layout={q8?"polystrata-qwen4-native-q8_0-v1":"polystrata-qwen4-native-f16-v1",1,block,0,4,{}};
++    d.capabilities={block,65536,true,true,true,true,true,false};
++    float pool=0;
++    for (auto model : models) {
++        KvmemPlane plane{model,nullptr,nullptr};
++        plane.idx_pool=&pool;
++        plane.idx_dim=128;
++        plane.idx_block=model==3 ? 4 : 16;
++        native_kv_planes(plane,512,block,q8,false,[&](uint32_t layer,PayloadPlaneKind kind,void*,uint64_t row,uint64_t align){
++            layout.planes.push_back({layer,kind,layout.record_bytes,row*block,align,row});
++            layout.record_bytes+=row*block;
++        });
++    }
++    d.validate();
++    return d;
++}
++
++void exercise(uint32_t block,bool q8) {
++    const auto d=descriptor(block,q8);
++    const uint64_t at=6*block, budget=3*block;
++    const MemoryBudget limits{budget,budget,2*budget,12*d.layout.record_bytes};
++    const LayerwiseQueryIdentity id{{true,{21,2},3,9,at,5},1,{at,at+7},{at+2,at+5}};
++    auto revision=id.history;
++    MemorySnapshot base;
++    base.stamp=id.history;
++    base.resident={0,4,5};
++    KvMemStoreConfig cfg;
++    cfg.block_tokens=block; cfg.select_budget=uint32_t(budget);
++    cfg.sink_blocks=cfg.recent_blocks=1;
++    KvMemStore policy(cfg);
++    policy.register_append(uint32_t(at));
++    RawKvStore keys({2,1,0,block});
++    HostKvStorage storage(limits.host_payload_bytes);
++    std::vector<HostKvRecord> archive;
++    for (uint64_t i=0;i<6;++i) {
++        base.blocks.push_back({{id.history.session,i,i*block,block,i+1,2},i+1});
++        const float sum=i==1 ? float(block) : i==2 ? -float(block) : 0.f;
++        for (uint32_t layer=0;layer<2;++layer) keys.write_layer_mean_sum(i*block,block,layer,&sum);
++        std::vector<uint8_t> bytes(d.layout.record_bytes);
++        for (size_t j=0;j<bytes.size();++j) bytes[j]=uint8_t(i*37+j*7+j/256);
++        auto record=storage.allocate(bytes.size(),bytes.data()); record.seal();
++        archive.push_back(std::move(record));
++    }
++    std::vector<LayerMemorySnapshot> states;
++    std::vector<LayerwiseRequestLayer> specs;
++    for (uint32_t i=0;i<2;++i) {
++        states.push_back({models[i],base});
++        states.back().memory.stamp.view_version+=i;
++        specs.push_back({models[i],{i,1,1,1,1.f},limits,{}});
++    }
++    auto make_request=[&](){
++        return std::make_unique<LayerwiseQueryRequest>(id,LayerwiseMemoryCatalog(d,states),
++            policy,keys,specs,budget,[&](){return revision;});
++    };
++    auto request=make_request();
++    std::vector<PolyLayerMap> views;
++    auto accepted=states;
++    for (uint32_t i=0;i<2;++i) {
++        // A header/trailer with the wrong sign must not enter scoring.
++        const float sign=i ? -1.f:1.f;
++        const float q[]={-100*sign,-100*sign,sign,sign,sign,-100*sign,-100*sign};
++        request->begin_layer(id,models[i]);
++        request->projected(id,at,{q,i,7,1,1,1,1.f});
++        const auto& plan=request->prepare_restore(id);
++        PolyLayerMap old{models[i],states[i].memory.stamp.view_version,base.resident};
++        const auto copy=layer_copy(old,plan);
++        CHECK(copy.cold_slots==std::vector<uint32_t>{1} && copy.kept==2);
++        CHECK(plan.plan.restore.at(0).id==1+i && plan.plan.next.visible_tokens==budget);
++        CHECK(plan.payload.regions().size()==(q8?5:3));
++        CHECK(plan.payload.regions().back().plane.kind==PayloadPlaneKind::RawKey);
++        std::vector<uint8_t> packed(plan.payload.packed_bytes(),0xff);
++        plan.payload.read(archive[1+i].source(),0,packed.data(),packed.size(),137);
++        for (const auto& region:plan.payload.regions()) {
++            const auto& p=region.plane;
++            CHECK(p.layer==models[i]);
++            CHECK(!std::memcmp(packed.data()+region.packed_offset,archive[1+i].data()+p.offset,p.bytes));
++            if (p.kind==PayloadPlaneKind::KeyScale || p.kind==PayloadPlaneKind::ValueScale)
++                CHECK(q8 && p.bytes==32*block);
++            if (p.kind==PayloadPlaneKind::RawKey) CHECK(p.bytes==block*128*4/(i?16:4));
++        }
++        ++old.version;
++        rejected([&]{(void)layer_copy(old,plan);});
++        request->restored(id,plan.plan.next);
++        request->attended(id,at,7);
++        request->complete_layer(id);
++        auto& mem=accepted[i].memory;
++        mem.resident={0,1+i,5,6};
++        mem.blocks.push_back({{id.history.session,6,at,7,1,1},1});
++        mem.stamp.frontier+=7; ++mem.stamp.history_revision; ++mem.stamp.execution_history;
++        mem.stamp.view_version+=2;
++        views.push_back({models[i],mem.stamp.view_version,mem.resident});
++        CHECK(views.back().extent(at+7,block)==budget+7);
++    }
++    request->accepted(id,accepted);
++    CHECK(request->work().projected_rows==14 && request->work().attended_rows==14);
++    CHECK(request->accepted_layers()[0].memory.resident!=request->accepted_layers()[1].memory.resident);
++    auto broken=views.back(); broken.pages.pop_back();
++    rejected([&]{(void)broken.extent(at+7,block);});
++
++    auto stale=make_request();
++    stale->begin_layer(id,3);
++    ++revision.history_revision;
++    float q[7]={};
++    rejected([&]{stale->projected(id,at,{q,0,7,1,1,1,1.f});});
++    CHECK(stale->phase()==LayerwiseRequestPhase::Aborted && states.front().memory.resident==base.resident);
++    auto bad=states; bad[1].memory.blocks[2].host_version=0;
++    rejected([&]{LayerwiseQueryRequest old(id,LayerwiseMemoryCatalog(d,bad),policy,keys,specs,budget,[&]{return id.history;});});
++
++    const auto& stamp=accepted.front().memory.stamp;
++    LayerwisePrefillOptions opts{block,budget,budget};
++    LayerwisePrefillPressure pre(stamp.session,models,opts);
++    LayerwiseOutputPressure out(stamp.session,models,opts,LayerwiseExternalOutputScope{});
++    LayerwisePrefillAcceptance packet{stamp,7,7,budget,pre.rows(at,7,budget),{}};
++    CHECK(packet.rows==std::vector<uint32_t>{6});
++    for (uint32_t i=0;i<2;++i)
++        packet.layers.push_back({models[i],{0,block,2*block,3*block},{0,(1+i)*block,5*block,6*block},{0.1,0.7,0.1,0.1}});
++    auto incomplete=packet; incomplete.accepted=6;
++    CHECK(!pre.accept(incomplete) && pre.snapshot().layers[0].samples==0);
++    CHECK(pre.accept(packet));
++    LayerwiseMemoryCatalog source(d,accepted);
++    const auto choices=pre.select(source,{6},budget,1);
++    for (uint32_t i=0;i<2;++i) {
++        CHECK(choices[i].selected==Pages({0,1+i,6}));
++        CHECK(choices[i].selected_tokens==2*block+7);
++        CHECK(source.plan_layer({models[i],accepted[i].memory.stamp,choices[i].selected,{6},limits}).plan.restore.empty());
++    }
++    rejected([&]{pre.select(source,{1},budget,1);});
++    auto saved=std::make_shared<PolyLayerwiseCheckpoint>();
++    saved->maps=views; saved->stamp=stamp; saved->prefill=pre.snapshot(); saved->output=out.snapshot();
++    saved->pins={5,6};
++    auto cp=std::make_shared<KvmemCheckpoint>();
++    cp->identity.stamp=stamp; cp->resident=views.front().pages; cp->layers=saved;
++    cp->layer_bytes=saved->bytes();
++    saved->validate(*cp,models,block,budget*2);
++    KvmemHistory history;
++    std::vector<int32_t> tokens(stamp.frontier,42);
++    history.bind(stamp); history.append(tokens.data(),tokens.size()); history.remember(cp);
++    auto other=stamp; ++other.session.incarnation;
++    auto fork=history.fork(other);
++    CHECK(fork.latest()->layers==saved && fork.latest()->layer_bytes==cp->layer_bytes);
++    saved->validate(*fork.latest(),models,block,budget*2);
++    saved->pins={1};  // resident on layer 0 only
++    rejected([&]{saved->validate(*fork.latest(),models,block,budget*2);});
++    saved->pins={5,6};
++    LayerwisePrefillPressure restored(stamp.session,models,opts);
++    restored.restore(saved->prefill,stamp.frontier);
++    CHECK(restored.select(source,{6},budget,1)[1].selected==choices[1].selected);
++    ++cp->identity.stamp.history_revision;
++    rejected([&]{saved->validate(*cp,models,block,budget*2);});
++}
++
++void moves() {
++    // Exhaust all small sorted transitions, including simultaneous shifts
++    // in both directions and long, potentially overlapping in-place runs.
++    const auto d=descriptor(32,true);
++    LayerWorkingSetPlan plan{3,d,NativeKvLayerRegions(d.layout,3),{}};
++    auto ids=[](int mask) {
++        Pages p;
++        for (int j=0;j<8;++j) if ((mask>>j)&1) p.push_back(j);
++        return p;
++    };
++    for (int a=0;a<256;++a) for (int b=0;b<256;++b) {
++        PolyLayerMap old{3,0,ids(a)};
++        const auto expected=ids(b);
++        auto slots=old.pages; slots.resize(8,UINT64_MAX);
++        plan.plan.next.blocks.clear();plan.plan.restore.clear();
++        for (auto id:expected) {
++            BlockDescriptor page{{1,1},id,id*32,32,1,1};
++            plan.plan.next.blocks.push_back({page,plan.plan.next.blocks.size()*32});
++            if (!((a>>id)&1)) plan.plan.restore.push_back(page);
++        }
++        const auto recipe=layer_copy(old,plan);
++        for (const auto& m:recipe.moves) {
++            CHECK(m.to+m.count<=m.from || m.from+m.count<=m.to);
++            std::memcpy(&slots[m.to],&slots[m.from],m.count*sizeof(uint64_t));
++        }
++        for (auto dst:recipe.cold_slots) slots[dst]=expected[dst];
++        CHECK(std::equal(expected.begin(),expected.end(),slots.begin()));
++    }
++}
++
++void boundaries() {
++    KvmemOptions o;
++    CHECK(!o.layerwise() && o.strategy == kvmem::RecallStrategy::Legacy);
++    o.strategy = kvmem::RecallStrategy::Layerwise;
++    CHECK(o.layerwise());
++    o.budget=4096; o.reserve=1024; o.sink=512; o.block_tokens=32;
++    const auto plan=layerwise_prompt(o,47199,QueryRange{47060,47190},512);
++    CHECK(plan.query_evaluation()->begin==47040 && plan.query_evaluation()->end==47199);
++    CHECK(plan.envelope().query->begin==47060 && plan.envelope().query->end==47190);
++    CHECK(plan.admit({47008,4096},512)==32 && plan.admit({47040,4096},159)==159);
++    KvmemHistory h;
++    std::vector<int32_t> input(47199,13);
++    MemoryStamp live{true,{2,3},9,7,47054,5};
++    h.bind(live);
++    h.append(input.data(),47008);
++    auto cp=std::make_shared<KvmemCheckpoint>();
++    cp->identity.stamp=live; cp->identity.stamp.frontier=47008;
++    h.remember(cp,CheckpointPurpose::ReuseAnchor);
++    h.append(input.data()+47008,46);
++    CHECK(h.choose(input,47060,live).at==47054);
++    const auto chosen=h.choose(input,plan.query_evaluation()->begin,live);
++    CHECK(chosen.at==47008 && chosen.checkpoint==cp);
++    rejected([&]{(void)layerwise_prompt(o,47199,QueryRange{47060,47190},158);});
++    rejected([&]{(void)layerwise_prompt(o,49000,QueryRange{47060,48980},4096);});
++    CHECK(layerwise_prompt(o,47700,QueryRange{47060,47699},1024).query_evaluation()->end==47700);
++    CHECK(!layerwise_prompt(o,47199,QueryRange{8,47190},512).query_evaluation());
++    CHECK(!layerwise_prompt(o,47199,{},512).query_evaluation());
++}
++}
++int main() {
++    try {
++        boundaries(); moves();
++        for (uint32_t b:{32u,64u}) for (bool q8:{false,true}) exercise(b,q8);
++        std::puts("PolyStrata Layerwise host tests passed");
++        return 0;
++    } catch (const std::exception& e) {
++        std::fprintf(stderr,"PolyStrata Layerwise host failure: %s\n",e.what());
++        return 1;
++    }
++}
 diff --git a/engine/tools/poly_kvmem_mtp_test.cpp b/engine/tools/poly_kvmem_mtp_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc9469d287
+index 0000000000000000000000000000000000000000..1b3ab718b1bc5ddc45fbad39e590c7870e7221aa
 --- /dev/null
 +++ b/engine/tools/poly_kvmem_mtp_test.cpp
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,411 @@
 +#include "../src/poly/engine.hpp"
 +#include <algorithm>
 +#include <cmath>
@@ -1580,11 +3329,15 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +struct KvmemTestAccess {
 +    static size_t staging_bytes(const KvmemMemory& m) { return m.out_bytes_+m.in_bytes_; }
 +    static kvmem::AttentionFeedbackSnapshot feedback(const KvmemMemory& m) { return m.feedback_.snapshot(); }
-+    static void check_archive(KvmemMemory& m) {
++    static void check_archive(KvmemMemory& m, bool current_only=false) {
 +        const auto native=kv(m);
 +        uint64_t at=0;
 +        for(auto id:m.resident_) {
 +            const auto b=m.block(uint32_t(id));
++            if(current_only && m.host_versions_[size_t(id)]!=m.versions_[size_t(id)]) {
++                at+=b.valid_tokens;
++                continue;
++            }
 +            if(m.host_versions_[size_t(id)]!=m.versions_[size_t(id)])
 +                throw std::runtime_error("archive retained a stale record");
 +            auto lease=m.archive_[size_t(id)].lease();
@@ -1599,12 +3352,31 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +            at+=b.valid_tokens;
 +        }
 +    }
++    static void restore_cold_pages(KvmemMemory& m) {
++        if (!m.staged_pages_ || !m.staged_batches_)
++            throw std::runtime_error("prefill failed to run the async spill path");
++        auto chosen = m.mandatory();
++        const size_t required = chosen.size();
++        for (uint64_t id = 0; id < m.versions_.size() && chosen.size() < m.options_.budget / m.block_tokens; ++id)
++            if (!std::binary_search(m.resident_.begin(), m.resident_.end(), id) &&
++                std::find(chosen.begin(), chosen.end(), id) == chosen.end())
++                chosen.push_back(id);
++        if (chosen.size() == required) throw std::runtime_error("no cold pages to restore");
++        std::sort(chosen.begin(), chosen.end());
++        const auto before = m.restored_bytes_;
++        m.exchange(chosen);
++        if (m.restored_bytes_ == before) throw std::runtime_error("restore did not upload KV");
++        check_archive(m);
++        std::cout << "PASS prefill_spill pages=" << m.staged_pages_ << " cold_pages=" << chosen.size() - required
++                  << " restored_bytes=" << m.restored_bytes_ - before << '\n';
++    }
 +    static std::vector<uint8_t> kv(KvmemMemory& m) {
 +        std::vector<uint8_t> bytes(m.visible_ * (m.descriptor_.layout.record_bytes/m.block_tokens));
 +        m.save_view(bytes.data());
 +        return bytes;
 +    }
 +    static std::vector<float> means(KvmemMemory& m) {
++        m.drain_capture();
 +        std::vector<float> values(m.versions_.size() * m.planes_.size() * m.key_width_);
 +        for (uint32_t b = 0; b < m.versions_.size(); ++b)
 +            for (uint32_t il = 0; il < m.planes_.size(); ++il)
@@ -1654,8 +3426,8 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +int main(int argc,char** argv) {
 +    try {
 +        if (argc < 2) throw std::runtime_error(
-+            "usage: poly_kvmem_mtp_test MODEL.gguf [--window 2..8] [--dmtp DIR] [--elastic-experts] [--elastic-headroom-test] [--no-graphs] [--disk-path DIR]");
-+        bool one_case=false,archive_chunks=false;
++            "usage: poly_kvmem_mtp_test MODEL.gguf [--window 2..8] [--archive-chunks|--prefill-spill] [--dmtp DIR] [--elastic-experts] [--elastic-headroom-test] [--no-graphs] [--disk-path DIR]");
++        bool one_case=false,archive_chunks=false,prefill_spill=false;
 +        Options opt;
 +        opt.model=argv[1]; opt.max_context=1024; opt.threads=8; opt.stage_mib=512;
 +        opt.stage_ahead=0; opt.cpu_share=0;
@@ -1666,6 +3438,7 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +        for (int i=2;i<argc;++i) {
 +            const std::string arg=argv[i];
 +            if(arg=="--one-case")one_case=true;
++            else if(arg=="--prefill-spill")prefill_spill=true;
 +            else if(arg=="--archive-chunks")archive_chunks=true;
 +            else if (arg == "--no-graphs") opt.graphs=false;
 +            else if (arg == "--elastic-experts") opt.elastic_experts=true;
@@ -1691,6 +3464,10 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +            opt.max_context=16384;opt.memory.budget=8192;opt.memory.reserve=512;
 +            opt.prompt_batch=512;opt.stage_ahead=2048;
 +        }
++        if(prefill_spill) {
++            opt.max_context=8192;opt.memory.budget=1024;opt.memory.reserve=256;
++            opt.prompt_batch=256;opt.stage_ahead=2048;
++        }
 +        auto engine=Engine::open(opt);
 +        check(KvmemTestAccess::staging_bytes(engine->memory())==0,"unused transfer buffers were pinned at load");
 +        check(engine->drafts(),"model has no usable MTP block");
@@ -1707,6 +3484,21 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +        // and scheduling. Auto-tuned CPU/GPU routing can otherwise change even
 +        // old prefix KV bytes. Exercise actual elastic growth separately below.
 +        ElasticTestAccess::freeze(*engine,true);
++        if(prefill_spill) {
++            std::vector<int32_t> tokens(4096 + 17);
++            for (size_t i=0;i<tokens.size();++i) tokens[i]=100+int(i*31%479);
++            for (size_t at=0;at<tokens.size();) {
++                const int n=std::min<int>(std::min(256,engine->max_read()),int(tokens.size()-at));
++                check(engine->read(tokens.data()+at,n),"prefill spill read cancelled");
++                at+=n;
++                // Check each completed writeback before pressure can evict it.
++                KvmemTestAccess::check_archive(engine->memory(), true);
++            }
++            engine->memory().checkpoint();
++            KvmemTestAccess::check_archive(engine->memory());
++            KvmemTestAccess::restore_cold_pages(engine->memory());
++            return 0;
++        }
 +        if(archive_chunks) {
 +            std::vector<int32_t> tokens(4161);
 +            for(size_t i=0;i<tokens.size();++i)tokens[i]=100+int(i%32);
@@ -1919,10 +3711,10 @@ index 0000000000000000000000000000000000000000..824c8ef11a456286280b071bacba28dc
 +}
 diff --git a/engine/tools/poly_kvmem_sessions_test.cpp b/engine/tools/poly_kvmem_sessions_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..464fd2f6da70c34fab5b6e44de6de7b91599208f
+index 0000000000000000000000000000000000000000..2565e99fd498886a4483835652c261c78f7480ee
 --- /dev/null
 +++ b/engine/tools/poly_kvmem_sessions_test.cpp
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,494 @@
 +#include "../src/poly/kvmem_sessions.hpp"
 +#include <iostream>
 +#include <numeric>
@@ -2353,6 +4145,9 @@ index 0000000000000000000000000000000000000000..464fd2f6da70c34fab5b6e44de6de7b9
 +            cp_main->state.assign(16, 5);
 +            cp_main->identity.stamp = stamp_main;
 +            cp_main->saved_user_query = user_q;
++            cp_main->user_anchor_state.primary = user_q;
++            cp_main->user_anchor_state.primary_meta = {192, 4, 1, 192, false};
++            cp_main->user_anchor_state.candidates.push_back({user_q, {64, 4, 1, 0, 1, 192, 3}});
 +            cp_main->output_q_ring = {ring_entry};
 +            cp_main->output_q_layers = 3;
 +            cp_main->last_recall_frontier = 192;
@@ -2360,6 +4155,7 @@ index 0000000000000000000000000000000000000000..464fd2f6da70c34fab5b6e44de6de7b9
 +            parked_main->history.remember(cp_main, kvmem::CheckpointPurpose::Endpoint);
 +            parked_main->memory.identity.stamp = stamp_main;
 +            parked_main->memory.saved_user_query = user_q;
++            parked_main->memory.user_anchor_state = cp_main->user_anchor_state;
 +            parked_main->memory.output_q_ring = {ring_entry};
 +            parked_main->memory.output_q_layers = 3;
 +            parked_main->memory.last_recall_frontier = 192;
@@ -2392,6 +4188,10 @@ index 0000000000000000000000000000000000000000..464fd2f6da70c34fab5b6e44de6de7b9
 +                  cp.saved_user_query->rows == 4 && cp.saved_user_query->width == 4 &&
 +                  cp.saved_user_query->data == user_q->data,
 +                  "session resume fork lost saved_user_query (user_rows=0 regression)");
++            check(cp.user_anchor_state.primary != nullptr &&
++                  cp.user_anchor_state.candidates.size() == 1 &&
++                  cp.user_anchor_state.candidates[0].meta.win_streak == 1,
++                  "session resume fork lost user_anchor_state candidates");
 +            check(cp.output_q_ring.size() == 1 && cp.output_q_ring[0] != nullptr &&
 +                  *cp.output_q_ring[0] == *ring_entry,
 +                  "session resume fork lost output_q_ring");
@@ -2411,7 +4211,7 @@ index 0000000000000000000000000000000000000000..464fd2f6da70c34fab5b6e44de6de7b9
 +}
 diff --git a/engine/tools/poly_kvmem_snapshot_test.cpp b/engine/tools/poly_kvmem_snapshot_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..adb9d760e1d9804e29f2f973a45104c821715dca
+index 0000000000000000000000000000000000000000..ef49854919c57d4677c648bdbf13fb44a0ae1629
 --- /dev/null
 +++ b/engine/tools/poly_kvmem_snapshot_test.cpp
 @@ -0,0 +1,137 @@
@@ -2475,7 +4275,7 @@ index 0000000000000000000000000000000000000000..adb9d760e1d9804e29f2f973a45104c8
 + bool full=false;try{auto impossible=m.reserve_metadata(m.host_limit()+1);}catch(const kvmem::MemoryError&){full=true;}check(full,"capacity overflow admitted");
 + m.restore_prefix(a);check(KvmemTestAccess::kv(m)==bytes_a,"old parent native KV differs");
 + auto parked=m.park(a);auto branch=m.fork(parked);KvmemCheckpoint cp;cp.identity=a.identity;cp.identity.stamp.session=branch.identity.stamp.session;
-+ cp.kv=a.kv;cp.kv_versions=a.kv_versions;cp.mean_tail=a.mean_tail;cp.retrieval=a.retrieval;cp.resident=a.resident;cp.graph=a.graph;cp.feedback=a.feedback;cp.output_samples=a.output_samples;cp.saved_user_query=a.saved_user_query;cp.output_q_ring=a.output_q_ring;cp.output_q_layers=a.output_q_layers;cp.last_recall_frontier=a.last_recall_frontier;cp.skipped_tool_turns=a.skipped_tool_turns;cp.shared_state=std::make_shared<KvmemCheckpoint>(std::move(a));
++ cp.kv=a.kv;cp.kv_versions=a.kv_versions;cp.mean_tail=a.mean_tail;cp.retrieval=a.retrieval;cp.resident=a.resident;cp.graph=a.graph;cp.feedback=a.feedback;cp.output_samples=a.output_samples;cp.saved_user_query=a.saved_user_query;cp.user_anchor_state=a.user_anchor_state;cp.output_q_ring=a.output_q_ring;cp.output_q_layers=a.output_q_layers;cp.last_recall_frontier=a.last_recall_frontier;cp.skipped_tool_turns=a.skipped_tool_turns;cp.shared_state=std::make_shared<KvmemCheckpoint>(std::move(a));
 + KvmemTestAccess::cold(m);
 + check(cp.state_size() && cp.state_root().state_record.resident_bytes()==0, "native state failed to migrate to SSD");
 + m.enter(std::move(branch),cp);check(KvmemTestAccess::kv(m)==bytes_a,"cold fork native bytes differ");
@@ -3270,10 +5070,10 @@ index 0000000000000000000000000000000000000000..59bb423a90e380cd4f8edb79cdf94fa7
 +    raise SystemExit(main())
 diff --git a/engine/tools/test_poly_tool_refresh_e2e.py b/engine/tools/test_poly_tool_refresh_e2e.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..54e1d01f493b6c8a3ef3e4347982d1c303d764c0
+index 0000000000000000000000000000000000000000..c219a97d26ec12e63a4e8871db7b613d942f48b4
 --- /dev/null
 +++ b/engine/tools/test_poly_tool_refresh_e2e.py
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,529 @@
 +#!/usr/bin/env python3
 +"""End-to-end GPU test for PolyStrata KVMem ToolRefresh + fork persistence + user-anchor protection.
 +
@@ -3289,7 +5089,8 @@ index 0000000000000000000000000000000000000000..54e1d01f493b6c8a3ef3e4347982d1c3
 +     still runs turn-level recall (replay=1) while keeping the original 64-row saved_user_query_.
 +  6. Turn 6 (4-token ultra-short user confirmation) keeps the 64-row anchor untouched;
 +     Turn 7 (16-token short follow-up) merges 48 old + 16 new = 64 rows;
-+     Turn 8 (48-token substantial new task) replaces with 48 rows, observed in Turn 9 ToolRefresh.
++     Turn 8 (48-token new user turn against established primary) stages a 32-row candidate
++     without wiping the 64-row primary, preserved across Turn 9 ToolRefresh and Turn 10 forks=2.
 +  7. Invalid user_anchor=2 is rejected with ERR bad request.
 +
 +Usage:
@@ -3569,7 +5370,8 @@ index 0000000000000000000000000000000000000000..54e1d01f493b6c8a3ef3e4347982d1c3
 +        )
 +        print(f"[PASS] Turn 7 short follow-up merge: {ua7}")
 +
-+        # Turn 8: substantial 48-token new user task replaces anchor with 48 rows.
++        # Turn 8: substantial 48-token new user turn against an established 64-row primary
++        # stages as a 32-row candidate instead of wiping primary (user_max_candidates=3 default).
 +        conv = conv + r7["tokens"] + make_tokens(6, seed=59)
 +        q8_begin = len(conv)
 +        conv = conv + make_tokens(48, seed=61)
@@ -3580,48 +5382,209 @@ index 0000000000000000000000000000000000000000..54e1d01f493b6c8a3ef3e4347982d1c3
 +        require_match(r8["stderr"], r"KVMEM_QUERY replay=1\b", "Turn 8 replay")
 +        ua8 = require_match(
 +            r8["stderr"],
-+            rf"KVMEM_USER_ANCHOR action=replace reason=new_user_task source=query_probe query_begin={q8_begin} query_end={q8_end} total_rows=48 kept_rows=0 new_rows=48 saved_rows=48\b",
-+            "Turn 8 new user task replaces anchor",
++            rf"KVMEM_USER_ANCHOR action=stage_candidate reason=stage_candidate source=query_probe query_begin={q8_begin} query_end={q8_end} total_rows=48 kept_rows=64 new_rows=32 saved_rows=64 layers=\d+ candidates=1\b",
++            "Turn 8 stages candidate while preserving primary",
 +        )
-+        print(f"[PASS] Turn 8 new task replace: {ua8}")
++        print(f"[PASS] Turn 8 stage candidate: {ua8}")
 +
-+        # Turn 9: subsequent ToolRefresh reflects the updated 48-row user anchor.
++        # Turn 9: subsequent ToolRefresh keeps primary 64-row anchor and evaluates candidate[0].
 +        conv = conv + r8["tokens"] + make_tokens(160, seed=71)
 +        r9 = client.gen(conv, 2, "temperature=0 query_begin=0 query_end=0")
 +        assert r9["err"] is None, f"Turn 9 error: {r9['err']}"
 +        require_match(r9["stderr"], r"KVMEM_REUSE .* source=own\b", "Turn 9 continues as source=own")
 +        tr9 = require_match(
 +            r9["stderr"],
-+            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=48 asst_rows=0 w=0\.67/0\.33/0\.00\b",
-+            "Turn 9 ToolRefresh uses updated 48-row anchor",
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b.*user_cands=1\b",
++            "Turn 9 ToolRefresh preserves primary 64 rows with 1 active candidate",
 +        )
-+        print(f"[PASS] Turn 9 ToolRefresh with 48-row anchor: {tr9}")
++        print(f"[PASS] Turn 9 ToolRefresh with primary+candidate: {tr9}")
 +        turn9_endpoint = len(conv) - 1
 +        turn9_prefix = list(conv[:turn9_endpoint])
 +
 +        # Turn 10: live prefix rollback to Turn 9's Endpoint (discarding Turn 9's generated tokens ->
 +        # from_live source=shared forks=2), reproducing the 125K->132K rollback scenario and proving
-+        # user_rows=48 survives forks=2!
++        # primary (user_rows=64) + candidate (user_cands=1) survive forks=2!
 +        alt_branch = turn9_prefix + make_tokens(161, seed=211)
 +        r10 = client.gen(alt_branch, 2, "temperature=0 query_begin=0 query_end=0")
 +        assert r10["err"] is None, f"Turn 10 error: {r10['err']}"
 +        require_match(r10["stderr"], rf"KVMEM_HISTORY source=shared restored_tokens={turn9_endpoint} forks=2\b", "Turn 10 live rollback shared fork")
 +        require_match(
 +            r10["stderr"],
-+            rf"KVMEM_TOOL_REFRESH_RESTORE stage=enter frontier={turn9_endpoint} user_rows=48\b",
-+            "Turn 10 enter retained user_rows=48 on forks=2",
++            rf"KVMEM_TOOL_REFRESH_RESTORE stage=enter frontier={turn9_endpoint} user_rows=64 .*user_cands=1\b",
++            "Turn 10 enter retained user_rows=64 and user_cands=1 on forks=2",
 +        )
 +        tr10 = require_match(
 +            r10["stderr"],
-+            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=48 asst_rows=0 w=0\.67/0\.33/0\.00\b",
-+            "Turn 10 ToolRefresh preserves user_rows=48 after forks=2",
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b.*user_cands=1\b",
++            "Turn 10 ToolRefresh preserves primary+candidate after forks=2",
 +        )
 +        print(f"[PASS] Turn 10 forks=2 live rollback ToolRefresh: {tr10}")
 +
-+        # Negative protocol check: malformed user_anchor=2 must be rejected cleanly.
++        # Turn 11 (P0-1): Cold compaction / cache-eviction rebuild (source=miss -> reset()) with
++        # messages[-1].role == "tool" (query_begin=0 query_end=0) and a long >1000-token compressed
++        # summary user_anchor_begin=80 user_anchor_end=1380 (1300 tokens > query_max_tokens=512).
++        # Single cold prefill must capture Head(256)->Tail(256)->ToolTail(96) in order, merge 32+32=64
++        # rows into saved_user_query_, and immediately run ToolRefresh with user_rows=64 on Turn 1!
++        compact_conv = make_tokens(1800, seed=907)
++        r11 = client.gen(
++            compact_conv,
++            2,
++            "temperature=0 query_begin=0 query_end=0 user_anchor_begin=80 user_anchor_end=1380",
++        )
++        assert r11["err"] is None, f"Turn 11 error: {r11['err']}"
++        require_match(r11["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 11 cold miss rebuild")
++        ua11_head = require_match(
++            r11["stderr"],
++            r"KVMEM_USER_ANCHOR action=stage reason=fallback_head source=passive_fallback_user_anchor "
++            r"head_begin=80 head_end=336 total_rows=256 head_rows=32 tail_rows=0 saved_rows=32\b",
++            "Turn 11 fallback head stage",
++        )
++        ua11_merge = require_match(
++            r11["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_head_tail source=passive_fallback_user_anchor "
++            r"head_begin=80 head_end=336 tail_begin=1124 tail_end=1380 head_rows=32 tail_rows=32 saved_rows=64\b",
++            "Turn 11 fallback head+tail merge",
++        )
++        tr11 = require_match(
++            r11["stderr"],
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*tool_rows=96 user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b",
++            "Turn 11 immediate ToolRefresh with user_rows=64",
++        )
++        print(f"[PASS] Turn 11 cold compaction head stage: {ua11_head}")
++        print(f"[PASS] Turn 11 cold compaction head+tail merge: {ua11_merge}")
++        print(f"[PASS] Turn 11 cold compaction immediate ToolRefresh: {tr11}")
++
++        # Turn 12: Subsequent source=own tool continuation carrying the same user_anchor_begin/end
++        # must ignore fallback (already has saved_user_query_, zero overwrite / zero extra capture).
++        compact_conv = compact_conv + r11["tokens"] + make_tokens(160, seed=911)
++        r12 = client.gen(
++            compact_conv,
++            2,
++            "temperature=0 query_begin=0 query_end=0 user_anchor_begin=80 user_anchor_end=1380",
++        )
++        assert r12["err"] is None, f"Turn 12 error: {r12['err']}"
++        require_match(r12["stderr"], r"KVMEM_REUSE .* source=own\b", "Turn 12 continues compacted session as source=own")
++        assert not any("KVMEM_USER_ANCHOR" in ln for ln in r12["stderr"]), (
++            "Turn 12 should ignore user_anchor_begin/end when saved_user_query_ already exists:\n"
++            + "\n".join(r12["stderr"])
++        )
++        tr12 = require_match(
++            r12["stderr"],
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*tool_rows=96 user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b",
++            "Turn 12 post-compaction source=own ToolRefresh retains user_rows=64",
++        )
++        print(f"[PASS] Turn 12 post-compaction source=own ignores fallback: {tr12}")
++
++        # Turn 13: Cold rebuild with medium user_anchor (<= query_max_tokens=512) uses single fallback window.
++        medium_conv = make_tokens(1000, seed=953)
++        r13 = client.gen(
++            medium_conv,
++            2,
++            "temperature=0 query_begin=0 query_end=0 user_anchor_begin=60 user_anchor_end=360",
++        )
++        assert r13["err"] is None, f"Turn 13 error: {r13['err']}"
++        require_match(r13["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 13 cold miss")
++        ua13 = require_match(
++            r13["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_single source=passive_fallback_user_anchor "
++            r"query_begin=60 query_end=360 total_rows=300 head_rows=64 tail_rows=0 saved_rows=64\b",
++            "Turn 13 single fallback window",
++        )
++        tr13 = require_match(
++            r13["stderr"],
++            r"KVMEM_QUERY source=tool_refresh mode=prefill recall=1 .*tool_rows=96 user_rows=64 asst_rows=0 w=0\.67/0\.33/0\.00\b",
++            "Turn 13 single fallback ToolRefresh",
++        )
++        print(f"[PASS] Turn 13 single fallback anchor: {ua13}")
++        print(f"[PASS] Turn 13 single fallback ToolRefresh: {tr13}")
++
++        # Turn 14: Cold rebuild (source=miss) with trailing user_anchor=0 + query_begin/end AND user_anchors=
++        # must still seed primary=64 from user_anchors= (instead of saved_rows=0) and keep 64 rows on query_probe!
++        notif_cold = make_tokens(1800, seed=971)
++        r14 = client.gen(
++            notif_cold,
++            2,
++            "temperature=0 query_begin=1720 query_end=1792 user_anchor=0 user_anchors=80:1380",
++        )
++        assert r14["err"] is None, f"Turn 14 error: {r14['err']}"
++        require_match(r14["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 14 cold miss")
++        require_match(
++            r14["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_head_tail source=passive_fallback_user_anchor "
++            r"head_begin=80 head_end=336 tail_begin=1124 tail_end=1380 head_rows=32 tail_rows=32 saved_rows=64\b",
++            "Turn 14 cold rebuild with synthetic query still seeds 64-row primary",
++        )
++        ua14_keep = require_match(
++            r14["stderr"],
++            r"KVMEM_USER_ANCHOR action=keep reason=synthetic_user_message source=query_probe "
++            r"query_begin=1720 query_end=1792 total_rows=72 kept_rows=64 new_rows=0 saved_rows=64\b",
++            "Turn 14 synthetic query keeps seeded 64-row primary",
++        )
++        print(f"[PASS] Turn 14 cold synthetic user_anchors fallback: {ua14_keep}")
++
++        # Turn 15: Cold rebuild (source=miss) with trailing 8-token short user message (e.g. ViewImage wrapper)
++        # AND user_anchors=80:1380 must seed 64-row primary and keep it (never locking at 8 rows!).
++        short_cold = make_tokens(1800, seed=977)
++        r15 = client.gen(
++            short_cold,
++            2,
++            "temperature=0 query_begin=1784 query_end=1792 user_anchors=80:1380",
++        )
++        assert r15["err"] is None, f"Turn 15 error: {r15['err']}"
++        require_match(r15["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 15 cold miss")
++        require_match(
++            r15["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_head_tail source=passive_fallback_user_anchor .*saved_rows=64\b",
++            "Turn 15 cold rebuild seeds 64-row primary before 8-token query",
++        )
++        ua15_keep = require_match(
++            r15["stderr"],
++            r"KVMEM_USER_ANCHOR action=keep reason=short_user_turn source=query_probe "
++            r"query_begin=1784 query_end=1792 total_rows=8 kept_rows=64 new_rows=0 saved_rows=64\b",
++            "Turn 15 8-token wrapper keeps 64-row primary instead of locking at 8",
++        )
++        print(f"[PASS] Turn 15 cold 8-token wrapper user_anchors fallback: {ua15_keep}")
++
++        # Turn 16: Cold rebuild (source=miss) with multi-candidate user_anchors= (2 prior spans + trailing 48-token
++        # unknown user message without user_anchor=0) must populate primary=64 + 2 candidates (total 3 active slots).
++        multi_cold = make_tokens(1800, seed=983)
++        r16 = client.gen(
++            multi_cold,
++            2,
++            "temperature=0 query_begin=1740 query_end=1788 user_anchors=60:360,420:620",
++        )
++        assert r16["err"] is None, f"Turn 16 error: {r16['err']}"
++        require_match(r16["stderr"], r"KVMEM_REUSE .* source=miss\b", "Turn 16 cold miss")
++        require_match(
++            r16["stderr"],
++            r"KVMEM_USER_ANCHOR action=replace reason=fallback_single source=passive_fallback_user_anchor "
++            r"query_begin=60 query_end=360 total_rows=300 head_rows=64 tail_rows=0 saved_rows=64\b",
++            "Turn 16 first span seeds primary=64",
++        )
++        require_match(
++            r16["stderr"],
++            r"KVMEM_USER_ANCHOR action=stage_candidate reason=fallback_candidate_single source=passive_fallback_user_anchor "
++            r"query_begin=420 query_end=620 total_rows=200 head_rows=32 tail_rows=0 new_rows=32 saved_rows=64 layers=\d+ candidates=1\b",
++            "Turn 16 second span seeds candidate[0]=32",
++        )
++        ua16_q = require_match(
++            r16["stderr"],
++            r"KVMEM_USER_ANCHOR action=stage_candidate reason=stage_candidate source=query_probe "
++            r"query_begin=1740 query_end=1788 total_rows=48 kept_rows=64 new_rows=32 saved_rows=64 layers=\d+ candidates=2\b",
++            "Turn 16 trailing unknown user turn stages as candidate[1]=32",
++        )
++        print(f"[PASS] Turn 16 multi-candidate cold rebuild: {ua16_q}")
++
++        # Negative protocol checks: malformed user_anchor=2, user_anchor_begin=-2, and user_anchors= must be rejected cleanly.
 +        r_bad = client.gen(conv[:64], 2, "temperature=0 query_begin=0 query_end=32 user_anchor=2")
 +        assert r_bad["err"] is not None, "Expected ERR bad request for invalid user_anchor=2"
 +        print(f"[PASS] Invalid user_anchor=2 rejected: ERR {r_bad['err']}")
++        r_bad2 = client.gen(conv[:64], 2, "temperature=0 query_begin=0 query_end=0 user_anchor_begin=-2 user_anchor_end=10")
++        assert r_bad2["err"] is not None, "Expected ERR bad request for invalid user_anchor_begin=-2"
++        print(f"[PASS] Invalid user_anchor_begin=-2 rejected: ERR {r_bad2['err']}")
++        r_bad3 = client.gen(conv[:64], 2, "temperature=0 query_begin=0 query_end=0 user_anchors=20:30,25:40")
++        assert r_bad3["err"] is not None, "Expected ERR bad request for overlapping user_anchors"
++        print(f"[PASS] Invalid overlapping user_anchors rejected: ERR {r_bad3['err']}")
 +
 +        print("ALL ToolRefresh E2E checks PASSED!")
 +    finally:
