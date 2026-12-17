@@ -1,0 +1,3256 @@
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index b3020a1a348bdecc59f3a7306597bfa55a688544..4f0de5fbf89dd834fafede3c33028f6c6245dc27 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2,10 +2,19 @@
+ // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
+ #include "qwen4.hpp"
+ #include "basinkv_paged.hpp"
++#ifdef KVMEM_Q4_HAS_GR
++#include "qwen4_solo.hpp"
++#endif
++#ifdef STRATA_KVMEM
++#include "win_direct_io.hpp"
++#endif
+ 
+ #include "draft_head_q4.hpp"
+ #include "fattn.hpp"
+ #include "gguf_types.hpp"
++#ifdef STRATA_KVMEM
++#include "kvmem_capture.hpp"
++#endif
+ #include "mmq.hpp"
+ #include "q35_scratch_arena.hpp"
+ #include "qwen4_kernels.hpp"
+@@ -78,6 +87,36 @@ bool q4_sycl_defer_gr() {
+ }
+ #endif
+ 
++#ifdef STRATA_KVMEM
++// Scope the hardware allowlist to the new helpers. It does not change
++// admission to the existing batch graph, Top-K or CPU worker protocol.
++bool q4_compute_supported(bool dmtp, int window, bool batch) {
++#if defined(KVMEM_Q4_CUDA_PROFILE) || defined(KVMEM_Q4_HIP_PROFILE)
++#ifdef KVMEM_Q4_HIP_PROFILE
++    const char* opt = std::getenv("KVMEM_POLY_QWEN4_HIP_SOLO");
++    if (batch || !opt || std::strcmp(opt, "1") != 0) return false;
++#endif
++    int device = 0;
++    cudaDeviceProp prop{};
++    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++#ifdef KVMEM_Q4_HIP_PROFILE
++    return q4_hip_supported(prop.gcnArchName, prop.warpSize, prop.totalGlobalMem, dmtp, window);
++#else
++    if (batch) return q4_cuda_desktop(prop.name, prop.totalGlobalMem);
++    return q4_cuda_supported(prop.name, prop.totalGlobalMem, dmtp, window);
++#endif
++#else
++    (void) batch;
++    (void) dmtp;
++    (void) window;
++    return false;
++#endif
++}
++#endif
++
+ constexpr int kConv = 4;
+ constexpr float kMinWeightSum = 6.103515625e-5f;
+ constexpr size_t kScoreFloats = size_t(16) << 20;
+@@ -249,6 +288,11 @@ Qwen4::~Qwen4() {
+                                  "%.3f through the bypass\n",
+                          calls, (double) missed / (double) calls, qsa_sel_cap_ / 4, (double) bypassed / (double) calls);
+     }
++#ifdef STRATA_KVMEM
++    if (buffered_ple_rows_)
++        std::fprintf(stderr, "strata-poly: Qwen4 buffered PLE rows read: %llu\n",
++                     (unsigned long long) buffered_ple_rows_);
++#endif
+     if (bell_pending_) bell_unwind();
+     if (st_) cudaStreamSynchronize(cs(st_));
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+@@ -456,7 +500,18 @@ void Qwen4::load_geometry() {
+     if (const MetaValue* cr = find("attention.compress_ratios")) {
+         need(cr->type == MetaType::ARRAY && (int) cr->items.size() >= n_layer_, "bad attention.compress_ratios");
+         for (int i = 0; i < n_all; ++i) {
+-            const int r = i < (int) cr->items.size() ? (int) cr->items[(size_t) i].u : 0;
++            int r = i < (int) cr->items.size() ? (int) cr->items[(size_t) i].u : 0;
++            if (i == n_layer_ && block_ && block_ != gg_.get()) {
++                if (const MetaValue* dcr = meta_in(*block_, "attention.compress_ratios");
++                    dcr && dcr->type == MetaType::ARRAY && !dcr->items.empty()) {
++                    const int di = draft_src_layer_ >= 0 && draft_src_layer_ < (int) dcr->items.size()
++                                       ? draft_src_layer_
++                                       : (int) dcr->items.size() - 1;
++                    r = (int) dcr->items[(size_t) di].u;
++                } else if (r == 0 && tensor(n_layer_, "indexer.k_proj.weight") && max_ratio > 0) {
++                    r = max_ratio;
++                }
++            }
+             compress_ratios_[(size_t) i] = r;
+             if (r > max_ratio) max_ratio = r;
+         }
+@@ -471,7 +526,67 @@ void Qwen4::load_geometry() {
+     // Optional PLE (Per-Layer Embedding) n-gram engram
+     has_ple_ = false;
+     ple_layer_ = -1;
++#ifdef STRATA_KVMEM
++    // Resolve hardware and environment choices at load, outside graph replay.
++    const bool compute_shape = opt_.memory.budget && opt_.memory.mtp &&
++                               opt_.draft_model.empty() && opt_.kv_format == KvFmt::kQ8_0 && n_embd_ == 2048 &&
++                               hc_ == 4 && hc_lr_ == 256 && n_layer_ == 40 && n_expert_ == 256 &&
++                               n_used_ == 8 && n_vocab_ == 248320;
++    const bool solo_shape = compute_shape && opt_.batch == 0 && opt_.window >= 2 && opt_.window <= 8;
++    const bool dmtp = !opt_.dmtp_dir.empty();
++    fast_solo_ = solo_shape && Q4Features::enabled("KVMEM_POLY_QWEN4_FAST_SOLO") &&
++                 q4_compute_supported(dmtp, opt_.window, false);
++#ifdef KVMEM_Q4_HIP_PROFILE
++    fast_solo_ &= !opt_.memory.disk_mib && opt_.layer_split.empty() && opt_.expert_gpu < 0 &&
++                  opt_.loop_adapter.empty() && !opt_.dump && !opt_.tail_skip && opt_.defer_rank < 0 &&
++                  opt_.skip_weight == 0.f && !opt_.route_top;
++#endif
++    fast_batch_ = false;
++#ifdef KVMEM_Q4_CUDA_PROFILE
++    const char* fast = std::getenv("KVMEM_POLY_QWEN4_FAST_BATCH");
++    fast_batch_ = fast && std::strcmp(fast, "1") == 0 && opt_.memory.budget && opt_.batch >= 2 &&
++                  opt_.kv_format == KvFmt::kQ8_0;
++#endif
++    const bool batch_compute = fast_batch_ && compute_shape && opt_.batch <= 8 && !dmtp &&
++                               q4_compute_supported(dmtp, opt_.window, true);
++    features_ = q4_capabilities();
++    features_.configure(fast_solo_, fast_batch_, dmtp, batch_compute);
++#ifdef KVMEM_Q4_HIP_PROFILE
++    // Let explicit RDNA MMVQ layout overrides retain control of the head.
++    if (std::getenv("STRATA_RDNA_Q6K") || std::getenv("STRATA_HIP_FAST_DEC") ||
++        std::getenv("STRATA_RDNA_Q80_WMMA")) features_.head = false;
++#endif
++    fast_solo_ &= features_.any();
++    if (fast_solo_)
++        std::fprintf(stderr, "strata-poly: managed Qwen4 fast solo enabled (%s window %d)\n",
++                     dmtp ? "DMTP" : "MTP", opt_.window);
++    if (fast_batch_) std::fprintf(stderr, "strata-poly: managed Qwen4 fast batch enabled (capacity %d)\n", opt_.batch);
++    if (fast_batch_ || fast_solo_)
++        std::fprintf(stderr, "KVMEM_POLY qwen4_features buffered_ple=%d prefetch_ple=%d defer_refill=%d "
++                             "topk=%d pack=%d gr=%d head=%d\n",
++                     int(features_.buffered_ple), int(features_.prefetch_ple), int(features_.defer_refill),
++                     int(features_.topk), int(features_.pack), int(features_.gr), int(features_.head));
++    buffered_ple_.reset();
++    buffered_ple_rows_ = 0;
++    pending_ple_ids_.clear();
++#ifdef KVMEM_Q4_HAS_TOPK
++    h_top_ = nullptr;
++#ifdef KVMEM_Q4_HIP_PROFILE
++    d_hip_top_ = nullptr;
++#endif
++#endif
++    buffered_ple_verify_ = nullptr;
++    buffered_ple_decode_ = false;
++#if defined(_WIN32)
++    if (opt_.memory.budget && opt_.window >= 1 && opt_.window <= 16 &&
++        Q4Features::enabled("KVMEM_POLY_QWEN4_BUFFERED_PLE")) {
++        buffered_ple_decode_ = true;
++    }
++#endif
++#endif
++    h_ple_raw_rows_ = 0;
+     ple_direct_ = false;
++    ple_ahead_ = false;
+     ple_table_ = nullptr;
+     ple_gg_.reset();
+     ple_gg_bytes_ = 0;
+@@ -561,10 +676,15 @@ void Qwen4::load_geometry() {
+             std::fprintf(stderr, "strata-poly: qwen4: STRATA_PLE_DIRECT=auto: %s (PLE table %.2f GiB, host RAM %.1f GiB)\n",
+                          want_direct ? "direct reader" : "mapped", (double) payload / 1073741824.0,
+                          (double) ple_ram / 1073741824.0);
+-        if (want_direct) {
+-            std::string ple_path;
+-            uint64_t ple_off = 0;
+-            bool have_loc = false;
++        std::string ple_path;
++        uint64_t ple_off = 0;
++        bool have_loc = false;
++#ifdef STRATA_KVMEM
++        const bool want_buffered_ple = features_.buffered_ple || buffered_ple_decode_;
++#else
++        constexpr bool want_buffered_ple = false;
++#endif
++        if (want_direct || want_buffered_ple) {
+             if (ple_gg_) {
+                 ple_path = ple_gg_->path();
+                 ple_off = ple_gg_->data_start() + pt->offset;
+@@ -577,45 +697,64 @@ void Qwen4::load_geometry() {
+                     have_loc = true;
+                 }
+             }
+-            if (have_loc) {
+-                size_t cache_rows = size_t(1) << 20;
+-                if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
+-                    char* end = nullptr;
+-                    const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
+-                    if (v[0] == '-' || end == v || *end != '\0' || parsed > (1ULL << 26)) {
+-                        std::fprintf(stderr,
+-                                     "strata-poly: qwen4: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %zu\n",
+-                                     v, cache_rows);
+-                    } else {
+-                        cache_rows = (size_t) parsed;
+-                    }
++        }
++        if (want_direct && have_loc) {
++            size_t cache_rows = size_t(1) << 20;
++            if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
++                char* end = nullptr;
++                const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
++                if (v[0] == '-' || end == v || *end != '\0' || parsed > (1ULL << 26)) {
++                    std::fprintf(stderr,
++                                 "strata-poly: qwen4: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %zu\n",
++                                 v, cache_rows);
++                } else {
++                    cache_rows = (size_t) parsed;
+                 }
+-                ple_reader_ = std::make_unique<strata::ngram::PleReader>();
+-                std::string err;
+-                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
+-                                      (uint32_t) ple_row_bytes_)) {
+-                    ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
+-                    ple_direct_ = true;
+-                    std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
+-                    drop_ple_mmap_pages(table_bytes, payload);
+-                    const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
++            }
++            ple_reader_ = std::make_unique<strata::ngram::PleReader>();
++            std::string err;
++            if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
++                                  (uint32_t) ple_row_bytes_)) {
++                ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
++                ple_direct_ = true;
++                std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
++                drop_ple_mmap_pages(table_bytes, payload);
++                const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+ #ifdef _WIN32
+-                    // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
+-                    // with it, and its chunks made 15% more SSD reads)
+-                    ple_ahead_ = ahead && ahead[0] == '1';
++                // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
++                // with it, and its chunks made 15% more SSD reads)
++                ple_ahead_ = ahead && ahead[0] == '1';
+ #else
+-                    ple_ahead_ = !(ahead && ahead[0] == '0');
++                ple_ahead_ = !(ahead && ahead[0] == '0');
+ #endif
+-                    if (ple_ahead_)
+-                        ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
+-                } else {
+-                    std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
+-                                         "mapping the table instead\n",
+-                                 err.c_str());
+-                    ple_reader_.reset();
+-                }
++                if (ple_ahead_)
++                    ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
++            } else {
++                std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
++                                     "mapping the table instead\n",
++                             err.c_str());
++                ple_reader_.reset();
++            }
++        }
++#ifdef STRATA_KVMEM
++        if (want_buffered_ple && have_loc) {
++            auto reader = std::make_unique<DirectIoReader>();
++            std::string berr;
++            // The GGUF is already mapped. Overlapped buffered reads avoid serializing
++            // unbuffered I/O with faults on the same file, and FILE_FLAG_RANDOM_ACCESS avoids
++            // Windows mmap readahead amplification during decode while prefill keeps mmap gather.
++            if (reader->open(ple_path, berr, 4, /*mapped_elsewhere=*/true, DirectAccessHint::kRandom)) {
++                buffered_ple_ = std::move(reader);
++                buffered_ple_base_ = ple_off;
++                if (opt_.memory.verify) buffered_ple_verify_ = table_bytes;
++                std::fprintf(stderr, "strata-poly: managed Qwen4 %s PLE buffered reads enabled (%s prefill)\n",
++                             fast_batch_ ? "batch" : (fast_solo_ ? "solo" : "decode"),
++                             ple_direct_ ? "direct" : "mmap");
++            } else {
++                std::fprintf(stderr, "strata-poly: Qwen4 buffered PLE reader unavailable (%s)\n", berr.c_str());
+             }
+         }
++#endif
+         if (!ple_direct_) ple_table_ = table_bytes;
+         // The gather (dequant_tok in prepare_ple) reads random rows of this table, and the kernel's readahead drags
+         // in ~128 KiB per 4 KiB fault that is almost never touched: a 50,078-token read pulled 42 GiB from
+@@ -903,6 +1042,9 @@ void Qwen4::load_layer(int il) {
+             ++n_qsa_;
+             n_qsa_slots_ += passes;
+         }
++#ifdef STRATA_KVMEM
++        B.memory_layer = n_attn_;
++#endif
+         ++n_attn_;
+         n_attn_slots_ += passes;
+     }
+@@ -1372,6 +1514,12 @@ bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
+ 
+ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
+     if (!opt_.draft || opt_.window <= 1) return false;
++#ifdef STRATA_KVMEM
++    if (opt_.memory.budget && !opt_.memory.mtp) {
++        std::fprintf(stderr, "strata-poly: DMTP drafter disabled (KVMem active without --kvmem-mtp)\n");
++        return false;
++    }
++#endif
+     if (split_ || opt_.batch > 0) {
+         std::fprintf(stderr, "strata-poly: DMTP drafter disabled (%s)\n",
+                      split_ ? "--layer-split is active" : "--batch > 0 is active");
+@@ -1886,7 +2034,14 @@ void Qwen4::alloc_caches() {
+     int8_t* codes = nullptr;
+     uint16_t* scales = nullptr;
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+-    if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0) {
++    if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0
++#ifdef STRATA_KVMEM
++        // Interleave the verified slot's layers so each sequence pays the
++        // physical VMM rounding once per codes/scales row. on_zero_draft_gap()
++        // clears only the two draft columns using the physical pitch.
++        && (!opt_.memory.budget || (opt_.kv_grow && ((!opt_.memory.mtp && !draft_) || opt_.batch_mtp)))
++#endif
++    ) {
+         int attn_n = 0;
+         for (const CacheSlot& S : slots_) attn_n += runs(S.il) && !blocks_[(size_t) S.il].gdn;
+         kv_rs_ = size_t(attn_n) * 2 * width;
+@@ -2016,7 +2171,7 @@ void Qwen4::alloc_caches() {
+         }
+     }
+ 
+-    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), size_t(1), (size_t) rows_);
++    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * cache_capacity()), size_t(1), (size_t) rows_);
+     if (axes_) return;
+ 
+     if (basinkv_on() && basin_idx > 0 && basinkvs_.empty()) {
+@@ -2141,25 +2296,45 @@ void Qwen4::alloc_caches() {
+     // Ensure score_ holds dense attention scores (non-Metal) and QSA split-K partial buffers (<= 16 rows).
+ #if defined(STRATA_GPU_METAL)
+     // Metal dense attention uses online softmax (attend_split_floats() == 0) and never reads score_; drop it under BasinKV.
+-    const size_t dense_sf = basinkv_on() ? 0 : (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
++    const size_t dense_sf = basinkv_on() ? 0 : (size_t) chunk_ * (size_t) n_head_ * (size_t) cache_capacity();
+ #else
+-    const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
++    const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) cache_capacity();
+ #endif
+     const size_t qsa_chunks = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
+     const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
+-    const size_t qsa_score_min = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
++    const size_t qsa_score_min = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) std::max(8, opt_.window) * (size_t) ((cache_capacity() + 3) / 4) : 0;
+     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
+ #endif
++#ifdef KVMEM_Q4_HAS_TOPK
++    const int candidate_rows = fast_batch_ ? batch_rows() : (fast_solo_ ? opt_.window : 0);
++    const size_t candidate_bytes = size_t(candidate_rows) * sizeof(Q4Candidates);
++    if (features_.topk && candidate_rows >= 2 && n_vocab_ >= Q4Candidates::kSize &&
++        n_vocab_ <= Q4Candidates::kMaxVocab && score_floats_ * sizeof(float) >= candidate_bytes) {
++#ifdef KVMEM_Q4_HIP_PROFILE
++        // score_ aliases the HIP scratch arena. Its address can change on a
++        // rebind, so captured D2H copies use a small, stable device buffer.
++        d_hip_top_ = static_cast<Q4Candidates*>(dmalloc(candidate_bytes, "HIP Qwen4 candidate rows"));
++#endif
++        h_top_ = static_cast<Q4Candidates*>(hmalloc(candidate_bytes, "Qwen4 candidate rows"));
++    }
++#endif
+ 
+     if (has_ple_ && runs(ple_layer_)) {
+         ple_ring_.assign((size_t) (opt_.batch + 1), {});
+         for (auto& rg : ple_ring_) rg.fill(ple_eos_);
+         ple_idx_.resize((size_t) rows_ * (size_t) ple_n_heads_);
+         h_ple_emb_ = (float*) hmalloc((size_t) rows_ * (size_t) ple_dim_ * sizeof(float), "pinned PLE embeddings");
+-        if (ple_direct_)
+-            h_ple_raw_ = (uint8_t*) hmalloc((size_t) rows_ * (size_t) ple_n_heads_ * ple_row_bytes_,
++        h_ple_raw_rows_ = ple_direct_
++                              ? (size_t) rows_
++#ifdef STRATA_KVMEM
++                              : (buffered_ple_ ? (size_t) std::max({2, opt_.window, batch_rows()}) : 0u);
++#else
++                              : 0u;
++#endif
++        if (h_ple_raw_rows_ > 0)
++            h_ple_raw_ = (uint8_t*) hmalloc(h_ple_raw_rows_ * (size_t) ple_n_heads_ * ple_row_bytes_,
+                                             "pinned PLE table rows");
+         cudaStream_t pst = nullptr;
+         ck(cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking), "ple_stream");
+@@ -2524,7 +2699,7 @@ void Qwen4::assign_scratch() {
+     k_ = at(layout.b[3]);
+     v_ = at(layout.b[4]);
+     att_ = at(layout.b[5]);
+-    if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
++    awork_ = buf_rows_ >= kStageRows ? at(layout.b[6]) : nullptr;
+     idx_qraw_ = at(layout.b[7]);
+     idx_q_ = at(layout.b[8]);
+     idx_kraw_ = at(layout.b[9]);
+@@ -2572,10 +2747,19 @@ void Qwen4::assign_scratch() {
+     const bool basinkv_q8_hot = basinkv_on() && basinkv_parse_hot_quant(opt_.basinkv_hot_quant) == BasinHotQuant::kQ8_0;
+ #else
+     const bool basinkv_q8_hot = false;  // Metal attend_batch reads Kvq8 natively without q8w_
++#endif
++#ifdef STRATA_KVMEM
++    if (opt_.memory.budget) {
++        memory_kpre_ = score_floats_ >= kv ? score_ : fbuf(kv);
++        memory_qpre_ = score_floats_ >= heads ? score_ : fbuf(heads);
++    }
+ #endif
+     if (buf_rows_ >= kStageRows && (codes_read() || basinkv_q8_hot)) {
+         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
+         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
++    } else {
++        work_halves_ = 0;
++        q8w_ = nullptr;
+     }
+     if (kv_ring_alloc() > 0 || basinkv_on()) {
+         part_out_ = fbuf(heads);
+@@ -2600,12 +2784,389 @@ void Qwen4::assign_scratch() {
+     }
+     const char* fd = std::getenv("STRATA_FDEC");
+     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
+-        fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, score_floats_);
++        fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, cache_capacity(), score_floats_);
+         fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
+     }
+     sg_ = fbuf(n);
+ }
+ 
++#ifdef STRATA_KVMEM
++void Qwen4::init_memory() {
++    // The KV of a layer lives in its slot, and slots_[il] is that layer's only one while the loop is off: the
++    // option pass refuses the looped model under KVMem, and a bypassed guard must not bind a pass's slot silently.
++    if (loop_on()) throw std::runtime_error("KVMem does not support the looped Qwen4 slots");
++    std::vector<KvmemPlane> planes;
++    planes.reserve(n_attn_);
++    for (size_t il = 0; il < blocks_.size(); ++il)
++        if (!blocks_[il].gdn && runs(int(il))) {
++            const auto& b = blocks_[il];
++            const auto& s = slots_[il];
++            if (kv_rs_) {
++                const size_t width = size_t(n_kv_) * head_dim_, column = 2 * width * planes.size();
++                if (s.v_codes != s.k_codes + width || s.v_scales != s.k_scales + width / 32 ||
++                    (column && (s.k_codes != planes.front().key_codes + column ||
++                                s.k_scales != planes.front().key_scales + column / 32)))
++                    throw std::runtime_error("KVMem Q8 layer does not match the native row layout");
++            }
++            planes.push_back({uint32_t(il), s.keys, s.vals, s.k_codes, s.k_scales, s.v_codes, s.v_scales,
++                              b.idx_block > 0 ? s.idx_pool : nullptr,
++                              uint32_t(b.idx_block > 0 ? b.idx_block : 0),
++                              uint32_t(b.idx_block > 0 ? idx_dim_ : 0)});
++        }
++    if (memory_) memory_->rebind(std::move(planes));
++    else memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_, attn_scale_, kv_rs_);
++    const size_t key = size_t(n_kv_) * head_dim_;
++    const size_t query = size_t(n_attn_) * n_head_ * head_dim_;
++    if (!memory_stats_all_) {
++        // A managed read (including its nested eval calls) has just one sequence
++        // and commits before another forward. Only step needs simultaneous slots:
++        // at most two rows per slot, possibly straddling a block. Give each slot
++        // a fixed offset in every layer, with one shared tail for long reads.
++        // This keeps all addresses and pitches stable across graph replays.
++        const size_t rows = std::min(cache_capacity(), std::max({max_read(), max_rows(), opt_.window}));
++        const size_t block = opt_.memory.block_tokens;
++        const size_t groups = (rows + 2 * (block - 1)) / block;
++        memory_groups_ = groups + size_t(opt_.batch) * step_groups_;
++        memory_stats_stride_ = step_groups_ * key;
++        const size_t bytes = (memory_groups_ * n_attn_ * key + size_t(opt_.batch + 1) * query) * sizeof(float);
++        memory_stats_all_ = static_cast<float*>(dmalloc(bytes, "KVMem attention statistics"));
++        h_memory_stats_all_ = static_cast<float*>(hmalloc(bytes, "KVMem statistics staging"));
++        if (opt_.batch > 0 && (!draft_ || opt_.batch_mtp)) {
++            const size_t step_rows = size_t(opt_.batch + 1) * (opt_.batch_mtp ? 2 : 1);
++            const size_t step_bytes = step_rows * n_attn_ * key * sizeof(float);
++            // A step can interrupt a read. Preserve the read's query sums while
++            // retaining [layer][active row][head] until after graph replay.
++            memory_step_queries_ = static_cast<float*>(dmalloc(step_rows * query * sizeof(float),
++                                                               "KVMem step queries"));
++            memory_step_keys_ = static_cast<float*>(dmalloc(step_bytes, "KVMem step keys"));
++            h_memory_step_keys_ = static_cast<float*>(hmalloc(step_bytes, "KVMem accepted step keys"));
++            if (opt_.batch_mtp) {
++                // Trunk rows are packed by verification order. The draft block
++                // runs before and after the trunk, in independent slot orders.
++                memory_step_draft_ = memory_step_keys_ + step_rows * (n_attn_ - 1) * key;
++                h_memory_step_draft_ = h_memory_step_keys_ + step_rows * (n_attn_ - 1) * key;
++            }
++        }
++        if (opt_.memory.mtp) {
++            memory_window_keys_ = static_cast<float*>(dmalloc(size_t(n_attn_) * opt_.window * n_kv_ * head_dim_ * sizeof(float),
++                                                              "KVMem accepted window keys"));
++            memory_first_draft_ = static_cast<float*>(dmalloc(size_t(n_kv_) * head_dim_ * sizeof(float),
++                                                              "KVMem reusable first draft key"));
++            h_memory_window_keys_ = static_cast<float*>(hmalloc(size_t(n_attn_) * opt_.window * n_kv_ * head_dim_ * sizeof(float),
++                                                                "KVMem accepted window staging"));
++        }
++
++        // Prefill samples every 128 rows. Accepted output can sample every 16,
++        // and each simultaneous step slot can contribute at most one sample.
++        memory_page_stride_ = uint32_t((size_t(cache_capacity()) + block - 1) / block);
++        // Single-slot Layerwise keeps a separate distribution per layer.
++        // Its prefill stride is 32 and ordinary decode accepts one row.
++        memory_samples_ = memory_->layerwise() ? (std::min<size_t>(rows, opt_.memory.reserve) + 31) / 32
++                                             : (rows + 15) / 16;
++        const size_t samples = memory_samples_ + size_t(opt_.batch);
++        const size_t mass_bytes = samples * memory_page_stride_ * sizeof(float) * (memory_->layerwise() ? n_attn_ : 1);
++        auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
++        auto* mass = static_cast<float*>(dmalloc(mass_bytes, "KVMem sampled attention mass"));
++        auto* host = static_cast<float*>(hmalloc(mass_bytes, "KVMem attention feedback staging"));
++        memory_feedback_.resize(size_t(opt_.batch + 1));
++        for (size_t seq = 0; seq < memory_feedback_.size(); ++seq) {
++            auto& capture = memory_feedback_[seq];
++            capture.config = static_cast<int64_t*>(dmalloc(7 * sizeof(int64_t), "KVMem attention capture coordinates"));
++            capture.rows = sample_rows + seq;
++            capture.mass = mass + seq * memory_page_stride_;
++            capture.host = host + seq * memory_page_stride_;
++        }
++    }
++    memory_ksums_ = memory_stats_all_ + size_t(bound_) * memory_stats_stride_;
++    // Device queries follow all K layers. Host staging is packed [active K, Q]
++    // and is consumed or copied into the publication queue during commit.
++    memory_qsums_ = memory_stats_all_ + memory_groups_ * n_attn_ * key + size_t(bound_) * query;
++    h_memory_stats_ = h_memory_stats_all_ + size_t(bound_) * (memory_stats_stride_ * n_attn_ + query);
++}
++
++void Qwen4::prepare_memory_capture(const int32_t* tokens, int n) {
++    // The step kernel overwrites its own per-row K buffer. Otherwise
++    // key sums accumulate across the entire read, including its partial first block.
++    if (!(in_step_ && memory_step_capture_)) {
++        const size_t block = opt_.memory.block_tokens;
++        const size_t groups = (size_t(memory_batch_start_ % block) + n + block - 1) / block;
++        if (groups > (in_step_ ? step_groups_ : memory_groups_ - size_t(opt_.batch) * step_groups_))
++            throw std::logic_error("KVMem key statistics exceed capture capacity");
++        const size_t bytes = size_t(n_kv_) * head_dim_ * sizeof(float);
++#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
++        for (int il = 0; il < n_attn_; ++il)
++            ck(cudaMemsetAsync(memory_ksums_ + size_t(il) * memory_groups_ * n_kv_ * head_dim_,
++                               0, groups * bytes, cs(st_)), "KVMem key statistics clear");
++#else
++        ck(cudaMemset2DAsync(memory_ksums_, memory_groups_ * bytes, 0, groups * bytes, n_attn_, cs(st_)),
++           "KVMem key statistics clear");
++#endif
++        if (memory_->capture_query())
++            ck(cudaMemsetAsync(memory_qsums_, 0, size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float), cs(st_)),
++               "KVMem query statistics clear");
++    }
++    if (memory_->capture_query() && !h_memory_queries_)
++        h_memory_queries_ = static_cast<float*>(hmalloc(size_t(n_attn_) * opt_.memory.query_max_tokens * n_head_ * head_dim_ * sizeof(float),
++                                                        "KVMem bounded Query staging"));
++    if (memory_->tool_refresh_config().captures_output_q() && !memory_output_q_) {
++        const size_t slots = size_t(n_attn_) * size_t(std::max(1, opt_.window)) * n_head_ * head_dim_;
++        memory_output_q_ = static_cast<float*>(dmalloc(slots * sizeof(float), "KVMem sampled output Q staging"));
++        h_memory_output_q_ = static_cast<float*>(hmalloc(slots * sizeof(float), "KVMem sampled output Q host staging"));
++        ck(cudaMemsetAsync(memory_output_q_, 0, slots * sizeof(float), cs(st_)), "KVMem sampled output Q init");
++    }
++    memory_->prepare_capture(tokens, n);
++    auto& capture = memory_feedback_.at(size_t(bound_));
++    const auto& rows = memory_->capture_samples();
++    if (rows.size() > (in_step_ ? 1 : memory_samples_) || memory_->capture_pages().size() > memory_page_stride_)
++        throw std::logic_error("KVMem attention feedback exceeds capture capacity");
++    if (!rows.empty()) {
++        ck(cudaMemcpyAsync(capture.rows, rows.data(), rows.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, cs(st_)),
++           "KVMem attention sample rows");
++        const size_t count = rows.size() * (memory_->layerwise() ? n_attn_ : 1);
++        ck(cudaMemsetAsync(capture.mass, 0, count * memory_page_stride_ * sizeof(float), cs(st_)),
++           "KVMem attention feedback clear");
++    }
++    feedback_call(*memory_, bound_, pos_, n);
++}
++
++void Qwen4::feedback_call(KvmemMemory& memory, int seq, int64_t first, int n) {
++    auto& capture = memory_feedback_.at(size_t(seq));
++    const auto& samples = memory.capture_samples();
++    const int64_t relative = first - memory.capture_begin();
++    const auto lo = std::lower_bound(samples.begin(), samples.end(), uint32_t(std::max<int64_t>(0, relative)));
++    const auto hi = std::lower_bound(lo, samples.end(), uint32_t(std::max<int64_t>(0, relative + n)));
++    const std::array<int64_t, 7> config = {first, memory.compact_position(first), memory.capture_begin(),
++        int64_t(memory.capture_map().size()), int64_t(memory.capture_pages().size()), lo - samples.begin(), memory_reaccept_ ? 0 : hi - lo};
++    if (config[6] == 0 && capture.last[6] == 0) return;
++    if (config != capture.last) {
++        capture.last = config;
++        kvmem_capture_config(capture.config, config.data(), st_);
++    }
++}
++
++void Qwen4::memory_capture_call(int64_t first, int n) {
++    if (memory_ && !memory_drafting_) feedback_call(*memory_, bound_, first, n);
++}
++
++void Qwen4::capture_reused_memory_draft() {
++    const size_t width = size_t(n_kv_) * head_dim_;
++    if (memory_window_)
++        ck(cudaMemcpyAsync(memory_window_keys_ + size_t(n_attn_ - 1) * opt_.window * width,
++                           memory_first_draft_, width * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
++           "KVMem accepted first draft key");
++    else
++        kvmem_key_sums(memory_first_draft_, memory_ksums_ + size_t(n_attn_ - 1) * memory_groups_ * width,
++                       int(width), 1, pos_, memory_batch_start_, int(memory_groups_), int(opt_.memory.block_tokens), st_);
++}
++
++void Qwen4::clear_memory_capture() {
++    memory_capture_staged_ = false;
++    memory_output_q_ready_ = false;
++}
++
++bool Qwen4::can_capture_step(int n) const {
++#if !defined(STRATA_GPU_METAL)
++    return memory_step_keys_ && d_seg_slots_ && seg_slot_stride_ > 0 &&
++           n <= kQsaSegMaxRows && q4_multi_seg_attn_enabled();
++#else
++    (void)n;
++    return false;
++#endif
++}
++
++void Qwen4::stage_step_capture(const int* seqs, int n) {
++    // The multi-segment kernel stores [verification row][trunk layer][key].
++    const int layers = n_attn_ - int(draft_);
++    const size_t bytes = size_t(n) * layers * n_kv_ * head_dim_ * sizeof(float);
++    ck(cudaMemcpyAsync(h_memory_step_keys_, memory_step_keys_, bytes, cudaMemcpyDeviceToHost, cs(st_)),
++       "KVMem accepted step keys");
++    for (int i = 0, m = 0; i < n; i += m) {
++        m = i + 1 < n && seqs[i + 1] == seqs[i] ? 2 : 1;
++        const auto* mem = sequence_memory(seqs[i]);
++        if (mem->capture_samples().empty()) continue;
++        const auto& feedback = memory_feedback_.at(size_t(seqs[i]));
++        // Sampling is per request. Keep it outside the recording so arbitrary
++        // offsets can share a graph without suppressing any observations.
++        const auto& planes = mem->capture_planes();
++        const size_t hq = size_t(n_head_) * head_dim_;
++        for (size_t layer = 0; layer < size_t(layers); ++layer) {
++            const auto& p = planes[layer];
++            const Kvq8 kq{p.key_codes, p.key_scales, kv_rs_};
++            kvmem_page_mass(memory_step_queries_ + (layer * n + i) * hq, p.keys, kq,
++                            head_dim_, n_head_, n_kv_, m, feedback.config, feedback.rows, feedback.mass,
++                            int(memory_page_stride_), layers, int(opt_.memory.block_tokens), st_,
++                            score_, score_floats_, attn_scale_);
++        }
++        ck(cudaMemcpyAsync(feedback.host, feedback.mass, mem->capture_pages().size() * sizeof(float),
++                           cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted step feedback");
++    }
++}
++
++void Qwen4::verify_step_capture(const float* keys, size_t width) {
++    const auto& feedback = memory_feedback_.at(size_t(bound_));
++    const size_t samples = memory_->capture_samples().size();
++    const int layers = n_attn_ - int(draft_);
++    double mass = 0, key_l1 = 0;
++    int captured = 0;
++    for (int il = 0; il < layers; ++il) {
++        double l1 = 0;
++        for (size_t j = 0; j < width; ++j) l1 += std::abs(keys[size_t(il) * width + j]);
++        key_l1 += l1;
++        if (l1 > 0) ++captured;
++    }
++    for (size_t j = 0; j < samples * memory_->capture_pages().size(); ++j) mass += feedback.host[j];
++    std::fprintf(stderr, "KVMEM_POLY batch_capture seq=%d logical=%lld compact=%lld keys=%d/%d l1=%.9g samples=%zu mass=%.9g\n",
++                 bound_, (long long) memory_batch_start_, (long long) memory_->compact_position(memory_batch_start_),
++                 captured, layers, key_l1, samples, mass);
++}
++
++void Qwen4::commit_step_capture(int row) {
++    const size_t width = size_t(n_kv_) * head_dim_;
++    const float* keys = h_memory_step_keys_ + size_t(row) * n_attn_ * width;
++    if (opt_.memory.verify) verify_step_capture(keys, width);
++    memory_->accept_capture(1, memory_feedback_.at(size_t(bound_)).host, uint32_t(memory_->capture_pages().size()));
++    memory_->commit(1, keys, width, nullptr,
++                    nullptr, 0, 0, /*index_tail_cleared=*/true);
++}
++
++void Qwen4::stage_batch_drafts() {
++    // All accepted second rows are now in their draft KV. Synchronize once
++    // for the batch, never once per sequence.
++    const size_t bytes = size_t(opt_.batch + 1) * 2 * n_kv_ * head_dim_ * sizeof(float);
++    ck(cudaMemcpyAsync(h_memory_step_draft_, memory_step_draft_, bytes, cudaMemcpyDeviceToHost, cs(st_)),
++       "KVMem batch draft keys");
++    ck(cudaStreamSynchronize(cs(st_)), "KVMem batch draft publication");
++}
++
++void Qwen4::commit_batch_window(int first, int keep, int offered) {
++    const size_t width = size_t(n_kv_) * head_dim_;
++    const size_t block = opt_.memory.block_tokens;
++    const size_t groups = (size_t(memory_batch_start_ % block) + keep + block - 1) / block;
++    const int trunk = n_attn_ - 1;
++    auto* dst = h_memory_stats_;
++    for (int layer = 0; layer < n_attn_; ++layer) {
++        const auto key = [&](int row) {
++            if (layer == trunk) return h_memory_step_draft_ + (size_t(bound_) * 2 + row) * width;
++            return h_memory_step_keys_ + (size_t(first + row) * trunk + layer) * width;
++        };
++        std::copy_n(key(0), width, dst);
++        if (keep == 2) {
++            const float* second = key(1);
++            if (groups == 2) std::copy_n(second, width, dst + width);
++            else for (size_t j = 0; j < width; ++j) dst[j] += second[j];
++        }
++        dst += groups * width;
++    }
++    if (opt_.memory.verify) {
++        verify_step_capture(h_memory_stats_, groups * width);
++        std::fprintf(stderr, "KVMEM_POLY batch_keep seq=%d logical=%lld keep=%d groups=%zu offered=%d\n",
++                     bound_, (long long)memory_batch_start_, keep, groups, offered);
++    }
++    memory_->accept_capture(keep, memory_feedback_.at(size_t(bound_)).host,
++                            uint32_t(memory_->capture_pages().size()));
++    memory_->commit(keep, h_memory_stats_, groups * width, nullptr);
++}
++
++void Qwen4::stage_memory_capture(int n) {
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens - 1) / opt_.memory.block_tokens;
++    const size_t width = groups * n_kv_ * head_dim_;
++    const size_t count = width * n_attn_;
++    if (count <= score_floats_) {
++        kvmem_pack_key_sums(memory_ksums_, score_, n_kv_ * head_dim_, int(groups), n_attn_, int(memory_groups_), st_);
++        ck(cudaMemcpyAsync(h_memory_stats_, score_, count * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
++           "KVMem packed key statistics");
++    } else
++        ck(cudaMemcpy2DAsync(h_memory_stats_, width * sizeof(float), memory_ksums_,
++                             memory_groups_ * n_kv_ * head_dim_ * sizeof(float), width * sizeof(float), n_attn_,
++                             cudaMemcpyDeviceToHost, cs(st_)), "KVMem key statistics");
++    float* query = h_memory_stats_ + width * n_attn_;
++    const bool capture = memory_->capture_query();
++    if (capture)
++        ck(cudaMemcpyAsync(query, memory_qsums_, size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float),
++                           cudaMemcpyDeviceToHost, cs(st_)), "KVMem query statistics");
++    const auto& attention = memory_feedback_.at(size_t(bound_));
++    const size_t samples = memory_->capture_samples().size(), pages = memory_->capture_pages().size();
++    if (samples) ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
++                                      memory_page_stride_ * sizeof(float), pages * sizeof(float),
++                                      samples * (memory_->layerwise() ? n_attn_ : 1),
++                                      cudaMemcpyDeviceToHost, cs(st_)), "KVMem native attention feedback");
++    const int active_layers = n_attn_ - int(draft_);
++    const bool sample_q = samples && memory_output_q_ready_ && memory_->capture_output_q() &&
++                          memory_output_q_ && h_memory_output_q_ && active_layers > 0;
++    if (sample_q) {
++        const size_t win = size_t(std::max(1, opt_.window));
++        ck(cudaMemcpyAsync(h_memory_output_q_, memory_output_q_,
++                           size_t(active_layers) * win * n_head_ * head_dim_ * sizeof(float),
++                           cudaMemcpyDeviceToHost, cs(st_)), "KVMem sampled output Q copy");
++    }
++    if (!draft_ && !opt_.batch && std::getenv("KVMEM_POLY_LAYER_TRACE")) {
++        // Payloads of this solo capture, including the per-layer pre-RoPE
++        // copies in attn(). Excludes verification, sparse trace and controls.
++        const auto q_rows = capture ? std::max(0, memory_->query_last(memory_batch_start_, n) -
++                                                  memory_->query_first(memory_batch_start_, n)) : 0;
++        const size_t q_bytes = size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float);
++        std::fprintf(stderr, "KVMEM_CAPTURE_IO rows=%d sums_d2h=%zu feedback_d2h=%zu query_d2h=%zu "
++                     "query_sum_d2h=%zu output_q_d2h=%zu\n", n, count * sizeof(float),
++                     samples * pages * sizeof(float) * (memory_->layerwise() ? n_attn_ : 1),
++                     q_rows * q_bytes, capture ? q_bytes : 0, sample_q ? std::max(1, opt_.window) * q_bytes : 0);
++    }
++    memory_capture_staged_ = true;
++}
++
++void Qwen4::commit_memory_capture(int n) {
++    if (!memory_capture_staged_) {
++        stage_memory_capture(n);
++        ck(cudaStreamSynchronize(cs(st_)), "KVMem accepted capture");
++    }
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens - 1) / opt_.memory.block_tokens;
++    const size_t width = groups * n_kv_ * head_dim_;
++    float* query = h_memory_stats_ + width * n_attn_;
++    const bool capture = memory_->capture_query();
++    if (memory_output_q_ready_ && !memory_->capture_samples().empty() && memory_->capture_output_q() && h_memory_output_q_) {
++        memory_->record_output_q(n, h_memory_output_q_, std::max(1, opt_.window), n_attn_ - int(draft_));
++    }
++    memory_output_q_ready_ = false;
++    if (opt_.memory.verify && in_step_ && n == 1) verify_step_capture(h_memory_stats_, width);
++    memory_->accept_capture(n, memory_feedback_.at(size_t(bound_)).host, uint32_t(memory_->capture_pages().size()));
++    memory_->commit(n, h_memory_stats_, width, capture ? query : nullptr, capture ? h_memory_queries_ : nullptr,
++                    capture ? size_t(opt_.memory.query_max_tokens) * n_head_ * head_dim_ : 0);
++}
++
++void Qwen4::commit_memory_window(int n) {
++    const size_t width = size_t(n_kv_) * head_dim_;
++    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) {
++        memory_output_q_ready_ = false;
++        return;
++    }
++    ck(cudaMemcpyAsync(h_memory_window_keys_, memory_window_keys_, size_t(n_attn_) * opt_.window * width * sizeof(float),
++                       cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window keys");
++    const auto& attention = memory_feedback_.at(size_t(bound_));
++    const size_t samples = memory_->capture_samples().size(), pages = memory_->capture_pages().size();
++    if (samples) ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
++                                      memory_page_stride_ * sizeof(float), pages * sizeof(float), samples,
++                                      cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window attention");
++    const int active_layers = n_attn_ - int(draft_);
++    if (samples && memory_output_q_ready_ && memory_->capture_output_q() && memory_output_q_ && h_memory_output_q_ && active_layers > 0) {
++        const size_t win = size_t(std::max(1, opt_.window));
++        ck(cudaMemcpyAsync(h_memory_output_q_, memory_output_q_,
++                           size_t(active_layers) * win * n_head_ * head_dim_ * sizeof(float),
++                           cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window output Q");
++    }
++    ck(cudaStreamSynchronize(cs(st_)), "KVMem accepted window");
++    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens - 1) / opt_.memory.block_tokens;
++    std::fill_n(h_memory_stats_, size_t(n_attn_) * groups * width, 0.f);
++    for (int il = 0; il < n_attn_; ++il)
++        for (int row = 0; row < n; ++row) {
++            const size_t group = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + row) / opt_.memory.block_tokens;
++            float* sum = h_memory_stats_ + (size_t(il) * groups + group) * width;
++            const float* key = h_memory_window_keys_ + (size_t(il) * opt_.window + row) * width;
++            for (size_t d = 0; d < width; ++d) sum[d] += key[d];
++        }
++    memory_capture_staged_ = true;
++    commit_memory_capture(n);
++}
++#endif
++
+ void Qwen4::reset_call() {
+     ple_prepared_rows_ = 0;
+     ple_wait_needed_ = false;
+@@ -2728,7 +3289,124 @@ float* Qwen4::carried(int i) {
+     return base ? base + (size_t) sub * (size_t) rows_ * (size_t) n_embd_ : nullptr;
+ }
+ 
++#ifdef KVMEM_Q4_HAS_PACK
++bool Qwen4::pack_cpu_rows(const Engine& engine, int n) {
++    // Both sides must select the same protocol. The standard path owns the second
++    // expert card, split bells, deferred acknowledgements and other router layouts.
++    const auto* q = dynamic_cast<const Qwen4*>(&engine);
++    return q && q->features_.pack && (q->fast_batch() || (q->fast_solo() && q->windowed_)) &&
++           n >= 2 && n <= kBellJobs / 8 && q->n_used_ == 8 &&
++           !q->ecard_ && !q->bell_chunk_rows_ && q->opt_.tail_skip <= 0 && q->opt_.defer_rank < 0;
++}
++
++#endif
++
++#ifdef KVMEM_Q4_HAS_TOPK
++// Only the serving sampler requests the reduced copy. Ordinary step() and window()
++// callers retain full logits. A retry or exception must reset this request.
++const Q4Candidates* q4_step_for_sampling(Engine& engine, const int* seqs, const int32_t* tokens, int n,
++                                         const int32_t* guesses) {
++    auto* q = dynamic_cast<Qwen4*>(&engine);
++    const int rows = guesses ? n + int(std::count_if(guesses, guesses + n, [](int32_t t) { return t >= 0; })) : n;
++    if (!q || !q->h_top_ || rows > q->batch_rows()) {
++        engine.step(seqs, tokens, n, guesses);
++        return nullptr;
++    }
++    struct Reset {
++        bool& request;
++        ~Reset() { request = false; }
++    } reset{q->top_requested_};
++    q->top_requested_ = true;
++    q->top_selected_ = false;
++    engine.step(seqs, tokens, n, guesses);
++    return q->checked_candidates(rows);
++}
++
++const Q4Candidates* q4_draft_for_sampling(Engine& engine, const int* seqs, const int32_t* tokens, int n,
++                                          int32_t* guesses) {
++    auto* q = dynamic_cast<Qwen4*>(&engine);
++    if (!q || !q->h_top_ || !q->opt_.batch_mtp || n > q->opt_.batch) {
++        engine.draft_many(seqs, tokens, n, guesses);
++        return nullptr;
++    }
++    struct Reset {
++        bool& request;
++        ~Reset() { request = false; }
++    } reset{q->top_requested_};
++    q->top_requested_ = true;
++    q->top_selected_ = false;
++    engine.draft_many(seqs, tokens, n, guesses);
++    const int rows = int(std::count_if(guesses, guesses + n, [](int32_t t) { return t >= 0; }));
++    return q->checked_candidates(rows, q->draft_rows());
++}
++
++const Q4Candidates* q4_window_for_sampling(Engine& engine, const int32_t* tokens, int n) {
++    auto* q = dynamic_cast<Qwen4*>(&engine);
++    if (!q || !q->fast_solo() || !q->h_top_ || n < 2 || n > q->opt_.window) {
++        engine.window(tokens, n);
++        return nullptr;
++    }
++    struct Reset {
++        bool& request;
++        ~Reset() { request = false; }
++    } reset{q->top_requested_};
++    q->top_requested_ = true;
++    q->top_selected_ = false;
++    engine.window(tokens, n);
++    return q->checked_candidates(n);
++}
++
++const Q4Candidates* Qwen4::checked_candidates(int n, int width) {
++    if (!width) width = n_vocab_;
++    if (!top_selected_) return nullptr;
++    bool bad = false;
++    for (int row = 0; row < n; ++row)
++        for (int flag : h_top_[row].invalid) bad |= flag != 0;
++    if (bad || opt_.memory.verify) {
++        ck(cudaMemcpy(h_wlogits_, wlogits_, size_t(n) * size_t(width) * sizeof(float),
++                      cudaMemcpyDeviceToHost), "full Qwen4 sampling rows");
++        if (bad) return nullptr;
++        for (int row = 0; row < n; ++row) {
++            const auto& c = h_top_[row];
++            const float* full = h_wlogits_ + size_t(row) * width;
++            const auto best = [](const float* p, int n) {
++                std::vector<int> order(n);
++                std::iota(order.begin(), order.end(), 0);
++                std::partial_sort(order.begin(), order.begin() + Q4Candidates::kKeep, order.end(),
++                                  [p](int a, int b) { return p[a] == p[b] ? a < b : p[a] > p[b]; });
++                return order;
++            };
++            const auto ids = best(full, width), selected = best(c.values, Q4Candidates::kSize);
++            for (int i = 0; i < Q4Candidates::kKeep; ++i)
++                if (ids[i] != c.ids[selected[i]] || std::memcmp(full + ids[i], c.values + selected[i], sizeof(float)))
++                    throw std::runtime_error("Qwen4 top-k mismatch");
++        }
++        std::fprintf(stderr, "KVMEM_POLY %s_topk_verified rows=%d\n", fast_solo_ ? "solo" : "batch", n);
++    }
++    return h_top_;
++}
++
++void Qwen4::collect_candidates(const float* logits, int n, int width) {
++#ifdef KVMEM_Q4_HIP_PROFILE
++    auto* tmp = d_hip_top_;
++#else
++    // The attention scratch is idle between finishing the head and staging the draft.
++    auto* tmp = reinterpret_cast<Q4Candidates*>(score_);
++#endif
++    q4_collect_candidates(logits, width ? width : n_vocab_, n, tmp, st_);
++    ck(cudaMemcpyAsync(h_top_, tmp, size_t(n) * sizeof(Q4Candidates), cudaMemcpyDeviceToHost, cs(st_)),
++       "Qwen4 sampling candidates");
++}
++#endif
++
+ void Qwen4::begin_step(const int32_t* tokens, int n) {
++#ifdef STRATA_KVMEM
++    if (memory_ && !memory_drafting_ && !rows_of_ && memory_->capture_output_q() && memory_output_q_ &&
++        memory_feedback_.at(size_t(bound_)).last[6] > 0 &&
++        pos_ >= memory_batch_start_ && (pos_ - memory_batch_start_) + n <= std::max(1, opt_.window)) {
++        memory_output_q_ready_ = true;
++    }
++#endif
+     if (df2_) {
+         if (df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
+         df2_->wait_early_commit(st_);
+@@ -3024,6 +3702,34 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
+ #endif
+ }
+ 
++#ifdef KVMEM_Q4_HAS_GR
++bool Qwen4::try_narrow_gr(const GrWeights& w, float* state, const float* block_out, const float* prev_inj,
++                        float* mixed, void* mixed_q, float* inject, int n) {
++    if (!features_.gr || in_read_ || n < 1 || n > 16) return false;
++    if (!(n <= 8 && windowed_ && fast_solo()) && !(n >= 2 && n <= batch_rows() && fast_batch())) return false;
++    if (n_embd_ != 2048 || hc_ != 4 || hc_lr_ != 256 || !w.norm.p || !mixed_q || !inject ||
++        !gr_lo_q8_ || !q8_ || !gr_q8_cnt_ || (block_out && !prev_inj)) return false;
++    const auto eligible = [&](const Dev& d) {
++        return d.p && d.type == 8u /* Q8_0 */ && d.scale == 1.f && mat_uses_q8_1(d, n);
++    };
++    if (!eligible(w.down_inject) || !eligible(w.up)) return false;
++    // The low-rank scratch is eight rows wide. Both tiles share scratch
++    // on one stream and write disjoint residuals, gates and quantized output.
++    const int tile = n <= 8 ? n : (n + 1) / 2;
++    for (int first = 0; first < n; first += tile) {
++        const size_t h = size_t(first) * hc_, e = size_t(first) * n_embd_;
++        auto* quant = static_cast<uint8_t*>(mixed_q) + size_t(first) * kernels::native_q8_1_bytes(n_embd_);
++        q4_solo_gr(std::min(tile, n - first), state + h * n_embd_, block_out ? block_out + e : nullptr,
++                   prev_inj ? prev_inj + h : nullptr, fp(w.norm), w.down_inject.p, w.up.p,
++                   gr_xn_, q8_, gr_lo_, gr_lo_q8_, mixed + e, quant, inject + h, rms_eps_, st_);
++    }
++#ifdef KVMEM_Q4_HIP_PROFILE
++    if (opt_.memory.verify && !block_out) std::fprintf(stderr, "KVMEM_POLY hip_solo_gr rows=%d\n", n);
++#endif
++    return true;
++}
++#endif
++
+ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
+ #if !defined(STRATA_GPU_SYCL)
+ #if defined(STRATA_GPU_METAL)
+@@ -3038,6 +3744,9 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
+         try_gr_fused(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) {
+         return;
+     }
++#endif
++#ifdef KVMEM_Q4_HAS_GR
++    if (try_narrow_gr(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) return;
+ #endif
+     auto needs_q8 = [&](const Dev& d) {
+ #if !defined(STRATA_GPU_METAL)
+@@ -3100,6 +3809,9 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
+ #endif
+ #else
+     (void) moe_combine;
++#endif
++#ifdef KVMEM_Q4_HAS_GR
++    if (!moe_combine && try_narrow_gr(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n)) return;
+ #endif
+     auto needs_q8 = [&](const Dev& d) {
+ #if !defined(STRATA_GPU_METAL)
+@@ -3169,6 +3881,119 @@ bool Qwen4::gr_no_xn(const GrWeights& w) const {
+ 
+ // ---- PLE N-gram Engram (blk.1) ----
+ 
++#ifdef STRATA_KVMEM
++void Qwen4::prefetch_ple(int32_t first, int32_t second) {
++    const int32_t prefix[] = {first, second};
++    pending_ple_ids_.clear();
++    index_ple(prefix, 2, /*advance=*/false);
++    pending_ple_ids_.reserve(size_t(2) * ple_n_heads_);
++    for (int i = 0; i < 2 * ple_n_heads_; ++i)
++        pending_ple_ids_.push_back(static_cast<uint32_t>(ple_idx_[i]));
++    if (!read_buffered_ple(pending_ple_ids_)) pending_ple_ids_.clear();
++}
++
++bool Qwen4::read_buffered_ple(const std::vector<uint32_t>& ids, size_t first) {
++    if (!buffered_ple_ || !h_ple_raw_ || ids.size() > h_ple_raw_rows_ * (size_t) ple_n_heads_) return false;
++    std::vector<DirectReadSpan> spans;
++    spans.reserve(ids.size() - first);
++    for (size_t i = first; i < ids.size(); ++i) {
++        if (ids[i] >= ple_table_rows_) throw std::runtime_error("Qwen4 PLE row is outside the embedding table");
++        spans.push_back({buffered_ple_base_ + uint64_t(ids[i]) * ple_row_bytes_, ple_row_bytes_,
++                         h_ple_raw_ + i * ple_row_bytes_});
++    }
++    std::string error;
++    if (!spans.empty() && !buffered_ple_->read_batch(spans.data(), spans.size(), error)) {
++        std::fprintf(stderr, "strata-poly: Qwen4 buffered PLE read failed (%s), using normal reader\n", error.c_str());
++        buffered_ple_.reset();
++        return false;
++    }
++    buffered_ple_rows_ += spans.size();
++    if (buffered_ple_verify_) {
++        for (size_t i = 0; i < ids.size(); ++i) {
++            const uint8_t* expected = buffered_ple_verify_ + size_t(ids[i]) * ple_row_bytes_;
++            if (std::memcmp(h_ple_raw_ + i * ple_row_bytes_, expected, ple_row_bytes_))
++                throw std::runtime_error("Qwen4 buffered PLE content mismatch");
++        }
++        if (fast_solo_)
++            std::fprintf(stderr, "KVMEM_POLY solo_ple_verified rows=%zu reused=%zu\n", ids.size(), first);
++        else
++            std::fprintf(stderr, "KVMEM_POLY batch_ple_verified rows=%zu\n", ids.size());
++    }
++    return true;
++}
++#endif
++
++void Qwen4::index_ple(const int32_t* tokens, int n, bool advance) {
++    auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
++        int64_t ctx[8];
++        ctx[0] = (int64_t) tok0;
++        bool cut = false;
++        for (int s = 1; s < ple_ngram_; ++s) {
++            const int32_t pt = cut ? -1 : get_prev(s);
++            cut = cut || pt < 0 || pt == ple_eos_;
++            ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
++        }
++        int64_t* dst = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
++        for (int ng = 2; ng <= ple_ngram_; ++ng) {
++            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
++            for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
++            const int base = (ng - 2) * ple_per_gram_;
++            for (int g = 0; g < ple_per_gram_; ++g) {
++                const int h = base + g;
++                dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
++            }
++        }
++    };
++
++    if (rows_of_) {
++        std::vector<int32_t> cur((size_t) n);
++        for (int r = 0; r < n; ++r) cur[(size_t) r] = tokens[r];
++        for (int r = 0; r < n; ++r) {
++            const int seq = rows_of_[r].seq;
++            const int64_t p = rows_of_[r].pos;
++            hash_token(r, cur[(size_t) r], [&](int s) -> int32_t {
++                const int64_t pp = p - s;
++                if (pp < 0) return -1;
++                if (r > 0 && rows_of_[r - 1].seq == seq && rows_of_[r - 1].pos == pp) return cur[(size_t) (r - 1)];
++                return ple_ring_[(size_t) seq][(size_t) (pp & (kPleRing - 1))];
++            });
++        }
++        if (!advance) return;
++        for (int r = 0; r < n; ++r) {
++            const int seq = rows_of_[r].seq;
++            const int64_t p = rows_of_[r].pos;
++            ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
++        }
++    } else if (tree_verify_) {
++        auto& rg = ple_ring_[(size_t) bound_];
++        for (int t = 0; t < n; ++t) {
++            const int dep = (int) cur_tree_.depth[t];
++            hash_token(t, tokens[t], [&](int s) -> int32_t {
++                if (s <= dep) return tokens[(int) cur_tree_.anc[t][dep - s]];
++                const int64_t pp = pos_ + dep - s;
++                if (pp < 0) return -1;
++                return rg[(size_t) (pp & (kPleRing - 1))];
++            });
++        }
++    } else {
++        std::vector<int32_t> cur((size_t) n);
++        for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
++        auto& rg = ple_ring_[(size_t) bound_];
++        for (int t = 0; t < n; ++t) {
++            const int64_t p = pos_ + t;
++            hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
++                const int64_t pp = p - s;
++                if (pp < 0) return -1;
++                if (pp >= pos_) return cur[(size_t) (pp - pos_)];
++                return rg[(size_t) (pp & (kPleRing - 1))];
++            });
++        }
++        if (!advance) return;
++        const int first_save = std::max(0, n - kPleRing);
++        for (int t = first_save; t < n; ++t) rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
++    }
++}
++
+ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal, bool upload_gpu) {
+     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+     if (ple_inflight_) {
+@@ -3176,17 +4001,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+         ple_inflight_ = false;
+     }
+ 
+-
+ #if defined(STRATA_GPU_METAL)
+     if (d_ple_table_ && d_ple_ctx_ && h_ple_ctx_ && !(ple_reader_ && ple_reader_->is_open())) {
+         // Zero-copy GPU PLE: host only gathers the tiny [n, ple_ngram_] token-context window (updating
+         // ple_ring_ identically to CPU PLE); hash + gather + dequant run on GPU inside Qwen4::ple().
+         int32_t* direct_ctx =
+             (direct_metal && n < kStageRows && !async_stream) ? static_cast<int32_t*>(gpu::host_view(d_ple_ctx_)) : nullptr;
+-        if (!direct_ctx && ple_inflight_) {
+-            ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple ctx sync");
+-            ple_inflight_ = false;
+-        }
+         int32_t* ctx_dst = direct_ctx ? direct_ctx : h_ple_ctx_;
+         auto fill_ctx = [&](int t, int32_t tok0, auto&& get_prev) {
+             int32_t* row = ctx_dst + (size_t) t * (size_t) ple_ngram_;
+@@ -3254,72 +4074,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+     }
+ #endif
+ 
+-    auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
+-        int64_t ctx[8];
+-        ctx[0] = (int64_t) tok0;
+-        bool cut = false;
+-        for (int s = 1; s < ple_ngram_; ++s) {
+-            const int32_t pt = cut ? -1 : get_prev(s);
+-            cut = cut || pt < 0 || pt == ple_eos_;
+-            ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+-        }
+-        int64_t* dst = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+-        for (int ng = 2; ng <= ple_ngram_; ++ng) {
+-            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+-            for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+-            const int base = (ng - 2) * ple_per_gram_;
+-            for (int g = 0; g < ple_per_gram_; ++g) {
+-                const int h = base + g;
+-                dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+-            }
+-        }
+-    };
+-
+-    if (rows_of_) {
+-        std::vector<int32_t> cur((size_t) n);
+-        for (int r = 0; r < n; ++r) cur[(size_t) r] = tokens[r];
+-        for (int r = 0; r < n; ++r) {
+-            const int seq = rows_of_[r].seq;
+-            const int64_t p = rows_of_[r].pos;
+-            hash_token(r, cur[(size_t) r], [&](int s) -> int32_t {
+-                const int64_t pp = p - s;
+-                if (pp < 0) return -1;
+-                if (r > 0 && rows_of_[r - 1].seq == seq && rows_of_[r - 1].pos == pp) return cur[(size_t) (r - 1)];
+-                return ple_ring_[(size_t) seq][(size_t) (pp & (kPleRing - 1))];
+-            });
+-        }
+-        for (int r = 0; r < n; ++r) {
+-            const int seq = rows_of_[r].seq;
+-            const int64_t p = rows_of_[r].pos;
+-            ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
+-        }
+-    } else if (tree_verify_) {
+-        auto& rg = ple_ring_[(size_t) bound_];
+-        for (int t = 0; t < n; ++t) {
+-            const int dep = (int) cur_tree_.depth[t];
+-            hash_token(t, tokens[t], [&](int s) -> int32_t {
+-                if (s <= dep) return tokens[(int) cur_tree_.anc[t][dep - s]];
+-                const int64_t pp = pos_ + dep - s;
+-                if (pp < 0) return -1;
+-                return rg[(size_t) (pp & (kPleRing - 1))];
+-            });
+-        }
+-    } else {
+-        std::vector<int32_t> cur((size_t) n);
+-        for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
+-        auto& rg = ple_ring_[(size_t) bound_];
+-        for (int t = 0; t < n; ++t) {
+-            const int64_t p = pos_ + t;
+-            hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
+-                const int64_t pp = p - s;
+-                if (pp < 0) return -1;
+-                if (pp >= pos_) return cur[(size_t) (pp - pos_)];
+-                return rg[(size_t) (pp & (kPleRing - 1))];
+-            });
+-        }
+-        const int first_save = std::max(0, n - kPleRing);
+-        for (int t = first_save; t < n; ++t) rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+-    }
++    index_ple(tokens, n, true);
+ 
+ #if defined(STRATA_GPU_METAL)
+     // On unified memory, begin_step() runs immediately after cudaStreamSynchronize(st_), so small
+@@ -3332,6 +4087,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+     float* direct_dst = nullptr;
+ #endif
+     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
++    bool use_raw = ple_direct_;
+     if (ple_direct_) {
+         // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
+         // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
+@@ -3360,16 +4116,53 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+         }
+         std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
+         for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
+-        const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
+-        std::string err;
+-        if (!ple_reader_->collect(tk, err))
+-            throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
++#ifdef STRATA_KVMEM
++        const bool batched = rows_of_ && n >= 2 && n <= batch_rows() && (fast_batch() || buffered_ple_decode_);
++        const bool solo = features_.buffered_ple && fast_solo() && !rows_of_ && !in_read_ && !ple_ahead_ &&
++                          (windowed_ || (n == 1 && eval_wants_logits_));
++        const bool solo_dec = buffered_ple_decode_ && !rows_of_ && !in_read_ && !ple_ahead_ &&
++                              (windowed_ || (n == 1 && eval_wants_logits_));
++        // The drafter can be cut short, rejected or abandoned. Consume only
++        // a matching prefix of immutable GGUF rows, and invalidate before
++        // any other read can overwrite h_ple_raw_ (including a retry).
++        const size_t first = solo ? q4_ple_prefix(pending_ple_ids_.data(), pending_ple_ids_.size(),
++                                                  asked.data(), asked.size()) : 0;
++        pending_ple_ids_.clear();
++        const bool fetched = (batched || solo || solo_dec) && read_buffered_ple(asked, first);
++#else
++        constexpr bool fetched = false;
++#endif
++        if (!fetched) {
++            const auto tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
++            std::string err;
++            if (!ple_reader_->collect(tk, err))
++                throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
++        }
++    }
++#ifdef STRATA_KVMEM
++    else if (buffered_ple_) {
++        const bool batched = rows_of_ && n >= 2 && n <= batch_rows() && (fast_batch() || buffered_ple_decode_);
++        const bool solo = features_.buffered_ple && fast_solo() && !rows_of_ && !in_read_ && !ple_ahead_ &&
++                          (windowed_ || (n == 1 && eval_wants_logits_));
++        const bool solo_dec = buffered_ple_decode_ && !rows_of_ && !in_read_ && !ple_ahead_ &&
++                              (windowed_ || (n == 1 && eval_wants_logits_));
++        if ((batched || solo || solo_dec) && (size_t) n <= h_ple_raw_rows_) {
++            std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
++            for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
++            const size_t first = solo ? q4_ple_prefix(pending_ple_ids_.data(), pending_ple_ids_.size(),
++                                                      asked.data(), asked.size()) : 0;
++            pending_ple_ids_.clear();
++            use_raw = read_buffered_ple(asked, first);
++        } else {
++            pending_ple_ids_.clear();
++        }
+     }
++#endif
+     auto dequant_tok = [&](int t) {
+         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+         for (int h = 0; h < ple_n_heads_; ++h) {
+-            const uint8_t* src = ple_direct_
++            const uint8_t* src = use_raw
+                                      ? h_ple_raw_ + ((size_t) t * (size_t) ple_n_heads_ + (size_t) h) * ple_row_bytes_
+                                      : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
+             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+@@ -3377,8 +4170,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+     };
+     // Fault the rows through the PLE pool's width (see load_geometry): the gather is disk-time, and the pool's
+     // queue depth is what sets the rate.  Falls back to the engine pool where no PLE pool was made.
++    // When buffered/direct decode already landed <= 16 rows in h_ple_raw_, dequantize inline to avoid waking 32 threads.
+     Workers* const gather = ple_workers_ ? ple_workers_.get() : workers_.get();
+-    if (n >= 4 && gather) gather->run(n, dequant_tok);
++    if (n >= 4 && !(use_raw && n <= 16) && gather) gather->run(n, dequant_tok);
+     else for (int t = 0; t < n; ++t) dequant_tok(t);
+ 
+     if (direct_dst || !upload_gpu) {
+@@ -3727,6 +4521,12 @@ void Qwen4::on_loaded() {
+         sync_st("QsaSegSlot");
+         seg_slot_stride_ = n_seq;
+     }
++#ifdef STRATA_KVMEM
++    if (opt_.memory.budget && opt_.batch_mtp &&
++        (!can_capture_step(2 * opt_.batch) || !steps_guesses() || memory_->tool_refresh_config().captures_output_q()))
++        throw std::runtime_error("KVMem --batch-mtp needs segmented attention and a compatible embedded draft block; "
++                                 "full tool refresh is unsupported");
++#endif
+ #endif
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+     if (mega_graph_ && all_cached() && !split_ && opt_.batch == 0 && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
+@@ -4368,9 +5168,13 @@ void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
+     turns(pos, n, &first);
+     const int32_t* baxes = recording_ ? nullptr : block_turns(pos, n, B.idx_block);
+     const long long* at = recording_ ? at_ : nullptr;
++    int64_t compact = pos;
++#ifdef STRATA_KVMEM
++    if (memory_ && !at) compact = memory_->compact_position(pos);
++#endif
+     q4_idx_store_pool(idx_kraw_, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool,
+                       idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_,
+-                      pos, first, n, rms_eps_, st_, at, baxes);
++                      compact, first, n, rms_eps_, st_, at, baxes);
+ }
+ 
+ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done, bool k_rope_done) {
+@@ -4382,6 +5186,28 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+         float* ys[2] = {kraw_, v_};
+         if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+     }
++#ifdef STRATA_KVMEM
++    if (memory_) {
++        float* normalized = memory_kpre_;
++        const bool direct_sum = !opt_.graphs && !memory_batch_ && !memory_window_ && !memory_drafting_ && n == 1;
++        if (direct_sum) normalized = memory_ksums_ + size_t(B.memory_layer) * memory_groups_ * n_kv_ * head_dim_;
++        if (memory_window_ && !memory_drafting_) {
++            const auto offset = pos - memory_batch_start_;
++            if (offset < 0 || offset + n > opt_.window)
++                throw std::logic_error("KVMem speculative key rows exceed the window");
++            normalized = memory_window_keys_ + (size_t(B.memory_layer) * opt_.window + size_t(offset)) * n_kv_ * head_dim_;
++        }
++        head_norm_rope_capture(kraw_, head_dim_, fp(B.k_norm), k_, normalized, head_dim_, n_kv_, n_rot_,
++                               theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++        if (memory_drafting_ && B.memory_layer == n_attn_ - 1 && pos == pos_)
++            ck(cudaMemcpyAsync(memory_first_draft_, memory_kpre_, size_t(n_kv_) * head_dim_ * sizeof(float),
++                               cudaMemcpyDeviceToDevice, cs(st_)), "KVMem reusable first draft key");
++        if (!memory_drafting_ && !memory_window_ && !direct_sum)
++            kvmem_key_sums(memory_kpre_, memory_ksums_ + size_t(B.memory_layer) * memory_groups_ * n_kv_ * head_dim_,
++                           n_kv_ * head_dim_, n, pos, memory_batch_start_, int(memory_groups_),
++                           int(opt_.memory.block_tokens), st_, at ? at + 1 : nullptr);
++    } else
++#endif
+     if (!k_rope_done) {
+ #if !defined(STRATA_GPU_SYCL)
+         if (tree_verify_ && at) {
+@@ -4394,6 +5220,10 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+                            rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+         }
+     }
++    int64_t compact = pos;
++#ifdef STRATA_KVMEM
++    if (memory_) compact = memory_->compact_position(pos);
++#endif
+     if (basinkv_on()) {
+         BasinKvPool* pool = basinkv_cur();
+         if (!pool) throw std::logic_error("Qwen4 BasinKV: missing current sequence pool");
+@@ -4431,12 +5261,12 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+             dequant_q4_to_q8(S.k_q4, S.k_codes, S.k_scales, kv_stride, n, st_, at);
+             dequant_q4_to_q8(S.v_q4, S.v_codes, S.v_scales, kv_stride, n, st_, at);
+         } else {
+-            store_q4(k_, S.k_q4, kv_stride, pos, n, st_);
+-            store_q4(v_, S.v_q4, kv_stride, pos, n, st_);
+-            dequant_q4_to_q8(S.k_q4 + (size_t) pos * nb, S.k_codes + (size_t) pos * kv_stride,
+-                             S.k_scales + (size_t) pos * nb, kv_stride, n, st_);
+-            dequant_q4_to_q8(S.v_q4 + (size_t) pos * nb, S.v_codes + (size_t) pos * kv_stride,
+-                             S.v_scales + (size_t) pos * nb, kv_stride, n, st_);
++            store_q4(k_, S.k_q4, kv_stride, compact, n, st_);
++            store_q4(v_, S.v_q4, kv_stride, compact, n, st_);
++            dequant_q4_to_q8(S.k_q4 + (size_t) compact * nb, S.k_codes + (size_t) compact * kv_stride,
++                             S.k_scales + (size_t) compact * nb, kv_stride, n, st_);
++            dequant_q4_to_q8(S.v_q4 + (size_t) compact * nb, S.v_codes + (size_t) compact * kv_stride,
++                             S.v_scales + (size_t) compact * nb, kv_stride, n, st_);
+         }
+     } else if (opt_.kv_format == KvFmt::kQ8_0) {
+ #if defined(STRATA_GPU_METAL)
+@@ -4446,8 +5276,8 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+             store_q8_at(k_, S.k_codes, S.k_scales, kv_stride, at, n, 0, st_, kv_rs_);
+             store_q8_at(v_, S.v_codes, S.v_scales, kv_stride, at, n, 0, st_, kv_rs_);
+         } else {
+-            store_q8(k_, S.k_codes, S.k_scales, kv_stride, pos, n, st_, kv_rs_);
+-            store_q8(v_, S.v_codes, S.v_scales, kv_stride, pos, n, st_, kv_rs_);
++            store_q8(k_, S.k_codes, S.k_scales, kv_stride, compact, n, st_, kv_rs_);
++            store_q8(v_, S.v_codes, S.v_scales, kv_stride, compact, n, st_, kv_rs_);
+         }
+     } else if (at) {
+ #if !defined(STRATA_GPU_METAL)
+@@ -4465,15 +5295,15 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+     } else {
+ #if !defined(STRATA_GPU_METAL)
+         if (q4_batch_kv_f16_enabled()) {
+-            q4_kv_append_f16_steps(S.keys, S.vals, k_, v_, kv_stride, pos, n, 0, st_);
++            q4_kv_append_f16_steps(S.keys, S.vals, k_, v_, kv_stride, compact, n, 0, st_);
+         } else {
+-            store_f16(k_, S.keys, kv_stride, pos, n, st_);
+-            store_f16(v_, S.vals, kv_stride, pos, n, st_);
++            store_f16(k_, S.keys, kv_stride, compact, n, st_);
++            store_f16(v_, S.vals, kv_stride, compact, n, st_);
+         }
+ #else
+         gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), q4_metal_parallel_waves_enabled());
+-        store_f16(k_, S.keys, kv_stride, pos, n, st_);
+-        store_f16(v_, S.vals, kv_stride, pos, n, st_);
++        store_f16(k_, S.keys, kv_stride, compact, n, st_);
++        store_f16(v_, S.vals, kv_stride, compact, n, st_);
+ #endif
+     }
+ }
+@@ -4849,7 +5679,7 @@ void Qwen4::attn_stream_dense(CacheSlot& B, int slot_idx, int64_t pos, int n, co
+         return;
+     }
+ #endif
+-    const bool q8 = codes_read();
++    const bool q8 = B.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const bool fd = fdec_ && pos >= fdec_from_;
+     if (pos + n <= ring) {
+         const Kvq8 kq8{B.k_codes, B.k_scales}, vq8{B.v_codes, B.v_scales};
+@@ -4949,7 +5779,7 @@ void Qwen4::attn_stream_dense(CacheSlot& B, int slot_idx, int64_t pos, int n, co
+ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, int n, const float* q, float* out,
+                             const float* idx_q, const float* idx_pool) {
+     const int ring = kv_ring();
+-    const bool q8 = codes_read();
++    const bool q8 = CS.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
+     const int top_blocks = qsa_top_blocks(B.idx_block);
+     const int max_blocks = (int) ((pos + n) / B.idx_block);
+     int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+@@ -5220,6 +6050,17 @@ int Qwen4::head_key(int il, int n) const {
+     } else if (ro_verify_) {
+         base = 1;
+     }
++#ifdef STRATA_KVMEM
++    if (memory_ && !blocks_[(size_t) il].gdn) {
++        if (in_step_ && memory_step_capture_) return 8 * base;
++        const bool query = memory_->capture_query() && memory_->query_last(pos_, n) > memory_->query_first(pos_, n);
++        const bool feedback = il < n_layer_ && !memory_drafting_ && memory_feedback_.at(size_t(bound_)).last[6] > 0;
++        const bool output_q = feedback && !query && memory_output_q_ready_ && memory_->capture_output_q() &&
++                              memory_output_q_ != nullptr && pos_ >= memory_batch_start_ &&
++                              (pos_ - memory_batch_start_) + n <= std::max(1, opt_.window);
++        return 8 * room_key(n) + 4 * int(output_q) + 2 * int(query) + int(feedback);
++    }
++#endif
+     if (!loop_on()) return base;
+     return pass_of(il) * 32 + base;
+ }
+@@ -5567,12 +6408,21 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     int64_t first;
+     const int32_t* axes = turns(pos, n, &first);
+     const long long* at = (recording_ || tree_verify_) ? at_ : nullptr;
+-    const bool q8 = codes_read();
++    const bool q8 = S.k_codes != nullptr;   // the plane this call reads, not the option that asked for it
++    int64_t compact = pos;
++#ifdef STRATA_KVMEM
++    if (memory_) compact = memory_->compact_position(pos);
++#endif
+ 
++#ifdef STRATA_KVMEM
++    const bool layer_query = memory_ && memory_->current_layer_query();
++#else
++    constexpr bool layer_query = false;
++#endif
+     // (the cut cache's recorded layers always take QSA: its top-k returns every cell while there are few, and the dense branch
+     // below reads rows 0..pos by cell, which a wrapped ring does not hold)
+-    const bool use_qsa = B.idx_block > 0 && ((recording_ && kv_ring() > 0 && hk_recordable(B, n)) ||
+-                                             (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block))));
++    bool use_qsa = B.idx_block > 0 && ((recording_ && kv_ring() > 0 && hk_recordable(B, n)) ||
++                                       (at ? (room(n) > idx_top_k_) : (compact + n > qsa_dense_limit(B.idx_block))));
+     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
+ #if defined(STRATA_GPU_METAL)
+     bool idx_proj_done = false;
+@@ -5704,7 +6554,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                                cudaMemcpyDeviceToDevice, cs(st_)), "qsa tree kraw stash");
+         } else
+ #endif
+-        idx_store_pool(B, S, pos, n);
++        if (!layer_query) idx_store_pool(B, S, pos, n);
+     }
+     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+@@ -5714,8 +6564,52 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     } else
+ #endif
+     {
+-        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+-                       rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++#ifdef STRATA_KVMEM
++        if (memory_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_) && !recording_)
++            memory_capture_call(pos, n);
++        const bool capture_q = memory_ && !memory_drafting_ && memory_->capture_query() &&
++                               memory_->query_last(pos, n) > memory_->query_first(pos, n);
++        const bool capture_out_q = !capture_q && memory_ && !memory_drafting_ && memory_output_q_ready_ &&
++                                   B.memory_layer < n_attn_ - int(draft_) &&
++                                   memory_->capture_output_q() && memory_output_q_ != nullptr &&
++                                   memory_feedback_.at(size_t(bound_)).last[6] > 0 &&
++                                   pos >= memory_batch_start_ &&
++                                   (pos - memory_batch_start_) + n <= std::max(1, opt_.window);
++        if (layer_query) {
++            // turns() supplies original logical RoPE positions. Consume the
++            // pre-RoPE Q now, before K capture and QSA scoring reuse score_.
++            head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
++                                   theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++            memory_->project_layer(uint32_t(il), uint32_t(B.memory_layer), pos, n, memory_qpre_);
++            compact = memory_->compact_position(pos);
++            use_qsa = B.idx_block > 0 && compact + n > qsa_dense_limit(B.idx_block);
++            // A restore can move the pooled index. Write the current keys only
++            // after this layer's entire historical stripe is visible.
++            if (B.idx_block > 0) idx_store_pool(B, S, pos, n);
++        } else if (capture_q) {
++            head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
++                                   theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++            kvmem_query_sum(memory_qpre_, memory_qsums_ + size_t(B.memory_layer) * n_head_ * head_dim_,
++                            n_head_ * head_dim_, memory_->query_first(pos, n), memory_->query_last(pos, n), st_);
++            const int from = memory_->query_first(pos, n), to = memory_->query_last(pos, n);
++            const size_t width = size_t(n_head_) * head_dim_;
++            ck(cudaMemcpyAsync(h_memory_queries_ + (size_t(B.memory_layer) * opt_.memory.query_max_tokens +
++                                                    size_t(memory_->query_offset(pos + from))) * width,
++                               memory_qpre_ + size_t(from) * width, size_t(to - from) * width * sizeof(float),
++                               cudaMemcpyDeviceToHost, cs(st_)), "KVMem bounded Query capture");
++        } else if (capture_out_q) {
++            head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
++                                   theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++            const size_t width = size_t(n_head_) * head_dim_;
++            const size_t win = size_t(std::max(1, opt_.window));
++            const size_t off = size_t(pos - memory_batch_start_);
++            ck(cudaMemcpyAsync(memory_output_q_ + (size_t(B.memory_layer) * win + off) * width,
++                               memory_qpre_, size_t(n) * width * sizeof(float),
++                               cudaMemcpyDeviceToDevice, cs(st_)), "KVMem sampled output Q capture");
++        } else
++#endif
++            head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
++                           rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+     }
+     attn_store(B, S, pos, n, qkv_proj_done);
+ #endif
+@@ -5791,7 +6685,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                            first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+         }
+         const int top_blocks = qsa_top_blocks(B.idx_block);
+-        const int max_blocks = at ? (room(n) / B.idx_block) : (int) ((pos + n) / B.idx_block);
++        const int max_blocks = at ? (room(n) / B.idx_block) : (int) ((compact + n) / B.idx_block);
+         const size_t hq = (size_t) n_head_ * head_dim_;
+         const size_t iq = (size_t) idx_heads_ * idx_dim_;
+         int q_chunk = at ? n : std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+@@ -5813,13 +6707,26 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                 at_c = hk_at_off_ + piece;
+             }
+             q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
+-                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c);
++                         idx_heads_, idx_dim_, B.idx_block, compact + off, m, st_, at_c);
+             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+-                        top_blocks, B.idx_block, pos + off, m, st_, at_c);
++                        top_blocks, B.idx_block, compact + off, m, st_, at_c);
+             if (hk_rec) {
+                 hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
+                 continue;
+             }
++#ifdef STRATA_KVMEM
++            if (memory_ && !recording_ && !memory_drafting_ && !memory_->capture_samples().empty() && memory_->layerwise()) {
++                const auto& c = memory_feedback_.at(size_t(bound_));
++                if (c.last[6] > 0) {
++                    float* dst = c.mass + size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_;
++                    kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, int(c.last[6]), c.config, c.rows,
++                                        dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
++                                        qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_);
++                }
++            }
++            if (memory_ && !recording_ && !memory_drafting_ && !in_step_ && !memory_window_ && n>1)
++                memory_->trace_sparse(uint32_t(B.memory_layer), pos + off, m, qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_);
++#endif
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+             if (try_v3_fused) {
+                 const float* qg_sub = qg_ + (size_t) off * (2 * hq);
+@@ -5897,20 +6804,34 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     } else if (n >= kStageRows) {
+         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
+         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
+-        if (!(fattn_ && (q8 ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
++        if (!(fattn_ && (q8 ? fattn_q8(q_, kq8, vq8, compact, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+                                        score_floats_, st_)
+-                            : fattn_f16(q_, S.keys, S.vals, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
++                            : fattn_f16(q_, S.keys, S.vals, compact, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                         score_, score_floats_, st_))))
+-            attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
++            attend_batch(blas_, q_, kc, vc, compact, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
+                          attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, q8 ? work_halves_ : 0);
+-    } else if (!(fdec_ && pos >= fdec_from_ &&
+-                 (q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
++    } else if (!(fdec_ && compact >= fdec_from_ &&
++                 (q8 ? fdec_q8(q_, kq8, vq8, compact, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                attn_scale_, score_, score_floats_, st_)
+-                     : fdec_f16(q_, S.keys, S.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
++                     : fdec_f16(q_, S.keys, S.vals, compact, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                 attn_scale_, score_, score_floats_, st_)))) {
+-        attend(q_, kc, vc, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_,
++        attend(q_, kc, vc, compact, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_);
+     }
++#ifdef STRATA_KVMEM
++    if (memory_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_)) {
++        if (!recording_) memory_capture_call(pos, n);
++        const auto& capture = memory_feedback_.at(size_t(bound_));
++        const bool per_layer = memory_->layerwise();
++        if (capture.last[6] > 0 && !(per_layer && use_qsa)) {
++            const size_t offset = per_layer ? size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_ : 0;
++            kvmem_page_mass(q_, S.keys, kq8, head_dim_, n_head_, n_kv_,
++                            std::max(1, int(capture.last[6])), capture.config, capture.rows, capture.mass + offset,
++                            int(memory_page_stride_), per_layer ? 1 : n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
++                            score_, score_floats_, attn_scale_);
++        }
++    }
++#endif
+ 
+     if (attn_gated_done) {
+         lin(B.wo, att_, ao_, n, q_wo ? q8_ : nullptr);
+@@ -5935,22 +6856,88 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+     const size_t iq = (size_t) idx_heads_ * idx_dim_;
+     const bool use_qsa_sel = layer_uses_basinkv_qsa(S.il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
+ 
++    // Engine::step may leave another sequence bound. Match the per-row head_key
++    // and device at[] without changing pos_ or consulting that sequence's prefix.
++    auto row_position = [&](const Row& row) -> int64_t {
++#ifdef STRATA_KVMEM
++        if (auto* memory = sequence_memory(row.seq)) return memory->compact_position(row.pos);
++#endif
++        return row.pos;
++    };
++    auto row_room = [&](int64_t compact, int count) {
++        int64_t padded = 1024;
++        while (padded < compact + count) padded *= 2;
++        return int(std::min<int64_t>(padded, cache_capacity()));
++    };
++#ifdef STRATA_KVMEM
++    auto capture_mass = [&](int i, const uint16_t* keys, Kvq8 codes_k, const auto& capture) {
++        kvmem_page_mass(q_ + size_t(i) * hq, keys, codes_k, head_dim_, n_head_, n_kv_, 1, capture.config,
++                        capture.rows, capture.mass, int(memory_page_stride_), n_attn_ - int(draft_),
++                        int(opt_.memory.block_tokens), st_, score_, score_floats_, attn_scale_);
++    };
++#endif
++
++#if !defined(STRATA_GPU_METAL)
++    const bool any_kvmem_rows = [&]() {
++#ifdef STRATA_KVMEM
++        for (int i = 0; i < n; ++i)
++            if (sequence_memory(rows_of_[i].seq) != nullptr) return true;
++#endif
++        return false;
++    }();
++    auto prepare_keys = [&]() {
++#ifdef STRATA_KVMEM
++        if (any_kvmem_rows) {
++            // Ordinary targets have one row per sequence. Drafts are generated
++            // in a separate pass and stored by their logical offset in the pair.
++            for (int i = 0; i < n; ++i) {
++                const int seq = rows_of_[i].seq;
++                const size_t offset = size_t(i) * kv;
++                if (sequence_memory(seq)) {
++                    float* sum = memory_stats_all_ + size_t(seq) * memory_stats_stride_ +
++                                 size_t(B.memory_layer) * memory_groups_ * kv;
++                    if (opt_.batch_mtp && B.memory_layer == n_attn_ - 1) {
++                        auto* mem = sequence_memory(seq);
++                        const auto j = rows_of_[i].pos - int64_t(mem->stamp().frontier);
++                        if (j < 0 || j >= 2) throw std::logic_error("KVMem draft is outside its verification pair");
++                        sum = memory_step_draft_ + (size_t(seq) * 2 + size_t(j)) * kv;
++                    }
++                    head_norm_rope_capture(kraw_ + offset, head_dim_, fp(B.k_norm), k_ + offset, sum,
++                                           head_dim_, n_kv_, n_rot_, theta_scale_, 0, 1, rms_eps_, st_,
++                                           nullptr, nullptr, sections_, at + 2 * i + 1);
++                } else {
++                    head_norm_rope(kraw_ + offset, head_dim_, fp(B.k_norm), k_ + offset, head_dim_, n_kv_,
++                                   n_rot_, theta_scale_, 0, 1, rms_eps_, st_, nullptr, nullptr, sections_, at + 2 * i + 1);
++                }
++            }
++            return;
++        }
++#endif
++        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_,
++                            n, rms_eps_, st_, sections_, at + 1);
++    };
++
++    // Guessed target rows are kept separately until the acceptance decision.
++    const bool direct_rows = !any_kvmem_rows || in_step_ || opt_.batch_mtp;
++#endif
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+     // Multi-segment single-launch concurrent batch path (STRATA_POLY_MULTI_SEG_ATTN=1, Basalt 9dab096b/de2a5a0b):
+     // covers ALL 4 KV formats (nvfp4, q8_0, q4_0, fp16), single-token and multi-token --batch-mtp windows,
+     // and both dense causal and mixed/sparse QSA batches in ONE attention launch + fused gate/Q8_1 quant.
+     // STRATA_POLY_MULTI_SEG_ATTN=0 rolls back to the exact stock per-slot loop below.
+-    if (!basinkv_on() && ring == 0 && d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 &&
++    if (direct_rows && !basinkv_on() && ring == 0 && d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 &&
+         n >= 1 && n <= kQsaSegMaxRows && q4_multi_seg_attn_enabled()) {
++        float* row_queries = q_;
++#ifdef STRATA_KVMEM
++        if (in_step_ && memory_step_capture_)
++            row_queries = memory_step_queries_ + size_t(B.memory_layer) * n * hq;
++#endif
+         const QsaSegSlot* layer_slots = d_seg_slots_ + (size_t) S.seg_idx * (size_t) seg_slot_stride_;
+         QsaSegRowMap row_map{};
+         int max_sized = 0;
+         for (int r = 0; r < n; ++r) {
+             row_map.slot[r] = (uint8_t) rows_of_[r].seq;
+-            const int64_t keep = pos_;
+-            pos_ = rows_of_[r].pos;
+-            const int sized = room(1);
+-            pos_ = keep;
++            const int sized = row_room(row_position(rows_of_[r]), 1);
+             if (sized > max_sized) max_sized = sized;
+         }
+         const bool any_sparse = (B.idx_block > 0 && max_sized > idx_top_k_);
+@@ -5962,21 +6949,52 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                 lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
+             }
+             q4_idx_store_pool_seg(idx_kraw_, fp(B.idx_k_norm), layer_slots, row_map, at,
+-                                  idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
++                                  idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_,
++#ifdef STRATA_KVMEM
++                                  in_step_ && memory_step_capture_ && !opt_.batch_mtp
++#else
++                                  false
++#endif
++                                  );
+         }
+         if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
+         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+ 
+         if (!store_only) {
+-            head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,
++            head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), row_queries, head_dim_, n_head_, n_rot_,
+                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
+         }
+-        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_,
+-                            theta_scale_, n, rms_eps_, st_, sections_, at + 1);
+-
++#ifdef STRATA_KVMEM
++        if (any_kvmem_rows && in_step_ && memory_step_capture_) {
++            head_norm_rope_capture_rows(kraw_, head_dim_, fp(B.k_norm), k_,
++                                        memory_step_keys_ + size_t(B.memory_layer) * kv,
++                                        size_t(n_attn_ - int(draft_)) * kv, head_dim_, n_kv_, n_rot_, theta_scale_,
++                                        n, rms_eps_, st_, sections_, at + 1);
++        } else
++#endif
++            prepare_keys();
+         const int kv_mode = nv4 ? kQsaSegNvfp4 : (q4 ? kQsaSegQ4_0 : (q8 ? kQsaSegQ8_0 : kQsaSegFp16));
+         q4_kv_store_seg(k_, v_, layer_slots, row_map, at, kv_mode, n_kv_, head_dim_, q8 ? kv_rs_ : 0, n, st_);
+         if (store_only) return;
++#ifdef STRATA_KVMEM
++        // Both segmented attention and its fallback consume the same stored KV.
++        // Sample it once, before QSA reuses score_ and either path can return.
++        if (any_kvmem_rows && !(in_step_ && memory_step_capture_) && B.memory_layer < n_attn_ - int(draft_)) {
++            for (int i = 0; i < n; ++i) {
++                const int seq = rows_of_[i].seq;
++                if (!sequence_memory(seq)) continue;
++                const auto& capture = memory_feedback_.at(size_t(seq));
++                if (capture.last[6] <= 0) continue;
++                Kvq8 quant{};
++                const uint16_t* keys = nullptr;
++                if (q8)
++                    quant = {(int8_t*) seq_buf(seq, S.k_codes), (uint16_t*) seq_buf(seq, S.k_scales), kv_rs_};
++                else
++                    keys = (const uint16_t*) seq_buf(seq, S.keys);
++                capture_mass(i, keys, quant, capture);
++            }
++        }
++#endif
+ 
+         if (any_sparse) {
+             head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
+@@ -5990,14 +7008,20 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                 for (int r = 0; r < m; ++r) sub_map.slot[r] = row_map.slot[off + r];
+                 q4_qsa_score_seg(idx_q_ + (size_t) off * iq, layer_slots, sub_map, at + 2 * off,
+                                  score_, max_blocks, max_blocks, top_blocks, idx_heads_, idx_dim_, B.idx_block, m, st_);
+-                q4_qsa_topk_seg(score_, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
+-                                qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, at + 2 * off, m, st_);
++                int32_t* ids = qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_;
++#if defined(STRATA_KVMEM) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
++                if (in_step_ && memory_step_capture_ &&
++                    q4_qsa_topk_seg_v2(score_, max_blocks, ids, qsa_sel_cap_, qsa_sel_count_ + off,
++                                       top_blocks, B.idx_block, at + 2 * off, m, st_)) continue;
++#endif
++                q4_qsa_topk_seg(score_, max_blocks, ids, qsa_sel_cap_, qsa_sel_count_ + off,
++                                top_blocks, B.idx_block, at + 2 * off, m, st_);
+             }
+         }
+ 
+         const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
+         const int max_kv_cells = any_sparse ? qsa_sel_cap_ : std::max(1, max_sized);
+-        if (q4_seg_attend(q_, layer_slots, row_map, at,
++        if (q4_seg_attend(row_queries, layer_slots, row_map, at,
+                           any_sparse ? qsa_sel_ids_ : nullptr, qsa_sel_cap_, any_sparse ? qsa_sel_count_ : nullptr,
+                           q_wo ? nullptr : att_, score_, score_floats_, kv_mode, any_sparse, max_kv_cells,
+                           head_dim_, n_head_, n_kv_, q8 ? kv_rs_ : 0, n, attn_scale_, st_,
+@@ -6023,24 +7047,22 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                 kc = (uint16_t*) seq_buf(r.seq, S.keys);
+                 vc = (uint16_t*) seq_buf(r.seq, S.vals);
+             }
+-            const int64_t keep = pos_;
+-            pos_ = r.pos;
+-            const int sized = room(m);
+-            pos_ = keep;
++            const int64_t compact = row_position(r);
++            const int sized = row_room(compact, m);
+             if (any_sparse) {
+                 if (nv4)
+-                    q4_qsa_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_ + (size_t) i * qsa_sel_cap_,
++                    q4_qsa_attend_nvfp4(row_queries + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_ + (size_t) i * qsa_sel_cap_,
+                                         qsa_sel_cap_, qsa_sel_count_ + i, att_ + (size_t) i * hq, score_, score_floats_,
+                                         head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+                 else
+-                    q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_ + (size_t) i * qsa_sel_cap_,
++                    q4_qsa_attend(row_queries + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_ + (size_t) i * qsa_sel_cap_,
+                                   qsa_sel_cap_, qsa_sel_count_ + i, att_ + (size_t) i * hq, score_, score_floats_,
+                                   head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+             } else if (nv4) {
+-                q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, r.pos, m, att_ + (size_t) i * hq, score_,
++                q4_attend_nvfp4(row_queries + (size_t) i * hq, knv4, vnv4, compact, m, att_ + (size_t) i * hq, score_,
+                                 score_floats_, head_dim_, n_head_, n_kv_, attn_scale_, st_, false, ai, sized, 0, nullptr);
+             } else {
+-                attend(q_ + (size_t) i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
++                attend(row_queries + (size_t) i * hq, kc, vc, compact, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
+                        n_head_, n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
+             }
+         }
+@@ -6114,10 +7136,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                     break;
+                 }
+             } else {
+-                const int64_t keep = pos_;
+-                pos_ = r.pos;
+-                const int sized = room(m);
+-                pos_ = keep;
++                const int sized = row_room(row_position(r), m);
+                 if (sized > idx_top_k_) {
+                     any_sparse = true;
+                     break;
+@@ -6133,11 +7152,16 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+     if (!store_only)
+         head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
+                             st_, sections_, at + 1);
++#if !defined(STRATA_GPU_METAL)
++    if (!any_kvmem_rows) prepare_keys();
++#else
+     head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
+                         st_, sections_, at + 1);
++#endif
+ #if !defined(STRATA_GPU_METAL)
+     const bool batch_kv_f16 =
+-        !basinkv_on() && ring == 0 && !nv4 && !q4 && !q8 && n <= Q4KvF16Seqs::kMax && q4_batch_kv_f16_enabled();
++        !any_kvmem_rows && !basinkv_on() && ring == 0 && !nv4 && !q4 && !q8 && n <= Q4KvF16Seqs::kMax &&
++        q4_batch_kv_f16_enabled();
+     if (batch_kv_f16) {
+         Q4KvF16Seqs kv_seqs{};
+         for (int i = 0, m; i < n; i += m) {
+@@ -6192,6 +7216,23 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         const Row& r = rows_of_[i];
+         const long long* ai = at + 2 * i;
+         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
++#if !defined(STRATA_GPU_METAL)
++        if (any_kvmem_rows) {
++#ifdef STRATA_KVMEM
++            if (auto* memory = sequence_memory(r.seq)) {
++                head_norm_rope_capture(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv,
++                                       memory_kpre_ + (size_t) i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
++                                       rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
++                kvmem_key_sums(memory_kpre_ + (size_t) i * kv,
++                               memory_stats_all_ + size_t(r.seq) * memory_stats_stride_ +
++                                   size_t(B.memory_layer) * memory_groups_ * kv,
++                               int(kv), m, r.pos, r.pos, int(memory_groups_), int(opt_.memory.block_tokens), st_);
++            } else
++#endif
++                head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
++                               n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
++        }
++#endif
+         if (basinkv_on()) {
+             BasinKvPool* pool = basinkv_of(r.seq);
+             if (!pool || S.basin_layer < 0) throw std::logic_error("Qwen4 BasinKV: missing sequence pool");
+@@ -6332,17 +7373,15 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+             }
+         }
+         if (store_only) continue;
+-        const int64_t keep = pos_;
+-        pos_ = r.pos;
+-        const int sized = room(m);
+-        pos_ = keep;
++        const int64_t compact = row_position(r);
++        const int sized = row_room(compact, m);
+         if (B.idx_block > 0 && sized > idx_top_k_) {
+             const int max_blocks = sized / B.idx_block;
+             const float* pool = (const float*) seq_buf(r.seq, S.idx_pool);
+             q4_qsa_score(idx_q_ + (size_t) i * iq, pool, score_, max_blocks, max_blocks,
+-                         idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
++                         idx_heads_, idx_dim_, B.idx_block, compact, m, st_, ai);
+             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+-                        qsa_top_blocks(B.idx_block), B.idx_block, r.pos, m, st_, ai);
++                        qsa_top_blocks(B.idx_block), B.idx_block, compact, m, st_, ai);
+ #if !defined(STRATA_GPU_METAL)
+             if (nv4)
+                 q4_qsa_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+@@ -6355,17 +7394,25 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                               attn_scale_, 0, st_);
+ #if !defined(STRATA_GPU_METAL)
+         } else if (nv4) {
+-            q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, r.pos, m, att_ + (size_t) i * hq, score_, score_floats_,
++            q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, compact, m, att_ + (size_t) i * hq, score_, score_floats_,
+                             head_dim_, n_head_, n_kv_, attn_scale_, st_, false, ai, sized, 0, nullptr);
+ #endif
+-        } else if (!(fdec_ && r.pos >= fdec_from_ &&
+-                     (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized, att_ + (size_t) i * hq,
++        } else if (!(fdec_ && compact >= fdec_from_ &&
++                     (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, compact, m, ai, sized, att_ + (size_t) i * hq,
+                                       head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
+-                            : fdec_f16(q_ + (size_t) i * hq, kc, vc, r.pos, m, ai, sized, att_ + (size_t) i * hq,
++                            : fdec_f16(q_ + (size_t) i * hq, kc, vc, compact, m, ai, sized, att_ + (size_t) i * hq,
+                                        head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))) {
+-            attend(q_ + (size_t) i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_, n_head_,
++            attend(q_ + (size_t) i * hq, kc, vc, compact, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_, n_head_,
+                    n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
+         }
++#ifdef STRATA_KVMEM
++        if (B.memory_layer < n_attn_ - int(draft_)) {
++            if (auto* memory = sequence_memory(r.seq)) {
++                auto& capture = memory_feedback_.at(size_t(r.seq));
++                if (capture.last[6] > 0) capture_mass(i, kc, kq, capture);
++            }
++        }
++#endif
+     }
+     if (store_only) return;
+     const bool q_wo =
+@@ -6590,6 +7637,12 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
+ }
+ 
+ void Qwen4::layer_tail(Layer&, int il, int n) {
++    const auto finish_layerwise = [&]() {
++#ifdef STRATA_KVMEM
++        if (memory_ && memory_->current_layer_query() && !blocks_[il].gdn)
++            memory_->complete_layer(uint32_t(il), pos_, n);
++#endif
++    };
+     bool tap_done = false;
+     const bool allow_df2_tap = !loop_on() || il < loop_core_start_ || il >= loop_core_end_ || pass_ == loop_n_pass_ - 1;
+ #if defined(STRATA_GPU_METAL)
+@@ -6627,6 +7680,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
+             }
+             gr_deferred_write_ = true;
+             gr_deferred_moe_combine_ = false;
++            finish_layerwise();
+             return;
+         }
+         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
+@@ -6641,6 +7695,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
+         !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+           df2_tap_slot_[(size_t) il] >= 0)) {
+         gr_deferred_write_ = true;
++        finish_layerwise();
+         return;
+     }
+ #elif !defined(STRATA_USE_HIP)
+@@ -6662,6 +7717,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
+                                  (n >= kStageRows || !opt_.graphs));
+         if (seq_layers) {
+             gr_deferred_write_ = true;
++            finish_layerwise();
+             return;
+         }
+     }
+@@ -6784,6 +7840,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
+         gr_read(out_hc_, r_, ao_, nullptr, nullptr, n);
+         dmtp_record_prompt_tap(ao_, dmtp_l39_slot_, pos_, n);
+     }
++    finish_layerwise();
+ }
+ 
+ void Qwen4::apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) {
+@@ -6841,7 +7898,11 @@ bool Qwen4::can_fuse_draft() const {
+     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos_)) return false;
+     return true;
+ #elif !defined(STRATA_GPU_SYCL)
+-    return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
++    bool kvmem_on = false;
++#ifdef STRATA_KVMEM
++    kvmem_on = memory_ != nullptr;
++#endif
++    return !kvmem_on && mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
+            ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !win_tree_verify_ &&
+            all_cached() && !in_read_ && !split_ && opt_.batch == 0 && !basinkv_on() && !loop_on() &&
+            dflash2_draw_context().temperature <= 0.0f;
+@@ -7436,10 +8497,29 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
+     }
+ }
+ 
++void Qwen4::reset_dmtp_state() {
++    if (!dmtp_) return;
++    dmtp_->reset();
++    dmtp_pending_pos0_ = 0;
++    dmtp_pending_n_ = 0;
++    dmtp_early_pos0_ = 0;
++    dmtp_early_n_ = 0;
++    dmtp_ring_dirty_ = false;
++    dmtp_ring_start_ = -1;
++    dmtp_ring_end_ = 0;
++    dmtp_in_window_out_ = false;
++    dmtp_last_anchor_ = -1;
++    dmtp_last_offered_ = 0;
++    dmtp_conf_adapt_.reset();
++}
++
+ void Qwen4::on_reset() {
+     prompt_end_hint_ = -1;
+     qsa_mc_clear();
+     if (hostkv_on()) hk_clear_all();
++#ifdef KVMEM_Q4_HIP_PROFILE
++    pending_ple_ids_.clear();
++#endif
+     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+ #if defined(STRATA_GPU_METAL)
+     if (bound_ == mtp_chain_bound_) {
+@@ -7448,19 +8528,9 @@ void Qwen4::on_reset() {
+         mtp_chain_bound_ = -1;
+     }
+ #endif
+-    if (dmtp_) {
+-        dmtp_->reset();
+-        dmtp_pending_pos0_ = 0;
+-        dmtp_pending_n_ = 0;
+-        dmtp_early_pos0_ = 0;
+-        dmtp_early_n_ = 0;
+-        dmtp_ring_dirty_ = false;
+-        dmtp_ring_start_ = -1;
+-        dmtp_ring_end_ = 0;
+-        dmtp_in_window_out_ = false;
+-        dmtp_last_anchor_ = -1;
+-        dmtp_last_offered_ = 0;
+-        dmtp_conf_adapt_.reset();
++    reset_dmtp_state();
++    if (has_ple_ && runs(ple_layer_) && (size_t) bound_ < ple_ring_.size()) {
++        ple_ring_[(size_t) bound_].fill(ple_eos_);
+     }
+     if (df2_) {
+         if (!hybrid_df2_enabled() || df2_owner_seq_ == bound_ || df2_owner_seq_ < 0) {
+@@ -7564,8 +8634,13 @@ void Qwen4::alloc_ro_verify() {
+                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
+                  (double) old_snaps / 1048576.0);
+ 
+-    // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
+-    if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
++    // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash).
++    // Disabled under KVMem because tree KV compaction and QSA stash bypass compact KVMem positions.
++    bool kvmem_budget = false;
++#ifdef STRATA_KVMEM
++    kvmem_budget = opt_.memory.budget > 0;
++#endif
++    if (tree_en_ && !kvmem_budget && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
+         d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
+         h_tree_pin_ = (PolyTreeSpec*) hmalloc(sizeof(PolyTreeSpec), "tree verify host PolyTreeSpec");
+         fill_linear_poly_tree(*h_tree_pin_, opt_.window);
+@@ -7637,6 +8712,9 @@ void Qwen4::commit_ro_verify(int n) {
+ 
+ #if !defined(STRATA_GPU_SYCL)
+ bool Qwen4::tree_verify_supported() const {
++#ifdef STRATA_KVMEM
++    if (opt_.memory.budget > 0) return false;
++#endif
+     const bool has_drafter = (df2_ != nullptr && df2_->block_size() >= 3) ||
+                              (dmtp_ != nullptr && dmtp_->block_size() >= 4);
+     return tree_en_ && ro_verify_supported() && d_gdn_ro_ != nullptr && d_tree_ != nullptr && !basinkv_on() &&
+@@ -7776,7 +8854,11 @@ void Qwen4::guess_block(int32_t token) {
+ #if defined(STRATA_GPU_METAL)
+         const bool mega_dmtp = false;   // MEGA_GRAPH device-embed chaining is not on Metal (host embed path)
+ #else
+-        const bool mega_dmtp = mega_graph_ && !dmtp_->uses_host_embed();
++        bool kvmem_on = false;
++#ifdef STRATA_KVMEM
++        kvmem_on = memory_ != nullptr;
++#endif
++        const bool mega_dmtp = mega_graph_ && !kvmem_on && !dmtp_->uses_host_embed();
+ #endif
+         if (dmtp_pending_n_ > 0) {
+             if (mega_dmtp && dmtp_early_commit_ && dmtp_pending_pos0_ + dmtp_pending_n_ == pos_) {
+@@ -7792,7 +8874,7 @@ void Qwen4::guess_block(int32_t token) {
+         }
+ 
+         // Step 1: Run native Qwen4 MTP 1 step on st_ -> produces h_mtp (in d_dmtp_h_mtp_) & T1 + t1_prob (in d_dmtp_t1_)
+-        cover(pos_ + 1);
++        cover_draft(1);
+         if (!mega_dmtp) sync_st("dmtp draft");
+ #if !defined(STRATA_GPU_METAL)
+         mtp_draw_slot_ = 0;
+@@ -7834,6 +8916,25 @@ void Qwen4::guess_block(int32_t token) {
+         float probs[DmtpDrafter::kMaxDrafts] = {};
+         int got = 0;
+         std::string err;
++#ifdef STRATA_KVMEM
++        if (features_.prefetch_ple && fast_solo() && !in_read_ && !rows_of_ &&
++            buffered_ple_ && !ple_ahead_ &&
++            dmtp_->uses_host_embed() && has_ple_ && runs(ple_layer_) && rows_ >= 2) {
++            // Both inputs are known before the draft graph starts. Hide their
++            // read behind that graph without advancing the n-gram history.
++            if (!dmtp_->draft_launch(pos_, token, t1_tok, err, wait_ev))
++                throw std::runtime_error("DMTP draft failed: " + err);
++            try {
++                prefetch_ple(token, t1_tok);
++            } catch (...) {
++                pending_ple_ids_.clear();
++                (void) dmtp_->draft_finish(toks, probs, got, err);
++                throw;
++            }
++            if (!dmtp_->draft_finish(toks, probs, got, err))
++                throw std::runtime_error("DMTP draft failed: " + err);
++        } else
++#endif
+         if (!dmtp_->draft(pos_, token, t1_tok, toks, probs, got, err, wait_ev))
+             throw std::runtime_error("DMTP draft failed: " + err);
+ #if !defined(STRATA_GPU_METAL)
+@@ -8483,18 +9584,26 @@ void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
+ }
+ 
+ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
++#ifdef STRATA_KVMEM
++    if (memory_ && first > 0) capture_reused_memory_draft();
++#endif
+     const size_t dh = (size_t) hc_dim_;
++    float* rows = hn_;
++#ifdef STRATA_KVMEM
++    rows = prompt_hidden(n);
++    if (rows != hn_) copy2(hn_, rows, hc_dim_, nullptr, nullptr, 0, st_);
++#endif
+     if (draft_pos_ < pos_) {
+         zero_draft_gap(draft_pos_, pos_ + n);
+     } else if (block_layer_ && first < n) {
+         const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)));
+         for (int at = first; at < n; at += step_cap) {
+             const int m = std::min(step_cap, n - at);
+-            draft_input_q4(tokens + at, pos_ + at, hn_ + (size_t) at * dh, m);
++            draft_input_q4(tokens + at, pos_ + at, rows + (size_t) at * dh, m);
+             block_rows(pos_ + at, m);
+         }
+     }
+-    copy2(hn_ + (size_t) n * dh, hn_, hc_dim_, nullptr, nullptr, 0, st_);
++    copy2(rows + (size_t) n * dh, hn_, hc_dim_, nullptr, nullptr, 0, st_);
+     draft_pos_ = pos_ + n;
+     ahead_pos_ = -1;
+ }
+@@ -8947,7 +10056,11 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
+ #endif
+         for (int i = 0; i < m; ++i) {
+             hold(chunk_rows[i].seq);
++#ifdef STRATA_KVMEM
++            hat_dst[2 * i] = memory_ ? memory_->compact_position(chunk_rows[i].pos) : chunk_rows[i].pos;
++#else
+             hat_dst[2 * i] = chunk_rows[i].pos;
++#endif
+             hat_dst[2 * i + 1] = turn(chunk_rows[i].pos);
+             input(chunk_toks[i], chunk_rows[i].pos, hr_dst + (size_t) i * e);
+         }
+@@ -9046,6 +10159,18 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
+         head.n_out = Engine::draft_rows();
+         lin(head, xn_, wlogits_, m, xq_);
+         finish_logits(wlogits_, m);
++#ifdef STRATA_KVMEM
++        if (memory_ready_ && opt_.batch_mtp && d_picks_) {
++#ifdef KVMEM_Q4_HAS_TOPK
++            if (m == n && head.n_out >= Q4Candidates::kSize && select_candidates())
++                collect_candidates(wlogits_, m, head.n_out);
++#endif
++            likeliest_rows(wlogits_, head.n_out, m, d_picks_, st_);
++            ck(cudaMemcpyAsync(out + at, d_picks_, size_t(m) * sizeof(Likeliest),
++                               cudaMemcpyDeviceToHost, cs(st_)), "KVMem batch draft picks");
++            continue;
++        }
++#endif
+         likeliest_rows(wlogits_, head.n_out, m, out + at, st_);
+     }
+ }
+@@ -9169,6 +10294,7 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
+             df2_warm_tokens_ = 0;
+         }
+     }
++    reset_dmtp_state();
+     if (BasinKvPool* pool = basinkv_cur()) {
+         pool->truncate_all((int32_t) pos, st_);
+         return;
+@@ -9188,20 +10314,7 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
+         df2_ring_start_ = -1;
+         df2_ring_end_ = 0;
+     }
+-    if (dmtp_) {
+-        dmtp_->reset();
+-        dmtp_pending_pos0_ = 0;
+-        dmtp_pending_n_ = 0;
+-        dmtp_early_pos0_ = 0;
+-        dmtp_early_n_ = 0;
+-        dmtp_ring_dirty_ = false;
+-        dmtp_ring_start_ = -1;
+-        dmtp_ring_end_ = 0;
+-        dmtp_in_window_out_ = false;
+-        dmtp_last_anchor_ = -1;
+-        dmtp_last_offered_ = 0;
+-        dmtp_conf_adapt_.reset();
+-    }
++    reset_dmtp_state();
+ }
+ 
+ void Qwen4::sync_hot_ring(int64_t pos) {
+@@ -9323,6 +10436,9 @@ size_t Qwen4::card_row_bytes() const {
+ }
+ 
+ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
++#ifdef STRATA_KVMEM
++    if (memory_) throw std::logic_error("KVMem owns native row archives; legacy conversation serialization is disabled");
++#endif
+     if (first < 0 || n < 0 || first + n > opt_.max_context)
+         throw std::logic_error("save_rows: the rows are outside the context");
+     ck(cudaStreamSynchronize(cs(st_)), "save rows");
+@@ -9422,6 +10538,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+ }
+ 
+ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
++#ifdef STRATA_KVMEM
++    if (memory_) throw std::logic_error("KVMem owns native row archives; legacy conversation restoration is disabled");
++#endif
+     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
+         throw std::logic_error("load_rows: the rows are outside what was saved");
+     qsa_mc_clear();
+diff --git a/engine/src/poly/qwen4.cu b/engine/src/poly/qwen4.cu
+index db48a70c0bbe8edb6c1097449ff9b31f5e5bbe98..7f91eaf04d61c9235b06597696be50da8202d4b8 100644
+--- a/engine/src/poly/qwen4.cu
++++ b/engine/src/poly/qwen4.cu
+@@ -7388,7 +7388,7 @@ __global__ void q4_idx_store_pool_seg_kernel(
+         const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
+         const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
+         const long long* __restrict__ at,
+-        int idx_dim, int idx_block, int n_rot, float theta_scale, int sections, float eps) {
++        int idx_dim, int idx_block, int n_rot, float theta_scale, int sections, float eps, bool clear_partial) {
+     __shared__ float s_vec[256];
+     __shared__ float s_part[8];
+     const int r = blockIdx.x;
+@@ -7411,6 +7411,10 @@ __global__ void q4_idx_store_pool_seg_kernel(
+         pool_and_rope_block(raw_cur, ring, w_k_norm, pool + (size_t) b * (size_t) idx_dim,
+                             idx_dim, idx_block, n_rot, theta_scale, sections,
+                             p, p0, turn_first, nullptr, eps, s_vec, s_part);
++    } else if (clear_partial) {
++        // Only used for a single accepted token per slot. Never race a
++        // second token that might complete the same index block.
++        pool[size_t(p / idx_block) * idx_dim + d] = 0.f;
+     }
+     ring[(size_t) (p & (kIdxRawRing - 1)) * (size_t) idx_dim + (size_t) d] =
+         idx_kraw[(size_t) r * (size_t) idx_dim + (size_t) d];
+@@ -7916,12 +7920,12 @@ q4_seg_attend_generic_kernel(const float* __restrict__ q, const QsaSegSlot* __re
+ 
+ void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
+                            QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
+-                           float theta_scale, int sections, int rows, float eps, void* stream) {
++                           float theta_scale, int sections, int rows, float eps, void* stream, bool clear_partial) {
+     if (rows <= 0) return;
+     if (rows > kQsaSegMaxRows || idx_dim <= 0 || idx_dim > 256 || !d_slots || !at)
+         throw std::invalid_argument("q4_idx_store_pool_seg: invalid geometry or null pointers");
+     q4_idx_store_pool_seg_kernel<<<rows, idx_dim, 0, cs(stream)>>>(
+-        idx_kraw, w_k_norm, d_slots, row_map, at, idx_dim, idx_block, n_rot, theta_scale, sections, eps);
++        idx_kraw, w_k_norm, d_slots, row_map, at, idx_dim, idx_block, n_rot, theta_scale, sections, eps, clear_partial);
+     launched("q4_idx_store_pool_seg");
+ }
+ 
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 150658781423577954d8a48b5f012b9ac5118499..1c783619427bccde94ff459afb1b02c2831fe297 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -15,6 +15,8 @@
+ #include "gdn_mma_control.hpp"
+ #include "qwen4_kernels.hpp"
+ #include "qwen4_kv_nvfp4.hpp"
++#include "qwen4_backend.hpp"
++#include "qwen4_batch.hpp"
+ #include "qwen4_loop.hpp"
+ #include "strata/ngram/ple_reader.hpp"
+ #if !defined(STRATA_GPU_METAL)
+@@ -35,6 +37,9 @@
+ namespace strata::poly {
+ 
+ struct QsaSegSlot;
++#ifdef STRATA_KVMEM
++class DirectIoReader;
++#endif
+ 
+ class Qwen4 final : public Engine {
+     friend struct DraftHeadTestAccess;
+@@ -42,13 +47,72 @@ public:
+     ~Qwen4() override;
+     size_t card_row_bytes() const override;
+     std::string row_format_tag() const override;
++#ifdef STRATA_KVMEM
++    // Covers single-token decode, both verification rows and every burst
++    // supported by Engine::max_burst_window(). A long prompt is read once,
++    // with an independent previous hidden row, even across a slot handoff.
++    static constexpr int kSlotHiddenRows = 64;
++    float* prompt_hidden(int n) const {
++        if (n <= kSlotHiddenRows || !opt_.memory.budget || !opt_.batch_mtp) return hn_;
++        return seq_state(0, hn_) + size_t(kSlotHiddenRows + 1) * hc_dim_;
++    }
++#endif
+     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
+     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+     bool sees() const override { return true; }
+     bool card_cache_bias() const override { return true; }
++#ifdef STRATA_KVMEM
++#ifdef KVMEM_Q4_HAS_TOPK
++    friend const Q4Candidates* q4_step_for_sampling(Engine&, const int*, const int32_t*, int, const int32_t*);
++    friend const Q4Candidates* q4_draft_for_sampling(Engine&, const int*, const int32_t*, int, int32_t*);
++    friend const Q4Candidates* q4_window_for_sampling(Engine&, const int32_t*, int);
++#endif
++    void stage_batch_drafts();
++    void commit_batch_window(int first, int keep, int offered);
++    int batch_rows() const { return (opt_.batch_mtp ? 2 : 1) * opt_.batch; }
++    bool fast_solo() const {
++        if (!fast_solo_ || !memory_ready_ || in_step_ || split_ || loop_on() || mega_graph_ || df2_) return false;
++        return opt_.dmtp_dir.empty() ? (draft_ && !block_guess_ && !dmtp_) : bool(dmtp_);
++    }
++    bool fast_batch() const {
++        return fast_batch_ && memory_ready_ && in_step_ && !split_ && (!opt_.batch_mtp || memory_step_capture_) &&
++               !loop_on() && !df2_ && !dmtp_ && !mega_graph_;
++    }
++    bool wide_verify() const { return opt_.batch_mtp && features_.head && fast_batch(); }
++    bool use_narrow_head(int type, int n) const {
++        // Keep the original small Q8_0 batch projection. Solo has a separate profile.
++        return features_.head && ((n <= 8 && fast_solo()) ||
++                                  ((type != 8 || n >= 4) && n <= batch_rows() && fast_batch()));
++    }
++    bool can_defer_refill() const { return features_.defer_refill && fast_solo(); }
++#ifdef KVMEM_Q4_HAS_PACK
++    static bool pack_cpu_rows(const Engine& engine, int n);
++#endif
++#ifdef KVMEM_Q4_HAS_TOPK
++    bool select_candidates() {
++        top_selected_ = top_requested_ && h_top_;
++        return top_selected_;
++    }
++    void collect_candidates(const float* logits, int n, int width = 0);
++#endif
++#endif
+ 
+ protected:
+     using Engine::draft_rows;
++#ifdef STRATA_KVMEM
++    void init_memory() override;
++    void clear_memory_capture() override;
++    void prepare_memory_capture(const int32_t*, int) override;
++    void memory_capture_call(int64_t, int) override;
++    void capture_reused_memory_draft() override;
++    void stage_memory_capture(int n) override;
++    void commit_memory_capture(int n) override;
++    bool can_capture_step(int n) const override;
++    void stage_step_capture(const int* seqs, int n) override;
++    void verify_step_capture(const float* keys, size_t width);
++    void commit_step_capture(int row) override;
++    void commit_memory_window(int n) override;
++#endif
+ 
+     void load_geometry() override;
+     void load_layer(int il) override;
+@@ -89,6 +153,9 @@ protected:
+     void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
+ #endif
+     void guess_block(int32_t token) override;
++    bool block_draft_uses_target_mtp() const override { return dmtp_ != nullptr; }
++    bool dmtp_active() const override { return dmtp_ != nullptr; }
++    void reset_dmtp_state();
+     void on_trunk_done(int64_t pos0, int n) override;
+     void on_eval_done(int64_t pos0, int n) override;
+     void on_read_done(int64_t pos0, int n) override;
+@@ -264,6 +331,9 @@ private:
+     };
+ 
+     struct Block {
++#ifdef STRATA_KVMEM
++        int memory_layer = -1;
++#endif
+         bool gdn = false;
+         bool has_ple = false;
+         int idx_block = 0;         ///< compress ratio (4) for QSA layers, 0 for dense/GDN
+@@ -456,6 +526,10 @@ private:
+     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                              float* out_mixed, void* out_xq, float* out_inj, int n,
+                              const Q4GrMoeCombine* moe_combine = nullptr);
++#ifdef KVMEM_Q4_HAS_GR
++    bool try_narrow_gr(const GrWeights& w, float* state, const float* block_out, const float* prev_inj,
++                     float* mixed, void* mixed_q, float* inject, int n);
++#endif
+     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
+     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
+     /// rs / w_norm: in place of gr_inv_ and the norm's weights (--hc-fp8's path passes xn as r, and ones).
+@@ -483,6 +557,7 @@ private:
+ #endif
+     float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream (gr_no_xn() on SYCL/Metal, gr_up_fused() on CUDA)
+ 
++    void index_ple(const int32_t* tokens, int n, bool advance);
+     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
+                      bool upload_gpu = true);
+     /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
+@@ -578,7 +653,8 @@ private:
+     size_t ple_row_bytes_ = 0;
+     uint64_t ple_table_rows_ = 0;
+     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
+-    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
++    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [h_ple_raw_rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
++    size_t h_ple_raw_rows_ = 0;      ///< allocated row capacity of h_ple_raw_ (rows_ when direct, decode cap when hybrid)
+     std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
+     size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
+     size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
+@@ -602,9 +678,33 @@ private:
+     int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
+     int ple_pr_seq_ = -1;                         ///< the sequence the read is for (bound_ at read_begins())
+     std::unordered_set<uint32_t> ple_pr_asked_;   ///< the rows the read's chunks asked for (each asked once a read)
++#ifdef STRATA_KVMEM
++    // The alternate reader finishes each batch synchronously. The normal PLE reader
++    // continues to own the prompt queue and remains the fallback on a read failure.
++    void prefetch_ple(int32_t first, int32_t second);
++    bool read_buffered_ple(const std::vector<uint32_t>& ids, size_t first = 0);
++    std::vector<uint32_t> pending_ple_ids_;
++    std::unique_ptr<DirectIoReader> buffered_ple_;
++    uint64_t buffered_ple_base_ = 0, buffered_ple_rows_ = 0;
++    const uint8_t* buffered_ple_verify_ = nullptr;
++    bool buffered_ple_decode_ = false;   ///< hybrid Windows KVMem decode buffered PLE when !ple_direct_
++#endif
+     /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
+     /// (ple_ahead_raw_, ple_pr_) are freed.
+     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
++#ifdef STRATA_KVMEM
++    Q4Features features_;
++    bool fast_solo_ = false, fast_batch_ = false;
++#ifdef KVMEM_Q4_HAS_TOPK
++    const Q4Candidates* checked_candidates(int n, int width = 0);
++    Q4Candidates* h_top_ = nullptr;
++#ifdef KVMEM_Q4_HIP_PROFILE
++    friend struct Q4SoloTestAccess;
++    Q4Candidates* d_hip_top_ = nullptr;
++#endif
++    bool top_requested_ = false, top_selected_ = false;
++#endif
++#endif
+     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
+     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
+     void* head2_scratch_ = nullptr;
+@@ -670,6 +770,34 @@ private:
+     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
+     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
+     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
++#ifdef STRATA_KVMEM
++    float *memory_kpre_ = nullptr, *memory_qpre_ = nullptr;
++    float *memory_ksums_ = nullptr, *memory_qsums_ = nullptr, *h_memory_stats_ = nullptr;
++    static constexpr size_t step_groups_ = 2;
++    size_t memory_groups_ = 0, memory_samples_ = 0;
++    bool memory_capture_staged_ = false;
++    float* memory_step_queries_ = nullptr;
++    float *memory_step_keys_ = nullptr, *h_memory_step_keys_ = nullptr;
++    float *memory_step_draft_ = nullptr, *h_memory_step_draft_ = nullptr;
++    float* memory_window_keys_ = nullptr;
++    float* h_memory_window_keys_ = nullptr;
++    float* memory_first_draft_ = nullptr;
++    float* h_memory_queries_ = nullptr;
++    float* memory_output_q_ = nullptr;
++    float* h_memory_output_q_ = nullptr;
++    bool memory_output_q_ready_ = false;
++    float *memory_stats_all_ = nullptr, *h_memory_stats_all_ = nullptr;
++    size_t memory_stats_stride_ = 0;
++    struct FeedbackBuffers {
++        int64_t* config = nullptr;
++        int32_t* rows = nullptr;
++        float *mass = nullptr, *host = nullptr;
++        std::array<int64_t, 7> last = {-1, -1, -1, -1, -1, -1, -1};
++    };
++    std::vector<FeedbackBuffers> memory_feedback_;
++    uint32_t memory_page_stride_ = 0;
++    void feedback_call(KvmemMemory&, int, int64_t, int);
++#endif
+     size_t score_floats_ = 0, work_halves_ = 0;
+     bool fattn_ = false, fdec_ = false;
+     int64_t fdec_from_ = 0;
+diff --git a/engine/src/poly/qwen4_backend.hpp b/engine/src/poly/qwen4_backend.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee83851180b3ca6e246fa6011937dc9da85e59f0
+--- /dev/null
++++ b/engine/src/poly/qwen4_backend.hpp
+@@ -0,0 +1,85 @@
++// Link-time availability of the Qwen4 decode helpers. Keep capability checks
++// local to their call sites. Other backends can implement the same functions
++// independently, without importing CUDA or opting in to a memory policy.
++#pragma once
++#include "qwen4_fast.hpp"
++
++#if defined(STRATA_KVMEM) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && \
++    !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++#define KVMEM_Q4_CUDA_PROFILE 1
++#ifndef KVMEM_Q4_NO_BATCH_GRAPH
++#define KVMEM_Q4_HAS_BATCH_GRAPH 1
++#endif
++#elif defined(STRATA_KVMEM) && defined(_WIN32) && defined(STRATA_USE_HIP) && defined(KVMEM_Q4_HIP_SOLO)
++#define KVMEM_Q4_HIP_PROFILE 1
++#endif
++
++#if defined(KVMEM_Q4_CUDA_PROFILE) || defined(KVMEM_Q4_HIP_PROFILE)
++#ifndef KVMEM_Q4_NO_TOPK
++#define KVMEM_Q4_HAS_TOPK 1
++#endif
++#ifndef KVMEM_Q4_NO_PACK
++#define KVMEM_Q4_HAS_PACK 1
++#endif
++#ifndef KVMEM_Q4_NO_HEAD
++#define KVMEM_Q4_HAS_HEAD 1
++#endif
++#ifndef KVMEM_Q4_NO_GR
++#define KVMEM_Q4_HAS_GR 1
++#endif
++#endif
++
++namespace strata::poly {
++
++#ifdef KVMEM_Q4_HIP_PROFILE
++// Only the discrete RDNA 3/4 wave32 targets packaged by this build.
++// The gfx1151 APU shares a bundle with gfx11, but has a different memory model.
++inline bool q4_hip_supported(const char* arch, int wave, size_t bytes, bool dmtp, int window) {
++    if (!arch || wave != 32 || window < 2 || window > 8) return false;
++    const size_t n = std::strcspn(arch, ":");
++    if (n != 7 || (std::strncmp(arch, "gfx1100", n) && std::strncmp(arch, "gfx1101", n) &&
++                   std::strncmp(arch, "gfx1102", n) && std::strncmp(arch, "gfx1200", n) &&
++                   std::strncmp(arch, "gfx1201", n))) return false;
++    return dmtp ? bytes >= (size_t(15) << 30) : (window == 4 && bytes >= (size_t(7) << 30));
++}
++#endif
++
++#ifdef KVMEM_Q4_CUDA_PROFILE
++inline bool q4_cuda_desktop(const char* name, size_t bytes) {
++    return std::strstr(name, "RTX 5060 Ti") && bytes >= (size_t(15) << 30);
++}
++
++inline bool q4_cuda_supported(const char* name, size_t bytes, bool dmtp, int window) {
++    const bool desktop = q4_cuda_desktop(name, bytes);
++    const bool laptop = std::strstr(name, "RTX 5050 Laptop") && bytes >= (size_t(7) << 30);
++    return (desktop && dmtp) || (laptop && !dmtp && window == 4);
++}
++#endif
++
++constexpr Q4Features q4_capabilities() {
++    Q4Features f{};
++#if defined(STRATA_KVMEM) && defined(_WIN32)
++    // Host-only policies. In particular, having a kernel implementation
++    // never grants permission to borrow or grow the expert cache.
++    f.buffered_ple = true;
++    f.prefetch_ple = true;
++#endif
++#ifdef KVMEM_Q4_CUDA_PROFILE
++    f.defer_refill = true;
++#endif
++#ifdef KVMEM_Q4_HAS_TOPK
++    f.topk = true;
++#endif
++#ifdef KVMEM_Q4_HAS_PACK
++    f.pack = true;
++#endif
++#ifdef KVMEM_Q4_HAS_HEAD
++    f.head = true;
++#endif
++#ifdef KVMEM_Q4_HAS_GR
++    f.gr = true;
++#endif
++    return f;
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4_batch.cu b/engine/src/poly/qwen4_batch.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bcdff81c31283484da278f8d70ece8c91404984
+--- /dev/null
++++ b/engine/src/poly/qwen4_batch.cu
+@@ -0,0 +1,161 @@
++// Wave32 transport for Qwen4 verification windows and ordinary batched steps.
++#if defined(KVMEM_Q4_HIP_SOLO)
++// The build force-includes Strata's CUDA shim. Keep its shuffle macros out
++// of hipCUB's native bf16 overload declarations, then restore wave32 operations.
++#pragma push_macro("__shfl_sync")
++#pragma push_macro("__shfl_up_sync")
++#pragma push_macro("__shfl_down_sync")
++#pragma push_macro("__shfl_xor_sync")
++#undef __shfl_sync
++#undef __shfl_up_sync
++#undef __shfl_down_sync
++#undef __shfl_xor_sync
++#include <hipcub/block/block_radix_sort.hpp>
++#pragma pop_macro("__shfl_xor_sync")
++#pragma pop_macro("__shfl_down_sync")
++#pragma pop_macro("__shfl_up_sync")
++#pragma pop_macro("__shfl_sync")
++namespace q4_primitives = hipcub;
++#else
++#include <cub/block/block_radix_sort.cuh>
++namespace q4_primitives = cub;
++#endif
++
++#include "bell.cuh"
++#include "qwen4_batch.hpp"
++
++#include <cuda_runtime.h>
++#include <math_constants.h>
++#include <stdexcept>
++#include <string>
++
++namespace strata::poly {
++namespace {
++// Each warp lane checks one of eight picks per sequence. Preserve job order and rank within
++// each sequence so cpu_experts accumulates the same products in the same order. Only rows
++// needing a CPU expert are packed. The non-deferred doorbell has seq[3] free for their mask.
++__global__ void send_rows(const void* const* slots, const int32_t* ids, const float* w, int ne, int layer,
++                          const float* x, float* hx, int width, int rows, ExpertBell* bell, uint32_t* seq) {
++    __shared__ unsigned active;
++    const unsigned i = threadIdx.x;
++    if (i < 32) {
++        const unsigned stopped = __shfl_sync(0xffffffffu, i == 0 ? bell_peek(&bell->abort) : 0u, 0);
++        unsigned mask = 0;
++        int n_jobs = 0;
++        for (int base = 0; !stopped && base < rows; base += 4) {
++            const int k = base * 8 + int(i);
++            const int e = k < rows * 8 ? ids[k] : -1;
++            const bool outside = e >= 0 && e < ne && !slots[e];
++            const unsigned jobs = __ballot_sync(0xffffffffu, outside);
++#pragma unroll
++            for (int r = 0; r < 4; ++r)
++                if (jobs & (255u << (8 * r))) mask |= 1u << (base + r);
++            if (outside) {
++                const int j = n_jobs + __popc(jobs & ((1u << i) - 1));
++                bell->e[j] = e;
++                bell->row[j] = __popc(mask & ((1u << (k / 8)) - 1));
++                bell->w[j] = w[k];
++            }
++            n_jobs += __popc(jobs);
++        }
++        if (i == 0) {
++            active = mask;
++            seq[3] = mask;
++            if (mask) {
++                bell->layer = layer;
++                bell->n = n_jobs;
++                bell->rows = __popc(mask);
++            } else {
++                seq[1] = 0;
++            }
++        }
++    }
++    __syncthreads();
++    if (!active) return;
++    int dst = 0;
++    for (unsigned left = active; left; left &= left - 1) {
++        const int row = __ffs(left) - 1;
++        for (int j = i; j < width; j += blockDim.x) hx[dst * width + j] = x[row * width + j];
++        ++dst;
++    }
++    __threadfence_system();
++    __syncthreads();
++    if (i == 0) {
++        uint32_t s = ++seq[0];
++        if (!s) s = ++seq[0];
++        bell_poke(&bell->ring, s);
++        __threadfence_system();
++        seq[1] = s;
++    }
++}
++
++__global__ void receive_rows(const ExpertBell* bell, const uint32_t* seq, const volatile float* hy, float* acc,
++                             int width, int rows) {
++    const uint32_t s = seq[1];
++    if (!s) return;
++    const unsigned active = seq[3];
++    if (threadIdx.x == 0) bell_wait(bell, s);
++    __syncthreads();
++    __threadfence_system();
++    int src = 0;
++    for (int r = 0; r < rows; ++r) {
++        const bool sent = active & (1u << r);
++        for (int j = threadIdx.x; j < width; j += blockDim.x)
++            acc[r * width + j] += sent ? hy[src * width + j] : 0.f;
++        src += int(sent);
++    }
++}
++
++__global__ void select_candidates(const float* logits, int vocab, Q4Candidates* out) {
++    // Load in blocked ID order. A stable descending radix sort then breaks equal
++    // scores by token ID, just like Sampler. Keep the unmodified float as the payload.
++    constexpr int n = Q4Candidates::kKeys;
++    using Sort = q4_primitives::BlockRadixSort<float, Q4Candidates::kThreads, n, int>;
++    __shared__ typename Sort::TempStorage storage;
++    const int part = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
++    const int lo = vocab * part / Q4Candidates::kRanges, hi = vocab * (part + 1) / Q4Candidates::kRanges;
++    const float* src = logits + row * vocab;
++    float keys[n];
++    int ids[n];
++    bool bad = false;
++#pragma unroll
++    for (int j = 0; j < n; ++j) {
++        const int id = lo + lane * n + j;
++        const float v = id < hi ? src[id] : -CUDART_INF_F;
++        if (id < hi && !isfinite(v)) bad = true;
++        keys[j] = v == 0.f ? 0.f : v;
++        ids[j] = id;
++    }
++    if (__syncthreads_or(bad)) {
++        if (!lane) out[row].invalid[part] = 1;
++        return;
++    }
++    if (!lane) out[row].invalid[part] = 0;
++    Sort(storage).SortDescendingBlockedToStriped(keys, ids);
++    if (lane < Q4Candidates::kKeep) {
++        const int j = part * Q4Candidates::kKeep + lane;
++        out[row].ids[j] = ids[0];
++        out[row].values[j] = src[ids[0]];
++    }
++}
++}  // namespace
++
++void q4_collect_candidates(const float* logits, int vocab, int rows, Q4Candidates* dst, void* stream) {
++    const dim3 grid(Q4Candidates::kRanges, rows);
++    select_candidates<<<grid, Q4Candidates::kThreads, 0, static_cast<cudaStream_t>(stream)>>>(logits, vocab, dst);
++    if (const auto err = cudaGetLastError(); err != cudaSuccess)
++        throw std::runtime_error(std::string("Qwen4 candidate selection: ") + cudaGetErrorString(err));
++}
++
++void q4_send_rows(const void* const* slots, const int32_t* ids, const float* w, int ne, int layer,
++                  const float* x, float* hx, int width, int rows, ExpertBell* bell, uint32_t* seq, void* st) {
++    send_rows<<<1, 256, 0, static_cast<cudaStream_t>(st)>>>(slots, ids, w, ne, layer, x, hx, width, rows, bell, seq);
++    if (const auto err = cudaGetLastError(); err != cudaSuccess)
++        throw std::runtime_error(std::string("Qwen4 CPU input copy: ") + cudaGetErrorString(err));
++}
++void q4_receive_rows(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int width, int rows, void* st) {
++    receive_rows<<<1, 512, 0, static_cast<cudaStream_t>(st)>>>(bell, seq, hy, acc, width, rows);
++    if (const auto err = cudaGetLastError(); err != cudaSuccess)
++        throw std::runtime_error(std::string("Qwen4 CPU output copy: ") + cudaGetErrorString(err));
++}
++}  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4_batch.hpp b/engine/src/poly/qwen4_batch.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c807bce628018e8b991c63de0d01c4a09d5d34bb
+--- /dev/null
++++ b/engine/src/poly/qwen4_batch.hpp
+@@ -0,0 +1,27 @@
++// Backend interface for Qwen4 decode. Both stream arguments and buffers
++// are opaque to the host policy. Backends may supply just one operation.
++#pragma once
++#include <cstdint>
++namespace strata::poly {
++class Engine;
++struct ExpertBell;
++void q4_send_rows(const void* const*, const int32_t*, const float*, int, int, const float*, float*, int, int,
++                  ExpertBell*, uint32_t*, void*);
++void q4_receive_rows(const ExpertBell*, const uint32_t*, const float*, float*, int, int, void*);
++
++// The global top 20 are a subset of the union of each contiguous range's top 20.
++// Ranges and ties are both in increasing vocabulary ID order.
++struct Q4Candidates {
++    static constexpr int kRanges = 128, kKeep = 20, kSize = kRanges * kKeep;
++    static constexpr int kThreads = 256, kKeys = 8, kMaxVocab = kRanges * kThreads * kKeys;
++    float values[kSize];
++    int32_t ids[kSize];
++    int invalid[kRanges];
++};
++void q4_collect_candidates(const float* logits, int vocab, int rows, Q4Candidates* dst, void* stream);
++const Q4Candidates* q4_step_for_sampling(Engine& engine, const int* seqs, const int32_t* tokens, int n,
++                                         const int32_t* guesses = nullptr);
++const Q4Candidates* q4_draft_for_sampling(Engine& engine, const int* seqs, const int32_t* tokens, int n,
++                                          int32_t* guesses);
++const Q4Candidates* q4_window_for_sampling(Engine& engine, const int32_t* tokens, int n);
++}  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4_fast.hpp b/engine/src/poly/qwen4_fast.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..21faa9ddffa254b01f4e397d54cc2520bae01d99
+--- /dev/null
++++ b/engine/src/poly/qwen4_fast.hpp
+@@ -0,0 +1,59 @@
++// Qwen4 decode policy. No runtime headers, kernel types or device operations here.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace strata::poly {
++
++// Capabilities are upper bounds. Neither an environment override nor a valid
++// model shape can opt an unsupported device or a missing implementation in.
++struct Q4Features {
++    bool buffered_ple = false;
++    bool prefetch_ple = false;
++    bool defer_refill = false;
++    bool topk = false;
++    bool pack = false;
++    bool gr = false;
++    bool head = false;
++
++    constexpr bool any() const { return buffered_ple || defer_refill || topk || pack || gr || head; }
++
++    // Only at model load. A zero also works as a per-feature fallback
++    // without changing the preset or the existing fast-batch switch.
++    static bool enabled(const char* key) {
++        const char* v = std::getenv(key);
++        return !v || std::strcmp(v, "1") == 0;
++    }
++
++    void configure(bool solo, bool batch, bool dmtp, bool batch_compute = false) {
++        const bool compute = solo || (batch && batch_compute);
++        buffered_ple &= (solo || batch) && enabled("KVMEM_POLY_QWEN4_BUFFERED_PLE");
++        prefetch_ple &= buffered_ple && solo && dmtp && enabled("KVMEM_POLY_QWEN4_PREFETCH_PLE");
++        defer_refill &= solo && enabled("KVMEM_POLY_QWEN4_DEFER_REFILL");
++        topk &= (solo || batch) && enabled("KVMEM_POLY_QWEN4_TOPK");
++        pack &= (solo || batch) && enabled("KVMEM_POLY_QWEN4_PACK");
++        head &= compute && enabled("KVMEM_POLY_QWEN4_HEAD") &&
++                !std::getenv("STRATA_B6_MMVQ_ROWS") && !std::getenv("STRATA_TSUM");
++        gr &= compute && enabled("KVMEM_POLY_QWEN4_GR") &&
++              !std::getenv("STRATA_POLY_GR_FAST") && !std::getenv("STRATA_POLY_GR_FUSED");
++    }
++};
++
++// Only use a complete match to the prefetched prefix. An abandoned or
++// shortened draft must never supply rows from a different n-gram history.
++inline size_t q4_ple_prefix(const uint32_t* saved, size_t count, const uint32_t* asked, size_t n) {
++    const size_t match = count < n ? count : n;
++    return match && std::memcmp(saved, asked, match * sizeof(uint32_t)) == 0 ? match : 0;
++}
++
++// Hide reads and transfers during decode without publishing a timing-
++// dependent subset of experts. Growth is capped at four 64 MiB pieces.
++// Reclamation, a change of execution path or a failed transfer drains early.
++inline constexpr int64_t q4_refill_due(int64_t tick, size_t pieces) {
++    return pieces ? tick + 4 * int64_t(pieces < 4 ? pieces : 4) : 0;
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4_kernels.hpp b/engine/src/poly/qwen4_kernels.hpp
+index 278c2e88a200cde4ed4393408ba98a8a5d5393c2..0e0ea4df9cb8dbf0fb7033a0a742826f4d8ccdda 100644
+--- a/engine/src/poly/qwen4_kernels.hpp
++++ b/engine/src/poly/qwen4_kernels.hpp
+@@ -660,6 +660,11 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
+                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
+ 
++/// Segmented decode uses paired KV/RoPE positions at independent offsets.
++bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
++                        int32_t* sel_count, int top_blocks, int idx_block, const long long* at,
++                        int rows, void* stream);
++
+ /// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
+ /// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
+ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+@@ -721,7 +726,7 @@ void q4_seg_attn_warmup(int dev);
+ /// Single-launch multi-sequence QSA indexer raw ring write & block-mean pool across up to kQsaSegMaxRows rows.
+ void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
+                            QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
+-                           float theta_scale, int sections, int rows, float eps, void* stream);
++                           float theta_scale, int sections, int rows, float eps, void* stream, bool clear_partial = false);
+ 
+ /// Single-launch multi-sequence K+V scatter store covering ALL 4 KV formats (fp16, q8_0, nvfp4, q4_0+q8_shadow)
+ /// across up to kQsaSegMaxRows rows, reading each row's destination position from `at[2 * r]`.
+diff --git a/engine/src/poly/qwen4_qsa_select.cu b/engine/src/poly/qwen4_qsa_select.cu
+index f19f0bbff6c81a30ce7b2203b487c81ef1dda027..65ae31675438f28822b4ee979cdf89834f3a2f23 100644
+--- a/engine/src/poly/qwen4_qsa_select.cu
++++ b/engine/src/poly/qwen4_qsa_select.cu
+@@ -896,7 +896,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int target, i
+     }
+ }
+ 
+-template <int PER>
++template <int PER, bool Segmented = false>
+ __global__ void __launch_bounds__(TK_T)
+ block_topk_reg_kernel(const float* score, int score_stride,
+                       int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+@@ -909,7 +909,7 @@ block_topk_reg_kernel(const float* score, int score_stride,
+ 
+     const int qi = blockIdx.x;
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+-    const long long p = (at ? at[0] : pos) + qi;
++    const long long p = Segmented ? at[2 * qi] : (at ? at[0] : pos) + qi;
+     const int n_kv = (int) (p + 1);
+     const int nv = n_kv / idx_block;
+     const int n_tail = n_kv - nv * idx_block;
+@@ -1582,6 +1582,24 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
+     return true;
+ }
+ 
++bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
++                        int32_t* sel_count, int top_blocks, int idx_block, const long long* at,
++                        int rows, void* stream) {
++    // The segmented graph replays different lengths per slot. The stride
++    // bounds every row, including when dense and sparse rows share a launch.
++    if (select_v2_mode() <= 0 || rows <= 0 || !at || top_blocks <= 0 || idx_block <= 0 ||
++        score_stride <= 0 || score_stride > TK_T * TK_PER) return false;
++    if (score_stride <= TK_T * 12) {
++        launch_pdl(block_topk_reg_kernel<12, true>, dim3((unsigned) rows), dim3(TK_T), 0, cs(stream),
++                   score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, 0LL, at);
++    } else {
++        launch_pdl(block_topk_reg_kernel<TK_PER, true>, dim3((unsigned) rows), dim3(TK_T), 0, cs(stream),
++                   score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, 0LL, at);
++    }
++    checked_launch("q4_qsa_topk_seg_v2");
++    return true;
++}
++
+ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
+     const int mode = select_v2_mode();
+diff --git a/engine/src/poly/qwen4_solo.cu b/engine/src/poly/qwen4_solo.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8b9ecd06323c3f18874fa6e334c68437a95ff69
+--- /dev/null
++++ b/engine/src/poly/qwen4_solo.cu
+@@ -0,0 +1,349 @@
++// Narrow Qwen4 Q8_0 gated residual kernels. The model has 4 x 2048 channels,
++// and the low-rank projection has exactly 256 entries (8 blocks of 32).
++#define STRATA_Q81_FASTMATH_DIV 1
++#include "qwen4_solo.hpp"
++#include "strata/kernels/dp4a.hpp"
++#include "strata/kernels/pdl.hpp"
++#include "strata/kernels/q8_1_finite.hpp"
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++namespace strata::poly {
++namespace {
++// Q8_0 blocks have only two-byte alignment. Q8_1 starts with a half2.
++struct Weight {
++    half d;
++    int8_t qs[32];
++};
++
++struct Input {
++    half2 ds;
++    int8_t qs[32];
++};
++
++static_assert(sizeof(Weight) == 34 && alignof(Weight) == 2 && sizeof(Input) == 36);
++
++__device__ __forceinline__ int load_pair(const int8_t* src, int i) {
++#if defined(__HIP_PLATFORM_AMD__)
++    // Let clang select an unaligned dword load. Q8_0 blocks have a 34-byte stride.
++    int word;
++    __builtin_memcpy(&word, src + 4 * i, sizeof(word));
++    return word;
++#else
++    const auto* p = reinterpret_cast<const uint16_t*>(src);
++    return int(uint32_t(p[2 * i]) | (uint32_t(p[2 * i + 1]) << 16));
++#endif
++}
++
++template <int W> __device__ __forceinline__ float reduce(float x) {
++#pragma unroll
++    for (int d = W / 2; d; d >>= 1) x += __shfl_xor_sync(0xffffffffu, x, d, W);
++    return x;
++}
++
++__device__ __forceinline__ void pack(Input* out, int lane, float value) {
++    const float sum = reduce<32>(value);
++    float m = fabsf(value);
++#pragma unroll
++    for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d, 32));
++    const float scale = kernels::q8_1_finite(kernels::q81_div(m, 127.f));
++    out->qs[lane] = kernels::q8_1_quant(value, scale, m);
++    if (!lane) out->ds = kernels::q8_1_ds(scale, sum);
++}
++
++// A group owns a column. Preserve the 32-lane XOR tree of the ordinary kernel,
++// computing its first stages within a thread when the group has fewer lanes.
++template <int N, int G>
++__global__ void __launch_bounds__(G * 32)
++    solo_up(const Weight* __restrict__ up, const Input* lo, const float* xn, float* mixed, Input* out) {
++    kernels::pdl_trigger();
++    kernels::pdl_wait();
++    static_assert(G == 16 || G == 8);
++    static_assert(N <= G);
++    constexpr int F = 32 / G;
++    const int tid = threadIdx.x;
++    const int lane = tid % G, col = tid / G;
++    const int d = blockIdx.x * 32 + col;
++    __shared__ float vals[N][32];
++    float sum = 0.f;
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        float a[F][N];
++#pragma unroll
++        for (int j = 0; j < F; ++j) {
++            const int p = lane + j * G;
++            const int b = p / 4;
++            const int i = 2 * (p % 4);
++            const Weight& w = up[(c * 2048 + d) * 8 + b];
++            const int v0 = load_pair(w.qs, i), v1 = load_pair(w.qs, i + 1);
++            const float scale = __half2float(w.d);
++#pragma unroll
++            for (int t = 0; t < N; ++t) {
++                const Input& x = lo[t * 8 + b];
++                const int* words = reinterpret_cast<const int*>(x.qs);
++                int q = STRATA_DP4A(v0, words[i], 0);
++                q = STRATA_DP4A(v1, words[i + 1], q);
++                a[j][t] = fmaf(scale * __low2float(x.ds), float(q), 0.f);
++            }
++        }
++        float mine = 0.f;
++#pragma unroll
++        for (int t = 0; t < N; ++t) {
++            float y = a[0][t];
++            if constexpr (F == 2) y += a[1][t];
++            if constexpr (F == 4) y = (y + a[2][t]) + (a[1][t] + a[3][t]);
++            y = reduce<G>(y);
++            if (lane == t) mine = y;
++        }
++        if (lane < N) sum = fmaf(xn[(lane * 4 + c) * 2048 + d], 1.f / (1.f + expf(-mine)), sum);
++    }
++    if (lane < N) vals[lane][col] = sum * 0.25f;
++    __syncthreads();
++    const int row = tid / 32;
++    if (row < N) {
++        const int x = tid % 32;
++        const float y = vals[row][x];
++        mixed[row * 2048 + blockIdx.x * 32 + x] = y;
++        pack(out + row * 64 + blockIdx.x, x, y);
++    }
++}
++
++// Each of the 256 threads holds eight residual entries until the RMS
++// reduction is complete. Keep the original traversal and FMA order.
++template <bool Write>
++__global__ void __launch_bounds__(256) solo_norm(float* state, const float* block_out, const float* inject,
++                                                 const float* __restrict__ norm, float* xn, Input* xq, float eps) {
++    kernels::pdl_trigger();
++    kernels::pdl_wait();
++    const int tid = threadIdx.x, row = blockIdx.x;
++    const int warp = tid >> 5, lane = tid & 31;
++    const int off = row * 2048;
++    __shared__ float part[8];
++    float weight = 0;
++    if constexpr (Write) weight = 2.f * (1.f / (1.f + expf(-inject[row] * .25f)));
++    float a[8], sum = 0.f;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const int i = tid + 256 * k;
++        float x = state[off + i];
++        if constexpr (Write) {
++            x = fmaf(block_out[(row / 4) * 2048 + i], weight, x);
++            state[off + i] = x;
++        }
++        a[k] = x;
++        sum = fmaf(x, x, sum);
++    }
++    sum = reduce<32>(sum);
++    if (!lane) part[warp] = sum;
++    __syncthreads();
++    if (!warp) {
++        float total = reduce<32>(lane < 8 ? part[lane] : 0.f);
++        if (!lane) part[0] = total;
++    }
++    __syncthreads();
++    const float inv = rsqrtf(part[0] / 2048.f + eps);
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const int i = tid + 256 * k;
++        const float u = a[k] * inv * __ldg(norm + (row % 4) * 2048 + i);
++        xn[off + i] = u;
++        pack(xq + row * 64 + k * 8 + warp, lane, u);
++    }
++}
++
++// Sum the four partial products in warp order, then reduce the 32 lanes.
++// The last four output rows contain the injection weights, without SiLU.
++template <int N>
++__global__ void __launch_bounds__(128)
++    solo_down(const Weight* __restrict__ down, const Input* xq, float* lo, float* inject) {
++    kernels::pdl_trigger();
++    kernels::pdl_wait();
++    const int r = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
++    __shared__ float part[3][N][32];
++    float a[N] = {};
++#pragma unroll 2
++    for (int p = tid; p < 1024; p += 128) {
++        const int b = p / 4, i = 2 * (p % 4);
++        const Weight& w = down[r * 256 + b];
++        const int v0 = load_pair(w.qs, i), v1 = load_pair(w.qs, i + 1);
++        const float dw = __half2float(w.d);
++#pragma unroll
++        for (int t = 0; t < N; ++t) {
++            const Input& x = xq[t * 256 + b];
++            const int* words = reinterpret_cast<const int*>(x.qs);
++            int q = STRATA_DP4A(v0, words[i], 0);
++            q = STRATA_DP4A(v1, words[i + 1], q);
++            a[t] = fmaf(dw * __low2float(x.ds), float(q), a[t]);
++        }
++    }
++    if (warp) {
++#pragma unroll
++        for (int t = 0; t < N; ++t) part[warp - 1][t][lane] = a[t];
++    }
++    __syncthreads();
++    if (warp) return;
++    float mine = 0.f;
++#pragma unroll
++    for (int t = 0; t < N; ++t) {
++        float v = a[t] + part[0][t][lane] + part[1][t][lane] + part[2][t][lane];
++        v = reduce<32>(v);
++        if (lane == t) mine = v;
++    }
++    if (lane < N) {
++        if (r >= 256)
++            inject[lane * 4 + (r - 256)] = mine;
++        else {
++            const float v = mine * .25f;
++            lo[lane * 256 + r] = v * (1.f / (1.f + expf(-v)));
++        }
++    }
++}
++
++__global__ void solo_quant(const float* lo, Input* out) {
++    kernels::pdl_trigger();
++    kernels::pdl_wait();
++    const int i = blockIdx.x * 256 + threadIdx.x;
++    pack(out + i / 32, threadIdx.x % 32, lo[i]);
++}
++
++// The low-rank activation is a separate grid so all 256 outputs of
++// each token are available for the eight independent Q8_1 blocks.
++template <int N>
++void project(const Weight* down, const Input* xq, float* lo, Input* lo_q, float* inject, const Weight* up,
++             const float* xn, float* mixed, Input* out, cudaStream_t st) {
++    constexpr int G = N <= 3 ? 16 : 8;
++    kernels::launch_pdl(solo_down<N>, dim3(260), dim3(128), 0, st, down, xq, lo, inject);
++    kernels::launch_pdl(solo_quant, dim3(N), dim3(256), 0, st, lo, lo_q);
++    kernels::launch_pdl(solo_up<N, G>, dim3(64), dim3(G * 32), 0, st, up, lo_q, xn, mixed, out);
++}
++
++// Q6_K head. Pair 210-byte blocks so the load base is always word-aligned.
++// A warp owns a row. Its four accumulators have exactly the ownership and
++// reduction order of the four original warps (even when n_out is large).
++template <int B> __device__ __forceinline__ uint32_t head_word(const uint32_t* row, int i) {
++#if defined(__HIP_PLATFORM_AMD__)
++    uint32_t word;
++    __builtin_memcpy(&word, reinterpret_cast<const uint8_t*>(row) + B * 210 + 4 * i, sizeof(word));
++    return word;
++#else
++    const uint32_t* p = row + (B * 210) / 4;
++    if constexpr (B & 1) return __funnelshift_r(p[i], p[i + 1], 16);
++    return p[i];
++#endif
++}
++
++template <int N, int B>
++__device__ __forceinline__ void head_dot(const uint32_t* row, const Input* x, float (&dot)[N]) {
++    const int lane = threadIdx.x % 32;
++    const auto* bytes = reinterpret_cast<const uint8_t*>(row) + B * 210;
++    const auto* scales = reinterpret_cast<const int8_t*>(bytes + 192);
++    const int off = 4 * (lane / 16) + (lane % 16) / 8;
++    const int sc = 8 * (lane / 16) + (lane % 16) / 4;
++    const int s0 = scales[sc], s1 = scales[sc + 4];
++    const uint32_t lo = head_word<B>(row, lane);
++    const uint32_t hi = head_word<B>(row, 32 + 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
++    // Each unsigned six-bit lane needs -32. Adding 96 cannot carry out of
++    // a byte, and toggling its high bit yields the signed byte for DP4A.
++    const int q0 = int((((lo & 0x0f0f0f0fu) | ((hi << 4) & 0x30303030u)) + 0x60606060u) ^ 0x80808080u);
++    const int q1 = int(((((lo >> 4) & 0x0f0f0f0fu) | (hi & 0x30303030u)) + 0x60606060u) ^ 0x80808080u);
++    const float d = __half2float(*reinterpret_cast<const half*>(bytes + 208));
++#pragma unroll
++    for (int j = 0; j < N; ++j) {
++        const Input* v = x + j * 64 + B * 8 + off;
++        const int a = reinterpret_cast<const int*>(v[0].qs)[lane % 8];
++        const int b = reinterpret_cast<const int*>(v[2].qs)[lane % 8];
++        float t = __low2float(v[0].ds) * float(STRATA_DP4A(q0, a, 0) * s0);
++        t = fmaf(__low2float(v[2].ds), float(STRATA_DP4A(q1, b, 0) * s1), t);
++        dot[j] = fmaf(d, t, dot[j]);
++    }
++}
++
++template <int N, int B> __device__ __forceinline__ void head_dot(const Weight* row, const Input* x, float (&dot)[N]) {
++    const int lane = threadIdx.x % 32;
++    const int b = B * 8 + lane / 4;
++    const int i = 2 * (lane % 4);
++    int q0, q1;
++#if defined(__HIP_PLATFORM_AMD__)
++    q0 = load_pair(row[b].qs, i);
++    q1 = load_pair(row[b].qs, i + 1);
++#else
++    // Two adjacent Q8_0 blocks occupy 17 aligned words. In an even
++    // block the signed bytes start halfway through the first word.
++    {
++        const auto* src = reinterpret_cast<const uint32_t*>(row) + (b * 34 + 2) / 4 + i;
++        q0 = b & 1 ? int(src[0]) : int(__funnelshift_r(src[0], src[1], 16));
++        q1 = b & 1 ? int(src[1]) : int(__funnelshift_r(src[1], src[2], 16));
++    }
++#endif
++    const float d = __half2float(row[b].d);
++#pragma unroll
++    for (int j = 0; j < N; ++j) {
++        const Input& v = x[j * 64 + b];
++        const int* words = reinterpret_cast<const int*>(v.qs);
++        int q = STRATA_DP4A(q0, words[i], 0);
++        q = STRATA_DP4A(q1, words[i + 1], q);
++        dot[j] = fmaf(d * __low2float(v.ds), float(q), dot[j]);
++    }
++}
++
++template <int N, typename W>
++__global__ void head_2048(const W* __restrict__ w, const Input* __restrict__ x, float* __restrict__ y, int rows) {
++    constexpr int stride = sizeof(W) == sizeof(Weight) ? 64 : 8 * 210 / 4;
++    const int r = blockIdx.x * 4 + threadIdx.x / 32;
++    const W* row = w + r * stride;
++    float part[4][N] = {};
++    head_dot<N, 0>(row, x, part[0]);
++    head_dot<N, 1>(row, x, part[1]);
++    head_dot<N, 2>(row, x, part[2]);
++    head_dot<N, 3>(row, x, part[3]);
++    head_dot<N, 4>(row, x, part[0]);
++    head_dot<N, 5>(row, x, part[1]);
++    head_dot<N, 6>(row, x, part[2]);
++    head_dot<N, 7>(row, x, part[3]);
++#pragma unroll
++    for (int j = 0; j < N; ++j) {
++        const float total = reduce<32>(part[0][j] + part[1][j] + part[2][j] + part[3][j]);
++        if (threadIdx.x % 32 == j) y[j * rows + r] = total;
++    }
++}
++
++template <int N> void launch_head(int type, int rows, const void* w, const Input* x, float* y, cudaStream_t st) {
++    if (type == 14)
++        head_2048<N><<<rows / 4, 128, 0, st>>>(static_cast<const uint32_t*>(w), x, y, rows);
++    else
++        head_2048<N><<<rows / 4, 128, 0, st>>>(static_cast<const Weight*>(w), x, y, rows);
++}
++} // namespace
++
++void q4_solo_head(int type, int n, int rows, const void* weights, const void* xq, float* logits, void* stream) {
++    if ((type != 14 && type != 8) || n < 2 || n > 8 || rows < 4 || rows % 4 ||
++        (reinterpret_cast<uintptr_t>(weights) & 3))
++        throw std::invalid_argument("Qwen4 solo head geometry");
++    using Fn = decltype(&launch_head<2>);
++    static constexpr Fn launch[] = {launch_head<2>, launch_head<3>, launch_head<4>, launch_head<5>,
++                                    launch_head<6>, launch_head<7>, launch_head<8>};
++    launch[n - 2](type, rows, weights, static_cast<const Input*>(xq), logits, static_cast<cudaStream_t>(stream));
++    if (const auto e = cudaGetLastError(); e != cudaSuccess)
++        throw std::runtime_error(std::string("Qwen4 solo head: ") + cudaGetErrorString(e));
++}
++
++void q4_solo_gr(int rows, float* state, const float* block_out, const float* prev_inj, const float* norm,
++                const void* down_weights, const void* up_weights, float* xn, void* xq, float* lo, void* lo_q,
++                float* mixed, void* mixed_q, float* inject, float eps, void* stream) {
++    using Fn = decltype(&project<1>);
++    static constexpr Fn dispatch[] = {project<1>, project<2>, project<3>, project<4>,
++                                      project<5>, project<6>, project<7>, project<8>};
++    if (rows < 1 || rows > 8) throw std::invalid_argument("Qwen4 solo GR row count");
++    auto st = static_cast<cudaStream_t>(stream);
++    kernels::launch_pdl(block_out ? solo_norm<true> : solo_norm<false>, dim3(rows * 4), dim3(256), 0, st, state,
++                        block_out, prev_inj, norm, xn, static_cast<Input*>(xq), eps);
++    dispatch[rows - 1](static_cast<const Weight*>(down_weights), static_cast<const Input*>(xq), lo,
++                       static_cast<Input*>(lo_q), inject, static_cast<const Weight*>(up_weights), xn, mixed,
++                       static_cast<Input*>(mixed_q), st);
++    if (const auto e = cudaGetLastError(); e != cudaSuccess)
++        throw std::runtime_error(std::string("Qwen4 solo GR: ") + cudaGetErrorString(e));
++}
++} // namespace strata::poly
+diff --git a/engine/src/poly/qwen4_solo.hpp b/engine/src/poly/qwen4_solo.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ceffc19777bfd7ae63ffdf7b1e4256e87eea3ce7
+--- /dev/null
++++ b/engine/src/poly/qwen4_solo.hpp
+@@ -0,0 +1,13 @@
++// Fixed 4 x 2048 residual channels, rank 256, Q8_0 down + inject and up.
++// The caller checks dimensions, output buffers and eligibility before dispatch.
++#pragma once
++
++namespace strata::poly {
++void q4_solo_gr(int rows, float* state, const float* block_out, const float* prev_inj, const float* norm,
++                const void* down_weights, const void* up_weights, float* xn, void* xq, float* lo, void* lo_q,
++                float* mixed, void* mixed_q, float* inject, float eps, void* stream);
++
++// Word-aligned Q6_K or Q8_0 output, 2048 inputs, 2..8 tokens and
++// a vocabulary divisible by 4. Use exactly the native MMVQ reductions.
++void q4_solo_head(int type, int n, int rows, const void* weights, const void* xq, float* logits, void* stream);
++} // namespace strata::poly

@@ -1,17 +1,35 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.13` at
-`7c055a76967ea96006c82a996472f66daf0cad96`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.15` at
+`d729601e0ee36f772df3b39a35c6ef296f0e8745`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
 Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
 `Gemma4::twin_cover()`, spill-only chunked D2H with in-place GPU D2D compaction,
-Inkling 2 Mini vision and default sampling, and the corresponding Terminal
+Inkling 2 Mini vision and default sampling, RO15 linear read-only GDN/PLE verify under KVMem with
+multi-branch tree verify and burst-window speculative paths disabled under KVMem, opt-in CUDA Layerwise
+recall, fast-solo/fast-batch/batch-MTP Qwen4 paths, and the corresponding Terminal
 frontend with multimodal `GeneratedHistory`). Prepare the source with
 `scripts/prepare-backends.py --backend polystrata` and configure
 `backends/polystrata/engine`. Source launches locate the frontend in
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
+
+Under `v0.2.20-poly.15` on CUDA, Qwen4 retains resident `DenseTc` prompt scratch by default
+(`STRATA_POLY_DENSE_TC_KEEP=1`) and enables wide masked-MMA MMVQ (`STRATA_POLY_WIDE_MMA=1`),
+in-place Q8_0 planar repacking (`STRATA_POLY_Q8_PLANES=1`), and linear RO15 read-only verify
+(`STRATA_POLY_GDN_RO_VERIFY=1`). Strict byte-exact `window(4) == serial eval(1)` parity checks
+(such as `poly_kvmem_mtp_test`) should set `STRATA_POLY_WIDE_MMA=0` to avoid expected 1-LSB
+Tensor Core MMA vs scalar MMVQ rounding differences. On Windows KVMem builds, CPU worker threads
+preserve the `KVMEM_POLY_SPINS` (default 8,000 iterations) short spin policy rather than upstream's
+2,500 us busy-spin default to avoid contention with Qwen4's 32-thread PLE gather pool; set
+`STRATA_POLY_CPU_SPIN_US=N` (>0) explicitly to opt in to microsecond spinning. On Windows managed
+KVMem launches, Qwen4 uses a hybrid PLE path by default: long-context prefill keeps upstream's
+memory-mapped 32-thread gather while small decode windows (`<= 16` rows, including solo AR/DMTP and
+batched decode) read PLE rows through `DirectIoReader` (`FILE_FLAG_RANDOM_ACCESS`) with inline
+dequantization and DMTP prefix prefetch, avoiding mmap readahead amplification without sacrificing
+prefill throughput (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to disable, or pass `--ple-direct` /
+`STRATA_PLE_DIRECT=auto` to also use the unbuffered direct row cache for prefill).
 
 Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) use F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
 Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
