@@ -881,6 +881,20 @@
         appearance(e.data);
     };
     window.addEventListener("message", message);
+    let hiddenScroll: { top: number; follow: boolean } | null = null;
+    const beforeHide = () => {
+      if (scroll?.clientHeight) {
+        const top = scroll.scrollTop;
+        hiddenScroll = { top, follow: scroll.scrollHeight - top - scroll.clientHeight < 140 };
+      }
+    };
+    const afterShow = () => {
+      if (!hiddenScroll || !scroll?.clientHeight) return;
+      scroll.scrollTop = hiddenScroll.follow ? scroll.scrollHeight : hiddenScroll.top;
+      hiddenScroll = null;
+    };
+    window.addEventListener("kvmem-chat-hide", beforeHide);
+    window.addEventListener("kvmem-chat-show", afterShow);
     const systemTheme = matchMedia("(prefers-color-scheme: dark)");
     const syncSystemTheme = () => {
       if (theme === "system") appearance({});
@@ -927,6 +941,8 @@
       clearInterval(saveTimer);
       if (drawTimer) clearTimeout(drawTimer);
       window.removeEventListener("message", message);
+      window.removeEventListener("kvmem-chat-hide", beforeHide);
+      window.removeEventListener("kvmem-chat-show", afterShow);
       viewport.removeEventListener("change", resize);
       systemTheme.removeEventListener("change", syncSystemTheme);
       window.removeEventListener("pagehide", leave);

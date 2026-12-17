@@ -29,8 +29,16 @@
     const url=name==='chat'?'/chat/':name==='monitor'?'/monitor/':'/monitor/#'+name;
     if(location.pathname+location.hash!==url)history[replace?'replaceState':'pushState']({},'',url);
   }
+  window.addEventListener('kvmem-before-page-change',event=>{
+    // Capture scroll intent while the iframe still has measurable layout.
+    if(event.detail!=='chat'&&frame.closest('[data-view]')?.hidden===false)
+      frame.contentDocument?.defaultView?.dispatchEvent(new Event('kvmem-chat-hide'));
+  });
   window.addEventListener('kvmem-page-change',event=>{
-    if(event.detail==='chat'&&!frame.getAttribute('src')) frame.src=frame.dataset.src;
+    if(event.detail==='chat'){
+      if(!frame.getAttribute('src')) frame.src=frame.dataset.src;
+      else frame.contentDocument?.defaultView?.dispatchEvent(new Event('kvmem-chat-show'));
+    }
     sync();
   });
   document.querySelectorAll('[data-page]').forEach(el=>el.addEventListener('click',()=>open(el.dataset.page)));
