@@ -187,6 +187,7 @@ jobs:
           python3 scripts/prepare-backends.py --backend polystrata --check
           python3 -m pip install Jinja2==3.1.6 regex==2026.9.10
           python3 .github/scripts/run_python_tests.py --jobs 4 \
+            tests/test_polystrata_sessions.py \
             tools/polystrata/test_wrapper.py \
             tools/polystrata/test_backend_launch.py \
             tools/polystrata/test_build_contract.py \
@@ -203,6 +204,7 @@ jobs:
           (cd backends/polystrata/terminal && python3 -m unittest serve.test_kvmem serve.test_gemma serve.test_server.VisionShutdown serve.test_web_sampling serve.test_inkling)
           python3 tools/polystrata/test_attention_rows.py
           python3 tools/polystrata/test_sequence_buffers.py
+          python3 tools/polystrata/test_expert_swaps.py
           node ui/test-polystrata-contract.cjs
           node ui/test-polystrata-stream.cjs
 

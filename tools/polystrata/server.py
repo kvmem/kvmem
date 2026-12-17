@@ -19,6 +19,33 @@ from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_fea
 from launcher.worker import probe_worker
 
 
+def batch_optimization_env(args, model_arch, *, windows):
+    """Resolve worker-only defaults once per launch, after GGUF and draft selection."""
+    overrides = {key: os.environ[key] for key in (
+        "KVMEM_ASYNC_CAPTURE", "KVMEM_POLY_DIRECT_SLOTS", "KVMEM_POLY_COMPACT_STEP",
+        "KVMEM_POLY_RETAIN_VIEW", "KVMEM_POLY_QWEN4_FAST_BATCH",
+    ) if key in os.environ}
+    if (args.concurrency < 2 or model_arch != "qwen4exp" or args.backend != "cuda"
+            or args.kv_type != "q8_0" or args.disk_mib or args.recall_strategy != "legacy"
+            or args.draft_model or overrides.get("KVMEM_ASYNC_CAPTURE", "1") != "1"):
+        return overrides
+
+    defaults = {"KVMEM_ASYNC_CAPTURE": "1"}
+    if windows:
+        defaults["KVMEM_POLY_QWEN4_FAST_BATCH"] = "1"
+    # With single-writer MTP configured, only the Windows fast batch path can
+    # replay ordinary multi-slot steps after compaction.
+    if not args.mtp_drafts or (windows and overrides.get("KVMEM_POLY_QWEN4_FAST_BATCH", "1") == "1"):
+        defaults["KVMEM_POLY_COMPACT_STEP"] = "1"
+    if args.history_reuse and args.retained_sessions > 1:
+        # Retained checkpoints can use direct state staging even with MTP.
+        # Native code checks exact KV identity before reusing a resident view.
+        defaults["KVMEM_POLY_RETAIN_VIEW"] = "1"
+        if not args.mtp_drafts:
+            defaults["KVMEM_POLY_DIRECT_SLOTS"] = "1"
+    return {**defaults, **overrides}
+
+
 def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
     """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
 
@@ -137,6 +164,8 @@ def main():
     parser.add_argument("--sink", type=keep_tokens_arg)
     parser.add_argument("--recent", type=keep_tokens_arg)
     parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    parser.add_argument("--layerwise-sample-thinking", action=argparse.BooleanOptionalAction, default=None,
+                        help="include accepted thinking tokens in Layerwise output attention sampling")
     parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
     parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "guess"))
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
@@ -154,6 +183,8 @@ def main():
     parser.add_argument("--cache-min-tokens", type=int, default=0, help="Minimum complete restorable history to retain; 0 disables filtering")
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=1,
                         help="1..8 active requests in one GPU worker; each slot owns B+R KV")
+    parser.add_argument("--batch-mtp", action="store_true",
+                        help="verify one embedded Qwen4 MTP prediction per active slot (CUDA, Q8_0, concurrency 2..8)")
     parser.add_argument("--draft-model", type=Path,
                         help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
     parser.add_argument("--dmtp-dir", type=str, default=None,
@@ -257,11 +288,22 @@ def main():
         Vision=bool(args.vision_worker), VisionResidency=vision_residency)
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
+    if args.layerwise_sample_thinking is not None:
+        recall_parameters['LayerwiseSampleThinking'] = args.layerwise_sample_thinking
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
         value = getattr(args, flag.removeprefix('--kvmem-').replace('-', '_'))
         if value is not None: recall_parameters[key] = value
     try: validate_recall(recall_parameters)
     except ValueError as error: parser.error(str(error))
+    # A preview translates the generic strategy contract even for packages
+    # that have not been installed yet. Gate this native profile at launch.
+    if args.recall_strategy == 'layerwise' and not args.dry_run:
+        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker or draft_method != 'none':
+            parser.error('PolyStrata Layerwise requires one CUDA GPU, text, concurrency 1 and no draft')
+        if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
+            parser.error('PolyStrata Layerwise supports RAM history only')
+        if args.kv_type not in ('f16', 'q8_0') or args.reserve < 3 * args.kvmem_block_tokens:
+            parser.error('PolyStrata Layerwise requires F16 or Q8_0 KV and at least three reserve pages')
     if args.thinking_budget is not None and not 0 <= args.thinking_budget <= 2147483647:
         parser.error("thinking budget must be a nonnegative integer")
     if (args.thinking_mode == "off" and args.reasoning_effort not in (None, "none")) or \
@@ -359,6 +401,13 @@ def main():
     if args.host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("STRATA_API_KEY"):
         parser.error("a non-loopback listener requires STRATA_API_KEY")
     extra = args.worker_args[1:] if args.worker_args[:1] == ["--"] else args.worker_args
+    # Accept the console's WorkerArgs spelling, but validate it through
+    # the same capability check as a direct wrapper launch.
+    if "--batch-mtp" in extra:
+        args.batch_mtp = True
+        extra = [option for option in extra if option != "--batch-mtp"]
+    if os.environ.get("STRATA_BATCH_MTP") == "1":
+        args.batch_mtp = True
     # The console's native options cover both processes. Only serve.server owns MCP.
     frontend_args = []
     if "--mcp-config" in extra:
@@ -407,7 +456,7 @@ def main():
             else:
                 filtered.append(worker_args[index]); index += 1
         worker_args = filtered + recall_args(recall_parameters)
-        if any(re.match(r'^--(?:kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
+        if any(re.match(r'^--(?:(?:no-)?kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
             parser.error('Use named layerwise settings; worker arguments cannot override the recall or draft owner')
         if not args.dry_run:
             try:
@@ -465,6 +514,13 @@ def main():
             model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
+    if args.batch_mtp:
+        if (model_arch != "qwen4exp" or args.backend != "cuda" or args.kv_type != "q8_0"
+                or args.recall_strategy != "legacy" or args.concurrency < 2 or args.prefill < 2 * args.concurrency
+                or draft_method != "mtp" or args.draft_model or dmtp_active or os.environ.get("STRATA_POLY_DMTP_DIR")):
+            parser.error("--batch-mtp requires Qwen4 with embedded MTP, CUDA, legacy Q8_0 KV, "
+                         "2..8 concurrent slots and at least two prefill rows per slot")
+        worker_args.append("--batch-mtp")
     is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
     if is_homogeneous_mtp_arch and args.draft_model:
         try:
@@ -510,6 +566,8 @@ def main():
                     launch_params['ModelArchitecture'] = model_arch
                 if dmtp_active:
                     launch_params['DmtpDir'] = str(resolved_dmtp_dir)
+                if args.batch_mtp:
+                    launch_params['WorkerArgs'] = ['--batch-mtp']
                 require_launch_features(capabilities, launch_params)
                 if args.draft_model and is_homogeneous_mtp_arch:
                     if capabilities.get('external_mtp_gguf') is not True:
@@ -560,6 +618,7 @@ def main():
                 "STRATA_POLY_MIRROR": os.environ.get("STRATA_POLY_MIRROR", "0")},
         "warm_start": False, "kvmem_default_max_tokens": args.max_tokens or None,
     }
+    config["env"].update(batch_optimization_env(args, model_arch, windows=os.name == "nt"))
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
@@ -629,7 +688,8 @@ def main():
         if args.vision_idle_s is not None:
             config["vision"]["elastic_idle_s"] = args.vision_idle_s
     if args.dry_run:
-        config["kvmem_batch_mtp"] = bool(args.draft_model and args.concurrency > 1)
+        config["kvmem_batch_mtp"] = args.batch_mtp or bool(
+            args.draft_model and model_arch in ("inkling2", "inkling2_loop") and args.concurrency > 1)
         config["tokenizer_preparation"] = "automatic_from_model_on_start" if automatic_tokenizer else "explicit_export"
         print(json.dumps(config, ensure_ascii=False, indent=2))
         return 0

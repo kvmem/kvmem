@@ -76,11 +76,22 @@ def main():
     (build / 'policy-plan.log').write_text(plan, encoding='utf-8')
     print(plan)
     compilations = [line.replace('\\', '/') for line in plan.splitlines() if 'Building ' in line]
-    # Budget planning calls the real keep-band resolver. Its portable library
-    # is the only build dependency added to the two policy translation units.
-    if len(compilations) > 28 or any('Building CXX object ' not in line or not any(
-            target in line for target in ('/ninfer_dflash_conditioning_host.dir/', '/kvmem.dir/'))
-            for line in compilations):
+    # Keep the original two policy and 26 host translation unit limits. Only
+    # the three portable capture sources may extend this plan, including on
+    # incremental builds where some or all of them are already up to date.
+    remaining = {'/ninfer_dflash_conditioning_host.dir/': 2, '/kvmem.dir/src/host/': 26}
+    capture = {f'/kvmem.dir/third_party/kvmem-vllm/src/{name}.cpp'
+               for name in ('kvmem_repository', 'kvmem_repository_gc', 'kvmem_gc')}
+    for line in compilations:
+        if 'Building CXX object ' in line:
+            target = next((key for key in remaining if key in line), None)
+            if target and remaining[target]:
+                remaining[target] -= 1
+                continue
+            source = next((key for key in capture if line.endswith((key + '.o', key + '.obj'))), None)
+            if source:
+                capture.remove(source)
+                continue
         raise RuntimeError('policy test expanded beyond the host test and portable KVMem library')
     if args.plan_only:
         return

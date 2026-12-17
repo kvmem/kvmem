@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from benchmark_evidence import (ERROR_BODY_LIMIT, input_provenance, record_http_turn,
-                                validate_performance_input, verify_question_query)
+                                validate_performance_input, verify_layerwise_question, verify_question_query)
+from layerwise_probe import score_register
 
 
 class EvidenceTest(unittest.TestCase):
@@ -88,6 +89,47 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(verify_question_query(question, 12536, 12501, 512, 2048)['scope'], 'question_turn_only')
         with self.assertRaises(ValueError):
             verify_question_query(question.replace('prefix=12511', 'prefix=12510'), 12536, 12501, 512, 2048)
+
+    def test_current_layer_question_requires_every_real_user_row(self):
+        log = ('KVMEM_LAYER_REUSE observed=47054 bound=47040 resume=47008\n'
+               'KVMEM_LAYER_REQUEST mode=current_q reuse=47008 query_begin=47060 query_end=47190 '
+               'evaluation_begin=47040 prompt_end=47199 probe=0 replay=0\n'
+               'KVMEM_REUSE actual_tokens=47008 query_begin=47060 query_end=47190 '
+               'requested_query_begin=47060 requested_query_end=47190\n'
+               'KVMEM_LAYER_TRANSFER event=query layer=3 visible=4096 pages=128 digest=abc\n'
+               'KVMEM_LAYER_Q layer=3 ordinal=0 projection_begin=47040 rows=159 user_rows=130 '
+               'source=pre_rope_gpu picks=1 history=4096\n'
+               'KVMEM_LAYER_TRANSFER event=query layer=7 visible=4096 pages=128 digest=def\n'
+               'KVMEM_LAYER_Q layer=7 ordinal=1 projection_begin=47040 rows=159 user_rows=130 '
+               'source=pre_rope_gpu picks=1 history=4096\n'
+               'KVMEM_LAYER_ACCEPT layers=2 frontier=47199 projected=318 attended=318 scored=260 probe=0 replay=0\n')
+        def verify(text, cached=47008):
+            return verify_layerwise_question(text, 47199, cached, 32, [3, 7], (47060, 47190))
+        self.assertEqual(verify(log)['distinct_maps'], 2)
+        lines = log.splitlines(keepends=True)
+        for invalid in (log.replace('47040', '47054'), log.replace('user_rows=130', 'user_rows=159'),
+                        log.replace('bound=47040', 'bound=47054'), log.replace('pages=128', 'pages=127'),
+                        ''.join(lines[:3] + [lines[3], lines[5], lines[4]] + lines[6:]),
+                        log.replace('4096', '4095'), log.replace('4096', '0'),
+                        log.replace('ordinal=1', 'ordinal=0'), log.replace('visible=4096', 'visible=4064', 1),
+                        log.replace('picks=1', 'picks=2'), log.replace('layer=7', 'layer=3'),
+                        log + 'KVMEM_PROFILE phase=probe\n', log + 'KVMEM_QUERY replay=1\n',
+                        log + 'KVMEM_LAYER_PRESSURE stage=output cold=1\n', log + log):
+            with self.assertRaises(ValueError):
+                verify(invalid)
+        with self.assertRaises(ValueError):
+            verify(log.replace('47008', '47054'), 47054)
+
+    def test_register_scoring_preserves_missing_positions_and_rejects_extra_lines(self):
+        targets = [dict(code=code) for code in ('123456', '234567', '345678')]
+        for missing in ('(no entry)', '', 'not found', '3456789'):
+            answer = f'123456\n{missing}\n345678'
+            self.assertEqual(score_register(answer, targets), dict(ordered=2, present=2, total=3, exact=False))
+        permuted = score_register('345678\n234567\n123456', targets)
+        self.assertEqual(permuted, dict(ordered=1, present=3, total=3, exact=False))
+        answer = '123456\r\n234567\r\n345678\n'
+        self.assertTrue(score_register(answer, targets)['exact'])
+        self.assertFalse(score_register(answer + 'extra', targets)['exact'])
 
     def test_smoke_and_incomplete_data_are_rejected(self):
         for value in ({'status': 'pass', 'smoke_only': True}, {'status': 'pass', 'measurement_kind': 'smoke'}, {'status': 'running'}):

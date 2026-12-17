@@ -137,7 +137,7 @@ class Worker:
         try:
             if self.process.poll() is None:
                 self.process.stdin.write("QUIT\n")
-                self.process.stdin.flush()
+                self.process.stdin.close()  # Flush QUIT and let the native reader observe EOF.
                 self.process.wait(timeout=20)
         finally:
             if self.process.poll() is None:

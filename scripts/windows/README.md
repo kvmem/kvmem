@@ -59,14 +59,17 @@ on spaces. Named thinking settings must not duplicate the corresponding native o
 
 ## Automatic update checks / 自动检查更新
 
-By default, the local console checks `https://updates.kvmem.ai/v1/kvmem/latest`
-at most once every 24 hours in the background to notify you when a newer KVMem release
-is available. Updates are **never downloaded or installed automatically**.
+By default, the console checks `https://updates.kvmem.ai/v1/kvmem/latest` at startup
+and wakes hourly. After a successful manual or automatic check, it skips background
+requests until midnight UTC+8. Failed automatic checks have a one-hour cooldown.
+Updates are **never downloaded or installed automatically**.
 
-本地控制台默认每 24 小时最多在后台请求一次 `https://updates.kvmem.ai/v1/kvmem/latest`，
-用于在界面中提示新版本。控制台**绝不会自动下载或安装更新**。
+本地控制台默认在启动时及之后每小时判断是否需要向 `https://updates.kvmem.ai/v1/kvmem/latest` 检查更新。
+手动或自动检查成功后，UTC+8 当天不再发起自动请求。自动检查失败后至少间隔一小时再自动重试。
+控制台**绝不会自动下载或安装更新**。
 
-- **What is sent**: only the current KVMem `VERSION`, installed release package `channel` (e.g. `windows-x64-nvidia-unified`), OS `platform`, `mode` (`auto` or `manual`), and boolean deduplication flags `first_install` (`1`/`0`) and `first_version` (`1`/`0`). **No device/install ID, hardware serial, model path, prompt, or response is ever sent**, and the edge worker strips client IP addresses before logging aggregate version distribution.
+- **Request fields** are limited to version `v`, package `channel`, OS `platform`, `mode` (`auto` or `manual`), `first_install`, `first_version` and `active_gap_days`. The client sends **no device or installation ID, hardware details, IP field, date, timestamp, local path or conversation content**. The edge strips client IP addresses.
+- **Activity counts** use the UTC+8 calendar day stored in `%LOCALAPPDATA%\KVMem\updates\state.sqlite3` across releases. `active_gap_days` is `new` without history, `0` for the same day or a clock rollback, or the number of days since the previous successful check, capped at `31`. On upgrade, the last legacy automatic attempt supplies the initial day. Only HTTP 200 with a valid release response advances the day.
 - **Inspect locally**: the exact last request and response are saved in `%LOCALAPPDATA%\KVMem\updates\last_check.json` and can also be viewed in the console UI under **Update check → Last request details**.
 - **Disable automatic checks**:
   - Toggle off **Check for updates automatically** in the console UI (saved across releases in `%LOCALAPPDATA%\KVMem\updates\preferences.json`); or
@@ -75,7 +78,8 @@ is available. Updates are **never downloaded or installed automatically**.
 - Set `KVMEM_UPDATE_CHECK_URL` (HTTPS, or loopback HTTP for local testing) to override the update endpoint.
 - Implementation: `scripts/launcher/update_check.py`.
 
-- **发送内容**：仅包含当前 KVMem 版本（`VERSION`）、发行包通道（如 `windows-x64-nvidia-unified`）、操作系统、检查方式（`auto` / `manual`）以及布尔首次标记 `first_install`（`1`/`0`）和 `first_version`（`1`/`0`）。**不含任何设备/安装 ID、硬件序列号、模型路径或对话内容**；边缘节点会剥离客户端 IP，服务端仅用于返回版本信息与聚合版本分布。
+- **请求字段**仅含版本号 `v`、发行包通道 `channel`、系统 `platform`、检查方式 `mode`（`auto` 或 `manual`）、首次标记 `first_install` 和 `first_version`、活跃间隔 `active_gap_days`。**不上传设备或安装 ID、硬件信息、IP 字段、日期、时间戳、本地路径或对话内容**。边缘节点会剥离客户端 IP。
+- **活跃统计**使用各版本共用的 `%LOCALAPPDATA%\KVMem\updates\state.sqlite3` 中的 UTC+8 自然日。没有历史记录时 `active_gap_days` 为 `new`，同日或时钟回拨时为 `0`，其余情况为距上次成功检查的天数，最多为 `31`。升级时用旧版最后一次自动尝试的日期作为初值。只有收到 HTTP 200 并解析出有效版本信息后才会推进日期。
 - **本地自查**：最近一次实际发送的请求与返回结果会明文保存在 `%LOCALAPPDATA%\KVMem\updates\last_check.json`，也可直接在控制台「检查更新 → 查看最近一次请求」中查看。
 - **关闭自动检查**：
   - 在控制台界面（「启动配置」侧栏或「关于」页）关闭「自动检查更新」（跨版本保存在 `%LOCALAPPDATA%\KVMem\updates\preferences.json`）；或

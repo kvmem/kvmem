@@ -871,6 +871,7 @@
         specExtras.push(p.DmtpDir?`DMTP: ${p.DmtpDir}`:'DMTP: auto');
         if(p.DmtpWeights&&p.DmtpWeights!=='auto')specExtras.push(p.DmtpWeights);
       }
+      if(p.Backend==='polystrata'&&p.WorkerArgs?.includes('--batch-mtp'))specExtras.push(tr('并发 MTP','Batch MTP'));
       if(p.DraftScreen)specExtras.push('Draft Screen');
       if(p.Leviathan)specExtras.push('Leviathan');
       const specSummary=p.SpeculativeMode&&p.SpeculativeMode!=='none'
@@ -1863,8 +1864,8 @@
     const title = make('h2', {class:'s-title'}, tr('检查更新','Update check'));
     panel.append(title);
     const helpText = tr(
-      '默认开启。控制台每 24 小时最多自动向 updates.kvmem.ai 查询一次最新版本，请求仅包含当前版本号、安装包类型、操作系统、检查方式以及用于首次去重的布尔标记（first_install / first_version），不含设备 ID、硬件信息、模型路径或对话内容。服务端在边缘剥离客户端 IP，仅用于返回新版信息并聚合版本分布；不会自动下载或安装更新。',
-      'Enabled by default. At most once every 24 hours, the console queries updates.kvmem.ai for the latest version. Only the KVMem version, package channel, OS platform, check mode, and boolean first-run flags (first_install / first_version) are sent—never device IDs, hardware info, model paths, or prompts. The edge proxy strips client IPs and only returns release info and aggregates version distribution. Updates are never downloaded or installed automatically.');
+      '手动或自动检查成功后，UTC+8 当天不再自动检查。自动检查失败时，控制台会等待一小时再自动重试。请求只包含版本号、安装包类型、系统、检查方式、首次标记和用于活跃统计的间隔天数（active_gap_days，无历史记录时为 new，其余为 0–31）。不上传设备标识、硬件信息、日期、时间戳、路径或对话内容。边缘节点剥离 IP。不会自动下载或安装更新。',
+      'After a successful manual or automatic check, background checks pause until midnight UTC+8. Failed automatic checks can retry after an hour. Requests contain only version, package channel, OS, mode, first-run flags and the gap used to count activity (active_gap_days, new or 0–31). They exclude device IDs, hardware, dates, timestamps, paths and conversations. The edge strips IPs. Updates are never downloaded or installed automatically.');
     if (isAbout) {
       panel.append(make('p', {class:'s-small s-muted', style:'margin:6px 0 8px;line-height:1.55'}, helpText));
     } else {
@@ -1879,7 +1880,7 @@
     alertBox.append(alertTitle, alertNote, alertLink);
     const label = make('label', {style:'display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;margin:10px 0 8px'});
     const toggle = make('input', {type:'checkbox', 'data-update-check-toggle':'', style:'flex:none;margin:2px 0 0;width:16px;height:16px;accent-color:var(--s-info)'});
-    label.append(toggle, make('span', {}, tr('自动检查更新（每 24 小时最多 1 次）','Check for updates automatically (at most once per 24 h)')));
+    label.append(toggle, make('span', {}, tr('每天自动检查更新（UTC+8）','Check for updates daily (UTC+8)')));
     const actionRow = make('div', {style:'display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:wrap;margin:6px 0'});
     const checkBtn = make('button', {type:'button', class:'s-button', 'data-update-check-now':''}, tr('立即检查','Check now'));
     actionRow.append(checkBtn);
@@ -1918,8 +1919,8 @@
         invalid_endpoint: ['环境变量 KVMEM_UPDATE_CHECK_URL 无效，当前已停用。','Disabled because KVMEM_UPDATE_CHECK_URL is invalid.'],
         opt_out_file: ['自动检查已由本地 no_update_check 标记文件关闭。','Automatic checks disabled by local no_update_check marker file.'],
         preference_off: ['自动检查已关闭（跨版本保存；未开启时不发起后台请求）。','Automatic checks off (saved across releases; no background requests).'],
-        preference_on: ['自动检查已开启（跨版本保存；每 24 小时最多 1 次）。','Automatic checks enabled (saved across releases; at most once per 24 h).'],
-        default_on: ['默认开启（每 24 小时最多自动检查 1 次；可随时关闭）。','Enabled by default (at most once per 24 h; disable anytime).'],
+        preference_on: ['自动检查已开启，设置跨版本保存。','Automatic checks enabled. This setting applies across releases.'],
+        default_on: ['默认开启，可随时关闭。','Enabled by default. You can turn it off anytime.'],
       };
       const parts = [];
       if (state.checking) {
@@ -1934,8 +1935,8 @@
       parts.push(tr(...(policyNotes[state.source] || policyNotes.default_on)));
       statusEl.textContent = parts.join(' ');
       metaEl.textContent = state.endpoint_host
-        ? tr(`更新源：${state.endpoint_host} · 仅含版本、安装包类型与平台，无设备标识`,
-             `Endpoint: ${state.endpoint_host} · Version, package channel, and platform only; no device ID`)
+        ? tr(`更新源：${state.endpoint_host} · 不上传设备标识或时间戳`,
+             `Endpoint: ${state.endpoint_host} · No device IDs or timestamps sent`)
         : '';
       if (state.last_request) {
         jsonPre.textContent = JSON.stringify({
@@ -2170,7 +2171,10 @@
     const sinkInput=field(panels[0],p,'SinkTokens','保留开头 · tokens','Keep prefix · tokens','number',null,keepNote);
     const recentInput=field(panels[0],p,'RecentTokens','保留最近 · tokens','Keep recent · tokens','number',null,keepNote);
     sinkInput.required=false;recentInput.required=false;
-    const retained=field(panels[0],{...p,RetainedSessions:poly?Math.max(0,p.RetainedSessions-1):p.RetainedSessions},'RetainedSessions','额外保留的空闲会话','Idle sessions to retain','number',null,['不含活动会话；PolyStrata 当前运行槽之外的历史保留目标，实际数量还受共享内存预算约束。','Excludes active sessions. Retention is also bounded by the shared memory budget.']);
+    const retentionHelp=poly?
+      ['不含活动会话。多路并发时，空闲会话数不足会自动提高到并发数。降低并发不会减少保留数，实际保留量受共享内存预算限制。','Excludes the active session. With concurrent requests, the launcher raises this limit to at least the concurrency setting. Lowering concurrency keeps the limit. Actual retention depends on shared memory.']:
+      ['不含活动会话，实际保留量受共享内存预算限制。','Excludes active sessions. Retention is also bounded by the shared memory budget.'];
+    const retained=field(panels[0],{...p,RetainedSessions:poly?Math.max(0,p.RetainedSessions-1):p.RetainedSessions},'RetainedSessions','额外保留的空闲会话','Idle sessions to retain','number',null,retentionHelp);
     if(poly){retained.dataset.idleSessions='true';retained.max='15';}
     const recallSection=(zh,en,noteZh,noteEn)=>{
       const box=make('section',{class:'l-recall-section l-wide'}),head=make('div',{class:'l-recall-heading'}),title=make('h3',{class:'s-title'},tr(zh,en));
@@ -2246,7 +2250,7 @@
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
       ['none',tr('关闭','Off')],['mtp','MTP'],...(poly?[['dmtp','Qwen4 DMTP']]:[]),['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
-    ],poly?['Qwen4 / Qwen3.5 MoE 默认使用内置 MTP，也可显式指定外部同架构 MTP GGUF 覆盖内置头；Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','Qwen4 / Qwen3.5 MoE use embedded MTP by default, or an optional external homogeneous MTP GGUF to override it. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
+    ],poly?['选择 MTP 后，Qwen4 / Qwen3.5 MoE 默认使用内置头，也可指定同架构 MTP GGUF。Qwen4 并发 MTP 默认关闭。使用 CUDA、Q8_0 KV、内置 MTP 和 2–8 路并发时，可在原生启动参数数组中添加 "--batch-mtp"。Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','MTP uses the embedded Qwen4 / Qwen3.5 MoE head unless overridden with a matching GGUF. Qwen4 batch MTP defaults to off. To enable it with CUDA, Q8_0 KV, embedded MTP and 2–8 slots, add "--batch-mtp" to the native argument array. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
     for(const option of specMode.options)option.disabled=!specModes[option.value];
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
@@ -2372,6 +2376,19 @@
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
     const concurrency=field(panels[5],p,'Concurrency','同时处理的请求数（可选）','Simultaneous requests (optional)','number',null,(n||rad)?['范围 1–8；留空为 1。并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. More concurrent requests require more KV and VRAM.']:['范围 1–8；留空为 1。当前控制台使用单卡；并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. This console uses one GPU; more concurrent requests require more KV and VRAM.']);concurrency.min='1';concurrency.max='8';
+    if(poly){
+      const raiseIdleRetention=()=>{
+        if(configurationLocked()||!concurrency.validity.valid||!retained.validity.valid)return;
+        const count=concurrency.valueAsNumber;
+        // The UI counts idle sessions. Draft and launch serialization add the active owner.
+        if(count>1&&retained.valueAsNumber<count)retained.valueAsNumber=count;
+      };
+      concurrency.addEventListener('input',raiseIdleRetention);
+      concurrency.addEventListener('change',raiseIdleRetention);
+      // Wait for a committed edit so users can type two-digit limits.
+      retained.addEventListener('change',raiseIdleRetention);
+      raiseIdleRetention();
+    }
     credentialField(panels[5],p);
     const serviceAdvanced=make('details',{class:'l-advanced l-wide'});serviceAdvanced.append(make('summary',{},tr('高级 · 服务标识与日志','Advanced · Service identity & logs')));const serviceFields=make('div',{class:'l-fields l-service-fields'});serviceAdvanced.append(serviceFields);panels[5].append(serviceAdvanced);
     const alias=field(serviceFields,p,'ModelAlias','API 模型别名（可选）','API model alias (optional)','text',null,['填写客户端要使用的固定名称。留空时，启动后在监控里查看服务名称。','Enter a stable name for API clients. When blank, see the served name in the monitor after startup.']);

@@ -2,6 +2,13 @@
 #include "kvmem/raw_kv_store.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT)
+#include <cuda.h>
+#endif
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT) && \
+    (!defined(CUDART_VERSION) || CUDART_VERSION < 12080)
+#define KVMEM_CUDA_STREAM_EVENT_PROBE 1
+#endif
 #include <math_constants.h>
 #include <algorithm>
 #include <array>
@@ -156,10 +163,22 @@ __global__ void pack_current_query(const unsigned char* input, half* output, uns
 struct PageSoftmaxCuda::Impl {
     int device;
     cudaStream_t stream=nullptr;
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+    cudaEvent_t probe=nullptr;
+#endif
     Buffer queries,means,logits,norms,output;
     uint32_t max_batch=64;
     explicit Impl(int device):device(device) {
-        DeviceBinding binding(device); checked(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        DeviceBinding binding(device);
+        checked(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+        const cudaError_t err=cudaEventCreateWithFlags(&probe,cudaEventDisableTiming);
+        if (err!=cudaSuccess) {
+            cudaStreamDestroy(stream);
+            stream=nullptr;
+            checked(err);
+        }
+#endif
     }
     ~Impl() {
         DeviceBinding binding(device);
@@ -169,6 +188,9 @@ struct PageSoftmaxCuda::Impl {
             if(buffer->data && !buffer->borrowed) cudaFree(buffer->data);
             buffer->data=nullptr; buffer->capacity=0;
         }
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+        if (probe) cudaEventDestroy(probe);
+#endif
         cudaStreamDestroy(stream);
     }
 };
@@ -232,7 +254,7 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
     w.norms.reserve(size_t(batch)*q.query_heads*2*sizeof(float));
     w.output.reserve(blocks*sizeof(float));
     checked(cudaMemsetAsync(w.output.data,0,blocks*sizeof(float),w.stream));
-    std::vector<half> host_means(blocks*kw),host_query(size_t(batch)*qw);
+    std::vector<uint16_t> host_means(blocks*kw),host_query(size_t(batch)*qw);
     std::vector<float> key(kw),scores(blocks);
     for(uint32_t layer=0;layer<q.layers;++layer) {
         if(!q.layer_rows[layer]) continue;
@@ -243,7 +265,7 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
                 begin/keys.config().block_tokens>UINT32_MAX || !keys.has_block(uint32_t(begin/keys.config().block_tokens)))
                 throw std::invalid_argument("page softmax CUDA stale index extent");
             keys.mean_k(uint32_t(begin/keys.config().block_tokens),layer,key.data());
-            for(size_t d=0;d<kw;++d) host_means[j*kw+d]=__float2half_rn(recall_fp16(key[d]));
+            pack_recall_fp16(key.data(),host_means.data()+j*kw,kw);
         }
         checked(cudaMemcpyAsync(w.means.data,host_means.data(),blocks*kw*sizeof(half),cudaMemcpyHostToDevice,w.stream));
         for(uint32_t first=0;first<q.layer_rows[layer];first+=batch) {
@@ -251,7 +273,7 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
             const auto* base=q.layer_data ? q.layer_data[layer] : q.data+size_t(layer)*q.rows*qw;
             if(!base) throw std::invalid_argument("page softmax CUDA missing active layer storage");
             const auto* input=base+size_t(first)*qw;
-            for(size_t d=0;d<size_t(rows)*qw;++d) host_query[d]=__float2half_rn(recall_fp16(input[d]));
+            pack_recall_fp16(input,host_query.data(),size_t(rows)*qw);
             checked(cudaMemcpyAsync(w.queries.data,host_query.data(),size_t(rows)*qw*sizeof(half),cudaMemcpyHostToDevice,w.stream));
             const int distributions=int(rows*q.query_heads);
             page_logits<<<dim3(unsigned((blocks+3)/4),unsigned(distributions)),128,0,w.stream>>>(
@@ -307,17 +329,40 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
         throw std::length_error("native CUDA Query exceeds planned logits range");
     auto& w=*impl_; DeviceBinding binding(w.device);
     auto stream=static_cast<cudaStream_t>(producer_stream);
-    int stream_device=-1;
-#if defined(__HIP_PLATFORM_AMD__)
-    checked(hipStreamGetDevice(stream,&stream_device));
-#else
-    checked(cudaStreamGetDevice(stream,&stream_device));
-#endif
-    if (stream_device!=w.device) throw std::invalid_argument("native Query stream belongs to a different device");
+    // Reject captured streams before any device operation that could
+    // invalidate capture. Callers can still end their graph normally.
     cudaStreamCaptureStatus capture=cudaStreamCaptureStatusNone;
     checked(cudaStreamIsCapturing(stream,&capture));
     if (capture!=cudaStreamCaptureStatusNone)
         throw std::invalid_argument("native Query selection requires an eager CUDA boundary");
+#if defined(KVMEM_CUDA_STREAM_EVENT_PROBE)
+    // Older runtimes cannot query the stream device. Recording requires the
+    // stream and the event created on the scorer device to share a context.
+    const cudaError_t err=cudaEventRecord(w.probe,stream);
+    if (err==cudaErrorInvalidResourceHandle) {
+        (void)cudaGetLastError();
+        throw std::invalid_argument("native Query stream does not match the scoring CUDA context");
+    }
+    checked(err);
+#else
+    int stream_device=-1;
+#if defined(__HIP_PLATFORM_AMD__)
+    checked(hipStreamGetDevice(stream,&stream_device));
+#elif defined(KVMEM_CUDA_CHECK_STREAM_CONTEXT)
+    // Opt-in for native owners of explicit streams. On older CUDA 12
+    // drivers the runtime may export cudaStreamGetDevice but return
+    // cudaErrorCallRequiresNewerDriver. Check both the actual context and
+    // its bound device before touching any producer or scorer storage.
+    CUcontext owner=nullptr,current=nullptr;
+    if (!stream || cuStreamGetCtx(stream,&owner)!=CUDA_SUCCESS ||
+        cuCtxGetCurrent(&current)!=CUDA_SUCCESS || !current || owner!=current ||
+        cuCtxGetDevice(&stream_device)!=CUDA_SUCCESS)
+        throw std::invalid_argument("native Query stream must belong to the current CUDA context");
+#else
+    checked(cudaStreamGetDevice(stream,&stream_device));
+#endif
+    if (stream_device!=w.device) throw std::invalid_argument("native Query stream belongs to a different device");
+#endif
 #if defined(__HIP_PLATFORM_AMD__)
     hipPointerAttribute_t attributes{};
     checked(hipPointerGetAttributes(&attributes,q.data));
@@ -346,13 +391,13 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
             throw std::invalid_argument("native Query aliases the scorer workspace");
     }
     std::vector<double> result(n,0);
-    std::vector<half> host_means(blocks*kw);
+    std::vector<uint16_t> host_means(blocks*kw);
     std::vector<float> key(kw),scores(blocks);
     StreamDrain drain{stream}; // before host staging is released, including errors
     if (blocks) {
         for (size_t j=0;j<blocks;++j) {
             keys.mean_k(uint32_t(frame.starts[enabled[j]]/block_tokens),q.layer,key.data());
-            for (size_t d=0;d<kw;++d) host_means[j*kw+d]=__float2half_rn(recall_fp16(key[d]));
+            pack_recall_fp16(key.data(),host_means.data()+j*kw,kw);
         }
         checked(cudaMemcpyAsync(w.means.data,host_means.data(),blocks*kw*sizeof(half),cudaMemcpyHostToDevice,stream));
         checked(cudaMemsetAsync(w.output.data,0,blocks*sizeof(float),stream));

@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 #include <cstddef>
 #include <cstdint>
@@ -107,6 +108,8 @@ public:
     uint64_t remaining() const noexcept { return remaining_; }
     HostKvRecord allocate(size_t bytes, const void * source = nullptr);
 private:
+    using Writer = std::function<void(uint8_t *, size_t)>;
+    HostKvRecord allocate_impl(size_t, const void *, const Writer *);
     friend class HostKvStorage;
     HostKvReservation(std::shared_ptr<detail::HostKvAccount>, uint64_t bytes);
     void release() noexcept;
@@ -120,6 +123,9 @@ public:
     HostKvStorage(uint64_t capacity_bytes, std::shared_ptr<SpillFile> spill);
     HostKvReservation reserve(uint64_t bytes);
     HostKvRecord allocate(size_t bytes, const void * source = nullptr);
+    // Fill a private record synchronously before publishing it. The writer
+    // must initialize all bytes. Failure releases the capacity charge.
+    HostKvRecord allocate_filled(size_t bytes, const std::function<void(uint8_t *, size_t)> & writer);
     // Account identity, not byte/content identity. Empty records are not owned.
     bool owns(const HostKvRecord & record) const noexcept;
     uint64_t charged_bytes() const;

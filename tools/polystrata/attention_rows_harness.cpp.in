@@ -36,6 +36,7 @@ struct AttnSeqs {
     int tokens[kMax]{};
 };
 enum class KvFmt { kFp16, kQ8_0, kQ4_0 };
+enum class BasinHotQuant { kFp16, kQ8_0 };
 struct Memory {
     int64_t removed = 0;
     int64_t compact_position(int64_t p) const { return p - removed; }
@@ -93,9 +94,11 @@ void attend(const float* q, uint16_t*, uint16_t*, int64_t pos, int n, float*, in
 }
 
 struct Engine {
-    int capacity = 2048, bound_ = 0;
+    int capacity = 2048, bound_ = 0, snap_dtype_ = 0;
     int64_t pos_ = 0;
     bool memory_ready_ = false;
+    bool memory_step_capture_ = false;
+    std::array<int, 1> layers_{};
     Memory memories[3]; Memory* memory_ = nullptr;
     int cache_capacity() const { return capacity; }
     int64_t cache_position() const { return memory_ ? memory_->compact_position(pos_) : pos_; }
@@ -125,8 +128,13 @@ struct Qwen35 : Engine {
     struct BasinKvPool {
         struct Config { int block_size = 64; };
         int resident_tokens() const { return 0; }
+        BasinHotQuant hot_quant() const { return BasinHotQuant::kFp16; }
         uint16_t* hot_k(int) { return nullptr; }
         uint16_t* hot_v(int) { return nullptr; }
+        int8_t* hot_k_q8(int) { return nullptr; }
+        uint16_t* hot_k_scale(int) { return nullptr; }
+        int8_t* hot_v_q8(int) { return nullptr; }
+        uint16_t* hot_v_scale(int) { return nullptr; }
         const long long* d_eff_pos(int) { return nullptr; }
         Config config() const { return {}; }
         int64_t effective_pos(int64_t p) const { return p; }
@@ -147,12 +155,12 @@ struct Qwen35 : Engine {
     void* seq_buf(int, const void* p) { return const_cast<void*>(p); }
     int head_key(int il, int n) const;
     void attn_rows(Block& B, int il, int n);
-    std::vector<int> graph_key(const std::vector<Row>& rows, bool with_guesses) {
+    std::vector<int> graph_key(const std::vector<Row>& rows, bool with_guesses,
+                               const std::vector<int>& step_head_keys = {}) {
         const int R=int(rows.size()), il=0;
-        std::vector<int> key, rseq;
+        std::vector<int> key, rseq, rsnap_slot;
         std::vector<int64_t> at;
-        std::vector<void*> rsnap;
-        for (const Row& r: rows) { rseq.push_back(r.seq); at.push_back(r.pos); rsnap.push_back(r.snap); }
+        for (const Row& r: rows) { rseq.push_back(r.seq); at.push_back(r.pos); rsnap_slot.push_back(r.snap ? 1 : 0); }
         int guess=0; const int* guesses=with_guesses ? &guess : nullptr;
         const auto use=[&](int s) { bound_=s; memory_=sequence_memory(s); };
         @GRAPH_KEY@
@@ -204,6 +212,21 @@ int main() {
                     engine.bound_=rows.back().seq; engine.memory_=engine.sequence_memory(engine.bound_);
                     engine.pos_=rows.back().pos-(window-1);
                     const auto key=engine.graph_key(rows,window==2);
+                    if (memory) {
+                        std::vector<int> heads;
+                        for (const auto& row : rows) {
+                            engine.memory_=engine.sequence_memory(row.seq);
+                            engine.pos_=row.pos;
+                            heads.push_back(engine.head_key(0,1));
+                        }
+                        engine.memory_step_capture_=true;
+                        auto cached=engine.graph_key(rows,false,heads);
+                        engine.memory_step_capture_=false;
+                        if (cached.size()!=key.size() || key.at(1)!=0 || cached.at(1)!=1)
+                            throw std::runtime_error("step capture must use a separate graph");
+                        cached[1]=0;
+                        if (cached!=key) throw std::runtime_error("precomputed per-slot key mismatch");
+                    }
                     launches.clear();
                     engine.attn_rows(engine.blocks_[0],0,int(rows.size()));
                     const int per_sequence=path==1?2:1;
