@@ -160,6 +160,17 @@ void LayerwiseQueryRequest::projected(const LayerwiseQueryIdentity& i, uint64_t 
         }
     } catch (...) { abort(); throw; }
 }
+void LayerwiseQueryRequest::projected_indexer(const LayerwiseQueryIdentity& i, uint32_t model,
+                                                const IndexerScores& scores) {
+    check(i); require(LayerwiseRequestPhase::Projecting);
+    if (current().model_layer != model || !scoring_)
+        fail(MemoryErrorCode::InvalidPlan,"unexpected native indexer layer");
+    try {
+        progress_.projected(i,model,i.evaluation.begin,i.evaluation.end-i.evaluation.begin);
+        scoring_->indexer(i,scores);
+    } catch (...) { abort(); throw; }
+}
+
 void LayerwiseQueryRequest::projected_native(const LayerwiseQueryIdentity& i, uint64_t begin,
     NativeCurrentLayerQuery q, const LayerwiseQuerySelection::NativeScorer& scorer) {
     check(i); require(LayerwiseRequestPhase::Projecting);

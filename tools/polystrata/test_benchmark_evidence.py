@@ -103,9 +103,15 @@ class EvidenceTest(unittest.TestCase):
                'KVMEM_LAYER_Q layer=7 ordinal=1 projection_begin=47040 rows=159 user_rows=130 '
                'source=pre_rope_gpu picks=1 history=4096\n'
                'KVMEM_LAYER_ACCEPT layers=2 frontier=47199 projected=318 attended=318 scored=260 probe=0 replay=0\n')
-        def verify(text, cached=47008):
-            return verify_layerwise_question(text, 47199, cached, 32, [3, 7], (47060, 47190))
+        def verify(text, cached=47008, scorer='mean_k'):
+            return verify_layerwise_question(text, 47199, cached, 32, [3, 7], (47060, 47190), scorer)
         self.assertEqual(verify(log)['distinct_maps'], 2)
+        qsa = log.replace('pre_rope_gpu', 'qsa_indexer')
+        self.assertEqual(verify(qsa, scorer='qsa_indexer')['distinct_maps'], 2)
+        with self.assertRaises(ValueError):
+            verify(qsa)
+        with self.assertRaises(ValueError):
+            verify(log.replace('pre_rope_gpu', 'qsa_indexer', 1), scorer='qsa_indexer')
         lines = log.splitlines(keepends=True)
         for invalid in (log.replace('47040', '47054'), log.replace('user_rows=130', 'user_rows=159'),
                         log.replace('bound=47040', 'bound=47054'), log.replace('pages=128', 'pages=127'),

@@ -76,14 +76,20 @@ def main():
     (build / 'policy-plan.log').write_text(plan, encoding='utf-8')
     print(plan)
     compilations = [line.replace('\\', '/') for line in plan.splitlines() if 'Building ' in line]
-    # Keep the original two policy and 26 host translation unit limits. Only
-    # the three portable capture sources may extend this plan, including on
-    # incremental builds where some or all of them are already up to date.
+    # Keep the two policy and 26 host limits. Account for the indexer and
+    # the three portable capture sources individually, even on partial builds.
     remaining = {'/ninfer_dflash_conditioning_host.dir/': 2, '/kvmem.dir/src/host/': 26}
     capture = {f'/kvmem.dir/third_party/kvmem-vllm/src/{name}.cpp'
                for name in ('kvmem_repository', 'kvmem_repository_gc', 'kvmem_gc')}
+    indexer = '/kvmem.dir/src/host/qsa_indexer.cpp'
+    indexer_seen = False
     for line in compilations:
         if 'Building CXX object ' in line:
+            if line.endswith((indexer + '.o', indexer + '.obj')):
+                if indexer_seen:
+                    raise RuntimeError('duplicate QSA indexer in policy plan')
+                indexer_seen = True
+                continue
             target = next((key for key in remaining if key in line), None)
             if target and remaining[target]:
                 remaining[target] -= 1

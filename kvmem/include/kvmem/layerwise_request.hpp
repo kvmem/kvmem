@@ -51,6 +51,7 @@ public:
     // Full native evaluation tile. Only its intersection with the explicit
     // user Query enters scoring; template/header/trailer rows remain unscored.
     void projected(const LayerwiseQueryIdentity&, uint64_t begin, CurrentLayerQuery);
+    void projected_indexer(const LayerwiseQueryIdentity&, uint32_t model, const IndexerScores&);
     void projected_native(const LayerwiseQueryIdentity&, uint64_t begin,
                           NativeCurrentLayerQuery, const LayerwiseQuerySelection::NativeScorer&);
     const LayerWorkingSetPlan& prepare_restore(const LayerwiseQueryIdentity&);

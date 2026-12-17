@@ -147,7 +147,9 @@ def run(args):
         if not cached or end != expected[1] + len(encode(TRAILER)):
             raise ValueError('Question missed the conversation cache or the template differs')
         if args.strategy == 'layerwise':
-            proof = verify_layerwise_question(result['native'], end, cached, args.block, range(3, 40, 4), expected)
+            proof = verify_layerwise_question(result['native'], end, cached, args.block, range(3, 40, 4),
+                                              expected, args.layerwise_query_scorer)
+            proof['query_scorer'] = args.layerwise_query_scorer
         else:
             proof = verify_question_query(result['native'], end, cached, 512, 2048)
             if proof['query_span'][:2] != expected:
@@ -170,6 +172,7 @@ if __name__ == '__main__':
     parser.add_argument('--alias', default='kvmem-polystrata-qwen4')
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--strategy', choices=('layerwise', 'legacy'), default='layerwise')
+    parser.add_argument('--layerwise-query-scorer', choices=('mean_k', 'qsa_indexer'), default='mean_k')
     parser.add_argument('--block', type=int, choices=(32, 64), default=32)
     parser.add_argument('--worker-log', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
