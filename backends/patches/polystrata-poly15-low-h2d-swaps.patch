@@ -1,0 +1,25 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 85b89a2f0ec48374b2a8c40dc3d71bdd02c46faf..09b9dd3f70b1f2916c9eaa905b363b53b6b711c0 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -9938,9 +9938,19 @@ void Engine::load(const Options& o) {
+         int swaps = default_swaps();
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+         if (trim_stack_ && !all_cached() && !freeze_experts_) {
++            constexpr double low_bandwidth_gbps = 10.0;
+             h2d_gbps_ = probe_h2d_gbps();
++            // A transient slow first copy can also occur on a fast link. Require two valid low probes.
++            bool confirmed_low = false;
++            if (h2d_gbps_ > 0.0 && h2d_gbps_ < low_bandwidth_gbps) {
++                const double retry = probe_h2d_gbps();
++                std::fprintf(stderr, "strata-poly: PCIe H2D low bandwidth check: %.3f GB/s, retry %.3f GB/s\n",
++                             h2d_gbps_, retry);
++                confirmed_low = retry > 0.0 && retry < low_bandwidth_gbps;
++                h2d_gbps_ = std::max(h2d_gbps_, retry);
++            }
+             if (h2d_gbps_ > 0.0 && h2d_gbps_ < 50.0) {
+-                swaps = std::max(8, (int) std::lround((double) swaps * h2d_gbps_ / 50.0));
++                swaps = confirmed_low ? 1 : std::max(8, (int) std::lround((double) swaps * h2d_gbps_ / 50.0));
+                 std::fprintf(stderr, "strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe %.1f GB/s -> expert swaps %d "
+                                      "(base %d)\n",
+                              h2d_gbps_, swaps, default_swaps());
