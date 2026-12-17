@@ -23,13 +23,17 @@ in-place Q8_0 planar repacking (`STRATA_POLY_Q8_PLANES=1`), and linear RO15 read
 Tensor Core MMA vs scalar MMVQ rounding differences. On Windows KVMem builds, CPU worker threads
 preserve the `KVMEM_POLY_SPINS` (default 8,000 iterations) short spin policy rather than upstream's
 2,500 us busy-spin default to avoid contention with Qwen4's 32-thread PLE gather pool; set
-`STRATA_POLY_CPU_SPIN_US=N` (>0) explicitly to opt in to microsecond spinning. On Windows managed
-KVMem launches, Qwen4 uses a hybrid PLE path by default: long-context prefill keeps upstream's
-memory-mapped 32-thread gather while small decode windows (`<= 16` rows, including solo AR/DMTP and
-batched decode) read PLE rows through `DirectIoReader` (`FILE_FLAG_RANDOM_ACCESS`) with inline
-dequantization and DMTP prefix prefetch, avoiding mmap readahead amplification without sacrificing
-prefill throughput (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to disable, or pass `--ple-direct` /
-`STRATA_PLE_DIRECT=auto` to also use the unbuffered direct row cache for prefill).
+`STRATA_POLY_CPU_SPIN_US=N` (>0) explicitly to opt in to microsecond spinning. On Windows managed KVMem launches (`tools/polystrata/server.py` and the local console),
+`STRATA_POLY_AUTO_PLE_DIRECT=1` is enabled by default alongside `STRATA_POLY_MIRROR=0`: Qwen4
+prefill automatically switches to `--ple-direct` (unbuffered direct row reader with a ~100 MiB
+cache) when host-resident model bytes (`gguf_bytes - free_vram`) plus `4 GiB` headroom exceed
+available host RAM—preserving host RAM for cold experts and KVMem history on 16–32 GB hosts—while
+ample-RAM hosts keep upstream's memory-mapped 32-thread gather for prefill. Small decode windows
+(`<= 16` rows, including solo AR/DMTP and batched decode) read PLE rows through `DirectIoReader`
+(`FILE_FLAG_RANDOM_ACCESS`) with inline dequantization and DMTP prefix prefetch in both modes,
+avoiding mmap readahead amplification (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to disable). Pass
+`--ple-mmap`, set `STRATA_POLY_AUTO_PLE_DIRECT=0`, or set `STRATA_PLE_DIRECT=0|1|auto` explicitly
+to override prefill PLE selection; direct `strata-poly` invocations keep upstream's opt-in default.
 
 Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) use F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
 Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0

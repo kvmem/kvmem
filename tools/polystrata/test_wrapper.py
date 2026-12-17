@@ -28,6 +28,8 @@ class WrapperTest(unittest.TestCase):
             env.pop("STRATA_FATTN", None)
             env.pop("STRATA_FDEC", None)
             env.pop("STRATA_POLY_MIRROR", None)
+            env.pop("STRATA_POLY_AUTO_PLE_DIRECT", None)
+            env.pop("STRATA_PLE_DIRECT", None)
             def run(extra):
                 return subprocess.run(command+extra, capture_output=True, text=True, env=env,
                                       creationflags=0x08000000 if os.name == "nt" else 0)
@@ -36,6 +38,7 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FATTN'], '1')
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FDEC'], '1')
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_POLY_MIRROR'], '0')
+            self.assertEqual(json.loads(valid.stdout)['env']['STRATA_POLY_AUTO_PLE_DIRECT'], '1')
             native_args = json.loads(valid.stdout)['args']
             self.assertNotIn('--kvmem-cache-min-tokens',native_args)
             for minimum in ('0','4095','4096','4097','2147483647'):
@@ -57,15 +60,39 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(joined.returncode, 0, joined.stderr)
                 self.assertIn(option, json.loads(joined.stdout)['args'])
                 self.assertNotIn('--ram-experts-mib', json.loads(joined.stdout)['args'])
-            env.update(STRATA_FATTN='0', STRATA_FDEC='0', STRATA_POLY_MIRROR='1')
+            env.update(STRATA_FATTN='0', STRATA_FDEC='0', STRATA_POLY_MIRROR='1', STRATA_POLY_AUTO_PLE_DIRECT='0')
             disabled = run([])
             self.assertEqual(disabled.returncode, 0, disabled.stderr)
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FATTN'], '0')
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FDEC'], '0')
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_POLY_MIRROR'], '1')
+            self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_POLY_AUTO_PLE_DIRECT'], '0')
             env.pop('STRATA_FATTN')
             env.pop('STRATA_FDEC')
             env.pop('STRATA_POLY_MIRROR')
+            env.pop('STRATA_POLY_AUTO_PLE_DIRECT')
+            for ple_mode in ('0', 'auto', '1'):
+                env['STRATA_PLE_DIRECT'] = ple_mode
+                explicit_ple = run([])
+                self.assertEqual(explicit_ple.returncode, 0, explicit_ple.stderr)
+                self.assertEqual(json.loads(explicit_ple.stdout)['env']['STRATA_POLY_AUTO_PLE_DIRECT'], '0')
+            env.pop('STRATA_PLE_DIRECT')
+            env['STRATA_POLY_AUTO_PLE_DIRECT'] = '1'
+            mmap_flag = run(['--', '--ple-mmap'])
+            self.assertEqual(mmap_flag.returncode, 0, mmap_flag.stderr)
+            self.assertEqual(json.loads(mmap_flag.stdout)['env']['STRATA_POLY_AUTO_PLE_DIRECT'], '0')
+            self.assertIn('--ple-mmap', json.loads(mmap_flag.stdout)['args'])
+            direct_flag = run(['--', '--ple-direct'])
+            self.assertEqual(direct_flag.returncode, 0, direct_flag.stderr)
+            self.assertNotIn('STRATA_POLY_AUTO_PLE_DIRECT', json.loads(direct_flag.stdout)['env'])
+            self.assertIn('--ple-direct', json.loads(direct_flag.stdout)['args'])
+            last_mmap = run(['--', '--ple-direct', '--ple-mmap'])
+            self.assertEqual(last_mmap.returncode, 0, last_mmap.stderr)
+            self.assertEqual(json.loads(last_mmap.stdout)['env']['STRATA_POLY_AUTO_PLE_DIRECT'], '0')
+            last_direct = run(['--', '--ple-mmap', '--ple-direct'])
+            self.assertEqual(last_direct.returncode, 0, last_direct.stderr)
+            self.assertNotIn('STRATA_POLY_AUTO_PLE_DIRECT', json.loads(last_direct.stdout)['env'])
+            env.pop('STRATA_POLY_AUTO_PLE_DIRECT')
             for scorer in ('page-softmax', 'meanq-cosine'):
                 for alpha in ('0', '0.2'):
                     for history in ('--lrfu', '--no-lrfu'):
@@ -111,6 +138,7 @@ class WrapperTest(unittest.TestCase):
                     capture_output=True,encoding='oem',env=env,creationflags=0x08000000)
                 self.assertEqual(launched.returncode,0,launched.stderr)
                 shared = json.loads(launched.stdout[launched.stdout.index('{'):])
+                self.assertEqual(shared['environment']['STRATA_POLY_AUTO_PLE_DIRECT'], '1')
                 self.assertEqual(shared['token_settings']['block_tokens'],32)
                 self.assertEqual(shared['token_settings']['effective'],dict(Budget=9984,Reserve=992,Prefill=992,SinkTokens=128,RecentTokens=128,Context=262144))
                 self.assertEqual(len(shared['token_settings']['adjustments']),5)

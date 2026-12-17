@@ -19,6 +19,24 @@ from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_fea
 from launcher.worker import probe_worker
 
 
+def ple_direct_env(extra_args, *, environ=None):
+    """Default STRATA_POLY_AUTO_PLE_DIRECT=1 so Windows Qwen4 preserves host RAM when tight.
+
+    Explicit CLI flags (--ple-mmap / --ple-direct) override environment variables (last flag
+    wins), matching strata-poly's argument parser. Explicit STRATA_POLY_AUTO_PLE_DIRECT or
+    STRATA_PLE_DIRECT environment values are preserved without overriding them.
+    """
+    env_map = os.environ if environ is None else environ
+    ple_flags = [arg for arg in extra_args if arg in ("--ple-mmap", "--ple-direct")]
+    if ple_flags:
+        return {"STRATA_POLY_AUTO_PLE_DIRECT": "0"} if ple_flags[-1] == "--ple-mmap" else {}
+    if "STRATA_POLY_AUTO_PLE_DIRECT" in env_map:
+        return {"STRATA_POLY_AUTO_PLE_DIRECT": env_map["STRATA_POLY_AUTO_PLE_DIRECT"]}
+    if env_map.get("STRATA_PLE_DIRECT"):
+        return {"STRATA_POLY_AUTO_PLE_DIRECT": "0"}
+    return {"STRATA_POLY_AUTO_PLE_DIRECT": "1"}
+
+
 def batch_optimization_env(args, model_arch, *, windows):
     """Resolve worker-only defaults once per launch, after GGUF and draft selection."""
     overrides = {key: os.environ[key] for key in (
@@ -618,6 +636,7 @@ def main():
                 "STRATA_POLY_MIRROR": os.environ.get("STRATA_POLY_MIRROR", "0")},
         "warm_start": False, "kvmem_default_max_tokens": args.max_tokens or None,
     }
+    config["env"].update(ple_direct_env(extra))
     config["env"].update(batch_optimization_env(args, model_arch, windows=os.name == "nt"))
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
