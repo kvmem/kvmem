@@ -52,6 +52,20 @@ eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
 KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
 `KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
 
+## Automatic expert uploads on CUDA
+
+When stack trimming is active and the expert cache is partial and unfrozen,
+the engine measures host-to-device bandwidth at startup. A positive result
+below 10 GB/s triggers one more probe. If both results are positive and
+below 10 GB/s, the engine allows one expert upload in flight during decode.
+Several uploads can still finish during one token.
+
+Otherwise the engine retains the existing scaling rule using the faster valid
+measurement. Below 50 GB/s it rounds the model default times the measured
+bandwidth divided by 50, with a minimum of eight. At or above 50 GB/s or
+if the initial probe fails, it keeps the model default. An explicit
+`--expert-swaps N` (including zero) bypasses probing.
+
 ## CPU expert waits on Windows CUDA and HIP
 
 On Windows, KVMem uses the same wait policy for NVIDIA CUDA and AMD HIP.
