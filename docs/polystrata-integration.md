@@ -217,7 +217,7 @@ rounding rules. The host tests check every finite binary16 value and rounding bo
 
 ## Layerwise on CUDA Qwen4
 
-The patch series installs `native-layerwise` after `worker-spin`.
+The patch series extends `native-layerwise` with `qsa-indexer`.
 Legacy remains the default in the worker, launcher and UI. Discovering
 Layerwise support leaves the selected strategy unchanged. The profile qualifies
 one CUDA device, one active text request, `qwen4exp`, F16 or Q8_0 KV,
@@ -262,16 +262,22 @@ leave one page of R. Question pages and sink must leave a rolling page
 in B. The worker rejects oversized evaluations before changing owner.
 It never clips the user interval to the Legacy query limit.
 
-A first message containing both a long archive and a trailing instruction
-starts near the beginning of the prompt. It takes the streaming
-`mode=prefill` path, with no cold selection at the trailing instruction.
-For question-driven recall, send the archive first and ask the question
+For a first text request longer than B + R with one user message and
+optional system or developer messages, the frontend can infer a trailing
+task. It looks for a task label, a final question line or the last
+paragraph within the suffix that fits the aligned evaluation and page
+budget. It keeps the full prompt and falls back to the admissible tail
+when no boundary is found. If no tail fits, the original Query remains
+in effect. An explicit `kvmem_query` always takes precedence. A reasoning
+continuation that outgrows the inferred projection drops that inference.
+
+For recall measurements, send the archive first and ask the question
 in a separate user turn in the same conversation. Check actual prefix
 reuse, `mode=current_q` and the per-layer Q records. See the
 [dense enumeration comparison](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)
 for measured differences and the limits of sparse-index coverage.
 
-Each attention layer consumes its normalized pre-RoPE Q on the producer
+By default each attention layer consumes its normalized pre-RoPE Q on the producer
 stream. The common page-softmax scorer reads only real question rows.
 Each layer gets one independent chronological view. Retained stripes
 move on device and only missing K, V, scales and pooled index bytes
@@ -282,6 +288,22 @@ row. A tool continuation has no cold selection. Its Pressure preserves
 accepted question pins and operates only on that layer's resident pages.
 Checkpoints retain the maps, pins and pressure snapshots with the same
 sealed history and recurrent state. Recovery discards partial GPU moves.
+
+For optional native QSA scoring, add these frontend flags to the Layerwise launch.
+
+```text
+--layerwise-query-scorer qsa_indexer --layerwise-prefill-scorer indexer_raw
+--layerwise-indexer-half-life 4096
+```
+
+The worker uses the corresponding `--kvmem-layerwise-*` flags. Query and
+prefill scoring are independent. Defaults are `mean_k` and `attention`.
+`qsa_indexer` ranks pages using each layer's native index projections for
+up to the last 1024 user rows. The complete aligned evaluation must still
+fit. Pass `--layerwise-query-scorer qsa_indexer` to `layerwise_probe.py`
+to check every layer's source and the scored row count. `indexer_raw` uses
+the indexer's prefill feedback. A positive half-life in tokens selects
+a decayed mean and requires `indexer_raw`. Zero keeps the raw sum.
 
 The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
 `KVMEM_LAYER_Q`, `KVMEM_LAYER_TRANSFER`, `KVMEM_LAYER_ACCEPT` and

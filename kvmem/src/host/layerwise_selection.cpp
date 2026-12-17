@@ -266,6 +266,21 @@ void LayerwiseQuerySelection::check_tile(const LayerwiseQueryIdentity& identity,
     }
 }
 
+void LayerwiseQuerySelection::indexer(const LayerwiseQueryIdentity& identity, const IndexerScores& scores) {
+    check_identity(identity);
+    check_source();
+    if (next_ != identity_.query.begin || scores.history != identity_.history.frontier ||
+        scores.rows != std::min<uint64_t>(indexer_max_query_rows, identity_.query.end - next_) ||
+        scores.first != identity_.query.end - scores.rows ||
+        scores.primary.size() != result_.frame.score_mask.size())
+        throw MemoryError(MemoryErrorCode::InvalidPlan,"QSA scores differ from the frozen Query");
+    result_.scores = scores.ordinals();
+    for (size_t i=0; i<result_.scores.size(); ++i)
+        if (!result_.frame.score_mask[i]) result_.scores[i] = 0;
+    ranked_ = true;
+    next_ = identity_.query.end;
+}
+
 void LayerwiseQuerySelection::append_native(const LayerwiseQueryIdentity& identity,
     uint64_t begin, NativeCurrentLayerQuery tile, const NativeScorer& scorer) {
     check_tile(identity,begin,tile.rows,tile.layer,tile.query_heads,tile.kv_heads,
@@ -300,7 +315,7 @@ LayerwiseHistorySelection LayerwiseQuerySelection::finish(const LayerwiseQueryId
         throw MemoryError(MemoryErrorCode::Pending,"complete Query scores are required before selection");
     check_source();
     auto result = result_;
-    if (policy_.config().layerwise_half_max)
+    if (!ranked_ && policy_.config().layerwise_half_max)
         result.scores = layerwise_max_page_scores(result.scores);
     pick_selection(policy_,result);
     check_source();

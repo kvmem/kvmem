@@ -102,6 +102,34 @@ class BackendLaunch(unittest.TestCase):
                     self.assertNotIn("--kvmem-query-scorer", enabled)
                     self.assertNotIn("--kvmem-graph-alpha", enabled)
 
+            opts = base + ["--recall-strategy", "layerwise", "--layerwise-query-scorer", "qsa_indexer",
+                           "--layerwise-prefill-scorer", "indexer_raw", "--layerwise-indexer-half-life", "4096"]
+            for caps_update in ({}, {"qsa_indexer": True}):
+                profile.update(caps_update)
+                with self.assertRaises(SystemExit):
+                    self.invoke(opts, dry=False, devices="0, GPU-12345678\n")
+            profile["indexer_half_life"] = True
+            argv = self.invoke(opts, dry=False, devices="0, GPU-12345678\n")["args"]
+            for key, value in (("query-scorer", "qsa_indexer"), ("prefill-scorer", "indexer_raw"),
+                               ("indexer-half-life", "4096")):
+                name = "--kvmem-layerwise-" + key
+                self.assertEqual(argv.count(name), 1)
+                self.assertEqual(argv[argv.index(name) + 1], value)
+
+    def test_layerwise_indexer_options(self):
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001", "--draft-method", "none", "--kv-type", "q8_0"]
+        opts = base + ["--recall-strategy", "layerwise"]
+        raw = ["--layerwise-prefill-scorer", "indexer_raw"]
+        flag = "--layerwise-indexer-half-life"
+        for argv in (base + raw, opts + [flag, "32"], opts + raw + [flag, "-1"],
+                     opts + raw + [flag, "4294967296"], opts + ["--layerwise-decode-query-rows", "8"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(argv)
+        self.assertNotIn("--kvmem-layerwise-indexer-half-life", self.invoke(opts + raw)["args"])
+        for life in ("0", "4096"):
+            argv = self.invoke(opts + raw + [flag, life])["args"]
+            self.assertEqual(argv[argv.index("--kvmem-layerwise-indexer-half-life") + 1], life)
+
     def test_layerwise_single_cuda_options(self):
         base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
                 "--recall-strategy", "layerwise", "--draft-method", "none", "--kv-type", "q8_0",

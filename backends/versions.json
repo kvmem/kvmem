@@ -273,8 +273,8 @@
     "upstream": "v0.2.20-poly.15",
     "base_commit": "d729601e0ee36f772df3b39a35c6ef296f0e8745",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with a 10-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "e00bff49930e8e3f915ba1aa9be69377a7bb359e",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with an 11-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction and optional QSA scoring, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "bca003adf9aa94e020411b83f1a37179d34c9d98",
     "patches": [
       {
         "id": "kvmem-core",
@@ -376,6 +376,18 @@
         ],
         "after_tree": "e00bff49930e8e3f915ba1aa9be69377a7bb359e",
         "source": "Adapted from BiFangKNT (#480). Restore a sealed same-session Qwen4 Legacy prefix on primary prefill or solo decode KvFull, including speculative acceptance. The failed request still returns ERR."
+      },
+      {
+        "id": "qsa-indexer",
+        "path": "backends/patches/polystrata-poly15-qsa-indexer.patch",
+        "sha256": "2d33a0436b365966827eb55314fc6e96fafa9d395cb86dbcf7d7fc8383b8b44f",
+        "requires": [
+          "kv-full-recovery",
+          "qwen4-kvmem",
+          "kvmem-frontend"
+        ],
+        "after_tree": "bca003adf9aa94e020411b83f1a37179d34c9d98",
+        "source": "Adapted from Di-Chai (#496). Bounded first-turn Query extraction, optional native QSA scoring and decayed or raw prefill feedback for single-device CUDA Layerwise Qwen4."
       }
     ]
   }

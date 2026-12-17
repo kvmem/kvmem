@@ -73,7 +73,8 @@ def verify_question_query(text, prompt_tokens, cached_tokens, query_limit, repla
     return {'query_span': list(spans[0]), 'replay_span': list(replays[0]), 'scope': 'question_turn_only'}
 
 
-def verify_layerwise_question(text, prompt_tokens, cached_tokens, block_tokens, model_layers, expected_span):
+def verify_layerwise_question(text, prompt_tokens, cached_tokens, block_tokens, model_layers, expected_span,
+                              query_scorer='mean_k'):
     """Check one question turn against independent tokenizer and model geometry."""
     records = []
     for line in text.splitlines():
@@ -110,8 +111,12 @@ def verify_layerwise_question(text, prompt_tokens, cached_tokens, block_tokens, 
     match(one('REUSE'), actual_tokens=cached_tokens, query_begin=begin, query_end=end,
           requested_query_begin=begin, requested_query_end=end)
     projected = prompt_tokens - aligned
+    if query_scorer not in ('mean_k', 'qsa_indexer'):
+        raise ValueError('Unknown Layerwise Query scorer')
+    source = 'qsa_indexer' if query_scorer == 'qsa_indexer' else 'pre_rope_gpu'
+    scored = min(1024, end - begin) if query_scorer == 'qsa_indexer' else end - begin
     match(one('LAYER_ACCEPT'), layers=len(layers), frontier=prompt_tokens, probe=0, replay=0,
-          projected=projected * len(layers), attended=projected * len(layers), scored=(end - begin) * len(layers))
+          projected=projected * len(layers), attended=projected * len(layers), scored=scored * len(layers))
     queries = rows('LAYER_Q')
     moves = [r for r in rows('LAYER_TRANSFER') if r.get('event') == 'query']
     # Each projection logs its timing immediately after its transfer fence.
@@ -121,7 +126,7 @@ def verify_layerwise_question(text, prompt_tokens, cached_tokens, block_tokens, 
         raise ValueError('Incomplete or out-of-order Layerwise projection or restore evidence')
     for index, layer in enumerate(layers):
         match(queries[index], layer=layer, ordinal=index, projection_begin=aligned,
-              rows=projected, user_rows=end - begin, source='pre_rope_gpu', picks=1)
+              rows=projected, user_rows=end - begin, source=source, picks=1)
         history = int(queries[index].get('history', '0'))
         if not 0 < history <= aligned or history % block_tokens or not moves[index].get('digest'):
             raise ValueError('Invalid Layerwise resident view')

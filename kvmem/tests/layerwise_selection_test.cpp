@@ -279,6 +279,27 @@ void invalid_and_capacity() {
 kvmem::LayerwiseQueryIdentity tiled_identity(uint64_t rows) {
     return {{true,{11,2},3,4,24,5},7,{24,25+rows},{25,25+rows}};
 }
+void indexer_query_bounds() {
+    kvmem::KvMemStore policy(config(3,1,1)); policy.register_append(24);
+    kvmem::RawKvStore keys({2,1,0,4}); populate(keys,6);
+    for (const auto rows : {7u,1024u,1025u}) {
+        const auto id=tiled_identity(rows);
+        kvmem::LayerwiseQuerySelection selection(policy,keys,id,{1,1,1,1},[&]{return id.history;});
+        const auto n=std::min(1024u,rows);
+        kvmem::IndexerScores scores{24,id.query.end-n,n,{0,1,2,3,4,5},{0,0,0,0,0,0}};
+        auto partial=scores;
+        ++partial.first;
+        --partial.rows;
+        rejects([&]{selection.indexer(id,partial);});
+        auto stale=scores;
+        --stale.history;
+        rejects([&]{selection.indexer(id,stale);});
+        selection.indexer(id,scores);
+        rejects([&]{selection.indexer(id,scores);});
+        const auto result=selection.finish(id);
+        require(result.selected.size()==3,"QSA selection ignored the page budget");
+    }
+}
 void complete_query_tile_invariance() {
     const float q[]{2,-1,1,3,0,-2,1};
     kvmem::KvMemStore policy(config(3,1,1)); policy.register_append(24);
@@ -384,6 +405,7 @@ int main() {
         native_picker_equivalence();
         invalid_and_capacity();
         complete_query_tile_invariance();
+        indexer_query_bounds();
         frozen_policy_and_source_revision();
         tiled_bounds_geometry_and_owner();
         std::cout << "layerwise_selection_test: ok\n";

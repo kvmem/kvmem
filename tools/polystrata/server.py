@@ -182,6 +182,10 @@ def main():
     parser.add_argument("--sink", type=keep_tokens_arg)
     parser.add_argument("--recent", type=keep_tokens_arg)
     parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    parser.add_argument("--layerwise-query-scorer", choices=("mean_k", "qsa_indexer"))
+    parser.add_argument("--layerwise-prefill-scorer", choices=("attention", "indexer_raw"))
+    parser.add_argument("--layerwise-indexer-half-life", type=int,
+                        help="use a decayed mean per visible indexer_raw sample (half-life in tokens, default 0 keeps the raw sum)")
     parser.add_argument("--layerwise-sample-thinking", action=argparse.BooleanOptionalAction, default=None,
                         help="include accepted thinking tokens in Layerwise output attention sampling")
     parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
@@ -304,6 +308,16 @@ def main():
         SpeculativeMode=draft_method, DraftTokens=args.mtp_drafts, DraftPolicy='adaptive',
         KvType=args.kv_type, BlockTokens=args.kvmem_block_tokens, Reserve=args.reserve,
         Vision=bool(args.vision_worker), VisionResidency=vision_residency)
+    indexer_args = {
+        "query-scorer": args.layerwise_query_scorer,
+        "prefill-scorer": args.layerwise_prefill_scorer,
+        "indexer-half-life": args.layerwise_indexer_half_life,
+    }
+    if args.recall_strategy != "layerwise" and any(value is not None for value in indexer_args.values()):
+        parser.error("Layerwise indexer options require --recall-strategy layerwise")
+    if args.layerwise_indexer_half_life is not None and not (
+            args.layerwise_prefill_scorer == "indexer_raw" and 0 <= args.layerwise_indexer_half_life <= 0xffffffff):
+        parser.error("--layerwise-indexer-half-life requires indexer_raw and a nonnegative 32-bit token count")
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
     if args.layerwise_sample_thinking is not None:
@@ -474,12 +488,21 @@ def main():
             else:
                 filtered.append(worker_args[index]); index += 1
         worker_args = filtered + recall_args(recall_parameters)
+        for name, value in indexer_args.items():
+            if value is not None:
+                worker_args += ["--kvmem-layerwise-" + name, str(value)]
         if any(re.match(r'^--(?:(?:no-)?kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
             parser.error('Use named layerwise settings; worker arguments cannot override the recall or draft owner')
         if not args.dry_run:
             try:
                 probed_caps = probe_worker(args.worker, 'polystrata')
                 require_recall_features(probed_caps, recall_parameters)
+                if any(value is not None for value in indexer_args.values()):
+                    profile = probed_caps["recall_strategies"]["layerwise"]
+                    if profile.get("qsa_indexer") is not True:
+                        raise ValueError("this worker lacks native QSA indexer support")
+                    if args.layerwise_indexer_half_life is not None and profile.get("indexer_half_life") is not True:
+                        raise ValueError("this worker lacks --layerwise-indexer-half-life support")
             except ValueError as error:
                 parser.error(str(error))
     if args.concurrency>1:
