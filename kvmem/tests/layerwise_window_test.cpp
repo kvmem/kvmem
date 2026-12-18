@@ -1,5 +1,8 @@
 #include "kvmem/layerwise_window.hpp"
 #include "layerwise_window_upstream_prefix.hpp"
+#include "kvmem/kvmem_store.hpp"
+#include "kvmem/layerwise_pressure.hpp"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -12,6 +15,99 @@ void require(bool value,const char * message) { if (!value) throw std::runtime_e
 template<class F> int64_t result(F function) {
     try { return int64_t(function()); }
     catch (const kvmem::MemoryError & e) { return e.code()==kvmem::MemoryErrorCode::BudgetExceeded ? -2:-1; }
+}
+void pin_budgets() {
+    using Pages=std::vector<uint64_t>;
+    using Domain=kvmem::LayerwisePinDomain;
+    using Spans=std::vector<std::pair<int64_t,int64_t>>;
+    kvmem::LayerwiseRequestEnvelope env;
+    env.prompt_end=131072;
+    const uint32_t expected32[]={384,1216,2848,6144,12672};
+    const uint32_t expected64[]={384,1216,2816,6144,12672};
+    for (uint32_t block:{32u,64u}) {
+        env.block_tokens=block;
+        for (unsigned i=0;i<5;++i) {
+            const auto budget=4096u<<i;
+            const auto expected=(block==32 ? expected32:expected64)[i];
+            kvmem::KvMemStoreConfig cfg;
+            cfg.block_tokens=block; cfg.select_budget=budget;
+            cfg.sink_blocks=cfg.recent_blocks=1024/block;
+            kvmem::KvMemStore policy(cfg);
+            policy.register_append(uint32_t(env.prompt_end));
+            const auto base=policy.query_fixed_blocks({});
+            Domain query;
+            query.required.insert(base.begin(),base.end());
+            for (uint32_t reserve:{2048u,4096u}) {
+                env.generation_tokens=reserve;
+                kvmem::LayerwiseWindowPlan plan(env,budget+reserve);
+                const auto pins=plan.working_set_pages({{1024,1024+expected},{24576,24577}},env.prompt_end,{query});
+                const auto& u=pins.layers.front();
+                require(u.dynamic*block==budget-2048 && u.ratio_limit*block==expected &&
+                        u.added*block==expected && pins.admitted==1,"wrong history budget or block rounding");
+                std::vector<uint32_t> ids(pins.pages.begin(),pins.pages.end());
+                const auto fixed=policy.query_fixed_blocks(ids);
+                require(std::includes(fixed.begin(),fixed.end(),base.begin(),base.end()),"Query displaced protected pages");
+                if (reserve==2048)
+                    std::cout<<"history="<<budget<<" block="<<block<<" dynamic="<<u.dynamic*block
+                             <<" limit="<<u.limit*block<<"\n";
+                plan.pin_cap_tokens=8192;
+                const auto capped=plan.working_set_pages({},env.prompt_end,{query}).layers.front();
+                require(capped.limit*block==std::min(8192u,expected) && !capped.added,"explicit legacy cap");
+            }
+        }
+    }
+
+    env.block_tokens=32; env.generation_tokens=128; env.prompt_end=512;
+    kvmem::LayerwiseWindowPlan plan(env,128+8*32);
+    kvmem::MemorySnapshot memory;
+    for (uint64_t id=0;id<16;++id) memory.blocks.push_back({{{42,3},id,id*32,32,1,1},1});
+    Pages a{0,1,2,3,4,5,6,7,8,10,15}, b{0,1,2,4,5,6,7,8,9,10,14,15};
+    const auto pressure=[&](const Pages& resident,const Pages& mandatory) {
+        memory.resident=resident;
+        return Domain{kvmem::layerwise_pressure_domain(memory,mandatory,8,1,2).fixed,&resident};
+    };
+    // Page 10 is in the resident tail on A only. Pages 0 and 15 are
+    // already protected on both layers.
+    const auto left=pressure(a,{0,10,15}),right=pressure(b,{0,10,15});
+    require(left.required==std::set<uint64_t>{0,10,15} &&
+            right.required==std::set<uint64_t>{0,10,14,15},"resident Recent and question union");
+    const auto tight=plan.working_set_pages({{32,64}},512,{left,right});
+    require(tight.layers[0].limit==1 && tight.layers[1].limit==0 && tight.pages.empty(),
+            "must fit every layer");
+    plan.pin_ratio_ppm=500000;
+    const auto partial=plan.working_set_pages({{64,128}},512,{left,right});
+    require(partial.pages.empty() && partial.layers[1].limit==2,"partly evicted file restored on Pressure");
+    const auto resident_a=pressure(a,{15}),resident_b=pressure(b,{15});
+    const auto split=plan.working_set_pages({{320,352},{32,64}},512,{resident_a,resident_b});
+    require(split.pages==Pages{1,10} && split.layers[0].added==1 && split.layers[0].overlap==1 &&
+            split.layers[1].added==2 && !split.layers[1].overlap,"different resident tails charged identically");
+    const auto after=pressure(b,{15,1,10});
+    require(std::includes(after.required.begin(),after.required.end(),
+                          resident_b.required.begin(),resident_b.required.end()),"Pressure displaced Recent");
+    const Spans ranked{{320,352},{0,40},{40,61},{64,128},{128,160},{160,192}};
+    const auto shared=plan.working_set_pages(ranked,512,{left,right});
+    require(shared.pages==Pages{0,1,4,10} && shared.admitted==4 && shared.layers[0].added==2 &&
+            shared.layers[1].overlap==2,"rank, missing middle page, physical overlap or skip-and-continue");
+    const auto query=plan.working_set_pages({{64,128}},512,{{left.required}});
+    require(query.pages==Pages{2,3},"fresh Query can recall a whole file");
+    const auto overlap=plan.working_set_pages({{0,33},{33,64}},512,{left,right});
+    require(overlap.admitted==2 && overlap.layers[0].added==1 && overlap.layers[0].overlap==1 &&
+            overlap.layers[0].dynamic-overlap.layers[0].added==4,"unused quota must stay dynamic");
+    plan.pin_cap_tokens=63;
+    require(plan.working_set_pages({{32,96},{128,160}},512,{left,right}).pages==Pages{4},
+            "absolute cap must floor to a block and skip entire span");
+    plan.pin_cap_tokens.reset();
+    require(plan.working_set_pages({{32,512},{0,16}},512,{left}).pages==Pages{0},"oversize span");
+    require(plan.working_set_pages({},512,{left}).pages.empty(),"stale pins survived expiry");
+    require(plan.working_set_pages({{32,128}},64,{{{0},&a}}).pages==Pages{1},"pending prefill");
+    require(plan.working_set_pages({{32,160}},64,{{{0},&a}}).pages.empty(),"partial oversized prefill");
+    require(plan.working_set_pages({{288,320}},512,{{{0,1,2,3,4,5,6,7}}}).pages.empty(),"no free pages");
+    plan.pin_ratio_ppm=0;
+    require(plan.working_set_pages({{32,64}},512,{left}).pages.empty(),"zero ratio");
+    require(result([&]{return plan.working_set_pages({{1,33},{31,64}},512,{left}).pages.size();})==-1,
+            "overlapping pin spans");
+    require(result([&]{return plan.working_set_pages({{32,513}},512,{left}).pages.size();})==-1,
+            "pin outside prompt");
 }
 void fixtures(const char * path) {
     std::ifstream file(path); require(bool(file),"missing independently generated pinned RequestPlan fixtures");
@@ -47,28 +143,7 @@ void fixtures(const char * path) {
 
 int main(int argc,char ** argv) {
     try {
-        {
-            kvmem::LayerwiseRequestEnvelope env;
-            env.block_tokens=32; env.generation_tokens=128; env.prompt_end=1024;
-            kvmem::LayerwiseWindowPlan plan(env,128+32*6);
-            using Pages=std::vector<uint64_t>;
-            require(plan.working_set_pages({{33,47},{47,80},{95,120}},{6},1)==Pages({1,2,3,6}),
-                    "shared boundaries and question pin");
-            require(plan.working_set_pages({{32,99},{160,190}},{6},1)==Pages({5,6}),
-                    "whole spans must fit alongside sink, question and one rolling page");
-            // A missing middle page excludes the entire read on resume.
-            // Future append pages remain eligible, and a fresh Query can
-            // select the same read from sealed history.
-            const std::vector<std::pair<int64_t,int64_t>> spans{{32,100},{224,247}};
-            require(plan.working_set_pages(spans,{6},1,[](uint64_t p){return p!=2;})==Pages({6,7}),
-                    "continuation must skip a partially evicted read");
-            require(plan.working_set_pages(spans,{},1)==Pages({1,2,3,7}),"fresh Query lost a read");
-            require(plan.working_set_pages({},{6},1)==Pages({6}),"stale pins survive expiry");
-            require(result([&]{return plan.working_set_pages({{1,33},{31,64}},{},1).size();})==-1,
-                    "overlapping pin spans");
-            require(result([&]{return plan.working_set_pages({{32,1025}},{},1).size();})==-1,
-                    "pin outside prompt");
-        }
+        pin_budgets();
         if (argc==2 && std::string(argv[1])=="--native-reference-stream") {
             unsigned kind;uint64_t a,b,c;
             while(std::cin>>kind>>a>>b>>c)

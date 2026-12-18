@@ -39,37 +39,73 @@ LayerwiseWindowPlan::LayerwiseWindowPlan(LayerwiseRequestEnvelope envelope,uint6
     }
 }
 
-std::vector<uint64_t> LayerwiseWindowPlan::working_set_pages(
-        const std::vector<std::pair<int64_t,int64_t>>& spans,
-        const std::vector<uint64_t>& question, uint64_t sinks,
-        const std::function<bool(uint64_t)>& available) const {
-    const auto block=envelope_.block_tokens;
-    const auto budget=(capacity_-envelope_.generation_tokens)/block;
-    std::set<uint64_t> kept(question.begin(),question.end());
-    uint64_t used=sinks;
-    for (auto page:kept) if (page>=sinks) ++used;
-    if (used>=budget) capacity_fail("mandatory pages leave no rolling space");
-    // The gateway already applied its priority and token cap. A request
-    // with an unusually large question can have less space left. Prefer
-    // recent complete spans there, coalescing shared boundary pages.
-    uint64_t end=envelope_.prompt_end;
-    for (auto it=spans.rbegin();it!=spans.rend();++it) {
-        if (it->first<0 || it->second<=it->first || uint64_t(it->second)>end)
-            invalid("working-set spans must be ordered disjoint prompt intervals");
-        end=uint64_t(it->first);
-        const auto first=end/block, last=(uint64_t(it->second)-1)/block+1;
-        if (last-first>=budget) continue;
-        uint64_t need=0;
-        bool complete=true;
-        for (auto p=first;p<last;++p) {
-            if (available && !available(p)) { complete=false; break; }
-            if (p>=sinks && !kept.count(p)) ++need;
-        }
-        if (!complete || used+need>=budget) continue;
-        for (auto p=first;p<last;++p) if (p>=sinks) kept.insert(p);
-        used+=need;
+LayerwisePinPlan LayerwiseWindowPlan::working_set_pages(
+        const std::vector<std::pair<int64_t,int64_t>>& ranked, uint64_t frontier,
+        const std::vector<LayerwisePinDomain>& domains) const {
+    constexpr uint64_t scale=1000000;
+    if (domains.empty() || pin_ratio_ppm>scale || frontier>coordinate_limit)
+        invalid("invalid file pin policy or history");
+    const uint64_t block=envelope_.block_tokens;
+    // Capacity includes generation space. The selection budget excludes it once.
+    const uint64_t budget=(capacity_-envelope_.generation_tokens)/block;
+    const uint64_t visible=(frontier+block-1)/block;
+    LayerwisePinPlan result;
+    for (const auto& domain:domains) {
+        const auto fixed=domain.required.size();
+        if (fixed>budget || (!domain.required.empty() && *domain.required.rbegin()>=visible))
+            invalid("invalid protected history for file pins");
+        const uint64_t free=budget-fixed;
+        // Round down in block units without overflowing on large contexts.
+        const uint64_t ratio=(free/scale)*pin_ratio_ppm+(free%scale)*pin_ratio_ppm/scale;
+        const auto limit=pin_cap_tokens ? std::min<uint64_t>(ratio,*pin_cap_tokens/block) : ratio;
+        result.layers.push_back({free,ratio,limit});
     }
-    return {kept.begin(),kept.end()};
+
+    auto ordered=ranked;
+    std::sort(ordered.begin(),ordered.end());
+    for (size_t i=1;i<ordered.size();++i)
+        if (ordered[i].first<ordered[i-1].second) invalid("overlapping file pin intervals");
+    std::set<uint64_t> selected;
+    std::vector<uint64_t> extra(domains.size());
+    for (const auto& span:ranked) {
+        if (span.first<0 || span.second<=span.first || uint64_t(span.second)>envelope_.prompt_end)
+            invalid("invalid file pin interval");
+        const auto first=uint64_t(span.first)/block;
+        const auto last=(uint64_t(span.second)-1)/block+1;
+        if (first>=visible || last-first>budget) continue;
+        // At a prefill boundary test the whole span for fit, including
+        // pending appends. Never charge or materialize future pages.
+        std::fill(extra.begin(),extra.end(),0);
+        bool fits=true;
+        for (auto page=first;page<last && fits;++page) {
+            if (selected.count(page)) continue;
+            for (size_t l=0;l<domains.size();++l) {
+                const auto& d=domains[l];
+                const auto& usage=result.layers[l];
+                if (page<visible && d.resident &&
+                    !std::binary_search(d.resident->begin(),d.resident->end(),page)) {
+                    fits=false;
+                    break;
+                }
+                if (!d.required.count(page) && ++extra[l]>usage.limit-usage.added) {
+                    fits=false;
+                    break;
+                }
+            }
+        }
+        if (!fits) continue;
+        ++result.admitted;
+        for (auto page=first;page<std::min(last,visible);++page) {
+            if (!selected.insert(page).second) continue;
+            for (size_t l=0;l<domains.size();++l) {
+                auto& usage=result.layers[l];
+                if (domains[l].required.count(page)) ++usage.overlap;
+                else ++usage.added;
+            }
+        }
+    }
+    result.pages.assign(selected.begin(),selected.end());
+    return result;
 }
 
 void LayerwiseWindowPlan::validate(LayerwiseWindowState state) const {

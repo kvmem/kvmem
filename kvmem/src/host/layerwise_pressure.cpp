@@ -276,6 +276,27 @@ void LayerwisePrefillPressure::restore(LayerwisePrefillSnapshot state,uint64_t p
     state_=std::move(state);
 }
 
+LayerwisePressureDomain layerwise_pressure_domain(const MemorySnapshot& memory,
+    const std::vector<uint64_t>& mandatory, uint64_t budget_blocks, uint32_t sinks, uint32_t tail_blocks) {
+    std::set<uint64_t> resident(memory.resident.begin(),memory.resident.end());
+    std::set<uint64_t> fixed(mandatory.begin(),mandatory.end());
+    for (size_t i=0;i<std::min<size_t>(sinks,memory.blocks.size());++i) fixed.insert(memory.blocks[i].block.id);
+    for (auto id:fixed) if (!resident.count(id))
+        fail(MemoryErrorCode::Stale,"mandatory/sink Pressure block is outside this layer's resident lineage");
+    if (fixed.size()>budget_blocks)
+        fail(MemoryErrorCode::BudgetExceeded,"mandatory Pressure blocks exceed Active budget");
+    if (tail_blocks) {
+        size_t protected_tail=0;
+        for (size_t i=memory.blocks.size();i>0 && protected_tail<tail_blocks && fixed.size()<budget_blocks;--i) {
+            const auto id=memory.blocks[i-1].block.id;
+            if (!resident.count(id)) continue;
+            fixed.insert(id);
+            ++protected_tail;
+        }
+    }
+    return {std::move(resident),std::move(fixed)};
+}
+
 namespace {
 std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& catalog,
     const SessionIdentity& session_,const std::vector<uint32_t>& layers_,
@@ -297,23 +318,9 @@ std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& 
         if (!(memory.stamp.session==session_) || history.end>memory.stamp.frontier)
             fail(MemoryErrorCode::Stale,"Pressure history differs from accepted native owner");
         if (memory.blocks.size()>UINT32_MAX) fail(MemoryErrorCode::InvalidPlan,"Pressure catalog too large");
-        std::set<uint64_t> resident(memory.resident.begin(),memory.resident.end());
-        std::set<uint64_t> fixed(mandatory.begin(),mandatory.end());
-        for (size_t i=0;i<std::min<size_t>(sinks,memory.blocks.size());++i) fixed.insert(memory.blocks[i].block.id);
-        for (auto id:fixed) if (!resident.count(id))
-            fail(MemoryErrorCode::Stale,"mandatory/sink Pressure block is outside this layer's resident lineage");
-        const size_t budget_blocks=budget/options_.block_tokens;
-        if (fixed.size()>budget_blocks)
-            fail(MemoryErrorCode::BudgetExceeded,"mandatory Pressure blocks exceed Active budget");
-        if (tail_blocks) {
-            size_t protected_tail=0;
-            for (size_t i=memory.blocks.size();i>0 && protected_tail<tail_blocks && fixed.size()<budget_blocks;--i) {
-                const auto id=memory.blocks[i-1].block.id;
-                if (!resident.count(id)) continue;
-                fixed.insert(id);
-                ++protected_tail;
-            }
-        }
+        const auto domain=layerwise_pressure_domain(memory,mandatory,budget/options_.block_tokens,sinks,tail_blocks);
+        const auto& resident=domain.resident;
+        const auto& fixed=domain.fixed;
         LayerwisePressureChoice choice; choice.model_layer=layers_[l];
         choice.accepted_score_end=history.end; choice.samples=history.samples; choice.chunks=history.chunks;
         std::vector<uint32_t> candidates,required;
