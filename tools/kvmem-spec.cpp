@@ -95,6 +95,16 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     if (!opts.draft_model.empty()) {
         p.speculative.draft.mparams.path = opts.draft_model;
     }
+    const char * pin = dflash2 || opts.draft_model.empty() ? nullptr : std::getenv("KVMEM_MTP_DEVICE");
+    ggml_backend_dev_t requested = nullptr;
+    if (pin && *pin) {
+        requested = ggml_backend_dev_by_name(pin);
+        if (!requested || ggml_backend_dev_type(requested) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            fprintf(stderr, "KVMEM_MTP_DEVICE requires an available GPU: %s\n", pin);
+            return false;
+        }
+        p.speculative.draft.devices = {requested, nullptr};
+    }
     p.n_gpu_layers = opts.n_gpu_layers;
     p.n_ctx = opts.n_ctx > 0 ? opts.n_ctx : (int) llama_n_ctx(ctx_tgt);
     p.n_batch = opts.n_batch;
@@ -119,6 +129,18 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
                 "kvmem_spec_start: draft context is null "
                 "(check draft GGUF, target compatibility or embedded MTP head)\n");
         return false;
+    }
+    if (requested || kvmem_diag_enabled()) {
+        const auto * loaded = llama_get_model(sess.ctx_dft);
+        const int count = llama_model_n_devices(loaded);
+        for (int i = 0; i < count; ++i) {
+            const auto dev = llama_model_get_device(loaded, i);
+            fprintf(stderr, "KVMEM_DRAFT_DEVICE %d/%d %s\n", i + 1, count, ggml_backend_dev_name(dev));
+        }
+        if (requested && (count != 1 || llama_model_get_device(loaded, 0) != requested)) {
+            fprintf(stderr, "MTP draft device selection did not take effect\n");
+            return false;
+        }
     }
     if (dflash2 && llama_model_dflash_selector_top_k(llama_get_model(sess.ctx_dft)) <= 0) {
         fprintf(stderr, "DFlash2 requires a draft GGUF with conv/selector metadata\n");
