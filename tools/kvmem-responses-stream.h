@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chat.h"
+#include "nlohmann/json.hpp"
 
 #include <cstdint>
 #include <string>
@@ -41,7 +42,12 @@ struct KvMemResponsesStreamState {
     int text_index         = -1;
     // Monotonic counter, one per emitted event, as `sequence_number`.
     int64_t next_sequence  = 0;
+    bool reasoning_summary = true;
 };
+
+// Shared by streamed and non-streamed Responses output.
+nlohmann::json kvmem_responses_reasoning_item(
+    const std::string & response_id, const std::string & text, bool include_summary);
 
 // Events for one parsed delta. Returns an empty vector when the delta carries
 // nothing renderable (common in partial mode before a block has settled).

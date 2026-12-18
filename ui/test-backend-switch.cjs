@@ -113,6 +113,33 @@ module.exports=async({browser,base,info})=>{
   await field('Backend').selectOption('llamacpp');await page.setViewportSize({width:390,height:900});
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'GPU cards fit a narrow screen');
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'backend-switch-mobile.png'),fullPage:true});
+  // Two single-backend packages can share one browser origin. Editing in one
+  // package must not delete templates that only the other package can open.
+  await page.setViewportSize({width:1366,height:900});
+  const templates='kvmem-launch-templates-v1';
+  const other={id:'poly',name:'Daily',draft:{version:2,parameters:{Backend:'polystrata',Model:'other.gguf'}}};
+  await page.waitForFunction(()=>document.querySelector('[data-draft-state]').textContent.includes('已自动保存'));
+  await page.evaluate(([key,item])=>{
+    localStorage.setItem(key,JSON.stringify([item]));
+    localStorage.setItem('kvmem-launch-backends-v1',JSON.stringify({polystrata:item.draft}));
+  },[templates,other]);
+  await page.route('**/api/launcher/info',route=>route.fulfill({json:{...info,backends:['ninfer'],gpus,
+    status:{state:'stopped'},draft:{schema_version:1,parameters:initial}}}));
+  await page.reload();await field('Backend').waitFor();
+  assert.equal(await field('Backend').inputValue(),'ninfer');
+  await field('Context').fill('32768');
+  await page.waitForFunction(()=>JSON.parse(localStorage.getItem('kvmem-launch-backends-v1')).ninfer?.parameters.Context===32768);
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('kvmem-launch-backends-v1')).polystrata),other.draft);
+  await page.locator('[data-action=template]').click();
+  await page.locator('[data-template-name]').fill('Daily');
+  await page.locator('[data-template-confirm]').click();
+  assert.equal(await page.locator('[data-user-template]').count(),1);
+  const stored=()=>page.evaluate(key=>JSON.parse(localStorage.getItem(key)),templates);
+  assert.deepEqual((await stored()).find(item=>item.id==='poly'),other);
+  await page.locator('.l-template-menu > summary').click();
+  await page.locator('[data-template-edit=delete]').click();
+  await page.locator('[data-template-confirm]').click();
+  assert.deepEqual(await stored(),[other]);
   // Preview, model inspection and capability probes are read-only POSTs; start/stop and every other
   // mutation must remain absent while switching backends.
   assert.ok(posts.every(url=>['/api/launcher/preview','/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(url)),

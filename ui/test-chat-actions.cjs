@@ -20,7 +20,7 @@ const server = http.createServer((request, response) => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch({ headless: true, ...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {}) });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const errors = [], sent = [];
+  const errors = [], sent = [], requestIds = [];
   let held = null, hold = false, fail = false;
   const ctx = { schema_version: 1, state: 'ready', instance: 'actions-test', backend: 'ninfer', model: 'fixture', effective: {}, capabilities: { vision: true }, limit: 8192 };
   const response = number => ({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ choices: [{ delta: { content: 'Answer ' + number, reasoning_content: 'Reason ' + number }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n' });
@@ -30,6 +30,7 @@ const server = http.createServer((request, response) => {
   await page.route('**/api/chat/requests/*', route => route.fulfill({ json: { state: 'running' } }));
   await page.route('**/api/chat/cancel', route => route.fulfill({ json: { cancelled: true } }));
   await page.route('**/api/chat/completions', async route => {
+    requestIds.push(route.request().headers()['x-kvmem-request']);
     sent.push(route.request().postDataJSON());
     if (hold) { held = route; return; }
     if (fail) return route.fulfill({ status: 500, json: { error: 'Fixture failure' } });
@@ -48,7 +49,10 @@ const server = http.createServer((request, response) => {
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await expect(page.getByText('fixture', { exact: true })).toBeVisible();
     await input.fill('First question'); await button('发送').click(); await ready();
+    // Plain HTTP on a LAN host exposes getRandomValues but not randomUUID.
+    await page.evaluate(() => Object.defineProperty(crypto, 'randomUUID', { configurable: true, value: undefined }));
     await input.fill('Second question'); await button('发送').click(); await ready();
+    assert.match(requestIds[1], /^[a-f0-9]{32}$/);
     const original = await rows();
     if (process.env.SCREENSHOT_DIR) {
       fs.mkdirSync(process.env.SCREENSHOT_DIR, { recursive: true });
@@ -57,6 +61,7 @@ const server = http.createServer((request, response) => {
     await input.fill('Unsent draft');
     await button('重新生成').click(); await ready();
     assert.equal(sent.length, 3);
+    assert.equal(new Set(requestIds).size, 3, 'each turn has a distinct request ID');
     assert.deepEqual(sent[2].messages, sent[1].messages, 'regeneration reuses only the original prompt prefix, including earlier reasoning');
     await expect(page.locator('article')).toHaveCount(4);
     await expect(page.locator('article').last()).toContainText('Answer 3');

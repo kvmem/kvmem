@@ -91,6 +91,7 @@ struct kvmem_server_options : kvmem::CliOptions {
     bool threads_http_set = false;
     bool list_devices = false;
     bool metrics = false;
+    bool reasoning_summary = true;
     std::string device_names;
     int main_gpu = 0;
     bool main_gpu_set = false;
@@ -170,6 +171,11 @@ struct kvmem_server_options : kvmem::CliOptions {
         if (kvmem::CliOptions::parse(arg, need)) return true;
         if (arg == "--metrics") {
             metrics = true;
+        } else if (arg == "--reasoning-summary") {
+            const std::string mode = need(arg.c_str());
+            if (mode != "on" && mode != "off")
+                throw std::invalid_argument("--reasoning-summary requires on or off");
+            reasoning_summary = mode == "on";
         } else if (arg == "--kvmem-conversations") {
             conversations = kvmem_cli_int(arg.c_str(), need(arg.c_str()), 1);
             legacy_conversations = true;

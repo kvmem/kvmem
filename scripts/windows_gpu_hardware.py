@@ -8,6 +8,8 @@ import math
 import re
 import uuid
 
+WDDM_VENDORS = {0x1002: 'amd', 0x10de: 'nvidia'}
+
 
 class Luid(c.Structure):
     _fields_ = [('low', c.c_uint32), ('high', c.c_int32)]
@@ -101,7 +103,9 @@ class WddmReader:
                 if com_call(factory, 12, (c.c_uint, c.POINTER(c.c_void_p)), index, c.byref(adapter)) != 0: break
                 try:
                     desc = Description()
-                    if com_call(adapter, 10, (c.POINTER(Description),), c.byref(desc)) != 0 or desc.vendor != 0x1002: continue
+                    if com_call(adapter, 10, (c.POINTER(Description),), c.byref(desc)) != 0: continue
+                    vendor = WDDM_VENDORS.get(desc.vendor)
+                    if not vendor: continue
                     opened = OpenAdapter(desc.luid, 0)
                     if self.gdi.D3DKMTOpenAdapterFromLuid(c.byref(opened)) != 0: continue
                     handle = c.c_uint32(opened.handle)
@@ -111,7 +115,7 @@ class WddmReader:
                     self.adapters.append((handle, dict(name=desc.name,
                         luid=f'luid_0x{desc.luid.high & 0xffffffff:08x}_0x{desc.luid.low:08x}',
                         pci_bus_id=f'0000:{address[0]:02x}:{address[1]:02x}.{address[2]}',
-                        total_bytes=desc.video, vendor='amd', source='windows-wddm')))
+                        total_bytes=desc.video, vendor=vendor, source='windows-wddm')))
                 finally: com_call(adapter, 2)
         finally: com_call(factory, 2)
 

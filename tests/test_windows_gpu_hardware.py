@@ -69,6 +69,41 @@ with (patch('ctypes.WinDLL', side_effect=OSError),
 
 
 class GpuTelemetryTests(unittest.TestCase):
+    def test_wddm_enumerates_amd_and_nvidia_by_pci_address(self):
+        reader = WddmReader.__new__(WddmReader)
+        reader.adapters = []
+        vendors = (0x1002, 0x10de, 0x8086)
+
+        def com_call(obj, slot, types=(), *args):
+            if slot == 12:  # EnumAdapters1
+                index, adapter = args
+                if index >= len(vendors):
+                    return 1
+                adapter._obj.value = index + 1
+            elif slot == 10:  # GetDesc1
+                desc = args[0]._obj
+                desc.vendor = vendors[obj.value - 1]
+                desc.luid.low = obj.value
+            return 0
+
+        def open_adapter(opened):
+            opened._obj.handle = opened._obj.luid.low
+            return 0
+
+        def info(handle, kind, address):
+            self.assertEqual(kind, 6)
+            address[0] = handle.value
+            return True
+
+        reader.gdi = SimpleNamespace(D3DKMTOpenAdapterFromLuid=open_adapter)
+        reader.info = info
+        dxgi = Mock()
+        dxgi.CreateDXGIFactory1.return_value = 0
+        with patch('ctypes.WinDLL', return_value=dxgi, create=True), patch('windows_gpu_hardware.com_call', com_call):
+            reader.enumerate()
+        self.assertEqual([(gpu['vendor'], gpu['pci_bus_id']) for _, gpu in reader.adapters],
+                         [('amd', '0000:01:00.0'), ('nvidia', '0000:02:00.0')])
+
     def test_invalid_counters_are_absent_but_real_idle_zero_survives(self):
         self.assertEqual(counter_values([('zero',0,0),('new',1,3),('failed',2,80),
             ('nan',0,float('nan')),('negative',0,-1)]),{'zero':0,'new':3})

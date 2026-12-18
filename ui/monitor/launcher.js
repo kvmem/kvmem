@@ -710,7 +710,16 @@
     try{parameters.WorkerArgs=JSON.parse(raw.WorkerArgs);}catch{parameters.WorkerArgs=[];}
     return {version:2,parameters,raw};
   }
-  function usableDraft(value){return value&&value.version===2&&value.parameters&&typeof value.parameters==='object'&&info.backends.includes(value.parameters.Backend)&&Array.isArray(value.parameters.StageLayers||[])&&Array.isArray(value.parameters.TensorSplit||[])&&(!value.raw||typeof value.raw==='object');}
+  function validDraft(value){return value&&value.version===2&&value.parameters&&typeof value.parameters==='object'&&typeof value.parameters.Backend==='string'&&Array.isArray(value.parameters.StageLayers||[])&&Array.isArray(value.parameters.TensorSplit||[])&&(!value.raw||typeof value.raw==='object');}
+  function usableDraft(value){return validDraft(value)&&info.backends.includes(value.parameters.Backend);}
+  function restoreBackendDrafts(){
+    const drafts=JSON.parse(localStorage.getItem(BACKENDS_KEY)||'{}');
+    for(const [key,value] of Object.entries(drafts)){
+      if(!Object.hasOwn(names,key)||!validDraft(value)||value.parameters.Backend!==key)continue;
+      delete value.parameters.ApiKey;
+      perBackend[key]=info.backends.includes(key)?preferBundledWorker(value):value;
+    }
+  }
   function preferBundledWorker(draft){
     if(!info?.prefer_bundled_worker||!draft?.parameters)return draft;
     const backend=draft.parameters.Backend;
@@ -768,7 +777,8 @@
   function readTemplates(){
     const values=JSON.parse(localStorage.getItem(TEMPLATE_KEY)||'[]');
     if(!Array.isArray(values))throw Error(tr('个人模板数据无法读取','Cannot read personal templates'));
-    return values.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&usableDraft(x.draft)).slice(0,100).map(x=>{delete x.draft.parameters.ApiKey;return x;});
+    // Packages on the same origin share storage. Filter by installed backend only for display.
+    return values.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&validDraft(x.draft)).slice(0,100).map(x=>{delete x.draft.parameters.ApiKey;return x;});
   }
   function writeTemplates(values){if(values.length>100)throw Error(tr('最多保存 100 个模板','Up to 100 templates can be saved'));localStorage.setItem(TEMPLATE_KEY,JSON.stringify(values));}
   function dialog(title,kind){
@@ -795,7 +805,7 @@
       const list=readTemplates(),index=item?list.findIndex(x=>x.id===item.id):-1;
       if(item&&index<0)throw Error(tr('模板已不存在，请重新打开列表','Template no longer exists. Reopen the list.'));
       const trimmed=name.value.trim();if(mode!=='delete'&&!trimmed)throw Error(tr('请填写模板名称','Enter a template name'));
-      if(mode!=='delete'&&list.some(x=>x.id!==item?.id&&x.name.toLocaleLowerCase()===trimmed.toLocaleLowerCase()))throw Error(tr('已有同名模板，请使用其他名称','A template with this name already exists'));
+      if(mode!=='delete'&&list.some(x=>x.id!==item?.id&&x.draft.parameters.Backend===snapshot.parameters.Backend&&x.name.toLocaleLowerCase()===trimmed.toLocaleLowerCase()))throw Error(tr('已有同名模板，请使用其他名称','A template with this name already exists'));
       if(mode==='delete')list.splice(index,1);
       else{const entry={id:item?.id||(crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')),name:trimmed,description:description.value.trim(),draft:mode==='rename'?item.draft:snapshot};if(index<0)list.push(entry);else list[index]=entry;}
       writeTemplates(list);templateTab='mine';el.close();refreshTemplates();message(mode==='delete'?tr('模板已删除。','Template deleted.'):tr('模板已保存到“我的模板”。','Saved to My templates.'));
@@ -2744,7 +2754,7 @@
   async function poll(){if(info&&!busy){try{updateStatus(await api('status'),true);}catch(e){message(e.message,true);}}setTimeout(poll,document.hidden?5000:2000);}
   // The shared i18n bindings translate navigation, including its mobile label.
   window.addEventListener('kvmem-language-change',()=>{if(info){try{restoreDraft(captureDraft());}catch(e){message(e.message,true);}}});
-  async function init(){try{info=await api('info');let saved;try{saved=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{saveError=true;}try{const drafts=JSON.parse(localStorage.getItem(BACKENDS_KEY)||'{}');for(const [key,value] of Object.entries(drafts))if(usableDraft(value)&&value.parameters.Backend===key)perBackend[key]=preferBundledWorker(value);}catch{saveError=true;}if(usableDraft(saved))restoreDraft(saved);else render(info.draft.parameters);updateStatus(info.status,true);scheduleUpdateRefresh();if(location.pathname!=='/chat/'&&!location.hash&&!['starting','ready'].includes(info.status.state))document.querySelector('[data-page=config]').click();poll();}catch(e){root.replaceChildren(make('section',{class:'s-card'},tr('启动配置需要独立的本地控制台。请运行 scripts/local-console.py，然后打开它显示的地址；推理服务停止后，这个控制台仍然可用。','Launch settings require the independent local console. Run scripts/local-console.py and open its printed URL; the console remains available when inference stops.')));}}
+  async function init(){try{info=await api('info');let saved;try{saved=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');}catch{saveError=true;}try{restoreBackendDrafts();}catch{saveError=true;}if(usableDraft(saved))restoreDraft(saved);else render(info.draft.parameters);updateStatus(info.status,true);scheduleUpdateRefresh();if(location.pathname!=='/chat/'&&!location.hash&&!['starting','ready'].includes(info.status.state))document.querySelector('[data-page=config]').click();poll();}catch(e){root.replaceChildren(make('section',{class:'s-card'},tr('启动配置需要独立的本地控制台。请运行 scripts/local-console.py，然后打开它显示的地址；推理服务停止后，这个控制台仍然可用。','Launch settings require the independent local console. Run scripts/local-console.py and open its printed URL; the console remains available when inference stops.')));}}
   init();
   document.documentElement.dataset.launcherReady = "true";
 })();

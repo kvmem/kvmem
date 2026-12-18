@@ -604,6 +604,11 @@
           prefix.some((m) => m.extra?.some((x: Row) => x.type === "image"))) &&
         !ctx.capabilities?.vision
       ) throw Error(t("当前模型不支持图片"));
+      // LAN HTTP has getRandomValues but may lack secure-context randomUUID.
+      requestId = crypto.randomUUID?.() ?? Array.from(
+        crypto.getRandomValues(new Uint8Array(16)),
+        (byte) => byte.toString(16).padStart(2, "0"),
+      ).join("");
     } catch (e) {
       error = String(e);
       return;
@@ -618,7 +623,6 @@
     let conversationId = active?.id;
     reply = null;
     controller = new AbortController();
-    requestId = crypto.randomUUID();
     live = { state: "waiting", started_at_ms: Date.now() };
     try {
       if (!active) {

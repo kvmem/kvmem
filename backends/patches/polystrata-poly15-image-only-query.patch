@@ -1,0 +1,29 @@
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index d03ca7d9b90cb469bf392790bc851888f2c3cfb3..cdd498a9f4095f9bba60b31042d4d6d1de1138e4 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -692,7 +692,14 @@ def encode(service, messages, tools, kwargs, history=None, limit=0):
+ 
+     if history is not None:
+         tokenize = history.encoder(service, original, tokenize, limit)
+-    if messages and messages[-1].get("role") != "user":
++    # A screenshot has no text to score. Keep its rendered tokens and image
++    # placeholders intact and reuse the continuation path for earlier anchors.
++    last = messages[-1] if messages else {}
++    content = last.get("content")
++    image_only = (last.get("role") == "user" and isinstance(content, list)
++                  and any(isinstance(p, dict) and p.get("type") == "image" for p in content)
++                  and not _has_nonempty_user_text(content))
++    if messages and (last.get("role") != "user" or image_only):
+         ids = tokenize(original)
+         anchor_spans = _resolve_user_anchor_spans(
+             service, messages, marked, marked_tools, kwargs, original, ids, tokenize,
+@@ -709,7 +716,7 @@ def encode(service, messages, tools, kwargs, history=None, limit=0):
+     content = marked[user].get("content")
+     if isinstance(content, list):
+         if not _text_part_indices(content, require_non_whitespace=False):
+-            raise ValueError("KVMem query needs text beside the image")
++            raise ValueError("KVMem query must contain text or an image")
+     elif not isinstance(content, str) or not content.strip():
+         raise ValueError("KVMem query must contain text")
+ 

@@ -242,7 +242,7 @@
 #app .s-launch .l-toggle-state > span { display:none; }
 #app .s-launch .l-toggle input:checked:not(:disabled) + .l-toggle-state [data-toggle-on],
 #app .s-launch .l-toggle input:not(:checked):not(:disabled) + .l-toggle-state [data-toggle-off],
-#app .s-launch .l-toggle input:disabled + .l-toggle-state [data-toggle-unavailable] { display:inline; }
+#app .s-launch .l-toggle input:disabled:not([data-launch-locked=true]) + .l-toggle-state [data-toggle-unavailable] { display:inline; }
 
 
 
@@ -307,7 +307,6 @@
 #app .s-launch [data-running-config] .l-field select[data-launch-locked=true],
 #app .s-launch [data-running-config] textarea[data-launch-locked=true] { opacity:1; cursor:default; }
 #app .s-launch [data-running-config] .l-save-state { color:var(--s-info); }
-#app .s-launch input[data-launch-locked=true] + .l-toggle-state [data-toggle-unavailable] { display:none; }
 #app .s-launch input[data-launch-locked=true]:checked + .l-toggle-state [data-toggle-on],
 #app .s-launch input[data-launch-locked=true]:not(:checked) + .l-toggle-state [data-toggle-off] { display:inline; }
 

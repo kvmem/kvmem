@@ -336,6 +336,35 @@ static void test_stream_reasoning_block_opens_once() {
     CHECK(d["item_id"] == "rs_abc");
 }
 
+static void test_raw_reasoning_without_summary() {
+    KvMemResponsesStreamState st;
+    st.reasoning_summary = false;
+    auto events = kvmem_responses_stream_events(st, text_diff("", "first"), "abc");
+    const auto more = kvmem_responses_stream_events(st, text_diff("", " second"), "abc");
+    events.insert(events.end(), more.begin(), more.end());
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.reasoning_content = "first second";
+    const auto done = kvmem_responses_stream_done(st, msg, "abc", "m", 5, 2, 0);
+    events.insert(events.end(), done.begin(), done.end());
+    CHECK(types_of(events) == std::vector<std::string>({
+        "response.output_item.added", "response.reasoning_text.delta",
+        "response.reasoning_text.delta", "response.output_item.done", "response.completed"}));
+    for (size_t i = 0; i < events.size(); ++i) {
+        CHECK(decode_event(events[i])["sequence_number"] == i);
+    }
+    CHECK(decode_event(events[0])["item"]["summary"] == json::array());
+    CHECK(decode_event(events[1])["delta"] == "first");
+    CHECK(decode_event(events[2])["delta"] == " second");
+    const auto item = kvmem_responses_reasoning_item("abc", msg.reasoning_content, false);
+    CHECK(item["summary"] == json::array());
+    CHECK(item["content"][0]["text"] == msg.reasoning_content);
+    CHECK(decode_event(events[3])["item"] == item);
+    CHECK(decode_event(events[4])["response"]["output"][0] == item);
+    const json input = json::array({json{{"role", "user"}, {"content", "go"}}, item});
+    CHECK(convert(json({{"input", input}}).dump())["messages"][1]["reasoning_content"] == msg.reasoning_content);
+}
+
 static void test_stream_text_block_opens_item_and_part() {
     KvMemResponsesStreamState st;
     const auto events = kvmem_responses_stream_events(st, text_diff("hi", ""), "abc");
@@ -598,6 +627,7 @@ int main() {
     test_rejects_bad_input();
     test_stream_created();
     test_stream_reasoning_block_opens_once();
+    test_raw_reasoning_without_summary();
     test_stream_text_block_opens_item_and_part();
     test_stream_reasoning_then_text_sequence();
     test_stream_function_call_ids();

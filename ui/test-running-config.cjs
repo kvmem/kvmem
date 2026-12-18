@@ -5,6 +5,7 @@ module.exports=async({browser,base,info})=>{
   page.on('pageerror',e=>errors.push(e.message));
   const gpu={uuid:'GPU-running-config-fixture',name:'Fixture GPU'};
   const parameters={...info.draft.parameters,QueryMaxTokens:512,QueryReplayMaxTokens:2048,Backend:'polystrata',Model:'C:/models/current.gguf',Gpu:gpu.uuid,Context:65536,Prefill:512,Reserve:2048,Concurrency:8,RetainedSessions:4,SpeculativeMode:'mtp',DraftTokens:1,DraftPolicy:'adaptive',ThinkingMode:'on',PreserveThinking:true,WorkerArgs:['--elastic-experts']};
+  parameters.Vision=true;
   let status={state:'ready',instance:'first',pid:123,url:'http://127.0.0.1:18200',api_key_configured:true,active_config:{schema_version:1,parameters}};
   let stopMode='fail',startMode='normal',statusFails=false,releaseStop,releaseStart,startPayload;
   await context.addInitScript(()=>localStorage.setItem('kvmem-launch-draft-v2',JSON.stringify({version:2,parameters:{Backend:'ninfer',Model:'C:/stale.ninfer',Context:9999},raw:{WorkerArgs:'["stale"]'}})));
@@ -38,9 +39,14 @@ module.exports=async({browser,base,info})=>{
     assert.equal(await page.locator('[data-param=ApiKey]').inputValue(),'');
     assert.ok((await page.locator('[data-param=ApiKey]').getAttribute('placeholder')).includes('已设置'));
     assert.equal(await page.locator('[data-action=stop]').isEnabled(),true);
+    await page.getByRole('tab',{name:'模板与图像'}).click();
+    const vision=page.locator('[data-param=Vision] + .l-toggle-state');
+    assert.equal(await vision.locator('[data-toggle-on]').isVisible(),true);
+    assert.equal(await vision.locator('[data-toggle-unavailable]').isVisible(),false);
     await page.getByRole('tab',{name:'思考设置'}).click();
     assert.equal(await page.locator('[data-param=PreserveThinking]').isChecked(),true);
     assert.equal(await page.locator('[data-param=PreserveThinking] + .l-toggle-state [data-toggle-on]').isVisible(),true);
+    assert.equal(await page.locator('[data-param=PreserveThinking] + .l-toggle-state [data-toggle-unavailable]').isVisible(),false);
     await page.locator('[data-language-select]').selectOption('en');await locked();
     assert.equal(await page.locator('[data-param=Context]').inputValue(),'65536');
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('kvmem-launch-draft-v2')).parameters.Context),9999,'running view never overwrites browser draft');

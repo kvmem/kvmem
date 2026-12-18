@@ -1,16 +1,18 @@
 """The actual frontend must preserve no-Query and real Query spans across images."""
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 
 SOURCE = Path(os.environ.get("POLYSTRATA_SOURCE", Path(__file__).resolve().parents[2]/"backends/polystrata/terminal"))
 sys.path.insert(0, str(SOURCE))
 from serve.frontend import ChatTemplate
 from serve.kvmem import Prompt
-from serve.server import ByteTokenizer, MockEngine, Service
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 from serve.kvmem_monitor import snapshot
 
 
@@ -60,6 +62,67 @@ class ImageQuery(unittest.TestCase):
         self.assertIn("read this", text)
         self.assertIn("CODE-7319", text)
         self.assertEqual(ids[first:last].count(self.tok.encode("<|image_pad|>", parse_special=True)[0]), 5)
+
+    def test_image_only_user_has_no_text_query_and_keeps_every_image(self):
+        pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+        for count, extra in ((1, []), (2, [{"type": "text", "text": "  "}])):
+            with self.subTest(count=count):
+                parts = [{"type": "image", "source": f"{i}.png"} for i in range(count)] + extra
+                messages = [{"role": "user", "content": parts}]
+                ids, _, _ = self.service.prepare(messages, None, {}, max_new=8)
+                self.assertIsInstance(ids, Prompt)
+                self.assertEqual(ids.kvmem_query, (0, 0))
+                self.assertEqual(ids.kvmem_user_anchor_spans, ())
+                self.assertEqual(ids.count(pad), 5 * count)
+                self.service.drop_embeddings()
+
+    def test_image_only_chat_and_responses_reach_the_engine(self):
+        httpd = serve(self.service, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        image = "data:image/png;base64,AAAA"
+        for route, key, part in (
+            ("/v1/chat/completions", "messages", {"type": "image_url", "image_url": {"url": image}}),
+            ("/v1/responses", "input", {"type": "input_image", "image_url": image}),
+        ):
+            with self.subTest(route=route):
+                body = {"model": "m", key: [{"role": "user", "content": [part]}]}
+                if key == "input":
+                    body["store"] = False
+                self.service.engine.last_prompt = []
+                request = urllib.request.Request(base + route, data=json.dumps(body).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn("usage", json.load(response))
+                pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+                self.assertEqual(self.service.engine.last_prompt.count(pad), 5)
+
+    def test_screenshot_preserves_previous_anchor_and_next_user_query(self):
+        question = "Check the screenshot for the result"
+        messages = [{"role": "user", "content": question}, {"role": "assistant", "content": "OK"},
+                    {"role": "user", "content": [{"type": "image", "source": "screen.png"}]}]
+        ids, _, _ = self.service.prepare(messages, None, {}, max_new=8)
+        self.assertEqual(ids.kvmem_query, (0, 0))
+        begin, end = ids.kvmem_user_anchor_span
+        self.assertEqual(self.tok.decode(ids[begin:end]), question)
+        self.service.drop_embeddings()
+        messages.extend([{"role": "assistant", "content": "Done"}, {"role": "user", "content": "And now?"}])
+        ids, _, _ = self.service.prepare(messages, None, {}, max_new=8)
+        begin, end = ids.kvmem_query
+        self.assertEqual(self.tok.decode(ids[begin:end]), "And now?")
+
+    def test_image_only_does_not_bypass_request_validation(self):
+        image = {"role": "user", "content": [{"type": "image", "source": "screen.png"}]}
+        for content in ([], "", [{"type": "text", "text": ""}]):
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                self.service.prepare([image, {"role": "user", "content": content}], None, {}, max_new=8)
+        with self.assertRaisesRegex(ValueError, "kvmem_query.tokens"):
+            self.service.prepare([image], None, {}, req={"kvmem_query": {"tokens": [0, 1]}}, max_new=8)
+        self.service.vision = None
+        with self.assertRaisesRegex(ValueError, "without the vision encoder"):
+            self.service.prepare([image], None, {}, max_new=8)
 
     def test_image_hint_visible_during_prepare_and_cleared_on_failure(self):
         self.service.kvmem_monitor_gpu_uuid = 'GPU-test'

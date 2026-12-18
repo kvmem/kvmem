@@ -1,0 +1,38 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index b987acab059510d1028a7854f8216fdfaafe971a..5446526dbaeede3be43f0a3a1b183a8b0f5a8a9a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -7675,8 +7675,7 @@ class Service:
+         tok = load_tokenizer(tpath)
+         if tok is None:
+             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
+-        tpl = Path(cfg["kvmem_chat_template"]) if cfg.get("kvmem_chat_template") else tpath / "chat_template.jinja"
+-        return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
++        return cfg, settings, tok, load_chat_template(cfg, tpath)
+ 
+     def _switch_to(self, target: dict) -> None:
+         """The switch, run by the gate (serve/model_gate.py) while no request runs.  One model is in memory at a time:
+@@ -14353,6 +14352,12 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+     }
+ 
+ 
++def load_chat_template(cfg: dict, tpath: Path) -> ChatTemplate:
++    """Use the same template precedence at startup and on registry switches."""
++    tpl = Path(cfg["kvmem_chat_template"]) if cfg.get("kvmem_chat_template") else tpath / "chat_template.jinja"
++    return ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
++
++
+ def load_tokenizer(tpath: Path):
+     """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or None when the
+     directory has none."""
+@@ -15030,9 +15035,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+             "Thinking about it.</think>\n\nHello from the mock engine."],
+             cycle=getattr(a, "script_cycle", False),
+             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
+-    # the model's own chat template (exported with its tokenizer), else the original model's
+-    tpl = tpath / "chat_template.jinja"
+-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
++    svc = Service(engine, tok, load_chat_template(cfg, tpath),
+                   model_name=default_model_name(cfg), vision=vision,
+                   sampling_defaults=sampling_defaults,
+                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

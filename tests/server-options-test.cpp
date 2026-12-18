@@ -11,6 +11,19 @@ static void rejects(const std::function<void()> & fn) {
     throw std::runtime_error("expected invalid_argument");
 }
 int main() {
+    {
+        kvmem_server_options options;
+        check(options.reasoning_summary);
+        auto summary = [&](const char * mode) {
+            check(options.parse("--reasoning-summary", [&](const char *) { return mode; }));
+        };
+        summary("off");
+        check(!options.reasoning_summary);
+        summary("on");
+        check(options.reasoning_summary);
+        for (const char * mode : {"", "auto", "0", "false", "--metrics"})
+            rejects([&] { summary(mode); });
+    }
     // Shared option syntax must not silently enable an unfinished backend.
     for (const auto flag : {"--kvmem-recall-strategy", "--kvmem-layerwise-mtp-history",
                            "--kvmem-layerwise-metadata-mib"}) {
