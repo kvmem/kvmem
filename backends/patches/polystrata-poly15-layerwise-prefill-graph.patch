@@ -1,0 +1,944 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 8d6edc0c9..d4899d400 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -9746,11 +9746,6 @@ void Engine::load(const Options& o) {
+     }
+ #endif
+     fill_expert_cache();
+-#ifdef STRATA_KVMEM
+-    // Keep the native startup headroom calculation. Dynamic per-layer
+-    // sample buffers and private restore maps require eager execution.
+-    if (opt_.memory.layerwise()) opt_.graphs = false;
+-#endif
+     started_all_cached_ = all_cached();
+ #if !defined(STRATA_GPU_METAL)
+     fill_expert_card();
+@@ -18832,7 +18827,9 @@ void Engine::run(const int32_t* tokens, int n) {
+                   !opt_.dump && !prompt_scratch_;
+ #ifdef STRATA_KVMEM
+     if (memory_ && (memory_->capture_query() ||
+-                    (memory_window_ && own_blocks() &&
++                    memory_->current_layer_query() ||
++                    (memory_->layerwise() && !memory_->output_phase()) ||
++                    (memory_window_ &&
+                      (!windowed_ || memory_reaccept_ || n < 2 || pos_ != memory_batch_start_))))
+         replay = false;
+ #endif
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 547409a68..b7bfce6e6 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -735,6 +735,9 @@ public:
+         const bool later = next_ && next_->took_record();
+         return std::exchange(recorded_, false) || later;
+     }
++    size_t recorded_graphs() const noexcept {
++        return graphs_.size() + (next_ ? next_->recorded_graphs() : 0);
++    }
+ 
+     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
+     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 4b42a4880..fb5e3904d 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -384,7 +384,7 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+ }
+ int KvmemMemory::capacity() const { return int(options_.budget + options_.reserve); }
+ int KvmemMemory::append_room() const {
+-    if (layers_) return int(options_.reserve);
++    if (layers_ && (output_phase_ || layers_->query)) return int(options_.reserve);
+     return resident_.size() == versions_.size() ? std::max(int(options_.reserve), capacity() - int(visible_))
+                                                : int(options_.reserve);
+ }
+@@ -1069,7 +1069,8 @@ void KvmemMemory::before(int n) {
+     require(stamp_.valid && !transaction_, "KVMem session is invalid or busy");
+     require(n > 0 && engine_.pos_ == int64_t(stamp_.frontier) &&
+             (uint32_t(n) <= options_.reserve ||
+-             (!layers_ && resident_.size() == versions_.size() && visible_ + uint64_t(n) <= uint64_t(capacity()))),
++             (resident_.size() == versions_.size() && visible_ + uint64_t(n) <= uint64_t(capacity()) &&
++              (!layers_ || (!output_phase_ && !layers_->query)))),
+             "KVMem append must fit R or unused capacity of a full resident prefix");
+     const uint64_t end = stamp_.frontier + uint64_t(n);
+     require(end <= descriptor_.capabilities.max_position, "KVMem logical context is full");
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 067f6d89c..521363bfa 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -208,10 +208,11 @@ public:
+     int capacity() const;
+     int append_room() const;
+     bool complete_prefix() const noexcept { return resident_.size() == versions_.size(); }
++    bool output_phase() const noexcept { return output_phase_; }
+     bool layerwise() const noexcept { return bool(layers_); }
+     bool current_layer_query() const noexcept;
+     void plan_layerwise(kvmem::LayerwiseWindowPlan, int64_t first, int64_t last,
+-                        const std::vector<std::pair<int64_t,int64_t>>& working_set);
++                        const std::vector<std::pair<int64_t,int64_t>>& working_set = {});
+     int layerwise_rows(int desired);
+     void project_layer(uint32_t model, uint32_t ordinal, int64_t pos, int n, const float* normalized,
+                        const float* index_query=nullptr, const float* index_suffix=nullptr);
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+index df1dfbe9d..3aa524c11 100644
+--- a/engine/src/poly/kvmem_layerwise.cpp
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -184,6 +184,7 @@ void PolyLayerwise::abort() noexcept {
+     query.reset();
+     pending.clear();
+     captured_mass=nullptr;
++    prefill_slices.clear();
+     window.reset();
+ }
+ 
+@@ -682,6 +683,7 @@ void PolyLayerwise::prepare(uint32_t n) {
+     local_begin=extent();
+     captured_mass=nullptr;
+     captured_stride=0;
++    prefill_slices.clear();
+     // All layers share the column count, never the logical identities.
+     m.capture_pages_.resize(m.pages(local_begin+n));
+     if (m.output_phase_) {
+@@ -697,8 +699,41 @@ void PolyLayerwise::prepare(uint32_t n) {
+         }
+         const auto mask=output->prepare_scope(request,m.stamp_.frontier,scope);
+         for (uint32_t i=0;i<n;++i) if (mask & (uint64_t(1)<<i)) m.capture_samples_.push_back(i);
+-    } else {
++    } else if (n<=m.options_.reserve) {
+         m.capture_samples_=prefill->rows(m.stamp_.frontier,n,local_begin);
++        prefill_slices.push_back({0,n,0,uint32_t(m.capture_samples_.size())});
++    } else {
++        // Large pure-prefill reads execute in one Engine::read() to avoid repeated
++        // cold-expert/PLE transfers while preserving reserve-sized sampling & decay.
++        const auto& opts=prefill->options();
++        uint64_t prev=prefill->snapshot().layers.front().end;
++        const uint64_t cap=opts.select_tokens+opts.reserve_tokens;
++        for (uint32_t off=0; off<n; ) {
++            const uint32_t step=std::min<uint32_t>(m.options_.reserve,n-off);
++            const uint64_t sub_begin=m.stamp_.frontier+off;
++            const uint64_t sub_end=sub_begin+step;
++            const uint64_t sub_local=local_begin+off;
++            const uint64_t used=sub_local+step;
++            const uint64_t threshold=uint64_t(step)+opts.block_tokens;
++            const bool near_cap=used>=cap || cap-used<=threshold;
++            std::vector<uint32_t> sub_rows;
++            if (sub_end>prev && (!prev || sub_end-prev>=opts.interval || near_cap)) {
++                const uint32_t stride=opts.stride ? opts.stride : step;
++                for (uint32_t row=step-1;;) {
++                    if (opts.scorer!=kvmem::LayerwisePrefillScorer::IndexerRaw ||
++                        sub_local+uint64_t(row)+1>=opts.competitive_tokens)
++                        sub_rows.push_back(row);
++                    if (row<stride) break;
++                    row-=stride;
++                }
++                std::reverse(sub_rows.begin(),sub_rows.end());
++            }
++            const uint32_t sbegin=uint32_t(m.capture_samples_.size());
++            for (auto r : sub_rows) m.capture_samples_.push_back(off+r);
++            prefill_slices.push_back({off,step,sbegin,uint32_t(sub_rows.size())});
++            if (!sub_rows.empty()) prev=sub_end;
++            off+=step;
++        }
+     }
+     for (size_t i=0;i<m.capture_samples_.size();++i) m.capture_map_[m.capture_samples_[i]]=int32_t(i);
+ }
+@@ -710,26 +745,23 @@ void PolyLayerwise::accept_feedback(uint64_t first, uint32_t n) {
+     const auto columns=m.pages(local_begin+n);
+     layer_check(m.capture_begin_==int64_t(first) && captured_stride==m.pages(local_begin+m.capture_tokens_.size()) &&
+                 (rows.empty() || captured_mass), "missing accepted layer feedback");
+-    kvmem::LayerwisePrefillAcceptance p{m.stamp_,n,n,local_begin,rows,{}};
+-    kvmem::LayerwiseOutputAcceptance o{m.stamp_,request,n,{},{}};
++    const auto& views=query?pending:maps;
++    const size_t size=rows.size()*captured_stride;
+     if (m.output_phase_) {
++        kvmem::LayerwiseOutputAcceptance o{m.stamp_,request,n,{},{}};
+         o.rows.assign(rows.begin(),std::lower_bound(rows.begin(),rows.end(),n));
+         if (m.options_.mtp && (report || m.options_.verify))
+             std::fprintf(stderr,"KVMEM_LAYER_VERIFY first=%llu offered=%zu accepted=%u stride=%u columns=%u samples=%zu kept=%zu\n",
+                          (unsigned long long)first,m.capture_tokens_.size(),n,captured_stride,uint32_t(columns),
+                          rows.size(),o.rows.size());
+-    }
+-    const auto& views=query?pending:maps;
+-    if (m.output_phase_ ? !o.rows.empty() : !rows.empty()) {
+-        const size_t size=rows.size()*captured_stride;
+-        for (size_t l=0;l<views.size();++l) {
+-            const auto& v=views[l];
+-            layer_check(v.pages.size()==columns, "layer capture column mismatch");
+-            std::vector<uint64_t> history;
+-            history.reserve(columns);
+-            for (auto id : v.pages) history.push_back(id*m.block_tokens);
+-            const auto* values=captured_mass+l*size;
+-            if (m.output_phase_) {
++        if (!o.rows.empty()) {
++            for (size_t l=0;l<views.size();++l) {
++                const auto& v=views[l];
++                layer_check(v.pages.size()==columns, "layer capture column mismatch");
++                std::vector<uint64_t> history;
++                history.reserve(columns);
++                for (auto id : v.pages) history.push_back(id*m.block_tokens);
++                const auto* values=captured_mass+l*size;
+                 std::vector<double> masses;
+                 masses.reserve(o.rows.size()*columns);
+                 for (size_t r=0;r<o.rows.size();++r) {
+@@ -737,28 +769,59 @@ void PolyLayerwise::accept_feedback(uint64_t first, uint32_t n) {
+                     masses.insert(masses.end(),start,start+columns);
+                 }
+                 o.layers.push_back({v.model,std::move(history),std::move(masses)});
+-            } else {
+-                std::vector<double> masses(values,values+size);
+-                std::vector<uint64_t> starts;
+-                starts.reserve(captured_stride);
+-                for (uint64_t i=0;i<captured_stride;++i) starts.push_back(i*m.block_tokens);
+-                p.layers.push_back({v.model,std::move(starts),std::move(history),std::move(masses)});
+             }
++            metrics.feedback+=size*sizeof(float)*models.size();
++            metrics.output_rows+=o.rows.size();
+         }
+-        metrics.feedback+=size*sizeof(float)*models.size();
+-        if (m.output_phase_) metrics.output_rows+=o.rows.size();
+-    }
+-    // Validate each feedback packet according to the selected scorer and
+-    // publish all layers atomically. No decoded prediction or unconsumed verifier row is input.
+-    if (m.output_phase_) {
+         output->accept(o);
+         m.output_samples_.thinking=output->snapshot().parser.thinking;
+     } else {
+-        if (!rows.empty()) layer_check(prefill->accept(p), "Layerwise prefill packet was not accepted");
++        // Validate each reserve-bounded feedback packet according to the selected
++        // scorer and publish all layers atomically.
++        if (!rows.empty()) {
++            for (const auto& v : views)
++                layer_check(v.pages.size()==columns, "layer capture column mismatch");
++            for (const auto& slice : prefill_slices) {
++                if (slice.offset >= n) break;
++                if (!slice.sample_count || slice.offset + slice.count > n) continue;
++                const uint64_t sub_local=local_begin+slice.offset;
++                const uint64_t sub_columns=m.pages(sub_local+slice.count);
++                layer_check(sub_columns<=columns, "layer capture subchunk column mismatch");
++                auto sub_stamp=m.stamp_;
++                sub_stamp.frontier=first+slice.offset+slice.count;
++                std::vector<uint32_t> sub_rows;
++                sub_rows.reserve(slice.sample_count);
++                for (uint32_t r=0;r<slice.sample_count;++r)
++                    sub_rows.push_back(rows[slice.sample_begin+r]-slice.offset);
++                kvmem::LayerwisePrefillAcceptance p{sub_stamp,slice.count,slice.count,sub_local,std::move(sub_rows),{}};
++                p.layers.reserve(views.size());
++                for (size_t l=0;l<views.size();++l) {
++                    const auto& v=views[l];
++                    std::vector<uint64_t> starts, history;
++                    starts.reserve(sub_columns);
++                    history.reserve(sub_columns);
++                    for (uint64_t c=0;c<sub_columns;++c) {
++                        starts.push_back(c*m.block_tokens);
++                        history.push_back(v.pages[c]*m.block_tokens);
++                    }
++                    const auto* values=captured_mass+l*size;
++                    std::vector<double> masses;
++                    masses.reserve(size_t(slice.sample_count)*sub_columns);
++                    for (uint32_t r=0;r<slice.sample_count;++r) {
++                        const auto* start=values+size_t(slice.sample_begin+r)*captured_stride;
++                        masses.insert(masses.end(),start,start+sub_columns);
++                    }
++                    p.layers.push_back({v.model,std::move(starts),std::move(history),std::move(masses)});
++                }
++                layer_check(prefill->accept(p), "Layerwise prefill packet was not accepted");
++            }
++            metrics.feedback+=size*sizeof(float)*models.size();
++        }
+         for (auto token : m.capture_tokens_) {
+             if (token==m.think_open_) m.output_samples_.thinking=true;
+             if (token==m.think_close_) m.output_samples_.thinking=false;
+         }
++        prefill_slices.clear();
+     }
+     metrics.d2h+=uint64_t(m.pages(first%m.block_tokens+n))*models.size()*m.key_width_*sizeof(float);
+     captured_mass=nullptr;
+diff --git a/engine/src/poly/kvmem_layerwise.hpp b/engine/src/poly/kvmem_layerwise.hpp
+index 329cb6098..041bfeee2 100644
+--- a/engine/src/poly/kvmem_layerwise.hpp
++++ b/engine/src/poly/kvmem_layerwise.hpp
+@@ -250,6 +250,10 @@ struct PolyLayerwise {
+     uint64_t request = 0, local_begin = 0, selected_tokens = 0;
+     const float* captured_mass = nullptr;
+     uint32_t captured_stride = 0;
++    struct PrefillSlice {
++        uint32_t offset = 0, count = 0, sample_begin = 0, sample_count = 0;
++    };
++    std::vector<PrefillSlice> prefill_slices;
+     std::vector<uint64_t> pins, question_pins;
+     LayerwiseMedia images;
+     std::vector<std::pair<int64_t,int64_t>> file_spans;
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 18b388bc0..07a5cb608 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -386,6 +386,11 @@ Qwen4::~Qwen4() {
+     }
+     if (kv_store_ev_) cudaEventDestroy((cudaEvent_t) kv_store_ev_);
+     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
++#ifdef STRATA_KVMEM
++    for (int i = 0; i < 2; ++i) {
++        if (memory_lw_ev_[i]) cudaEventDestroy((cudaEvent_t) memory_lw_ev_[i]);
++    }
++#endif
+ }
+ 
+ void Qwen4::check_draft_block() {
+@@ -2861,21 +2866,50 @@ void Qwen4::init_memory() {
+         // and each simultaneous step slot can contribute at most one sample.
+         memory_page_stride_ = uint32_t((size_t(cache_capacity()) + block - 1) / block);
+         // Single-slot Layerwise keeps a separate distribution per layer.
+-        // Its prefill stride is 32 and ordinary decode accepts one row.
+-        memory_samples_ = memory_->layerwise() ? (std::min<size_t>(rows, opt_.memory.reserve) + 31) / 32
+-                                             : (rows + 15) / 16;
+-        const size_t samples = memory_samples_ + size_t(opt_.batch);
+-        const size_t mass_bytes = samples * memory_page_stride_ * sizeof(float) * (memory_->layerwise() ? n_attn_ : 1);
+-        auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
+-        auto* mass = static_cast<float*>(dmalloc(mass_bytes, "KVMem sampled attention mass"));
+-        auto* host = static_cast<float*>(hmalloc(mass_bytes, "KVMem attention feedback staging"));
+-        memory_feedback_.resize(size_t(opt_.batch + 1));
+-        for (size_t seq = 0; seq < memory_feedback_.size(); ++seq) {
+-            auto& capture = memory_feedback_[seq];
+-            capture.config = static_cast<int64_t*>(dmalloc(7 * sizeof(int64_t), "KVMem attention capture coordinates"));
+-            capture.rows = sample_rows + seq;
+-            capture.mass = mass + seq * memory_page_stride_;
+-            capture.host = host + seq * memory_page_stride_;
++        // Prefill streams one call's samples at a time through a bounded device/pinned
++        // staging buffer so long reads do not bloat KVMEM_AUX VRAM.
++        // Decode keeps a fixed per-layer slice for up to opt_.window rows.
++        const size_t target_layers = size_t(std::max(1, n_attn_ - int(draft_)));
++        if (memory_->layerwise()) {
++            const size_t call_max = size_t(std::max(max_rows(), opt_.window));
++            memory_samples_ = (rows + 31) / 32 + rows / std::max<size_t>(1, opt_.memory.reserve) + 2;
++            memory_lw_call_samples_ = (call_max + 31) / 32 + call_max / std::max<size_t>(1, opt_.memory.reserve) + 2;
++            memory_lw_decode_samples_ = size_t(std::max(1, opt_.window));
++            memory_lw_mass_rows_ = std::max(memory_lw_call_samples_, target_layers * memory_lw_decode_samples_);
++            const size_t samples = memory_samples_ + size_t(opt_.batch);
++            const size_t dev_mass_bytes = memory_lw_mass_rows_ * memory_page_stride_ * sizeof(float);
++            const size_t host_mass_bytes = 2 * dev_mass_bytes;
++            auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
++            auto* mass = static_cast<float*>(dmalloc(dev_mass_bytes, "KVMem sampled attention mass"));
++            auto* host = static_cast<float*>(hmalloc(host_mass_bytes, "KVMem attention feedback staging"));
++            for (int slot = 0; slot < 2; ++slot) {
++                cudaEvent_t ev = nullptr;
++                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "KVMem Layerwise feedback event");
++                memory_lw_ev_[slot] = ev;
++            }
++            memory_feedback_.resize(size_t(opt_.batch + 1));
++            for (size_t seq = 0; seq < memory_feedback_.size(); ++seq) {
++                auto& capture = memory_feedback_[seq];
++                capture.config = static_cast<int64_t*>(dmalloc(7 * sizeof(int64_t), "KVMem attention capture coordinates"));
++                capture.rows = sample_rows + seq;
++                capture.mass = mass;
++                capture.host = host;
++            }
++        } else {
++            memory_samples_ = (rows + 15) / 16;
++            const size_t samples = memory_samples_ + size_t(opt_.batch);
++            const size_t mass_bytes = samples * memory_page_stride_ * sizeof(float);
++            auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
++            auto* mass = static_cast<float*>(dmalloc(mass_bytes, "KVMem sampled attention mass"));
++            auto* host = static_cast<float*>(hmalloc(mass_bytes, "KVMem attention feedback staging"));
++            memory_feedback_.resize(size_t(opt_.batch + 1));
++            for (size_t seq = 0; seq < memory_feedback_.size(); ++seq) {
++                auto& capture = memory_feedback_[seq];
++                capture.config = static_cast<int64_t*>(dmalloc(7 * sizeof(int64_t), "KVMem attention capture coordinates"));
++                capture.rows = sample_rows + seq;
++                capture.mass = mass + seq * memory_page_stride_;
++                capture.host = host + seq * memory_page_stride_;
++            }
+         }
+     }
+     memory_ksums_ = memory_stats_all_ + size_t(bound_) * memory_stats_stride_;
+@@ -2916,6 +2950,10 @@ void Qwen4::prepare_memory_capture(const int32_t* tokens, int n) {
+         ck(cudaMemsetAsync(memory_output_q_, 0, slots * sizeof(float), cs(st_)), "KVMem sampled output Q init");
+     }
+     memory_->prepare_capture(tokens, n);
++    memory_lw_stream_ = memory_->layerwise() && !memory_->output_phase();
++    memory_lw_slot_ = 0;
++    memory_lw_pending_[0] = {};
++    memory_lw_pending_[1] = {};
+     auto& capture = memory_feedback_.at(size_t(bound_));
+     const auto& rows = memory_->capture_samples();
+     if (rows.size() > (in_step_ ? 1 : memory_samples_) || memory_->capture_pages().size() > memory_page_stride_)
+@@ -2923,9 +2961,22 @@ void Qwen4::prepare_memory_capture(const int32_t* tokens, int n) {
+     if (!rows.empty()) {
+         ck(cudaMemcpyAsync(capture.rows, rows.data(), rows.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, cs(st_)),
+            "KVMem attention sample rows");
+-        const size_t count = rows.size() * (memory_->layerwise() ? n_attn_ : 1);
+-        ck(cudaMemsetAsync(capture.mass, 0, count * memory_page_stride_ * sizeof(float), cs(st_)),
+-           "KVMem attention feedback clear");
++        if (memory_lw_stream_) {
++            const size_t target_layers = size_t(std::max(1, n_attn_ - int(draft_)));
++            memory_lw_host_.assign(target_layers * rows.size() * memory_->capture_pages().size(), 0.f);
++        } else if (memory_->layerwise()) {
++            if (rows.size() > memory_lw_decode_samples_)
++                throw std::logic_error("KVMem Layerwise decode feedback exceeds capture capacity");
++            const size_t target_layers = size_t(std::max(1, n_attn_ - int(draft_)));
++            ck(cudaMemsetAsync(capture.mass, 0,
++                               target_layers * memory_lw_decode_samples_ * memory_page_stride_ * sizeof(float), cs(st_)),
++               "KVMem attention feedback clear");
++        } else {
++            ck(cudaMemsetAsync(capture.mass, 0, rows.size() * memory_page_stride_ * sizeof(float), cs(st_)),
++               "KVMem attention feedback clear");
++        }
++    } else if (memory_lw_stream_) {
++        memory_lw_host_.clear();
+     }
+     feedback_call(*memory_, bound_, pos_, n);
+ }
+@@ -2936,8 +2987,13 @@ void Qwen4::feedback_call(KvmemMemory& memory, int seq, int64_t first, int n) {
+     const int64_t relative = first - memory.capture_begin();
+     const auto lo = std::lower_bound(samples.begin(), samples.end(), uint32_t(std::max<int64_t>(0, relative)));
+     const auto hi = std::lower_bound(lo, samples.end(), uint32_t(std::max<int64_t>(0, relative + n)));
++    const int64_t sample_begin = lo - samples.begin();
++    const int64_t sample_count = memory_reaccept_ ? 0 : hi - lo;
++    const bool stream_local = memory.layerwise() && !memory.output_phase();
+     const std::array<int64_t, 7> config = {first, memory.compact_position(first), memory.capture_begin(),
+-        int64_t(memory.capture_map().size()), int64_t(memory.capture_pages().size()), lo - samples.begin(), memory_reaccept_ ? 0 : hi - lo};
++        int64_t(memory.capture_map().size()), int64_t(memory.capture_pages().size()),
++        stream_local ? 0 : sample_begin, sample_count};
++    capture.sample_begin = size_t(sample_begin);
+     if (config[6] == 0 && capture.last[6] == 0) return;
+     if (config != capture.last) {
+         capture.last = config;
+@@ -2945,6 +3001,55 @@ void Qwen4::feedback_call(KvmemMemory& memory, int seq, int64_t first, int n) {
+     }
+ }
+ 
++void Qwen4::drain_layerwise_slot(int slot) {
++    auto& p = memory_lw_pending_[slot];
++    if (!p.active) return;
++    ck(cudaEventSynchronize((cudaEvent_t) memory_lw_ev_[slot]), "KVMem Layerwise feedback sync");
++    const size_t total_samples = memory_->capture_samples().size();
++    const float* pin = memory_feedback_.at(size_t(bound_)).host +
++                       size_t(slot) * memory_lw_mass_rows_ * memory_page_stride_;
++    float* dst = memory_lw_host_.data() + (p.layer * total_samples + p.sample_begin) * p.pages;
++    std::memcpy(dst, pin, p.count * p.pages * sizeof(float));
++    p.active = false;
++}
++
++void Qwen4::drain_layerwise_feedback() {
++    drain_layerwise_slot(0);
++    drain_layerwise_slot(1);
++}
++
++void Qwen4::flush_layerwise_feedback(int layer, size_t sample_begin, size_t count) {
++    const int slot = memory_lw_slot_;
++    memory_lw_slot_ ^= 1;
++    drain_layerwise_slot(slot);
++    const size_t pages = memory_->capture_pages().size();
++    const auto& capture = memory_feedback_.at(size_t(bound_));
++    float* pin = capture.host + size_t(slot) * memory_lw_mass_rows_ * memory_page_stride_;
++    ck(cudaMemcpy2DAsync(pin, pages * sizeof(float), capture.mass, memory_page_stride_ * sizeof(float),
++                         pages * sizeof(float), count, cudaMemcpyDeviceToHost, cs(st_)),
++       "KVMem Layerwise feedback slice");
++    ck(cudaEventRecord((cudaEvent_t) memory_lw_ev_[slot], cs(st_)), "KVMem Layerwise feedback event");
++    memory_lw_pending_[slot] = {true, size_t(layer), sample_begin, count, pages};
++}
++
++void Qwen4::stage_layerwise_decode_feedback(const FeedbackBuffers& attention, size_t samples, size_t pages) {
++    const size_t target_layers = size_t(std::max(1, n_attn_ - int(draft_)));
++    if (samples == 1) {
++        ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
++                             memory_lw_decode_samples_ * memory_page_stride_ * sizeof(float),
++                             pages * sizeof(float), target_layers, cudaMemcpyDeviceToHost, cs(st_)),
++           "KVMem Layerwise decode feedback");
++        return;
++    }
++    for (size_t l = 0; l < target_layers; ++l) {
++        ck(cudaMemcpy2DAsync(attention.host + l * samples * pages, pages * sizeof(float),
++                             attention.mass + l * memory_lw_decode_samples_ * memory_page_stride_,
++                             memory_page_stride_ * sizeof(float), pages * sizeof(float), samples,
++                             cudaMemcpyDeviceToHost, cs(st_)),
++           "KVMem Layerwise decode feedback");
++    }
++}
++
+ void Qwen4::memory_capture_call(int64_t first, int n) {
+     if (memory_ && !memory_drafting_) feedback_call(*memory_, bound_, first, n);
+ }
+@@ -2961,6 +3066,12 @@ void Qwen4::capture_reused_memory_draft() {
+ }
+ 
+ void Qwen4::clear_memory_capture() {
++    for (int slot = 0; slot < 2; ++slot) {
++        if (memory_lw_pending_[slot].active) {
++            if (memory_lw_ev_[slot]) cudaEventSynchronize((cudaEvent_t) memory_lw_ev_[slot]);
++            memory_lw_pending_[slot] = {};
++        }
++    }
+     memory_capture_staged_ = false;
+     memory_output_q_ready_ = false;
+ }
+@@ -3087,10 +3198,15 @@ void Qwen4::stage_memory_capture(int n) {
+                            cudaMemcpyDeviceToHost, cs(st_)), "KVMem query statistics");
+     const auto& attention = memory_feedback_.at(size_t(bound_));
+     const size_t samples = memory_->capture_samples().size(), pages = memory_->capture_pages().size();
+-    if (samples) ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
+-                                      memory_page_stride_ * sizeof(float), pages * sizeof(float),
+-                                      samples * (memory_->layerwise() ? n_attn_ : 1),
+-                                      cudaMemcpyDeviceToHost, cs(st_)), "KVMem native attention feedback");
++    if (samples) {
++        if (memory_->layerwise()) {
++            if (!memory_lw_stream_) stage_layerwise_decode_feedback(attention, samples, pages);
++        } else {
++            ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
++                                 memory_page_stride_ * sizeof(float), pages * sizeof(float),
++                                 samples, cudaMemcpyDeviceToHost, cs(st_)), "KVMem native attention feedback");
++        }
++    }
+     const int active_layers = n_attn_ - int(draft_);
+     const bool sample_q = samples && memory_output_q_ready_ && memory_->capture_output_q() &&
+                           memory_output_q_ && h_memory_output_q_ && active_layers > 0;
+@@ -3108,7 +3224,7 @@ void Qwen4::stage_memory_capture(int n) {
+         const size_t q_bytes = size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float);
+         std::fprintf(stderr, "KVMEM_CAPTURE_IO rows=%d sums_d2h=%zu feedback_d2h=%zu query_d2h=%zu "
+                      "query_sum_d2h=%zu output_q_d2h=%zu\n", n, count * sizeof(float),
+-                     samples * pages * sizeof(float) * (memory_->layerwise() ? n_attn_ : 1),
++                     samples * pages * sizeof(float) * (memory_->layerwise() ? size_t(std::max(1, active_layers)) : 1),
+                      q_rows * q_bytes, capture ? q_bytes : 0, sample_q ? std::max(1, opt_.window) * q_bytes : 0);
+     }
+     memory_capture_staged_ = true;
+@@ -3128,9 +3244,15 @@ void Qwen4::commit_memory_capture(int n) {
+     }
+     memory_output_q_ready_ = false;
+     if (opt_.memory.verify && in_step_ && n == 1) verify_step_capture(h_memory_stats_, width);
+-    memory_->accept_capture(n, memory_feedback_.at(size_t(bound_)).host, uint32_t(memory_->capture_pages().size()));
++    const float* feedback_host = memory_feedback_.at(size_t(bound_)).host;
++    if (memory_->layerwise() && memory_lw_stream_) {
++        drain_layerwise_feedback();
++        if (!memory_lw_host_.empty()) feedback_host = memory_lw_host_.data();
++    }
++    memory_->accept_capture(n, feedback_host, uint32_t(memory_->capture_pages().size()));
+     memory_->commit(n, h_memory_stats_, width, capture ? query : nullptr, capture ? h_memory_queries_ : nullptr,
+                     capture ? size_t(opt_.memory.query_max_tokens) * n_head_ * head_dim_ : 0);
++    if (memory_lw_host_.capacity() > (size_t(4) << 20)) std::vector<float>().swap(memory_lw_host_);
+ }
+ 
+ void Qwen4::commit_memory_window(int n) {
+@@ -3143,10 +3265,12 @@ void Qwen4::commit_memory_window(int n) {
+                        cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window keys");
+     const auto& attention = memory_feedback_.at(size_t(bound_));
+     const size_t samples = memory_->capture_samples().size(), pages = memory_->capture_pages().size();
+-    if (samples) ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
+-                                      memory_page_stride_ * sizeof(float), pages * sizeof(float),
+-                                      samples * (memory_->layerwise() ? n_attn_ - int(draft_) : 1),
+-                                      cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window attention");
++    if (samples) {
++        if (memory_->layerwise()) stage_layerwise_decode_feedback(attention, samples, pages);
++        else ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
++                                  memory_page_stride_ * sizeof(float), pages * sizeof(float),
++                                  samples, cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window attention");
++    }
+     const int active_layers = n_attn_ - int(draft_);
+     if (samples && memory_output_q_ready_ && memory_->capture_output_q() && memory_output_q_ && h_memory_output_q_ && active_layers > 0) {
+         const size_t win = size_t(std::max(1, opt_.window));
+@@ -6567,8 +6691,18 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+ #endif
+     {
+ #ifdef STRATA_KVMEM
+-        if (memory_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_) && !recording_)
++        if (memory_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_) && !recording_) {
+             memory_capture_call(pos, n);
++            if (memory_lw_stream_) {
++                const auto& c = memory_feedback_.at(size_t(bound_));
++                if (c.last[6] > 0) {
++                    if (size_t(c.last[6]) > memory_lw_call_samples_)
++                        throw std::logic_error("KVMem Layerwise prefill call exceeds feedback staging capacity");
++                    ck(cudaMemsetAsync(c.mass, 0, size_t(c.last[6]) * memory_page_stride_ * sizeof(float), cs(st_)),
++                       "KVMem Layerwise feedback slice clear");
++                }
++            }
++        }
+         const bool capture_q = memory_ && !memory_drafting_ && memory_->capture_query() &&
+                                memory_->query_last(pos, n) > memory_->query_first(pos, n);
+         const bool capture_out_q = !capture_q && memory_ && !memory_drafting_ && memory_output_q_ready_ &&
+@@ -6736,16 +6870,20 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                 continue;
+             }
+ #ifdef STRATA_KVMEM
+-            if (memory_ && !recording_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_) &&
+-                !memory_->capture_samples().empty() && memory_->layerwise()) {
++            if (memory_ && !memory_drafting_ && B.memory_layer < n_attn_ - int(draft_) &&
++                memory_->layerwise()) {
+                 const auto& c = memory_feedback_.at(size_t(bound_));
+-                if (c.last[6] > 0) {
+-                    float* dst = c.mass + size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_;
++                if (c.last[6] > 0 && !(recording_ && (memory_lw_stream_ || memory_->raw_indexer_feedback()))) {
++                    const int32_t* srows = memory_lw_stream_ ? c.rows + c.sample_begin : c.rows;
++                    float* dst = memory_lw_stream_
++                        ? c.mass
++                        : c.mass + size_t(B.memory_layer) * memory_lw_decode_samples_ * memory_page_stride_;
++                    const int grid_rows = (recording_ && !memory_lw_stream_) ? m : int(c.last[6]);
+                     if (memory_->raw_indexer_feedback())
+-                        kvmem_qsa_raw_peaks(score_,max_blocks,int(c.last[6]),c.config,c.rows,dst,
++                        kvmem_qsa_raw_peaks(score_,max_blocks,int(c.last[6]),c.config,srows,dst,
+                             int(memory_page_stride_),int(opt_.memory.block_tokens),st_,qsa_sel_ids_,
+                             qsa_sel_count_,qsa_sel_cap_,off,m,B.idx_block,top_blocks);
+-                    else kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, int(c.last[6]), c.config, c.rows,
++                    else kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, grid_rows, c.config, srows,
+                                         dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
+                                         qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_, S.k_nvfp4);
+                 }
+@@ -6849,13 +6987,21 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+         if (!recording_) memory_capture_call(pos, n);
+         const auto& capture = memory_feedback_.at(size_t(bound_));
+         const bool per_layer = memory_->layerwise();
+-        if (capture.last[6] > 0 && !(per_layer && use_qsa) && !memory_->raw_indexer_feedback()) {
+-            const size_t offset = per_layer ? size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_ : 0;
++        if (capture.last[6] > 0 && !(per_layer && use_qsa) && !memory_->raw_indexer_feedback() &&
++            !(recording_ && per_layer && memory_lw_stream_)) {
++            const int32_t* srows = (per_layer && memory_lw_stream_) ? capture.rows + capture.sample_begin : capture.rows;
++            const size_t offset = per_layer
++                ? (memory_lw_stream_ ? 0 : size_t(B.memory_layer) * memory_lw_decode_samples_ * memory_page_stride_)
++                : 0;
++            const int grid_rows = (recording_ && !(per_layer && memory_lw_stream_))
++                ? n : std::max(1, int(capture.last[6]));
+             kvmem_page_mass(q_, S.keys, kq8, head_dim_, n_head_, n_kv_,
+-                            std::max(1, int(capture.last[6])), capture.config, capture.rows, capture.mass + offset,
++                            grid_rows, capture.config, srows, capture.mass + offset,
+                             int(memory_page_stride_), per_layer ? 1 : n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
+                             score_, score_floats_, attn_scale_, S.k_nvfp4);
+         }
++        if (per_layer && memory_lw_stream_ && !recording_ && capture.last[6] > 0)
++            flush_layerwise_feedback(B.memory_layer, capture.sample_begin, size_t(capture.last[6]));
+     }
+ #endif
+ 
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 1c7836194..ea398d4e1 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -793,10 +793,27 @@ private:
+         int32_t* rows = nullptr;
+         float *mass = nullptr, *host = nullptr;
+         std::array<int64_t, 7> last = {-1, -1, -1, -1, -1, -1, -1};
++        size_t sample_begin = 0;
+     };
+     std::vector<FeedbackBuffers> memory_feedback_;
+     uint32_t memory_page_stride_ = 0;
++    size_t memory_lw_call_samples_ = 0;
++    size_t memory_lw_decode_samples_ = 0;
++    size_t memory_lw_mass_rows_ = 0;
++    bool memory_lw_stream_ = false;
++    int memory_lw_slot_ = 0;
++    void* memory_lw_ev_[2] = {nullptr, nullptr};
++    struct LayerwiseFeedbackSlice {
++        bool active = false;
++        size_t layer = 0, sample_begin = 0, count = 0, pages = 0;
++    };
++    LayerwiseFeedbackSlice memory_lw_pending_[2];
++    std::vector<float> memory_lw_host_;
+     void feedback_call(KvmemMemory&, int, int64_t, int);
++    void flush_layerwise_feedback(int layer, size_t sample_begin, size_t count);
++    void drain_layerwise_slot(int slot);
++    void drain_layerwise_feedback();
++    void stage_layerwise_decode_feedback(const FeedbackBuffers& attention, size_t samples, size_t pages);
+ #endif
+     size_t score_floats_ = 0, work_halves_ = 0;
+     bool fattn_ = false, fdec_ = false;
+diff --git a/engine/tools/poly_kvmem_layerwise_model_test.cpp b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+index c8d493f3e..4c9e84c51 100644
+--- a/engine/tools/poly_kvmem_layerwise_model_test.cpp
++++ b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+@@ -47,9 +47,146 @@ struct Sample {
+               "logit mismatch with identical rows and expert placement");
+         check(!state.empty() && state==other.state,"GDN, PLE or QSA raw-ring state mismatch");
+     }
++    float max_logit_diff(const Sample& other) const {
++        check(logits.size()==other.logits.size() && !logits.empty(),"missing model output");
++        float worst = 0.f;
++        for (size_t i = 0; i < logits.size(); ++i) {
++            const float d = std::abs(logits[i] - other.logits[i]);
++            if (!std::isfinite(d)) throw std::runtime_error("non-finite logit");
++            if (d > worst) worst = d;
++        }
++        return worst;
++    }
+ };
+ 
+-void begin(Engine& engine, int end, int first=-1, int last=-1) {
++void begin(Engine& engine, int end, int first=-1, int last=-1);
++void prefix(Engine& engine, const Tokens& tokens);
++
++struct GraphRun {
++    Sample decode;
++    Sample post_pressure;
++    Sample post_restore;
++    std::vector<uint8_t> kv_post_pressure;
++    std::vector<int32_t> draft_tokens;
++    std::vector<float> draft_probs;
++    size_t graphs = 0;
++};
++
++GraphRun run_layerwise_decode_suite(const Options& base, const Tokens& tokens, bool graphs, bool mtp,
++                                    bool single_read_prefix, bool qsa_indexer = false) {
++    Options o = base;
++    o.graphs = graphs;
++    o.draft = mtp;
++    o.window = mtp ? 4 : 1;
++    o.memory.mtp = mtp;
++    o.memory.mtp_history = mtp ? kvmem::LayerwiseMtpHistory::FirstLayer : kvmem::LayerwiseMtpHistory::Unspecified;
++    o.memory.indexer_query = qsa_indexer;
++    o.memory.indexer_raw = qsa_indexer;
++    auto e = Engine::open(o);
++    if (mtp) check(e->drafts(), "model has no embedded MTP block for Layerwise graph test");
++    auto& m = e->memory();
++
++    // Turn 1: pure prefill + Current-Layer Query + 20 output tokens (covers unsampled and sampled steps).
++    const int q_end = history + query_rows;
++    begin(*e, q_end, history + 20, history + 150);
++    if (single_read_prefix) {
++        // Task 1: pure prefill of `history` (4096) > `reserve` (1024) in a single Engine::read().
++        check(m.append_room() >= history, "Layerwise pure-prefill append_room was not relaxed");
++        check(e->read(tokens.data(), history), "Layerwise pure-prefill read cancelled");
++        e->end_read();
++    } else {
++        for (int i = 0; i < history; i += reserve) {
++            check(e->read(tokens.data() + i, std::min(reserve, history - i)),
++                  "Layerwise reserve-chunked prefill read cancelled");
++            e->end_read();
++        }
++    }
++    GraphRun out;
++    e->eval(tokens.data() + history, query_rows, true);
++    out.decode.collect(*e);
++    if (graphs) check(e->recorded_graphs() == 0, "Layerwise prefill/Query unexpectedly recorded CUDA graphs");
++    e->end_read();
++    m.finish_query();
++
++    auto decode_steps = [&](int start, int count, Sample& dst) {
++        if (!mtp) {
++            for (int i = 0; i < count; ++i) {
++                e->eval(tokens.data() + start + i, 1, true);
++                dst.collect(*e);
++            }
++            return;
++        }
++        // Deterministic MTP window pattern covering window=2,3,4 and partial/full keep=1..4.
++        const int windows[] = {3, 2, 4, 2, 4, 3, 2, 4};
++        const int keeps[]   = {1, 2, 3, 1, 4, 2, 1, 4};
++        int done = 0, step = 0;
++        while (done < count) {
++            const int rem = count - done;
++            const int w = std::min(windows[step % 8], std::min(o.window, rem));
++            const int k = std::min(keeps[step % 8], w);
++            ++step;
++            if (w >= 2) {
++                for (int d = 0; d < w - 1; ++d) {
++                    float prob = 0.f;
++                    const int32_t tok = e->draft(tokens[size_t(start + done + d)], d, &prob);
++                    check(std::isfinite(prob), "non-finite draft prob");
++                    out.draft_tokens.push_back(tok);
++                    out.draft_probs.push_back(prob);
++                }
++                e->window(tokens.data() + start + done, w);
++                for (int j = 0; j < k; ++j) {
++                    auto* p = e->logits_of(j);
++                    check(p && std::all_of(p, p + e->n_vocab(), [](float x) { return std::isfinite(x); }),
++                          "invalid MTP window logits");
++                    dst.logits.insert(dst.logits.end(), p, p + e->n_vocab());
++                }
++                e->keep(k);
++                done += k;
++            } else {
++                e->eval(tokens.data() + start + done, 1, true);
++                dst.collect(*e);
++                done += 1;
++            }
++        }
++    };
++
++    decode_steps(q_end, 20, out.decode);
++    out.decode.capture(*e);
++    if (graphs) check(e->recorded_graphs() > 0, "Layerwise decode did not record any CUDA graphs");
++
++    // Turn 2: append close to capacity (history + reserve = 5120), then decode across
++    // output-phase Pressure eviction and continue decoding with CUDA Graph active.
++    const int near_full = history + reserve - 8;
++    begin(*e, near_full);
++    int at = int(m.stamp().frontier);
++    while (at < near_full) {
++        const int rows = m.layerwise_rows(std::min(tile, near_full - at));
++        check(rows > 0 && rows <= tile, "bad append extent before output pressure");
++        e->eval(tokens.data() + at, rows, at + rows == near_full);
++        at += rows;
++    }
++    e->end_read();
++    m.finish_query();
++    decode_steps(near_full, 24, out.post_pressure);
++    out.post_pressure.capture(*e);
++    out.kv_post_pressure = KvmemTestAccess::read_kv(m);
++    const auto cp = m.checkpoint();
++    check(cp.layers && cp.layers->maps.front().pages.size() * o.memory.block_tokens < uint64_t(near_full + 24),
++          "output-phase Layerwise Pressure was not triggered during decode");
++
++    // Checkpoint restore + continued decode with CUDA Graph active.
++    m.restore_prefix(cp);
++    begin(*e, int(cp.identity.stamp.frontier) + 4);
++    e->eval(tokens.data() + cp.identity.stamp.frontier, 4, true);
++    e->end_read();
++    m.finish_query();
++    decode_steps(int(cp.identity.stamp.frontier) + 4, 8, out.post_restore);
++    out.post_restore.capture(*e);
++    out.graphs = e->recorded_graphs();
++    return out;
++}
++
++void begin(Engine& engine, int end, int first, int last) {
+     auto& memory=engine.memory();
+     memory.start_request();
+     std::optional<kvmem::QueryRange> user;
+@@ -153,6 +290,61 @@ int main(int argc, char** argv) {
+         check(!compact.empty() && compact==KvmemTestAccess::read_kv(m),"partial native KV changed");
+         check(restored.state==tool.state,"partial recurrent or index state changed");
+         continued.compare(append(*e,tokens,tail+19));
++        e.reset();
++
++        // Task 1 + Task 2: verify single-read pure prefill (> R) and CUDA Graph decode
++        // against eager reference across unsampled/sampled output steps, output-phase
++        // Pressure eviction, and checkpoint restore (both solo window=1 and MTP window=4).
++        const auto solo_eager = run_layerwise_decode_suite(o, tokens, /*graphs=*/false, /*mtp=*/false, /*single_read_prefix=*/false);
++        const auto solo_graph = run_layerwise_decode_suite(o, tokens, /*graphs=*/true,  /*mtp=*/false, /*single_read_prefix=*/true);
++        const float solo_dec_diff = solo_eager.decode.max_logit_diff(solo_graph.decode);
++        const float solo_prs_diff = solo_eager.post_pressure.max_logit_diff(solo_graph.post_pressure);
++        const float solo_rst_diff = solo_eager.post_restore.max_logit_diff(solo_graph.post_restore);
++        std::cout << "SOLO_GRAPH graphs=" << solo_graph.graphs
++                  << " decode_diff=" << solo_dec_diff
++                  << " pressure_diff=" << solo_prs_diff
++                  << " restore_diff=" << solo_rst_diff
++                  << " kv_exact=" << (solo_eager.kv_post_pressure == solo_graph.kv_post_pressure)
++                  << " state_exact=" << (solo_eager.post_restore.state == solo_graph.post_restore.state) << "\n";
++        check(solo_graph.graphs > 0, "solo Layerwise CUDA graph count is zero");
++        check(solo_dec_diff <= 1e-4f && solo_prs_diff <= 1e-4f && solo_rst_diff <= 1e-4f,
++              "solo Layerwise CUDA graph logits diverged from eager");
++        check(solo_eager.kv_post_pressure == solo_graph.kv_post_pressure,
++              "solo Layerwise CUDA graph post-pressure KV diverged from eager");
++        check(solo_eager.post_restore.state == solo_graph.post_restore.state,
++              "solo Layerwise CUDA graph post-restore state diverged from eager");
++
++        const auto verify_mtp = [&](const char* tag, bool qsa_indexer) {
++            const auto mtp_eager = run_layerwise_decode_suite(o, tokens, /*graphs=*/false, /*mtp=*/true,
++                                                              /*single_read_prefix=*/false, qsa_indexer);
++            const auto mtp_graph = run_layerwise_decode_suite(o, tokens, /*graphs=*/true,  /*mtp=*/true,
++                                                              /*single_read_prefix=*/true, qsa_indexer);
++            const float mtp_dec_diff = mtp_eager.decode.max_logit_diff(mtp_graph.decode);
++            const float mtp_prs_diff = mtp_eager.post_pressure.max_logit_diff(mtp_graph.post_pressure);
++            const float mtp_rst_diff = mtp_eager.post_restore.max_logit_diff(mtp_graph.post_restore);
++            float draft_prob_diff = 0.f;
++            check(mtp_eager.draft_tokens == mtp_graph.draft_tokens, "MTP draft tokens diverged under CUDA graph");
++            check(mtp_eager.draft_probs.size() == mtp_graph.draft_probs.size(), "MTP draft prob count mismatch");
++            for (size_t i = 0; i < mtp_eager.draft_probs.size(); ++i)
++                draft_prob_diff = std::max(draft_prob_diff, std::abs(mtp_eager.draft_probs[i] - mtp_graph.draft_probs[i]));
++            std::cout << tag << " graphs=" << mtp_graph.graphs
++                      << " decode_diff=" << mtp_dec_diff
++                      << " pressure_diff=" << mtp_prs_diff
++                      << " restore_diff=" << mtp_rst_diff
++                      << " draft_prob_diff=" << draft_prob_diff
++                      << " kv_exact=" << (mtp_eager.kv_post_pressure == mtp_graph.kv_post_pressure)
++                      << " state_exact=" << (mtp_eager.post_restore.state == mtp_graph.post_restore.state) << "\n";
++            check(mtp_graph.graphs > 0, "MTP Layerwise CUDA graph count is zero");
++            check(mtp_dec_diff <= 1e-4f && mtp_prs_diff <= 1e-4f && mtp_rst_diff <= 1e-4f && draft_prob_diff <= 1e-4f,
++                  "MTP Layerwise CUDA graph logits or draft probs diverged from eager");
++            check(mtp_eager.kv_post_pressure == mtp_graph.kv_post_pressure,
++                  "MTP Layerwise CUDA graph post-pressure KV diverged from eager");
++            check(mtp_eager.post_restore.state == mtp_graph.post_restore.state,
++                  "MTP Layerwise CUDA graph post-restore state diverged from eager");
++        };
++        verify_mtp("MTP_GRAPH", false);
++        verify_mtp("QSA_MTP_GRAPH", true);
++
+         std::cout<<"PASS kv="<<argv[2]<<" block="<<block<<" logits="<<result.logits.size()
+                  <<" state_bytes="<<result.state.size()<<" kv_bytes="<<kv.size()
+                  <<" partial_kv_bytes="<<compact.size()<<" tail="<<tail%block<<"\n";
+diff --git a/engine/tools/poly_kvmem_layerwise_test.cpp b/engine/tools/poly_kvmem_layerwise_test.cpp
+index c4c2f39ad..8639afb34 100644
+--- a/engine/tools/poly_kvmem_layerwise_test.cpp
++++ b/engine/tools/poly_kvmem_layerwise_test.cpp
+@@ -257,10 +257,84 @@ void boundaries() {
+     layerwise_media_pages({{32,96},{64,128}},128,o,{2},nullptr,fixed);
+     CHECK(fixed==std::vector<uint64_t>({1,2,3})); // shared pages charged once
+ }
++
++void prefill_subchunk_equivalence() {
++    // Task 1: a pure-prefill read larger than R (e.g. 4096 tokens with R=1024)
++    // must produce identical sample rows and LayerwisePrefillPressure selections
++    // as reserve-sized appends.
++    constexpr uint32_t block = 32;
++    constexpr uint64_t budget = 4096, reserve = 1024, total = 4096;
++    const MemoryStamp base{true, {7, 1}, 1, 1, 0, 1};
++    const LayerwisePrefillOptions opts{block, budget, reserve};
++    LayerwisePrefillPressure chunked(base.session, models, opts);
++    LayerwisePrefillPressure batched(base.session, models, opts);
++
++    auto make_packet = [&](uint64_t first, uint64_t count, const std::vector<uint32_t>& rows) {
++        MemoryStamp st = base;
++        st.frontier = first + count;
++        st.history_revision = st.frontier;
++        st.execution_history = st.frontier;
++        const uint64_t cols = (st.frontier + block - 1) / block;
++        LayerwisePrefillAcceptance p{st, count, count, first, rows, {}};
++        for (size_t l = 0; l < models.size(); ++l) {
++            LayerwisePrefillMass fl;
++            fl.model_layer = models[l];
++            for (uint64_t c = 0; c < cols; ++c) {
++                fl.starts.push_back(c * block);
++                fl.history.push_back(c * block);
++            }
++            fl.masses.resize(rows.size() * cols, 0.0);
++            for (size_t s = 0; s < rows.size(); ++s) {
++                const uint64_t hot = ((first + rows[s]) / 13 + l * 7) % cols;
++                fl.masses[s * cols + hot] = 0.8;
++                fl.masses[s * cols + (hot + 1) % cols] = 0.2;
++            }
++            p.layers.push_back(std::move(fl));
++        }
++        return p;
++    };
++
++    std::vector<uint32_t> expected_all;
++    for (uint64_t off = 0; off < total; off += reserve) {
++        const uint64_t step = std::min(reserve, total - off);
++        const auto rows = chunked.rows(off, uint32_t(step), off);
++        for (auto r : rows) expected_all.push_back(uint32_t(off + r));
++        CHECK(chunked.accept(make_packet(off, step, rows)));
++    }
++    // Simulate PolyLayerwise::prepare(total) + accept_feedback(0, total) sub-slicing.
++    uint64_t prev = 0;
++    std::vector<uint32_t> sliced_all;
++    struct Slice { uint64_t off, step; std::vector<uint32_t> rows; };
++    std::vector<Slice> slices;
++    for (uint64_t off = 0; off < total; off += reserve) {
++        const uint64_t step = std::min(reserve, total - off);
++        const auto rows = kvmem::prefill_sample_rows(
++            off, uint32_t(step), prev, off, budget + reserve, opts.interval, opts.stride, block);
++        if (!rows.empty()) prev = off + step;
++        for (auto r : rows) sliced_all.push_back(uint32_t(off + r));
++        slices.push_back({off, step, rows});
++    }
++    CHECK(sliced_all == expected_all);
++    for (const auto& sl : slices) CHECK(batched.accept(make_packet(sl.off, sl.step, sl.rows)));
++
++    const auto snap_c = chunked.snapshot();
++    const auto snap_b = batched.snapshot();
++    CHECK(snap_c.layers.size() == snap_b.layers.size());
++    for (size_t l = 0; l < snap_c.layers.size(); ++l) {
++        CHECK(snap_c.layers[l].samples == snap_b.layers[l].samples);
++        CHECK(snap_c.layers[l].values.size() == snap_b.layers[l].values.size());
++        for (size_t j = 0; j < snap_c.layers[l].values.size(); ++j) {
++            const auto& a = snap_c.layers[l].values[j];
++            const auto& b = snap_b.layers[l].values[j];
++            CHECK(a.original_start == b.original_start && a.mass == b.mass &&
++                  a.exposure == b.exposure && a.expected == b.expected);
++        }
++    }
++}
+ }
+ int main() {
+     try {
+-        boundaries(); moves();
++        boundaries(); moves(); prefill_subchunk_equivalence();
+         for (uint32_t b:{32u,64u}) {
+             for (bool q8:{false,true}) exercise(b,q8);
+             exercise(b,false,true);
