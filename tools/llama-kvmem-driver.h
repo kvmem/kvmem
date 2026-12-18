@@ -257,6 +257,7 @@ struct LlamaEngineState {
     std::shared_ptr<const MultimodalQuery> mm_query;
     std::shared_ptr<const MultimodalQuery> mm_pending_query;
     bool mm_committed = true;
+    bool independent_resident = false;
     uint32_t mm_new_text = 0;
     uint32_t mm_new_image = 0;
     uint32_t mm_replayed = 0;
