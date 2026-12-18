@@ -79,3 +79,17 @@ typedef __hip_bfloat16 nv_bfloat16;
 #include <cuda_bf16.h>
 
 #endif  // GGML_USE_HIP
+
+// The caller handles a failed scratch allocation by falling back or rejecting
+// the transfer. Keep the return code, but don't let that OOM reach the next
+// kernel's last-error check. Leave all other errors alone.
+template <typename T>
+inline cudaError_t kvmem_alloc_scratch(T ** dst, size_t bytes, bool pinned_host = false) {
+    void * ptr = nullptr;
+    const auto result = pinned_host ? cudaMallocHost(&ptr, bytes) : cudaMalloc(&ptr, bytes);
+    *dst = result == cudaSuccess ? static_cast<T *>(ptr) : nullptr;
+    if (result == cudaErrorMemoryAllocation) {
+        (void) cudaGetLastError();
+    }
+    return result;
+}
