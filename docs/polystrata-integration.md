@@ -281,13 +281,13 @@ rounding rules. The host tests check every finite binary16 value and rounding bo
 The patch series extends `native-layerwise` with `qsa-indexer` and `layerwise-mtp-pins`.
 Legacy remains the default in the worker, launcher and UI. Discovering
 Layerwise support leaves the selected strategy unchanged. The profile qualifies
-one CUDA device, one active text request, `qwen4exp`, F16, Q8_0 or NVFP4 KV,
-32/64-token pages, RAM history and ordinary decoding or embedded MTP. The managed owner
+one CUDA device, one active text or vision request, `qwen4exp`, F16, Q8_0 or NVFP4 KV,
+32/64-token pages, RAM history and ordinary decoding, MTP or DMTP. The managed owner
 uses original logical RoPE positions and eager execution. Check
 `--kvmem-capabilities` on the actual worker. Look for
 `recall_strategies.layerwise.current_layer_q=true` and `query_replay=false`.
 The launch preview can describe other workers. This profile rejects HIP,
-external drafts, DMTP, multiple active sequences, split devices, vision, lazy KV growth
+DFlash2, multiple active sequences, split devices, lazy KV growth
 and SSD, including activation spill. Retained histories share one GPU slot.
 Layerwise uses fixed KV allocations and synchronous capture. Leave
 `STRATA_KVMEM_LAZY_KV` and `KVMEM_ASYNC_CAPTURE` unset or set both to
@@ -376,19 +376,46 @@ to check every layer's source and the scored row count. `indexer_raw` uses
 the indexer's prefill feedback. A positive half-life in tokens selects
 a decayed mean and requires `indexer_raw`. Zero keeps the raw sum.
 
-### Embedded Qwen4 MTP
+### Vision and GPU Overlay
+
+Use the `vision_residency` list under `recall_strategies.layerwise`. Supply a matching
+`--vision-worker` and `--mmproj`. Use `--vision-device cpu`, `--vision-device gpu`
+for a resident encoder, or `--vision-device gpu --vision-elastic` for GPU Overlay.
+Only the encoder borrows expert cache space. Layerwise KV stays fixed.
+
+For each selection, reserve whole image groups newest first after the question and
+sink, before optional file pins. Leave one rolling page. Pressure can only protect
+pages resident on every layer. A new Query can restore groups from RAM.
+If the aligned evaluation would start inside an image, extend it back to a safe page.
+An expanded multimodal evaluation that exceeds the atomic limits streams as prefill
+without a cold Query. Check `KVMEM_LAYER_MEDIA` and `KVMEM_LAYER_REQUEST`.
+Image-only messages use the ordinary no-Query path.
+
+### Qwen4 MTP and DMTP
 
 For a worker advertising `recall_strategies.layerwise.speculative.mtp`,
 replace `--draft-method none` in the frontend launch with
 `--draft-method mtp --mtp-drafts 3 --layerwise-mtp-history first-layer`.
 The native equivalents are `--kvmem-mtp --window 4 --kvmem-layerwise-mtp-history first-layer`.
 The window includes the target token and one to three draft candidates.
-The embedded draft follows the first target layer's page IDs and moves
+The native MTP layer follows the first target layer's page IDs and moves
 its own KV, scales and pooled index data. Each target layer scores its
 own history. Only accepted rows advance the parser and feedback. A
 rejected draft extending into the next page contributes no extra column.
 Use `--verify-transfers` for native byte checks and `KVMEM_LAYER_VERIFY`
 records of the offered and accepted rows.
+
+When `speculative.dmtp.available` is true in the Layerwise profile, use
+`--draft-method dmtp --dmtp-dir DIR --mtp-drafts 7` for up to seven candidates.
+The native window includes the target row. Set the directory explicitly and
+leave `STRATA_POLY_DMTP_DIR` unset. Both modes accept a matching external MTP
+GGUF via `--draft-model FILE` if the selected mode advertises `external_mtp_gguf`.
+A top-level Legacy capability alone does not enable these combinations.
+
+To exercise OCR, retained prefixes, eviction and image replacement with the
+standard `tools/polystrata/vision_test.py` assets, add `--layerwise qsa_indexer`
+or `--layerwise mean_k`. For the Overlay and DMTP combination add
+`--vision-device gpu --vision-elastic --dmtp-dir DIR --mtp-drafts 7`.
 
 ### Recent file reads and edits
 

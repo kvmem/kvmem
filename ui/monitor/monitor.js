@@ -835,7 +835,7 @@
     const service = !consoleRuntime || (consoleRuntime.state === 'ready' &&
       runtimePropsInstance === consoleRuntime.instance && state?.backend === backend) ? props || {} : {};
     const plan = running ? consoleRuntime.token_settings || {} : {};
-    const scoring = service.kvmem?.scoring || (running ? consoleRuntime.effective_scoring || {} : {});
+    const scoring = {...(running ? consoleRuntime.effective_scoring : {}), ...service.kvmem?.scoring};
     const k = service.kvmem || {}, caps = k.capabilities || {}, spec = service.speculative || {};
     const generation = service.default_generation_settings || {}, defaults = service.effective_settings?.effective || {};
     const present = value => value !== undefined && value !== null && value !== '' &&
@@ -948,6 +948,24 @@
         row('cache','count_evictions',['数量淘汰次数','Count evictions'],retention.count_evictions);
         row('cache','count_demotions',['因数量转入 SSD','Demotions to SSD'],retention.count_demotions);
         row('cache','metadata_evictions',['元数据额度淘汰次数','Metadata evictions'],retention.metadata_evictions);
+      }
+      if(backend==='polystrata'){
+        const expected=running?consoleRuntime.planned_scoring||{}:{};
+        for(const [key,id,label] of [
+          ['LayerwiseQueryScorer','query_scorer',['Query 历史评分','Query scoring']],
+          ['LayerwisePrefillScorer','prefill_scorer',['Prefill 淘汰评分','Prefill scoring']],
+          ['LayerwiseIndexerHalfLife','indexer_half_life',['Indexer 半衰期','Indexer half-life']],
+          ['PinEditSteps','pin_edit_steps',['编辑保护步数','Edit steps']],
+          ['PinRereadSteps','pin_reread_steps',['重读保护步数','Re-read steps']],
+          ['PinReadSteps','pin_read_steps',['读取保护步数','Read steps']]
+        ])row('cache',key,label,scoring[id],config[key],{optional:true,planned:expected[id]});
+        row('cache','pins_enabled',['文件工作集保护','File protection'],boolean(scoring.pins_enabled),undefined,
+          {optional:true,planned:expected.pins_enabled});
+        row('cache','PinRatio',['动态保护比例','File budget fraction'],scoring.pin_ratio_ppm,
+          number(config.PinRatio)?Math.round(config.PinRatio*1e6):undefined,
+          {optional:true,planned:expected.pin_ratio_ppm,format:v=>v/10000+'%'});
+        row('cache','PinCap',['保护上限','File protection cap'],scoring.pin_cap,config.PinCap,
+          {optional:true,planned:expected.pin_cap,format:v=>v==='unlimited'?tr('不限','Unlimited'):tokens(v)});
       }
       row('cache','LayerwiseMtpHistory',['MTP 历史来源','MTP history'],scoring.mtp_history,config.LayerwiseMtpHistory,{optional:true});
       row('cache','LayerwiseSampleThinking',['思考期注意力采样','Sample thinking attention'],boolean(scoring.sample_thinking),boolean(config.LayerwiseSampleThinking),{optional:true});

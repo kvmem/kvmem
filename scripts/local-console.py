@@ -62,6 +62,7 @@ from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     STRINGS, INTEGERS, BOOLEANS, DECIMALS, NATIVE, NATIVE_SWITCHES,
     without_secrets, normalize)
 from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
+from launcher.recall import PIN_FLAGS, pin_config, pin_settings
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
 from launcher.worker import (require_launch_features, strategy_profile,
@@ -342,9 +343,15 @@ class Controller:
                         key = 'checkpoint_target'
                     if key.startswith('layerwise_'):
                         key = key.removeprefix('layerwise_')
-                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
+                    if key == 'pin_cap' and value == 'unlimited':
                         self.observed_scoring[key] = value
-                    elif key in {'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
+                    elif key in {'indexer_half_life', 'pin_edit_steps', 'pin_reread_steps',
+                                 'pin_read_steps', 'pin_ratio_ppm', 'pin_cap'}:
+                        if re.fullmatch(r'[0-9]{1,10}', value):
+                            self.observed_scoring[key] = int(value)
+                    elif key in {'query_scorer', 'prefill_scorer', 'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
+                        self.observed_scoring[key] = value
+                    elif key in {'pins_enabled', 'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
                         self.observed_scoring[key] = value == '1'
                     elif key in {'lambda', 'top_frac', 'graph_alpha'}:
                         self.observed_scoring[key] = float(value)
@@ -542,6 +549,8 @@ class Controller:
             native_argv = result.get('native_argv', argv)
             probe_env = result.get('environment') if params['Backend'] == 'polystrata' else None
             result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'], probe_env)
+            if params['Backend'] == 'polystrata':
+                result['worker']['gpu_backend'] = result.get('gpu_backend')
             require_launch_features(result['worker'], result.get('effective_parameters', params))
             apply_worker_keep_compat(result, result['worker'])
             native_argv = result.get('native_argv', result['argv'])
@@ -553,6 +562,11 @@ class Controller:
                 if '--kvmem-block-tokens' not in native_argv or int(native_argv[native_argv.index('--kvmem-block-tokens') + 1]) != block:
                     raise ValueError('PolyStrata BlockTokens differs from the native launch plan')
                 result['resolved_scoring']['block_tokens'] = block
+                if PIN_FLAGS.keys() & params.keys():
+                    pins = pin_config(params)
+                    if result.get('kvmem_working_set') != (vars(pins) if pins.enabled else None):
+                        raise ValueError('PolyStrata frontend working-set policy differs from the launch configuration')
+                    result['resolved_scoring'].update(pin_settings(params))
             return result
         finally:
             Path(name).unlink(missing_ok=True)
@@ -1046,8 +1060,9 @@ class Controller:
                 'metadata_bytes', 'activation_metadata_bytes'}.issubset(self.observed_scoring)
             result['scoring_confirmed'] = bool(planned and complete and all(
                 key in self.observed_scoring and self.observed_scoring[key] == value for key, value in planned.items()))
-            result['scoring_mismatch'] = bool(planned and complete and set(planned).issubset(self.observed_scoring)
-                                              and not result['scoring_confirmed'])
+            # A disabled policy reports only pins_enabled, never its individual windows.
+            result['scoring_mismatch'] = bool(planned and complete and any(
+                key in self.observed_scoring and self.observed_scoring[key] != value for key, value in planned.items()))
             if running and self.active and (not service or service['worker_matches']):
                 port = self.active['parameters'].get('Port', 18200)
                 result['url'] = f'http://127.0.0.1:{port}'

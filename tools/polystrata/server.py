@@ -325,8 +325,6 @@ def main():
     if dmtp_active:
         if args.concurrency > 1:
             parser.error('--dmtp-dir requires solo mode (--concurrency 1)')
-        if args.recall_strategy == 'layerwise':
-            parser.error('--dmtp-dir is not supported with layerwise recall')
         if not 1 <= args.mtp_drafts <= 7:
             parser.error('--dmtp-dir requires --mtp-drafts between 1 and 7')
     elif dmtp_auto:
@@ -356,6 +354,10 @@ def main():
     if args.layerwise_indexer_half_life is not None and not (
             args.layerwise_prefill_scorer == "indexer_raw" and 0 <= args.layerwise_indexer_half_life <= 0xffffffff):
         parser.error("--layerwise-indexer-half-life requires indexer_raw and a nonnegative 32-bit token count")
+    if args.vision_worker:
+        recall_parameters.update(VisionWorker=str(args.vision_worker), Mmproj=str(args.mmproj or ''))
+    if dmtp_active:
+        recall_parameters['DmtpDir'] = str(resolved_dmtp_dir)
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
     if args.layerwise_sample_thinking is not None:
@@ -368,10 +370,10 @@ def main():
     # A preview translates the generic strategy contract even for packages
     # that have not been installed yet. Gate this native profile at launch.
     if args.recall_strategy == 'layerwise' and not args.dry_run:
-        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker:
-            parser.error('PolyStrata Layerwise requires one CUDA GPU, text and concurrency 1')
-        if draft_method not in ('none', 'mtp') or args.draft_model:
-            parser.error('PolyStrata Layerwise supports embedded Qwen4 MTP only')
+        if args.backend != 'cuda' or args.concurrency != 1:
+            parser.error('PolyStrata Layerwise requires one CUDA GPU and concurrency 1')
+        if draft_method not in ('none', 'mtp', 'dmtp') or (draft_method == 'dmtp') != dmtp_active:
+            parser.error('PolyStrata Layerwise requires matching Qwen4 MTP or DMTP settings')
         if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
             parser.error('PolyStrata Layerwise supports RAM history only')
         if args.kv_type not in ('f16', 'q8_0', 'nvfp4') or args.reserve < 3 * args.kvmem_block_tokens:

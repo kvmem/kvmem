@@ -3418,8 +3418,12 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
             cudaFreeHost(s.pin);
             s.pin = nullptr;
         }
-        if (!kvmem_cuda_ok(cudaMalloc(reinterpret_cast<void **>(&s.gpu), bytes), "gpu staging") ||
-            !kvmem_cuda_ok(cudaMallocHost(reinterpret_cast<void **>(&s.pin), bytes), "pinned host")) {
+        if (!kvmem_cuda_ok(kvmem_alloc_scratch(&s.gpu, bytes), "gpu staging") ||
+            !kvmem_cuda_ok(kvmem_alloc_scratch(&s.pin, bytes, /*pinned_host=*/true), "pinned host")) {
+            if (s.gpu) {
+                cudaFree(s.gpu);
+                s.gpu = nullptr;
+            }
             s.cap = 0;
             return false;
         }

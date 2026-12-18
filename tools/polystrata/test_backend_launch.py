@@ -431,6 +431,13 @@ class BackendLaunch(unittest.TestCase):
         self.assertEqual(cfg_cpu['vision']['elastic_idle_s'], 30.0)
         self.assertNotIn('elastic_mib', cfg_cpu['vision'])
 
+        for placement, flags in [('overlay', ['--vision-device', 'gpu', '--vision-elastic']),
+                                 ('resident', ['--vision-device', 'gpu']), ('cpu', ['--vision-device', 'cpu'])]:
+            cfg = self.invoke(base + flags + ['--recall-strategy', 'layerwise'])
+            self.assertEqual(cfg['vision']['gpu'], placement != 'cpu')
+            self.assertEqual(cfg['vision'].get('elastic', False), placement == 'overlay')
+            self.assertIn('--kvmem-recall-strategy', cfg['args'])
+
         # Rejected combinations
         rejected_cases = [
             ['--backend', 'hip', '--gpu', '0', '--vision-worker', str(vision_exe), '--mmproj', str(mmproj),
@@ -441,7 +448,6 @@ class BackendLaunch(unittest.TestCase):
             base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-elastic-mib', '128'],
             base + ['--vision-device', 'gpu', '--vision-idle-s', '15'],
             base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-idle-s', '0'],
-            base + ['--vision-device', 'gpu', '--vision-elastic', '--recall-strategy', 'layerwise'],
         ]
         for bad in rejected_cases:
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):

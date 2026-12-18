@@ -1,0 +1,39 @@
+diff --git a/src/serve/CMakeLists.txt b/src/serve/CMakeLists.txt
+index 35886c447280b457fbb8de127a51d4bdf80e49de..2085ce77a43f19be2219303bdc842f9024495157 100644
+--- a/src/serve/CMakeLists.txt
++++ b/src/serve/CMakeLists.txt
+@@ -43,6 +43,11 @@ add_library(ninfer_serve STATIC
+   model_registry.cpp
+ )
+ ninfer_internal_includes(ninfer_serve)
++if(MSVC)
++  # A toolchain can replace CMake's default CXX flags. ModelUnknown must unwind
++  # the registry lock before the HTTP handler turns it into a 404.
++  target_compile_options(ninfer_serve PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
++endif()
+ target_link_libraries(ninfer_serve PUBLIC kvmem PRIVATE ${CMAKE_DL_LIBS})
+ target_link_libraries(ninfer_serve
+   PUBLIC ninfer_engine ninfer_model_catalog Threads::Threads ninfer::json ninfer::httplib
+diff --git a/tests/test_model_registry.cpp b/tests/test_model_registry.cpp
+index 4c8a0c73c0755394c93af2fab4d047bfa8ba7609..3d83e7af0cf0eb5a300db70e77f6636b7db47d33 100644
+--- a/tests/test_model_registry.cpp
++++ b/tests/test_model_registry.cpp
+@@ -234,6 +234,18 @@ void single_model_mode() {
+     expect(state_of(registry, "only") == ModelState::Loaded, "single mode loads its model");
+     auto lease = registry.acquire("");
+     expect(lease.model() == "only", "a request naming no model gets the one model");
++
++    // Both OpenAI generation routes acquire a lease before preparing the request.
++    // /health must still be able to read the model and observe it after a 404.
++    try {
++        (void)registry.acquire("missing");
++        expect(false, "single mode rejects an unknown model");
++    } catch (const ModelUnknown&) {}
++    const auto status = registry.status("only");
++    expect(status && status->state == ModelState::Loaded && status->leases == 1,
++           "a rejected request preserves the live lease");
++    expect(registry.observe("only").has_value(), "health can observe the model after rejection");
++    expect(registry.acquire("only").model() == "only", "a subsequent request still gets a lease");
+ }
+ 
+ void catalog() {

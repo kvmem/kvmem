@@ -614,6 +614,23 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     assert.equal(await value('PreserveThinking'),'关闭');
     assert.equal(await value('VramReserveMiB'),'256 MiB');
 
+    const layerwise={state:'starting',instance:'config-poly-layerwise',active_config:{parameters:{
+      Backend:'polystrata',RecallStrategy:'layerwise',LayerwiseQueryScorer:'qsa_indexer',
+      LayerwisePrefillScorer:'indexer_raw',LayerwiseIndexerHalfLife:4096,PinReadSteps:20}},
+      planned_scoring:{query_scorer:'qsa_indexer',prefill_scorer:'indexer_raw',indexer_half_life:4096,
+        pins_enabled:true,pin_ratio_ppm:200000,pin_cap:'unlimited'}};
+    await runtime(layerwise);
+    assert.equal(await setting('LayerwiseQueryScorer').getAttribute('data-source'),'plan');
+    assert.equal(await setting('PinReadSteps').getAttribute('data-source'),'launch');
+    await runtime({...layerwise,state:'ready',effective_scoring:{...layerwise.planned_scoring,
+      strategy:'layerwise',indexer_half_life:0,pin_read_steps:20}});
+    assert.equal(await setting('LayerwiseQueryScorer').getAttribute('data-source'),'service');
+    assert.equal(await value('LayerwiseQueryScorer'),'qsa_indexer');
+    assert.equal(await value('LayerwiseIndexerHalfLife'),'0');
+    assert.equal(await setting('LayerwiseIndexerHalfLife').getAttribute('data-differs'),'true');
+    assert.equal(await value('PinRatio'),'20%');
+    assert.equal(await value('PinCap'),'不限');
+
     fixtureScenario={backend:'polystrata',props:{kvmem:{budget_tokens:32768,reserve_tokens:4096,kv_type:'q8_0',block_tokens:32,
       host_mib:12288,disk_mib:0,ssd:false,retained_sessions:2,mtp:true,mtp_drafts:7,vram_reserve_mib:256},
       effective_settings:{effective:{max_tokens:0,reasoning_effort:'medium',reasoning_budget_tokens:0,preserve_thinking:true}},total_slots:1}};

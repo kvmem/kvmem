@@ -76,7 +76,8 @@ class EngineSettingsTests(unittest.TestCase):
         poly_vision = self.folder / 'strata-vision.exe'
         poly_model = self.folder / 'poly-model.gguf'
         poly_mmproj = self.folder / 'poly-model-mmproj.gguf'
-        for p in (poly_worker, poly_vision, poly_model, poly_mmproj):
+        poly_draft = self.folder / 'poly-mtp.gguf'
+        for p in (poly_worker, poly_vision, poly_model, poly_mmproj, poly_draft):
             p.write_bytes(b'fixture')
 
         def run_poly(shell, extra, gpu='GPU-00000000-0000-0000-0000-000000000001'):
@@ -109,12 +110,20 @@ class EngineSettingsTests(unittest.TestCase):
                 self.assertEqual(mtp_default['argv'][mtp_default['argv'].index('--mtp-drafts') + 1], '3')
                 self.assertEqual(mtp_default['effective_parameters']['DraftTokens'], 3)
 
-                # Reject overlay without -Vision, on AMD HIP, or with layerwise recall
+                # Reject overlay without -Vision or on AMD HIP
                 self.assertNotEqual(run_poly(shell, ['-VisionResidency', 'overlay']).returncode, 0)
                 self.assertNotEqual(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
                     '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)], gpu='0').returncode, 0)
-                self.assertNotEqual(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
-                    '-RecallStrategy', 'layerwise', '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]).returncode, 0)
+                lw = self.plan(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
+                    '-SpeculativeMode', 'dmtp', '-DraftTokens', '7', '-DmtpDir', 'auto',
+                    '-DraftModel', str(poly_draft), '-LayerwiseMtpHistory', 'first-layer',
+                    '-LayerwiseQueryScorer', 'qsa_indexer', '-LayerwisePrefillScorer', 'indexer_raw',
+                    '-RecallStrategy', 'layerwise', '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]))
+                self.assertIn('--vision-elastic', lw['argv'])
+                for flag, expected in [('--vision-device', 'gpu'), ('--draft-method', 'dmtp'),
+                        ('--mtp-drafts', '7'), ('--dmtp-dir', 'auto'), ('--draft-model', str(poly_draft)),
+                        ('--layerwise-mtp-history', 'first-layer'), ('--layerwise-query-scorer', 'qsa_indexer')]:
+                    self.assertEqual(lw['argv'][lw['argv'].index(flag) + 1], expected)
 
 
 del WorkerArgsTests
