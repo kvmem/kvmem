@@ -1,6 +1,6 @@
 """Replay file pins across live and parked tool continuations on a fresh Qwen4 server.
 
-Use 4096 + 2048 tokens, 32-token pages, 512-token prefill, Q8_0 KV, two retained
+Use 4096 + 2048 tokens, 32- or 64-token pages, 512-token prefill, Q8_0 KV, two retained
 sessions, history reuse, transfer verification and thinking off. See the integration guide.
 """
 import argparse
@@ -34,7 +34,47 @@ def records(turn, tag):
             yield dict(field.split("=", 1) for field in line.split()[1:] if "=" in field)
 
 
-def check(turns, scorer, mtp):
+def check_budgets(turn, layers, block):
+    policy, = records(turn, "WORKING_SET")
+    ratio, cap = int(policy["ratio_ppm"]), int(policy["cap_tokens"])
+    if int(policy["spans"]) != 2:
+        raise ValueError("Missing read or edit")
+    groups = {}
+    for row in records(turn, "PIN_BUDGET"):
+        fixed = int(row["protected_pages"])
+        added, overlap = int(row["added_pages"]), int(row["overlap_pages"])
+        dynamic = 4096 - block * fixed
+        fraction = (dynamic * ratio // 1000000 // block) * block
+        limit = fraction if cap < 0 else min(fraction, cap // block * block)
+        if (int(row["block"]) != block or fixed * block != 2048 or int(row["dynamic_tokens"]) != dynamic
+                or int(row["ratio_limit_tokens"]) != fraction or int(row["limit_tokens"]) != limit
+                or added * block > limit or int(row["remaining_tokens"]) != dynamic - added * block):
+            raise ValueError(f"Incorrect dynamic budget {row}")
+        key = row["stage"], row["frontier"]
+        group = groups.setdefault(key, {})
+        layer = int(row["layer"])
+        if layer in group:
+            raise ValueError("Duplicate layer decision")
+        group[layer] = int(row["admitted_spans"]), added + overlap
+    for key, group in groups.items():
+        if set(group) != layers or len(set(group.values())) != 1:
+            raise ValueError(f"Inconsistent file admission at {key}")
+    # The fixture always has an aligned history and a fully resident recent band.
+    maps = set()
+    band = 1024 // block
+    for row in records(turn, "LAYER_MAP"):
+        if row["event"] in ("query", "prefill", "output"):
+            maps.add((row["event"], row["frontier"], int(row["layer"])))
+            end = int(row["frontier"]) // block
+            pages = set(map(int, row["ids"].split(",")))
+            if not (set(range(band)) | set(range(end - band, end))) <= pages:
+                raise ValueError("A file displaced Sink or Recent")
+    if maps != {(stage, frontier, layer) for stage, frontier in groups for layer in layers}:
+        raise ValueError("Missing native map or budget decision")
+    return {key: next(iter(group.values())) for key, group in groups.items()}
+
+
+def check(turns, scorer, mtp, block=32):
     doc, live, other, parked, question = turns
     layers = set(range(3, 40, 4))
     for turn in turns:
@@ -45,9 +85,11 @@ def check(turns, scorer, mtp):
         if turn["stage"] in ("document", "switch") and cached:
             raise ValueError("Expected a fresh conversation")
         if turn["stage"] in ("live", "parked"):
-            pins, = records(turn, "WORKING_SET")
+            decisions = check_budgets(turn, layers, block)
+            if turn["stage"] == "parked":
+                parked_pins = decisions
             if (not cached or request["mode"] != "append" or request["query_begin"] != "-1"
-                    or int(pins["append_pages"]) <= 0 or pins["query_pages"] != "0"
+                    or any(stage == "query" for stage, _ in decisions)
                     or list(records(turn, "LAYER_Q"))):
                 raise ValueError("Tool continuation must reuse the prefix and pin only available pages")
             for move in records(turn, "LAYER_TRANSFER"):
@@ -66,20 +108,21 @@ def check(turns, scorer, mtp):
     checkpoint, = records(parked, "LAYER_CHECKPOINT")
     if checkpoint["state_verified"] != "1" or not list(records(parked, "LAYER_PRESSURE")):
         raise ValueError("Missing parked-state readback or Pressure")
-    pins, = records(question, "WORKING_SET")
+    query_pins = check_budgets(question, layers, block)
+    (spans, pages), = (value for (stage, _), value in query_pins.items() if stage == "query")
     coverage = [r for r in records(question, "PIN_COVERAGE") if r["event"] == "query"]
-    if (int(pins["query_pages"]) <= int(pins["append_pages"])
+    if (spans != 2 or not parked_pins or any(n != 1 or kept >= pages for n, kept in parked_pins.values())
             or {int(r["layer"]) for r in coverage} != layers
-            or any(r["kept"] != pins["query_pages"] for r in coverage)):
+            or any(int(r["kept"]) != pages for r in coverage)):
         raise ValueError("Expected a partially evicted file to be recalled by the new user Query")
     usage = question["response"]["usage"]
     # The fixed question and the Qwen4 no-thinking trailer are 20 and 7 tokens.
     end = usage["prompt_tokens"]
     proof = verify_layerwise_question(question["native"], end, usage["prompt_tokens_details"]["cached_tokens"],
-                                      32, sorted(layers), (end - 27, end - 7), scorer)
+                                      block, sorted(layers), (end - 27, end - 7), scorer)
     if question["response"]["choices"][0]["message"]["content"].strip() != "JASPER-742961":
         raise ValueError("Incorrect file answer")
-    return dict(query=proof, pins=pins)
+    return dict(query=proof, pins=next(r for r in records(question, "PIN_BUDGET") if r["stage"] == "query"))
 
 
 def main():
@@ -88,6 +131,7 @@ def main():
     parser.add_argument("--worker-log", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mtp", action="store_true")
+    parser.add_argument("--block-tokens", type=int, default=32, choices=(32, 64))
     parser.add_argument("--layerwise-query-scorer", default="mean_k", choices=("mean_k", "qsa_indexer"))
     args = parser.parse_args()
     http = build_opener(ProxyHandler({}))
@@ -110,7 +154,7 @@ def main():
         return turn["response"]["choices"][0]["message"]
 
     try:
-        data = "\n".join(f"worker_{i:03d}_pool_name = bronze_gateway" for i in range(40))
+        data = "\n".join(f"worker_{i:03d}_pool_name = bronze_gateway" for i in range(12))
         messages = [
             dict(role="user", content="I am inspecting files. Acknowledge all tool results by replying only OK "
                  "until I ask a question. Keep the contents for later."),
@@ -129,7 +173,8 @@ def main():
         messages += [ask("parked", messages), dict(role="user", content="What is the exact Aurora seal in "
                      "telemetry.cfg? Reply only with the seal and no other text.")]
         ask("question", messages, 32)
-        evidence.update(status="pass", checks=check(evidence["turns"], args.layerwise_query_scorer, args.mtp))
+        evidence.update(status="pass", checks=check(evidence["turns"], args.layerwise_query_scorer,
+                                                    args.mtp, args.block_tokens))
         print(json.dumps(evidence["checks"]))
     except Exception as error:
         evidence.update(status="fail", error=repr(error))

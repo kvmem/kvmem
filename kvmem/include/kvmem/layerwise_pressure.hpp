@@ -3,6 +3,7 @@
 #include "layerwise_memory.hpp"
 #include "layerwise_output_scope.hpp"
 #include <array>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -55,6 +56,13 @@ struct LayerwisePrefillAcceptance {
     std::vector<LayerwisePrefillMass> layers; // exactly the configured public target layers
 };
 enum class LayerwisePressureSource { Prefill, Output };
+// Use the same resident tail walk for admission and for Pressure itself.
+struct LayerwisePressureDomain {
+    std::set<uint64_t> resident, fixed;
+};
+LayerwisePressureDomain layerwise_pressure_domain(const MemorySnapshot& memory,
+    const std::vector<uint64_t>& mandatory, uint64_t budget_blocks, uint32_t sinks, uint32_t tail_blocks);
+
 struct LayerwisePressureChoice {
     uint32_t model_layer = 0;
     std::vector<uint64_t> candidates, fixed, selected; // native canonical IDs, chronological

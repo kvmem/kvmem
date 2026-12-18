@@ -507,8 +507,10 @@ def main():
             try:
                 probed_caps = probe_worker(args.worker, 'polystrata')
                 require_recall_features(probed_caps, recall_parameters)
-                if pins.enabled and probed_caps["recall_strategies"]["layerwise"].get("working_set_pins") is not True:
-                    raise ValueError("this worker lacks working-set pin support")
+                if pins.enabled:
+                    profile = probed_caps["recall_strategies"]["layerwise"]
+                    if any(profile.get(key) is not True for key in ("working_set_pins", "dynamic_pin_budget")):
+                        raise ValueError("this worker lacks dynamic working-set pin support")
                 if any(value is not None for value in indexer_args.values()):
                     profile = probed_caps["recall_strategies"]["layerwise"]
                     if profile.get("qsa_indexer") is not True:

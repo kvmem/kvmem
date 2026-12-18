@@ -153,9 +153,16 @@ class BackendLaunch(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 launch(pins)
             profile["working_set_pins"] = True
+            with self.assertRaises(SystemExit):
+                launch(pins)
+            profile["dynamic_pin_budget"] = True
             cfg = launch(pins)
             self.assertEqual(cfg["kvmem_working_set"], {"read_steps": 20, "reread_steps": 40,
-                             "edit_steps": 20, "cap_tokens": 8192, "block_tokens": 32})
+                             "edit_steps": 20, "cap_tokens": 8192, "block_tokens": 32, "ratio_ppm": 200000})
+            custom = launch(pins[:-2] + ["--pin-ratio", "0.125"])["kvmem_working_set"]
+            self.assertEqual(custom["ratio_ppm"], 125000)
+            self.assertIsNone(custom["cap_tokens"])
+            self.assertNotIn("kvmem_working_set", launch(pins + ["--pin-ratio", "0"]))
             self.assertNotIn("--pin-read-steps", cfg["args"])
             with self.assertRaises(SystemExit):
                 launch(["--pin-read-steps", "-1"])

@@ -42,8 +42,12 @@ class PromptPolicy(unittest.TestCase):
         self.engine.turn_ids = set()
         for continuation in (False, True):
             key = server.StrataEngine.turn_key(self.engine, ids + [1], continuation=continuation)
-            self.assertIn(f" working_set={b}:{e}", key)
+            self.assertIn(f" working_set=200000/-/{b}:{e}", key)
             self.assertNotIn("tool_result=1", key)
+        custom = kvmem.WorkingSet(self.tok, {"read_steps": 20, "cap_tokens": 8192, "ratio_ppm": 312500})
+        custom.attach(ids, messages)
+        self.assertEqual(ids[b:e].kvmem_pin_limits, (312500, 8192))
+        self.assertIn(f" working_set=312500/8192/{b}:{e}", server.StrataEngine.turn_key(self.engine, ids + [2]))
         # A same-size history rewrite or unmatched markers must clear the old plan.
         messages[1]["tool_calls"][0]["function"]["name"] = "noop"
         pins.attach(ids, messages)

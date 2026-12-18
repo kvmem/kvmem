@@ -321,35 +321,67 @@ records of the offered and accepted rows.
 
 ### Recent file reads and edits
 
-On a worker advertising `working_set_pins`, the Python frontend can
+On a worker advertising `working_set_pins` and `dynamic_pin_budget`, the Python frontend can
 prioritize recent file activity from structured calls in text chat history.
 All step windows default to zero. An example for a 32K history budget is
 
 ```text
---pin-edit-steps 20 --pin-reread-steps 40 --pin-read-steps 20 --pin-cap 8192
+--pin-edit-steps 20 --pin-reread-steps 40 --pin-read-steps 20 --pin-ratio 0.20
 ```
 
 Each assistant turn advances the step counter. The frontend considers
-edits, redundant reads, then other reads. It charges whole pages against
-the token cap. Tool results become eligible on the next assistant turn.
-The worker reserves space for sinks, the user question and a rolling page.
-It skips spans that cannot fit and releases expired pins on each request.
+edits, redundant reads, then other reads. Tool results become eligible on
+the next assistant turn. Every request replaces the candidate list, so
+expired pins also disappear after a session switch.
+
+At each Query or Pressure decision the worker subtracts the union of the
+existing protected pages from each layer's history budget. This includes
+Sink, Recent, any protected question pages already in history and a required
+partial tail. New Query rows use the separate generation reserve. They do
+not reduce the history budget again.
+
+`--pin-ratio` sets the maximum fraction of this remaining space (default
+0.20, range 0 to 1, up to six decimal places). The worker rounds down to
+whole blocks. An explicit `--pin-cap` supplies a second ceiling in tokens,
+also rounded down. The smaller limit wins. Saved settings that contain
+`cap_tokens: 8192` keep that ceiling. Omit the cap to use only the ratio.
+Zero for either limit disables file pins.
+
+For 1024 tokens each of disjoint Sink and Recent and no other protected
+pages, the default limits in tokens are
+
+| History | Dynamic | 32-token blocks | 64-token blocks |
+| ---: | ---: | ---: | ---: |
+| 4096 | 2048 | 384 | 384 |
+| 8192 | 6144 | 1216 | 1216 |
+| 16384 | 14336 | 2848 | 2816 |
+| 32768 | 30720 | 6144 | 6144 |
+| 65536 | 63488 | 12672 | 12672 |
+
+Each file span must fit in every layer. The worker charges only pages
+outside the protected union and counts shared file pages once. A span
+that cannot fit is skipped in full. Unused space stays available to the
+normal selector without a separate KV allocation.
 
 For ordinary tool continuations each old page of a span must already
 be resident in every target layer. If one is missing, the worker skips
 the whole span. New append pages can be pinned as they arrive. Restoring
 a parked conversation uses only its saved page maps. A new user Query
 can select missing file pages at its aligned evaluation boundary.
-Check `KVMEM_WORKING_SET` for admitted pages, `KVMEM_PIN_COVERAGE` for
-per-layer coverage and `KVMEM_LAYER_PRESSURE` for `cold=0`.
+Check `KVMEM_WORKING_SET` for candidate counts and request limits.
+`KVMEM_PIN_BUDGET` reports the dynamic budget, proportional and effective
+ceilings, added and overlapping pages, and remaining dynamic tokens by
+stage and layer. Check `KVMEM_PIN_COVERAGE` for actual coverage and
+`KVMEM_LAYER_PRESSURE` for `cold=0`.
 
 To exercise both continuation paths, start a fresh server with the default
 model alias, Q8_0 KV, 32-token pages, 4096 + 2048 tokens, prefill 512,
 history reuse, two retained sessions, thinking off, the step settings
-above, `--pin-cap 1536` and `--verify-transfers`. Run
+above and `--verify-transfers`. Run
 `python tools/polystrata/working_set_smoke.py --port PORT --worker-log LOG --output NEW.json`.
 Add `--mtp` for embedded MTP and `--layerwise-query-scorer qsa_indexer`
-for QSA. The probe saves requests, replies and native evidence per turn.
+for QSA. With a 64-token worker, pass `--block-tokens 64` to the probe.
+The probe saves requests, replies and native evidence per turn.
 
 The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
 `KVMEM_LAYER_Q`, `KVMEM_LAYER_TRANSFER`, `KVMEM_LAYER_ACCEPT` and
