@@ -18,27 +18,19 @@ static std::string kvmem_responses_message_id(const std::string & response_id) {
     return "msg_" + response_id;
 }
 
-// A completed reasoning item, identical to the one responses_output_items()
-// emits for the non-streaming path.
-//
-// The item carries the same text twice, in the two fields OpenAI defines:
-// `summary` (the client-facing "reasoning_summary_text" the SDKs display and
-// echo back) and `content` (the raw "reasoning_text", which is what upstream
-// llama.cpp reads when a client sends this item back as input). Emitting only
-// `content` leaves `summary` empty, and a client that keeps just the summary --
-// @ai-sdk/openai does -- then returns an item with no `content` at all, which
-// server_chat_convert_responses_to_chatcmpl rejects outright.
-static json kvmem_responses_reasoning_item(const std::string & reasoning_text) {
+// Some SDKs replay only the summary. Keep the mirror by default, and allow
+// clients that concatenate both channels to request raw reasoning alone.
+json kvmem_responses_reasoning_item(
+        const std::string & response_id, const std::string & text, bool include_summary) {
     json summary = json::array();
-    json content = json::array();
-    if (!reasoning_text.empty()) {
-        summary.push_back(json{{"text", reasoning_text}, {"type", "summary_text"}});
-        content.push_back(json{{"text", reasoning_text}, {"type", "reasoning_text"}});
+    if (include_summary) {
+        summary.push_back(json{{"text", text}, {"type", "summary_text"}});
     }
     return json{
-        {"summary", summary},
+        {"id", kvmem_responses_reasoning_id(response_id)},
+        {"summary", std::move(summary)},
         {"type", "reasoning"},
-        {"content", content},
+        {"content", json::array({json{{"text", text}, {"type", "reasoning_text"}}})},
         {"encrypted_content", ""},
     };
 }
@@ -124,28 +116,20 @@ std::vector<std::string> kvmem_responses_stream_events(
         if (!state.reasoning_started) {
             state.reasoning_index  = state.next_output_index++;
             state.reasoning_started = true;
+            auto item = kvmem_responses_reasoning_item(response_id, "", state.reasoning_summary);
+            item["status"] = "in_progress";
             events.push_back(kvmem_responses_event(&state, "response.output_item.added", json{
                 {"output_index", state.reasoning_index},
-                {"item", json{
-                    {"id", reasoning_id},
-                    // Both channels open with an empty block; the text arrives in
-                    // the matching *.delta events below.
-                    {"summary", json::array({json{{"text", ""}, {"type", "summary_text"}}})},
-                    {"type", "reasoning"},
-                    {"content", json::array({json{{"text", ""}, {"type", "reasoning_text"}}})},
-                    {"encrypted_content", ""},
-                    {"status", "in_progress"},
-                }},
+                {"item", std::move(item)},
             }));
-            events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_part.added", json{
-                {"item_id", reasoning_id},
-                {"output_index", state.reasoning_index},
-                {"summary_index", 0},
-                {"part", json{{"text", ""}, {"type", "summary_text"}}},
-            }));
-            // Recorded here, not by the caller: a client that sees the item
-            // opened twice would append a duplicate entry to its output array
-            // and then index the wrong one for later deltas.
+            if (state.reasoning_summary) {
+                events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_part.added", json{
+                    {"item_id", reasoning_id},
+                    {"output_index", state.reasoning_index},
+                    {"summary_index", 0},
+                    {"part", json{{"text", ""}, {"type", "summary_text"}}},
+                }));
+            }
         }
         events.push_back(kvmem_responses_event(&state, "response.reasoning_text.delta", json{
             {"item_id", reasoning_id},
@@ -153,19 +137,14 @@ std::vector<std::string> kvmem_responses_stream_events(
             {"content_index", 0},
             {"delta", diff.reasoning_content_delta},
         }));
-        // The same text on the summary channel, as a second content block. The
-        // OpenAI SDKs surface thinking from `response.reasoning_summary_text.delta`
-        // and store it into the item's `summary`; a client that is fed only the
-        // raw `reasoning_text` events ends up with an empty summary and hands an
-        // unusable reasoning item back on the next turn. `summary_index` is
-        // required on the summary events and is a separate counter from
-        // `content_index`, which the raw reasoning events use.
-        events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_text.delta", json{
-            {"item_id", reasoning_id},
-            {"output_index", state.reasoning_index},
-            {"summary_index", 0},
-            {"delta", diff.reasoning_content_delta},
-        }));
+        if (state.reasoning_summary) {
+            events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_text.delta", json{
+                {"item_id", reasoning_id},
+                {"output_index", state.reasoning_index},
+                {"summary_index", 0},
+                {"delta", diff.reasoning_content_delta},
+            }));
+        }
     }
 
     if (!diff.content_delta.empty()) {
@@ -250,20 +229,21 @@ std::vector<std::string> kvmem_responses_stream_done(
     int output_index = 0;
 
     if (!msg.reasoning_content.empty()) {
-        events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_text.done", json{
-            {"item_id", reasoning_id},
-            {"output_index", output_index},
-            {"summary_index", 0},
-            {"text", msg.reasoning_content},
-        }));
-        events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_part.done", json{
-            {"item_id", reasoning_id},
-            {"output_index", output_index},
-            {"summary_index", 0},
-            {"part", json{{"text", msg.reasoning_content}, {"type", "summary_text"}}},
-        }));
-        json item = kvmem_responses_reasoning_item(msg.reasoning_content);
-        item["id"] = reasoning_id;
+        if (state.reasoning_summary) {
+            events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_text.done", json{
+                {"item_id", reasoning_id},
+                {"output_index", output_index},
+                {"summary_index", 0},
+                {"text", msg.reasoning_content},
+            }));
+            events.push_back(kvmem_responses_event(&state, "response.reasoning_summary_part.done", json{
+                {"item_id", reasoning_id},
+                {"output_index", output_index},
+                {"summary_index", 0},
+                {"part", json{{"text", msg.reasoning_content}, {"type", "summary_text"}}},
+            }));
+        }
+        auto item = kvmem_responses_reasoning_item(response_id, msg.reasoning_content, state.reasoning_summary);
         events.push_back(kvmem_responses_event(&state, "response.output_item.done", json{
             {"output_index", output_index},
             {"item", item},

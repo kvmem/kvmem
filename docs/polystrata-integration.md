@@ -15,6 +15,16 @@ frontend with multimodal `GeneratedHistory`). Prepare the source with
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
+The local console accepts `["--expert-profile", "counts.bin"]` in PolyStrata
+`WorkerArgs`. Relative paths start at the backend root. Use a dedicated file
+because the worker reads expert counts and writes updated counts back to the
+same path. A new file can be created on the first save.
+
+`ChatTemplateFile` selects the chat template on initial startup as well as
+on model switches. With vision enabled, a user turn containing only images
+keeps the images and uses the `(0, 0)` no-Query marker. Earlier text can still
+provide retrieval anchors. The next text question gets its own query span.
+
 Under `v0.2.20-poly.15` on CUDA, Qwen4 retains resident `DenseTc` prompt scratch by default
 (`STRATA_POLY_DENSE_TC_KEEP=1`) and enables wide masked-MMA MMVQ (`STRATA_POLY_WIDE_MMA=1`),
 in-place Q8_0 planar repacking (`STRATA_POLY_Q8_PLANES=1`), and linear RO15 read-only verify

@@ -331,6 +331,7 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | `--enable-thinking` / `--no-think` | 默认关闭思考；请求可覆盖进程默认 |
 | `--reasoning-budget` | 整数 >=-1；默认 -1 不限，0 立即结束，正数为思考 token 上限 |
 | `--reasoning-budget-message` | 强制结束思考前插入的文字；默认不额外插入 |
+| `--reasoning-summary` | 仅 llama.cpp 的 Responses 接口。默认 `on`，兼容只保留 `summary` 的客户端。若客户端同时拼接两个通道，可在控制台原生参数中填入 `["--reasoning-summary", "off"]`，保留 `reasoning_text`，省去摘要事件，并让流式和非流式结果中的 `summary` 保持为空数组。 |
 
 ### 视觉
 

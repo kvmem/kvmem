@@ -10,7 +10,7 @@
 
 // A reasoning item a client sends back may carry its text only under `summary`.
 //
-// We emit every reasoning item with the text in both `summary` (type
+// By default we emit reasoning text in both `summary` (type
 // `summary_text`) and `content` (type `reasoning_text`), because OpenAI defines
 // both and the two serve different readers. But @ai-sdk/openai keeps only the
 // summary: when it replays the conversation it sends back

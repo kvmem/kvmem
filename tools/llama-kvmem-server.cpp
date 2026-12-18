@@ -189,6 +189,7 @@ static void print_usage(const char * argv0) {
             "  --chat-template-file PATH  load a Jinja template file\n"
             "  --chat-template-kwargs JSON  default template arguments\n"
             "  --reasoning-effort LEVEL   template effort; default uses template default, none disables thinking\n"
+            "  --reasoning-summary on|off  mirror reasoning into Responses summaries (default on)\n"
             "  --enable-thinking          Qwen thinking on (default off; request can override)\n"
             "  --no-think                 force thinking off\n"
             "  --reasoning-budget N       thinking token budget: -1 unlimited, 0 end immediately,\n"
@@ -496,23 +497,13 @@ static bool history_suffix(const llama_vocab * vocab, const common_chat_params &
 // unchanged in a function_call_output item.
 static std::vector<json> responses_output_items(
         const common_chat_msg & msg,
-        const std::string & request_id) {
+        const std::string & request_id,
+        bool reasoning_summary) {
     std::vector<json> output;
     if (!msg.reasoning_content.empty()) {
-        output.push_back(json {
-            {"id", "rs_" + request_id},
-            {"summary", json::array({json{
-                {"text", msg.reasoning_content},
-                {"type", "summary_text"},
-            }})},
-            {"type", "reasoning"},
-            {"content", json::array({json{
-                {"text", msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-            {"status", "completed"},
-        });
+        auto item = kvmem_responses_reasoning_item(request_id, msg.reasoning_content, reasoning_summary);
+        item["status"] = "completed";
+        output.push_back(std::move(item));
     }
     if (!msg.content.empty()) {
         output.push_back(json {
@@ -2564,7 +2555,7 @@ int main(int argc, char ** argv) {
                     {"id", "resp_" + request_id},
                     {"model", st.model_name},
                     {"object", "response"},
-                    {"output", responses_output_items(msg, request_id)},
+                    {"output", responses_output_items(msg, request_id, options.reasoning_summary)},
                     {"status", "completed"},
                     {"usage", json {
                         {"input_tokens", (int) toks.size()},
@@ -2628,7 +2619,8 @@ int main(int argc, char ** argv) {
             res.set_chunked_content_provider("text/event-stream",
                 [slot, &st, &req, toks, cid, request_id, created, max_tokens, sparams, formatted, stops, publish_history,
                  spec_stream, ctx, vocab, make_emit_gen_wall, report_prefill, timings, request_metrics, set_spec_metrics,
-                 timings_per_token, include_usage, is_responses, monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
+                 timings_per_token, include_usage, is_responses, reasoning_summary = options.reasoning_summary,
+                 monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
                     kvmem_execution_scope execution(st.execution.get());
                     StreamIo io;
                     io.sink = &sink;
@@ -2679,6 +2671,7 @@ int main(int argc, char ** argv) {
                     };
                     if (is_responses) {
                         responses.emplace(formatted, request_id);
+                        responses->state.reasoning_summary = reasoning_summary;
                     }
                     const bool stream_open = is_responses
                         ? [&] {

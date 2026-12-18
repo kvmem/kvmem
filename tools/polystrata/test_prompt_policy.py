@@ -77,6 +77,30 @@ class PromptPolicy(unittest.TestCase):
         self.assertFalse(ids.kvmem_working_set)
 
 
+    def test_startup_and_model_switch_use_the_same_chat_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "run.json"
+            custom = root / "custom template.jinja"
+            custom.write_text("custom {{ messages|length }}", encoding="utf-8")
+            default = root / "chat_template.jinja"
+            default.write_text("default {{ messages|length }}", encoding="utf-8")
+            for override, expected in ((True, custom), (False, default)):
+                cfg = {"tokenizer": str(root)}
+                if override:
+                    cfg["kvmem_chat_template"] = str(custom)
+                config.write_text(json.dumps(cfg), encoding="utf-8")
+                with self.subTest(override=override), mock.patch.object(server, "Server"), \
+                        mock.patch.object(server, "Service", side_effect=StopIteration) as service:
+                    # Stop as soon as startup hands the real parsed template to Service.
+                    with self.assertRaises(StopIteration):
+                        server._main(["--engine", "mock", "--config", str(config)])
+                    initial = service.call_args.args[2]
+                    self.assertEqual(initial.source, expected.read_text(encoding="utf-8"))
+                    with mock.patch.object(server, "load_tokenizer", return_value=self.tok):
+                        switched = self.svc.model_config({"id": "next", "config": str(config)})[3]
+                    self.assertEqual(switched.source, initial.source)
+
     def test_startup_settings_reject_even_lazy_kvmem(self):
         for lazy in (False, True):
             cfg = {"args": ["--kvmem-budget", "128"], "truncate_middle": True, "lazy_load": lazy}

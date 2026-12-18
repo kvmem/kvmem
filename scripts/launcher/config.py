@@ -131,10 +131,11 @@ BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
-NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPTIONS['llamacpp']},
+NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', '--reasoning-summary', MCP_OPTIONS['llamacpp']},
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
-                        '--attn-requant', '--expert-swaps', '--ram-experts-mib', MCP_OPTIONS['polystrata']}}
+                        '--attn-requant', '--expert-swaps', '--ram-experts-mib', '--expert-profile',
+                        MCP_OPTIONS['polystrata']}}
 NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16', '--batch-mtp'}}
 
 
@@ -372,6 +373,23 @@ def normalize(data, backends, *, path_root=None):
             continue
         if flag not in NATIVE[p['Backend']] or index == len(args):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
+        if flag == '--reasoning-summary':
+            if args[index] not in ('on', 'off'):
+                raise ValueError('--reasoning-summary requires on or off')
+            index += 1
+            continue
+        if flag == '--expert-profile':
+            # PolyStrata reads counts at startup and can create the file on first save.
+            value = args[index]
+            if (not value.strip() or value.lstrip().startswith('-') or len(value) > 8192
+                    or any(c in value for c in '\x00\r\n')):
+                raise ValueError('--expert-profile requires a file path')
+            path = Path(path_root or '.') / value
+            if path.exists() and not path.is_file():
+                raise ValueError('--expert-profile requires a file path')
+            args[index] = str(path.resolve())
+            index += 1
+            continue
         if flag == '--attn-requant':
             if args[index] not in ('q5_0', 'q4_0', 'iq4_nl'):
                 raise ValueError('Attention requantization must use q5_0, q4_0 or iq4_nl')

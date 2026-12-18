@@ -834,6 +834,48 @@ class ConsoleTests(unittest.TestCase):
             with self.subTest(backend=backend, args=args), self.assertRaises(ValueError):
                 normalize(backend, args)
 
+    def test_reasoning_summary_is_llamacpp_only(self):
+        def normalize(backend, args):
+            return console.normalize({'schema_version': 1, 'parameters': {
+                'Backend': backend, 'WorkerArgs': args}}, ['llamacpp', 'polystrata', 'ninfer'])
+
+        flag = '--reasoning-summary'
+        for value in ('on', 'off'):
+            args = [flag, value]
+            self.assertEqual(normalize('llamacpp', args)['parameters']['WorkerArgs'], args)
+        for args in ([flag], [flag, '0'], [flag, 'auto'], [flag, 'on', flag, 'off']):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                normalize('llamacpp', args)
+        for backend in ('polystrata', 'ninfer'):
+            with self.subTest(backend=backend), self.assertRaises(ValueError):
+                normalize(backend, [flag, 'off'])
+
+    def test_polystrata_expert_profile_is_a_single_file_argument(self):
+        flag = '--expert-profile'
+        root = Path(self.tmp.name)
+
+        def normalize(args, backend='polystrata'):
+            return console.normalize({
+                'schema_version': 1, 'parameters': {'Backend': backend, 'WorkerArgs': args},
+            }, ['polystrata', 'llamacpp', 'ninfer'], path_root=root)['parameters']['WorkerArgs']
+
+        profile = root / '专家 counts & cache.bin'
+        args = ['--ram-experts-mib', '-1', flag, profile.name, '--threads', '8']
+        expected = [*args[:3], str(profile.resolve()), *args[4:]]
+        self.assertEqual(normalize(args), expected)
+        self.assertFalse(profile.exists())
+        self.assertEqual(args[3], profile.name)
+        profile.touch()
+        self.assertEqual(normalize(expected), expected)
+        for invalid in ([flag], [flag, ''], [flag, '  '], [flag, '--threads'], [flag, ' --port'],
+                        [flag, 'a\0b'], [flag, 'a\nb'], [flag, 'a\rb'], [flag, str(root)],
+                        [flag, 'x.bin', flag, 'y.bin'], ['--expert-profile-out', 'x.bin']):
+            with self.subTest(args=invalid), self.assertRaises(ValueError):
+                normalize(invalid)
+        for backend in ('llamacpp', 'ninfer'):
+            with self.subTest(backend=backend), self.assertRaises(ValueError):
+                normalize([flag, 'x.bin'], backend)
+
     def test_rejects_command_injection_and_common_native_conflicts(self):
         for key, value in [('WorkerArgs', ['--port', '80']), ('WorkerArgs', ['--threads', '$(calc)']),
                            ('WorkerArgs', ['--threads', '8', '--threads', '4']),
