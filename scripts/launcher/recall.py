@@ -7,6 +7,51 @@ LAYERWISE_RESOURCES = {
     'LayerwiseMetadataMiB': ('--kvmem-layerwise-metadata-mib', 256),
     'LayerwiseActivationMetadataMiB': ('--kvmem-layerwise-activation-metadata-mib', 128),
 }
+# QSA flags belong to the native scorer. File spans are owned by the Python
+# frontend and must never be appended to the worker's argv.
+INDEXER_FLAGS = {
+    'LayerwiseQueryScorer': '--kvmem-layerwise-query-scorer',
+    'LayerwisePrefillScorer': '--kvmem-layerwise-prefill-scorer',
+    'LayerwiseIndexerHalfLife': '--kvmem-layerwise-indexer-half-life',
+}
+PIN_FLAGS = {
+    'PinEditSteps': '--pin-edit-steps', 'PinRereadSteps': '--pin-reread-steps',
+    'PinReadSteps': '--pin-read-steps', 'PinRatio': '--pin-ratio', 'PinCap': '--pin-cap',
+}
+
+
+def pin_config(p):
+    from decimal import Decimal
+    from .working_set_pins import PinConfig
+    ratio = p.get('PinRatio', .2)
+    if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
+        raise ValueError('PinRatio must be between 0 and 1')
+    ppm = Decimal(str(ratio)) * 1000000
+    if ppm != int(ppm):
+        raise ValueError('PinRatio accepts at most six decimal places')
+    return PinConfig(edit_steps=p.get('PinEditSteps', 0), reread_steps=p.get('PinRereadSteps', 0),
+                     read_steps=p.get('PinReadSteps', 0), ratio_ppm=int(ppm),
+                     cap_tokens=p.get('PinCap'), block_tokens=p.get('BlockTokens', 32))
+
+
+def pin_args(p):
+    args = []
+    for key, flag in PIN_FLAGS.items():
+        if key in p:
+            args.extend((flag, format(p[key], '.6f') if key == 'PinRatio' else str(p[key])))
+    return args
+
+
+def pin_settings(p):
+    pins = pin_config(p)
+    result = {'pins_enabled': pins.enabled}
+    if pins.enabled:
+        result.update(pin_edit_steps=pins.edit_steps, pin_reread_steps=pins.reread_steps,
+                      pin_read_steps=pins.read_steps, pin_ratio_ppm=pins.ratio_ppm,
+                      pin_cap=pins.cap_tokens if pins.cap_tokens is not None else 'unlimited')
+    return result
+
+
 MTP_HISTORY_POLICIES = ('upstream-global', 'first-layer')
 
 
@@ -78,6 +123,19 @@ def validate_recall(parameters):
     selected = strategy(parameters)
     if selected not in ('legacy', 'layerwise'):
         raise ValueError('RecallStrategy must be legacy or layerwise')
+    if (INDEXER_FLAGS.keys() | PIN_FLAGS.keys()) & parameters.keys():
+        if selected != 'layerwise' or parameters.get('Backend') != 'polystrata':
+            raise ValueError('Indexer and file pin settings require PolyStrata Layerwise')
+        if parameters.get('LayerwiseQueryScorer', 'mean_k') not in ('mean_k', 'qsa_indexer'):
+            raise ValueError('Unsupported LayerwiseQueryScorer')
+        prefill = parameters.get('LayerwisePrefillScorer', 'attention')
+        if prefill not in ('attention', 'indexer_raw'):
+            raise ValueError('Unsupported LayerwisePrefillScorer')
+        if 'LayerwiseIndexerHalfLife' in parameters:
+            life = parameters['LayerwiseIndexerHalfLife']
+            if prefill != 'indexer_raw' or type(life) is not int or not 0 <= life <= 0xffffffff:
+                raise ValueError('LayerwiseIndexerHalfLife requires indexer_raw and an unsigned 32-bit token count')
+        pin_config(parameters)
     residency = parameters.get('VisionResidency')
     if residency is not None and residency not in ('resident', 'overlay', 'cpu'):
         raise ValueError('VisionResidency must be resident, overlay or cpu')
@@ -118,6 +176,9 @@ def recall_args(parameters):
     if strategy(parameters) == 'legacy':
         return []
     args = ['--kvmem-recall-strategy', 'layerwise']
+    for key, flag in INDEXER_FLAGS.items():
+        if key in parameters:
+            args.extend((flag, str(parameters[key])))
     for key, (flag, _) in LAYERWISE_RESOURCES.items():
         if key in parameters:
             args.extend((flag, str(parameters[key])))
@@ -143,6 +204,22 @@ def require_recall_features(capabilities, parameters):
             or profile.get('available') is not True or profile.get('current_layer_q') is not True
             or profile.get('query_replay') is not False or profile.get('position_policy') != 'original'):
         raise ValueError('This worker has no qualified layerwise recall contract; update the complete backend package')
+    if INDEXER_FLAGS.keys() & parameters.keys() and profile.get('qsa_indexer') is not True:
+        raise ValueError('This worker lacks Layerwise QSA indexer support')
+    if 'LayerwiseIndexerHalfLife' in parameters and profile.get('indexer_half_life') is not True:
+        raise ValueError('This worker lacks Layerwise indexer half-life support')
+    if PIN_FLAGS.keys() & parameters.keys() and pin_config(parameters).enabled:
+        if any(profile.get(key) is not True for key in ('working_set_pins', 'dynamic_pin_budget')):
+            raise ValueError('This worker lacks dynamic working-set pin support')
+    if (parameters.get('Backend') == 'polystrata' and profile.get('model_architectures') == ['qwen4exp']):
+        if parameters.get('RocmPath') or capabilities.get('gpu_backend') == 'hip':
+            raise ValueError('Qwen4 Layerwise requires a CUDA worker')
+        if parameters.get('DiskPath') or parameters.get('DiskMiB') or parameters.get('LayerwiseActivationDiskMiB'):
+            raise ValueError('Qwen4 Layerwise requires RAM history and no SSD spill')
+        if (parameters.get('DraftModel') or parameters.get('DmtpDir')
+                or speculative_mode(parameters) not in ('none', 'mtp')
+                or '--batch-mtp' in parameters.get('WorkerArgs', [])):
+            raise ValueError('Qwen4 Layerwise supports only embedded MTP or no drafts')
     if 'LayerwiseCheckpointTarget' in parameters:
         retention = profile.get('checkpoint_retention')
         maximum = retention.get('max_target') if isinstance(retention, dict) else None

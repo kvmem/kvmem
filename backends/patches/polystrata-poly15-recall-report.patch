@@ -1,0 +1,42 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index dc10cd51bf7d8dcd0de7a3e44c7ca1fb59ee8084..eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -7801,10 +7801,13 @@ int main(int argc, char** argv) {
+                 const auto& limits = m.layer_limits;
+                 std::fprintf(stderr,"INFO backend=polystrata recall_strategy=layerwise current_layer_q=1 query_replay=0 "
+                     "position_policy=original sample_thinking=%d max_evaluation_tokens=%u activation_ram_bytes=%llu "
+-                    "activation_disk_bytes=0 staging_bytes=%llu metadata_bytes=%llu activation_metadata_bytes=%llu\n",
++                    "activation_disk_bytes=0 staging_bytes=%llu metadata_bytes=%llu activation_metadata_bytes=%llu "
++                    "layerwise_query_scorer=%s layerwise_prefill_scorer=%s layerwise_indexer_half_life=%u%s\n",
+                     int(m.sample_thinking),std::min(uint32_t(engine.max_rows()),m.reserve-m.block_tokens),
+                     (unsigned long long)limits.activation_ram_bytes,(unsigned long long)limits.staging_bytes,
+-                    (unsigned long long)limits.metadata_bytes,(unsigned long long)limits.activation_metadata_bytes);
++                    (unsigned long long)limits.metadata_bytes,(unsigned long long)limits.activation_metadata_bytes,
++                    m.indexer_query ? "qsa_indexer" : "mean_k", m.indexer_raw ? "indexer_raw" : "attention",
++                    m.indexer_half_life, m.mtp && drafting_enabled(engine) ? " mtp_history=first-layer" : "");
+             } else {
+                 std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g sample_thinking=%d\n",
+                 m.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index eca9768ceb1dd532dc80a49aa8cd83342dfd8c95..a92baf86718110725a68b353c956815e39bb1f3e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -15168,6 +15168,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     if cfg.get("kvmem_working_set"):
+         from serve.kvmem import WorkingSet
+         svc.kvmem_working_set = WorkingSet(svc.tok, cfg["kvmem_working_set"])
++    if (getattr(engine, "info", None) or {}).get("recall_strategy") == "layerwise":
++        # Confirm the instantiated policy, not the unvalidated launch request.
++        working_set = getattr(svc, "kvmem_working_set", None)
++        pins = working_set.policy.config if working_set else None
++        if pins and pins.enabled:
++            cap = pins.cap_tokens if pins.cap_tokens is not None else "unlimited"
++            print(f"KVMEM_RECALL pins_enabled=1 pin_edit_steps={pins.edit_steps} "
++                  f"pin_reread_steps={pins.reread_steps} pin_read_steps={pins.read_steps} "
++                  f"pin_ratio_ppm={pins.ratio_ppm} pin_cap={cap}", flush=True)
++        else:
++            print("KVMEM_RECALL pins_enabled=0", flush=True)
+     default_output = cfg.get("kvmem_default_max_tokens")
+     svc.kvmem_monitor_gpu_uuid = cfg.get('kvmem_monitor_gpu_uuid')
+     svc.kvmem_vram_reserve_mib = cfg.get('kvmem_vram_reserve_mib')

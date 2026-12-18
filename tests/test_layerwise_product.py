@@ -298,6 +298,37 @@ class LayerwiseProductTest(unittest.TestCase):
                      '--kvmem-query-replay-max-tokens', '--kvmem-mtp'):
             self.assertNotIn(flag, argv)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows PolyStrata Layerwise frontend')
+    def test_windows_poly_qsa_and_dynamic_pin_handoff(self):
+        base = self.poly_args()
+        data = self.config('llamacpp')['parameters']
+        data.update(Backend='polystrata', PolystrataSource=base[base.index('--source') + 1],
+                    Tokenizer=base[base.index('--tokenizer') + 1], Python=sys.executable,
+                    SpeculativeMode='mtp', DraftTokens=3, KvType='q8_0', LayerwiseMtpHistory='first-layer',
+                    LayerwiseQueryScorer='qsa_indexer', LayerwisePrefillScorer='indexer_raw',
+                    LayerwiseIndexerHalfLife=4096, PinEditSteps=20, PinRereadSteps=40, PinReadSteps=20,
+                    PinRatio=.000001, PinCap=8192, WorkerArgs=['--elastic-experts'])
+        config = self.directory / 'poly-indexer.json'
+        config.write_text(json.dumps(data), encoding='utf-8')
+        run = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(ROOT / 'scripts/windows/describe-launch-json.ps1'), '-BackendRoot', str(ROOT),
+            '-ConfigFile', str(config)], capture_output=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr.decode('utf-8', 'replace'))
+        plan = json.loads(run.stdout.decode('utf-8-sig'))
+        native, front = plan['native_argv'], plan['argv']
+        self.assertEqual(plan['kvmem_working_set'], dict(edit_steps=20, reread_steps=40, read_steps=20,
+                                                       ratio_ppm=1, cap_tokens=8192, block_tokens=32))
+        for k, v in [('query-scorer','qsa_indexer'), ('prefill-scorer','indexer_raw'),
+                     ('indexer-half-life','4096'), ('mtp-history','first-layer')]:
+            self.assertEqual(native[native.index('--kvmem-layerwise-' + k) + 1], v)
+        self.assertEqual(native[native.index('--window') + 1], '4')
+        for k, v in [('edit-steps','20'), ('reread-steps','40'), ('read-steps','20'),
+                     ('ratio','0.000001'), ('cap','8192')]:
+            flag = '--pin-' + k
+            self.assertLess(front.index(flag), front.index('--'))
+            self.assertEqual(front[front.index(flag) + 1], v)
+            self.assertNotIn(flag, native)
+
     def test_poly_frontend_preserves_legacy_and_layerwise_auto_provenance(self):
         legacy_run = self.poly()
         self.assertEqual(legacy_run.returncode, 0, legacy_run.stderr)

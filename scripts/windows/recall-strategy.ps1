@@ -4,6 +4,20 @@ function Get-KVMemRecallArgs($Bound, [string]$Backend = '', [string]$Mode = '') 
         $Mode=if($Bound.ContainsKey('SpeculativeMode')){$Bound.SpeculativeMode}elseif(($Bound.ContainsKey('MtpDrafts') -and $Bound.MtpDrafts -gt 0) -or $Bound.ContainsKey('Recipe')){'mtp'}else{'none'}
     }
     $strategy=if($Bound.ContainsKey('RecallStrategy')){$Bound.RecallStrategy}else{'legacy'}
+    $indexer=[ordered]@{
+        LayerwiseQueryScorer='--kvmem-layerwise-query-scorer'
+        LayerwisePrefillScorer='--kvmem-layerwise-prefill-scorer'
+        LayerwiseIndexerHalfLife='--kvmem-layerwise-indexer-half-life'
+    }
+    foreach($key in @($indexer.Keys)+@('PinEditSteps','PinRereadSteps','PinReadSteps','PinRatio','PinCap')) {
+        if($Bound.ContainsKey($key) -and ($Backend -ne 'polystrata' -or $strategy -ne 'layerwise')) {
+            throw "$key requires PolyStrata Layerwise"
+        }
+    }
+    if($Bound.ContainsKey('LayerwiseIndexerHalfLife') -and
+       (!$Bound.ContainsKey('LayerwisePrefillScorer') -or $Bound.LayerwisePrefillScorer -ne 'indexer_raw')) {
+        throw 'LayerwiseIndexerHalfLife requires indexer_raw'
+    }
     $resources=[ordered]@{
         LayerwiseActivationRamMiB=@('--kvmem-layerwise-activation-ram-mib',256)
         LayerwiseActivationDiskMiB=@('--kvmem-layerwise-activation-disk-mib',0)
@@ -35,6 +49,9 @@ function Get-KVMemRecallArgs($Bound, [string]$Backend = '', [string]$Mode = '') 
     if($values.ContainsKey('LayerwiseActivationRamMiB') -and $values.ContainsKey('LayerwiseActivationDiskMiB') -and
         !$values.LayerwiseActivationRamMiB -and !$values.LayerwiseActivationDiskMiB) {throw 'Layerwise activation RAM or SSD budget must be positive'}
     @('--kvmem-recall-strategy','layerwise')
+    foreach($key in $indexer.Keys) {
+        if($Bound.ContainsKey($key)) { @($indexer[$key],[string]$Bound[$key]) }
+    }
     foreach($key in $resources.Keys) {if($values.ContainsKey($key)){@($resources[$key][0],[string]$values[$key])}}
     if($Bound.ContainsKey('LayerwiseCheckpointTarget')) {@('--kvmem-layerwise-checkpoint-target',[string]$Bound.LayerwiseCheckpointTarget)}
     if($Bound.ContainsKey('LayerwiseSampleThinking')) {if([bool]$Bound.LayerwiseSampleThinking){'--kvmem-layerwise-sample-thinking'}else{'--no-kvmem-layerwise-sample-thinking'}}
