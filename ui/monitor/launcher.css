@@ -320,6 +320,20 @@
 #app .s-launch .l-recall-section .l-fields { grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 24px; }
 #app .s-launch .l-recall-strategy > .l-fields { align-items:center; }
 #app .s-launch .l-recall-strategy [data-param=RecallStrategy] { background:var(--s-surface); font-weight:600; }
+#app .s-launch .l-recall-choices { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+#app .s-launch .l-recall-choices button { display:grid; gap:5px; align-content:start; text-align:left; font:inherit; font-size:13px; padding:14px; color:var(--s-ink); background:var(--s-surface); border:1px solid var(--s-line); border-radius:10px; cursor:pointer; }
+#app .s-launch .l-recall-choices span { font-size:12px; color:var(--s-muted); }
+#app .s-launch .l-recall-choices button:hover:not(:disabled) { border-color:var(--s-info); }
+#app .s-launch .l-recall-choices [aria-pressed=true] { border-color:var(--s-info); background:var(--s-info-tint); color:var(--s-info-text); }
+#app .s-launch .l-recall-choices button:disabled { cursor:default; }
+#app .s-launch .l-recall-choices button:disabled:not([aria-pressed=true]) { opacity:.58; }
+#app .s-launch .l-pin-toggle { border-top:1px solid var(--s-line); padding-top:16px; }
+#app .s-launch .l-recall-advanced [data-pin-settings] { margin-top:0; }
+#app .s-launch .l-recall-advanced .l-recall-description { align-self:center; }
+@media(max-width:700px) {
+  #app .s-launch .l-recall-choices { grid-template-columns:minmax(0,1fr); }
+  #app .s-launch .l-recall-choices button { padding:10px 12px; }
+}
 #app .s-launch .l-recall-advanced { padding:14px 16px; border:1px solid var(--s-line); border-radius:10px; }
 #app .s-launch .l-recall-advanced > summary { cursor:pointer; font-size:13px; color:var(--s-muted); }
 #app .s-launch .l-recall-advanced[open] > summary { color:var(--s-ink); }

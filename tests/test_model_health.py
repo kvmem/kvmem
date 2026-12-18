@@ -1181,11 +1181,11 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertFalse(multi['can_start'])
         self.assertIn('poly_vision_overlay_multigpu', {c['code'] for c in multi['checks'] if c['status'] == 'error'})
 
-        # Layerwise blocked
+        # Layerwise support is checked against the selected CUDA worker.
         lw = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
                           RecallStrategy='layerwise', Vision=True, VisionResidency='overlay', Mmproj=str(projector))
-        self.assertFalse(lw['can_start'])
-        self.assertIn('poly_vision_overlay_layerwise', {c['code'] for c in lw['checks'] if c['status'] == 'error'})
+        self.assertTrue(lw['can_start'], lw['checks'])
+        self.assertTrue(lw['model']['vision_overlay_supported'])
 
         # AMD HIP (via DLL, RocmPath, HIP UUID, or strata-vision-hip.exe) blocked
         hip_dir = self.root / 'hip_worker_overlay'

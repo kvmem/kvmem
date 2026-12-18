@@ -125,7 +125,9 @@ INTEGERS = {'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'Vra
 BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel',
             'DraftScreen', 'Leviathan'}
 DECIMALS = {'LrfuLambda', 'LrfuTopFraction', 'GraphAlpha'}
-STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory'))
+STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory', 'LayerwiseQueryScorer', 'LayerwisePrefillScorer'))
+INTEGERS.update(('LayerwiseIndexerHalfLife', 'PinEditSteps', 'PinRereadSteps', 'PinReadSteps', 'PinCap'))
+DECIMALS.add('PinRatio')
 INTEGERS.add("LayerwiseCheckpointTarget")
 BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
@@ -175,7 +177,8 @@ def normalize(data, backends, *, path_root=None):
     for key, value in p.items():
         if key in STRINGS and (not isinstance(value, str) or '\x00' in value or len(value) > 8192):
             raise ValueError(f'{key} must be a string without NUL characters')
-        if key in INTEGERS and (type(value) is not int or not 0 <= value <= 2147483647):
+        if key in INTEGERS and (type(value) is not int or not 0 <= value <= (
+                0xffffffff if key in ('LayerwiseIndexerHalfLife', 'PinCap') else 2147483647)):
             raise ValueError(f'{key} must be a nonnegative integer')
         if key in BOOLEANS and type(value) is not bool:
             raise ValueError(f'{key} must be boolean')

@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 
 from .config import DEFAULTS, SPECULATIVE_PROFILES, ROOT, normalize
 from .keep_bands import apply_worker_keep_compat, resolve_keep_bands
-from .recall import LAYERWISE_RESOURCES, recall_args, strategy
+from .recall import INDEXER_FLAGS, LAYERWISE_RESOURCES, recall_args, strategy
 
 MANIFEST = ROOT / 'scripts/launcher-capabilities.json'
 NINFER_KV = ('bf16', 'int8', 'fp8', 'nvfp4', 'k8v4', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8')
@@ -49,6 +49,11 @@ def scoring_settings(argv):
                 result['sample_thinking'] = False
         if '--kvmem-layerwise-mtp-history' in argv:
             result['mtp_history'] = value('--kvmem-layerwise-mtp-history', None)
+        for flag in INDEXER_FLAGS.values():
+            if flag in argv:
+                name = flag.removeprefix('--kvmem-layerwise-').replace('-', '_')
+                raw = value(flag, None)
+                result[name] = int(raw) if name == 'indexer_half_life' else raw
         for _, (flag, _) in LAYERWISE_RESOURCES.items():
             if flag in argv:
                 result[flag.removeprefix('--kvmem-layerwise-').replace('-', '_').replace('_mib', '_bytes')] = int(value(flag, None)) << 20

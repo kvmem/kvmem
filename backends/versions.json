@@ -111,7 +111,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218",
+    "patched_tree": "d31df82ad759f438e77cf4b3d2bc7802b86e6862",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -265,6 +265,15 @@
           "ninfer-generated-history-multimodal"
         ],
         "after_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218"
+      },
+      {
+        "id": "ninfer-serve-msvc-unwind",
+        "path": "backends/patches/ninfer-serve-msvc-unwind.patch",
+        "sha256": "49d509e99ba4e79e3ea93f11ae87f4b943a655214fafd0a1841c19544b455685",
+        "requires": [
+          "ninfer-startup-stats"
+        ],
+        "after_tree": "d31df82ad759f438e77cf4b3d2bc7802b86e6862"
       }
     ]
   },
@@ -273,8 +282,8 @@
     "upstream": "v0.2.20-poly.15",
     "base_commit": "d729601e0ee36f772df3b39a35c6ef296f0e8745",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with an 18-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, embedded MTP and dynamically budgeted file pins, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, and KVMem Terminal frontend.",
-    "patched_tree": "e0bfac5e0f78e74223eebbe372632d89514abb36",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with a 21-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, and KVMem Terminal frontend.",
+    "patched_tree": "1c5952c5d8a81cb6a1cb76862733e0bf8883559c",
     "patches": [
       {
         "id": "kvmem-core",
@@ -441,24 +450,60 @@
         "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
-        "id": "qwen4-nvfp4-kv",
-        "path": "backends/patches/polystrata-poly15-qwen4-nvfp4-kv.patch",
-        "sha256": "7f763b06d6afc9353fb60698f1c64ceb8adda863032b293de835c30ae03b011e",
+        "id": "recall-report",
+        "path": "backends/patches/polystrata-poly15-recall-report.patch",
+        "sha256": "62b1b353faeea0b6033cc20a3e997d812cd3f3839dcd2f02d3fb9741ecf5b780",
         "requires": [
-          "kvmem-tests",
           "final-window-query"
         ],
-        "after_tree": "cf3facdf5e58e8d3dae036387d25ee3d826571b0",
+        "after_tree": "5353713567dc6ef091f38c399f684e37fde972eb",
+        "source": "Report active Layerwise scorers, embedded MTP history and the initialized file pin policy to the console."
+      },
+      {
+        "id": "internal-continuation",
+        "path": "backends/patches/polystrata-poly15-internal-continuation.patch",
+        "sha256": "6f3cb947abf2afc6a4175682d8933d0ec9a611337b1d424c35123a7344782f97",
+        "requires": [
+          "engine-runtime",
+          "kvmem-frontend",
+          "kvmem-tests",
+          "final-window-query",
+          "recall-report"
+        ],
+        "after_tree": "890f6b2381e2b78c53a59005448469f21d313d67",
+        "source": "Keep the original request input and prefill checkpoint across internal generation passes and batch handoffs. Negotiate the boundary via READY."
+      },
+      {
+        "id": "layerwise-vision-drafts",
+        "path": "backends/patches/polystrata-poly15-layerwise-vision-drafts.patch",
+        "sha256": "9a6070c57d0040331451e71c7300b14e94ed1ed1ca58242f67a1dd02834d37f6",
+        "requires": [
+          "internal-continuation",
+          "layerwise-mtp-pins"
+        ],
+        "after_tree": "8c2552aac790821f978dd9bcbae4b71dc40e2a7f",
+        "source": "CUDA Qwen4 Layerwise image groups and aligned multimodal projection, CPU/resident/overlay vision, external MTP GGUF and solo DMTP verification through window 8."
+      },
+      {
+        "id": "qwen4-nvfp4-kv",
+        "path": "backends/patches/polystrata-poly15-qwen4-nvfp4-kv.patch",
+        "sha256": "869db904d36a8beaf7b4702a787d8535708c2f5732351884a08031e9d432d0de",
+        "requires": [
+          "kvmem-tests",
+          "final-window-query",
+          "layerwise-vision-drafts"
+        ],
+        "after_tree": "ee82e0f1fddfc8c5912aa943cd8ba1606996178a",
         "source": "Connect native Qwen4 NVFP4-G16 K/V rows to KVMem on CUDA SM80+, including compact positions, dense and sparse attention feedback, Legacy and Layerwise recall, session rebinding and worker capabilities."
       },
       {
         "id": "nvfp4-batch-mtp-inkling-q4",
         "path": "backends/patches/polystrata-poly15-nvfp4-batch-mtp-inkling-q4.patch",
-        "sha256": "bcfc37cf2e735b392a9298f3e65e4174ab6262b4982cac0a2774514b7e66dac0",
+        "sha256": "3d20bed0d6b8b3461b913001886035f61c318c9665db543e9e7e97c058a455cc",
         "requires": [
           "qwen4-nvfp4-kv"
         ],
-        "after_tree": "e0bfac5e0f78e74223eebbe372632d89514abb36",
+        "after_tree": "1c5952c5d8a81cb6a1cb76862733e0bf8883559c",
         "source": "Enable opt-in NVFP4 for embedded Qwen4 batch MTP on CUDA and packed Inkling 2 Mini Q4_0 KV on Windows CUDA with native page scoring and transfer support."
       }
     ]

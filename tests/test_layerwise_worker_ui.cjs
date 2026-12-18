@@ -85,12 +85,14 @@ async function main(){
     await fill('Worker','worker-b');
     assert.equal(await page.inputValue(selector('Worker')),'worker-b');
     for(let attempt=0;!held&&attempt<80;attempt++)await page.waitForTimeout(25);
-    assert.equal(held,true,await page.locator('[data-worker-capability-note]').textContent());
+    assert.equal(held,true,'worker-b capability request was not intercepted');
+    assert.equal(await page.getAttribute(selector('RecallStrategy'),'data-capability-state'),'checking');
     await fill('Worker','worker-c');
     await page.waitForFunction(()=>document.querySelector('[data-param=DraftTokens]').max==='1');
     releaseHeld();await page.waitForTimeout(100);
     assert.equal(await page.getAttribute(selector('DraftTokens'),'max'),'1');
-    assert.match(await page.locator('[data-worker-capability-note]').textContent(),/worker-c/);
+    assert.equal(await page.inputValue(selector('Worker')),'worker-c');
+    assert.equal(await page.getAttribute(selector('RecallStrategy'),'data-capability-state'),'ready');
     checks.push('late worker-b response cannot overwrite worker-c capabilities');
     await fill('LayerwiseActivationDiskMiB','64');
     assert.equal(await page.locator(selector('DiskEnabled')).isChecked(),false);
