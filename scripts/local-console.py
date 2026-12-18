@@ -1334,6 +1334,15 @@ class Controller:
                             'en': 'This worker does not support Inkling multi-session. Switch to single session or update the worker.',
                             'fix': 'single_session',
                         })
+                    if (drafting and model.get('dspark_quantized') and worker.get('inkling2_dspark') is True
+                            and worker.get('inkling2_dspark_q8') is not True):
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'inkling_dspark_q8_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '请更新后端程序以支持此 Inkling dSpark GGUF 的量化张量',
+                            'en': 'Update the worker for the quantized tensors in this Inkling dSpark GGUF.',
+                            'fix': 'disable_speculative',
+                        })
                     if worker.get('inkling2_dspark') is not True:
                         report['features']['mtp'] = 'unsupported'
                         if drafting:

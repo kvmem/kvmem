@@ -980,6 +980,8 @@
         row('engine','DmtpWeights',['DMTP 权重精度','DMTP weights'],k.dmtp_weights,config.DmtpWeights,{optional:true});
       }
       if (backend === 'polystrata') {
+        if (config.BatchMtpCap != null) row('engine','BatchMtpCap',['每步草稿上限','Draft slots per step'],undefined,config.BatchMtpCap||tr('自动','Auto'),{optional:true});
+        if (config.DraftVocabFile) row('engine','DraftVocabFile',['草稿候选词表','Draft vocabulary'],undefined,config.DraftVocabFile,{optional:true});
         if (config.DraftScreen) row('engine','DraftScreen',['草稿词表预筛','Draft screen'],undefined,true,{optional:true});
         if (config.Leviathan) row('engine','Leviathan',['精确拒绝采样','Leviathan sampling'],undefined,true,{optional:true});
       }

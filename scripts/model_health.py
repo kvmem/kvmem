@@ -19,7 +19,7 @@ MAX_TENSORS = 200000
 MAX_PARTS = 128
 FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
-          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType',
+          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType', 'DraftVocabFile', 'BatchMtpCap',
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
@@ -473,7 +473,7 @@ def request_parameters(data):
     for k, v in p.items():
         if k in ('Vision', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
             valid = type(v) is bool
-        elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions',
+        elif k in ('MtpDrafts', 'DraftTokens', 'BatchMtpCap', 'Concurrency', 'RetainedSessions',
                    'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
             valid = type(v) is int and 0 <= v <= 2147483647
         else:
@@ -669,6 +669,7 @@ class Inspection:
                            142:(128,34), 143:(128,28), 144:(128,34), 145:(128,26),
                            146:(128,30), 147:(128,42), 148:(128,50), 149:(128,58)})
             names, spans, unknown = set(), [], set()
+            dspark_quantized = False
             alignment = metadata.get('general.alignment', 32)
             if type(alignment) is not int or not 1 <= alignment <= 1048576 or alignment & (alignment - 1):
                 raise Invalid('Invalid GGUF alignment')
@@ -681,6 +682,11 @@ class Inspection:
                 if any(d == 0 for d in dims) or math.prod(dims) > (1 << 63):
                     raise Invalid('Invalid GGUF tensor dimensions')
                 kind, offset = number('I'), number('Q')
+                # Older dSpark loaders already accept Q8_0 attention weights, but these
+                # projection tensors and BF16 masks need the extended loader.
+                if (kind == 8 and name in ('markov_w1.weight', 'markov_w2.weight', 'joint_proj.weight',
+                                           'mask_embd.weight')) or (kind == 30 and name == 'mask_embd.weight'):
+                    dspark_quantized = True
                 if offset % alignment:
                     raise Invalid('Misaligned GGUF tensor: ' + name)
                 extent = None
@@ -698,7 +704,8 @@ class Inspection:
                 if offset < end or start + offset >= size or (extent is not None and start + offset + extent > size):
                     raise Invalid('Overlapping or truncated GGUF tensor: ' + name)
                 end = offset + (extent or 1)
-        return dict(metadata=metadata, names=names, unknown=unknown, bytes=size, version=version)
+        return dict(metadata=metadata, names=names, unknown=unknown, bytes=size, version=version,
+                    dspark_quantized=dspark_quantized)
 
     def inspect_gguf(self, path):
         first = self.gguf(path)
@@ -766,6 +773,9 @@ class Inspection:
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and arch in poly_kv:
+            if arch != 'qwen4exp' and ('BatchMtpCap' in self.p or self.p.get('DraftVocabFile')):
+                self.check('poly_qwen4_draft', 'error', '并发 MTP 上限和精选草稿词表仅适用于 Qwen4',
+                           'Batch MTP limits and curated draft vocabularies require Qwen4', arch, 'config')
             allowed = poly_kv[arch]
             if self.p.get('Concurrency', 1) > 1 and 'q4_0' in allowed:
                 allowed = tuple(fmt for fmt in allowed if fmt != 'q4_0')
@@ -879,6 +889,7 @@ class Inspection:
                         self.check('inkling_draft', 'error', 'Inkling 2 Mini 需要配套的 dSpark GGUF', 'Inkling 2 Mini requires its matching dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
                     elif self.required_file(self.path(draft), 'dspark_file', 'dSpark 草稿模型', 'dSpark draft model', 'disable_speculative'):
                         asset = self.gguf(self.path(draft))
+                        self.report['model']['dspark_quantized'] = asset['dspark_quantized']
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
         if self.p['Backend'] == 'polystrata':

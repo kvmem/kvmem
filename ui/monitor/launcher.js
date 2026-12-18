@@ -163,7 +163,7 @@
     const parameters={};
     const backend=root.querySelector('[data-param=Backend]')?.value;
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
-    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath','DmtpDir','DmtpWeights','DraftScreen','Leviathan');
+    if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath','DmtpDir','DmtpWeights','DraftScreen','Leviathan','BatchMtpCap','DraftVocabFile');
     if(backend==='ninfer')keys.push('Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
@@ -539,6 +539,7 @@
           modelKv={key:modelKey,arch:result.model.architecture,types:result.model.kv_types};
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
           const specChanged=adaptPolyModelDefaults(parameters,adaptKey,result);
+          if(parameters.Backend==='polystrata'&&!specChanged)syncDependencies();
           if(kvChanged||specChanged||effortChanged){
             scheduleSave();
             scheduleHealth(true);
@@ -699,7 +700,7 @@
     root.querySelectorAll('[data-param]').forEach(el=>{
       if((el.disabled&&el.dataset.keepDraft!=='true')||el.dataset.secret==='true')return;
       if(el.dataset.param==='CudaGraphAllowanceMiB')return;
-      if(['LayerwiseCheckpointTarget','LayerwiseSampleThinking','SinkTokens','RecentTokens'].includes(el.dataset.param)&&el.value==='')return;
+      if(['LayerwiseCheckpointTarget','LayerwiseSampleThinking','SinkTokens','RecentTokens','BatchMtpCap','DraftVocabFile'].includes(el.dataset.param)&&el.value==='')return;
       if(Object.hasOwn(layerwiseResources,el.dataset.param)&&(el.value===''||!resourceOverride(el)))return;
       const value=el.dataset.booleanSelect==='true'?el.value==='true':el.type==='checkbox'?(el.dataset.inverted==='true'?!el.checked:el.checked):el.multiple?Array.from(el.selectedOptions).map(x=>x.value).join(','):(el.type==='number'||el.dataset.valueType==='number')&&el.value!==''?Number(el.value):el.value;
       parameters[el.dataset.param]=el.dataset.idleSessions==='true'&&value!==''?Number(value)+1:value;
@@ -886,7 +887,8 @@
         specExtras.push(p.DmtpDir?`DMTP: ${p.DmtpDir}`:'DMTP: auto');
         if(p.DmtpWeights&&p.DmtpWeights!=='auto')specExtras.push(p.DmtpWeights);
       }
-      if(p.Backend==='polystrata'&&p.WorkerArgs?.includes('--batch-mtp'))specExtras.push(tr('并发 MTP','Batch MTP'));
+      if(p.Backend==='polystrata'&&(p.BatchMtpCap!==undefined||p.WorkerArgs?.includes('--batch-mtp')))specExtras.push(tr('并发 MTP','Batch MTP')+(p.BatchMtpCap?' ≤ '+p.BatchMtpCap:''));
+      if(p.DraftVocabFile)specExtras.push(tr('精选草稿词表','Draft vocabulary')+' '+p.DraftVocabFile);
       if(p.DraftScreen)specExtras.push('Draft Screen');
       if(p.Leviathan)specExtras.push('Leviathan');
       const specSummary=p.SpeculativeMode&&p.SpeculativeMode!=='none'
@@ -1186,6 +1188,19 @@
     for(const btn of root.querySelectorAll('[data-browse-dmtp],[data-reset-dmtp]'))btn.disabled=!polyDmtp||configurationLocked()||pickingModel;
     dependency('DmtpWeights',polyDmtp,tr('选择 Qwen4 DMTP 草稿方式后生效。','Applies when Qwen4 DMTP draft method is selected.'));
     if(get('DmtpWeights'))get('DmtpWeights').closest('label').hidden=!polyDmtp;
+    const qwenDraft=polySpec&&modelKv?.arch==='qwen4exp';
+    const lanes=Number(get('Concurrency')?.value||1);
+    const batchControl=get('BatchMtpCap');
+    if(batchControl){
+      const available=qwenDraft&&mode==='mtp'&&!layerwise&&lanes>1&&!get('DraftModel')?.value.trim()&&
+        !polyGpuIsHip(get('Gpu')?.value)&&['nvfp4','q8_0'].includes(get('KvType')?.value);
+      dependency('BatchMtpCap',available,tr('需 Qwen4 单卡 CUDA、Legacy 和内置并发 MTP。','Requires Qwen4 on CUDA with Legacy and embedded MTP.'));
+      batchControl.closest('label').hidden=!available;
+      for(const option of batchControl.options)option.disabled=Number(option.value)>lanes;
+      batchControl.setCustomValidity(available&&Number(batchControl.value)>lanes?tr('草稿槽位上限不能超过并发数。','The draft limit cannot exceed concurrency.'):'');
+    }
+    dependency('DraftVocabFile',qwenDraft,tr('需 Qwen4 MTP 或 DMTP。','Requires Qwen4 MTP or DMTP.'));
+    if(get('DraftVocabFile'))get('DraftVocabFile').closest('label').hidden=!qwenDraft;
     dependency('DraftScreen',polySpec,tr('开启 PolyStrata MTP 或 DMTP 后生效。','Applies when PolyStrata MTP or DMTP is enabled.'));
     if(get('DraftScreen'))get('DraftScreen').closest('label').hidden=!polySpec;
     dependency('Leviathan',polySpec,tr('开启 PolyStrata MTP 或 DMTP 后生效。','Applies when PolyStrata MTP or DMTP is enabled.'));
@@ -2265,7 +2280,7 @@
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
       ['none',tr('关闭','Off')],['mtp','MTP'],...(poly?[['dmtp','Qwen4 DMTP']]:[]),['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
-    ],poly?['选择 MTP 后，Qwen4 / Qwen3.5 MoE 默认使用内置头，也可指定同架构 MTP GGUF。Qwen4 并发 MTP 默认关闭。使用 CUDA、Legacy 召回、Q8_0 或 NVFP4 KV、内置 MTP 和 2–8 路并发时，可在原生启动参数数组中添加 "--batch-mtp"。Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','MTP uses the embedded Qwen4 / Qwen3.5 MoE head unless overridden with a matching GGUF. Qwen4 batch MTP defaults to off. To enable it with CUDA, Legacy recall, Q8_0 or NVFP4 KV, embedded MTP and 2–8 slots, add "--batch-mtp" to the native argument array. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
+    ],poly?['选择 MTP 后，Qwen4 / Qwen3.5 MoE 默认使用内置头，也可指定同架构 MTP GGUF。Qwen4 并发 MTP 默认关闭。使用 CUDA、Legacy 召回、Q8_0 或 NVFP4 KV、内置 MTP 和 2–8 路并发时，可在「并发 MTP」中选择自动分配或每步上限。Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','MTP uses the embedded Qwen4 / Qwen3.5 MoE head unless overridden with a matching GGUF. Qwen4 batch MTP defaults to off. To enable it with CUDA, Legacy recall, Q8_0 or NVFP4 KV, embedded MTP and 2–8 slots, choose automatic allocation or a slot limit under Batch MTP. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
     for(const option of specMode.options)option.disabled=!specModes[option.value];
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
@@ -2353,6 +2368,15 @@
         ['q8','Q8 (sm_80/86/89 & HIP)'],
         ['bf16','BF16']
       ],['控制 DMTP 草稿模块的权重精度。默认 auto 在 RTX 50 系启用 NVFP4，其余显卡使用 Q8。','Weight format for the DMTP drafter. Auto selects NVFP4 on Blackwell (RTX 50) and Q8 on Ampere/Ada/HIP.']);
+      const batchLimit=field(panels[1],p,'BatchMtpCap','并发 MTP · 每步草稿上限','Batch MTP · draft slots per step','text',[
+        ['',tr('默认（不覆盖原生参数）','Default (use native flags)')],['0',tr('开启 · 自动分配','Enable · automatic')],
+        ...Array.from({length:8},(_,i)=>[String(i+1),tr('开启 · 最多 '+(i+1)+' 路','Enable · up to '+(i+1)+' slots')])
+      ],['选择自动或数字即开启并发 MTP。每步轮换选择草稿槽位，其他请求照常解码。','Selecting automatic or a limit enables batch MTP. Draft slots rotate while other requests decode normally.']);
+      batchLimit.dataset.valueType='number';
+      const vocabOptions=[['',tr('模型默认','Model default')],['en-cjk',tr('内置 · 英文和中日韩文','Bundled · English and CJK')]];
+      if(p.DraftVocabFile&&p.DraftVocabFile!=='en-cjk')vocabOptions.push([p.DraftVocabFile,p.DraftVocabFile]);
+      field(panels[1],p,'DraftVocabFile','草稿候选词表','Draft vocabulary','text',vocabOptions,
+        ['只限制 Qwen4 草稿的候选词元，目标模型保留完整词表。','Restricts Qwen4 draft candidates. The target model keeps its full vocabulary.']);
       field(panels[1],p,'DraftScreen','草稿词表预筛 · Draft Screen','Draft vocab screen · Draft Screen','checkbox',null,
         ['使用共享 2-bit 短列表加速草稿 LM head（额外占约 160 MiB 显存）。在 8 GB 显卡长上下文下可明显提速，16 GB 显卡默认关闭即可。','Use a shared 2-bit shortlist to speed up the draft LM head (+160 MiB VRAM). Helpful on 8 GB GPUs at long context; usually unnecessary on 16 GB+ GPUs.']);
       field(panels[1],p,'Leviathan','非贪婪精确采样 · Leviathan','Exact rejection sampling · Leviathan','checkbox',null,

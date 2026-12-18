@@ -52,6 +52,19 @@ class PolyStrataPlanTest(unittest.TestCase):
                 self.plan(KvType=kv)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_draft_vocabulary_and_batch_mtp_limits(self):
+        data = self.source / 'terminal' / 'data'
+        data.mkdir()
+        (data / 'draft_vocab.bin').write_bytes(bytes(4))
+        plan = self.plan(SpeculativeMode='mtp', DraftTokens=3, DraftVocabFile='en-cjk')
+        argv = plan['argv']
+        self.assertEqual(argv[argv.index('--draft-vocab-file')+1], 'en-cjk')
+        self.assertIn(str(data / 'draft_vocab.bin'), plan['native_argv'])
+        self.assertIn(str(data / 'draft_vocab.bin'), render_script(plan, self.root / 'run.lock'))
+        with self.assertRaisesRegex(ValueError, 'CUDA'):
+            self.plan(SpeculativeMode='mtp', DraftTokens=3, Concurrency=2, BatchMtpCap=1)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_default_argv_contract(self):
         p = self.plan(ApiKey='local-secret')
         args = p['argv']

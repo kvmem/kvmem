@@ -169,7 +169,13 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('Update the llama.cpp worker to a version with native stdio MCP support')
     if parameters.get('Lora') and capabilities.get('fixed_lora') is not True:
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
-    if (parameters.get('Backend') == 'polystrata' and '--batch-mtp' in (parameters.get('WorkerArgs') or [])
+    batch_mtp = 'BatchMtpCap' in parameters or '--batch-mtp' in (parameters.get('WorkerArgs') or [])
+    if parameters.get('Backend') == 'polystrata':
+        if 'BatchMtpCap' in parameters and capabilities.get('qwen4_batch_mtp_cap') is not True:
+            raise ValueError('Update the PolyStrata worker to use --batch-mtp-cap')
+        if parameters.get('DraftVocabFile') and capabilities.get('qwen4_draft_vocab_file') is not True:
+            raise ValueError('Update the PolyStrata worker to use --draft-vocab-file')
+    if (parameters.get('Backend') == 'polystrata' and batch_mtp
             and capabilities.get('qwen4_batch_mtp') is not True):
         raise ValueError('当前 PolyStrata 后端不支持 Qwen4 并发 MTP，请更新后端。 / '
                          'Update the PolyStrata worker to use Qwen4 --batch-mtp')
@@ -178,7 +184,7 @@ def require_launch_features(capabilities, parameters):
                 or parameters.get('Concurrency', 1) != 1 or not supports_inkling_q4(capabilities)):
             raise ValueError('Q4_0 KV requires Inkling 2 Mini, a Windows CUDA worker with Q4_0 support and concurrency 1')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'nvfp4':
-        if '--batch-mtp' in (parameters.get('WorkerArgs') or []):
+        if batch_mtp:
             formats = capabilities.get('qwen4_batch_mtp_kv_formats')
             if not isinstance(formats, list) or 'nvfp4' not in formats:
                 raise ValueError('Update the PolyStrata worker to use NVFP4 with Qwen4 --batch-mtp')

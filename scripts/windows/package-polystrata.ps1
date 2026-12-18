@@ -298,6 +298,12 @@ foreach($file in Get-ChildItem -LiteralPath (Join-Path $root 'ui/monitor') -Recu
 }
 New-Item -ItemType Directory -Path (Join-Path $out 'backends/polystrata/tools') -Force | Out-Null
 foreach($name in @('strata_tokenizer.py','gguf_reader.py')) { Copy-Item -LiteralPath (Join-Path $terminal "tools/$name") -Destination (Join-Path $out "backends/polystrata/tools/$name") }
+$draftVocab=Join-Path $terminal 'data/draft_vocab.bin'
+if(Test-Path -LiteralPath $draftVocab -PathType Leaf) {
+    $vocabDir=Join-Path $out 'backends/polystrata/data'
+    New-Item -ItemType Directory -Force -Path $vocabDir | Out-Null
+    Copy-Item -LiteralPath $draftVocab -Destination $vocabDir
+}
 Copy-Item -LiteralPath (Join-Path $terminal 'requirements.txt') -Destination (Join-Path $out 'backends/polystrata/requirements.txt')
 Copy-Item -LiteralPath (Join-Path $poly 'LICENSE') -Destination (Join-Path $out 'licenses/PolyStrata-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $out 'licenses/KVMem-README.md')
@@ -324,6 +330,9 @@ $inklingDraft = $false
 $inklingDraftBatch = $false
 $inklingVision = $false
 $inklingQ4 = $false
+$inklingDraftQ8 = $false
+$draftVocabSupported = $false
+$batchCapSupported = $false
 $batchMtpKv = @()
 try {
     $capRun = Invoke-CleanPathPolyCheck (Join-Path $out 'workers/polystrata/strata-poly.exe') @('--kvmem-capabilities')
@@ -345,6 +354,9 @@ try {
             }
         }
         $inklingDraft = $properties['inkling2_dspark'] -and $properties['inkling2_dspark'].Value -eq $true
+        $inklingDraftQ8 = $properties['inkling2_dspark_q8'] -and $properties['inkling2_dspark_q8'].Value -eq $true
+        $draftVocabSupported = $properties['qwen4_draft_vocab_file'] -and $properties['qwen4_draft_vocab_file'].Value -eq $true
+        $batchCapSupported = $properties['qwen4_batch_mtp_cap'] -and $properties['qwen4_batch_mtp_cap'].Value -eq $true
         $inklingDraftBatch = $properties['inkling2_dspark_batch'] -and $properties['inkling2_dspark_batch'].Value -eq $true
         $inklingVision = $properties['inkling2_vision'] -and $properties['inkling2_vision'].Value -eq $true
     }
@@ -361,7 +373,9 @@ $visionWorkers=@(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWork
 $manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2','qwen4exp');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
     capability_scope=@{gpu_count=1;kv=$polyKv;max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=($batchMtpKv.Count -gt 0);qwen4_batch_mtp_kv_formats=$batchMtpKv;
-        inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
+        qwen4_batch_mtp_cap=$batchCapSupported;qwen4_draft_vocab_file=$draftVocabSupported;
+        bundled_draft_vocab=($draftVocabSupported -and (Test-Path -LiteralPath $draftVocab -PathType Leaf));
+        inkling2=@{platform=$inklingPlatform;dspark_q8=$inklingDraftQ8;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
     validation='provenance/validation.json records configurations actually qualified; packaging alone is not runtime qualification'}
 if($inklingQ4) { $manifest.capability_scope.inkling2.q4_0=@{max_concurrency=1;minimum_sm=80;flash=$true} }
 if($visionWorkers.Count) { $manifest.vision_workers=@($visionWorkers) }

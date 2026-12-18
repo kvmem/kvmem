@@ -262,6 +262,25 @@ class HealthTests(unittest.TestCase):
                 self.assertEqual(result['can_start'], supported, result)
                 self.assertEqual('q4_0' in result['model']['kv_types'], supported)
 
+    def test_inkling_dspark_q8_is_detected_by_tensor_type(self):
+        console, controller = self.polystrata_console()
+        model, draft, worker = (self.root / name for name in ('inkling.gguf', 'draft.gguf', 'worker.exe'))
+        gguf(model, meta={'general.architecture': 'inkling2'})
+        worker.touch()
+        options = dict(SpeculativeMode='mtp', DraftTokens=3, DraftModel=str(draft), Concurrency=1)
+        parameters = dict(Backend='polystrata', Model=str(model), Worker=str(worker), **options)
+        for kind, cols, size in ((8, 32, 34), (30, 1, 2)):
+            gguf(draft, meta={'general.architecture': 'dflash'}, tensor='markov_w1.weight',
+                 kind=kind, columns=cols, payload=bytes(size))
+            report = self.inspect(model, 'polystrata', **options)
+            self.assertEqual(report['model']['dspark_quantized'], kind == 8)
+            for supported in (False, True):
+                caps = {'inkling2_dspark': True, 'inkling2_dspark_q8': supported}
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(controller, 'worker_capabilities', return_value=caps):
+                    result = controller.inspect_model({'schema_version': 1, 'parameters': parameters})
+                self.assertEqual(result['can_start'], kind == 30 or supported, result)
+
     def test_inkling_dspark_batch_requires_a_compatible_worker(self):
         console, controller = self.polystrata_console()
         model, draft, worker = (self.root / name for name in ('inkling.gguf', 'draft.gguf', 'worker.exe'))

@@ -251,6 +251,8 @@
           "batch_kv": ["q8_0", "nvfp4"],
           "batch_recall": "legacy",
           "batch_draft": "embedded",
+          "batch_mtp_cap": {"auto": 0, "minimum": 1, "maximum": 8},
+          "draft_vocab_architectures": ["qwen4exp"],
           "drafts": [
             0,
             1,
@@ -261,6 +263,8 @@
           "draft_asset_by_architecture": {
             "qwen35moe": "embedded",
             "qwen4exp": "embedded",
+            "inkling2_loop": "dspark_gguf",
+            "inkling2": "dspark_gguf",
             "gemma4": "required_gguf"
           }
         },

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -139,6 +140,31 @@ def normalize_tokens(args, parser):
     return changes
 
 
+def draft_vocab_path(value, source, metadata):
+    """Resolve the shipped Qwen4 vocabulary or validate a user-supplied int32 ID list."""
+    path = source / "data" / "draft_vocab.bin" if value == "en-cjk" else Path(value).resolve()
+    tokens = metadata.get("tokenizer.ggml.tokens")
+    count = tokens.get("count") if isinstance(tokens, dict) else None
+    # Some header-only inspections omit the tokenizer. The worker rechecks its actual n_vocab.
+    limit = count if type(count) is int and count > 0 else 1 << 20
+    try:
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not size or size % 4 or size // 4 > limit:
+                raise ValueError("draft vocabulary must contain a nonempty list of int32 token IDs within the vocabulary size")
+            data = stream.read(size)
+    except OSError as exc:
+        raise ValueError(f"cannot open draft vocabulary {path}: {exc}") from exc
+    if len(data) != size:
+        raise ValueError("draft vocabulary changed during inspection")
+    seen = set()
+    for (token,) in struct.iter_unpack("<i", data):
+        if not 0 <= token < limit or token in seen:
+            raise ValueError(f"duplicate or out-of-range draft token ID {token}")
+        seen.add(token)
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "worker", "model"):
@@ -209,6 +235,10 @@ def main():
                         help="1..8 active requests in one GPU worker; each slot owns B+R KV")
     parser.add_argument("--batch-mtp", action="store_true",
                         help="verify one embedded Qwen4 MTP prediction per active slot (CUDA, Q8_0 or NVFP4, concurrency 2..8)")
+    parser.add_argument("--batch-mtp-cap", type=int, choices=range(9),
+                        help="maximum slots drafting per batch step, 0 for automatic (requires --batch-mtp)")
+    parser.add_argument("--draft-vocab-file", metavar="PATH|en-cjk",
+                        help="Qwen4 draft token IDs, little-endian int32 file or the bundled en-cjk list")
     parser.add_argument("--draft-model", type=Path,
                         help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
     parser.add_argument("--dmtp-dir", type=str, default=None,
@@ -450,6 +480,26 @@ def main():
         extra = [option for option in extra if option != "--batch-mtp"]
     if os.environ.get("STRATA_BATCH_MTP") == "1":
         args.batch_mtp = True
+    # Older workers already accepted these as native flags. Preserve that explicit
+    # pass-through while requiring advertised capabilities for the new controls.
+    native_cap = "--batch-mtp-cap" in extra
+    native_vocab = "--draft-vocab-file" in extra
+    for flag, key in (("--batch-mtp-cap", "batch_mtp_cap"), ("--draft-vocab-file", "draft_vocab_file")):
+        if flag not in extra:
+            continue
+        i = extra.index(flag)
+        if (getattr(args, key) is not None or extra.count(flag) > 1 or i+1 >= len(extra)
+                or not extra[i+1].strip() or extra[i+1].startswith("--")):
+            parser.error(f"{flag} requires exactly one value")
+        value = extra[i+1]
+        if key == "batch_mtp_cap":
+            if not re.fullmatch("[0-8]", value):
+                parser.error("--batch-mtp-cap must be in [0,8]")
+            value = int(value)
+        setattr(args, key, value)
+        del extra[i:i+2]
+    if args.batch_mtp_cap is not None and (not args.batch_mtp or args.batch_mtp_cap > args.concurrency):
+        parser.error("--batch-mtp-cap requires --batch-mtp and must be between 0 and concurrency")
     # The console's native options cover both processes. Only serve.server owns MCP.
     frontend_args = []
     if "--mcp-config" in extra:
@@ -461,7 +511,7 @@ def main():
             parser.error("--mcp-config requires an existing configuration file")
         frontend_args = ["--mcp-config", str(path.resolve())]
         del extra[index:index + 2]
-    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|dmtp(?:[-=]|$)|draft-screen(?:=|$)|leviathan(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
+    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|draft-vocab-file(?:=|$)|batch-mtp-cap(?:=|$)|dflash2(?:=|$)|dmtp(?:[-=]|$)|draft-screen(?:=|$)|leviathan(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
     if any(re.match(reserved, option) for option in extra):
         parser.error("worker arguments may not override the wrapper's model, memory or M1 capability settings")
     if args.mtp_drafts and "--no-draft" in extra:
@@ -583,6 +633,22 @@ def main():
             parser.error("--batch-mtp requires Qwen4 with embedded MTP, CUDA, legacy Q8_0 or NVFP4 KV, "
                          "2..8 concurrent slots and at least two prefill rows per slot")
         worker_args.append("--batch-mtp")
+        if args.batch_mtp_cap is not None:
+            worker_args += ["--batch-mtp-cap", str(args.batch_mtp_cap)]
+            if not native_cap:
+                recall_parameters["BatchMtpCap"] = args.batch_mtp_cap
+    if args.draft_vocab_file is not None:
+        if model_arch != "qwen4exp" or draft_method not in ("mtp", "dmtp") or not args.mtp_drafts:
+            parser.error("--draft-vocab-file requires Qwen4 MTP or DMTP")
+        if any(x == "--draft-vocab" or x.startswith("--draft-vocab=") for x in extra):
+            parser.error("--draft-vocab-file conflicts with --draft-vocab")
+        try:
+            vocab_path = draft_vocab_path(args.draft_vocab_file, args.source, model_info["metadata"])
+        except ValueError as error:
+            parser.error(str(error))
+        worker_args += ["--draft-vocab-file", str(vocab_path)]
+        if not native_vocab:
+            recall_parameters["DraftVocabFile"] = str(vocab_path)
     is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
     if is_homogeneous_mtp_arch and args.draft_model:
         try:
@@ -635,6 +701,14 @@ def main():
                     if capabilities.get('external_mtp_gguf') is not True:
                         raise ValueError(f'This worker does not support external MTP GGUF override for {model_arch}; update the worker')
                 elif args.draft_model:
+                    if model_arch in ("inkling2", "inkling2_loop"):
+                        try:
+                            inspector = model_health.Inspection({"Backend": "polystrata"}, args.draft_model.parent)
+                            asset = inspector.gguf(args.draft_model)
+                        except (OSError, ValueError, model_health.Incomplete) as exc:
+                            parser.error(f"invalid Inkling dSpark GGUF: {exc}")
+                        if asset.get("dspark_quantized") and capabilities.get("inkling2_dspark_q8") is not True:
+                            raise ValueError("Update the PolyStrata worker for this quantized Inkling dSpark GGUF")
                     if capabilities.get('inkling2_dspark') is not True:
                         raise ValueError('This worker does not support KVMem Inkling dSpark')
                     if (max(args.concurrency, args.retained_sessions) > 1 and

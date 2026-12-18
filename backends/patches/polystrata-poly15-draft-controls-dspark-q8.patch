@@ -1,0 +1,459 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 6fd34aabc330b8b4f4ed0efa0b4d1c855e848e15..b540c4e160b23be7a1c358c87976173791b0e494 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -34,6 +34,9 @@ if(STRATA_BUILD_TESTS)
+   add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
+   target_include_directories(poly_vram_budget_test PRIVATE include)
+   add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
++  add_executable(poly_dspark_q8_test src/poly/dspark_q8_test.cpp)
++  target_include_directories(poly_dspark_q8_test PRIVATE src/poly)
++  add_test(NAME poly_dspark_q8_test COMMAND poly_dspark_q8_test)
+   add_executable(poly_metal_balanced_budget_test src/poly/metal_balanced_budget_test.cpp)
+   target_include_directories(poly_metal_balanced_budget_test PRIVATE src/poly)
+   add_test(NAME poly_metal_balanced_budget_test COMMAND poly_metal_balanced_budget_test)
+diff --git a/engine/src/poly/dspark_q8.hpp b/engine/src/poly/dspark_q8.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..01ce8e16046c085a565b8e81bc519efb39ecf950
+--- /dev/null
++++ b/engine/src/poly/dspark_q8.hpp
+@@ -0,0 +1,141 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++namespace strata::poly {
++
++inline constexpr uint32_t kDsparkTypeQ8_0 = 8u;
++inline constexpr size_t kQ8_0BlockElems = 32;
++inline constexpr size_t kQ8_0BlockBytes = 34;
++
++inline float dspark_fp16_to_f32(uint16_t h) noexcept {
++    const uint32_t sign = (uint32_t(h) & 0x8000u) << 16;
++    const uint32_t exp = (uint32_t(h) >> 10) & 0x1Fu;
++    const uint32_t mant = uint32_t(h) & 0x03FFu;
++    uint32_t bits = 0;
++    if (exp == 0) {
++        if (mant == 0) {
++            bits = sign;
++        } else {
++            uint32_t m = mant;
++            int e = -14;
++            while ((m & 0x0400u) == 0) {
++                m <<= 1;
++                --e;
++            }
++            m &= 0x03FFu;
++            bits = sign | (uint32_t(e + 127) << 23) | (m << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7F800000u | (mant << 13);
++    } else {
++        bits = sign | ((exp + 112u) << 23) | (mant << 13);
++    }
++    float out = 0.0f;
++    std::memcpy(&out, &bits, sizeof(out));
++    return out;
++}
++
++inline uint16_t dspark_f32_to_bf16(float f) noexcept {
++    uint32_t bits = 0;
++    std::memcpy(&bits, &f, sizeof(bits));
++    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
++        // NaN: quiet and preserve payload
++        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
++    }
++    const uint32_t lsb = (bits >> 16) & 1u;
++    bits += 0x7FFFu + lsb;
++    return static_cast<uint16_t>(bits >> 16);
++}
++
++inline std::vector<float> dequant_q8_0_to_f32(const uint8_t* src, size_t n_elements) {
++    if (n_elements % kQ8_0BlockElems != 0)
++        throw std::runtime_error("dspark Q8_0 dequant: element count not a multiple of 32");
++    const size_t n_blocks = n_elements / kQ8_0BlockElems;
++    std::vector<float> out(n_elements);
++    for (size_t b = 0; b < n_blocks; ++b) {
++        const uint8_t* blk = src + b * kQ8_0BlockBytes;
++        uint16_t dh = 0;
++        std::memcpy(&dh, blk, 2);
++        const float d = dspark_fp16_to_f32(dh);
++        float* dst = out.data() + b * kQ8_0BlockElems;
++        for (size_t j = 0; j < kQ8_0BlockElems; ++j) {
++            dst[j] = d * static_cast<float>(static_cast<int8_t>(blk[2 + j]));
++        }
++    }
++    return out;
++}
++
++inline std::vector<uint16_t> dequant_q8_0_to_bf16(const uint8_t* src, uint64_t n_in, uint64_t n_out,
++                                                  uint64_t pad_out = 0) {
++    if (n_in % kQ8_0BlockElems != 0)
++        throw std::runtime_error("dspark Q8_0 -> BF16: n_in not a multiple of 32");
++    const uint64_t out_rows = std::max(n_out, pad_out);
++    const size_t row_blocks = static_cast<size_t>(n_in / kQ8_0BlockElems);
++    const size_t row_bytes = row_blocks * kQ8_0BlockBytes;
++    std::vector<uint16_t> out(static_cast<size_t>(out_rows * n_in), 0);
++    for (uint64_t r = 0; r < n_out; ++r) {
++        const uint8_t* row_src = src + static_cast<size_t>(r) * row_bytes;
++        uint16_t* row_dst = out.data() + static_cast<size_t>(r * n_in);
++        for (size_t b = 0; b < row_blocks; ++b) {
++            const uint8_t* blk = row_src + b * kQ8_0BlockBytes;
++            uint16_t dh = 0;
++            std::memcpy(&dh, blk, 2);
++            const float d = dspark_fp16_to_f32(dh);
++            uint16_t* dst = row_dst + b * kQ8_0BlockElems;
++            for (size_t j = 0; j < kQ8_0BlockElems; ++j) {
++                dst[j] = dspark_f32_to_bf16(d * static_cast<float>(static_cast<int8_t>(blk[2 + j])));
++            }
++        }
++    }
++    return out;
++}
++
++inline void split_joint_proj_q8_0_to_bf16(const uint8_t* src, uint64_t R, uint64_t E,
++                                          std::vector<uint16_t>& sp,
++                                          std::vector<uint16_t>& h,
++                                          std::vector<uint16_t>& c) {
++    const uint64_t in = 2 * R + 2 * E;
++    const uint64_t rows = 3 * R;
++    if (in % kQ8_0BlockElems != 0)
++        throw std::runtime_error("dspark joint_proj Q8_0: row width not a multiple of 32");
++    const size_t row_bytes = static_cast<size_t>(in / kQ8_0BlockElems) * kQ8_0BlockBytes;
++    sp.resize(static_cast<size_t>(rows * 2 * R));
++    h.resize(static_cast<size_t>(rows * E));
++    c.resize(static_cast<size_t>(rows * E));
++    std::vector<uint16_t> row_bf16(static_cast<size_t>(in));
++    for (uint64_t o = 0; o < rows; ++o) {
++        const uint8_t* row_src = src + static_cast<size_t>(o) * row_bytes;
++        const size_t row_blocks = static_cast<size_t>(in / kQ8_0BlockElems);
++        for (size_t b = 0; b < row_blocks; ++b) {
++            const uint8_t* blk = row_src + b * kQ8_0BlockBytes;
++            uint16_t dh = 0;
++            std::memcpy(&dh, blk, 2);
++            const float d = dspark_fp16_to_f32(dh);
++            uint16_t* dst = row_bf16.data() + b * kQ8_0BlockElems;
++            for (size_t j = 0; j < kQ8_0BlockElems; ++j) {
++                dst[j] = dspark_f32_to_bf16(d * static_cast<float>(static_cast<int8_t>(blk[2 + j])));
++            }
++        }
++        std::memcpy(&sp[static_cast<size_t>(o * 2 * R)], row_bf16.data(), static_cast<size_t>(2 * R) * 2);
++        std::memcpy(&h[static_cast<size_t>(o * E)], row_bf16.data() + 2 * R, static_cast<size_t>(E) * 2);
++        std::memcpy(&c[static_cast<size_t>(o * E)], row_bf16.data() + 2 * R + E, static_cast<size_t>(E) * 2);
++    }
++}
++
++inline std::vector<uint8_t> copy_q8_0_padded(const uint8_t* src, uint64_t n_in, uint64_t n_out, uint64_t pad_out) {
++    if (n_in % kQ8_0BlockElems != 0)
++        throw std::runtime_error("dspark Q8_0 pad: n_in not a multiple of 32");
++    const uint64_t out_rows = std::max(n_out, pad_out);
++    const size_t row_bytes = static_cast<size_t>(n_in / kQ8_0BlockElems) * kQ8_0BlockBytes;
++    std::vector<uint8_t> out(static_cast<size_t>(out_rows) * row_bytes, 0);
++    if (n_out > 0) std::memcpy(out.data(), src, static_cast<size_t>(n_out) * row_bytes);
++    return out;
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/dspark_q8_test.cpp b/engine/src/poly/dspark_q8_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..898f493785fbe2939c4feeda53bc58512bb29957
+--- /dev/null
++++ b/engine/src/poly/dspark_q8_test.cpp
+@@ -0,0 +1,150 @@
++#include "dspark_q8.hpp"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++using namespace strata::poly;
++
++namespace {
++
++int failed = 0;
++#define CHECK(x)                                                                             \
++    do {                                                                                     \
++        if (!(x)) {                                                                          \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);                \
++            ++failed;                                                                        \
++        }                                                                                    \
++    } while (0)
++
++uint16_t make_fp16(float f) {
++    // Simple exact helper for powers of two / small test scales
++    uint32_t u = 0;
++    std::memcpy(&u, &f, 4);
++    const uint32_t sign = (u >> 16) & 0x8000u;
++    const int exp = int((u >> 23) & 0xFFu) - 127;
++    const uint32_t mant = u & 0x7FFFFFu;
++    if (f == 0.0f) return static_cast<uint16_t>(sign);
++    return static_cast<uint16_t>(sign | (uint32_t(exp + 15) << 10) | (mant >> 13));
++}
++
++float bf16_to_f32(uint16_t b) {
++    uint32_t u = uint32_t(b) << 16;
++    float f = 0.0f;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++
++std::vector<uint8_t> make_q8_0_row(size_t n_in, float scale, int8_t base_q) {
++    const size_t nb = n_in / 32;
++    std::vector<uint8_t> buf(nb * 34, 0);
++    const uint16_t dh = make_fp16(scale);
++    for (size_t b = 0; b < nb; ++b) {
++        uint8_t* blk = buf.data() + b * 34;
++        std::memcpy(blk, &dh, 2);
++        for (size_t j = 0; j < 32; ++j) {
++            const int v = int(base_q) + int((b + j) % 7) - 3;
++            blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(v));
++        }
++    }
++    return buf;
++}
++
++void test_mask_embd_q8_0_to_f32() {
++    // Matches ISTA-DASLab dspark-Inkling-2-Mini-Q8_0.gguf: mask_embd.weight [2304, 7] Q8_0
++    constexpr size_t E = 2304, rows = 7;
++    std::vector<uint8_t> raw;
++    for (size_t r = 0; r < rows; ++r) {
++        auto row = make_q8_0_row(E, 0.25f, static_cast<int8_t>(r * 5 - 10));
++        raw.insert(raw.end(), row.begin(), row.end());
++    }
++    const std::vector<float> f = dequant_q8_0_to_f32(raw.data(), E * rows);
++    CHECK(f.size() == E * rows);
++    for (size_t r = 0; r < rows; ++r) {
++        const int8_t base_q = static_cast<int8_t>(r * 5 - 10);
++        const float expected0 = 0.25f * float(int(base_q) - 3);
++        const float expected1 = 0.25f * float(int(base_q) - 2);
++        CHECK(std::fabs(f[r * E + 0] - expected0) < 1e-6f);
++        CHECK(std::fabs(f[r * E + 1] - expected1) < 1e-6f);
++    }
++}
++
++void test_markov_w1_q8_0_to_bf16_padded() {
++    // Matches markov_w1.weight [R=256, V_src=3] padded to V=5
++    constexpr uint64_t R = 256, v_src = 3, V = 5;
++    std::vector<uint8_t> raw;
++    for (uint64_t r = 0; r < v_src; ++r) {
++        auto row = make_q8_0_row(R, 0.5f, static_cast<int8_t>(r * 4));
++        raw.insert(raw.end(), row.begin(), row.end());
++    }
++    const std::vector<uint16_t> bf = dequant_q8_0_to_bf16(raw.data(), R, v_src, V);
++    CHECK(bf.size() == V * R);
++    // Check row 1 first element: 0.5 * (4 - 3) = 0.5
++    CHECK(std::fabs(bf16_to_f32(bf[1 * R + 0]) - 0.5f) < 1e-5f);
++    // Check padded rows 3 and 4 are exact zeros
++    for (uint64_t r = v_src; r < V; ++r)
++        for (uint64_t c = 0; c < R; ++c) CHECK(bf[r * R + c] == 0);
++}
++
++void test_joint_proj_q8_0_split_to_bf16() {
++    // Smaller dimensions with same layout [2*R + 2*E, 3*R]
++    constexpr uint64_t R = 32, E = 64;
++    const uint64_t in = 2 * R + 2 * E;
++    const uint64_t rows = 3 * R;
++    std::vector<uint8_t> raw;
++    for (uint64_t o = 0; o < rows; ++o) {
++        auto row = make_q8_0_row(in, 0.125f, static_cast<int8_t>((o % 11) - 5));
++        raw.insert(raw.end(), row.begin(), row.end());
++    }
++    std::vector<uint16_t> sp, h, c;
++    split_joint_proj_q8_0_to_bf16(raw.data(), R, E, sp, h, c);
++    CHECK(sp.size() == rows * 2 * R);
++    CHECK(h.size() == rows * E);
++    CHECK(c.size() == rows * E);
++
++    // Compare against full-row dequant for row 2
++    const auto full = dequant_q8_0_to_bf16(raw.data(), in, rows);
++    for (uint64_t j = 0; j < 2 * R; ++j) CHECK(sp[2 * 2 * R + j] == full[2 * in + j]);
++    for (uint64_t j = 0; j < E; ++j) CHECK(h[2 * E + j] == full[2 * in + 2 * R + j]);
++    for (uint64_t j = 0; j < E; ++j) CHECK(c[2 * E + j] == full[2 * in + 2 * R + E + j]);
++}
++
++void test_markov_w2_q8_0_zero_copy_padded() {
++    constexpr uint64_t R = 256, v_src = 4, V = 6;
++    const size_t row_bytes = (R / 32) * 34;
++    std::vector<uint8_t> raw;
++    for (uint64_t r = 0; r < v_src; ++r) {
++        auto row = make_q8_0_row(R, 0.25f, static_cast<int8_t>(r));
++        raw.insert(raw.end(), row.begin(), row.end());
++    }
++    const std::vector<uint8_t> padded = copy_q8_0_padded(raw.data(), R, v_src, V);
++    CHECK(padded.size() == V * row_bytes);
++    CHECK(std::memcmp(padded.data(), raw.data(), raw.size()) == 0);
++    for (size_t i = v_src * row_bytes; i < padded.size(); ++i) CHECK(padded[i] == 0);
++}
++
++void test_fp16_edge_cases() {
++    CHECK(dspark_fp16_to_f32(0x0000u) == 0.0f);
++    CHECK(dspark_fp16_to_f32(0x3C00u) == 1.0f);
++    CHECK(dspark_fp16_to_f32(0xBC00u) == -1.0f);
++    CHECK(std::fabs(dspark_fp16_to_f32(0x0001u) - 5.960464477539063e-8f) < 1e-12f);  // smallest subnormal
++    CHECK(std::isinf(dspark_fp16_to_f32(0x7C00u)));
++    CHECK(std::isnan(dspark_fp16_to_f32(0x7E00u)));
++}
++
++}  // namespace
++
++int main() {
++    test_mask_embd_q8_0_to_f32();
++    test_markov_w1_q8_0_to_bf16_padded();
++    test_joint_proj_q8_0_split_to_bf16();
++    test_markov_w2_q8_0_zero_copy_padded();
++    test_fp16_edge_cases();
++    if (failed) {
++        std::fprintf(stderr, "poly_dspark_q8_test: %d failed\n", failed);
++        return 1;
++    }
++    std::printf("poly_dspark_q8_test: ok\n");
++    return 0;
++}
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index 6304c3b20c0615f7e33926c753f1bf336c4b6af7..bd50fed68627642a8cdce1fd81877bf5d551b0c6 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -1,6 +1,7 @@
+ // src/poly/inkling2.cpp - the layers of Inkling 2 with a looped core.  The reference for the math is llama.cpp's
+ // inkling2 graph (src/models/inkling2.cpp and inkling2-loop.cpp).
+ #include "inkling2.hpp"
++#include "dspark_q8.hpp"
+ #ifdef STRATA_KVMEM
+ #include "kvmem_capture.hpp"
+ #endif
+@@ -1262,40 +1263,67 @@ void Inkling2::ds_load() {
+         ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
+     }
+     {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot)
++        // Mainline GGUFs may store one mask or a mask for each draft slot.
+         const TensorInfo* mt = f.find("mask_embd.weight");
+-        if (mt && mt->type == kTypeF32 && !mt->shape.empty() && mt->shape[0] == E &&
+-            mt->elements() == E * (uint64_t) (ds_block_ - 1)) {
+-            ds_mask_multi_ = true;
++        if (!mt || mt->shape.empty() || mt->shape[0] != E ||
++            (mt->elements() != E && mt->elements() != E * (uint64_t) (ds_block_ - 1)))
++            throw std::runtime_error(opt_.draft_model + ": mask_embd.weight has an invalid shape");
++        ds_mask_multi_ = mt->elements() > E;
++        if (mt->type == kTypeF32) {
+             ds_mask_ = (float*) to_dev(mt);
+         } else {
+-            ds_mask_multi_ = false;
+-            ds_mask_ = f32("mask_embd.weight", E);
++            const size_t count = (size_t) mt->elements();
++            f.payload(*mt);
++            std::vector<float> mask;
++            if (mt->type == kDsparkTypeQ8_0) {
++                mask = dequant_q8_0_to_f32(f.data(*mt), count);
++            } else if (mt->type == kTypeBF16) {
++                const auto* src = reinterpret_cast<const uint16_t*>(f.data(*mt));
++                mask.resize(count);
++                for (size_t i = 0; i < count; ++i) mask[i] = ds_bf16_to_f32(src[i]);
++            } else {
++                throw std::runtime_error(opt_.draft_model + ": mask_embd.weight requires F32, BF16 or Q8_0");
++            }
++            ds_mask_ = (float*) dmalloc(count * sizeof(float), "the drafter");
++            ck(cudaMemcpy(ds_mask_, mask.data(), count * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+         }
+     }
+     ds_norm_ = f32("output_norm.weight", E);
+     ds_mnorm_ = f32(f.find("markov_ctx_norm.weight") ? "markov_ctx_norm.weight" : "dspark_norm.weight", E);
+     ds_jb_ = f32("joint_proj.bias", 3 * R);
+-    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (zero-padded to V on device)
++    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (BF16 or Q8_0, zero-padded to V on device; #589)
+         const TensorInfo* w1 = f.find("markov_w1.weight");
+-        if (!w1 || w1->type != kTypeBF16 || w1->shape.size() != 2 || w1->shape[0] != R ||
+-            (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
++        if (!w1 || (w1->type != kTypeBF16 && w1->type != kDsparkTypeQ8_0) || w1->shape.size() != 2 ||
++            w1->shape[0] != R || (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
+             throw std::runtime_error(opt_.draft_model + ": markov_w1.weight is " + (w1 ? shape_of(*w1) : "missing"));
+-        const size_t src_bytes = f.payload(*w1);
+         const size_t dst_bytes = (size_t) V * (size_t) R * 2;
+         ds_w1_ = (uint16_t*) dmalloc(dst_bytes, "the drafter");
+-        if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
+-        ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
++        if (w1->type == kTypeBF16) {
++            const size_t src_bytes = f.payload(*w1);
++            if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
++            ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
++        } else {
++            f.payload(*w1);
++            const auto bf = dequant_q8_0_to_bf16(f.data(*w1), R, w1->shape[1], V);
++            ck(cudaMemcpy(ds_w1_, bf.data(), dst_bytes, cudaMemcpyHostToDevice), "the drafter");
++        }
+     }
+     {   // the recurrence's projection by its inputs: [state ; previous token's row] | hidden | context
+         const uint64_t in = 2 * R + 2 * E;
+-        const TensorInfo* t = find("joint_proj.weight", kTypeBF16, in, 3 * R);
++        const TensorInfo* t = f.find("joint_proj.weight");
++        const uint32_t jtype = (t && t->type == kDsparkTypeQ8_0) ? kDsparkTypeQ8_0 : kTypeBF16;
++        t = find("joint_proj.weight", jtype, in, 3 * R);
+         f.payload(*t);
+-        const uint16_t* w = (const uint16_t*) f.data(*t);
+         std::vector<uint16_t> sp(3 * R * 2 * R), h(3 * R * E), c(3 * R * E);
+-        for (uint64_t o = 0; o < 3 * R; ++o) {
+-            std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
+-            std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
+-            std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
++        if (jtype == kTypeBF16) {
++            const uint16_t* w = (const uint16_t*) f.data(*t);
++            for (uint64_t o = 0; o < 3 * R; ++o) {
++                std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
++                std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
++                std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
++            }
++        } else {
++            split_joint_proj_q8_0_to_bf16(f.data(*t), R, E, sp, h, c);
+         }
+         const auto up = [&](const std::vector<uint16_t>& v, uint64_t n_in) {
+             void* d = dmalloc(v.size() * 2, "the drafter");
+@@ -1316,14 +1344,17 @@ void Inkling2::ds_load() {
+     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
+     h_ds_at_ = (long long*) hmalloc((2 * kDsRows + 1) * sizeof(long long), "pinned memory");
+     if (ds_new_dspark_) {
+-        // Pre-folded markov_w2.weight (BF16 [R, V_src]) + markov_w2.bias (F32 [V_src]): quantize directly to Q8_0.
++        // Pre-folded markov_w2.weight (BF16 or Q8_0 [R, V_src]) + markov_w2.bias (F32 [V_src]):
++        // BF16 quantizes to Q8_0; Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589) copies directly without re-quantizing.
+         const TensorInfo* w2 = f.find("markov_w2.weight");
+-        if (!w2 || w2->type != kTypeBF16 || w2->shape.size() != 2 || w2->shape[0] != R ||
+-            (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
++        if (!w2 || (w2->type != kTypeBF16 && w2->type != kDsparkTypeQ8_0) || w2->shape.size() != 2 ||
++            w2->shape[0] != R || (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
+             throw std::runtime_error(opt_.draft_model + ": markov_w2.weight is " + (w2 ? shape_of(*w2) : "missing"));
+         const uint64_t v_src = w2->shape[1];
+         f.payload(*w2);
+-        const auto q8 = quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V);
++        const auto q8 = w2->type == kTypeBF16
++                            ? quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V)
++                            : copy_q8_0_padded(f.data(*w2), R, v_src, V);
+         ck(cudaMemcpy(ds_fold_.p, q8.data(), q8.size(), cudaMemcpyHostToDevice), "the drafter");
+         const TensorInfo* b2 = find("markov_w2.bias", kTypeF32, v_src, 1);
+         f.payload(*b2);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 6c77539ce159a91e69b0dc713a38cdfc7f1e8945..7d19767b97fb87339a1b7bcf249cb508eb126347 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -6889,12 +6889,17 @@ int main(int argc, char** argv) {
+                                                              inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
+                                                              inkling2_vision, qwen4, qwen4_nvfp4,
+                                                              inkling2_q4);
++        if (inkling2_dspark)
++            capabilities.insert(capabilities.size() - 1, R"(,"inkling2_dspark_q8":true)");
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_draft_vocab_file":true)");
++#endif
+         // The console reads this to know that --kvmem-plan-budget exists and quotes the same fields,
+         // and that external homogeneous MTP GGUFs can override embedded MTP heads.
+         capabilities.insert(capabilities.size() - 1,
+             ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+-        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
++        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_cap":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
+         const kvmem::LayerwiseOptions limits;
+         capabilities.insert(capabilities.size() - 1,
+             R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"

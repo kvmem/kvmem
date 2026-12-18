@@ -104,6 +104,21 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaises(ValueError): validate(['--elastic-experts'],backend)
             with self.assertRaises(ValueError): validate(['--elastic-headroom-mib','512'],backend)
 
+    def test_polystrata_draft_controls(self):
+        def validate(**options):
+            params = dict(Backend='polystrata', SpeculativeMode='mtp', Concurrency=4, KvType='nvfp4')
+            params.update(options)
+            return console.normalize({'schema_version': 1, 'parameters': params}, ['polystrata', 'ninfer'])['parameters']
+        for cap in (0, 2, 4):
+            self.assertEqual(validate(BatchMtpCap=cap)['BatchMtpCap'], cap)
+        self.assertEqual(validate(DraftVocabFile='en-cjk')['DraftVocabFile'], 'en-cjk')
+        for invalid in ({'BatchMtpCap': 5}, {'BatchMtpCap': True}, {'BatchMtpCap': -1},
+                        {'BatchMtpCap': 0, 'Concurrency': 1}, {'BatchMtpCap': 1, 'DraftModel': 'external.gguf'},
+                        {'DraftVocabFile': 'en-cjk', 'Backend': 'ninfer'}, {'DraftVocabFile': 'missing-vocab.bin'},
+                        {'DraftVocabFile': 'en-cjk', 'SpeculativeMode': 'none'}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate(**invalid)
+
     def test_inkling_polystrata_preset_native_options(self):
         def validate(args, backend='polystrata'):
             config = {'schema_version': 1, 'parameters': {'Backend': backend, 'WorkerArgs': args}}

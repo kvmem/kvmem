@@ -12,6 +12,8 @@ ap.add_argument('--host-mib',type=int,default=256)
 ap.add_argument('--retained-sessions',type=int,choices=range(1,17),
                 help='histories to retain while follow-up requests publish their own checkpoints')
 ap.add_argument('--mtp-drafts',type=int,choices=range(4),default=2)
+ap.add_argument('--batch-mtp-cap',type=int,choices=range(9))
+ap.add_argument('--draft-vocab-file',help='Qwen4 token IDs, or en-cjk for the bundled vocabulary')
 ap.add_argument('--batch-mtp',action='store_true',help='check Qwen4 slot drafts, KV transfers and retained prefixes')
 ap.add_argument('--kv-type',choices=('f16','q8_0','int8','int8k','nvfp4'))
 ap.add_argument('--q8',action='store_true');a=ap.parse_args()
@@ -27,6 +29,11 @@ cmd=[sys.executable,str(Path(__file__).with_name('server.py')),'--source',str(so
  '--mtp-drafts',str(a.mtp_drafts),'--kv-type',a.kv_type or ('q8_0' if a.q8 else 'f16'),'--','--threads','8','--stage-mib','256','--tail-skip','0','--expert-swaps','0','--kvmem-verify-transfers']
 # Verify-transfers belongs to native diagnostics; the wrapper intentionally owns all --kvmem-* flags.
 cmd.remove('--kvmem-verify-transfers')
+if a.batch_mtp_cap is not None:
+ if not a.batch_mtp or a.batch_mtp_cap>a.lanes:ap.error('--batch-mtp-cap requires --batch-mtp and cannot exceed --lanes')
+ cmd[cmd.index('--'):cmd.index('--')]=['--batch-mtp-cap',str(a.batch_mtp_cap)]
+if a.draft_vocab_file:
+ cmd[cmd.index('--'):cmd.index('--')]=['--draft-vocab-file',a.draft_vocab_file]
 if a.batch_mtp:
  if not a.mtp_drafts or (a.kv_type or ('q8_0' if a.q8 else 'f16')) not in ('q8_0','nvfp4'):
   ap.error('--batch-mtp requires --kv-type q8_0 or nvfp4 and nonzero --mtp-drafts')
@@ -50,7 +57,7 @@ try:
  assert result['props']['kvmem']['kv_type']==(a.kv_type or ('q8_0' if a.q8 else 'f16')),result['props']
  if a.batch_mtp:
   assert result['props']['kvmem']['batch_mtp'] is True,result['props']
- model='kvmem-polystrata-qwen4' if a.batch_mtp else 'kvmem-polystrata-qwen35'
+ model=req('/v1/models')['data'][0]['id']
  labels=[f'LANE-{i}-KEY-{7319+i}' for i in range(a.lanes)]
  bodies=[]
  for i,label in enumerate(labels):
