@@ -1,0 +1,294 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 53928ef1539bf99cb4d38ce0e227082da3203bb7..d6f931150287a64a9adfaae7afda5ad797a0f7ad 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4909,8 +4909,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+ #endif
+         if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0))
+             throw std::invalid_argument("PolyStrata Layerwise requires qwen4exp and --kv fp16 or q8_0");
+-        if (o.batch || o.expert_gpu >= 0 || !o.layer_split.empty() || !o.draft_model.empty())
+-            throw std::invalid_argument("PolyStrata Layerwise requires one GPU, no --batch and no external draft model");
++        if (o.batch || o.expert_gpu >= 0 || !o.layer_split.empty())
++            throw std::invalid_argument("PolyStrata Layerwise requires one GPU and no --batch");
+     }
+     const bool kvmem_mtp_gguf_arch = qwen35 || qwen4;
+     if (o.memory.budget && name != "qwen35moe" && name != "gemma4" && !kvmem_inkling && !qwen4)
+@@ -4967,8 +4967,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+                                         "Q8_0 KV, legacy recall and a single CUDA device");
+ #endif
+     }
+-    if (o.memory.layerwise() && has_dmtp_open)
+-        throw std::invalid_argument("PolyStrata Layerwise rejects --dmtp and STRATA_POLY_DMTP_DIR");
++    // Do not let an inherited environment override the declared Layerwise draft owner.
++    if (o.memory.layerwise() && env_dmtp_open && *env_dmtp_open)
++        throw std::invalid_argument("Layerwise DMTP requires explicit --dmtp and an unset STRATA_POLY_DMTP_DIR");
+     if (o.memory.budget && !o.dmtp_dir.empty()) {
+         if (!qwen4)
+             throw std::runtime_error("--dmtp under KVMem is supported only for qwen4exp; this file declares '" + name + "'");
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 84488565af51b341b54f95d78ddae6ade831e9db..c149ecc8f2c362f2403fcd8ca4ca46d8e0220343 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -65,8 +65,8 @@ void KvmemOptions::validate(int context, int batch, int window, bool draft) cons
+         const auto history = mtp && mtp_history == kvmem::LayerwiseMtpHistory::Unspecified
+             ? kvmem::LayerwiseMtpHistory::FirstLayer : mtp_history;
+         kvmem::validate_layerwise_mtp_history(strategy, mtp, history);
+-        require(!mtp || (window <= 4 && history == kvmem::LayerwiseMtpHistory::FirstLayer),
+-                "Layerwise supports embedded MTP with --window 2..4, first-layer history");
++        require(!mtp || (window <= 8 && history == kvmem::LayerwiseMtpHistory::FirstLayer),
++                "Layerwise requires first-layer history and a supported MTP/DMTP window");
+         require(!lrfu && scorer == kvmem::QueryScorer::PageSoftmax, "Layerwise cannot use legacy scoring");
+     }
+     require(cache_min_tokens <= INT32_MAX, "KVMem cache minimum exceeds 2147483647");
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+index 0130f8d64b3dfaf9fea057ec2e56c6605ea11de6..df1dfbe9da11dc1e6cc2f6e5cf6bcac4b7b89cda 100644
+--- a/engine/src/poly/kvmem_layerwise.cpp
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -459,6 +459,9 @@ void KvmemMemory::plan_layerwise(kvmem::LayerwiseWindowPlan plan, int64_t first,
+     // A checkpoint restores its saved map. Replace the ranked candidates
+     // even on expiry. Admit files only at an actual eviction decision.
+     s.pins=s.question_pins;
++    s.images.clear();
++    for (const auto& image:engine_.images_)
++        s.images.emplace_back(uint64_t(image.at),uint64_t(image.at)+uint64_t(image.n));
+     s.file_spans=working_set;
+     if (!working_set.empty())
+         std::fprintf(stderr,"KVMEM_WORKING_SET spans=%zu ratio_ppm=%u cap_tokens=%lld\n",
+@@ -524,15 +527,18 @@ void PolyLayerwise::before(uint32_t n) {
+                     "Layerwise Query has no admitted history or append headroom");
+         // Query selects sealed history. Its new user rows are evaluated
+         // in the generation reserve and become protected at later Pressure.
+-        std::vector<uint32_t> mandatory;
+-        for (auto id:question_pins) if (id<m.versions_.size()) mandatory.push_back(uint32_t(id));
++        std::vector<uint64_t> required;
++        for (auto id:question_pins) if (id<m.versions_.size()) required.push_back(id);
++        layerwise_media_pages(images,at,o,question_pins,nullptr,required);
++        std::vector<uint32_t> mandatory(required.begin(),required.end());
+         if (!file_spans.empty()) {
+             const auto base=m.selector_->query_fixed_blocks(mandatory);
+             kvmem::LayerwisePinDomain domain;
+             domain.required.insert(base.begin(),base.end());
+             admit_files("query",std::vector<kvmem::LayerwisePinDomain>(models.size(),domain));
+-            mandatory.clear();
+             for (auto id:pins) if (id<m.versions_.size()) mandatory.push_back(uint32_t(id));
++            std::sort(mandatory.begin(),mandatory.end());
++            mandatory.erase(std::unique(mandatory.begin(),mandatory.end()),mandatory.end());
+         }
+         std::vector<kvmem::LayerwiseRequestLayer> specs;
+         for (size_t l=0;l<models.size();++l)
+@@ -559,6 +565,7 @@ void PolyLayerwise::pressure() {
+     const auto block=m.block_tokens;
+     std::vector<uint64_t> fixed;
+     for (auto id : question_pins) if (id<m.versions_.size()) fixed.push_back(id);
++    layerwise_media_pages(images,m.stamp_.frontier,o,question_pins,&maps,fixed);
+     if (m.stamp_.frontier%block && (fixed.empty() || fixed.back()!=m.stamp_.frontier/block))
+         fixed.push_back(m.stamp_.frontier/block);
+     if (!file_spans.empty()) {
+@@ -678,7 +685,7 @@ void PolyLayerwise::prepare(uint32_t n) {
+     // All layers share the column count, never the logical identities.
+     m.capture_pages_.resize(m.pages(local_begin+n));
+     if (m.output_phase_) {
+-        layer_check(n==1 || (m.options_.mtp && n<=4), "invalid Layerwise decode window");
++        layer_check(n==1 || (m.options_.mtp && n<=8 && n<=uint32_t(m.engine_.max_window())), "invalid Layerwise decode window");
+         // The shared parser stages provisional states. Only the verified
+         // prefix advances thinking markers and the output sampling clock.
+         bool thinking=output->snapshot().parser.thinking;
+diff --git a/engine/src/poly/kvmem_layerwise.hpp b/engine/src/poly/kvmem_layerwise.hpp
+index 602d1759adcc0f4a8fd8c57256bed3ea80e3d83d..b7e59b5be6999f8d558c1287183118492ccce119 100644
+--- a/engine/src/poly/kvmem_layerwise.hpp
++++ b/engine/src/poly/kvmem_layerwise.hpp
+@@ -6,6 +6,7 @@
+ #include "kvmem/layerwise_request.hpp"
+ #include <algorithm>
+ #include <optional>
++#include <set>
+ 
+ namespace strata::poly {
+ // An admission error occurs before touching an existing GPU owner.
+@@ -39,10 +40,12 @@ void native_kv_planes(const KvmemPlane& p, uint32_t width, uint32_t block,
+     }
+ }
+ 
++using LayerwiseMedia = std::vector<std::pair<uint64_t,uint64_t>>;
++
+ // Without enough history to select, e.g. the first long user document, use
+ // ordinary streaming prefill. A tool/continuation has no fresh user range.
+ inline kvmem::LayerwiseWindowPlan layerwise_prompt(const KvmemOptions& o, uint64_t end,
+-        std::optional<kvmem::QueryRange> user, uint32_t max_rows) {
++        std::optional<kvmem::QueryRange> user, uint32_t max_rows, const LayerwiseMedia& images = {}) {
+     kvmem::LayerwiseRequestEnvelope e;
+     e.prompt_end = end;
+     e.block_tokens = o.block_tokens;
+@@ -50,8 +53,18 @@ inline kvmem::LayerwiseWindowPlan layerwise_prompt(const KvmemOptions& o, uint64
+     e.rolling_active_window = true;
+     if (user) {
+         layer_check(!user->empty() && user->end <= end, "invalid Layerwise user range");
+-        const auto start = user->begin / o.block_tokens * o.block_tokens;
++        auto start = user->begin / o.block_tokens * o.block_tokens;
++        // Never place the reusable aligned checkpoint inside an image.
++        // Moving it back may intersect the previous image in the same page.
++        for (auto it=images.rbegin();it!=images.rend();++it)
++            if (it->first<start && start<it->second) start=it->first/o.block_tokens*o.block_tokens;
+         if (start >= o.budget) {
++            // Expansion can exceed the atomic projection. Stream the full
++            // multimodal turn instead of clipping it or splitting its Query.
++            if (!images.empty() && images.back().second>start &&
++                (end-start>max_rows || end-start+o.block_tokens>o.reserve ||
++                 (user->end-1)/o.block_tokens-start/o.block_tokens+1+o.sink/o.block_tokens>=o.budget/o.block_tokens))
++                return kvmem::LayerwiseWindowPlan(e, uint64_t(o.budget)+o.reserve);
+             // Native eval() holds one complete projection (including template
+             // trailer) and returns the last row's logits. Never split the Q.
+             layer_check(end-start <= max_rows, "Layerwise aligned Query exceeds one native prompt batch",
+@@ -61,7 +74,7 @@ inline kvmem::LayerwiseWindowPlan layerwise_prompt(const KvmemOptions& o, uint64
+                         "Layerwise Query leaves no page for rolling generation", kvmem::MemoryErrorCode::BudgetExceeded);
+             e.query = user;
+             e.reserve_query_final_window = true;
+-            e.replay = kvmem::QueryRange{user->begin, end}; // public evaluation extent, no probe or replay
++            e.replay = kvmem::QueryRange{start < user->begin/o.block_tokens*o.block_tokens ? start : user->begin, end}; // public evaluation extent, no probe or replay
+         }
+     }
+     return kvmem::LayerwiseWindowPlan(e, uint64_t(o.budget)+o.reserve);
+@@ -132,6 +145,39 @@ inline PolyLayerCopy layer_copy(const PolyLayerMap& old, const kvmem::LayerWorki
+     return out;
+ }
+ 
++// Reserve whole image groups newest first. Pressure can only keep pages
++// present in every layer; a fresh Query can fetch the same group from RAM.
++// Charge the complete group even while a long picture is still streaming.
++inline void layerwise_media_pages(const LayerwiseMedia& images, uint64_t frontier,
++        const KvmemOptions& o, const std::vector<uint64_t>& question,
++        const std::vector<PolyLayerMap>* resident, std::vector<uint64_t>& fixed) {
++    if (images.empty()) return;
++    const uint64_t block=o.block_tokens, limit=o.budget/block;
++    std::set<uint64_t> used(question.begin(),question.end());
++    for (uint64_t id=0;id<o.sink/block;++id) used.insert(id);
++    const auto visible=(frontier+block-1)/block;
++    for (auto it=images.rbegin();it!=images.rend();++it) {
++        if (it->first>=frontier) continue;
++        const auto first=it->first/block, end=(it->second-1)/block+1;
++        if (end-first>=limit) continue;
++        bool fits=true;
++        size_t cost=used.size();
++        for (auto id=first;id<end && fits;++id) {
++            if (!used.count(id) && ++cost>=limit) fits=false; // keep one rolling page
++            if (resident && id<visible)
++                for (const auto& map:*resident)
++                    if (!std::binary_search(map.pages.begin(),map.pages.end(),id)) { fits=false; break; }
++        }
++        if (!fits) continue;
++        for (auto id=first;id<end;++id) {
++            used.insert(id);
++            if (id<visible) fixed.push_back(id);
++        }
++    }
++    std::sort(fixed.begin(),fixed.end());
++    fixed.erase(std::unique(fixed.begin(),fixed.end()),fixed.end());
++}
++
+ // Immutable sidecar of an ordinary history mark. A fork shares the sidecar
+ // with the sealed record manifest; session rebinding happens on restore only.
+ struct PolyLayerwiseCheckpoint {
+@@ -200,6 +246,7 @@ struct PolyLayerwise {
+     const float* captured_mass = nullptr;
+     uint32_t captured_stride = 0;
+     std::vector<uint64_t> pins, question_pins;
++    LayerwiseMedia images;
+     std::vector<std::pair<int64_t,int64_t>> file_spans;
+     void admit_files(const char* stage, const std::vector<kvmem::LayerwisePinDomain>& domains);
+     bool report = false;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 09df0fa7f7b917f94816602f166feb9e3fcc9013..4410abdff59c964db4e7c07ac32149761c389cd4 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1120,10 +1120,7 @@ struct Session {
+             strata::poly::KvmemMemory* memory;
+             ~LayerMetrics() { if (memory) memory->layer_metrics(); }
+         } layer_metrics{layerwise ? &engine.memory() : nullptr};
+-        if (layerwise) {
+-            engine.memory().begin_layer_metrics();
+-            if (!pictures.at.empty()) throw std::runtime_error("PolyStrata Layerwise supports text only");
+-        }
++        if (layerwise) engine.memory().begin_layer_metrics();
+         const bool gemma_window = managed && engine.memory().descriptor().identity.state_schema == "gemma4-swa-v1";
+         const bool generation_anchor_valid = gemma_window && turn_at > 0 && turn_at < n &&
+             std::none_of(pictures.at.begin(), pictures.at.end(), [turn_at](const auto& image) { return turn_at > image.at && turn_at < image.at + image.n; });
+@@ -1180,7 +1177,12 @@ struct Session {
+                 std::optional<kvmem::QueryRange> user;
+                 if (has_query && !follow_up) user = kvmem::QueryRange{uint64_t(query_begin), uint64_t(query_end)};
+                 try {
+-                    layer_window = strata::poly::layerwise_prompt(engine.memory_options(), uint64_t(n), user, engine.max_rows());
++                    strata::poly::LayerwiseMedia media;
++                    for (const auto& image:pictures.at)
++                        media.emplace_back(uint64_t(image.at),uint64_t(image.at)+uint64_t(image.n));
++                    layer_window = strata::poly::layerwise_prompt(engine.memory_options(), uint64_t(n), user, engine.max_rows(), media);
++                    if (!media.empty()) std::fprintf(stderr,"KVMEM_LAYER_MEDIA images=%zu projection=%d\n",
++                        media.size(),int(bool(layer_window->query_evaluation())));
+                     layer_window->pin_ratio_ppm=working_set.ratio_ppm;
+                     layer_window->pin_cap_tokens=working_set.cap_tokens;
+                 } catch (const kvmem::MemoryError& error) {
+@@ -4133,7 +4135,7 @@ int serve(Session& ss) {
+                     engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+                     m.mtp ? engine.max_window() - 1 : 0, int(engine.dmtp_active()),
+-                    int(!m.layerwise() && engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
++                    int(engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+                     scoring,
+                     int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
+     }
+@@ -6392,8 +6394,8 @@ void usage() {
+         "  --kvmem-layerwise-query-scorer mean_k|qsa_indexer (default mean_k)\n"
+         "  --kvmem-layerwise-prefill-scorer attention|indexer_raw (default attention)\n"
+         "  --kvmem-layerwise-indexer-half-life N  decayed indexer mean in tokens (default 0, raw sum)\n"
+-        "  --kvmem-layerwise-mtp-history first-layer (embedded Qwen4 MTP, --window 2..4)\n"
+-        "  Layerwise: single CUDA qwen4exp, text, F16/Q8_0, RAM, no draft or embedded MTP, R >= 3 pages\n"
++        "  --kvmem-layerwise-mtp-history first-layer (Qwen4 MTP --window 2..4, DMTP 2..8)\n"
++        "  Layerwise: single CUDA qwen4exp, text/vision, F16/Q8_0, RAM, no draft or MTP/DMTP, R >= 3 pages\n"
+         "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
+         "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
+         "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
+@@ -6902,8 +6904,10 @@ int main(int argc, char** argv) {
+             R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
+             R"("layerwise":{"available":true,"qsa_indexer":true,"working_set_pins":true,"dynamic_pin_budget":true,"indexer_half_life":true,"current_layer_q":true,"query_replay":false,"position_policy":"original",)"
+             R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
+-            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0"],"vision_residency":[],)"
+-            R"("speculative":{"none":{"available":true},"mtp":{"available":true,"max_draft_tokens":3,"adaptive":true,)"
++            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0"],"vision_residency":["cpu","resident","overlay"],)"
++            R"("speculative":{"none":{"available":true},"dmtp":{"available":true,"max_draft_tokens":7,"adaptive":true,)"
++            R"("external_mtp_gguf":true,"history_policies":["first-layer"],"default_history_policy":"first-layer","state_modes":["native"]},)"
++            R"("mtp":{"available":true,"max_draft_tokens":3,"adaptive":true,"external_mtp_gguf":true,)"
+             R"("history_policies":["first-layer"],"default_history_policy":"first-layer","state_modes":["native"]}},)"
+             R"("sample_thinking_default":true,"default_resources":{)"
+             R"("activation_ram_bytes":)" + std::to_string(limits.activation_ram_bytes) +
+diff --git a/engine/tools/poly_kvmem_layerwise_test.cpp b/engine/tools/poly_kvmem_layerwise_test.cpp
+index 32a7b5eaeecf4dddd635b6e6dc19eb603d7389eb..22c720649c5ac826a0c47d0cc9229912214075eb 100644
+--- a/engine/tools/poly_kvmem_layerwise_test.cpp
++++ b/engine/tools/poly_kvmem_layerwise_test.cpp
+@@ -232,6 +232,28 @@ void boundaries() {
+     CHECK(layerwise_prompt(o,47700,QueryRange{47060,47699},1024).query_evaluation()->end==47700);
+     CHECK(!layerwise_prompt(o,47199,QueryRange{8,47190},512).query_evaluation());
+     CHECK(!layerwise_prompt(o,47199,{},512).query_evaluation());
++    const LayerwiseMedia media{{46971,46997},{47001,47054}};
++    const auto visual=layerwise_prompt(o,47199,QueryRange{47060,47190},512,media);
++    CHECK(visual.query_evaluation()->begin==46944);
++    CHECK(visual.envelope().query->begin==47060);
++    CHECK(!layerwise_prompt(o,47199,QueryRange{47060,47190},192,media).query_evaluation());
++    CHECK(!layerwise_prompt(o,47199,{},512,media).query_evaluation());
++    o.sink=32; o.budget=192;
++    const LayerwiseMedia groups{{32,96},{99,160}};
++    std::vector<uint64_t> fixed{5};
++    layerwise_media_pages(groups,192,o,{5},nullptr,fixed);
++    CHECK(fixed==std::vector<uint64_t>({3,4,5})); // only the newest complete group fits
++    std::vector<PolyLayerMap> maps(2);
++    maps[0].pages={0,1,2,3,4,5}; maps[1].pages={0,1,2,3,5};
++    fixed={5};
++    layerwise_media_pages(groups,192,o,{5},&maps,fixed);
++    CHECK(fixed==std::vector<uint64_t>({1,2,5})); // Pressure cannot revive page 4
++    fixed.clear();
++    layerwise_media_pages(groups,127,o,{},nullptr,fixed);
++    CHECK(fixed==std::vector<uint64_t>({1,2,3})); // future page 4 charged but not materialized
++    fixed={2};
++    layerwise_media_pages({{32,96},{64,128}},128,o,{2},nullptr,fixed);
++    CHECK(fixed==std::vector<uint64_t>({1,2,3})); // shared pages charged once
+ }
+ }
+ int main() {

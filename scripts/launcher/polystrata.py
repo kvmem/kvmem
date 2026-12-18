@@ -125,8 +125,8 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         if 'VisionResidency' not in supplied:
             p['VisionResidency'] = 'cpu'
         p.setdefault('VisionTokens', 1024)
-        if p['VisionResidency'] not in ('resident', 'cpu'):
-            raise ValueError('PolyStrata VisionResidency must be resident or cpu')
+        if p['VisionResidency'] not in ('resident', 'cpu', 'overlay'):
+            raise ValueError('PolyStrata VisionResidency must be resident, overlay or cpu')
         if not 64 <= p['VisionTokens'] <= 16384:
             raise ValueError('VisionTokens must be in [64,16384]')
     layerwise = p.get('RecallStrategy') == 'layerwise'
@@ -160,6 +160,8 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     cuda = layerwise and bool(re.fullmatch(r'GPU-[0-9a-fA-F-]{36}', gpu_ids[0]))
     if layerwise and not cuda:
         raise ValueError('PolyStrata Layerwise requires one NVIDIA CUDA GPU')
+    if p.get('VisionResidency') == 'overlay' and (not cuda or not p.get('Vision')):
+        raise ValueError('PolyStrata GPU Overlay requires Vision and a single CUDA GPU')
     ordinal = None if cuda else hip_ordinal(gpu_ids[0])
     suffix = '.exe' if platform == 'windows' else ''
     p['Worker'] = _existing_file(p['Worker'] or str(root / 'workers' / 'polystrata' / ('strata-poly' + suffix)),
@@ -201,7 +203,7 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if p.get('Vision'):
         p['VisionWorker'] = _existing_file(
             p.get('VisionWorker') or str(Path(p['Worker']).parent / (
-                ('strata-vision-hip' if p['VisionResidency'] == 'resident' else 'strata-vision') + suffix)), 'VisionWorker')
+                ('strata-vision-hip' if not cuda and p['VisionResidency'] == 'resident' else 'strata-vision') + suffix)), 'VisionWorker')
         if os.name != 'nt' and not os.access(p['VisionWorker'], os.X_OK):
             raise ValueError('VisionWorker is not executable')
         projector = _projector(p['Model'], p.get('Mmproj'))
@@ -256,7 +258,9 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if p.get('Vision'):
         pair('--vision-worker', p['VisionWorker'])
         pair('--mmproj', p['Mmproj'])
-        pair('--vision-device', 'gpu' if p['VisionResidency'] == 'resident' else 'cpu')
+        pair('--vision-device', 'cpu' if p['VisionResidency'] == 'cpu' else 'gpu')
+        if p['VisionResidency'] == 'overlay':
+            argv.append('--vision-elastic')
         pair('--vision-tokens', p['VisionTokens'])
     scoring_input = dict(supplied)
     if 'QueryReplayMaxTokens' not in scoring_input and 'ReplayMaxTokens' in scoring_input:

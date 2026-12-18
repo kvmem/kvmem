@@ -125,6 +125,22 @@ class PolyStrataPlanTest(unittest.TestCase):
         self.assertEqual(resident[resident.index('--vision-worker') + 1], str(vision_hip.resolve()))
         self.assertEqual(resident[resident.index('--vision-device') + 1], 'gpu')
 
+    def test_layerwise_cuda_overlay_and_dmtp(self):
+        vision = self.worker.with_name('strata-vision')
+        vision.write_bytes(b'vision')
+        vision.chmod(0o755)
+        (self.root / 'model-mmproj.gguf').write_bytes(b'projector')
+        params = dict(Backend='polystrata', Model='model.gguf', Vision=True, VisionResidency='overlay',
+                      Gpu='GPU-00000000-0000-0000-0000-000000000001', RecallStrategy='layerwise',
+                      SpeculativeMode='dmtp', DraftTokens=7, DmtpDir='auto', LayerwiseMtpHistory='first-layer')
+        plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+        args = plan['argv']
+        for flag, expected in [('--draft-method', 'dmtp'), ('--dmtp-dir', 'auto'), ('--mtp-drafts', '7'),
+                               ('--vision-worker', str(vision.resolve())), ('--vision-device', 'gpu')]:
+            self.assertEqual(args[args.index(flag)+1], expected)
+        self.assertIn('--vision-elastic', args)
+        self.assertEqual(plan['native_argv'][plan['native_argv'].index('--window')+1], '8')
+
     def test_layerwise_cuda_argv_keeps_pin_flags_in_frontend(self):
         params = dict(Backend='polystrata', Model='model.gguf',
                       Gpu='GPU-00000000-0000-0000-0000-000000000001',

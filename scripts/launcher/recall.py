@@ -116,7 +116,7 @@ def strategy(parameters):
 
 
 def speculative_mode(parameters):
-    return parameters.get('SpeculativeMode') or ('mtp' if parameters.get('MtpDrafts', 0) else 'none')
+    return parameters.get('SpeculativeMode') or ('dmtp' if parameters.get('DmtpDir') else 'mtp' if parameters.get('MtpDrafts', 0) else 'none')
 
 
 def validate_recall(parameters):
@@ -139,9 +139,6 @@ def validate_recall(parameters):
     residency = parameters.get('VisionResidency')
     if residency is not None and residency not in ('resident', 'overlay', 'cpu'):
         raise ValueError('VisionResidency must be resident, overlay or cpu')
-    if (selected == 'layerwise' and parameters.get('Backend') == 'polystrata'
-            and parameters.get('Vision') and residency == 'overlay'):
-        raise ValueError('PolyStrata layerwise recall does not support GPU Vision overlay')
     if 'LayerwiseCheckpointTarget' in parameters:
         target = parameters['LayerwiseCheckpointTarget']
         if selected != 'layerwise' or type(target) is not int or not 1 <= target <= 2147483647:
@@ -154,7 +151,8 @@ def validate_recall(parameters):
         raise ValueError('Guess is the layerwise PolyStrata Gemma shared-target draft mode')
     if history is not None and history not in MTP_HISTORY_POLICIES:
         raise ValueError('LayerwiseMtpHistory must be upstream-global or first-layer')
-    if history is not None and (selected != 'layerwise' or speculative_mode(parameters) != 'mtp'):
+    native_modes = ('mtp', 'dmtp') if parameters.get('Backend') == 'polystrata' else ('mtp',)
+    if history is not None and (selected != 'layerwise' or speculative_mode(parameters) not in native_modes):
         raise ValueError('LayerwiseMtpHistory requires layerwise recall and native MTP')
     if selected != 'layerwise':
         if set(LAYERWISE_RESOURCES) & parameters.keys():
@@ -216,10 +214,18 @@ def require_recall_features(capabilities, parameters):
             raise ValueError('Qwen4 Layerwise requires a CUDA worker')
         if parameters.get('DiskPath') or parameters.get('DiskMiB') or parameters.get('LayerwiseActivationDiskMiB'):
             raise ValueError('Qwen4 Layerwise requires RAM history and no SSD spill')
-        if (parameters.get('DraftModel') or parameters.get('DmtpDir')
-                or speculative_mode(parameters) not in ('none', 'mtp')
-                or '--batch-mtp' in parameters.get('WorkerArgs', [])):
-            raise ValueError('Qwen4 Layerwise supports only embedded MTP or no drafts')
+        mode = speculative_mode(parameters)
+        if mode not in ('none', 'mtp', 'dmtp') or '--batch-mtp' in (parameters.get('WorkerArgs') or []):
+            raise ValueError('Qwen4 Layerwise supports solo MTP, DMTP or no drafts')
+        modes = profile.get('speculative')
+        draft = modes.get(mode) if isinstance(modes, dict) else None
+        if mode == 'dmtp' and (not isinstance(draft, dict) or draft.get('available') is not True):
+            raise ValueError('This worker lacks Qwen4 Layerwise DMTP support')
+        if parameters.get('DmtpDir') and mode != 'dmtp':
+            raise ValueError('Qwen4 Layerwise requires DMTP mode for DmtpDir')
+        if parameters.get('DraftModel') and (mode == 'none' or not isinstance(draft, dict)
+                                             or draft.get('external_mtp_gguf') is not True):
+            raise ValueError('This worker lacks Qwen4 Layerwise external MTP GGUF support')
     if 'LayerwiseCheckpointTarget' in parameters:
         retention = profile.get('checkpoint_retention')
         maximum = retention.get('max_target') if isinstance(retention, dict) else None
@@ -301,7 +307,7 @@ def require_recall_features(capabilities, parameters):
         raise ValueError('This worker does not qualify layerwise adaptive drafts')
     if parameters.get('NgramDrafts', 0) and spec.get('ngram') is not True:
         raise ValueError('This worker does not qualify layerwise N-gram drafts')
-    if mode == 'mtp':
+    if mode == 'mtp' or (mode == 'dmtp' and parameters.get('Backend') == 'polystrata'):
         policies = spec.get('history_policies', [])
         selected_history = parameters.get('LayerwiseMtpHistory')
         default_history = mtp_history_default(spec)

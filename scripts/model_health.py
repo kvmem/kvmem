@@ -886,7 +886,6 @@ class Inspection:
             overlay_supported = (
                 not worker_is_hip
                 and ',' not in gpu
-                and self.p.get('RecallStrategy', 'legacy') != 'layerwise'
             )
             if self.p.get('Vision'):
                 proj_info = None
@@ -912,11 +911,6 @@ class Inspection:
                                    'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
                                    'PolyStrata GPU Overlay requires a single NVIDIA GPU',
                                    f'Gpu={gpu}', 'config')
-                    elif self.p.get('RecallStrategy', 'legacy') == 'layerwise':
-                        self.check('poly_vision_overlay_layerwise', 'error',
-                                   'PolyStrata 分层召回暂不支持 GPU Overlay',
-                                   'PolyStrata layerwise recall does not support GPU Overlay',
-                                   'RecallStrategy=layerwise', 'config')
                     else:
                         self.check('poly_vision_overlay', 'pass',
                                    '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',

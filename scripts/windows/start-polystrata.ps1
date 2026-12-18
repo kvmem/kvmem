@@ -167,7 +167,6 @@ if($visionResidency -notin @('resident','overlay','cpu')) { throw "Unsupported P
 if($visionResidency -eq 'overlay') {
     if(!(Setting 'Vision' $false)) { throw 'GPU Vision overlay requires -Vision and a single NVIDIA GPU' }
     if($useHip) { throw '[KVMEM_CONFIG] PolyStrata GPU Vision overlay is not supported on AMD HIP' }
-    if($layerwise) { throw '[KVMEM_CONFIG] PolyStrata GPU Vision overlay is not supported with layerwise recall' }
 }
 if(Setting 'Vision' $false) {
     $visionDevice=if($visionResidency -eq 'cpu'){'cpu'}else{'gpu'}

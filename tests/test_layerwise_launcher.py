@@ -93,6 +93,35 @@ class LayerwiseLauncherTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Qwen4 Layerwise'):
                 require_recall_features(caps, dict(Backend='polystrata', RecallStrategy='layerwise', **bad))
 
+    def test_polystrata_layerwise_media_and_drafts_require_strategy_capabilities(self):
+        from unittest.mock import patch
+        caps = contract(model_architectures=['qwen4exp'], vision_residency=['cpu', 'resident', 'overlay'])
+        caps.update(qwen4_dmtp=True, external_mtp_gguf=True)
+        specs = caps['recall_strategies']['layerwise']['speculative']
+        specs['mtp'].update(default_history_policy='first-layer', adaptive=True, external_mtp_gguf=True)
+        specs['dmtp'] = dict(specs['mtp'], max_draft_tokens=7)
+        params = dict(Backend='polystrata', RecallStrategy='layerwise', Vision=True, VisionResidency='overlay',
+                      KvType='q8_0', SpeculativeMode='dmtp', DmtpDir='auto', DraftTokens=7, DraftPolicy='adaptive',
+                      DraftModel='external.gguf', LayerwiseMtpHistory='first-layer')
+        inspected = dict(can_start=True, model=dict(architecture_id='qwen4exp'))
+        with patch('model_health.Inspection.run', return_value=inspected):
+            for residency in ('cpu', 'resident', 'overlay'):
+                require_recall_features(caps, dict(params, VisionResidency=residency))
+            for bad in [dict(DraftTokens=8), dict(LayerwiseMtpHistory='upstream-global'), dict(WorkerArgs=['--batch-mtp'])]:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    require_recall_features(caps, dict(params, **bad))
+            # Top-level legacy flags cannot authorize a Layerwise feature.
+            del specs['dmtp']['external_mtp_gguf']
+            with self.assertRaisesRegex(ValueError, 'external MTP'):
+                require_recall_features(caps, params)
+            params.pop('DraftModel')
+            caps['recall_strategies']['layerwise']['vision_residency'].remove('overlay')
+            with self.assertRaisesRegex(ValueError, 'vision residency'):
+                require_recall_features(caps, params)
+            del specs['dmtp']
+            with self.assertRaisesRegex(ValueError, 'DMTP'):
+                require_recall_features(caps, dict(params, Vision=False))
+
     def test_strategy_is_separate_from_legacy_scorer_and_replay(self):
         for backend in ('ninfer', 'llamacpp'):
             result = build_plan(self.config(backend, QueryScorer='meanq-cosine', GraphAlpha=.6,

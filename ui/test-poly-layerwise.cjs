@@ -93,6 +93,35 @@ module.exports=async({browser,base,info,task,preview,set})=>{
       assert(await page.locator('[data-recall-warning]').isHidden());
     }
     await page.waitForFunction(()=>JSON.parse(localStorage.getItem('kvmem-launch-draft-v2')||'{}').parameters?.SpeculativeMode==='none');
+    const mtp={...full.speculative.mtp,external_mtp_gguf:true};
+    profile={...full,vision_residency:['cpu','resident','overlay'],
+      speculative:{...full.speculative,mtp,dmtp:{...mtp,max_draft_tokens:7}}};
+    await reload();
+    await set(page,'SpeculativeMode','dmtp');
+    assert.equal(await field('DraftTokens').inputValue(),'7');
+    assert.equal(await field('DmtpDir').inputValue(),'auto');
+    await set(page,'LayerwiseMtpHistory','first-layer');
+    await set(page,'DraftModel','C:/Models/qwen4-mtp.gguf');
+    const vtab=await field('Vision').evaluate(el=>el.closest('[role=tabpanel]').id);
+    await page.locator('[aria-controls='+vtab+']').click();await field('Vision').check();
+    for(const placement of ['cpu','resident','overlay']){
+      await set(page,'VisionResidency',placement);await tab();
+      assert(await page.locator('[data-recall-warning]').isHidden());
+      const a=await preview(page);
+      assert.deepEqual([a.Vision,a.VisionResidency,a.SpeculativeMode,a.DraftTokens,a.DraftModel,a.LayerwiseMtpHistory],
+        [true,placement,'dmtp',7,'C:/Models/qwen4-mtp.gguf','first-layer']);
+    }
+    await quick('legacy').click();await ready();
+    await quick('qsa').click();await ready();
+    assert(await page.locator('[data-recall-warning]').isHidden());
+    p=await preview(page);
+    assert.deepEqual([p.RecallStrategy,p.LayerwiseQueryScorer,p.Vision,p.VisionResidency,p.SpeculativeMode,
+        p.DraftTokens,p.DmtpDir,p.DraftModel,p.LayerwiseMtpHistory],
+      ['layerwise','qsa_indexer',true,'overlay','dmtp',7,'auto','C:/Models/qwen4-mtp.gguf','first-layer']);
+    await set(page,'SpeculativeMode','mtp');
+    assert.equal(await field('DraftTokens').inputValue(),'3');
+    await set(page,'DraftModel','');await set(page,'SpeculativeMode','none');await page.locator('[aria-controls='+vtab+']').click();await field('Vision').uncheck();
+    await page.waitForFunction(()=>JSON.parse(localStorage.getItem('kvmem-launch-draft-v2')||'{}').parameters?.Vision===false);
     await page.goto(base+'/monitor/?lang=zh-CN#config');await tab();await ready();
     await page.locator('[data-recall-advanced=poly] summary').click();
     await snapshot('poly-recall-zh');
