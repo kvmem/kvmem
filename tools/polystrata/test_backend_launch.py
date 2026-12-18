@@ -71,6 +71,29 @@ class BackendLaunch(unittest.TestCase):
         index = cfg["args"].index("--elastic-experts-headroom")
         self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
 
+    def test_nvfp4_kv_requires_qwen4_cuda_and_worker_support(self):
+        args = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--draft-method", "none"]
+        self.write_arch("qwen35moe", tensor="blk.0.attn_q.weight")
+        with self.assertRaises(SystemExit):
+            self.invoke(args)
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        with self.assertRaises(SystemExit):
+            self.invoke(["--backend", "hip", "--gpu", "0", "--kv-type", "nvfp4"])
+        with self.assertRaises(SystemExit):
+            self.invoke(["--gpu", "GPU-12345678", "--kv-type", "k8v4"])
+        caps = {"model_architectures": ["qwen4exp"], "qwen4_dmtp": True}
+        devices = "0, GPU-12345678\n"
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for formats in (None, ["f16", "q8_0"]):
+                caps["model_kv_formats"] = {"qwen4exp": formats}
+                with self.assertRaises(SystemExit):
+                    self.invoke(args, dry=False, devices=devices)
+            caps["model_kv_formats"]["qwen4exp"].append("nvfp4")
+            for dry in (True, False):
+                cfg = self.invoke(args, dry=dry, devices=devices)
+                self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+                self.assertNotIn("--dmtp-weights", cfg["args"])
+
     def test_layerwise_is_opt_in_even_for_supported_qwen4(self):
         self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
         base = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--draft-method", "none"]
@@ -101,6 +124,15 @@ class BackendLaunch(unittest.TestCase):
                     self.assertEqual(enabled[enabled.index("--kvmem-recall-strategy") + 1], "layerwise")
                     self.assertNotIn("--kvmem-query-scorer", enabled)
                     self.assertNotIn("--kvmem-graph-alpha", enabled)
+
+            nvfp4 = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--draft-method", "none",
+                     "--recall-strategy", "layerwise"]
+            caps["model_kv_formats"] = {"qwen4exp": ["f16", "q8_0", "nvfp4"]}
+            with self.assertRaises(SystemExit):
+                self.invoke(nvfp4, dry=False, devices="0, GPU-12345678\n")
+            profile["kv_formats"].append("nvfp4")
+            argv = self.invoke(nvfp4, dry=False, devices="0, GPU-12345678\n")["args"]
+            self.assertEqual(argv[argv.index("--kv") + 1], "nvfp4")
 
             opts = base + ["--recall-strategy", "layerwise", "--layerwise-query-scorer", "qsa_indexer",
                            "--layerwise-prefill-scorer", "indexer_raw", "--layerwise-indexer-half-life", "4096"]
@@ -266,6 +298,30 @@ class BackendLaunch(unittest.TestCase):
                 self.assertEqual(worker_args[worker_args.index('--kv') + 1], 'fp8')
                 self.assertEqual(worker_args[worker_args.index('--prompt-batch') + 1], '4096')
                 self.assertIn('--kvmem-budget', worker_args)
+
+    def test_inkling_q4_requires_native_single_sequence_cuda_support(self):
+        args = ["--gpu", "GPU-12345678", "--kv-type", "q4_0", "--mtp-drafts", "0"]
+        devices = "0, GPU-12345678\n"
+        for arch in ("inkling2_loop", "inkling2"):
+            self.write_arch(arch)
+            caps = {"model_kv_formats": {"inkling2_loop": ["f16", "q8_0"]}}
+            with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args, dry=False, devices=devices)
+                caps["model_kv_formats"]["inkling2_loop"].append("q4_0")
+                cfg = self.invoke(args, dry=False, devices=devices)
+                self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "q4_0")
+                self.assertIn("--kvmem-budget", cfg["args"])
+                self.assertNotIn("--batch", cfg["args"])
+            for extra in (["--backend", "hip", "--gpu", "0"], ["--concurrency", "2"]):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + extra)
+            with mock.patch.dict(os.environ, STRATA_INK_FLASH="0"), self.assertRaises(SystemExit):
+                self.invoke(args)
+        for arch in ("qwen4exp", "qwen35moe", "gemma4"):
+            self.write_arch(arch)
+            with self.assertRaises(SystemExit):
+                self.invoke(args)
 
     def test_inkling_q8_requires_the_worker_contract_when_gguf_is_inkling(self):
         import struct
@@ -454,6 +510,28 @@ class BackendLaunch(unittest.TestCase):
                 self.assertIn("--kvmem-mtp", live["args"])
             self.assertIn("--batch-mtp-cap", live["args"])
 
+    def test_nvfp4_batch_mtp_requires_combined_worker_capability(self):
+        self.write_arch("qwen4exp")
+        args = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--concurrency", "2", "--mtp-drafts", "3"]
+        caps = {"model_architectures": ["qwen4exp"], "model_kv_formats": {"qwen4exp": ["nvfp4"]},
+                "qwen4_batch_mtp": True}
+        devices = "0, GPU-12345678\n"
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for formats in (None, ["q8_0"], "nvfp4"):
+                if formats is not None:
+                    caps["qwen4_batch_mtp_kv_formats"] = formats
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + ["--batch-mtp"], dry=False, devices=devices)
+            caps["qwen4_batch_mtp_kv_formats"] = ["q8_0", "nvfp4"]
+            for flags in (["--batch-mtp"], ["--", "--batch-mtp"]):
+                live = self.invoke(args + flags, dry=False, devices=devices)
+                self.assertIn("--kvmem-mtp", live["args"])
+                self.assertEqual(live["args"].count("--batch-mtp"), 1)
+                self.assertEqual(live["args"][live["args"].index("--kv") + 1], "nvfp4")
+            with mock.patch.dict(os.environ, STRATA_BATCH_MTP="1"):
+                self.assertIn("--batch-mtp", self.invoke(args, dry=False, devices=devices)["args"])
+            self.assertNotIn("--batch-mtp", self.invoke(args, dry=False, devices=devices)["args"])
+
     def test_batch_mtp_console_contract(self):
         from launcher.config import normalize
         from launcher.worker import require_launch_features
@@ -481,7 +559,7 @@ class BackendLaunch(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.invoke(base)
         self.write_arch("qwen4exp")
-        for extra in (["--concurrency", "1"], ["--kv-type", "f16"], ["--mtp-drafts", "0"],
+        for extra in (["--concurrency", "1"], ["--kv-type", "f16"], ["--kv-type", "q4_0"], ["--mtp-drafts", "0"],
                       ["--backend", "hip", "--gpu", "0"], ["--prefill", "2"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 self.invoke(base + extra)

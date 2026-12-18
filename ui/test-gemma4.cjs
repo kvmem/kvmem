@@ -27,9 +27,9 @@ module.exports=async({browser,base,info})=>{
    }
    if(m.includes('qwen4-vision'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0'],vision_auto_ready:true,vision_overlay_supported:true},features:{mtp:'present',dmtp:'present',vision:'present'}}});
    if(m.includes('qwen4-dmtp'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present',dmtp:'present'}}});
-   if(m.includes('qwen4'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
+   if(m.includes('qwen4'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen4exp',kv_types:['f16','q8_0','nvfp4']},features:{mtp:'present'}}});
    if(m.includes('qwen'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'qwen35moe',kv_types:['f16','q8_0']},features:{mtp:'present'}}});
-   if(m.includes('inkling'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'inkling2_loop',kv_types:['f16','fp8','q8_0']},features:{mtp:'external'}}});
+   if(m.includes('inkling'))return r.fulfill({json:{schema_version:1,can_start:true,status:'ready',model:{architecture:'inkling2_loop',kv_types:['f16','fp8','q8_0','q4_0']},features:{mtp:'external'}}});
    return r.fulfill({json:{schema_version:1,can_start:p.KvType!=='q8_0',status:p.KvType==='q8_0'?'blocked':'ready',model:{architecture:'gemma4',kv_types:['f16','int8','int8k']},features:{mtp:'unsupported'}}});
   });
   await page.goto(base+'/monitor/#config');
@@ -57,9 +57,13 @@ module.exports=async({browser,base,info})=>{
   await f('Model').fill('C:/fixture/qwen4.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('DraftTokens').inputValue(),'3');
+  await f('KvType').selectOption('nvfp4');
+  await health('ready');assert.equal(inspections.at(-1).KvType,'nvfp4');
   await f('Model').fill('C:/fixture/inkling.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('KvType').inputValue(),'q8_0');assert.equal(await f('DraftTokens').inputValue(),'0');
+  await f('KvType').selectOption('q4_0');
+  assert.equal(await f('KvType').inputValue(),'q4_0');
   await page.locator('#launch-tab-1').click();
   await f('SpeculativeMode').selectOption('mtp');
   assert.equal(await f('DraftModel').isEnabled(),true);

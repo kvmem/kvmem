@@ -122,7 +122,9 @@ foreach($key in $map.Keys) {
     elseif($defaults.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$defaults[$name]) }
 }
 $kv=Setting 'KvType' 'f16'
-if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
+if($kv -notin @('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0')) { throw 'PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)' }
+if($kv -eq 'q4_0' -and ($useHip -or (Setting 'Concurrency' 1) -ne 1)) { throw 'Inkling Q4_0 KV requires Windows CUDA SM80+ and concurrency 1' }
+if($kv -eq 'nvfp4' -and $useHip) { throw 'PolyStrata NVFP4 KV requires Qwen4 on CUDA SM80+' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
 if($layerwise -or $mode -eq 'dmtp'){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''

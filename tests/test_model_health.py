@@ -99,7 +99,7 @@ class HealthTests(unittest.TestCase):
         ready = self.inspect(model, 'polystrata', KvType='f16', RetainedSessions=1)
         self.assertTrue(ready['can_start'])
         self.assertNotIn('poly_arch', {check['code'] for check in ready['checks']})
-        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0'])
+        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0', 'q4_0'])
         self.assertEqual(ready['features']['vision'], 'external')
         for kv_type in ('f16', 'fp8', 'q8_0'):
             for concurrency, retained in ((1, 2), (2, 1), (2, 2)):
@@ -240,6 +240,27 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(result['can_start'], supported, result)
             self.assertEqual('inkling_q8_worker' in {check['code'] for check in result['checks']}, not supported)
             self.assertEqual('q8_0' in result['model']['kv_types'], supported)
+
+    def test_inkling_q4_worker_and_concurrency(self):
+        console, controller = self.polystrata_console()
+        worker = self.root / 'worker.exe'
+        worker.write_bytes(b'fixture')
+        for arch in ('inkling2', 'inkling2_loop'):
+            model = self.root / (arch + '.gguf')
+            gguf(model, meta={'general.architecture': arch})
+            params = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                      'Concurrency': 1, 'RetainedSessions': 1, 'KvType': 'q4_0'}
+            blocked = self.inspect(model, 'polystrata', KvType='q4_0', Concurrency=2)
+            self.assertFalse(blocked['can_start'])
+            self.assertNotIn('q4_0', blocked['model']['kv_types'])
+            report = self.inspect(model, 'polystrata', KvType='q4_0')
+            for supported in (False, True):
+                caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'q4_0'] if supported else ['f16']}}
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(controller, 'worker_capabilities', return_value=caps):
+                    result = controller.inspect_model({'schema_version': 1, 'parameters': params})
+                self.assertEqual(result['can_start'], supported, result)
+                self.assertEqual('q4_0' in result['model']['kv_types'], supported)
 
     def test_inkling_dspark_batch_requires_a_compatible_worker(self):
         console, controller = self.polystrata_console()
@@ -968,7 +989,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop', 'qwen4exp'],
             'model_kv_formats': {
                 'qwen35moe': ['f16', 'q8_0'],
-                'qwen4exp': ['f16', 'q8_0'],
+                'qwen4exp': ['f16', 'q8_0', 'nvfp4'],
                 'gemma4': ['f16', 'int8', 'int8k'],
                 'inkling2_loop': ['f16', 'fp8', 'q8_0'],
             },
@@ -977,7 +998,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             'inkling2_dspark': True,
             'inkling2_dspark_batch': True,
         }
-        for arch, kv in (('qwen35moe', 'q8_0'), ('qwen4exp', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
+        for arch, kv in (('qwen35moe', 'q8_0'), ('qwen4exp', 'q8_0'), ('qwen4exp', 'nvfp4'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
             model = self.root / f'{arch}.gguf'
             gguf(model, meta={'general.architecture': arch})
             report = self.inspect(model, 'polystrata', KvType=kv)
@@ -988,6 +1009,19 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
                 result = controller.inspect_model({'schema_version': 1, 'parameters': params})
             self.assertTrue(result['can_start'], result)
             self.assertEqual(next(c for c in result['checks'] if c['code'] == 'worker_capabilities')['status'], 'pass')
+
+        qwen4 = self.root / 'qwen4exp.gguf'
+        report = self.inspect(qwen4, 'polystrata', KvType='nvfp4')
+        for old_worker in ({'model_architectures': ['qwen4exp']},
+                           {'model_kv_formats': {'qwen4exp': ['f16', 'q8_0']}}):
+            with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(report))), patch.object(
+                    controller, 'worker_capabilities', return_value=old_worker):
+                blocked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                    'Backend': 'polystrata', 'Model': str(qwen4), 'Worker': str(worker), 'KvType': 'nvfp4'}})
+            self.assertFalse(blocked['can_start'])
+            self.assertNotIn('nvfp4', blocked['model']['kv_types'])
+            self.assertIn('poly_worker_kv', {c['code'] for c in blocked['checks']})
 
         gemma = self.root / 'gemma4.gguf'
         report = self.inspect(gemma, 'polystrata', KvType='int8k')
@@ -1063,7 +1097,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         report = self.inspect(p1, 'polystrata', KvType='q8_0')
         self.assertTrue(report['can_start'], report)
         self.assertEqual(report['model']['architecture'], 'qwen4exp')
-        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0'])
+        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0', 'nvfp4'])
         self.assertEqual(report['model']['reasoning_efforts'], ['low', 'high', 'xhigh'])
         self.assertEqual(report['model']['default_reasoning_effort'], 'high')
         self.assertNotIn('gguf_types', {c['code'] for c in report['checks']})

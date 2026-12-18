@@ -46,6 +46,12 @@ class PolyStrataPlanTest(unittest.TestCase):
         return build_plan(dict(schema_version=1, parameters=parameters), self.root)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_hip_rejects_cuda_only_kv(self):
+        for kv in ('nvfp4', 'q4_0'):
+            with self.subTest(kv=kv), self.assertRaisesRegex(ValueError, 'CUDA SM80'):
+                self.plan(KvType=kv)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_default_argv_contract(self):
         p = self.plan(ApiKey='local-secret')
         args = p['argv']

@@ -179,6 +179,7 @@ def main():
           done.returncode == 0 and '"qwen4_dmtp":true' in done.stdout and '"qwen4_dmtp_max_drafts":7' in done.stdout,
           done.stdout.strip()[-80:])
 
+    formats = json.loads(done.stdout)["model_kv_formats"]["qwen4exp"]
     # C1: --kv-whole wins even when the environment requests growth.
     lazy = {"STRATA_KVMEM_LAZY_KV": "1"}
     code, text = run(args.binary, args.model, [*BUDGET, "--kv-whole"], env=lazy)
@@ -234,7 +235,15 @@ def main():
     code, text = run(args.binary, args.model, [*BUDGET, "--kv", "q4_0"])
     check("q4_0 refused under KVMem", "C11", code != 0 and "kvmem" in text.lower())
     code, text = run(args.binary, args.model, [*BUDGET, "--kv", "nvfp4"])
-    check("nvfp4 refused under KVMem", "C11", code != 0 and "kvmem" in text.lower())
+    if "nvfp4" in formats:
+        check("native Qwen4 NVFP4 KV", "C11", code == 0 and "nvfp4 KV cache" in text)
+        code, text = run(args.binary, args.model, [
+            "--kv", "nvfp4", "--kvmem-budget", "1024", "--kvmem-gen-reserve", "512",
+            "--kvmem-verify-transfers", "--tokens", long_prompt, "--max-new", "8"], prompt=False)
+        check("NVFP4 compact KV under pressure", "C5",
+              code == 0 and field(text, "KVMEM_ADMIT", "device") == "pressure")
+    else:
+        check("unsupported NVFP4 backend refused", "C11", code != 0 and "nvfp4" in text.lower())
 
     if args.dmtp_dir:
         dmtp_common = ["--max-context", "65536", "--prompt-batch", "512", "--vram-reserve-mib", "256",

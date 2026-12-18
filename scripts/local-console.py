@@ -65,7 +65,7 @@ from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_kee
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
 from launcher.worker import (require_launch_features, strategy_profile,
-    supports_inkling_fp8, supports_inkling_q8, supports_vision_overlay)
+    supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_vision_overlay)
 
 
 def private_log(path, *, truncate=False):
@@ -1298,7 +1298,18 @@ class Controller:
                 except (OSError, ValueError):
                     worker = {}
                     probed = False
-                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+                if arch == 'qwen4exp' and not supports_qwen4_nvfp4(worker):
+                    if 'nvfp4' in model.get('kv_types', []):
+                        model['kv_types'].remove('nvfp4')
+                    if parameters.get('KvType') == 'nvfp4':
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端未声明支持 Qwen4 NVFP4 KV，请使用 CUDA 版本（SM80+）',
+                            'en': 'This worker does not advertise Qwen4 NVFP4 KV. Use a CUDA build (SM80+).',
+                            'detail': 'qwen4exp: nvfp4',
+                        })
+                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0', 'q4_0')):
                     multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
                     drafting = bool(parameters.get('DraftModel') or
                                     parameters.get('SpeculativeMode', 'none') != 'none' or
@@ -1349,6 +1360,14 @@ class Controller:
                                 'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
                                 'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
                             })
+                    if 'q4_0' in model.get('kv_types', []) and not supports_inkling_q4(worker):
+                        model['kv_types'].remove('q4_0')
+                        if parameters.get('KvType') == 'q4_0':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_q4_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling Q4_0 KV', 'en': 'Worker does not support Inkling Q4_0 KV',
+                            })
                     if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
                         model['kv_types'].remove('q8_0')
                         if parameters.get('KvType') == 'q8_0':
@@ -1376,7 +1395,7 @@ class Controller:
                                 model['kv_types'] = [k for k in model['kv_types'] if k in declared_kv]
                             selected_kv = parameters.get('KvType', 'f16')
                             existing_codes = {c.get('code') for c in report['checks']}
-                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q8_worker', 'poly_kv'} & existing_codes):
+                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q4_worker', 'inkling_q8_worker', 'poly_kv', 'poly_worker_kv'} & existing_codes):
                                 report.update(status='blocked', can_start=False)
                                 report['checks'].append({
                                     'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',

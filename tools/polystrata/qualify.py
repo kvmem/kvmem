@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--swaps", type=int, default=64)
     parser.add_argument("--aggregation", choices=("mean", "max"), default="mean")
     parser.add_argument("--scorer",choices=("page-softmax","meanq-cosine"),default="page-softmax")
-    parser.add_argument("--kv-type",choices=("f16","q8_0"),default="f16")
+    parser.add_argument("--kv-type",choices=("f16","q8_0","nvfp4"),default="f16")
     parser.add_argument("--mtp-drafts",type=int,choices=range(4),default=0)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--lrfu", action="store_true")

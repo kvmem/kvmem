@@ -1,0 +1,641 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 53928ef1539bf99cb4d38ce0e227082da3203bb7..9bbd4ef24b41e5718b635764b1738678f6cda933 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4907,8 +4907,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+ #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+         throw std::invalid_argument("PolyStrata Layerwise requires CUDA");
+ #endif
+-        if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0))
+-            throw std::invalid_argument("PolyStrata Layerwise requires qwen4exp and --kv fp16 or q8_0");
++        if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kNvfp4))
++            throw std::invalid_argument("PolyStrata Layerwise requires qwen4exp and --kv fp16, q8_0 or nvfp4");
+         if (o.batch || o.expert_gpu >= 0 || !o.layer_split.empty() || !o.draft_model.empty())
+             throw std::invalid_argument("PolyStrata Layerwise requires one GPU, no --batch and no external draft model");
+     }
+@@ -4951,8 +4951,6 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+         throw std::runtime_error("KVMem layer splitting is not qualified; select one GPU");
+     if (o.memory.budget && o.kv_format == KvFmt::kQ4_0)
+         throw std::invalid_argument("--kv q4_0 cannot be combined with KVMem");
+-    if (o.memory.budget && o.kv_format == KvFmt::kNvfp4)
+-        throw std::invalid_argument("--kv nvfp4 cannot be combined with KVMem (use --kv q8_0 or --kv f16)");
+     const char* env_dmtp_open = std::getenv("STRATA_POLY_DMTP_DIR");
+     const bool has_dmtp_open = !o.dmtp_dir.empty() || (env_dmtp_open && *env_dmtp_open);
+     if (o.memory.budget && o.batch_mtp) {
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 84488565af51b341b54f95d78ddae6ade831e9db..76378eb78f1e4c2db638b286526e36ca582adedf 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -154,10 +154,12 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+     require(!engine.opt_.basinkv, "KVMem cannot run with BasinKV: its layers hold no KV planes");
+     require(engine.opt_.kv_resident <= 0, "KVMem controls KV residency and cannot run with --kv-resident");
+     require(engine.opt_.kv_format != KvFmt::kQ4_0, "KVMem has no Q4_0 payload layout");
+-    require(engine.opt_.kv_format != KvFmt::kNvfp4, "KVMem has no NVFP4 payload layout");
+     require(engine.opt_.layer_split.empty() && !engine.split_, "KVMem requires a single GPU");
+     const auto& arch = engine.gg_->get("general.architecture")->s;
+     const bool gemma = arch == "gemma4", inkling = arch == "inkling2_loop" || arch == "inkling2", qwen4 = arch == "qwen4exp";
++    const bool nvfp4 = engine.opt_.kv_format == KvFmt::kNvfp4;
++    require(!nvfp4 || (qwen4 && dim && dim % kKvNvfp4Group == 0 && dim <= 256),
++            "KVMem NVFP4 requires Qwen4 with G16-compatible heads");
+     const bool fp8 = inkling && engine.opt_.kv_format == KvFmt::kFp8;
+     const bool inkling_q8 = inkling && engine.opt_.kv_format == KvFmt::kQ8_0;
+     descriptor_.identity = {"polystrata", "974552f+kvmem-v2",
+@@ -172,6 +174,7 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+         inkling_q8 ? "polystrata-inkling2-native-q8_0-v1" : "polystrata-inkling2-native-f16-v1") :
+         gemma ? (mixed ? "polystrata-gemma4-native-int8k-v1" :
+         q8 ? "polystrata-gemma4-native-int8-v1" : "polystrata-gemma4-native-f16-v1") :
++        nvfp4 ? "polystrata-qwen4-native-nvfp4-g16-v1" :
+         qwen4 ? (q8 ? "polystrata-qwen4-native-q8_0-v1" : "polystrata-qwen4-native-f16-v1") :
+         q8 ? "polystrata-qwen35-native-q8_0-v1" : "polystrata-qwen35-native-f16-v1";
+     layout.version = 1;
+@@ -194,7 +197,8 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+             const size_t row = ink_kvq8_row(kv_heads_, dim_);
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,row,alignof(uint16_t));
+             add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,row,alignof(uint16_t));
+-        } else native_kv_planes(plane,key_width_,block_tokens,q8,mixed,add);
++        } else native_kv_planes(plane,key_width_,block_tokens,q8,mixed,add,
++                                nvfp4 ? kv_nvfp4_bytes_per_row(kv_heads_, dim_) : 0);
+     }
+     descriptor_.capabilities = {block_tokens, uint64_t(engine.max_context()), true, true, true, true, true, false};
+     descriptor_.validate();
+@@ -339,7 +343,8 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+             const auto& b = planes_[i];
+             if (a.keys != b.keys || a.values != b.values || a.key_codes != b.key_codes ||
+                 a.value_codes != b.value_codes || a.key_scales != b.key_scales ||
+-                a.value_scales != b.value_scales || a.idx_pool != b.idx_pool) {
++                a.value_scales != b.value_scales || a.idx_pool != b.idx_pool ||
++                a.key_nvfp4 != b.key_nvfp4 || a.value_nvfp4 != b.value_nvfp4) {
+                 parked_view_.reset();
+                 publish_archive();
+                 break;
+@@ -353,7 +358,10 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+     const bool q8 = !inkling && (format == KvFmt::kQ8_0 || format == KvFmt::kInt8 || format == KvFmt::kInt8K);
+     const bool mixed = !inkling && format == KvFmt::kInt8K;
+     for(const auto& p:planes_) {
+-        if(q8) {
++        if (format == KvFmt::kNvfp4) {
++            payload_.push_back(p.key_nvfp4);
++            payload_.push_back(p.value_nvfp4);
++        } else if(q8) {
+             payload_.push_back(reinterpret_cast<uint8_t*>(p.key_codes));
+             payload_.push_back(reinterpret_cast<uint8_t*>(p.key_scales));
+             if (mixed) payload_.push_back(reinterpret_cast<uint8_t*>(p.values));
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 0934604262404fb0b1e9a2551bdcfe397cde5e36..067f6d89c1a1014f74f736b43acd4eae6053dc0b 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -74,6 +74,8 @@ struct KvmemPlane {
+     uint32_t idx_block = 0;
+     uint32_t idx_dim = 0;
+     uint32_t idx_heads = 0, idx_budget = 0;
++    uint8_t* key_nvfp4 = nullptr;
++    uint8_t* value_nvfp4 = nullptr;
+ };
+ 
+ struct StoredQueryTensor {
+diff --git a/engine/src/poly/kvmem_capture.cu b/engine/src/poly/kvmem_capture.cu
+index 336a39101c38be8ba82999bccaf127f40923ec9f..216b2e07d3a72cb6ca02c0c4b87bbb1ba5f7b983 100644
+--- a/engine/src/poly/kvmem_capture.cu
++++ b/engine/src/poly/kvmem_capture.cu
+@@ -1,4 +1,5 @@
+ #include "kvmem_capture.hpp"
++#include "qwen4_kv_nvfp4.hpp"
+ #include "inkling2_kernels.hpp"
+ #include <cuda_fp16.h>
+ #if !defined(__HIPCC__)
+@@ -30,6 +31,13 @@ __device__ float max_warp(float value) {
+     for(int offset=16;offset;offset>>=1)value=fmaxf(value,__shfl_down_sync(0xffffffff,value,offset));
+     return __shfl_sync(0xffffffff,value,0);
+ }
++// Packed scales follow each head, not the entire token. Decode K in place
++// for feedback, without allocating an FP16 shadow of the resident window.
++__device__ __forceinline__ float nvfp4_key(const uint8_t* keys,size_t head,int dim,int d) {
++    const auto* row=keys+head*size_t(dim/2+dim/kKvNvfp4Group);
++    const uint8_t nibble=(row[d/2] >> (4*(d&1))) & 15;
++    return kv_nvfp4_e2m1_to_f32(nibble)*kv_nvfp4_ue4m3_to_f32(row[dim/2+d/kKvNvfp4Group]);
++}
+ struct QsaRows {
+     const int32_t* ids;
+     const int32_t* counts;
+@@ -37,7 +45,7 @@ struct QsaRows {
+ };
+ template<int BlockTokens,bool Sparse=false>
+ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim,int heads,int kv_heads,
+-    const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,float scale,QsaRows sparse) {
++    const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,float scale,QsaRows sparse,const uint8_t* nvfp4) {
+     const int head=int(blockIdx.x),lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
+     if(int64_t(blockIdx.y)>=cfg[6])return;
+     const int sample=int(cfg[5])+int(blockIdx.y);
+@@ -65,7 +73,8 @@ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim
+         const size_t base=size_t(key)*(quant.rs ? quant.rs : size_t(kv_heads)*dim)+size_t(kv)*dim;
+         for(int d=lane;d<dim;d+=32) {
+             const size_t at=base+d;
+-            const float k=quant.codes ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
++            const float k=nvfp4 ? nvfp4_key(nvfp4,size_t(key)*kv_heads+kv,dim,d) :
++                          quant.codes ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
+                                       : __half2float(reinterpret_cast<const __half*>(keys)[at]);
+             dot+=query[d]*k;
+         }
+@@ -87,7 +96,8 @@ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim
+         const size_t base=size_t(key)*(quant.rs ? quant.rs : size_t(kv_heads)*dim)+size_t(kv)*dim;
+         for(int d=lane;d<dim;d+=32) {
+             const size_t at=base+d;
+-            const float k=quant.codes ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
++            const float k=nvfp4 ? nvfp4_key(nvfp4,size_t(key)*kv_heads+kv,dim,d) :
++                          quant.codes ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
+                                       : __half2float(reinterpret_cast<const __half*>(keys)[at]);
+             dot+=query[d]*k;
+         }
+@@ -109,9 +119,9 @@ __global__ void page_mass(const float* q,const uint16_t* keys,Kvq8 quant,int dim
+ // path scanned all keys twice and exposed little parallelism for decode.
+ // Each page now reads K once and stores its stable (maximum, exp sum). A
+ // second reduction normalizes over the complete causal window, not per page.
+-template<int BlockTokens,int Dim, bool Quantized, int Group=1>
++template<int BlockTokens,int Dim, bool Quantized, int Group=1, bool Nvfp4=false>
+ __global__ void page_mass_parts(const float* q,const uint16_t* keys,Kvq8 quant,int heads,int kv_heads,
+-    const int64_t* cfg,const int32_t* map,float2* parts,int stride,float scale) {
++    const int64_t* cfg,const int32_t* map,float2* parts,int stride,float scale,const uint8_t* nvfp4=nullptr) {
+     const int t=int(threadIdx.x),lane=t&31,warp=t>>5,pages=int(cfg[4]);
+     __shared__ float logits[Group][BlockTokens],reduce[Group][4],maximum[Group];
+     // A bounded persistent grid also makes an unsampled CUDA-graph replay
+@@ -145,7 +155,8 @@ __global__ void page_mass_parts(const float* q,const uint16_t* keys,Kvq8 quant,i
+             #pragma unroll
+             for(int d=lane;d<Dim;d+=32) {
+                 const size_t at=base+d;
+-                const float k=Quantized ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
++                const float k=Nvfp4 ? nvfp4_key(nvfp4,size_t(key)*kv_heads+kv,Dim,d) :
++                              Quantized ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
+                                         : __half2float(reinterpret_cast<const __half*>(keys)[at]);
+                 #pragma unroll
+                 for(int g=0;g<Group;++g)dot[g]+=query[g][d/32]*k;
+@@ -328,14 +339,19 @@ void kvmem_pack_key_sums(const float* source,float* packed,int width,int groups,
+ template<int BlockTokens>
+ void dispatch_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
+     int rows,const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,void* stream,
+-    float* scratch,size_t scratch_floats,float scale) {
++    float* scratch,size_t scratch_floats,float scale,const uint8_t* nvfp4) {
+     // score_ is dead after attention. Reusing it avoids a persistent allocation
+     // that would displace experts. Keep the small-context / unsupported fallback.
+-    if(scratch && scratch_floats>=size_t(rows)*heads*stride*2 && (dim==512 || dim==256 || dim==32)) {
++    if(scratch && scratch_floats>=size_t(rows)*heads*stride*2 && (dim==256 || (!nvfp4 && (dim==512 || dim==32)))) {
+         auto* parts=reinterpret_cast<float2*>(scratch);
+         const unsigned grid=unsigned(std::min(size_t(256),size_t(stride)*heads*rows));
+         const auto st=static_cast<cudaStream_t>(stream);
+-        if(dim==512 && (heads/kv_heads)%8==0) {
++        if(nvfp4) {
++            if((heads/kv_heads)%4==0)
++                page_mass_parts<BlockTokens,256,false,4,true><<<grid,128,0,st>>>(query,keys,q8,heads,kv_heads,cfg,map,parts,stride,scale,nvfp4);
++            else
++                page_mass_parts<BlockTokens,256,false,1,true><<<grid,128,0,st>>>(query,keys,q8,heads,kv_heads,cfg,map,parts,stride,scale,nvfp4);
++        } else if(dim==512 && (heads/kv_heads)%8==0) {
+             // Gemma global attention shares one K head across eight Q heads.
+             // Read each page once for that group rather than scanning all K
+             // twice per Q head. Normalize across pages in the existing merge.
+@@ -364,7 +380,7 @@ void dispatch_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,
+         return;
+     }
+     page_mass<BlockTokens><<<dim3(heads,rows),256,size_t(dim+stride)*sizeof(float),static_cast<cudaStream_t>(stream)>>>(
+-        query,keys,q8,dim,heads,kv_heads,cfg,map,mass,stride,layers,scale,{});
++        query,keys,q8,dim,heads,kv_heads,cfg,map,mass,stride,layers,scale,{},nvfp4);
+ }
+ size_t kvmem_layer_mass_max_pages(int dim,int block_tokens) {
+ #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+@@ -417,25 +433,25 @@ void kvmem_qsa_raw_peaks(const float* logits,int groups,int rows,const int64_t*
+ 
+ void kvmem_qsa_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
+     int rows,const int64_t* cfg,const int32_t* samples,float* mass,int stride,int block_tokens,void* stream,
+-    const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale) {
++    const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale,const uint8_t* nvfp4) {
+     const float scale=attention_scale>0 ? attention_scale : 1.f/std::sqrt(float(dim));
+     const QsaRows sparse{ids,counts,cap,offset,chunk};
+     const size_t bytes=size_t(dim+stride)*sizeof(float);
+     const auto st=static_cast<cudaStream_t>(stream);
+     if(block_tokens==32)
+         page_mass<32,true><<<dim3(heads,rows),256,bytes,st>>>(
+-            query,keys,q8,dim,heads,kv_heads,cfg,samples,mass,stride,1,scale,sparse);
++            query,keys,q8,dim,heads,kv_heads,cfg,samples,mass,stride,1,scale,sparse,nvfp4);
+     else if(block_tokens==64)
+         page_mass<64,true><<<dim3(heads,rows),256,bytes,st>>>(
+-            query,keys,q8,dim,heads,kv_heads,cfg,samples,mass,stride,1,scale,sparse);
++            query,keys,q8,dim,heads,kv_heads,cfg,samples,mass,stride,1,scale,sparse,nvfp4);
+     else throw std::invalid_argument("KVMem QSA block tokens must be 32 or 64");
+ }
+ void kvmem_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
+     int rows,const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,int block_tokens,void* stream,
+-    float* scratch,size_t scratch_floats,float attention_scale) {
++    float* scratch,size_t scratch_floats,float attention_scale,const uint8_t* nvfp4) {
+     const float scale=attention_scale>0 ? attention_scale : 1.f/std::sqrt(float(dim));
+-    if(block_tokens==32)dispatch_page_mass<32>(query,keys,q8,dim,heads,kv_heads,rows,cfg,map,mass,stride,layers,stream,scratch,scratch_floats,scale);
+-    else if(block_tokens==64)dispatch_page_mass<64>(query,keys,q8,dim,heads,kv_heads,rows,cfg,map,mass,stride,layers,stream,scratch,scratch_floats,scale);
++    if(block_tokens==32)dispatch_page_mass<32>(query,keys,q8,dim,heads,kv_heads,rows,cfg,map,mass,stride,layers,stream,scratch,scratch_floats,scale,nvfp4);
++    else if(block_tokens==64)dispatch_page_mass<64>(query,keys,q8,dim,heads,kv_heads,rows,cfg,map,mass,stride,layers,stream,scratch,scratch_floats,scale,nvfp4);
+     else throw std::invalid_argument("KVMem block tokens must be 32 or 64");
+ }
+ 
+diff --git a/engine/src/poly/kvmem_capture.hpp b/engine/src/poly/kvmem_capture.hpp
+index 28275d0576b9b0a6952a56dca9ab7a0bd6383dfb..eca3fdf469b0254b7613ecf03cfa0b067fc8fcfc 100644
+--- a/engine/src/poly/kvmem_capture.hpp
++++ b/engine/src/poly/kvmem_capture.hpp
+@@ -9,7 +9,7 @@ void kvmem_pack_key_sums(const float* source,float* packed,int width,int groups,
+ // first sample and sample count for this call. Indices are frame-relative rows.
+ void kvmem_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
+     int rows,const int64_t* cfg,const int32_t* map,float* mass,int stride,int layers,int block_tokens,void* stream,
+-    float* scratch=nullptr,size_t scratch_floats=0,float attention_scale=0);
++    float* scratch=nullptr,size_t scratch_floats=0,float attention_scale=0,const uint8_t* nvfp4=nullptr);
+ 
+ // Maximum physical page stride for the dynamic shared arrays in page_mass.
+ // Query on the current CUDA device before admitting a Layerwise window.
+@@ -22,7 +22,7 @@ void kvmem_qsa_raw_peaks(const float* logits,int groups,int rows,const int64_t*
+     int cap,int offset,int chunk,int group,int budget);
+ void kvmem_qsa_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int heads,int kv_heads,
+     int rows,const int64_t* cfg,const int32_t* samples,float* mass,int stride,int block_tokens,void* stream,
+-    const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale);
++    const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale,const uint8_t* nvfp4=nullptr);
+ 
+ enum class InklingKvMode : int { F16 = 0, Fp8 = 1, Q8_0 = 2 };
+ 
+diff --git a/engine/src/poly/kvmem_layerwise.hpp b/engine/src/poly/kvmem_layerwise.hpp
+index 602d1759adcc0f4a8fd8c57256bed3ea80e3d83d..5c9e0efc206a05b15c4fe67e41207a6e08f212d1 100644
+--- a/engine/src/poly/kvmem_layerwise.hpp
++++ b/engine/src/poly/kvmem_layerwise.hpp
+@@ -2,6 +2,7 @@
+ // KVMem's common selectors own every ranking and admission decision.
+ #pragma once
+ #include "kvmem.hpp"
++#include "qwen4_kv_nvfp4.hpp"
+ #include "kvmem/layerwise_pressure.hpp"
+ #include "kvmem/layerwise_request.hpp"
+ #include <algorithm>
+@@ -14,13 +15,17 @@ inline void layer_check(bool ok, const char* what, kvmem::MemoryErrorCode code =
+     if (!ok) throw kvmem::MemoryError(code, what);
+ }
+ 
+-// Native planar F16/Q8 storage shared by the Qwen adapters. The same builder
++// Native F16/Q8/NVFP4 storage shared by the Qwen adapters. The same builder
+ // is used by host-only tests, including the QSA pool's fractional row stride.
+ template<class Add>
+ void native_kv_planes(const KvmemPlane& p, uint32_t width, uint32_t block,
+-                      bool q8, bool mixed, Add add) {
++                      bool q8, bool mixed, Add add, size_t nvfp4_row = 0) {
+     using Kind = kvmem::PayloadPlaneKind;
+-    if (q8) {
++    if (nvfp4_row) {
++        // Each native head packs its E2M1 codes and G16 scales together.
++        add(p.layer,Kind::Key,p.key_nvfp4,nvfp4_row,1);
++        add(p.layer,Kind::Value,p.value_nvfp4,nvfp4_row,1);
++    } else if (q8) {
+         add(p.layer,Kind::Key,p.key_codes,width,1);
+         add(p.layer,Kind::KeyScale,p.key_scales,width/32*2,2);
+         if (mixed) add(p.layer,Kind::Value,p.values,uint64_t(width)*2,2);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index dc10cd51bf7d8dcd0de7a3e44c7ca1fb59ee8084..9c68a20fc9a88da811693b40c14faea67a4c773b 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -4117,6 +4117,7 @@ int serve(Session& ss) {
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
++                    engine.kv_format() == int(KvFmt::kNvfp4) ? "nvfp4" :
+                     engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
+                     engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+@@ -6371,14 +6372,14 @@ void usage() {
+ #endif
+ #ifdef STRATA_KVMEM
+     std::fprintf(stderr,
+-        "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8 KV, native batch 1..8):\n"
++        "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8/NVFP4 KV, native batch 1..8):\n"
+         "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
+         "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
+         "  --kvmem-layerwise-query-scorer mean_k|qsa_indexer (default mean_k)\n"
+         "  --kvmem-layerwise-prefill-scorer attention|indexer_raw (default attention)\n"
+         "  --kvmem-layerwise-indexer-half-life N  decayed indexer mean in tokens (default 0, raw sum)\n"
+         "  --kvmem-layerwise-mtp-history first-layer (embedded Qwen4 MTP, --window 2..4)\n"
+-        "  Layerwise: single CUDA qwen4exp, text, F16/Q8_0, RAM, no draft or embedded MTP, R >= 3 pages\n"
++        "  Layerwise: single CUDA qwen4exp, text, F16/Q8_0/NVFP4, RAM, no draft or embedded MTP, R >= 3 pages\n"
+         "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
+         "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
+         "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
+@@ -6873,9 +6874,14 @@ int main(int argc, char** argv) {
+                        inkling2_vision = false;
+ #endif
+         constexpr bool qwen4 = true;
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++        constexpr bool qwen4_nvfp4 = true;
++#else
++        constexpr bool qwen4_nvfp4 = false;
++#endif
+         std::string capabilities = kvmem::launch_capabilities("polystrata", inkling2, inkling2_fp8, inkling2_dspark,
+                                                              inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
+-                                                             inkling2_vision, qwen4);
++                                                             inkling2_vision, qwen4, qwen4_nvfp4);
+         // The console reads this to know that --kvmem-plan-budget exists and quotes the same fields,
+         // and that external homogeneous MTP GGUFs can override embedded MTP heads.
+         capabilities.insert(capabilities.size() - 1,
+@@ -6887,7 +6893,7 @@ int main(int argc, char** argv) {
+             R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
+             R"("layerwise":{"available":true,"qsa_indexer":true,"working_set_pins":true,"dynamic_pin_budget":true,"indexer_half_life":true,"current_layer_q":true,"query_replay":false,"position_policy":"original",)"
+             R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
+-            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0"],"vision_residency":[],)"
++            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0","nvfp4"],"vision_residency":[],)"
+             R"("speculative":{"none":{"available":true},"mtp":{"available":true,"max_draft_tokens":3,"adaptive":true,)"
+             R"("history_policies":["first-layer"],"default_history_policy":"first-layer","state_modes":["native"]}},)"
+             R"("sample_thinking_default":true,"default_resources":{)"
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37d09716d0 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2812,7 +2812,7 @@ void Qwen4::init_memory() {
+                               b.idx_block > 0 ? s.idx_pool : nullptr,
+                               uint32_t(b.idx_block > 0 ? b.idx_block : 0),
+                               uint32_t(b.idx_block > 0 ? idx_dim_ : 0),
+-                              uint32_t(idx_heads_),uint32_t(idx_top_k_)});
++                              uint32_t(idx_heads_),uint32_t(idx_top_k_), s.k_nvfp4, s.v_nvfp4});
+         }
+     if (memory_) memory_->rebind(std::move(planes));
+     else memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_, attn_scale_, kv_rs_);
+@@ -2996,7 +2996,7 @@ void Qwen4::stage_step_capture(const int* seqs, int n) {
+             kvmem_page_mass(memory_step_queries_ + (layer * n + i) * hq, p.keys, kq,
+                             head_dim_, n_head_, n_kv_, m, feedback.config, feedback.rows, feedback.mass,
+                             int(memory_page_stride_), layers, int(opt_.memory.block_tokens), st_,
+-                            score_, score_floats_, attn_scale_);
++                            score_, score_floats_, attn_scale_, p.key_nvfp4);
+         }
+         ck(cudaMemcpyAsync(feedback.host, feedback.mass, mem->capture_pages().size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted step feedback");
+@@ -5253,7 +5253,7 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+         if (at)
+             q4_kv_store_nvfp4_at(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, at, n, 0, st_);
+         else
+-            q4_kv_store_nvfp4(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, pos, n, st_);
++            q4_kv_store_nvfp4(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, compact, n, st_);
+ #endif
+     } else if (opt_.kv_format == KvFmt::kQ4_0) {
+         const int nb = kv_stride / 32;
+@@ -6653,7 +6653,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+         if (fdec_) {
+             if (nvfp4_kv()) {
+                 ok_fdec = fdec_xor_enabled() &&
+-                          fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
++                          fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, compact, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                      n_kv_, attn_scale_, score_, score_floats_, st_, false, nullptr, tmask);
+             } else {
+                 ok_fdec = q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+@@ -6747,7 +6747,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                             qsa_sel_count_,qsa_sel_cap_,off,m,B.idx_block,top_blocks);
+                     else kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, int(c.last[6]), c.config, c.rows,
+                                         dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
+-                                        qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_);
++                                        qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_, S.k_nvfp4);
+                 }
+             }
+             if (memory_ && !recording_ && !memory_drafting_ && !in_step_ && !memory_window_ && n>1)
+@@ -6811,19 +6811,19 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+         if (n >= kStageRows) {
+ #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+             if (q4_qsa_v3_enabled() &&
+-                q4_fattn_nvfp4_v3(q_, S.k_nvfp4, S.v_nvfp4, pos, n, q_wo ? nullptr : att_, head_dim_, n_head_, n_kv_,
++                q4_fattn_nvfp4_v3(q_, S.k_nvfp4, S.v_nvfp4, compact, n, q_wo ? nullptr : att_, head_dim_, n_head_, n_kv_,
+                                   attn_scale_, st_, qg_, q_wo ? q8_ : nullptr)) {
+                 attn_gated_done = true;
+             } else
+ #endif
+-            if (!(fattn_ && fattn_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
++            if (!(fattn_ && fattn_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, compact, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                         score_, score_floats_, st_)))
+-                q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_,
++                q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, compact, n, att_, score_, score_floats_, head_dim_, n_head_,
+                                 n_kv_, attn_scale_, st_);
+         } else if (!(fdec_ && fdec_xor_enabled() &&
+-                     fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
++                     fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, compact, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                 n_kv_, attn_scale_, score_, score_floats_, st_))) {
+-            q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
++            q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, compact, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                             attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr);
+         }
+ #endif
+@@ -6854,7 +6854,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+             kvmem_page_mass(q_, S.keys, kq8, head_dim_, n_head_, n_kv_,
+                             std::max(1, int(capture.last[6])), capture.config, capture.rows, capture.mass + offset,
+                             int(memory_page_stride_), per_layer ? 1 : n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
+-                            score_, score_floats_, attn_scale_);
++                            score_, score_floats_, attn_scale_, S.k_nvfp4);
+         }
+     }
+ #endif
+@@ -6896,10 +6896,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         return int(std::min<int64_t>(padded, cache_capacity()));
+     };
+ #ifdef STRATA_KVMEM
+-    auto capture_mass = [&](int i, const uint16_t* keys, Kvq8 codes_k, const auto& capture) {
++    auto capture_mass = [&](int i, const uint16_t* keys, Kvq8 codes_k, const uint8_t* packed, const auto& capture) {
+         kvmem_page_mass(q_ + size_t(i) * hq, keys, codes_k, head_dim_, n_head_, n_kv_, 1, capture.config,
+                         capture.rows, capture.mass, int(memory_page_stride_), n_attn_ - int(draft_),
+-                        int(opt_.memory.block_tokens), st_, score_, score_floats_, attn_scale_);
++                        int(opt_.memory.block_tokens), st_, score_, score_floats_, attn_scale_, packed);
+     };
+ #endif
+ 
+@@ -7015,9 +7015,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+                 const uint16_t* keys = nullptr;
+                 if (q8)
+                     quant = {(int8_t*) seq_buf(seq, S.k_codes), (uint16_t*) seq_buf(seq, S.k_scales), kv_rs_};
+-                else
++                else if (!nv4)
+                     keys = (const uint16_t*) seq_buf(seq, S.keys);
+-                capture_mass(i, keys, quant, capture);
++                const auto* packed = nv4 ? static_cast<const uint8_t*>(seq_buf(seq, S.k_nvfp4)) : nullptr;
++                capture_mass(i, keys, quant, packed, capture);
+             }
+         }
+ #endif
+@@ -7435,7 +7436,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+         if (B.memory_layer < n_attn_ - int(draft_)) {
+             if (auto* memory = sequence_memory(r.seq)) {
+                 auto& capture = memory_feedback_.at(size_t(r.seq));
+-                if (capture.last[6] > 0) capture_mass(i, kc, kq, capture);
++                if (capture.last[6] > 0) capture_mass(i, kc, kq, knv4, capture);
+             }
+         }
+ #endif
+diff --git a/engine/tools/poly_kvmem_kernel_test.cpp b/engine/tools/poly_kvmem_kernel_test.cpp
+index 9f0b0c2d655b68acbfcd859475366a268b39b012..37f339164865ac1da5c578cade82b0b3e95978e7 100644
+--- a/engine/tools/poly_kvmem_kernel_test.cpp
++++ b/engine/tools/poly_kvmem_kernel_test.cpp
+@@ -4,6 +4,7 @@
+ #include <cuda_fp16.h>
+ #include "../src/poly/inkling2_kernels.hpp"
+ #include "../src/poly/kvmem_capture.hpp"
++#include "../src/poly/qwen4_kv_nvfp4.hpp"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -45,9 +46,21 @@ void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_toke
+     check(cudaMemcpy(dk,keys.data(),keys.size()*4,cudaMemcpyHostToDevice));
+     const int32_t sample_rows[2]={0,2};
+     check(cudaMemcpy(samples,sample_rows,sizeof(sample_rows),cudaMemcpyHostToDevice));
+-    for(bool quantized:{false,true}) {
++    for(int bits:{16,8,4}) {
++        const bool quantized=bits==8;
++        uint8_t* packed=nullptr;
+         std::vector<float> actual_keys(keys.size());
+-        if(quantized) {
++        if(bits==4) {
++            if(dim>256 || rs)continue;
++            const size_t bytes=strata::poly::kv_nvfp4_bytes_per_head(dim);
++            std::vector<uint8_t> host(size_t(count)*kvheads*bytes);
++            for(int h=0;h<count*kvheads;++h) {
++                strata::poly::kv_nvfp4_quantize_head_host(keys.data()+h*dim,dim,host.data()+h*bytes);
++                strata::poly::kv_nvfp4_dequantize_head_host(host.data()+h*bytes,dim,actual_keys.data()+h*dim);
++            }
++            packed=allocate<uint8_t>(host.size());
++            check(cudaMemcpy(packed,host.data(),host.size(),cudaMemcpyHostToDevice));
++        } else if(quantized) {
+             strata::poly::store_q8(dk,codes+offset,scales+offset/32,kw,0,count,nullptr,rs);
+             std::vector<int8_t> hc(keys.size());std::vector<__half> hs(keys.size()/32);
+             check(cudaMemcpy2D(hc.data(),kw,codes+offset,pitch,kw,count,cudaMemcpyDeviceToHost));
+@@ -75,14 +88,14 @@ void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_toke
+                 check(cudaMemcpy(di,ids.data(),ids.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
+                 check(cudaMemcpy(dc,counts.data(),counts.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
+                 for (int off:{0,1})
+-                    strata::poly::kvmem_qsa_page_mass(dq,quantized?nullptr:hk,
++                    strata::poly::kvmem_qsa_page_mass(dq,bits==16?hk:nullptr,
+                         quantized?strata::poly::Kvq8{codes+offset,scales+offset/32,rs}:strata::poly::Kvq8{},
+                         dim,heads,kvheads,2,config,samples,mass,stride,block_tokens,nullptr,
+-                        di+off*count,dc+off,count,off,off?rows-1:1,scale);
++                        di+off*count,dc+off,count,off,off?rows-1:1,scale,packed);
+                 check(cudaFree(di));check(cudaFree(dc));
+-            } else strata::poly::kvmem_page_mass(dq,quantized?nullptr:hk,
++            } else strata::poly::kvmem_page_mass(dq,bits==16?hk:nullptr,
+                 quantized?strata::poly::Kvq8{codes+offset,scales+offset/32,rs}:strata::poly::Kvq8{},
+-                dim,heads,kvheads,2,config,samples,mass,stride,1,block_tokens,nullptr,fast?scratch:nullptr,scratch_count,scale);
++                dim,heads,kvheads,2,config,samples,mass,stride,1,block_tokens,nullptr,fast?scratch:nullptr,scratch_count,scale,packed);
+             std::vector<float> got(2*stride);check(cudaMemcpy(got.data(),mass,got.size()*4,cudaMemcpyDeviceToHost));
+             for(int sample=0;sample<2;++sample) {
+                 std::vector<double> expected(pages,0.);const int row=sample_rows[sample],end=compact+row+1;
+@@ -101,6 +114,7 @@ void feedback_reference_test(int dim=32,int count=128,int heads=8,int block_toke
+                     "native sampled attention differs from independent causal softmax");
+             }
+         }
++        if(packed)check(cudaFree(packed));
+     }
+     cudaFree(dq);cudaFree(dk);cudaFree(hk);cudaFree(codes);cudaFree(scales);cudaFree(config);cudaFree(samples);cudaFree(mass);cudaFree(scratch);
+ }
+@@ -688,7 +702,7 @@ int main(int argc,char** argv) {
+             }
+             (void)cudaFree(d_planes); (void)cudaFree(d_strides); (void)cudaFree(d_moves);
+         }
+-        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8 dense and sparse QSA causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
++        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8/NVFP4 dense and sparse QSA causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
+         return 0;
+     } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+ }
+diff --git a/engine/tools/poly_kvmem_layerwise_model_test.cpp b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+index bddfc00b195d83999e818d3153746a64c8f9ae92..c8d493f3e6f629ca18f89471bc03d7ebe1bcdf5a 100644
+--- a/engine/tools/poly_kvmem_layerwise_model_test.cpp
++++ b/engine/tools/poly_kvmem_layerwise_model_test.cpp
+@@ -57,7 +57,7 @@ void begin(Engine& engine, int end, int first=-1, int last=-1) {
+         memory.set_active_query(first,last);
+         user=kvmem::QueryRange{uint64_t(first),uint64_t(last)};
+     }
+-    memory.plan_layerwise(layerwise_prompt(engine.memory_options(),end,user,tile),first,last);
++    memory.plan_layerwise(layerwise_prompt(engine.memory_options(),end,user,tile),first,last,{});
+ }
+ void prefix(Engine& engine, const Tokens& tokens) {
+     for (int i=0;i<history;i+=tile) engine.eval(tokens.data()+i,tile,false);
+@@ -94,13 +94,13 @@ Sample append(Engine& engine, const Tokens& tokens, int end) {
+ 
+ int main(int argc, char** argv) {
+     try {
+-        check(argc==4,"usage: poly_kvmem_layerwise_model_test MODEL.gguf q8_0|f16 32|64");
++        check(argc==4,"usage: poly_kvmem_layerwise_model_test MODEL.gguf q8_0|f16|nvfp4 32|64");
+         const auto* experts=std::getenv("STRATA_GPU_EXPERTS");
+         check(experts && std::atoi(experts)>0,"set STRATA_GPU_EXPERTS to a fixed count that fits both engines");
+         Options o;
+         o.model=argv[1];
+-        check(!std::strcmp(argv[2],"q8_0") || !std::strcmp(argv[2],"f16"),"unsupported test KV");
+-        o.kv_format=!std::strcmp(argv[2],"q8_0") ? KvFmt::kQ8_0 : KvFmt::kFp16;
++        check(!std::strcmp(argv[2],"q8_0") || !std::strcmp(argv[2],"f16") || !std::strcmp(argv[2],"nvfp4"),"unsupported test KV");
++        o.kv_format=!std::strcmp(argv[2],"nvfp4") ? KvFmt::kNvfp4 : !std::strcmp(argv[2],"q8_0") ? KvFmt::kQ8_0 : KvFmt::kFp16;
+         const int block=std::atoi(argv[3]);
+         check(block==32 || block==64,"unsupported test block");
+         o.max_context=8192;
+diff --git a/engine/tools/poly_kvmem_layerwise_test.cpp b/engine/tools/poly_kvmem_layerwise_test.cpp
+index 32a7b5eaeecf4dddd635b6e6dc19eb603d7389eb..8193f016d81dabe7901ed8bfc748dbe767e32f4e 100644
+--- a/engine/tools/poly_kvmem_layerwise_test.cpp
++++ b/engine/tools/poly_kvmem_layerwise_test.cpp
+@@ -14,11 +14,11 @@ template<typename F> void rejected(F f) {
+ }
+ const std::vector<uint32_t> models{3,11};
+ using Pages = std::vector<uint64_t>;
+-MemoryDescriptor descriptor(uint32_t block, bool q8) {
++MemoryDescriptor descriptor(uint32_t block, bool q8, bool nvfp4=false) {
+     MemoryDescriptor d;
+     d.identity={"polystrata","test","qwen4exp","qwen4-gdn-ple-f32-v1"};
+     auto& layout=d.layout;
+-    layout={q8?"polystrata-qwen4-native-q8_0-v1":"polystrata-qwen4-native-f16-v1",1,block,0,4,{}};
++    layout={nvfp4?"polystrata-qwen4-native-nvfp4-g16-v1":q8?"polystrata-qwen4-native-q8_0-v1":"polystrata-qwen4-native-f16-v1",1,block,0,4,{}};
+     d.capabilities={block,65536,true,true,true,true,true,false};
+     float pool=0;
+     for (auto model : models) {
+@@ -29,14 +29,14 @@ MemoryDescriptor descriptor(uint32_t block, bool q8) {
+         native_kv_planes(plane,512,block,q8,false,[&](uint32_t layer,PayloadPlaneKind kind,void*,uint64_t row,uint64_t align){
+             layout.planes.push_back({layer,kind,layout.record_bytes,row*block,align,row});
+             layout.record_bytes+=row*block;
+-        });
++        },nvfp4 ? kv_nvfp4_bytes_per_row(2,256) : 0);
+     }
+     d.validate();
+     return d;
+ }
+ 
+-void exercise(uint32_t block,bool q8) {
+-    const auto d=descriptor(block,q8);
++void exercise(uint32_t block,bool q8,bool nvfp4=false) {
++    const auto d=descriptor(block,q8,nvfp4);
+     const uint64_t at=6*block, budget=3*block;
+     const MemoryBudget limits{budget,budget,2*budget,12*d.layout.record_bytes};
+     const LayerwiseQueryIdentity id{{true,{21,2},3,9,at,5},1,{at,at+7},{at+2,at+5}};
+@@ -96,6 +96,8 @@ void exercise(uint32_t block,bool q8) {
+             CHECK(!std::memcmp(packed.data()+region.packed_offset,archive[1+i].data()+p.offset,p.bytes));
+             if (p.kind==PayloadPlaneKind::KeyScale || p.kind==PayloadPlaneKind::ValueScale)
+                 CHECK(q8 && p.bytes==32*block);
++            if (nvfp4 && (p.kind==PayloadPlaneKind::Key || p.kind==PayloadPlaneKind::Value))
++                CHECK(p.token_stride==288 && p.bytes==288*block);
+             if (p.kind==PayloadPlaneKind::RawKey) CHECK(p.bytes==block*128*4/(i?16:4));
+         }
+         ++old.version;
+@@ -237,7 +239,10 @@ void boundaries() {
+ int main() {
+     try {
+         boundaries(); moves();
+-        for (uint32_t b:{32u,64u}) for (bool q8:{false,true}) exercise(b,q8);
++        for (uint32_t b:{32u,64u}) {
++            for (bool q8:{false,true}) exercise(b,q8);
++            exercise(b,false,true);
++        }
+         std::puts("PolyStrata Layerwise host tests passed");
+         return 0;
+     } catch (const std::exception& e) {
+diff --git a/engine/tools/poly_kvmem_mtp_test.cpp b/engine/tools/poly_kvmem_mtp_test.cpp
+index 1b3ab718b1bc5ddc45fbad39e590c7870e7221aa..04835a0afcfdb3dde5f58a814f49d18c60577cbd 100644
+--- a/engine/tools/poly_kvmem_mtp_test.cpp
++++ b/engine/tools/poly_kvmem_mtp_test.cpp
+@@ -126,7 +126,7 @@ static std::vector<uint8_t> checkpoint_bytes(const strata::poly::KvmemCheckpoint
+ int main(int argc,char** argv) {
+     try {
+         if (argc < 2) throw std::runtime_error(
+-            "usage: poly_kvmem_mtp_test MODEL.gguf [--window 2..8] [--archive-chunks|--prefill-spill] [--dmtp DIR] [--elastic-experts] [--elastic-headroom-test] [--no-graphs] [--disk-path DIR]");
++            "usage: poly_kvmem_mtp_test MODEL.gguf [--q8|--nvfp4] [--window 2..8] [--archive-chunks|--prefill-spill] [--dmtp DIR] [--elastic-experts] [--elastic-headroom-test] [--no-graphs] [--disk-path DIR]");
+         bool one_case=false,archive_chunks=false,prefill_spill=false;
+         Options opt;
+         opt.model=argv[1]; opt.max_context=1024; opt.threads=8; opt.stage_mib=512;
+@@ -148,6 +148,7 @@ int main(int argc,char** argv) {
+             }
+             else if(arg=="--block-tokens" && i+1<argc) opt.memory.block_tokens=std::atoi(argv[++i]);
+             else if(arg=="--q8")opt.kv_format=KvFmt::kQ8_0;
++            else if(arg=="--nvfp4")opt.kv_format=KvFmt::kNvfp4;
+             else if (arg == "--dmtp" && i+1 < argc) {
+                 opt.dmtp_dir=argv[++i];
+             }
