@@ -1,0 +1,623 @@
+diff --git a/engine/src/poly/kvmem_history.hpp b/engine/src/poly/kvmem_history.hpp
+index 6a7af0f415ff8cd61d2b89413302863eb1466966..70c5c6852a03cb32dce9225f1fea7c9f0d4e9890 100644
+--- a/engine/src/poly/kvmem_history.hpp
++++ b/engine/src/poly/kvmem_history.hpp
+@@ -88,7 +88,11 @@ class KvmemHistory {
+         kvmem::CheckpointPurpose purposes = kvmem::CheckpointPurpose::Endpoint;
+         std::shared_ptr<const KvmemCheckpoint> data;
+         kvmem::CheckpointInfo checkpoint_info() const {
+-            return {data->identity.stamp.frontier, purposes, data.get(),
++            // Rank this turn's prefill endpoint like an input fallback. Keep
++            // the roles distinct so a new turn can demote just the endpoint.
++            const auto roles = kvmem::has_purpose(purposes, kvmem::CheckpointPurpose::InputReuse)
++                ? purposes | kvmem::CheckpointPurpose::InputFallback : purposes;
++            return {data->identity.stamp.frontier, roles, data.get(),
+                     data->state_size() + data->mean_tail.size() * sizeof(float) +
+                     data->resident.capacity()*sizeof(uint64_t) + data->graph.bytes() + data->feedback.bytes() + data->layer_bytes};
+         }
+@@ -158,7 +162,19 @@ public:
+         return true;
+     }
+     std::string owner;
+-    uint64_t input_frontier=0; // Last native request input boundary, before generated output.
++    uint64_t input_frontier=0; // External native input, before any generated output or internal wrap-up.
++    // Called after prefix selection. The caller supplies the original native
++    // length only for a continuation, never as evidence for selecting a prefix.
++    bool begin_input(uint64_t n, uint64_t resume, uint64_t input_end) {
++        if (input_end > n) throw std::logic_error("continuation input exceeds native prompt");
++        if (input_end && input_frontier == input_end && input_end <= resume) return true;
++        // A fork can restore just before the final input token, or even
++        // belong to a different turn. Never inherit a shorter shared root.
++        if (!input_end || input_frontier != input_end)
++            marks_.clear_purpose(kvmem::CheckpointPurpose::InputReuse);
++        input_frontier = input_end ? input_end : n;
++        return false;
++    }
+     uint64_t cache_group=0; // Internal resource fairness only; never restore proof.
+     KvmemHistory fork(const kvmem::MemoryStamp& stamp) const {
+         if (!stamp.valid || stamp.frontier != tokens_.size()) throw std::logic_error("invalid history fork frontier");
+@@ -290,6 +306,10 @@ public:
+         if (!saved.valid || !(saved.session == session_) || saved.frontier != tokens_.size())
+             throw std::logic_error("KVMem history mark is not its evaluated prefix");
+         if (!saved.frontier) return;
++        // Keep the external prefill endpoint through internal GEN/BGEN
++        // endpoints and slot parking, within the same five-mark budget.
++        if (saved.frontier + 1 == input_frontier)
++            purpose = purpose | kvmem::CheckpointPurpose::InputReuse;
+         marks_.remember({purpose, std::move(cp)});
+     }
+ private:
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e3fcc9013 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1105,7 +1105,7 @@ struct Session {
+                     int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
+                     bool allow_user_anchor = true,
+                     const std::vector<std::pair<int64_t, int64_t>>& user_anchors = {},
+-                    const FilePinInput& working_set = {}) {
++                    const FilePinInput& working_set = {}, int64_t input_end = 0) {
+         Result r;
+         const int64_t n = (int64_t) ids.size();
+         if (canonical_end > n || canonical_end < -1)
+@@ -1135,6 +1135,7 @@ struct Session {
+         bool full_prefix = false;
+         bool has_query = false;
+         bool follow_up = false;
++        bool same_input = false;
+         int64_t reuse_anchor = 0;
+         int64_t history_bound = 0;
+         bool anchor_saved = false;
+@@ -1300,7 +1301,8 @@ struct Session {
+                 }
+                 const bool live_follow_up = follow_up && r.resume == history_bound
+                     && engine.memory().stamp().session == prev_session;
+-                engine.memory().start_request(live_follow_up);
++                same_input = managed_history.begin_input(n, r.resume, input_end);
++                engine.memory().start_request(live_follow_up || same_input);
+             }
+             engine.memory().set_user_anchor_allowed(allow_user_anchor);
+             if (has_query) engine.memory().set_active_query(query_begin, query_end);
+@@ -1352,6 +1354,9 @@ struct Session {
+             if (layerwise) {
+                 const bool fresh = has_query && !follow_up;
+                 engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1, working_set.spans);
++            } else if (input_end && input_end < n) {
++                // Generated reasoning and control tokens are not tool results.
++                std::fprintf(stderr, "KVMEM_QUERY source=internal_continuation recall=0\n");
+             } else if (!has_query) {
+                 if (engine.memory().tool_refresh_config().enabled()) {
+                     tool_new_input_tokens = uint64_t(std::max<int64_t>(0, (n - 1) - r.resume));
+@@ -1441,8 +1446,7 @@ struct Session {
+         asked += n;
+         reused += r.resume;
+ #ifdef STRATA_KVMEM
+-        if (history_reuse) {
+-            managed_history.input_frontier = uint64_t(n);
++        if (history_reuse && !same_input) {
+             managed_history.media_input(strata::poly::capture_media_input(pictures.identity,
+                 [&](uint64_t bytes) { return engine.memory().reserve_metadata(bytes); }));
+             managed_history.canonical_input(strata::poly::capture_canonical_input(ids, canonical_end, pictures.identity,
+@@ -2951,7 +2955,7 @@ bool parse_file_pins(const char* p, FilePinInput& out) {
+ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
+                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
+                std::vector<uint64_t>& img_keys, int& req_cvec,
+-               int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end,
++               int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end, int64_t& input_end,
+                int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
+                std::vector<std::pair<int64_t, int64_t>>& user_anchors,
+                const std::vector<int32_t>* bin_ids = nullptr,
+@@ -2968,6 +2972,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+     prefix_at = -1;
+     query_begin = query_end = -1;
+     canonical_end = -1;
++    input_end = 0;
+     hold_budget = 0;
+     hold_end = -1;
+     user_anchor = true;
+@@ -3039,6 +3044,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+             legacy_anchor_end = std::strtoll(v, &end, 10);
+             if (errno || end == v || *end || legacy_anchor_end < -1) return false;
+         }
++        else if (key == "kvmem_input_end") {
++            if (input_end || std::strlen(v) > 20) return false;
++            char* end = nullptr;
++            errno = 0;
++            input_end = std::strtoll(v, &end, 10);
++            if (errno || end == v || *end || input_end <= 0) return false;
++        }
+         else if (key == "canonical_end") {
+             char* end = nullptr;
+             errno = 0;
+@@ -4126,7 +4138,7 @@ int serve(Session& ss) {
+                     int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
+     }
+ #endif
+-    std::printf("READY %d stop hold holdb\n", engine.max_context());
++    std::printf("READY %d stop hold holdb kvmem_input_end\n", engine.max_context());
+     std::fflush(stdout);
+     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
+     // where the log of one that hangs before READY does (#195)
+@@ -5265,6 +5277,7 @@ int serve(Session& ss) {
+         int64_t query_begin = -1, query_end = -1;
+         std::string cache_owner;
+         int64_t canonical_end = -1;
++        int64_t input_end = 0;
+         std::string file;
+         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
+         // that much VRAM to other programs; alone, back to what the engine started with
+@@ -5634,7 +5647,9 @@ int serve(Session& ss) {
+         std::vector<uint64_t> img_keys;
+         int req_cvec = 1;
+         FilePinInput working_set;
+-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
++        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, input_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
++            (input_end && (input_end > int64_t(ids.size()) || canonical_end > input_end ||
++                (input_end < int64_t(ids.size()) && (query_begin != 0 || query_end != 0)))) ||
+             std::any_of(working_set.spans.begin(),working_set.spans.end(),
+                         [&](const auto& span){return span.second>int64_t(ids.size());})) {
+             std::printf("ERR bad request\n");
+@@ -5876,7 +5891,7 @@ int serve(Session& ss) {
+                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
+                     query_begin, query_end, cache_owner, canonical_end,
+                     hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
+-                    user_anchors, working_set);
++                    user_anchors, working_set, input_end);
+ #ifdef STRATA_KVMEM
+                 running_primary = false;
+ #endif
+diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
+index e8860fb92dbcc25409ea426b87187b0ce9d8cbe2..e742067b766032bb6eb26fa98add7093faa29bd1 100644
+--- a/engine/tools/poly_kvmem_history_test.cpp
++++ b/engine/tools/poly_kvmem_history_test.cpp
+@@ -100,6 +100,27 @@ int main() {
+             check(child.reclaim_state(16),"private fork state could not be reclaimed after parent eviction");
+             check(quota.charged_bytes()==0,"private fork state reservation leaked");
+         }
++        {
++            // An optional wrap-up or BDONE endpoint must not buy space
++            // by deleting the only checkpoint before generated thinking.
++            kvmem::HostKvStorage quota(64);
++            KvmemHistory h;
++            kvmem::MemoryStamp st{true,{920,1},1,1,32,1};
++            h.bind(st);
++            h.begin_input(33, 0, 0);
++            h.append(ids.data(), 32);
++            auto cp = mark(st, 32);
++            cp->state.assign(16, 1);
++            cp->state_reservation = std::make_shared<kvmem::HostKvReservation>(quota.reserve(16));
++            h.remember(std::move(cp));
++            h.append(ids.data() + 32, 32);
++            check(h.begin_input(80, 64, 33), "continuation lost input metadata");
++            check(!h.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "optional internal endpoint displaced input checkpoint");
++            h.begin_input(80, 64, 0);
++            check(h.reclaim_state(16, kvmem::CheckpointPurpose::Endpoint),
++                  "new request did not release input protection");
++        }
+         {
+             // Thinking-budget hold=K:ID wrap-up live continuation (K = 1, 2, 3, 4, 16):
+             // Engine emits K tokens and commits K - 1 (last token unconsumed), so
+diff --git a/engine/tools/poly_kvmem_sessions_test.cpp b/engine/tools/poly_kvmem_sessions_test.cpp
+index 2565e99fd498886a4483835652c261c78f7480ee..47d8cad965fcb7d137cac60b7e1baa2a0fa72421 100644
+--- a/engine/tools/poly_kvmem_sessions_test.cpp
++++ b/engine/tools/poly_kvmem_sessions_test.cpp
+@@ -30,8 +30,115 @@ std::unique_ptr<KvmemSessions::Entry> entry(kvmem::HostKvStorage& storage, uint6
+     saved->memory.archive.back().seal();
+     return saved;
+ }
++void wrap_up_then_tool(bool parked, bool internal, int extra_legs = 0) {
++    constexpr size_t input = 68513, thinking = 16384, wrap = 16;
++    std::vector<int32_t> ids(input, 1);
++    ids.insert(ids.end(), thinking, 2);
++    ids.insert(ids.end(), wrap, 3);
++    const auto second = ids.size();
++    ids.insert(ids.end(), 226 + extra_legs * 2, 4);
++    std::vector<int32_t> tool(input, 1);
++    tool.insert(tool.end(), 400, 5); // visible call + result, no reasoning
++    KvmemHistory history;
++    kvmem::MemoryStamp stamp{true,{700,1},1,1,0,1};
++    history.bind(stamp);
++    auto append_to = [&](size_t end) {
++        history.append(ids.data() + history.size(), end - history.size());
++        stamp.frontier = end;
++    };
++    auto checkpoint = [&] {
++        auto cp = std::make_shared<KvmemCheckpoint>();
++        cp->identity.stamp = stamp;
++        history.remember(std::move(cp));
++    };
++    auto park = [&](KvmemSessions& sessions) {
++        checkpoint(); // BDONE parks the accepted endpoint
++        auto saved = std::make_unique<KvmemSessions::Entry>();
++        saved->memory.identity.stamp = stamp;
++        saved->history = std::move(history);
++        sessions.configure(1);
++        sessions.save(std::move(saved));
++    };
++    history.begin_input(input, 0, 0);
++    auto canonical = std::make_shared<KvmemCanonicalInput>();
++    canonical->tokens.assign(ids.begin(), ids.begin() + input - 8);
++    history.canonical_input(canonical);
++    append_to(input - 1);
++    checkpoint();
++    append_to(input + thinking - 1); // last generated token not committed
++    const std::vector<int32_t> wrap_prompt(ids.begin(), ids.begin() + second);
++    if (parked) {
++        KvmemSessions first;
++        park(first);
++        const auto choice = first.choose(wrap_prompt, second, {}, false);
++        check(choice.fork && choice.resume.at == int64_t(stamp.frontier), "wrap-up lost parked prefix");
++        ++stamp.session.id;
++        history = first.lease(choice.slot)->history.fork(stamp);
++    }
++    const auto live = history.choose(wrap_prompt, second, stamp);
++    check(live.at == int64_t(stamp.frontier) && !live.checkpoint, "wrap-up lost live prefix");
++    check(history.begin_input(second, live.at, internal ? input : 0) == internal,
++          "wrong canonical metadata reuse decision");
++    append_to(second - 1);
++    checkpoint();
++    append_to(second + 226);
++    for (int i = 0; i < extra_legs; ++i) {
++        history.begin_input(history.size() + 2, history.size(), input);
++        append_to(history.size() + 1);
++        checkpoint();
++        append_to(history.size() + 1);
++    }
++    check(history.marks() <= 5, "continuations grew checkpoint catalog");
++    KvmemSessions sessions;
++    if (parked) {
++        park(sessions);
++        auto idle = sessions.choose(tool, tool.size(), {}, false);
++        if (!internal) {
++            check(!idle.resume.at, "parked external input permitted a deep anonymous rewind");
++            return;
++        }
++        check(idle.fork && idle.resume.at == input - 1, "parked tool missed pre-thinking checkpoint");
++        ++stamp.session.id;
++        history = sessions.lease(idle.slot)->history.fork(stamp);
++    }
++    auto candidate = history.choose(tool, tool.size(), stamp);
++    check(candidate.checkpoint && candidate.at == input - 1, "lost pre-thinking checkpoint");
++    check(KvmemSessions::prefer_live(candidate, history.continues_input(tool), {}, false) == internal,
++          "anonymous tool classification used the wrong input boundary");
++    if (internal) {
++        check(history.input_frontier == input, "fork or continuation moved external boundary");
++        check(history.canonical_input() == canonical, "continuation lost canonical input");
++        tool[input - 64] = 9;
++        check(history.continues_input(tool), "64-token re-templating rejected");
++        tool[input - 65] = 9;
++        check(!history.continues_input(tool), "shared root passed anonymous guard");
++        history.begin_input(history.size() + 16, history.size(), 0);
++        for (int i = 0; i < 5; ++i) {
++            history.append(tool.data(), 1);
++            stamp.frontier = history.size();
++            checkpoint();
++        }
++        tool[input - 64] = tool[input - 65] = 1;
++        check(!history.choose(tool, tool.size(), stamp).at, "external turn left stale endpoint pinned");
++    }
++}
+ int main() {
+     try {
++        for (bool parked : {false, true}) {
++            wrap_up_then_tool(parked, true);
++            wrap_up_then_tool(parked, false);
++            wrap_up_then_tool(parked, true, 8);
++        }
++        {
++            KvmemHistory history;
++            check(!history.begin_input(84913, 0, 68513) && history.input_frontier == 68513,
++                  "cold continuation lost external boundary");
++            check(!history.begin_input(84913, 68512, 68513) && history.input_frontier == 68513,
++                  "partial fork reused unproved input metadata");
++            history.begin_input(4096, 0, 0);
++            check(!history.begin_input(84913, 8192, 68513) && history.input_frontier == 68513,
++                  "continuation inherited a different shared root");
++        }
+         {
+             kvmem::HostKvStorage account(8192);
+             const std::vector<KvmemCanonicalImage> media{{16,4,2,6941615630762764031ULL},{96,4,2,7}};
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e86f74908b 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1646,6 +1646,7 @@ class StrataEngine:
+         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
++        self.can_kvmem_input_end = False
+         self.last = {}
+         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
+@@ -1739,6 +1740,7 @@ class StrataEngine:
+                 self.can_stop = "stop" in f[2:]
+                 self.can_hold = "hold" in f[2:]
+                 self.can_hold_batch = "holdb" in f[2:]
++                self.can_kvmem_input_end = "kvmem_input_end" in f[2:]
+                 break
+         loading.set()
+         if self.max_context <= 0:
+@@ -2440,19 +2442,22 @@ class StrataEngine:
+             return f" cvec={int(on)}"
+         return " cvec=0" if (CVEC_STATE["loaded"] and not CVEC_STATE["enabled"]) else ""
+ 
+-    def turn_key(self, ids, continuation=False) -> str:
++    def turn_key(self, ids, continuation=False, prefill_resume=False) -> str:
+         """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
+         checkpoint there, which the chat's next request goes on from; the Qwen3.8 engine skips the key and finds the
+         place itself.  With `effort_tail_ids` ("effort_position": "end"), a trailing effort system turn right before
+         the assistant turn stays outside the checkpoint so changing reasoning effort keeps the cached conversation."""
+         from serve import kvmem
+         if kvmem.enabled(self):
++            input_end = getattr(ids, "kvmem_input_end", len(ids))
+             span = (0,0) if continuation else getattr(ids, "kvmem_query", None)
+             if span is None or not (span==(0,0) or 0<=span[0]<span[1]<=len(ids)):
+                 raise ValueError("KVMem requires the frontend's exact user-query span")
+-            at = next((i for i in range(len(ids)-1,0,-1) if ids[i] in self.turn_ids),None)
++            at = next((i for i in range(input_end-1,0,-1) if ids[i] in self.turn_ids),None)
+             owner = getattr(ids, "kvmem_owner", "")
+             key = " cache_owner=" + owner.encode().hex() if owner else ""
++            if (continuation or prefill_resume) and getattr(self, "can_kvmem_input_end", False):
++                key += f" kvmem_input_end={input_end}"
+             canonical = getattr(ids, "kvmem_canonical_end", -1)
+             if type(canonical) is not int or not 0 < canonical <= len(ids):canonical = -1
+             anchor = "" if continuation or span == (0, 0) or getattr(ids, "kvmem_user_anchor", True) else " user_anchor=0"
+@@ -3411,7 +3416,10 @@ class StrataEngine:
+         )   # (the hold's key goes on per leg: leg_keys below)
+         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
+         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
+-        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
++        from serve import kvmem
++        managed = kvmem.enabled(self)
++        if not managed and not getattr(self, "hy4_engine", False):
++            keys0 += self.turn_key(ids)
+         keys0 += "" if embeddings else self.prefix_key(sampling, ids)
+         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
+         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
+@@ -3419,8 +3427,6 @@ class StrataEngine:
+         want_lp = top_logprobs(sampling or {}) is not None
+         if want_lp:
+             cancel._strata_lp_lines = LPLines(cancel)
+-        from serve import kvmem
+-        managed=kvmem.enabled(self)
+         out: list[int] = []
+         pending: list[int] = []
+         began, first_at = time.time(), None     # the request's own clocks: a slot's live view shows them in every leg
+@@ -3439,8 +3445,12 @@ class StrataEngine:
+                 keys = keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+             else:
+                 keys = keys0
+-            return keys + (self.turn_key(ids, continuation=managed_continuation) if managed else "")
+-        managed_continuation = False
++            if managed:
++                # BYIELD during prefill must still evaluate the original Query.
++                # Every decode handoff (including a quantum) appends output.
++                continuation = hasattr(ids, "kvmem_input_end") or len(prompt) > orig_len
++                keys += self.turn_key(ids, continuation=continuation, prefill_resume=bool(yielded_legs))
++            return keys
+         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
+         reuse_metadata0 = {}
+@@ -3609,7 +3619,6 @@ class StrataEngine:
+                             else:
+                                 prompt_bytes = self._encode_bin_tokens(prompt)
+                             cancel._strata_prompt_bytes = prompt_bytes
+-                        managed_continuation = True
+                 while True:
+                     if slot is None:
+                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
+@@ -4013,7 +4022,6 @@ class StrataEngine:
+                             if bin_ok:
+                                 prompt_bytes = self._encode_bin_tokens(prompt)
+                                 cancel._strata_prompt_bytes = prompt_bytes
+-                            managed_continuation = True
+                             solo_again += 1
+                             btrace("back to the solo path")
+                             break
+@@ -4289,7 +4297,7 @@ class StrataEngine:
+         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
+         hy4 = getattr(self, 'hy4_engine', False)
+         keys = (self.sampling_keys(sampling or {}, hy4=hy4)
+-                + ("" if hy4 else self.turn_key(ids))
++                + ("" if hy4 else self.turn_key(ids, continuation=hasattr(ids, "kvmem_input_end")))
+                 + ("" if embeddings else self.prefix_key(sampling, ids)))
+         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
+             if embeddings or int(max_new) != 0:
+@@ -10720,6 +10728,7 @@ class Service:
+                     before = getattr(self.engine, "last", None)
+                     last_print = time.time()
+                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
++                    input_end = len(ids)
+                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
+                     # only when its slots say they hold too (READY holdb)
+                     hold_end = None
+@@ -10734,6 +10743,10 @@ class Service:
+                         yield "event", ev
+                     while True:
+                         pass_count += 1
++                        # All appended passes share one external input. Retrying
++                        # the original prompt before output is still a first pass.
++                        if prompt is not ids and hasattr(ids, "kvmem_query"):
++                            prompt.kvmem_input_end = input_end
+                         segment_before = getattr(self.engine, "last", None)
+                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                         prefix_at = None
+@@ -11131,6 +11144,12 @@ class Service:
+                                              for k in ("temperature", "presence_penalty")):
+                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                             prompt = recover_prompt
++                            if hasattr(ids, "kvmem_query"):
++                                # Focused recovery rewrites the system prefix.
++                                # Old canonical, anchor and file offsets no longer apply.
++                                from serve.kvmem import Prompt
++                                input_end = len(prompt) - len(raw_ids)
++                                prompt = Prompt(prompt, (0, 0), ids.kvmem_owner)
+                             self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage)
+                             print(f"[strata] repeated reasoning detected at {n} tokens "
+                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
+diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
+index 9948f62230e31d42c0fbbdf7b4539f6945bf0cbc..0ae6bf8e636fa26653a412af3344b8a0b6065873 100644
+--- a/terminal/serve/test_kvmem.py
++++ b/terminal/serve/test_kvmem.py
+@@ -231,6 +231,7 @@ class KvmemQwen4Frontend(unittest.TestCase):
+             self.assertIsInstance(recorded[0], Prompt)
+             self.assertIsInstance(recorded[1], Prompt)
+             self.assertEqual(recorded[1].kvmem_query, recorded[0].kvmem_query)
++            self.assertEqual(recorded[1].kvmem_input_end, len(recorded[0]))
+             self.assertNotIn(eot_id, recorded[1])
+             self.assertTrue(tok.decode(recorded[1]).rstrip().endswith("</think>"))
+             self.assertEqual(choice["message"]["content"], "Final answer.")
+@@ -964,6 +965,7 @@ class KvmemThinkingHoldGeneratedHistory(unittest.TestCase):
+                     }
+                     self.passes.append({
+                         "prompt_ids": id_list,
++                        "input_end": getattr(ids, "kvmem_input_end", None),
+                         "reused": reused,
+                         "read": len(id_list) - reused,
+                         "hold": hold,
+@@ -1135,6 +1137,7 @@ class KvmemThinkingHoldGeneratedHistory(unittest.TestCase):
+         ids1, reasoning1, content1, _, done1 = self._run_turn(svc, msgs1, tools1, kw1, 256, req1)
+ 
+         self.assertEqual([p["finish"] for p in eng.passes], ["hold", "hold", "stop"])
++        self.assertEqual([p["input_end"] for p in eng.passes], [None, len(ids1), len(ids1)])
+         self.assertEqual(eng.passes[1]["hold"][0], 1)
+         self.assertEqual(eng.passes[1]["reused"], len(ids1) + budget - 1)
+         self.assertEqual(eng.passes[2]["reused"], len(ids1) + budget)
+diff --git a/terminal/serve/test_reasoning_loop_recovery.py b/terminal/serve/test_reasoning_loop_recovery.py
+index 3f0d70fd84d88f8c93016c4bce7ad27f1907ac9d..df56254b175938b9cc1c9f8126096da804f4fcce 100644
+--- a/terminal/serve/test_reasoning_loop_recovery.py
++++ b/terminal/serve/test_reasoning_loop_recovery.py
+@@ -84,6 +84,24 @@ class ReasoningLoopRecovery(unittest.TestCase):
+         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+         return engine, events
+ 
++    def test_managed_recovery_uses_rewritten_input_length(self):
++        from unittest import mock
++        from serve.kvmem import Prompt
++        ids = Prompt(self.ids, (len(self.ids) - 8, len(self.ids)), "owner", len(self.ids) - 4)
++        engine = RecordingEngine(self.tok, [self.loop, 'Done.\n</think>\nComplete solution.'])
++        engine.info = {"kvmem": 1}
++        service = Service(engine, self.tok, None)
++        service.answer_room = False
++        service.reasoning_loop_recovery = True
++        with mock.patch.object(engine, "generate", wraps=engine.generate) as generate:
++            list(service.run(ids, True, [], 40000, {}, threading.Event()))
++        original, retry = [call.args[0] for call in generate.call_args_list]
++        self.assertFalse(hasattr(original, "kvmem_input_end"))
++        self.assertEqual(retry.kvmem_input_end, len(focused_recovery_prompt(self.tok, self.ids, [])))
++        self.assertEqual(retry.kvmem_owner, "owner")
++        self.assertEqual(retry.kvmem_canonical_end, -1)
++        self.assertEqual(retry.kvmem_query, (0, 0))
++
+     def test_old_explicit_sampler_recovers_without_mutating_request(self):
+         engine = RecordingEngine(self.tok, [self.loop,
+             'Verified.\n</think>\nComplete solution.'])
+diff --git a/terminal/serve/test_thinking_hold_batch.py b/terminal/serve/test_thinking_hold_batch.py
+index e94a3c56c1f20d74453f56de0249abb1349b88c7..6a90d92af829eaa87c8b3bcee7c487b9cad048d9 100644
+--- a/terminal/serve/test_thinking_hold_batch.py
++++ b/terminal/serve/test_thinking_hold_batch.py
+@@ -8,10 +8,12 @@ the pass, no key goes to an engine whose READY lacks holdb, and the tokens of a
+ from __future__ import annotations
+ 
+ import sys
++import tempfile
+ import threading
+ import time
+ import unittest
+ from pathlib import Path
++from unittest import mock
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from serve.server import HOLD_KEY  # noqa: E402
+@@ -77,6 +79,82 @@ class HoldBatchCase(FakeEngineCase):
+         return [ln.split() for ln in self.log.read_text().splitlines()] if self.log.exists() else []
+ 
+ 
++class ManagedContinuation(FakeEngineCase):
++    def start_managed(self, slots):
++        from serve import test_parallel
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.raw = Path(directory.name) / "wire.log"
++        script = with_hold(FAKE_BATCH).replace("READY 4096 stop hold holdb",
++                                                "READY 4096 stop hold holdb kvmem_input_end")
++        with mock.patch.object(test_parallel, "FAKE_BATCH", script):
++            self.start(slots, more=("--rawlog", str(self.raw)))
++        self.assertTrue(self.engine.can_kvmem_input_end)
++        self.engine.info["kvmem"] = 1
++
++    def check_wrap(self, slots):
++        from serve.kvmem import Prompt
++        self.start_managed(slots)
++        self.engine.inkling_model = bool(slots)  # force BGEN even when alone
++        ids = Prompt(b"LONGREPLY question", (10, 18), "owner", 16, user_anchor_spans=((1, 5),))
++        list(self.svc.run(ids, True, [], 180, {"reasoning_budget_tokens": 12}, threading.Event()))
++        first, second = [line.split() for line in self.raw.read_text().splitlines()]
++        for leg in (first, second):
++            self.assertEqual(leg[0], "BGEN" if slots else "GEN")
++            self.assertEqual(leg.count("cache_owner=" + b"owner".hex()), 1)
++            self.assertEqual(leg.count("canonical_end=16"), 1)
++            self.assertEqual(sum(k.startswith("query_begin=") for k in leg), 1)
++        self.assertIn("query_begin=10", first)
++        self.assertIn("query_end=18", first)
++        self.assertIn("user_anchors=1:5", first)
++        self.assertFalse(any(k.startswith("kvmem_input_end=") for k in first))
++        self.assertIn("query_begin=0", second)
++        self.assertIn("query_end=0", second)
++        self.assertNotIn("user_anchors=1:5", second)
++        self.assertEqual(second.count(f"kvmem_input_end={len(ids)}"), 1)
++        self.assertGreater(len(second[-1].split(",")), len(ids))
++        self.assertFalse(hasattr(ids, "kvmem_input_end"))
++
++    def test_solo_wrap(self):
++        self.check_wrap(0)
++
++    def test_slot_wrap(self):
++        self.check_wrap(2)
++
++    def test_prefill_yield_keeps_pending_query(self):
++        from serve.kvmem import Prompt
++        self.start_managed(2)
++        ids = Prompt([42] * 1024, (1000, 1010))
++        shorter = iter([True])
++        with mock.patch.object(self.engine, "_shorter_waiting", side_effect=lambda _: next(shorter, False)):
++            list(self.engine.generate(ids, 16, {}, threading.Event()))
++        first, resumed = [line.split() for line in self.raw.read_text().splitlines()]
++        self.assertEqual((first[0], resumed[0]), ("GEN", "BGEN"))
++        self.assertIn("kvmem_input_end=1024", resumed)
++        self.assertIn("query_begin=1000", resumed)
++        self.assertIn("query_end=1010", resumed)
++
++    def test_decode_quantum_does_not_repeat_query(self):
++        from concurrent.futures import ThreadPoolExecutor
++        from serve.kvmem import Prompt
++        self.start_managed(2)
++        self.engine.inkling_model = True
++        self.engine.max_active_decode = 1
++        self.engine.decode_quantum = 8
++        def decode(text):
++            ids = Prompt(text, (0, len(text)))
++            return [t for t in self.engine.generate(ids, 64, {}, threading.Event()) if t is not None]
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            self.assertEqual(list(pool.map(decode, (b"LONGREPLY A", b"LONGREPLY B"))), [REPLY, REPLY])
++        lines = [line.split() for line in self.raw.read_text().splitlines()]
++        self.assertGreater(len(lines), 2)
++        for leg in lines:
++            resumed = len(leg[-1].split(",")) > 11
++            self.assertEqual(leg.count("kvmem_input_end=11"), int(resumed))
++            self.assertIn("query_end=0" if resumed else "query_end=11", leg)
++            self.assertEqual(sum(k.startswith("query_end=") for k in leg), 1)
++
++
+ class SoloAndSlots(HoldBatchCase):
+     def test_a_batch_engine_says_holdb_in_ready(self):
+         self.start_hold()
+@@ -87,6 +165,7 @@ class SoloAndSlots(HoldBatchCase):
+         self.start_hold(says_holdb=False)
+         self.assertTrue(self.engine.can_hold)
+         self.assertFalse(self.engine.can_hold_batch)
++        self.assertFalse(self.engine.can_kvmem_input_end)
+ 
+     def test_old_server_new_engine_the_tokens_are_ignored_and_no_key_means_no_hold(self):
+         """Mixed versions, old server + new engine: the server before P2 reads READY with `"stop" in f[2:]` and sends no hold key.  The new

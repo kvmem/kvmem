@@ -97,6 +97,29 @@ class CacheProtocolTest(unittest.TestCase):
         self.assertIn('turn_at=2',initial)
         self.assertIn('turn_at=2',continued)
         self.assertGreater(len(owner.encode()),128)
+        self.assertNotIn('kvmem_input_end=', continued)  # legacy READY
+        engine.can_kvmem_input_end = True
+        self.assertNotIn('kvmem_input_end=', engine.turn_key(prompt))
+        resumed = engine.turn_key(prompt, prefill_resume=True)
+        self.assertIn('query_begin=1 query_end=4', resumed)
+        self.assertIn('kvmem_input_end=4', resumed)
+        self.assertIn('kvmem_input_end=4', engine.turn_key(prompt, continuation=True))
+
+    def test_anonymous_tool_request_is_not_itself_a_continuation(self):
+        from serve.kvmem import Prompt
+        engine = self.engine_class()()
+        engine.info, engine.turn_ids = {'kvmem': 1}, {3}
+        engine.can_kvmem_input_end = True
+        ids = Prompt([1, 2, 3, 4], (0, 0), canonical_end=2, user_anchor_spans=((0, 2),))
+        self.assertNotIn('kvmem_input_end=', engine.turn_key(ids))
+        self.assertIn('user_anchors=0:2', engine.turn_key(ids))
+        wrapped = ids + [3, 5, 6]
+        wrapped.kvmem_input_end = len(ids)
+        key = engine.turn_key(wrapped, continuation=True)
+        self.assertIn('kvmem_input_end=4', key)
+        self.assertIn('canonical_end=2 turn_at=2', key)
+        self.assertNotIn('user_anchor', key)
+        self.assertNotIn('cache_owner', key)
 
     def test_content_cache_revision_and_restore_path_survive_native_observation(self):
         engine=self.engine_class()();engine.batch=0;engine.cache_reuse={}
