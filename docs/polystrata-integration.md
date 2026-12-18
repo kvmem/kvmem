@@ -272,6 +272,16 @@ leave one page of R. Question pages and sink must leave a rolling page
 in B. The worker rejects oversized evaluations before changing owner.
 It never clips the user interval to the Legacy query limit.
 
+During Qwen4 Layerwise prefill, the worker adds the distance to H to the
+actual resident length. If that sum exceeds the ordinary prefill limit
+(B + R minus two pages), another Pressure is inevitable before H. The
+current window can therefore fill to the ordinary limit. At or below that
+limit the worker also reserves the complete aligned projection through the
+template trailer and one safety page, rounding the available space down
+to whole pages. Each Pressure changes the resident length, so admission
+rechecks the distance after selection. This leaves the protected tail,
+scoring and tool continuation policy unchanged.
+
 For a first text request longer than B + R with one user message and
 optional system or developer messages, the frontend can infer a trailing
 task. It looks for a task label, a final question line or the last

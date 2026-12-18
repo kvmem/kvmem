@@ -109,6 +109,71 @@ void pin_budgets() {
     require(result([&]{return plan.working_set_pages({{32,513}},512,{left}).pages.size();})==-1,
             "pin outside prompt");
 }
+void final_window_reservation() {
+    using Action=kvmem::LayerwiseWindowAction;
+    for (uint64_t b:{32u,64u}) {
+        kvmem::LayerwiseRequestEnvelope e;
+        e.block_tokens=uint32_t(b); e.generation_tokens=4*b; e.rolling_active_window=true;
+        const auto start=12*b, rows=b+23;
+        e.prompt_end=start+rows;
+        e.query=kvmem::QueryRange{start+19,e.prompt_end-7};
+        e.replay=kvmem::QueryRange{start+15,e.prompt_end};
+        const kvmem::LayerwiseWindowPlan original(e,8*b);
+        e.reserve_query_final_window=true;
+        const kvmem::LayerwiseWindowPlan plan(e,8*b);
+        require(plan.query_evaluation()->begin==start && plan.query_evaluation()->end==e.prompt_end,
+                "alignment or template trailer lost");
+        require(original.admit({0,0},8*b)==5*b && plan.admit({0,0},8*b)==6*b,
+                "early prefill lost ordinary capacity");
+        require(plan.prefill_boundary(0)==int64_t(5*b),"import must reserve without a live offset");
+        require(result([&]{return plan.prefill_boundary(3*b,3*b+1);})==-1,"invalid offset");
+        require(plan.action({5*b,5*b})==Action::None && plan.action({6*b,6*b})==Action::Pressure,
+                "ordinary Pressure threshold");
+        // Same resident extent, different amounts of compressed history.
+        require(plan.admit({9*b,4*b},3*b)==2*b && plan.admit({10*b,4*b},3*b)==b,
+                "equality must reserve the whole projection");
+        require(plan.action({10*b,5*b})==Action::None && plan.action({11*b,5*b})==Action::Pressure,
+                "dispatch and admission disagree about reach");
+        require(plan.admit({11*b-1,5*b-1},b)==1 && plan.admit({11*b,4*b},2*b)==b,
+                "unaligned prefix or post-Pressure admission crossed Query");
+        require(plan.action({start,5*b})==Action::Query && !plan.admit({start,5*b},rows-1) &&
+                plan.admit({start,5*b},rows+1)==rows,"atomic projection split");
+        e.probe_tokens=b; e.pressure_probe_tokens=b;
+        const kvmem::LayerwiseWindowPlan probe(e,8*b);
+        require(probe.admit({0,0},8*b)==5*b && probe.prefill_boundary(11*b,7*b)==int64_t(4*b),
+                "probe margins lost");
+        e.query.reset(); e.replay.reset();
+        require(kvmem::LayerwiseWindowPlan(e,8*b).admit({0,0},8*b)==5*b,"append-only window changed");
+        e.probe_tokens=e.pressure_probe_tokens=0;
+        e.prompt_end=8192;
+        e.generation_tokens=1024;
+        e.query=kvmem::QueryRange{7680,8185};
+        e.replay=kvmem::QueryRange{7680,8192};
+        // Mirror the adapter: after Pressure the next tile uses B resident
+        // tokens, and the atomic Query selects B history tokens.
+        const auto count=[&](bool defer) {
+            e.reserve_query_final_window=defer;
+            const kvmem::LayerwiseWindowPlan window(e,5120);
+            kvmem::LayerwiseWindowState state{};
+            unsigned pressures=0;
+            while (state.history<7680) {
+                if (window.action(state)==Action::Pressure) {
+                    ++pressures;
+                    state.visible_tokens=4096;
+                }
+                const auto n=window.admit(state,512);
+                require(n && n%b==0 && state.history+n<=7680 && state.visible_tokens+n<=5120-2*b,
+                        "invalid prefill tile");
+                state.history+=n;
+                state.visible_tokens+=n;
+            }
+            require(window.action(state)==Action::Query && state.visible_tokens+512+b<=5120 &&
+                    window.admit(state,512)==512,"Query lacks native headroom");
+            return pressures;
+        };
+        require(count(false)==7 && count(true)==4,"unexpected prefill Pressure count");
+    }
+}
 void fixtures(const char * path) {
     std::ifstream file(path); require(bool(file),"missing independently generated pinned RequestPlan fixtures");
     std::string line; size_t cases=0;
@@ -144,6 +209,7 @@ void fixtures(const char * path) {
 int main(int argc,char ** argv) {
     try {
         pin_budgets();
+        final_window_reservation();
         if (argc==2 && std::string(argv[1])=="--native-reference-stream") {
             unsigned kind;uint64_t a,b,c;
             while(std::cin>>kind>>a>>b>>c)

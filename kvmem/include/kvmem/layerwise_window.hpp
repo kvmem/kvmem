@@ -26,6 +26,9 @@ struct LayerwiseRequestEnvelope {
     bool reserve_query_output = false;
     uint64_t probe_tokens = 0, pressure_probe_tokens = 0;
     bool has_query_mandatory = false;
+    // Defer projection space until the aligned Query can be reached
+    // without another ordinary prefill Pressure.
+    bool reserve_query_final_window = false;
 };
 struct LayerwiseWindowState {
     uint64_t history = 0; // complete accepted original-coordinate frontier
@@ -64,7 +67,9 @@ public:
     uint64_t selection_budget(uint64_t history) const;
     std::optional<uint64_t> prefill_checkpoint() const;
     uint64_t generation_checkpoint() const;
-    int64_t prefill_boundary(uint64_t history) const;
+    // The offset is history minus the actual resident extent. Import
+    // without a live offset keeps the conservative projection reservation.
+    int64_t prefill_boundary(uint64_t history, std::optional<uint64_t> offset = {}) const;
     std::optional<QueryRange> query_evaluation() const noexcept { return evaluation_; }
     const LayerwiseRequestEnvelope & envelope() const noexcept { return envelope_; }
     uint64_t capacity() const noexcept { return capacity_; }
