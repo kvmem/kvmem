@@ -26,7 +26,7 @@ class PromptPolicy(unittest.TestCase):
         self.addCleanup(self.svc.drop_embeddings)
 
     def test_working_set_exact_spans_and_continuation(self):
-        self.engine.info = {"kvmem": 1}
+        self.engine.info = {"kvmem": 1, "pin_repair": 1}
         turns = [("user", "look at demo.py"), ("assistant", "read"), ("tool", "port=10870"),
                  ("assistant", "done"), ("user", "Which port?")]
         messages = [dict(role=role, content=body) for role, body in turns]
@@ -44,6 +44,7 @@ class PromptPolicy(unittest.TestCase):
             key = server.StrataEngine.turn_key(self.engine, ids + [1], continuation=continuation)
             self.assertIn(f" working_set=200000/-/{b}:{e}", key)
             self.assertNotIn("tool_result=1", key)
+            self.assertNotIn(" pin_repair=", key)
         custom = kvmem.WorkingSet(self.tok, {"read_steps": 20, "cap_tokens": 8192, "ratio_ppm": 312500})
         custom.attach(ids, messages)
         self.assertEqual(ids[b:e].kvmem_pin_limits, (312500, 8192))
@@ -54,6 +55,30 @@ class PromptPolicy(unittest.TestCase):
         self.assertFalse(ids.kvmem_working_set)
         pins.attach(ids, messages[:-2])
         self.assertFalse(ids.kvmem_working_set)
+
+    def test_pin_repair_only_for_an_external_tool_return(self):
+        self.engine.info = {"kvmem": 1, "pin_repair": 1}
+        self.engine.turn_ids = set()
+        messages = [{"role": "assistant", "tool_calls": [
+            {"function": {"name": "read", "arguments": {"path": "test.py"}}}]},
+            {"role": "tool"}, {"role": "assistant"}, {"role": "tool"}]
+        text = "".join(f"<|im_start|>{m['role']}\nentry<|im_end|>\n" for m in messages)
+        ids = Prompt(self.tok.encode(text, parse_special=True), (0, 0))
+        kvmem.WorkingSet(self.tok, {"read_steps": 20}).attach(ids, messages)
+
+        def key(prompt, **kwargs):
+            return server.StrataEngine.turn_key(self.engine, prompt, **kwargs)
+
+        self.assertIn(" pin_repair=1", key(ids + [2]))
+        self.assertNotIn(" pin_repair=", key(ids[:-1]))
+        self.assertNotIn(" pin_repair=", key(ids, continuation=True))
+        self.assertNotIn(" pin_repair=", key(ids, prefill_resume=True))
+        ids.kvmem_query = (1, 2)
+        self.assertNotIn(" pin_repair=", key(ids))
+        ids.kvmem_query = (0, 0)
+        del self.engine.info["pin_repair"]
+        self.assertNotIn(" pin_repair=", key(ids))
+        self.assertIn(" working_set=", key(ids))
 
     def test_working_set_reads_wait_until_history_and_preserve_parallel_order(self):
         calls = [{"function": {"name": name, "arguments": {"file_path": "demo.py"}}}

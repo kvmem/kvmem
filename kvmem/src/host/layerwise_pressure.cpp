@@ -301,7 +301,8 @@ namespace {
 std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& catalog,
     const SessionIdentity& session_,const std::vector<uint32_t>& layers_,
     const LayerwisePrefillOptions& options_,const LayerwisePrefillSnapshot& state_,
-    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks,bool lift) {
+    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks,bool lift,
+    const std::vector<uint64_t>& files = {}) {
     if (catalog.descriptor().layout.block_tokens!=options_.block_tokens ||
         catalog.layers().size()!=layers_.size() || !budget || budget%options_.block_tokens ||
         budget>options_.select_tokens || budget/options_.block_tokens>UINT32_MAX ||
@@ -318,7 +319,8 @@ std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& 
         if (!(memory.stamp.session==session_) || history.end>memory.stamp.frontier)
             fail(MemoryErrorCode::Stale,"Pressure history differs from accepted native owner");
         if (memory.blocks.size()>UINT32_MAX) fail(MemoryErrorCode::InvalidPlan,"Pressure catalog too large");
-        const auto domain=layerwise_pressure_domain(memory,mandatory,budget/options_.block_tokens,sinks,tail_blocks);
+        auto domain=layerwise_pressure_domain(memory,mandatory,budget/options_.block_tokens,sinks,tail_blocks);
+        domain.fixed.insert(files.begin(),files.end());
         const auto& resident=domain.resident;
         const auto& fixed=domain.fixed;
         LayerwisePressureChoice choice; choice.model_layer=layers_[l];
@@ -333,15 +335,26 @@ std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& 
         lift_top+=1.;
         for (size_t i=0;i<memory.blocks.size();++i) {
             const auto& block=memory.blocks[i].block;
-            if (!resident.count(block.id)) continue;
+            // Mandatory ordinals can include a cold file page. Keep the
+            // score frame and the recency fallback strictly resident-only.
+            const bool live=resident.count(block.id)!=0;
+            if (!live && files.empty()) continue;
+            if (fixed.count(block.id)) {
+                if (!live && memory.blocks[i].host_version!=block.content_version)
+                    fail(MemoryErrorCode::Stale,"missing sealed file page");
+                required.push_back(uint32_t(i));
+                choice.fixed.push_back(block.id);
+            }
+            if (!live) continue;
             candidates.push_back(uint32_t(i)); choice.candidates.push_back(block.id);
             const auto* value=find(history,block.original_start);
             const double score=lift && have_lift ?
                 (value && value->expected>0 ? value->mass/value->expected : lift_top) :
                 (value && value->exposure>0 ? value->mass/value->exposure : 0);
             finite(score); choice.scores.push_back(score); positive|=score>0;
-            if (fixed.count(block.id)) {required.push_back(uint32_t(i)); choice.fixed.push_back(block.id);}
         }
+        if (required.size()!=fixed.size())
+            fail(MemoryErrorCode::Stale,"unknown pinned file page");
         if (!positive) {
             if (options_.scorer!=LayerwisePrefillScorer::IndexerRaw)
                 fail(MemoryErrorCode::Pending,"layer Pressure lacks positive accepted attention; no recency fallback");
@@ -388,6 +401,13 @@ std::vector<LayerwisePressureChoice> LayerwisePrefillPressure::select(const Laye
     const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks) const {
     return select_seeds(catalog,session_,layers_,options_,state_,mandatory,budget,sinks,tail_blocks,
         options_.scorer==LayerwisePrefillScorer::Lift);
+}
+
+std::vector<LayerwisePressureChoice> LayerwisePrefillPressure::select_pin_repair(
+    const LayerwiseMemoryCatalog& catalog,const std::vector<uint64_t>& mandatory,
+    const std::vector<uint64_t>& files,uint64_t budget,uint32_t sinks,uint32_t tail_blocks) const {
+    return select_seeds(catalog,session_,layers_,options_,state_,mandatory,budget,sinks,tail_blocks,
+        options_.scorer==LayerwisePrefillScorer::Lift,files);
 }
 
 LayerwiseOutputPressure::LayerwiseOutputPressure(SessionIdentity session,std::vector<uint32_t> layers,

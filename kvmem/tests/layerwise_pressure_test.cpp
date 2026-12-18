@@ -106,6 +106,24 @@ void pinned_python_oracle_and_candidates() {
         CHECK(c.fixed==std::vector<uint64_t>({900,500}));
         CHECK(c.selected==std::vector<uint64_t>({900,500}));
     }
+    // The same file page is missing only in layer 2. Its ID is not
+    // its ordinal. Preserve each resident tail, including the partial case.
+    const auto repaired=p.select_pin_repair(catalog(),{},{900},8,0,1);
+    CHECK(repaired[0].candidates==choices[0].candidates && repaired[1].candidates==choices[1].candidates);
+    for (const auto& c:repaired) {
+        CHECK(c.selected==std::vector<uint64_t>({900,500}) && c.fixed==c.selected);
+        CHECK(c.scores==choices[c.model_layer==2?0:1].scores);
+    }
+    auto memory=catalog();
+    std::vector<LayerWorkingSetSelection> plans;
+    for (const auto& c:repaired)
+        plans.push_back({c.model_layer,memory.snapshot(c.model_layer).stamp,c.selected,c.fixed,{8,8,16,1024}});
+    const auto transaction=memory.plan(plans);
+    CHECK(transaction.layers[0].plan.restore.size()==1 && transaction.layers[0].plan.restore.front().id==900);
+    CHECK(transaction.layers[1].plan.restore.empty());
+    rejects(MemoryErrorCode::Stale,[&]{p.select_pin_repair(memory,{},{999},8,0,1);});
+    rejects(MemoryErrorCode::Stale,[&]{p.select_pin_repair(memory,{900},{900},8,0,1);});
+    rejects(MemoryErrorCode::BudgetExceeded,[&]{p.select_pin_repair(memory,{},{900,100},8,0,1);});
     same(before,p.snapshot()); // selection never decays/finishes history
     rejects(MemoryErrorCode::Stale,[&]{p.select(catalog(),{100},8);});
     rejects(MemoryErrorCode::Stale,[&]{p.select(catalog(),{},8,1);});
@@ -127,6 +145,7 @@ void pinned_python_oracle_and_candidates() {
     for (auto& layer:snapshot.layers) for (auto& v:layer.values) v.mass=0;
     p.restore(snapshot,12);
     rejects(MemoryErrorCode::Pending,[&]{p.select(catalog(),{},4);});
+    rejects(MemoryErrorCode::Pending,[&]{p.select_pin_repair(catalog(),{},{900},8,0,1);});
 }
 
 void sampling_and_rewind() {
@@ -206,6 +225,11 @@ void unequal_partial_geometry_rejected() {
     // Layer2 picks a full block; layer7 picks the new partial tail. The pinned
     // experiment refuses this unequal causal length rather than silently pad.
     rejects(MemoryErrorCode::InvalidPlan,[&]{p.select(catalog(true,2),{},4);});
+    const auto partial=p.select_pin_repair(catalog(false,2),{500},{900},8,0,1);
+    for (const auto& c:partial) {
+        CHECK(c.selected==std::vector<uint64_t>({900,500}));
+        CHECK(c.selected_tokens==6 && c.charged_tokens==8);
+    }
 }
 
 const std::array<int32_t,5> markers{{10,11,12,13,14}};

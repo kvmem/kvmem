@@ -1,0 +1,252 @@
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+index 3aa524c11b7fc42855aca3e11729a888b4ae180b..a516281eabcbea3770b84d04815f22b2519e5ced 100644
+--- a/engine/src/poly/kvmem_layerwise.cpp
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -458,7 +458,7 @@ void KvmemMemory::plan_layerwise(kvmem::LayerwiseWindowPlan plan, int64_t first,
+             for (auto page=start;page<end;++page) s.question_pins.push_back(page);
+     }
+     // A checkpoint restores its saved map. Replace the ranked candidates
+-    // even on expiry. Admit files only at an actual eviction decision.
++    // even on expiry. Only a matching tool return may repair missing pins.
+     s.pins=s.question_pins;
+     s.images.clear();
+     for (const auto& image:engine_.images_)
+@@ -558,10 +558,7 @@ void PolyLayerwise::before(uint32_t n) {
+     layer_check(extent()+n<=uint64_t(m.capacity()), "Layerwise append exceeds allocation");
+ }
+ 
+-void PolyLayerwise::pressure() {
+-    const auto t=Timer::now();
+-    m.archive_resident();
+-    const auto source=catalog();
++std::vector<uint64_t> PolyLayerwise::protected_pages() const {
+     const auto& o=m.options_;
+     const auto block=m.block_tokens;
+     std::vector<uint64_t> fixed;
+@@ -569,6 +566,105 @@ void PolyLayerwise::pressure() {
+     layerwise_media_pages(images,m.stamp_.frontier,o,question_pins,&maps,fixed);
+     if (m.stamp_.frontier%block && (fixed.empty() || fixed.back()!=m.stamp_.frontier/block))
+         fixed.push_back(m.stamp_.frontier/block);
++    return fixed;
++}
++
++// Import the new ranked spans after live reuse or checkpoint restoration,
++// before appending the tool result. No decode Q or ordinary recall is used.
++void PolyLayerwise::repair_pins(KvmemMemory& m) {
++    auto& s=*m.layers_;
++    const auto& o=m.options_;
++    const auto block=m.block_tokens;
++    const auto& window=*s.window;
++    if (m.complete_prefix() || !window.pin_ratio_ppm ||
++        (window.pin_cap_tokens && *window.pin_cap_tokens<block)) return;
++    const auto start=Timer::now();
++    // Most returns only extend already resident files. Avoid building a
++    // full history snapshot unless an old span actually contains a hole.
++    const auto incomplete=[&](const auto& span) {
++        const auto first=uint64_t(span.first)/block;
++        const auto end=std::min<uint64_t>((uint64_t(span.second)-1)/block+1,m.versions_.size());
++        if (first>=end) return false;
++        for (const auto& map:s.maps) {
++            const auto from=std::lower_bound(map.pages.begin(),map.pages.end(),first);
++            if (uint64_t(std::lower_bound(from,map.pages.end(),end)-from)!=end-first) return true;
++        }
++        return false;
++    };
++    if (std::none_of(s.file_spans.begin(),s.file_spans.end(),incomplete)) return;
++    const auto fixed=s.protected_pages();
++    // Freeze each original tail before admitting files. Do not archive,
++    // compact, or publish anything when all admitted pages are resident.
++    auto memory=m.snapshot();
++    std::vector<kvmem::LayerwisePinDomain> domains;
++    for (const auto& map:s.maps) {
++        memory.resident=map.pages;
++        auto base=kvmem::layerwise_pressure_domain(memory,fixed,o.budget/block,o.sink/block,o.recent/block);
++        domains.push_back({std::move(base.fixed),nullptr});
++    }
++    s.admit_files("pin_restore",domains);
++    const auto past=std::lower_bound(s.pins.begin(),s.pins.end(),m.versions_.size());
++    if (std::all_of(s.maps.begin(),s.maps.end(),[&](const auto& map) {
++        return std::includes(map.pages.begin(),map.pages.end(),s.pins.begin(),past);
++    })) return;
++
++    m.archive_resident();
++    const auto source=s.catalog();
++    const std::vector<uint64_t> files(s.pins.begin(),past);
++    std::vector<kvmem::LayerwisePressureChoice> choices;
++    try {
++        choices=s.prefill->select_pin_repair(source,fixed,files,o.budget,o.sink/block,o.recent/block);
++    } catch (const kvmem::MemoryError& e) {
++        // An early checkpoint may lack accepted prefill evidence. A pin
++        // repair is optional and must never substitute a different scorer.
++        if (e.code()!=kvmem::MemoryErrorCode::Pending) throw;
++        s.pins=s.question_pins;
++        std::fprintf(stderr,"KVMEM_PIN_SKIP reason=no_prefill_scores\n");
++        return;
++    }
++    std::vector<kvmem::LayerWorkingSetSelection> selections;
++    for (const auto& choice:choices)
++        selections.push_back({choice.model_layer,source.snapshot(choice.model_layer).stamp,
++                              choice.selected,choice.fixed,
++                              {o.budget,o.reserve,uint64_t(m.capacity()),m.host_entitlement()}});
++    // Validate every layer, including physical archive coverage, before
++    // allowing the first device move. Publish once after all transfer fences.
++    const auto plan=source.plan(selections);
++    size_t cold=0;
++    for (const auto& layer:plan.layers) {
++        for (const auto& page:layer.plan.restore) {
++            layer_check(std::binary_search(files.begin(),files.end(),page.id) &&
++                        page.id<m.archive_.size() && m.host_versions_[page.id]==page.content_version &&
++                        m.archive_[page.id].size()==m.descriptor_.layout.record_bytes,
++                        "missing sealed file pin",kvmem::MemoryErrorCode::Stale);
++            ++cold;
++        }
++    }
++    const auto bytes=s.metrics.h2d;
++    auto next=s.maps;
++    try {
++        for (size_t l=0;l<next.size();++l) {
++            s.transfer(next[l],plan.layers.at(l),"pin_restore");
++            if (!l) m.check_fault("pin_restore_copy");
++        }
++        s.publish(std::move(next),plan.layers.front().plan.next.visible_tokens);
++        ++m.stamp_.view_version;
++    } catch (...) {
++        m.invalidate(); // a partially moved map cannot be an archive source
++        throw;
++    }
++    std::fprintf(stderr,"KVMEM_PIN_RESTORE frontier=%llu layers=%zu cold=%zu h2d_bytes=%llu ms=%.3f\n",
++                 (unsigned long long)m.stamp_.frontier,s.models.size(),cold,
++                 (unsigned long long)(s.metrics.h2d-bytes),elapsed(start));
++}
++
++void PolyLayerwise::pressure() {
++    const auto t=Timer::now();
++    m.archive_resident();
++    const auto source=catalog();
++    const auto& o=m.options_;
++    const auto block=m.block_tokens;
++    auto fixed=protected_pages();
+     if (!file_spans.empty()) {
+         // Each layer can have a different resident tail. Budget each
+         // independently and accept the same whole spans on every layer.
+diff --git a/engine/src/poly/kvmem_layerwise.hpp b/engine/src/poly/kvmem_layerwise.hpp
+index 041bfeee2208ceca5ced0adf82323b67498caded..c3bf75ca499a252c51f74fd6b186c4add216dc33 100644
+--- a/engine/src/poly/kvmem_layerwise.hpp
++++ b/engine/src/poly/kvmem_layerwise.hpp
+@@ -272,6 +272,8 @@ struct PolyLayerwise {
+     void prepare(uint32_t n);
+     void commit(uint64_t first, uint32_t n);
+     void finish_prompt();
++    std::vector<uint64_t> protected_pages() const;
++    static void repair_pins(KvmemMemory&);
+     void pressure();
+     void checkpoint(KvmemCheckpoint&) const;
+     void restore(const KvmemCheckpoint&);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 38b3f25192d0e1e318e31ffa568daa7db9d18d5a..ec79e86e14ef5f05e4fe5b48e40875d7f91e36be 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -678,6 +678,7 @@ static bool drafting_enabled(const Engine& engine) {
+ // carry their request-local limits before the list, in ppm and tokens.
+ struct FilePinInput {
+     std::vector<std::pair<int64_t,int64_t>> spans;
++    bool repair=false;
+     uint32_t ratio_ppm=200000;
+     std::optional<uint32_t> cap_tokens;
+ };
+@@ -1356,6 +1357,11 @@ struct Session {
+             if (layerwise) {
+                 const bool fresh = has_query && !follow_up;
+                 engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1, working_set.spans);
++                if (working_set.repair && !working_set.spans.empty() && !has_query && !input_end &&
++                    history_reuse && !same_input && r.resume>0 && r.resume<n) {
++                    strata::poly::KvmemTimingAccumulator repair_guard(&prompt_timing.restore_ms);
++                    strata::poly::PolyLayerwise::repair_pins(engine.memory());
++                }
+             } else if (input_end && input_end < n) {
+                 // Generated reasoning and control tokens are not tool results.
+                 std::fprintf(stderr, "KVMEM_QUERY source=internal_continuation recall=0\n");
+@@ -3029,6 +3035,10 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+         else if (key == "user_anchors") {
+             if (!parse_token_spans(v, user_anchors, 8)) return false;
+         }
++        else if (key == "pin_repair") {
++            if (!working_set || working_set->repair || std::strcmp(v,"1")) return false;
++            working_set->repair=true;
++        }
+         else if (key == "working_set") {
+             if (!working_set || !parse_file_pins(v,*working_set)) return false;
+         }
+@@ -4117,7 +4127,7 @@ int serve(Session& ss) {
+         char scoring[384];
+         if (m.layerwise())
+             std::snprintf(scoring, sizeof(scoring), "recall_strategy=layerwise current_layer_q=1 query_replay=0 "
+-                          "position_policy=original max_evaluation_tokens=%u "
++                          "position_policy=original pin_repair=1 max_evaluation_tokens=%u "
+                           "layerwise_query_scorer=%s layerwise_prefill_scorer=%s layerwise_indexer_half_life=%u",
+                           std::min(uint32_t(engine.max_rows()), m.reserve - m.block_tokens),
+                           m.indexer_query?"qsa_indexer":"mean_k",m.indexer_raw?"indexer_raw":"attention",
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index 6b8a75f8ccd117d7e416d1a90f8caab631754357..a6bc85f78936f5c8bf3100280f0554a2e921114f 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -137,6 +137,7 @@ class WorkingSet:
+ 
+     def attach(self, ids, messages):
+         ids.kvmem_working_set = ()
++        ids.kvmem_pin_repair = bool(messages and messages[-1].get("role") == "tool")
+         config = self.policy.config
+         ids.kvmem_pin_limits = (config.ratio_ppm, config.cap_tokens)
+         if not any(m.get("tool_calls") for m in messages):
+@@ -168,7 +169,7 @@ class WorkingSet:
+ class Prompt(list):
+     """Request-local metadata survives appended generation-control tokens."""
+     def __init__(self, ids, query, owner="", canonical_end=-1, user_anchor=True, user_anchor_spans=(),
+-                 working_set=(), pin_limits=(200000, None)):
++                 working_set=(), pin_limits=(200000, None), pin_repair=False):
+         super().__init__(ids)
+         self.kvmem_query = tuple(query)
+         self.kvmem_owner = owner
+@@ -176,6 +177,7 @@ class Prompt(list):
+         self.kvmem_user_anchor = bool(user_anchor)
+         self.kvmem_working_set = tuple(working_set)
+         self.kvmem_pin_limits = pin_limits
++        self.kvmem_pin_repair = pin_repair
+         self.kvmem_user_anchor_spans = _normalize_anchor_spans(user_anchor_spans)
+ 
+     @property
+@@ -187,7 +189,8 @@ class Prompt(list):
+ 
+     def __add__(self, tail):
+         result = Prompt(super().__add__(tail), self.kvmem_query, self.kvmem_owner, self.kvmem_canonical_end,
+-                        self.kvmem_user_anchor, self.kvmem_user_anchor_spans, self.kvmem_working_set, self.kvmem_pin_limits)
++                        self.kvmem_user_anchor, self.kvmem_user_anchor_spans, self.kvmem_working_set,
++                        self.kvmem_pin_limits, self.kvmem_pin_repair)
+         if self.kvmem_query_limit is not None:
+             # A reasoning wrap appends generated tokens. Once the original
+             # projection no longer fits, this pass is an assistant continuation.
+@@ -212,7 +215,8 @@ class Prompt(list):
+                                 if step == 1 and first <= a < b <= last)
+             if step == 1 and begin == end == 0:
+                 return Prompt(result, (0, 0), self.kvmem_owner, canonical, self.kvmem_user_anchor,
+-                              anchor_spans, working_set, self.kvmem_pin_limits)
++                              anchor_spans, working_set, self.kvmem_pin_limits,
++                              self.kvmem_pin_repair and last == len(self))
+             if step == 1 and first <= begin < end <= last:
+                 return Prompt(result, (begin - first, end - first), self.kvmem_owner, canonical,
+                               self.kvmem_user_anchor, anchor_spans, working_set, self.kvmem_pin_limits)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 09c8d2464b3a38e5a87dc1fff8ae34e86f74908b..36906c216b4764f6ea0af06b3fffa8d621dc9881 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -2479,6 +2479,10 @@ class StrataEngine:
+                     anchor_spans = " user_anchors=" + ",".join(f"{ab}:{ae}" for ab, ae in valid_spans)
+             working_set = getattr(ids, "kvmem_working_set", ())
+             if working_set:
++                if (not continuation and not prefill_resume and span == (0, 0)
++                        and getattr(ids, "kvmem_pin_repair", False)
++                        and str((getattr(self, "info", None) or {}).get("pin_repair")) == "1"):
++                    key += " pin_repair=1"
+                 ratio, cap = ids.kvmem_pin_limits
+                 limit = "-" if cap is None else str(cap)
+                 key += f" working_set={ratio}/{limit}/" + ",".join(f"{a}:{b}" for a, b in working_set)

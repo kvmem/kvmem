@@ -355,8 +355,9 @@ move on device and only missing K, V, scales and pooled index bytes
 are uploaded. The indexer writes current keys after restoration. Native
 QSA still selects individual keys for actual attention. Feedback samples
 use the same selected IDs, with one distribution per layer and accepted
-row. A tool continuation has no cold selection. Its Pressure preserves
-accepted question pins and operates only on that layer's resident pages.
+row. Tool continuations keep accepted question pins. Ordinary Pressure
+ranks only resident pages. File protection can separately restore missing
+pages of admitted files when an external tool returns.
 Checkpoints retain the maps, pins and pressure snapshots with the same
 sealed history and recurrent state. Recovery discards partial GPU moves.
 
@@ -461,11 +462,25 @@ outside the protected union and counts shared file pages once. A span
 that cannot fit is skipped in full. Unused space stays available to the
 normal selector without a separate KV allocation.
 
-For ordinary tool continuations each old page of a span must already
-be resident in every target layer. If one is missing, the worker skips
-the whole span. New append pages can be pinned as they arrive. Restoring
-a parked conversation uses only its saved page maps. A new user Query
-can select missing file pages at its aligned evaluation boundary.
+When a tool returns, a read may become eligible after some of its pages
+have already been evicted. With pins and history reuse enabled, the
+frontend marks an external tool result for a worker advertising
+`pin_repair=1`. After live prefix reuse or restoration of the saved
+checkpoint maps, the worker checks whole spans against every layer's
+budget, including protected image groups and a partial tail. Before
+appending the result, it can reload only missing pages of the admitted
+spans from the same version of sealed RAM history. The other slots
+compete on resident prefill scores. All layers publish together.
+A complete resident set needs no transfer. Internal generation and
+prefill resumes do not trigger repair. Older workers keep resident-only
+pins. A new user Query can still select missing file pages at its
+aligned evaluation boundary.
+
+`KVMEM_PIN_RESTORE` reports restored layer-pages (summed across target
+layers), actual upload bytes including the draft plane, and elapsed
+milliseconds. This transfer is separate from ordinary Pressure. No
+cached decode Q is used. Without accepted prefill scores the attention
+policy skips repair and records `KVMEM_PIN_SKIP`.
 Check `KVMEM_WORKING_SET` for candidate counts and request limits.
 `KVMEM_PIN_BUDGET` reports the dynamic budget, proportional and effective
 ceilings, added and overlapping pages, and remaining dynamic tokens by
@@ -479,6 +494,7 @@ above and `--verify-transfers`. Run
 `python tools/polystrata/working_set_smoke.py --port PORT --worker-log LOG --output NEW.json`.
 Add `--mtp` for embedded MTP and `--layerwise-query-scorer qsa_indexer`
 for QSA. With a 64-token worker, pass `--block-tokens 64` to the probe.
+Add `--park-first` to test the first repair after a session switch.
 The probe saves requests, replies and native evidence per turn.
 
 The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
