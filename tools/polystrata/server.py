@@ -199,7 +199,7 @@ def main():
     parser.add_argument("--graph-alpha", type=float)
     parser.add_argument("--query-max-tokens", type=int, default=512)
     parser.add_argument("--replay-max-tokens", type=int, default=2048)
-    parser.add_argument("--kv-type", choices=("f16","q8_0","int8","int8k","fp8"), default="f16")
+    parser.add_argument("--kv-type", choices=("f16","q8_0","int8","int8k","fp8","nvfp4","q4_0"), default="f16")
     parser.add_argument("--lrfu", action="store_true")
     parser.add_argument("--no-lrfu", action="store_true")
     parser.add_argument("--history-reuse", action=argparse.BooleanOptionalAction, default=True, help="reuse identical managed conversation prefixes")
@@ -208,7 +208,7 @@ def main():
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=1,
                         help="1..8 active requests in one GPU worker; each slot owns B+R KV")
     parser.add_argument("--batch-mtp", action="store_true",
-                        help="verify one embedded Qwen4 MTP prediction per active slot (CUDA, Q8_0, concurrency 2..8)")
+                        help="verify one embedded Qwen4 MTP prediction per active slot (CUDA, Q8_0 or NVFP4, concurrency 2..8)")
     parser.add_argument("--draft-model", type=Path,
                         help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
     parser.add_argument("--dmtp-dir", type=str, default=None,
@@ -346,8 +346,8 @@ def main():
             parser.error('PolyStrata Layerwise requires matching Qwen4 MTP or DMTP settings')
         if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
             parser.error('PolyStrata Layerwise supports RAM history only')
-        if args.kv_type not in ('f16', 'q8_0') or args.reserve < 3 * args.kvmem_block_tokens:
-            parser.error('PolyStrata Layerwise requires F16 or Q8_0 KV and at least three reserve pages')
+        if args.kv_type not in ('f16', 'q8_0', 'nvfp4') or args.reserve < 3 * args.kvmem_block_tokens:
+            parser.error('PolyStrata Layerwise requires F16, Q8_0 or NVFP4 KV and at least three reserve pages')
     if args.thinking_budget is not None and not 0 <= args.thinking_budget <= 2147483647:
         parser.error("thinking budget must be a nonnegative integer")
     if (args.thinking_mode == "off" and args.reasoning_effort not in (None, "none")) or \
@@ -571,11 +571,18 @@ def main():
             model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
+    if args.kv_type == "nvfp4" and (args.backend != "cuda" or model_arch != "qwen4exp"):
+        parser.error("NVFP4 KV requires a Qwen4 (qwen4exp) model on CUDA SM80+")
+    if args.kv_type == "q4_0":
+        if args.backend != "cuda" or model_arch not in ("inkling2_loop", "inkling2") or args.concurrency != 1:
+            parser.error("Q4_0 KV requires Inkling 2 Mini on Windows CUDA SM80+ with concurrency 1")
+        if os.environ.get("STRATA_INK_FLASH") == "0":
+            parser.error("Inkling Q4_0 KV requires Flash Attention (unset STRATA_INK_FLASH=0)")
     if args.batch_mtp:
-        if (model_arch != "qwen4exp" or args.backend != "cuda" or args.kv_type != "q8_0"
+        if (model_arch != "qwen4exp" or args.backend != "cuda" or args.kv_type not in ("q8_0", "nvfp4")
                 or args.recall_strategy != "legacy" or args.concurrency < 2 or args.prefill < 2 * args.concurrency
                 or draft_method != "mtp" or args.draft_model or dmtp_active or os.environ.get("STRATA_POLY_DMTP_DIR")):
-            parser.error("--batch-mtp requires Qwen4 with embedded MTP, CUDA, legacy Q8_0 KV, "
+            parser.error("--batch-mtp requires Qwen4 with embedded MTP, CUDA, legacy Q8_0 or NVFP4 KV, "
                          "2..8 concurrent slots and at least two prefill rows per slot")
         worker_args.append("--batch-mtp")
     is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
@@ -604,7 +611,7 @@ def main():
     needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
     inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
     qwen4_probe = model_arch == "qwen4exp"
-    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or qwen4_probe or args.draft_model or dmtp_active)
+    strict_probe = bool(args.cache_min_tokens or args.kv_type in ("fp8", "q4_0") or inkling_q8_probe or qwen4_probe or args.draft_model or dmtp_active)
     if not args.dry_run and (strict_probe or needs_auto_keep):
         from launcher.worker import require_launch_features
         try:

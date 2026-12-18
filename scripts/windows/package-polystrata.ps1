@@ -323,6 +323,8 @@ $inklingRetained = 1
 $inklingDraft = $false
 $inklingDraftBatch = $false
 $inklingVision = $false
+$inklingQ4 = $false
+$batchMtpKv = @()
 try {
     $capRun = Invoke-CleanPathPolyCheck (Join-Path $out 'workers/polystrata/strata-poly.exe') @('--kvmem-capabilities')
     if ($capRun.ExitCode -eq 0) {
@@ -330,6 +332,17 @@ try {
         if ($properties['inkling2_multi_session'] -and $properties['inkling2_multi_session'].Value -eq $true) {
             $inklingConcurrency = 8
             $inklingRetained = 16
+        }
+        if ($Backend -eq 'cuda') {
+            if ($properties['model_kv_formats']) {
+                $formats = $properties['model_kv_formats'].Value.PSObject.Properties['inkling2_loop']
+                $inklingQ4 = $formats -and ($formats.Value -contains 'q4_0')
+            }
+            if ($properties['qwen4_batch_mtp'] -and $properties['qwen4_batch_mtp'].Value -eq $true) {
+                $batchMtpKv = @('q8_0')
+                if ($properties['qwen4_batch_mtp_kv_formats'] -and
+                    $properties['qwen4_batch_mtp_kv_formats'].Value -contains 'nvfp4') { $batchMtpKv += 'nvfp4' }
+            }
         }
         $inklingDraft = $properties['inkling2_dspark'] -and $properties['inkling2_dspark'].Value -eq $true
         $inklingDraftBatch = $properties['inkling2_dspark_batch'] -and $properties['inkling2_dspark_batch'].Value -eq $true
@@ -340,13 +353,17 @@ try {
 }
 $resolvedTarget=if($Target){$Target}elseif($Backend -eq 'hip'){'windows-x64-amd-polystrata'}else{'windows-x64-nvidia-polystrata'}
 $inklingPlatform=if($Backend -eq 'hip'){'windows-hip'}else{'windows-cuda'}
+$polyKv=@('f16','q8_0','int8','int8k')
+if($Backend -eq 'cuda') { $polyKv+=@('fp8','nvfp4') }
 $inklingKv=if($Backend -eq 'hip'){@('f16','q8_0')}else{@('f16','fp8','q8_0')}
+if ($inklingQ4) { $polyKv += 'q4_0'; $inklingKv += 'q4_0' }
 $visionWorkers=@(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWorker){'strata-vision-hip.exe'})) | Where-Object {$_})
 $manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2','qwen4exp');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
-    capability_scope=@{gpu_count=1;kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=$false;
+    capability_scope=@{gpu_count=1;kv=$polyKv;max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=($batchMtpKv.Count -gt 0);qwen4_batch_mtp_kv_formats=$batchMtpKv;
         inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
     validation='provenance/validation.json records configurations actually qualified; packaging alone is not runtime qualification'}
+if($inklingQ4) { $manifest.capability_scope.inkling2.q4_0=@{max_concurrency=1;minimum_sm=80;flash=$true} }
 if($visionWorkers.Count) { $manifest.vision_workers=@($visionWorkers) }
 if($Backend -eq 'hip') { $manifest.hip_archs=$archList; if($RocmVersion) { $manifest.rocm_version=$RocmVersion } }
 elseif($CudaArchs) { $manifest.cuda_archs=@($CudaArchs -split '[;,\s]+' | Where-Object {$_}) }

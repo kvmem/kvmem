@@ -146,6 +146,10 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         raise ValueError('MaxTokens must be in [0,Context]')
     if not 0 <= p.get('ThinkingBudget', 0) <= p['Context']:
         raise ValueError('ThinkingBudget must be in [0,Context]')
+    if p.get('KvType') == 'q4_0':
+        raise ValueError('Inkling Q4_0 KV requires Windows CUDA SM80+. The Linux console launches PolyStrata on HIP.')
+    if p.get('KvType') == 'nvfp4':
+        raise ValueError('NVFP4 KV requires Qwen4 on CUDA SM80+. The Linux console launches PolyStrata on HIP.')
     if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k'):
         raise ValueError('PolyStrata KV formats are f16, q8_0, int8 or int8k')
     tokens = token_settings('polystrata', p, p.get('BlockTokens', 32))

@@ -115,6 +115,12 @@ def supports_inkling_fp8(capabilities):
     return isinstance(formats, list) and 'fp8' in formats
 
 
+def supports_inkling_q4(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('inkling2_loop') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'q4_0' in formats
+
+
 def supports_inkling_q8(capabilities):
     models = capabilities.get('model_kv_formats')
     formats = models.get('inkling2_loop') if isinstance(models, dict) else None
@@ -124,6 +130,12 @@ def supports_inkling_q8(capabilities):
 def supports_qwen4(capabilities):
     arches = capabilities.get('model_architectures')
     return isinstance(arches, list) and 'qwen4exp' in arches
+
+
+def supports_qwen4_nvfp4(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('qwen4exp') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'nvfp4' in formats
 
 
 def supports_qwen4_dmtp(capabilities):
@@ -161,6 +173,17 @@ def require_launch_features(capabilities, parameters):
             and capabilities.get('qwen4_batch_mtp') is not True):
         raise ValueError('当前 PolyStrata 后端不支持 Qwen4 并发 MTP，请更新后端。 / '
                          'Update the PolyStrata worker to use Qwen4 --batch-mtp')
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q4_0':
+        if (parameters.get('ModelArchitecture', 'inkling2_loop') not in ('inkling2_loop', 'inkling2')
+                or parameters.get('Concurrency', 1) != 1 or not supports_inkling_q4(capabilities)):
+            raise ValueError('Q4_0 KV requires Inkling 2 Mini, a Windows CUDA worker with Q4_0 support and concurrency 1')
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'nvfp4':
+        if '--batch-mtp' in (parameters.get('WorkerArgs') or []):
+            formats = capabilities.get('qwen4_batch_mtp_kv_formats')
+            if not isinstance(formats, list) or 'nvfp4' not in formats:
+                raise ValueError('Update the PolyStrata worker to use NVFP4 with Qwen4 --batch-mtp')
+        if parameters.get('ModelArchitecture', 'qwen4exp') != 'qwen4exp' or not supports_qwen4_nvfp4(capabilities):
+            raise ValueError('NVFP4 KV requires Qwen4 and a PolyStrata CUDA worker with NVFP4 KV support (SM80+)')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
     if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'

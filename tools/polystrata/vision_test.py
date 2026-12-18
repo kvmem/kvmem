@@ -43,7 +43,7 @@ def main():
     parser.add_argument("--draft-model", type=Path)
     parser.add_argument("--dmtp-dir", type=Path)
     parser.add_argument("--vision-elastic", action="store_true")
-    parser.add_argument("--kv-type",choices=("f16","q8_0"),default="f16")
+    parser.add_argument("--kv-type",choices=("f16","q8_0","nvfp4"),default="f16")
     parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--image",type=Path,help="existing CODE-7319 PNG fixture; avoids the optional Pillow dependency")
     args = parser.parse_args()

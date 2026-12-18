@@ -762,11 +762,13 @@ class Inspection:
             self.report['model']['default_reasoning_effort'] = effort_info['default']
             if effort_info.get('coeffs'):
                 self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
-        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
+        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0', 'nvfp4'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0', 'q4_0'), 'inkling2': ('f16', 'fp8', 'q8_0', 'q4_0')}
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and arch in poly_kv:
             allowed = poly_kv[arch]
+            if self.p.get('Concurrency', 1) > 1 and 'q4_0' in allowed:
+                allowed = tuple(fmt for fmt in allowed if fmt != 'q4_0')
             self.report['model']['kv_types'] = list(allowed)
             kv=self.p.get('KvType','f16')
             if kv not in allowed:

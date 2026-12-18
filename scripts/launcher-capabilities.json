@@ -244,7 +244,13 @@
         },
         "mtp": {
           "solo": true,
-          "batch": false,
+          "batch": true,
+          "batch_opt_in": true,
+          "batch_architectures": ["qwen4exp"],
+          "batch_backend": "cuda",
+          "batch_kv": ["q8_0", "nvfp4"],
+          "batch_recall": "legacy",
+          "batch_draft": "embedded",
           "drafts": [
             0,
             1,
@@ -280,24 +286,34 @@
           "architectures": [
             "qwen35moe",
             "qwen4exp",
-            "gemma4"
+            "gemma4",
+            "inkling2_loop",
+            "inkling2"
           ],
           "max_concurrency": 8,
           "kv": [
             "f16",
             "q8_0",
             "int8",
-            "int8k"
+            "int8k",
+            "nvfp4",
+            "fp8",
+            "q4_0"
           ],
+          "q4_0": {"backend": "cuda", "platform": "windows", "minimum_sm": 80, "max_concurrency": 1, "flash": true},
+          "nvfp4": {"backend": "cuda", "minimum_sm": 80},
           "max_devices": 1,
           "kv_by_architecture": {
+            "inkling2_loop": ["f16", "fp8", "q8_0", "q4_0"],
+            "inkling2": ["f16", "fp8", "q8_0", "q4_0"],
             "qwen35moe": [
               "f16",
               "q8_0"
             ],
             "qwen4exp": [
               "f16",
-              "q8_0"
+              "q8_0",
+              "nvfp4"
             ],
             "gemma4": [
               "f16",

@@ -45,9 +45,28 @@ avoiding mmap readahead amplification (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to 
 `--ple-mmap`, set `STRATA_POLY_AUTO_PLE_DIRECT=0`, or set `STRATA_PLE_DIRECT=0|1|auto` explicitly
 to override prefill PLE selection; direct `strata-poly` invocations keep upstream's opt-in default.
 
-Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) use F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
-Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
-and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
+Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) support F16 and Q8_0 for KVMem.
+Qwen4 also supports native NVFP4 on NVIDIA CUDA SM80+ with Legacy or Layerwise recall.
+Select `nvfp4` in the console, pass `--kv-type nvfp4` to `tools/polystrata/server.py`
+or use `--kv nvfp4` with `strata-poly`. The worker must advertise `nvfp4` under
+`model_kv_formats.qwen4exp`. The Linux console uses HIP. For concurrent drafting see [Qwen4 batch MTP](#qwen4-batch-mtp-opt-in).
+
+Each 256-element KV head stores 128 bytes of packed E2M1 and 16 bytes of UE4M3 scales.
+Two KV heads use 576 bytes per token per attention layer for K and V together.
+QSA pools and recurrent checkpoints are accounted separately. The `--dmtp-weights`
+option controls draft weights independently. Upstream `k8v4` belongs to the separate
+`strata` engine for Qwen3.8-Flash-Next and is unavailable in `strata-poly`.
+
+To check the packed layout and sampled attention without model weights, build and run
+`poly_kvmem_layerwise_test` and `poly_kvmem_kernel_test`. With a local Qwen4 GGUF,
+set `STRATA_GPU_EXPERTS` to a fixed positive count that fits and run
+`poly_kvmem_layerwise_model_test MODEL.gguf nvfp4 32` and repeat with `64`.
+For a model with embedded MTP, use `poly_kvmem_mtp_test MODEL.gguf --nvfp4`
+with `STRATA_POLY_WIDE_MMA=0` for byte comparisons.
+
+Gemma 4 uses F16, int8 or int8k.
+Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0,
+FP8 E4M3 and single-sequence Q4_0 KV on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
 
@@ -158,9 +177,15 @@ is equivalent to passing the batch flag. Remove both to disable batch MTP.
 Use `--mtp-drafts 0` with neither override to disable all MTP in the wrapper.
 
 This path requires one CUDA device, Qwen4 with its own embedded head,
-legacy recall, Q8_0 KV and at least two prefill rows per slot. External
+legacy recall, Q8_0 or NVFP4 KV and at least two prefill rows per slot. External
 draft models and DMTP are unsupported. No active-request threshold changes
 the user's choice. The existing solo path can still use its full window.
+For NVFP4 use `--kv-type nvfp4 --mtp-drafts 3 --concurrency 4 --batch-mtp`.
+The worker must also list `nvfp4` under `qwen4_batch_mtp_kv_formats`. Older
+workers with only `qwen4_batch_mtp` retain Q8_0 support. NVFP4 requires CUDA
+SM80+ and the model's embedded head. With the Windows launcher use
+`-KvType nvfp4 -MtpDrafts 3 -Concurrency 4 -WorkerArgs @('--batch-mtp')`.
+
 In a batch each eligible slot proposes at most one token. A slot near a
 stop, a hold or a memory limit can verify just its ordinary input.
 Only accepted rows advance recurrent state, KV, page statistics and
@@ -230,7 +255,7 @@ rounding rules. The host tests check every finite binary16 value and rounding bo
 The patch series extends `native-layerwise` with `qsa-indexer` and `layerwise-mtp-pins`.
 Legacy remains the default in the worker, launcher and UI. Discovering
 Layerwise support leaves the selected strategy unchanged. The profile qualifies
-one CUDA device, one active text or vision request, `qwen4exp`, F16 or Q8_0 KV,
+one CUDA device, one active text or vision request, `qwen4exp`, F16, Q8_0 or NVFP4 KV,
 32/64-token pages, RAM history and ordinary decoding, MTP or DMTP. The managed owner
 uses original logical RoPE positions and eager execution. Check
 `--kvmem-capabilities` on the actual worker. Look for
@@ -629,8 +654,21 @@ and throughput depend on the workload and expert residency.
 ## Inkling 2 Mini
 
 Select **PolyStrata · Inkling 2 Mini** with a Mainline_Support (`inkling2_loop`)
-or Unsloth (`inkling2`) GGUF. On one Windows CUDA or AMD HIP GPU, FP16/FP8
-decoding supports up to eight active requests and 16 retained conversations,
+or Unsloth (`inkling2`) GGUF. On Windows CUDA, choose `q4_0` in the KV
+selector or pass `--kv-type q4_0 --concurrency 1 --mtp-drafts 0` to the
+wrapper. Use `-KvType q4_0 -Concurrency 1` in PowerShell or `--kv q4_0`
+with the native worker. This requires NVIDIA SM80+, Inkling Flash Attention
+and a worker listing `q4_0` under `model_kv_formats.inkling2_loop`. Leave
+`STRATA_INK_FLASH` enabled. Retained sessions can share one active slot.
+
+For Mini's eight heads of dimension 128, each Q4_0 key or value row stores
+512 bytes of packed codes and 64 bytes of FP16 scales. Together K and V use
+1,152 bytes per token per full-attention layer, down from 2,176 in Q8_0.
+The native archive stores these rows unchanged. Physical GPU page rounding
+and recurrent checkpoints affect total memory separately.
+
+FP16 decoding on Windows CUDA or AMD HIP, and FP8 on Windows CUDA,
+support up to eight active requests and 16 retained conversations,
 subject to the configured GPU and host-memory budgets and worker capabilities
 (`--kv q8_0` runs one active sequence at a time and serializes concurrent
 requests). Each active slot advances on its own KV and recurrent state.
@@ -781,7 +819,7 @@ cases; sparse question latency still includes state restoration and Query replay
 The backend provides bounded Query/replay, resident-only Pressure on tool
 continuations, process-shared RAM/SSD history storage, native concurrent sequences,
 solo MTP and CPU/GPU vision. Batch execution uses ordinary decode.
-See [launch and package instructions](multi-backend.md#polystrata-qwen35moe-接入2026-10-22-源码).
+See [launch and package instructions](multi-backend.md#polystrata-接入).
 
 The mainline adaptation preserves independent scorer, graph and LRFU controls.
 The console checks the native worker's capability response before launching the

@@ -197,9 +197,13 @@ H 必须容纳所有并发 lane 的基本工作区，H+D 还需为换页预留�
 快速 prefill 的新增 RK 格式与图片准入仅移除额外门禁，复用原生内核，验收范围见 [快速prefill准入补测](fast-prefill-admission-validation-20261006.md)。该开关影响符合原生路由条件的 prompt Attention，不负责并行 prefill，其他 KV 仍用各自原有路径。
 
 
-## PolyStrata qwen35moe 接入（2026-10-22 源码）
+## PolyStrata 接入
 
-当前源码固定 PolyStrata `v0.2.20-poly.10` / `df2c3ff3002c`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、`Qwen4-35B-A3B`（`qwen4exp`，F16/Q8_0 KV，QSA indexer + PLE 状态归档与内嵌 MTP）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
+当前源码固定 PolyStrata `v0.2.20-poly.15` / `d729601e0ee3`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、`Qwen4-35B-A3B`（`qwen4exp`，F16/Q8_0 KV，CUDA SM80+ 另支持 NVFP4 KV，QSA indexer + PLE 状态归档与内嵌 MTP）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV 和单路 Q4_0 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
+
+Qwen4 在支持的 CUDA 后端上可将控制台的 KV 格式设为 `nvfp4`，也可用 PowerShell 参数 `-KvType nvfp4` 或 Python 参数 `--kv-type nvfp4`。Legacy 和 Layerwise 都支持，控制台预设仍使用 `q8_0`。Qwen4 在单卡 CUDA、Legacy 召回和内置 MTP 下可用 `--kv-type nvfp4 --concurrency 4 --mtp-drafts 3 --batch-mtp`。新 worker 需要在 `qwen4_batch_mtp_kv_formats` 声明 `nvfp4`，原先的 `q8_0` 组合保持可用。上游的 `k8v4` 仅在独立的 `strata` 引擎中提供，KVMem 使用的 `strata-poly` 没有这个选项。
+
+Inkling 2 Mini 的 Q4_0 KV 需要 Windows CUDA、SM80 及以上显卡、启用 Flash Attention，并将并发数设为 1。控制台选择 `q4_0`，或在 Python 启动参数中使用 `--kv-type q4_0 --concurrency 1 --mtp-drafts 0`。可保留多个历史会话。
 
 统一启动器和直接 Python 入口均可省略 Tokenizer：第一次启动从所选 GGUF 本地导出完整 tokenizer 与 chat template，缓存在用户本地 KVMem 目录中，不下载模型或修改模型目录。缓存按模型绝对路径、大小、修改时间、头部摘要及导出器版本隔离，并校验导出文件；显式 Tokenizer 仍要求完整的同模型导出。DryRun 只展示计划，不创建缓存。控制台的 Python、frontend、图像 worker、ROCm 运行库目录等可选路径留空时自动解析运行包内默认位置。
 

@@ -422,12 +422,12 @@ class ConsoleTests(unittest.TestCase):
         for level in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
             with self.subTest(level=level):
                 self.assertEqual(console.normalize({'schema_version':1,'parameters':{**value['parameters'],'ThinkingMode':'on','ReasoningEffort':level}},['polystrata'])['parameters']['ReasoningEffort'],level)
-        for kv in ('f16','q8_0','int8','int8k','fp8'):
+        for kv in ('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0'):
             with self.subTest(kv=kv):
                 parameters={**value['parameters'],'KvType':kv,'SpeculativeMode':'none','DraftTokens':0}
                 self.assertEqual(console.normalize({'schema_version':1,'parameters':parameters},['polystrata'])['parameters']['KvType'],kv)
         for invalid in ({'DraftTokens':4},{'DraftModel':'draft.gguf'},{'DraftPolicy':'unknown'},
-                        {'KvType':'q4_0'},{'Gpu':'GPU-12345678,GPU-87654321'},
+                        {'KvType':'q5_0'},{'KvType':'k8v4'},{'Gpu':'GPU-12345678,GPU-87654321'},
                         {'ReasoningEffort':'invalid_level'},{'ThinkingMode':'on','ReasoningEffort':'none'}):
             with self.subTest(invalid=invalid),self.assertRaises(ValueError):
                 console.normalize({'schema_version':1,'parameters':{**value['parameters'],**invalid}},['polystrata'])

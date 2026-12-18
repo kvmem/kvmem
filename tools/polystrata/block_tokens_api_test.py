@@ -16,7 +16,7 @@ def main():
         ap.add_argument('--'+name,type=Path,required=True)
     ap.add_argument('--gpu',required=True)
     ap.add_argument('--block-tokens',type=int,choices=(32,64),required=True)
-    ap.add_argument('--kv-type',choices=('f16','q8_0'),default='q8_0')
+    ap.add_argument('--kv-type',choices=('f16','q8_0','nvfp4','q4_0'),default='q8_0')
     ap.add_argument('--draft-model',type=Path)
     ap.add_argument('--mtp-drafts',type=int,choices=range(4),default=2)
     ap.add_argument('--host-mib',type=int,default=512)
@@ -30,6 +30,8 @@ def main():
          '--context',str(a.context),'--budget','2048','--reserve','512','--prefill','128','--host-mib',str(a.host_mib),
          '--sink','64','--recent','64','--mtp-drafts',str(a.mtp_drafts),'--retained-sessions','4',
          '--log',str(native),'--','--threads','8','--stage-mib','512','--tail-skip','0','--expert-swaps','0']
+    if a.kv_type=='q4_0':
+        at=cmd.index('--');cmd[at:at]=['--thinking-mode','off','--verify-transfers']
     if a.draft_model:
         at=cmd.index('--');cmd[at:at]=['--draft-model',str(a.draft_model)]
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -50,6 +52,8 @@ def main():
                     time.sleep(.25)
             result['props']=req('/props')
             assert result['props']['kvmem']['block_tokens']==a.block_tokens,result['props']
+            assert result['props']['kvmem']['kv_type']==a.kv_type,result['props']
+            model=req('/v1/models')['data'][0]['id']
             document='Reference material:\n'+''.join(
                 'Project Atlas access key: MARBLE-4827.\n' if i==70 else
                 f'Record {i}: Project Cedar-{i} inspection date 2031-04-19; serial REF-{i:05d}.\n'
@@ -58,7 +62,7 @@ def main():
             messages=[{'role':'system','content':'When I send reference material, acknowledge only with Received. Answer my subsequent question using that material.'},
                       {'role':'user','content':document}]
             def turn():
-                body={'model':'kvmem-polystrata-qwen35','messages':messages,'temperature':0,'max_tokens':32,
+                body={'model':model,'messages':messages,'temperature':0,'max_tokens':32,
                       'chat_template_kwargs':{'enable_thinking':False}}
                 start=time.monotonic();response=req('/v1/chat/completions',body)
                 result['turns'].append({'request':json.loads(json.dumps(body)),'response':response,'seconds':time.monotonic()-start})

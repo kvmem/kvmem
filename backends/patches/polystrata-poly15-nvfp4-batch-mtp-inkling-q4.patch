@@ -1,0 +1,390 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 845d8e09e493deaedf9771868863ddfc7e6cb8b7..8d6edc0c9a4072ca32eb30b174b070532e3bb4f3 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4935,8 +4935,15 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0)
+             throw std::runtime_error("KVMem Inkling 2 on HIP requires FP16 or Q8_0 KV");
+ #else
+-        if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kFp8 && o.kv_format != KvFmt::kQ8_0)
+-            throw std::runtime_error("KVMem Inkling 2 requires FP16, FP8 or Q8_0 KV");
++        if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kFp8 &&
++            o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0)
++            throw std::runtime_error("KVMem Inkling 2 requires FP16, FP8, Q8_0 or Q4_0 KV");
++#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
++        if (o.kv_format == KvFmt::kQ4_0)
++            throw std::invalid_argument("KVMem Inkling Q4_0 requires Windows CUDA");
++#endif
++        if (o.kv_format == KvFmt::kQ4_0 && o.batch > 0)
++            throw std::invalid_argument("KVMem Inkling Q4_0 requires a single active sequence (omit --batch)");
+ #endif
+         if (o.expert_gpu >= 0)
+             throw std::runtime_error("KVMem Inkling 2 requires one GPU");
+@@ -4949,8 +4956,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+     }
+     if (o.memory.budget && !o.layer_split.empty())
+         throw std::runtime_error("KVMem layer splitting is not qualified; select one GPU");
+-    if (o.memory.budget && o.kv_format == KvFmt::kQ4_0)
+-        throw std::invalid_argument("--kv q4_0 cannot be combined with KVMem");
++    if (o.memory.budget && o.kv_format == KvFmt::kQ4_0 && !kvmem_inkling)
++        throw std::invalid_argument("KVMem --kv q4_0 requires Inkling 2 Mini on Windows CUDA");
+     const char* env_dmtp_open = std::getenv("STRATA_POLY_DMTP_DIR");
+     const bool has_dmtp_open = !o.dmtp_dir.empty() || (env_dmtp_open && *env_dmtp_open);
+     if (o.memory.budget && o.batch_mtp) {
+@@ -4959,10 +4966,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+ #else
+         if (!qwen4 || o.batch < 2 || o.batch > 8 || !o.memory.mtp || !o.draft || !o.draft_model.empty() ||
+             o.window < 2 || o.window > 4 || o.memory.reserve < 2 || o.prompt_batch < 2 * o.batch ||
+-            o.kv_format != KvFmt::kQ8_0 || o.memory.layerwise() || has_dmtp_open ||
++            (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kNvfp4) || o.memory.layerwise() || has_dmtp_open ||
+             !o.layer_split.empty() || o.expert_gpu >= 0)
+             throw std::invalid_argument("KVMem --batch-mtp needs Qwen4, embedded MTP, --batch 2..8, "
+-                                        "Q8_0 KV, legacy recall and a single CUDA device");
++                                        "Q8_0 or NVFP4 KV, legacy recall and a single CUDA device");
+ #endif
+     }
+     // Do not let an inherited environment override the declared Layerwise draft owner.
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index 02d7113e0373e1cd2f61793851629f2d84b67bbb..6304c3b20c0615f7e33926c753f1bf336c4b6af7 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -3694,7 +3694,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
+             kvmem_inkling_page_mass(q_, S.keys, rr_, fp(B.rel_bias), B.extent, memory_pages_, n_head_, n_kv_,
+                 samples, memory_config_, memory_samples_, memory_mass_, memory_page_stride_, memory_planes_, block,
+                 st_, score_, score_n_,
+-                kv8_ ? InklingKvMode::Fp8 : kvq8_ ? InklingKvMode::Q8_0 : InklingKvMode::F16);
++                kv8_ ? InklingKvMode::Fp8 : kvq8_ ? InklingKvMode::Q8_0 :
++                kvq4_ ? InklingKvMode::Q4_0 : InklingKvMode::F16);
+     }
+ #endif
+     lin(B.wo, att_, aoraw_, n, att_q8 ? xqo_ : nullptr);
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 6f3cc7ba47d16f980140f10474da54195909ffc9..4b42a4880170a3d823b5c15eaed444c7cdba9055 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -153,24 +153,27 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+     // after the option pass must fail here rather than run a cache KVMem cannot read or map.
+     require(!engine.opt_.basinkv, "KVMem cannot run with BasinKV: its layers hold no KV planes");
+     require(engine.opt_.kv_resident <= 0, "KVMem controls KV residency and cannot run with --kv-resident");
+-    require(engine.opt_.kv_format != KvFmt::kQ4_0, "KVMem has no Q4_0 payload layout");
+     require(engine.opt_.layer_split.empty() && !engine.split_, "KVMem requires a single GPU");
+     const auto& arch = engine.gg_->get("general.architecture")->s;
+     const bool gemma = arch == "gemma4", inkling = arch == "inkling2_loop" || arch == "inkling2", qwen4 = arch == "qwen4exp";
+     const bool nvfp4 = engine.opt_.kv_format == KvFmt::kNvfp4;
+     require(!nvfp4 || (qwen4 && dim && dim % kKvNvfp4Group == 0 && dim <= 256),
+             "KVMem NVFP4 requires Qwen4 with G16-compatible heads");
++    const bool inkling_q4 = engine.opt_.kv_format == KvFmt::kQ4_0;
++    require(!inkling_q4 || (inkling && dim == 128), "KVMem Q4_0 requires Inkling 2 Mini");
+     const bool fp8 = inkling && engine.opt_.kv_format == KvFmt::kFp8;
+     const bool inkling_q8 = inkling && engine.opt_.kv_format == KvFmt::kQ8_0;
+     descriptor_.identity = {"polystrata", "974552f+kvmem-v2",
+         std::filesystem::absolute(engine.opt_.model).string(),
++        inkling_q4 ? "inkling2-loop-q4_0-v1" :
+         inkling ? (fp8 ? "inkling2-loop-fp8-v1" : inkling_q8 ? "inkling2-loop-q8_0-v1" : "inkling2-loop-f16-v1") :
+         gemma ? "gemma4-swa-v1" : qwen4 ? "qwen4-gdn-ple-f32-v1" : "qwen35-gdn-f32-v1"};
+     auto& layout = descriptor_.layout;
+     const bool q8 = !inkling && (engine.opt_.kv_format == KvFmt::kQ8_0 || engine.opt_.kv_format == KvFmt::kInt8 || engine.opt_.kv_format == KvFmt::kInt8K);
+     const bool mixed = !inkling && engine.opt_.kv_format == KvFmt::kInt8K;
+     const bool has_idx = std::any_of(planes_.begin(), planes_.end(), [](const KvmemPlane& p) { return p.idx_pool != nullptr; });
+-    layout.format = inkling ? (fp8 ? "polystrata-inkling2-native-fp8-v1" :
++    layout.format = inkling_q4 ? "polystrata-inkling2-native-q4_0-v1" :
++        inkling ? (fp8 ? "polystrata-inkling2-native-fp8-v1" :
+         inkling_q8 ? "polystrata-inkling2-native-q8_0-v1" : "polystrata-inkling2-native-f16-v1") :
+         gemma ? (mixed ? "polystrata-gemma4-native-int8k-v1" :
+         q8 ? "polystrata-gemma4-native-int8-v1" : "polystrata-gemma4-native-f16-v1") :
+@@ -192,9 +195,9 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+             const size_t row = ink_kv8_row(kv_heads_, dim_);
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,row,alignof(float));
+             add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,row,alignof(float));
+-        } else if (inkling_q8) {
+-            // Inkling Q8_0 stores each row's int8 codes followed by per-32 half scales together.
+-            const size_t row = ink_kvq8_row(kv_heads_, dim_);
++        } else if (inkling_q8 || inkling_q4) {
++            // Inkling keeps codes and per-32 half scales in one contiguous row for each K or V.
++            const size_t row = inkling_q4 ? ink_kvq4_row(kv_heads_, dim_) : ink_kvq8_row(kv_heads_, dim_);
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,row,alignof(uint16_t));
+             add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,row,alignof(uint16_t));
+         } else native_kv_planes(plane,key_width_,block_tokens,q8,mixed,add,
+diff --git a/engine/src/poly/kvmem_capture.cu b/engine/src/poly/kvmem_capture.cu
+index 216b2e07d3a72cb6ca02c0c4b87bbb1ba5f7b983..00e80919655b83d81ec03d2f5a0c089206cb09aa 100644
+--- a/engine/src/poly/kvmem_capture.cu
++++ b/engine/src/poly/kvmem_capture.cu
+@@ -204,7 +204,7 @@ struct InklingBias {
+     int extent, first_sample, sample_count;
+     size_t row_bytes;
+ };
+-template<int BlockTokens,int Dim,bool Quantized,int Group,bool Inkling=false,int InklingKv=0>
++template<int BlockTokens,int Dim,bool Quantized,int Group,bool Inkling=false,InklingKvMode InklingKv=InklingKvMode::F16>
+ __global__ void page_mass_warp_parts(const float* q,const uint16_t* keys,Kvq8 quant,int heads,int kv_heads,
+     const int64_t* cfg,const int32_t* map,float2* parts,int stride,float scale,InklingBias bias = {}) {
+     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5,pages=int(cfg[4]);
+@@ -237,28 +237,34 @@ __global__ void page_mass_warp_parts(const float* q,const uint16_t* keys,Kvq8 qu
+                 const size_t base=size_t(key)*(Quantized && quant.rs ? quant.rs : size_t(kv_heads)*Dim)+size_t(kv)*Dim;
+                 const uint8_t* fp8_codes = nullptr;
+                 float fp8_scale = 0;
+-                const int8_t* q8_codes = nullptr;
+-                const uint16_t* q8_scales = nullptr;
+-                if constexpr (InklingKv == 1) {
++                const uint8_t* codes = nullptr;
++                const uint16_t* scales = nullptr;
++                if constexpr (InklingKv == InklingKvMode::Fp8) {
+                     const auto* r = reinterpret_cast<const uint8_t*>(keys) + size_t(key)*bias.row_bytes;
+                     fp8_codes = r + size_t(kv)*Dim;
+                     fp8_scale = reinterpret_cast<const float*>(r + size_t(kv_heads)*Dim)[kv];
+-                } else if constexpr (InklingKv == 2) {
++                } else if constexpr (InklingKv == InklingKvMode::Q8_0 || InklingKv == InklingKvMode::Q4_0) {
++                    constexpr int head_bytes = InklingKv == InklingKvMode::Q4_0 ? Dim/2 : Dim;
+                     const auto* r = reinterpret_cast<const uint8_t*>(keys) + size_t(key)*bias.row_bytes;
+-                    q8_codes = reinterpret_cast<const int8_t*>(r) + size_t(kv)*Dim;
+-                    q8_scales = reinterpret_cast<const uint16_t*>(r + size_t(kv_heads)*Dim) + (size_t(kv)*Dim >> 5);
++                    codes = r + size_t(kv)*head_bytes;
++                    scales = reinterpret_cast<const uint16_t*>(r + size_t(kv_heads)*head_bytes) + size_t(kv)*(Dim/32);
+                 }
+                 #pragma unroll
+                 for(int d=lane;d<Dim;d+=32) {
+                     const size_t at=base+d;
+                     float k;
+ #if !defined(__HIPCC__)
+-                    if constexpr (InklingKv == 1)
++                    if constexpr (InklingKv == InklingKvMode::Fp8)
+                         k = __half2float(__half(__nv_cvt_fp8_to_halfraw(fp8_codes[d], __NV_E4M3))) * fp8_scale;
+                     else
+ #endif
+-                    if constexpr (InklingKv == 2)
+-                        k = float(q8_codes[d]) * __half2float(__ushort_as_half(q8_scales[d >> 5]));
++                    if constexpr (InklingKv == InklingKvMode::Q4_0) {
++                        // Inkling pairs elements i and i+16 within each 32-value block.
++                        const int pair = codes[(d >> 5)*16 + (d & 15)];
++                        const int code = (d & 16) ? pair >> 4 : pair & 15;
++                        k = float(code - 8) * __half2float(__ushort_as_half(scales[d >> 5]));
++                    } else if constexpr (InklingKv == InklingKvMode::Q8_0)
++                        k = float(reinterpret_cast<const int8_t*>(codes)[d]) * __half2float(__ushort_as_half(scales[d >> 5]));
+                     else
+                         k = Quantized ? float(quant.codes[at])*__half2float(reinterpret_cast<const __half*>(quant.scales)[at/32])
+                                       : __half2float(reinterpret_cast<const __half*>(keys)[at]);
+@@ -455,7 +461,7 @@ void kvmem_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim,int
+     else throw std::invalid_argument("KVMem block tokens must be 32 or 64");
+ }
+ 
+-template<int InklingKv>
++template<InklingKvMode InklingKv>
+ void inkling_page_mass(const float* query,const uint16_t* keys,const float* relative,const float* bias,
+     int extent,const int64_t* logical_pages,int heads,int kv_heads,int rows,const int64_t* cfg,
+     const int32_t* samples,float* mass,int stride,int slots,int block_tokens,void* stream,
+@@ -467,8 +473,9 @@ void inkling_page_mass(const float* query,const uint16_t* keys,const float* rela
+     auto* parts = reinterpret_cast<float2*>(scratch);
+     const auto st = static_cast<cudaStream_t>(stream);
+     const float scale = 1.f/std::sqrt(128.f);
+-    const size_t row_bytes = InklingKv == 1 ? ink_kv8_row(kv_heads, 128)
+-                           : InklingKv == 2 ? ink_kvq8_row(kv_heads, 128) : 0;
++    const size_t row_bytes = InklingKv == InklingKvMode::Fp8 ? ink_kv8_row(kv_heads, 128)
++                           : InklingKv == InklingKvMode::Q8_0 ? ink_kvq8_row(kv_heads, 128)
++                           : InklingKv == InklingKvMode::Q4_0 ? ink_kvq4_row(kv_heads, 128) : 0;
+     for (int offset = 0; offset < rows; offset += step) {
+         const int count = std::min(step, rows-offset);
+         const InklingBias extra{relative,bias,logical_pages,extent,offset,count,row_bytes};
+@@ -488,18 +495,22 @@ void kvmem_inkling_page_mass(const float* query,const uint16_t* keys,const float
+     float* scratch,size_t scratch_floats,InklingKvMode kv_mode) {
+     switch (kv_mode) {
+     case InklingKvMode::F16:
+-        inkling_page_mass<0>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
++        inkling_page_mass<InklingKvMode::F16>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
+                              stride,slots,block_tokens,stream,scratch,scratch_floats);
+         return;
+     case InklingKvMode::Q8_0:
+-        inkling_page_mass<2>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
++        inkling_page_mass<InklingKvMode::Q8_0>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
++                             stride,slots,block_tokens,stream,scratch,scratch_floats);
++        return;
++    case InklingKvMode::Q4_0:
++        inkling_page_mass<InklingKvMode::Q4_0>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
+                              stride,slots,block_tokens,stream,scratch,scratch_floats);
+         return;
+     case InklingKvMode::Fp8:
+ #if defined(__HIPCC__)
+         throw std::invalid_argument("Inkling FP8 page mass requires CUDA");
+ #else
+-        inkling_page_mass<1>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
++        inkling_page_mass<InklingKvMode::Fp8>(query,keys,relative,bias,extent,logical_pages,heads,kv_heads,rows,cfg,samples,mass,
+                              stride,slots,block_tokens,stream,scratch,scratch_floats);
+         return;
+ #endif
+diff --git a/engine/src/poly/kvmem_capture.hpp b/engine/src/poly/kvmem_capture.hpp
+index eca3fdf469b0254b7613ecf03cfa0b067fc8fcfc..ac371deca3ace75fc77bdfdd25b91b8edba75836 100644
+--- a/engine/src/poly/kvmem_capture.hpp
++++ b/engine/src/poly/kvmem_capture.hpp
+@@ -24,7 +24,7 @@ void kvmem_qsa_page_mass(const float* query,const uint16_t* keys,Kvq8 q8,int dim
+     int rows,const int64_t* cfg,const int32_t* samples,float* mass,int stride,int block_tokens,void* stream,
+     const int32_t* ids,const int32_t* counts,int cap,int offset,int chunk,float attention_scale,const uint8_t* nvfp4=nullptr);
+ 
+-enum class InklingKvMode : int { F16 = 0, Fp8 = 1, Q8_0 = 2 };
++enum class InklingKvMode : int { F16 = 0, Fp8 = 1, Q8_0 = 2, Q4_0 = 3 };
+ 
+ // Inkling conditional attention mass over visible KV pages (the non-KV sink is excluded).
+ void kvmem_inkling_page_mass(const float* query,const uint16_t* keys,const float* relative,const float* bias,
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 63ad74dba380fd735dd631d9bcc68c20fe57a6a3..ce8db880425c4d86d25f37d5b17920421da63cf3 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -4132,6 +4132,7 @@ int serve(Session& ss) {
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+                     engine.kv_format() == int(KvFmt::kNvfp4) ? "nvfp4" :
++                    engine.kv_format() == int(KvFmt::kQ4_0) ? "q4_0" :
+                     engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
+                     engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+@@ -6389,7 +6390,7 @@ void usage() {
+ #endif
+ #ifdef STRATA_KVMEM
+     std::fprintf(stderr,
+-        "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8/NVFP4 KV, native batch 1..8):\n"
++        "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q4/Q8/FP8/INT8/NVFP4 KV, native batch 1..8):\n"
+         "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
+         "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
+         "  --kvmem-layerwise-query-scorer mean_k|qsa_indexer (default mean_k)\n"
+@@ -6412,7 +6413,7 @@ void usage() {
+         "  --kvmem-history-reuse (opt-in current conversation prefix and state reuse)\n"
+         "  --kvmem-mtp (opt-in drafting; Inkling DSpark requires --draft-model; --window 2..4, no --no-draft)\n"
+         "  --batch N (single-GPU native slots; solo execution can resume MTP)\n"
+-        "  --batch-mtp (opt in to one draft per active Qwen4 CUDA slot, 2..8 slots, Q8_0 KV)\n"
++        "  --batch-mtp (opt in to one draft per active Qwen4 CUDA slot, 2..8 slots, Q8_0 or NVFP4 KV)\n"
+         "  --kvmem-disk-path DIR --kvmem-disk-mib N (optional process-local SSD backing)\n"
+         "  --kvmem-sessions N (1..16 retained histories including the GPU owner; requires reuse for N>1)\n"
+         "  KVMem without MTP requires --window 1 --no-draft --lookup 0.\n");
+@@ -6895,16 +6896,22 @@ int main(int argc, char** argv) {
+         constexpr bool qwen4_nvfp4 = true;
+ #else
+         constexpr bool qwen4_nvfp4 = false;
++#endif
++#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++        constexpr bool inkling2_q4 = true;
++#else
++        constexpr bool inkling2_q4 = false;
+ #endif
+         std::string capabilities = kvmem::launch_capabilities("polystrata", inkling2, inkling2_fp8, inkling2_dspark,
+                                                              inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
+-                                                             inkling2_vision, qwen4, qwen4_nvfp4);
++                                                             inkling2_vision, qwen4, qwen4_nvfp4,
++                                                             inkling2_q4);
+         // The console reads this to know that --kvmem-plan-budget exists and quotes the same fields,
+         // and that external homogeneous MTP GGUFs can override embedded MTP heads.
+         capabilities.insert(capabilities.size() - 1,
+             ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+-        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true)");
++        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
+         const kvmem::LayerwiseOptions limits;
+         capabilities.insert(capabilities.size() - 1,
+             R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
+diff --git a/engine/tools/poly_kvmem_kernel_test.cpp b/engine/tools/poly_kvmem_kernel_test.cpp
+index 37f339164865ac1da5c578cade82b0b3e95978e7..90267c10fe097c998cf937fbc4bcd3cf9e150a1a 100644
+--- a/engine/tools/poly_kvmem_kernel_test.cpp
++++ b/engine/tools/poly_kvmem_kernel_test.cpp
+@@ -540,44 +540,48 @@ int main(int argc,char** argv) {
+                     throw std::runtime_error("packed MeanK statistics changed layer/group layout");
+             cudaFree(device);cudaFree(compact);
+         }
+-        {
+-            // Inkling 2 Q8_0 row layout (contiguous int8 codes then per-32 half scales) with logical page distances.
+-            constexpr int dim = 128, kvheads = 2, heads = 6, rel_dim = 16, extent = 64, block_tokens = 32;
+-            constexpr int count = 96, pages = count / block_tokens, rows = 3;
+-            const size_t row_bytes = strata::poly::ink_kvq8_row(kvheads, dim);
++        for (int block_tokens : {32, 64}) for (bool q4 : {false, true}) {
++            // Exercise both nibbles, multiple KV heads, signed scales and a partially filled last page.
++            constexpr int dim = 128, kvheads = 2, heads = 6, rel_dim = 16, extent = 64;
++            constexpr int pages = 3, rows = 3;
++            const int count = pages * block_tokens - 5;
++            const size_t row_bytes = q4 ? strata::poly::ink_kvq4_row(kvheads, dim)
++                                        : strata::poly::ink_kvq8_row(kvheads, dim);
+             std::vector<float> q_host(size_t(rows) * heads * dim), rel_host(size_t(rows) * heads * rel_dim);
+             std::vector<float> bias_host(size_t(extent) * rel_dim);
+-            std::vector<uint8_t> k_q8(size_t(count) * row_bytes, 0);
++            std::vector<uint8_t> packed_keys(size_t(count) * row_bytes, 0);
+             std::vector<float> k_ref(size_t(count) * kvheads * dim);
+             for (size_t i = 0; i < q_host.size(); ++i) q_host[i] = float(int(i % 23) - 11) / 17.f;
+             for (size_t i = 0; i < rel_host.size(); ++i) rel_host[i] = float(int(i % 13) - 6) / 19.f;
+             for (size_t i = 0; i < bias_host.size(); ++i) bias_host[i] = float(int(i % 17) - 8) / 29.f;
+             for (int r = 0; r < count; ++r) {
+-                uint8_t* dst = k_q8.data() + size_t(r) * row_bytes;
++                uint8_t* dst = packed_keys.data() + size_t(r) * row_bytes;
+                 auto* codes = reinterpret_cast<int8_t*>(dst);
+-                auto* scales = reinterpret_cast<uint16_t*>(dst + size_t(kvheads) * dim);
++                auto* scales = reinterpret_cast<uint16_t*>(dst + size_t(kvheads) * dim / (q4 ? 2 : 1));
+                 for (int blk = 0; blk < kvheads * dim / 32; ++blk) {
+                     const float sc = 0.02f + 0.005f * float((r * 7 + blk) % 11);
+-                    const __half hsc = __float2half(sc);
++                    const __half hsc = __float2half(q4 && blk % 2 ? -sc : sc);
+                     const float asc = __half2float(hsc);
+                     scales[blk] = half_bits(hsc);
+                     for (int j = 0; j < 32; ++j) {
+                         const int idx = blk * 32 + j;
+-                        const int8_t c = int8_t(((r * 13 + idx * 5) % 181) - 90);
+-                        codes[idx] = c;
++                        const int8_t c = q4 ? int8_t((r * 13 + idx * 5 + j / 16) % 16 - 8)
++                                            : int8_t(((r * 13 + idx * 5) % 181) - 90);
++                        if (q4) dst[blk * 16 + j % 16] |= uint8_t((c + 8) << (4 * (j / 16)));
++                        else codes[idx] = c;
+                         k_ref[size_t(r) * kvheads * dim + idx] = float(c) * asc;
+                     }
+                 }
+             }
+             const int64_t logical_pages[pages] = {0, 128, 256};
+-            const int64_t call_logical = 256 + (count - rows);
++            const int64_t call_logical = 256 + (count - rows) % block_tokens;
+             const int64_t call_physical = count - rows;
+             const int64_t cfg_host[7] = {call_logical, call_physical, call_logical, rows, pages, 0, 2};
+             const int32_t sample_host[2] = {0, 2};
+             auto* dq = allocate<float>(q_host.size());
+             auto* dr = allocate<float>(rel_host.size());
+             auto* db = allocate<float>(bias_host.size());
+-            auto* dk = allocate<uint8_t>(k_q8.size());
++            auto* dk = allocate<uint8_t>(packed_keys.size());
+             auto* dp = allocate<int64_t>(pages);
+             auto* dcfg = allocate<int64_t>(7);
+             auto* dsamp = allocate<int32_t>(2);
+@@ -587,7 +591,7 @@ int main(int argc,char** argv) {
+             check(cudaMemcpy(dq, q_host.data(), q_host.size() * sizeof(float), cudaMemcpyHostToDevice));
+             check(cudaMemcpy(dr, rel_host.data(), rel_host.size() * sizeof(float), cudaMemcpyHostToDevice));
+             check(cudaMemcpy(db, bias_host.data(), bias_host.size() * sizeof(float), cudaMemcpyHostToDevice));
+-            check(cudaMemcpy(dk, k_q8.data(), k_q8.size(), cudaMemcpyHostToDevice));
++            check(cudaMemcpy(dk, packed_keys.data(), packed_keys.size(), cudaMemcpyHostToDevice));
+             check(cudaMemcpy(dp, logical_pages, sizeof(logical_pages), cudaMemcpyHostToDevice));
+             check(cudaMemcpy(dcfg, cfg_host, sizeof(cfg_host), cudaMemcpyHostToDevice));
+             check(cudaMemcpy(dsamp, sample_host, sizeof(sample_host), cudaMemcpyHostToDevice));
+@@ -595,7 +599,7 @@ int main(int argc,char** argv) {
+             strata::poly::kvmem_inkling_page_mass(
+                 dq, reinterpret_cast<const uint16_t*>(dk), dr, db, extent, dp, heads, kvheads, 2,
+                 dcfg, dsamp, dmass, pages, 1, block_tokens, nullptr, dscratch, scratch_floats,
+-                strata::poly::InklingKvMode::Q8_0);
++                q4 ? strata::poly::InklingKvMode::Q4_0 : strata::poly::InklingKvMode::Q8_0);
+             std::vector<float> got(2 * pages, 0.f);
+             check(cudaMemcpy(got.data(), dmass, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+             const float scale = 1.f / std::sqrt(float(dim));
+@@ -627,7 +631,7 @@ int main(int argc,char** argv) {
+                     for (int k = 0; k < end; ++k) expected[k / block_tokens] += std::exp(scores[k] - mx) / (denom * heads);
+                 }
+                 for (int p = 0; p < pages; ++p)
+-                    close(got[si * pages + p], float(expected[p]), 1e-4f, "Inkling Q8_0 page mass mismatch");
++                    close(got[si * pages + p], float(expected[p]), 1e-4f, q4 ? "Inkling Q4_0 page mass mismatch" : "Inkling Q8_0 page mass mismatch");
+             }
+             cudaFree(dq); cudaFree(dr); cudaFree(db); cudaFree(dk);
+             cudaFree(dp); cudaFree(dcfg); cudaFree(dsamp); cudaFree(dmass); cudaFree(dscratch);
+@@ -636,7 +640,7 @@ int main(int argc,char** argv) {
+         {
+             // Verify kvmem_compact_planes across 16-byte, 4-byte, 2-byte, and 1-byte aligned strides
+             // with both tiny overlapping shifts (shift=32, rows=320) and scattered evicted holes.
+-            const std::vector<size_t> strides = {1088, 2048, 1056, 36, 34, 37};
++            const std::vector<size_t> strides = {576, 1088, 2048, 1056, 36, 34, 37};
+             const int total_rows = 1024;
+             const std::vector<bool> keep_block = {
+                 true,  true,  false, true,  true,  true,  true,  true,
+@@ -702,7 +706,7 @@ int main(int argc,char** argv) {
+             }
+             (void)cudaFree(d_planes); (void)cudaFree(d_strides); (void)cudaFree(d_moves);
+         }
+-        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8/NVFP4 dense and sparse QSA causal page-mass reference, Inkling Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
++        std::puts("PASS: normalized capture, 32/64 partial blocks, query spans, independent graph positions, F16/Q8/NVFP4 dense and sparse QSA causal page-mass reference, Inkling Q4_0/Q8_0 page-mass reference, attend_batch FP16/Q8_0 page_starts reference, in-place GPU D2D compaction, packed MeanK layout");
+         return 0;
+     } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+ }
