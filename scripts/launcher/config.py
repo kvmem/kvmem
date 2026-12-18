@@ -117,8 +117,8 @@ STRINGS = {'StateCacheType', 'EmbeddingPlacement', 'WeightPlacement', 'RadianceH
            'VisionResidency',
            'DeviceProfile', 'ScoreAggregation', 'QueryScorer', 'ApiKey', 'ModelAlias', 'LogLevel',
            'ChatTemplateFile', 'ThinkingMode', 'ReasoningEffort', 'SpeculativeMode', 'DraftPolicy', 'DraftModel',
-           'DmtpDir', 'DmtpWeights'}
-INTEGERS = {'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'VramReserveMiB', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'Port',
+           'DmtpDir', 'DmtpWeights', 'DraftVocabFile'}
+INTEGERS = {'BatchMtpCap', 'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'VramReserveMiB', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'Port',
             'MtpDrafts', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions',
             'VisionTokens', 'ThinkingBudget', 'SinkTokens', 'RecentTokens', 'DiskMiB', 'DraftTokens',
             'QueryMaxTokens', 'QueryReplayMaxTokens', 'ReplayMaxTokens', 'CheckpointExtraRecomputeTokens', 'CacheMinTokens'}
@@ -258,8 +258,14 @@ def normalize(data, backends, *, path_root=None):
         raise ValueError('Concurrency must be 1..8')
     if p.get('ChatTemplateFile') and not Path(p['ChatTemplateFile']).is_file():
         raise ValueError('ChatTemplateFile must be an existing template file')
-    if p['Backend'] != 'polystrata' and {'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
-        raise ValueError('DMTP options configure PolyStrata only')
+    if p['Backend'] != 'polystrata' and {'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan',
+                                           'DraftVocabFile', 'BatchMtpCap'} & p.keys():
+        raise ValueError('These draft options configure PolyStrata only')
+    if p.get('DraftVocabFile') and p['DraftVocabFile'] != 'en-cjk':
+        vocab = Path(path_root or '.') / p['DraftVocabFile']
+        if not vocab.is_file():
+            raise ValueError('DraftVocabFile must be en-cjk or an existing token ID file')
+        p['DraftVocabFile'] = str(vocab.resolve())
     if 'DmtpWeights' in p and p['DmtpWeights'] not in {'auto', 'nvfp4', 'q8', 'bf16'}:
         raise ValueError('DmtpWeights must be auto, nvfp4, q8 or bf16')
     if p.get('DmtpDir'):
@@ -268,8 +274,15 @@ def normalize(data, backends, *, path_root=None):
             p['DmtpDir'] = 'auto'
         elif not Path(dmtp_raw).is_dir():
             raise ValueError('DmtpDir must be an existing DMTP directory or "auto"')
-    if {'SpeculativeMode', 'DraftTokens', 'DraftPolicy', 'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
+    if {'SpeculativeMode', 'DraftTokens', 'DraftPolicy', 'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'BatchMtpCap', 'DraftVocabFile'} & p.keys():
         mode = p.get('SpeculativeMode', 'dmtp' if p.get('DmtpDir') else ('mtp' if p.get('MtpDrafts', 0) else 'none'))
+        if 'BatchMtpCap' in p:
+            if (mode != 'mtp' or p.get('DraftModel') or p.get('DmtpDir') or p.get('RecallStrategy', 'legacy') != 'legacy'
+                    or p.get('KvType', 'q8_0') not in ('q8_0', 'nvfp4') or not 2 <= p.get('Concurrency', 1) <= 8
+                    or p['BatchMtpCap'] > p['Concurrency']):
+                raise ValueError('BatchMtpCap requires embedded Qwen4 MTP, Legacy, Q8_0 or NVFP4 and 2..8 slots (0..Concurrency)')
+        if p.get('DraftVocabFile') and mode not in ('mtp', 'dmtp'):
+            raise ValueError('DraftVocabFile requires Qwen4 MTP or DMTP')
         profile = SPECULATIVE_PROFILES[p['Backend']].get(mode)
         if profile is None:
             raise ValueError('Unsupported SpeculativeMode')

@@ -538,6 +538,65 @@ class BackendLaunch(unittest.TestCase):
                 self.assertIn("--batch-mtp", self.invoke(args, dry=False, devices=devices)["args"])
             self.assertNotIn("--batch-mtp", self.invoke(args, dry=False, devices=devices)["args"])
 
+    def test_inkling_quantized_dspark_requires_capability(self):
+        root = Path(self.directory.name)
+        draft = root / 'dspark.gguf'
+        self.write_arch('dflash', tensor='markov_w1.weight')
+        data = (root / 'model.gguf').read_bytes()
+        info = struct.pack('<IQIQ', 1, 1, 0, 0)
+        offset = data.index(info, data.index(b'markov_w1.weight'))
+        draft.write_bytes(data[:offset] + struct.pack('<IQIQ', 1, 32, 8, 0) + data[offset+len(info):] + bytes(34))
+        self.write_arch('inkling2')
+        args = ['--gpu', 'GPU-12345678', '--mtp-drafts', '3', '--draft-model', str(draft)]
+        caps = {'inkling2_dspark': True, 'inkling2_dspark_batch': True}
+        with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+            with self.assertRaises(SystemExit):
+                self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+            caps['inkling2_dspark_q8'] = True
+            cfg = self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+            self.assertIn(str(draft), cfg['args'])
+
+    def test_batch_mtp_limit_and_curated_vocab(self):
+        self.write_arch("qwen4exp")
+        root = Path(self.directory.name)
+        preset = root / "source/data/draft_vocab.bin"
+        preset.parent.mkdir()
+        preset.write_bytes(struct.pack("<iii", 2, 0, 7))
+        base = ["--gpu", "GPU-12345678", "--concurrency", "4", "--kv-type", "q8_0", "--mtp-drafts", "2"]
+        options = ["--batch-mtp", "--batch-mtp-cap", "2", "--draft-vocab-file", "en-cjk"]
+        caps = {"model_architectures": ["qwen4exp"], "qwen4_batch_mtp": True}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for feature in ("qwen4_batch_mtp_cap", "qwen4_draft_vocab_file"):
+                with self.assertRaises(SystemExit):
+                    self.invoke(base + options, dry=False, devices="0, GPU-12345678\n")
+                caps[feature] = True
+            for flags in (options, ["--", *options]):
+                argv = self.invoke(base + flags, dry=False, devices="0, GPU-12345678\n")["args"]
+                for key, value in (("--batch-mtp-cap", "2"), ("--draft-vocab-file", str(preset.resolve()))):
+                    self.assertEqual(argv.count(key), 1)
+                    self.assertEqual(argv[argv.index(key) + 1], value)
+        default = self.invoke(base)["args"]
+        self.assertNotIn("--batch-mtp-cap", default)
+        self.assertNotIn("--draft-vocab-file", default)
+        auto = self.invoke(base + ["--batch-mtp", "--batch-mtp-cap", "0"])["args"]
+        self.assertEqual(auto[auto.index("--batch-mtp-cap")+1], "0")
+        for flags in (["--batch-mtp-cap", "1"], ["--batch-mtp", "--batch-mtp-cap", "5"],
+                      ["--batch-mtp", "--batch-mtp-cap", "-1"], ["--batch-mtp", "--batch-mtp-cap", "9"],
+                      [*options, "--", "--batch-mtp-cap", "1"], [*options, "--", "--draft-vocab", "8"],
+                      ["--draft-vocab-file", "en-cjk", "--mtp-drafts", "0"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit):
+                self.invoke(base + flags)
+        for contents in (b"", b"x", struct.pack("<i", -1), struct.pack("<ii", 2, 2)):
+            preset.write_bytes(contents)
+            with self.assertRaises(SystemExit):
+                self.invoke(base + options)
+        preset.write_bytes(struct.pack("<i", 5))
+        with self.assertRaises(ValueError):
+            self.launcher.draft_vocab_path(str(preset), root, {"tokenizer.ggml.tokens": {"count": 5}})
+        self.write_arch("qwen35moe")
+        with self.assertRaises(SystemExit):
+            self.invoke(base + ["--draft-vocab-file", str(preset)])
+
     def test_batch_mtp_console_contract(self):
         from launcher.config import normalize
         from launcher.worker import require_launch_features

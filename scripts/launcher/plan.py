@@ -217,10 +217,12 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     data = copy.deepcopy(data)
     params = data.get('parameters') if isinstance(data, dict) else None
     if isinstance(params, dict):
-        for key in ('Worker', 'Model', 'DraftModel', 'DmtpDir', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
+        for key in ('Worker', 'Model', 'DraftModel', 'DmtpDir', 'DraftVocabFile', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
                     'Tokenizer', 'PolystrataSource', 'Python', 'VisionWorker', 'RadianceHome', 'RocmPath'):
             value = params.get(key)
             if isinstance(value, str) and value:
+                if key == 'DraftVocabFile' and value == 'en-cjk':
+                    continue
                 if key == 'DmtpDir' and value.strip().lower() == 'auto':
                     params[key] = 'auto'
                     continue

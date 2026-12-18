@@ -141,6 +141,15 @@ if($dmtpDir) {
     }
 }
 if(($dmtpDir -or $mode -eq 'dmtp') -and $dmtpWeights -ne 'auto') { $arguments+=@('--dmtp-weights',$dmtpWeights) }
+if($Parameters.ContainsKey('BatchMtpCap')) {
+    if ($useHip) { throw 'BatchMtpCap requires Qwen4 on CUDA' }
+    $arguments+=@('--batch-mtp','--batch-mtp-cap',[string]$Parameters.BatchMtpCap)
+}
+if(Setting 'DraftVocabFile' '') {
+    $vocab=Setting 'DraftVocabFile' ''
+    if ($vocab -cne 'en-cjk') { $vocab=(Resolve-Path -LiteralPath $vocab -ErrorAction Stop).Path }
+    $arguments+=@('--draft-vocab-file',$vocab)
+}
 if($draftScreen) { $arguments+='--draft-screen' }
 if($leviathan) { $arguments+='--leviathan' }
 # Reuse the shared default/validation contract, translating only flag names.

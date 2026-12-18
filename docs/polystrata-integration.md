@@ -166,9 +166,9 @@ checkpoints can use direct state staging even when the KV view needs a restore.
 ## Qwen4 batch MTP (opt-in)
 
 Choosing MTP alone preserves the single-writer behavior. To also speculate
-during concurrent decode, select embedded MTP and add `"--batch-mtp"` to
-the console's native launch argument array. Keep other arguments in the
-array. With `tools/polystrata/server.py`, for example, add
+during concurrent decode, select embedded MTP and set **Batch MTP · draft
+slots per step** to automatic or a limit. Leaving this control at its default
+keeps any existing `"--batch-mtp"` in the native launch argument array. With `tools/polystrata/server.py`, for example, add
 `--concurrency 4 --kv-type q8_0 --mtp-drafts 3 --batch-mtp` to an existing
 Qwen4 CUDA command. The worker must advertise `qwen4_batch_mtp`. Direct
 worker launches also need `--kvmem-mtp`, `--batch 2` through `--batch 8` and
@@ -186,6 +186,16 @@ workers with only `qwen4_batch_mtp` retain Q8_0 support. NVFP4 requires CUDA
 SM80+ and the model's embedded head. With the Windows launcher use
 `-KvType nvfp4 -MtpDrafts 3 -Concurrency 4 -WorkerArgs @('--batch-mtp')`.
 
+### Limit the number of drafting slots
+
+With four concurrent requests, `--batch-mtp --batch-mtp-cap 2` lets at most
+two slots draft in each verification step. Slots take turns. The other
+requests continue ordinary decoding. `0` uses the worker's row budget.
+The wrapper accepts integers from 0 through the configured concurrency.
+PowerShell's `-BatchMtpCap 2` enables batch MTP and sets the cap. Omit
+`-BatchMtpCap` to leave the existing behavior unchanged. The new control
+requires `qwen4_batch_mtp_cap` in the worker's capability report.
+
 In a batch each eligible slot proposes at most one token. A slot near a
 stop, a hold or a memory limit can verify just its ordinary input.
 Only accepted rows advance recurrent state, KV, page statistics and
@@ -200,6 +210,22 @@ rejection. This can change the random draws for a fixed seed. Set
 `--leviathan` keeps the full-logit verification path. Compare throughput
 on your own prompts, especially at high concurrency where verification
 and extra state can outweigh the accepted drafts.
+
+## Qwen4 draft vocabulary
+
+For Qwen4 MTP or DMTP, choose **Bundled · English and CJK** in the console,
+pass `--draft-vocab-file en-cjk` to the wrapper, or use `-DraftVocabFile en-cjk`
+in PowerShell. The worker must advertise `qwen4_draft_vocab_file`. The
+bundled list is PolyStrata's `terminal/data/draft_vocab.bin` (106,299 IDs).
+A packaged frontend resolves it under `data/`. Leave the selection at
+**Model default** for the original draft vocabulary.
+
+The wrapper and PowerShell also accept a custom file path. Direct worker
+launches take a path, for example `--draft-vocab-file /path/to/draft_vocab.bin`.
+Use distinct little-endian signed int32 token IDs from the target tokenizer.
+The list must be nonempty and every ID must be in range. A custom list
+conflicts with `--draft-vocab`. The verifier retains the full target
+vocabulary. Measure acceptance and output quality on the languages you use.
 
 ## Legacy capture and session reuse
 
@@ -642,6 +668,16 @@ For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in 
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE
 --window 4` and the managed launch flags. Use FP16, FP8 (CUDA) or Q8_0 target KV.
 The default preset keeps ordinary decoding.
+
+Workers reporting `inkling2_dspark_q8` accept Q8_0 masks, Markov weights
+and joint projections as well as the BF16 mask in the matching dSpark
+release. The launcher inspects tensor types, so a file whose name contains
+Q8_0 but whose projection tensors use legacy formats remains compatible
+with older workers. Select the draft using `--mtp-drafts 3 --draft-model
+/path/to/dspark-Inkling-2-Mini-Q8_0.gguf`. The target KV format is independent.
+The loader expands the mask to F32 and the first Markov and joint projection
+weights to BF16. It copies pre-quantized second Markov weights directly.
+File size savings therefore differ from runtime memory savings.
 
 The draft's full-attention layer keeps at most `--kvmem-budget` history rows
 and 64 extra rows for temporary writes in each slot. Draft weights and

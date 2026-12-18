@@ -205,6 +205,10 @@ Qwen4 在支持的 CUDA 后端上可将控制台的 KV 格式设为 `nvfp4`，�
 
 Inkling 2 Mini 的 Q4_0 KV 需要 Windows CUDA、SM80 及以上显卡、启用 Flash Attention，并将并发数设为 1。控制台选择 `q4_0`，或在 Python 启动参数中使用 `--kv-type q4_0 --concurrency 1 --mtp-drafts 0`。可保留多个历史会话。
 
+Qwen4 的「并发 MTP」可选自动或每步草稿槽位上限。四路并发时，`-BatchMtpCap 2` 对应 `--batch-mtp --batch-mtp-cap 2`，各槽位轮流生成草稿，其他请求继续普通解码。选 `0` 表示自动分配。MTP 或 DMTP 还可用 `-DraftVocabFile en-cjk`（Python 参数 `--draft-vocab-file en-cjk`）选择内置中英文及日韩文词表，目标模型仍使用完整词表。两项设置默认都不覆盖原有选项。
+
+Inkling 2 Mini 选择 MTP 并指定配套的 dSpark GGUF 即可使用 Q8_0 草稿权重。启动器根据张量类型检查 worker 能力，草稿权重精度与目标模型的 KV 格式独立。
+
 统一启动器和直接 Python 入口均可省略 Tokenizer：第一次启动从所选 GGUF 本地导出完整 tokenizer 与 chat template，缓存在用户本地 KVMem 目录中，不下载模型或修改模型目录。缓存按模型绝对路径、大小、修改时间、头部摘要及导出器版本隔离，并校验导出文件；显式 Tokenizer 仍要求完整的同模型导出。DryRun 只展示计划，不创建缓存。控制台的 Python、frontend、图像 worker、ROCm 运行库目录等可选路径留空时自动解析运行包内默认位置。
 
 ```powershell
