@@ -717,7 +717,12 @@
     for(const [key,value] of Object.entries(drafts)){
       if(!Object.hasOwn(names,key)||!validDraft(value)||value.parameters.Backend!==key)continue;
       delete value.parameters.ApiKey;
-      perBackend[key]=info.backends.includes(key)?preferBundledWorker(value):value;
+      if(info.backends.includes(key)){
+        perBackend[key]=preferBundledWorker(value);
+      }else{
+        // Preserve paths belonging to another package until its backend is available.
+        perBackend[key]=value;
+      }
     }
   }
   function preferBundledWorker(draft){
