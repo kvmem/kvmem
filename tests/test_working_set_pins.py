@@ -102,15 +102,16 @@ def test_edit_and_read_pins_respect_their_step_windows():
     assert read[0] not in [p['begin'] for p in extra]
 
 
-def test_cap_counts_whole_blocks_and_skips_existing_mandatory_spans():
+def test_rank_before_native_budgeting_and_skip_only_fully_covered_spans():
     conv = Conversation()
     conv.call('cat src/app.py'); first = conv.result('\n'.join(FILE))
     conv.call('cat src/other.py'); second = conv.result('\n'.join(line + ' # other' for line in FILE))
     conv.call('ls'); conv.result('src')
-    blocks = lambda s: (-(-s[1] // 32) - s[0] // 32) * 32
-    cap = blocks(second)
-    extra, info = run(WorkingSetPins(PinConfig(read_steps=10, cap_tokens=cap)), conv)
-    assert [p['begin'] for p in extra] == [second[0]] and info['pinned_tokens'] == cap
+    policy = WorkingSetPins(PinConfig(read_steps=10, cap_tokens=32))
+    extra, info = run(policy, conv)
+    assert [p['begin'] for p in extra] == [second[0], first[0]] and info['candidate_spans'] == 2
+    partial = [dict(begin=second[0], end=second[1]-1)]
+    assert run(policy, conv, mandatory=partial)[0] == extra
     mandatory = [dict(begin=second[0], end=second[1], kind='explicit')]
     extra, _ = run(WorkingSetPins(PinConfig(read_steps=10, cap_tokens=10**6)), conv, mandatory=mandatory)
     assert [p['begin'] for p in extra] == [first[0]]
@@ -149,7 +150,20 @@ def test_config_and_arguments():
     parser = argparse.ArgumentParser()
     add_pin_args(parser)
     config = pin_config_from_args(parser.parse_args(['--pin-reread-steps', '20', '--pin-edit-steps', '20']))
-    assert config.enabled and config.cap_tokens == 8192 and config.reread_steps == 20 and config.read_steps == 0
+    assert config.enabled and config.cap_tokens is None and config.ratio_ppm == 200000
+    assert config.reread_steps == 20 and config.read_steps == 0 and config.edit_steps == 20
+    assert pin_config_from_args(parser.parse_args([])) == PinConfig()
+    assert PinConfig(read_steps=1, cap_tokens=8192).ratio_ppm == 200000
+    assert not PinConfig(read_steps=2, cap_tokens=0).enabled
+    for text, ppm in (('0', 0), ('1', 1000000), ('.29', 290000), ('0.123456', 123456)):
+        cfg = pin_config_from_args(parser.parse_args(['--pin-read-steps', '5', '--pin-ratio', text, '--pin-cap', '8192']))
+        assert cfg.ratio_ppm == ppm and cfg.cap_tokens == 8192 and cfg.enabled == bool(ppm)
+    for text in ('NaN', '-1', '1.01', '0.0000001', 'inf'):
+        with pytest.raises(SystemExit):
+            parser.parse_args(['--pin-ratio', text])
+    for kwargs in (dict(cap_tokens=-1), dict(cap_tokens=2**32), dict(ratio_ppm=True), dict(ratio_ppm=1000001)):
+        with pytest.raises(ValueError):
+            PinConfig(**kwargs)
 
 
 def test_native_calls_match_shell_policy_and_preserve_parallel_slots():
@@ -167,7 +181,21 @@ def test_native_calls_match_shell_policy_and_preserve_parallel_slots():
     assert info['by_kind'] == dict(edit=1, reread=1, read=2)
     assert info['new_redundant_rereads'] == 1
     assert info['new_rereads'] == 2
-    assert [p['kind'] for p in pins] == ['tool-result', 'tool-result', 'tool-call', 'tool-result']
+    assert [p['begin'] for p in pins] == [conv.spans[i]['begin'] for i in (5, 4, 8, 2)]
+
+
+def test_owner_switch_expiry_and_disabled_policy():
+    conv = Conversation()
+    conv.call('cat app.py')
+    conv.result('text')
+    conv.call('ls')
+    assert not run(WorkingSetPins(PinConfig()), conv)[0]
+    policy = WorkingSetPins(PinConfig(read_steps=2))
+    saved = run(policy, conv, 'A')[0]
+    assert saved and not run(policy, Conversation(), 'B')[0]
+    assert run(policy, conv, 'A')[0] == saved
+    conv.call('ls')
+    assert not run(policy, conv, 'A')[0]
 
 
 def test_same_length_rewrite_invalidates_cached_lines():

@@ -1,8 +1,8 @@
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index b987acab059510d1028a7854f8216fdfaafe971a..5446526dbaeede3be43f0a3a1b183a8b0f5a8a9a 100644
+index 7e4f33a94b4a7f29de32c2606f10d61378e31c51..eca9768ceb1dd532dc80a49aa8cd83342dfd8c95 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -7675,8 +7675,7 @@ class Service:
+@@ -7677,8 +7677,7 @@ class Service:
          tok = load_tokenizer(tpath)
          if tok is None:
              raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
@@ -12,7 +12,7 @@ index b987acab059510d1028a7854f8216fdfaafe971a..5446526dbaeede3be43f0a3a1b183a8b
  
      def _switch_to(self, target: dict) -> None:
          """The switch, run by the gate (serve/model_gate.py) while no request runs.  One model is in memory at a time:
-@@ -14353,6 +14352,12 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+@@ -14355,6 +14354,12 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
      }
  
  
@@ -25,7 +25,7 @@ index b987acab059510d1028a7854f8216fdfaafe971a..5446526dbaeede3be43f0a3a1b183a8b
  def load_tokenizer(tpath: Path):
      """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or None when the
      directory has none."""
-@@ -15030,9 +15035,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -15032,9 +15037,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
              "Thinking about it.</think>\n\nHello from the mock engine."],
              cycle=getattr(a, "script_cycle", False),
              delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}

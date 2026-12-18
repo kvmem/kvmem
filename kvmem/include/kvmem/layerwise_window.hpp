@@ -3,7 +3,7 @@
 #include "memory_contract.hpp"
 #include "query_policy.hpp"
 #include <optional>
-#include <functional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -32,6 +32,21 @@ struct LayerwiseWindowState {
     uint64_t visible_tokens = 0; // actual native length, including partial tail
 };
 
+// Pin candidates are ranked by the frontend. Each layer has its own
+// protected page union and (outside a fresh Query) its own resident map.
+struct LayerwisePinDomain {
+    std::set<uint64_t> required;
+    const std::vector<uint64_t>* resident = nullptr;
+};
+struct LayerwisePinUsage {
+    uint64_t dynamic = 0, ratio_limit = 0, limit = 0, added = 0, overlap = 0;
+};
+struct LayerwisePinPlan {
+    std::vector<uint64_t> pages;
+    std::vector<LayerwisePinUsage> layers; // counts in physical KV blocks
+    size_t admitted = 0;
+};
+
 // Literal 72a81cc RequestPlan action/admit/selection_budget. This pure policy
 // neither executes native work nor proves the supplied prompt/prefix identity.
 // Owners must use the same trusted envelope for every tile, inspect action
@@ -39,11 +54,11 @@ struct LayerwiseWindowState {
 class LayerwiseWindowPlan {
 public:
     LayerwiseWindowPlan(LayerwiseRequestEnvelope, uint64_t capacity);
-    // Convert optional gateway token spans into hard history pages. Account for
-    // sink, question pins and one rolling page before admitting a whole span.
-    std::vector<uint64_t> working_set_pages(const std::vector<std::pair<int64_t,int64_t>>& spans,
-        const std::vector<uint64_t>& question, uint64_t sink_blocks,
-        const std::function<bool(uint64_t)>& available = {}) const;
+    // Exact fixed-point fraction of the remaining history budget.
+    uint32_t pin_ratio_ppm = 200000;
+    std::optional<uint32_t> pin_cap_tokens;
+    LayerwisePinPlan working_set_pages(const std::vector<std::pair<int64_t,int64_t>>& ranked,
+        uint64_t frontier, const std::vector<LayerwisePinDomain>& domains) const;
     LayerwiseWindowAction action(LayerwiseWindowState) const;
     uint64_t admit(LayerwiseWindowState, uint64_t desired) const;
     uint64_t selection_budget(uint64_t history) const;

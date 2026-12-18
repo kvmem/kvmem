@@ -273,8 +273,8 @@
     "upstream": "v0.2.20-poly.15",
     "base_commit": "d729601e0ee36f772df3b39a35c6ef296f0e8745",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with a 14-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, optional QSA scoring, embedded MTP and file pins, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
-    "patched_tree": "86c3e6e7e4aaa7ff60ed7269db612063bb33408b",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.15 (d729601e) with a 15-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, optional QSA scoring, embedded MTP and dynamically budgeted file pins, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in batch MTP), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, Tier-2 attend_batch, dSpark), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom policy, --kvmem-plan-budget, explicit --kv nvfp4 refusal under KVMem, and KVMem Terminal frontend.",
+    "patched_tree": "5762c1054f4e016442812b3b2dfa96911602ad14",
     "patches": [
       {
         "id": "kvmem-core",
@@ -400,24 +400,34 @@
         "source": "Adapted from Di-Chai (#496). Embedded first-layer MTP and optional recent file pins for Layerwise Qwen4. Continuations only pin resident pages or new appends."
       },
       {
+        "id": "dynamic-pin-budget",
+        "path": "backends/patches/polystrata-poly15-dynamic-pin-budget.patch",
+        "sha256": "e4d404145e7d2d4f52a2627a60400cba73a73065eb9a98ca4064e54750f0ba76",
+        "requires": [
+          "layerwise-mtp-pins"
+        ],
+        "after_tree": "8356f2ad1739fbb146d1aa543a81856e5fa8bd1f",
+        "source": "Extend Di-Chai working-set pins from #496 and #501 with per-layer admission against actual Query and resident Pressure protection."
+      },
+      {
         "id": "image-only-query",
         "path": "backends/patches/polystrata-poly15-image-only-query.patch",
-        "sha256": "0d4b946aaf0c693367f7f147d9b1e40717a2fb55ee6ea2e3bb395d94f7639591",
+        "sha256": "e8f219ed4e99935676b41d7c8218054386a33b1840dfb00b3ee4221d02966bbc",
         "requires": [
           "kvmem-frontend",
           "qsa-indexer"
         ],
-        "after_tree": "4b29cb347b6433399677672be2c5d2b87295e698",
+        "after_tree": "af38ba2daa730c7b8097dc528f30217ccec57c73",
         "source": "Use the no-Query path for image-only user turns while preserving earlier text anchors and image expansion."
       },
       {
         "id": "startup-template",
         "path": "backends/patches/polystrata-poly15-startup-template.patch",
-        "sha256": "958a583f3c874c725cd4b413c8b5825e87f465a1fd99172745bed50c88861edb",
+        "sha256": "c65454b0cd4b57842070df825555ddd723a40169716a615bebcef94c1bd14987",
         "requires": [
           "kvmem-frontend"
         ],
-        "after_tree": "86c3e6e7e4aaa7ff60ed7269db612063bb33408b",
+        "after_tree": "5762c1054f4e016442812b3b2dfa96911602ad14",
         "source": "Honor the configured chat template on initial startup and on model switches."
       }
     ]

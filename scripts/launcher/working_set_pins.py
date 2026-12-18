@@ -1,7 +1,7 @@
 """Keep recent file reads, repeated reads and edits within the history budget.
 
 The gateway prioritizes edits, repeated reads and then reads, newest first
-within each group. It accounts for whole KV blocks and excludes new tool
+within each group. It sends ranked candidates and excludes new tool
 input until the next assistant turn. The worker can skip a span if its
 pages are unavailable during continuation or the remaining budget is too
 small. Only a new user Query can recall missing pages.
@@ -18,6 +18,8 @@ before the processed prefix (compaction) is rebuilt from the request's spans.
 # Ported from kvmem-vllm d7a4bf4c, src/vllm_kvmem/apps/working_set_pins.py.
 # Gateways can supply structured calls and a fingerprint of the rendered span.
 from collections import deque
+from decimal import Decimal
+from typing import Optional
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -125,20 +127,26 @@ class PinConfig:
     read_steps: int = 0
     reread_steps: int = 0
     edit_steps: int = 0
-    cap_tokens: int = 8192
+    cap_tokens: Optional[int] = None
     block_tokens: int = 32
+    ratio_ppm: int = 200000
 
     def __post_init__(self):
-        for name in ('read_steps', 'reread_steps', 'edit_steps', 'cap_tokens', 'block_tokens'):
+        for name in ('read_steps', 'reread_steps', 'edit_steps', 'block_tokens'):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError('Working-set pin %s must be a non-negative integer' % name)
+        if self.cap_tokens is not None and (type(self.cap_tokens) is not int or not 0 <= self.cap_tokens <= 0xffffffff):
+            raise ValueError('Working-set pin cap must be an unsigned 32-bit token count')
+        if type(self.ratio_ppm) is not int or not 0 <= self.ratio_ppm <= 1000000:
+            raise ValueError('Working-set pin ratio must be between 0 and 1')
         if self.block_tokens == 0:
             raise ValueError('Working-set pins need a positive block size')
 
     @property
     def enabled(self):
-        return bool(self.read_steps or self.reread_steps or self.edit_steps) and self.cap_tokens > 0
+        return (bool(self.read_steps or self.reread_steps or self.edit_steps)
+                and self.ratio_ppm > 0 and self.cap_tokens != 0)
 
 
 @dataclass
@@ -181,10 +189,10 @@ class WorkingSetPins:
         self._sessions.pop(owner, None)
 
     def update(self, owner, locality_spans, span_text, mandatory=()):
-        """Process the request's new spans; return (mandatory span dicts to add, diagnostics).
+        """Process the request's new spans; return (ranked candidate spans, diagnostics).
 
         `locality_spans`: the plan's ordered {'begin','end','role'} message spans; `span_text(begin, end)`: the
-        decoded text of a token range; `mandatory`: the plan's existing mandatory spans (not pinned twice)."""
+        decoded text of a token range; `mandatory`: existing spans that already fully cover a candidate."""
         keys = [(int(s['begin']), int(s['end']), str(s['role']), s.get('fingerprint')) for s in locality_spans]
         session = self._sessions.get(owner)
         if session is None or keys[:len(session.keys)] != session.keys:
@@ -196,8 +204,9 @@ class WorkingSetPins:
             new_rereads += kind in ('reread', 'redundant')
             new_redundant += kind == 'redundant'
             session.keys.append(key)
-        pins, used = self._select(session, keys, mandatory)
-        info = dict(pinned_tokens=used, pinned_spans=len(pins), step=session.step,
+        candidates = self._select(session, keys, mandatory)
+        pins = candidates[:4096]  # worker protocol limit, in priority order
+        info = dict(candidate_spans=len(pins), truncated=len(candidates) - len(pins), step=session.step,
                     by_kind={k: sum(1 for p in pins if p['why'] == k) for k in ('edit', 'reread', 'read')},
                     new_rereads=new_rereads, new_redundant_rereads=new_redundant,
                     session_rereads=session.rereads, session_redundant_rereads=session.redundant)
@@ -260,18 +269,12 @@ class WorkingSetPins:
     def _select(self, session, keys, mandatory):
         cfg = self.config
         if not cfg.enabled or not keys:
-            return [], 0
+            return []
         last_assistant = max((i for i, k in enumerate(keys) if k[2] == 'assistant'), default=-1)
         history_end = keys[last_assistant][1] if last_assistant >= 0 else 0
         pinned = [(int(m['begin']), int(m['end'])) for m in mandatory]
-        block = cfg.block_tokens
-
-        def cost(span):
-            return (-(-span.end // block) - span.begin // block) * block
-
-        def overlaps(span):
-            return any(span.begin < e and b < span.end for b, e in pinned)
-
+        # Only the native selector knows physical overlap, layer residency
+        # and how much space remains after protecting this stage's pages.
         candidates = []
         now = session.step
         history = [s for s in session.spans if s.end <= history_end]
@@ -285,18 +288,15 @@ class WorkingSetPins:
         if cfg.read_steps:
             candidates += [('read', 'tool-result', s) for s in reversed(history)
                            if s.read and not s.reread and now - s.step < cfg.read_steps]
-        pins, used, taken = [], 0, set()
-        for why, kind, span in candidates:
-            if id(span) in taken or overlaps(span):
-                continue
-            c = cost(span)
-            if used + c > cfg.cap_tokens:
-                continue
-            taken.add(id(span))
-            used += c
-            pins.append(dict(begin=span.begin, end=span.end, kind=kind, why=why))
-        pins.sort(key=lambda p: p['begin'])
-        return pins, used
+        return [dict(begin=s.begin, end=s.end, kind=kind, why=why)
+                for why, kind, s in candidates
+                if not any(b <= s.begin and s.end <= e for b, e in pinned)]
+
+
+def _ratio_ppm(text):
+    if not re.fullmatch(r'(?:[01](?:\.[0-9]{1,6})?|\.[0-9]{1,6})', text) or Decimal(text) > 1:
+        raise ValueError('Expected a fraction in [0, 1] with at most six decimal places')
+    return int(Decimal(text) * 1000000)
 
 
 def add_pin_args(parser):
@@ -307,11 +307,14 @@ def add_pin_args(parser):
                        help='Pin redundant re-reads until STEPS steps pass without their content being re-read')
     group.add_argument('--pin-read-steps', type=int, default=0, metavar='STEPS',
                        help='Pin the outputs of read commands from the last STEPS steps')
-    group.add_argument('--pin-cap', type=int, default=8192, metavar='TOKENS',
-                       help='Most tokens (whole KV blocks) the pins may hold; keep well below the selection budget K')
+    group.add_argument('--pin-ratio', type=_ratio_ppm, default=200000, metavar='FRACTION',
+                       help='Maximum share of unprotected history for files (0 to 1, default 0.20)')
+    group.add_argument('--pin-cap', type=int, default=None, metavar='TOKENS',
+                       help='Optional absolute limit on additional file pages, rounded down to whole blocks')
     return group
 
 
 def pin_config_from_args(args, block_tokens=32):
     return PinConfig(read_steps=args.pin_read_steps, reread_steps=args.pin_reread_steps,
-                     edit_steps=args.pin_edit_steps, cap_tokens=args.pin_cap, block_tokens=block_tokens)
+                     edit_steps=args.pin_edit_steps, cap_tokens=args.pin_cap, block_tokens=block_tokens,
+                     ratio_ppm=getattr(args, 'pin_ratio', 200000))
