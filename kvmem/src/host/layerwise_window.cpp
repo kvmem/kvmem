@@ -154,12 +154,16 @@ std::optional<uint64_t> LayerwiseWindowPlan::prefill_checkpoint() const {
     } else point=e.prompt_end>4 ? e.prompt_end-4:0;
     return point && point%e.block_tokens==0 ? std::optional<uint64_t>(point):std::nullopt;
 }
-int64_t LayerwiseWindowPlan::prefill_boundary(uint64_t history) const {
-    if (history>coordinate_limit) invalid("prefill history exceeds native coordinates");
+int64_t LayerwiseWindowPlan::prefill_boundary(uint64_t history, std::optional<uint64_t> offset) const {
+    if (history>coordinate_limit || (offset && *offset>history)) invalid("invalid prefill history or offset");
     const auto & e=envelope_;
     auto boundary=int64_t(capacity_)-(e.prefill_window==LayerwiseWindowPolicy::KeepSelected ? 1:2)*int64_t(e.block_tokens)-
         int64_t(e.pressure_probe_tokens);
     if (evaluation_ && history<evaluation_->begin) {
+        // The offset stays constant during append and changes at Pressure.
+        // Equality can reach the Query, so it still needs the full reservation.
+        if (e.reserve_query_final_window && offset && int64_t(evaluation_->begin-*offset)>boundary)
+            return boundary;
         const auto room=int64_t(capacity_)-int64_t(evaluation_->end-evaluation_->begin)-int64_t(e.block_tokens)-int64_t(e.probe_tokens);
         // Constructor proves rows+block+probe<=G<C, so floor is nonnegative.
         boundary=std::min(boundary,room/int64_t(e.block_tokens)*int64_t(e.block_tokens));
@@ -173,7 +177,7 @@ LayerwiseWindowAction LayerwiseWindowPlan::action(LayerwiseWindowState state) co
     if (generation_pressure(state)) return LayerwiseWindowAction::Pressure;
     if (envelope_.prefill_window==LayerwiseWindowPolicy::SemanticChunk && state.history<envelope_.prompt_end)
         return LayerwiseWindowAction::Chunk;
-    const auto boundary=state.history<envelope_.prompt_end ? prefill_boundary(state.history):
+    const auto boundary=state.history<envelope_.prompt_end ? prefill_boundary(state.history,state.history-state.visible_tokens):
         int64_t(capacity_-envelope_.block_tokens);
     if (int64_t(state.visible_tokens)>=boundary) {
         const bool rolling_decode=envelope_.rolling_active_window && state.history>=envelope_.prompt_end;
@@ -202,7 +206,7 @@ uint64_t LayerwiseWindowPlan::admit(LayerwiseWindowState state,uint64_t desired)
             return desired>=rows ? rows:0;
         } else if (state.history<evaluation_->end) invalid("explicit Query was split or its boundary was skipped");
     }
-    const auto boundary=prefill_boundary(state.history);
+    const auto boundary=prefill_boundary(state.history,state.history-state.visible_tokens);
     desired=int64_t(state.visible_tokens)<boundary ?
         std::min(desired,uint64_t(boundary)-state.visible_tokens):std::min<uint64_t>(desired,e.block_tokens);
     auto tokens=std::min({desired,capacity_-state.visible_tokens,e.prompt_end-state.history});

@@ -1,0 +1,29 @@
+diff --git a/engine/src/poly/kvmem_layerwise.hpp b/engine/src/poly/kvmem_layerwise.hpp
+index 6f9facc9c4395b496a178640bfef82577915a97d..602d1759adcc0f4a8fd8c57256bed3ea80e3d83d 100644
+--- a/engine/src/poly/kvmem_layerwise.hpp
++++ b/engine/src/poly/kvmem_layerwise.hpp
+@@ -60,6 +60,7 @@ inline kvmem::LayerwiseWindowPlan layerwise_prompt(const KvmemOptions& o, uint64
+                             < o.budget/o.block_tokens,
+                         "Layerwise Query leaves no page for rolling generation", kvmem::MemoryErrorCode::BudgetExceeded);
+             e.query = user;
++            e.reserve_query_final_window = true;
+             e.replay = kvmem::QueryRange{user->begin, end}; // public evaluation extent, no probe or replay
+         }
+     }
+diff --git a/engine/tools/poly_kvmem_layerwise_test.cpp b/engine/tools/poly_kvmem_layerwise_test.cpp
+index 9c1ab279c4b578b78aa80d17976dccfef7cfcc48..32a7b5eaeecf4dddd635b6e6dc19eb603d7389eb 100644
+--- a/engine/tools/poly_kvmem_layerwise_test.cpp
++++ b/engine/tools/poly_kvmem_layerwise_test.cpp
+@@ -208,6 +208,12 @@ void boundaries() {
+     const auto plan=layerwise_prompt(o,47199,QueryRange{47060,47190},512);
+     CHECK(plan.query_evaluation()->begin==47040 && plan.query_evaluation()->end==47199);
+     CHECK(plan.envelope().query->begin==47060 && plan.envelope().query->end==47190);
++    // With 5120 physical rows, early windows keep the ordinary two-page
++    // margin. At equal reach, the 159-row projection and one page must fit.
++    CHECK(plan.admit({0,0},8192)==5056);
++    CHECK(plan.admit({46048,4096},1024)==960);
++    CHECK(plan.admit({46080,4096},1024)==832);
++    CHECK(plan.action({46912,4928})==LayerwiseWindowAction::Pressure);
+     CHECK(plan.admit({47008,4096},512)==32 && plan.admit({47040,4096},159)==159);
+     KvmemHistory h;
+     std::vector<int32_t> input(47199,13);
