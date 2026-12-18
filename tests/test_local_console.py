@@ -277,6 +277,33 @@ class ConsoleTests(unittest.TestCase):
         self.controller.active_plan['resolved_scoring'] = dict(planned, graph_alpha=.5)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
+    def test_polystrata_layerwise_confirmation_needs_native_and_frontend_reports(self):
+        from launcher.recall import pin_settings
+        planned = self.controller.scoring_from_argv(['worker', '--kvmem-recall-strategy', 'layerwise',
+            '--kvmem-layerwise-query-scorer', 'qsa_indexer', '--kvmem-layerwise-prefill-scorer', 'indexer_raw',
+            '--kvmem-layerwise-indexer-half-life', '4096', '--kvmem-layerwise-mtp-history', 'first-layer'])
+        planned.update(pin_settings(dict(PinEditSteps=20)))
+        self.controller.active = self.config
+        self.controller.active_plan = {'resolved_scoring': planned}
+        self.controller.log_path.write_text(
+            'INFO backend=polystrata recall_strategy=layerwise current_layer_q=1 query_replay=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 staging_bytes=16777216 '
+            'metadata_bytes=268435456 activation_metadata_bytes=134217728\n', encoding='utf-8')
+        self.assertFalse(self.controller.status()['scoring_confirmed'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('INFO backend=polystrata recall_strategy=layerwise layerwise_query_scorer=qsa_indexer '
+                         'layerwise_prefill_scorer=indexer_raw layerwise_indexer_half_life=4096 mtp_history=first-layer\n')
+        self.assertFalse(self.controller.status()['scoring_confirmed'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('KVMEM_RECALL pins_enabled=0\n')
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('KVMEM_RECALL pins_enabled=1 pin_edit_steps=20 pin_reread_steps=0 '
+                         'pin_read_steps=0 pin_ratio_ppm=200000 pin_cap=unlimited\n')
+        self.assertTrue(self.controller.status()['scoring_confirmed'])
+        self.controller.active_plan['resolved_scoring'] = dict(planned, indexer_half_life=0)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
     def test_layerwise_omitted_limits_wait_for_complete_native_report(self):
         planned=self.controller.scoring_from_argv(['worker','--kvmem-recall-strategy','layerwise'])
         self.controller.active=self.config

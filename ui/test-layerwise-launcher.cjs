@@ -150,6 +150,7 @@ let browser;
   await context.close();
  }
  parameters={...baseParameters};state={state:'stopped'};
+ await require('./test-poly-layerwise.cjs')({browser,base,info:info(),task,preview,set});
  await require('./test-recall-layout.cjs')({browser,base,info:info(),task});
  assert.deepEqual(errors,[]);
  const result={status:'PASS',scope:'offline UI; no native/model/GPU',browser:browser.version(),checks:['strategy isolation','five finite controls','explicit OWN policy','Legacy retained values','DFlash history separation','Guess SharedTarget','Radiance256 and explicit512','running configuration lock','unconfirmed actual report']};

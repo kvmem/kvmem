@@ -548,7 +548,10 @@
           scheduleHealth(true);
         }
       }catch(error){if(sequence!==healthSequence)return;healthState='unavailable';}
-      finally{clearTimeout(timeout);if(sequence===healthSequence){renderHealth();updateStatus(runtime);}}
+      finally{clearTimeout(timeout);if(sequence===healthSequence){
+        if(parameters.Backend==='polystrata'&&!configurationLocked())syncDependencies();
+        renderHealth();updateStatus(runtime);
+      }}
     },force?0:400);
   }
   function renderHostCapacityHint(){
@@ -776,7 +779,9 @@
     draftStatus();
   }
   function markResourceEdit(event){if(Object.hasOwn(layerwiseResources,event.target.dataset.param)){delete event.target.dataset.workerDefault;delete event.target.dataset.defaultWorker;delete event.target.dataset.uiOnly;}}
-  root.addEventListener('input',event=>{if(!configurationLocked()&&event.target.matches('[data-param], [data-native]')){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
+  // The backend change handler saves the outgoing draft before rendering the
+  // new backend. Its preceding input event must not rewrite the old KV list.
+  root.addEventListener('input',event=>{if(event.target.dataset.param!=='Backend'&&!configurationLocked()&&event.target.matches('[data-param], [data-native]')){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
   root.addEventListener('change',event=>{if(!configurationLocked()&&event.target.matches('[data-param], [data-native]')){markResourceEdit(event);if(!budgetPending)budgetAdjustment=null;syncDependencies();scheduleSave();scheduleHealth();renderBudgetAdjustment();}});
   window.addEventListener('pagehide',saveEditing);
   function readTemplates(){
@@ -836,6 +841,8 @@
     return form.reportValidity();
   }
   function launchData(){
+    const issue=root.querySelector('[data-recall-warning]');
+    if(issue&&!issue.hidden)throw Error(issue.textContent);
     const data=collect(),p=data.parameters;
     if(!['on','off'].includes(p.ThinkingMode))throw Error(tr('请为思考选择开启或关闭。','Choose On or Off for Thinking.'));
     if(p.RecallStrategy==='layerwise'&&info.recall_strategy_version!==1)throw Error(tr('请更新完整控制台以使用分层召回。','Update the complete console to use layerwise recall.'));
@@ -897,7 +904,18 @@
       for(const input of root.querySelectorAll('form [data-param]'))if(input.dataset.param!=='Gpu'&&input.willValidate&&!input.checkValidity())row(input.getAttribute('aria-label')||input.dataset.param,input.validationMessage,input.dataset.param,false);
       if(errors.length){summary.textContent=tr('需要补全或修改配置','Some settings need attention');return;}
       const result=await api('preview',data);if(!el.isConnected)return;
-      row(tr('后端程序','Backend executable'),result.argv[0],'Worker');
+      row(tr('后端程序','Backend executable'),result.native_argv?.[0]||result.argv[0],'Worker');
+      const recall=result.resolved_scoring;
+      if(recall?.strategy==='layerwise'){
+        row(tr('召回策略','Recall policy'),'Layerwise','RecallStrategy');
+        if(recall.query_scorer)row(tr('Query 历史评分','Query scoring'),recall.query_scorer,'LayerwiseQueryScorer');
+        if(recall.prefill_scorer)row(tr('Prefill 淘汰评分','Prefill eviction scoring'),recall.prefill_scorer,'LayerwisePrefillScorer');
+        if(recall.indexer_half_life!=null)row(tr('Indexer 半衰期','Indexer half-life'),recall.indexer_half_life,'LayerwiseIndexerHalfLife');
+        if(recall.mtp_history)row(tr('MTP 历史来源','MTP history'),recall.mtp_history,'LayerwiseMtpHistory');
+        if(recall.pins_enabled!=null)row(tr('文件保护 · 编辑 / 重读 / 读取','File protection · edit / re-read / read'),
+          recall.pins_enabled?[recall.pin_edit_steps,recall.pin_reread_steps,recall.pin_read_steps].join(' / ')+
+            ' · '+recall.pin_ratio_ppm/10000+'% · '+(recall.pin_cap==='unlimited'?tr('不限','Unlimited'):recall.pin_cap+' tokens'):tr('关闭','Off'),'PinEnabled');
+      }
       if(result.token_settings){
         const plan=result.token_settings,labels={Budget:tr('历史 KV 预算','History KV budget'),Reserve:tr('生成预留空间','Generation reserve'),Prefill:tr('预填充块大小','Prefill chunk'),SinkTokens:tr('保留前缀','Retained prefix'),RecentTokens:tr('保留后缀','Retained suffix')};
         row(tr('实际 KV 块大小','Effective KV block size'),`${plan.block_tokens} tokens`,p.Backend==='polystrata'?'BlockTokens':null);
@@ -1087,6 +1105,146 @@
     const state=input.closest('label')?.querySelector('[data-toggle-unavailable]');
     if(state)state.textContent=tr('未生效','Inactive');
   }
+  function polyRecallControls(parent,p,choice,advanced){
+    const choices=make('div',{class:'l-wide l-recall-choices',role:'group','aria-label':tr('召回快捷选择','Recall shortcuts')});
+    for(const [id,title,caption] of [
+      ['legacy',tr('Legacy · 经典召回','Legacy · Classic'),tr('默认策略','Default policy')],
+      ['mean', 'Layerwise · Mean-K',tr('Mean-K + 注意力','Mean-K + attention')],
+      ['qsa', 'Layerwise · QSA',tr('原始索引 · 半衰期 4096','Raw index · 4096 half-life')]
+    ]){
+      const button=make('button',{type:'button','data-recall-quick':id});
+      button.append(make('strong',{},title),make('span',{},caption));
+      button.onclick=()=>{
+        if(configurationLocked()||button.disabled)return;
+        choice.value=id==='legacy'?'legacy':'layerwise';
+        // Changing retrieval must not re-run the automatic vision/draft recipe.
+        polyAdaptedModel=polyAdaptationKey(healthParameters());
+        if(id!=='legacy'){
+          query.value=id==='qsa'?'qsa_indexer':'mean_k';
+          prefill.value=id==='qsa'?'indexer_raw':'attention';
+          life.value=id==='qsa'?'4096':'';
+        }
+        choice.dispatchEvent(new Event('change',{bubbles:true}));
+      };
+      choices.append(button);
+    }
+    const summary=make('p',{class:'l-wide l-recall-description','data-recall-summary':'','aria-live':'polite'});
+    const warning=make('p',{class:'l-wide l-error','data-recall-warning':'',role:'alert'});
+    const retry=make('button',{class:'s-button l-secondary',type:'button','data-recall-retry':'',hidden:''},tr('重新检测 worker','Retry worker check'));
+    retry.onclick=()=>{scheduleWorkerCapabilities(true);syncDependencies();updateStatus(runtime);};
+    parent.append(choices,summary,retry,warning);
+    const fields=advanced(parent,'poly','高级设置 · 评分与文件保护','Advanced · Scoring and file protection');
+    const query=field(fields,{LayerwiseQueryScorer:'mean_k',...p},'LayerwiseQueryScorer','Query 历史评分','Query scoring','text',[
+      ['mean_k','Mean-K'],['qsa_indexer','QSA Indexer']]);
+    const prefill=field(fields,{LayerwisePrefillScorer:'attention',...p},'LayerwisePrefillScorer','Prefill 淘汰评分','Prefill eviction scoring','text',[
+      ['attention',tr('注意力 · Attention','Attention')],['indexer_raw',tr('原始索引 · Indexer Raw','Indexer Raw')]]);
+    const life=field(fields,p,'LayerwiseIndexerHalfLife','Indexer 半衰期 · tokens','Indexer half-life · tokens','number');
+    life.max='4294967295';life.placeholder='0';
+    fields.append(make('p',{class:'l-recall-description'},tr('仅原始索引可用。0 表示原始累计，正数表示按 token 衰减的平均值。','Indexer Raw only. Zero sums raw scores. Positive values give a decayed mean over tokens.')));
+    const windows=['PinEditSteps','PinRereadSteps','PinReadSteps'];
+    const pins=field(fields,{PinEnabled:p.PinEnabled??windows.some(k=>Number(p[k])>0)},'PinEnabled','Agent 文件工作集保护','Agent file protection','checkbox');
+    pins.dataset.uiOnly='true';
+    pins.addEventListener('change',()=>{
+      if(!pins.checked||windows.some(k=>group.querySelector('[data-param='+k+']').value!==''))return;
+      // Seed the documented example only on an explicit first opt-in.
+      for(const [i,key] of windows.entries())group.querySelector('[data-param='+key+']').value=String([20,40,20][i]);
+    });
+    pins.closest('label').classList.add('l-wide','l-pin-toggle');
+    const group=make('div',{class:'l-wide l-fields','data-pin-settings':''});
+    fields.append(group);
+    for(const [key,zh,en] of [['PinEditSteps','编辑文件保护步数','Edit steps'],['PinRereadSteps','重复读取保护步数','Re-read steps'],['PinReadSteps','普通读取保护步数','Read steps']]){
+      const input=field(group,p,key,zh,en,'number');
+      input.placeholder='0';input.max='2147483647';
+    }
+    const ratio=field(group,p,'PinRatio','动态预算比例 · 0–1','Dynamic budget fraction · 0–1','number');
+    ratio.max='1';ratio.step='0.000001';ratio.placeholder='0.20';
+    const cap=field(group,p,'PinCap','绝对上限 · tokens','Absolute cap · tokens','number');
+    cap.max='4294967295';cap.placeholder=tr('不限','Unlimited');
+    group.append(make('p',{class:'l-recall-description','data-pin-status':''}),
+      make('p',{class:'l-wide l-recall-description'},tr(
+        '每次助手回复计一步。按编辑、重复读取、普通读取的顺序保护文件，步数为 0 时跳过该类。每层扣除已保护页后，按剩余历史预算的比例（默认 20%）和可选上限取较小值，向下取整到整页。比例或上限为 0 时关闭保护。',
+        'Each assistant turn counts as one step. Edits, re-reads and reads are prioritized in order. Zero steps skips a category. Each layer uses the smaller of the remaining unprotected history share (default 20%) and optional cap, rounded down to whole pages. Zero fraction or cap turns protection off.')));
+  }
+
+  function syncPolyRecall(get,profile,layerwise,mode,gpus){
+    const choices=root.querySelector('.l-recall-choices');
+    if(!choices)return;
+    const select=get('RecallStrategy'),contract=workerContract?.profile;
+    const qwen=contract?.model_architectures?.includes('qwen4exp')||contract?.qsa_indexer===true;
+    const ready=select.dataset.capabilityState==='ready';
+    const indexer=ready&&contract?.qsa_indexer===true;
+    const halfLife=indexer&&contract.indexer_half_life===true;
+    const pins=ready&&contract?.working_set_pins===true&&contract?.dynamic_pin_budget===true;
+    const hip=workerContract?.worker?.gpu_backend==='hip'||!!get('RocmPath')?.value.trim()||polyGpuIsHip(gpus.join(','));
+    const arch=health?.model?.architecture_id||health?.model?.architecture;
+    const wrongModel=arch&&contract?.model_architectures?.length&&!contract.model_architectures.includes(arch);
+    const supported=ready&&!hip&&!wrongModel;
+    const query=get('LayerwiseQueryScorer'),prefill=get('LayerwisePrefillScorer'),life=get('LayerwiseIndexerHalfLife');
+    const raw=prefill.value==='indexer_raw',qsa=query.value==='qsa_indexer',decay=Number(life.value||0);
+    const enabled=get('PinEnabled').checked;
+    const selected=!layerwise?'legacy':!qsa&&!raw?'mean':qsa&&raw&&decay===4096?'qsa':'custom';
+    // Keep the generic strategy selector for different PolyStrata profiles.
+    const generic=ready&&!qwen&&!pins&&!qsa&&!raw&&!enabled;
+    choices.hidden=generic;
+    select.closest('label').hidden=!generic;
+    for(const button of choices.children){
+      const key=button.dataset.recallQuick;
+      button.setAttribute('aria-pressed',String(key===selected));
+      button.disabled=configurationLocked()||(key!=='legacy'&&(!supported||(key==='qsa'&&!halfLife)));
+    }
+    const summary=root.querySelector('[data-recall-summary]');
+    root.querySelector('[data-recall-retry]').hidden=select.dataset.capabilityState!=='error';
+    const advanced=root.querySelector('[data-recall-advanced=poly]');
+    advanced.hidden=!layerwise||generic||(!indexer&&!pins&&!qsa&&!raw&&!enabled&&!configurationLocked());
+    const unavailable=tr('当前 worker 未声明该能力。','This worker does not advertise this feature.');
+    for(const el of [query,prefill]){
+      dependency(el.dataset.param,layerwise&&indexer,unavailable);
+      el.dataset.keepDraft=String(indexer||qsa||raw);
+    }
+    dependency('LayerwiseIndexerHalfLife',layerwise&&raw&&halfLife,tr('需要 Indexer Raw 和半衰期支持。','Requires Indexer Raw and half-life support.'));
+    dependency('PinEnabled',layerwise&&(pins||enabled),unavailable);
+    get('PinEnabled').closest('label').hidden=!pins&&!enabled&&!configurationLocked();
+    const pinFields=root.querySelector('[data-pin-settings]');
+    pinFields.hidden=!enabled;
+    for(const el of pinFields.querySelectorAll('[data-param]'))dependency(el.dataset.param,layerwise&&enabled&&pins,unavailable);
+    const ratio=Number(get('PinRatio').value||.2),cap=get('PinCap').value;
+    const active=['PinEditSteps','PinRereadSteps','PinReadSteps'].some(k=>Number(get(k).value)>0)&&ratio>0&&(cap===''||Number(cap)>0);
+    root.querySelector('[data-pin-status]').textContent=active?
+      tr('剩余历史预算的 ','Of unprotected history · ')+Number((ratio*100).toFixed(4))+'%':
+      tr('当前未生效。请设置正步数、正比例，并留空上限或设为正数。','Inactive. Set positive steps and fraction, and leave the cap blank or positive.');
+    const reasons=[];
+    if(!ready&&!configurationLocked())reasons.push(select.querySelector('option[value=layerwise]').textContent);
+    else if(hip||wrongModel)reasons.push(tr('此分层策略需要 CUDA 单卡和兼容的 Qwen4 模型。','This Layerwise profile requires one CUDA GPU and a compatible Qwen4 model.'));
+    else if(!halfLife&&!configurationLocked()&&!generic)reasons.push(tr('当前 worker 不支持完整 QSA 组合。','The full QSA shortcut is unavailable on this worker.'));
+    const errors=[];
+    if(layerwise&&!configurationLocked()){
+      if(hip||wrongModel)errors.push(reasons[0]);
+      if(ready&&((!indexer&&(raw||qsa))||(!halfLife&&raw&&life.value!=='')))errors.push(tr('已保留评分设置，请换用支持它的 worker 或选择 Mean-K。','Scoring settings retained. Select a compatible worker or choose Mean-K.'));
+      if(ready&&enabled&&!pins)errors.push(tr('当前 worker 不支持动态文件保护。请关闭保护或更换 worker。','Dynamic file protection is unavailable. Turn it off or switch worker.'));
+      if(qwen){
+        if(root.querySelector('[data-native]')?.value.includes('"--batch-mtp"'))errors.push(tr('请从原生参数中移除并发 MTP。','Remove --batch-mtp from native arguments.'));
+        if(get('Vision')?.checked)errors.push(tr('请关闭图像输入。','Turn off vision.'));
+        if(get('DiskEnabled')?.checked||Number(get('LayerwiseActivationDiskMiB')?.value)>0)errors.push(tr('请关闭 SSD 缓存和前向暂存 SSD。','Turn off SSD history and activation spill.'));
+        if(Number(get('Concurrency')?.value)>1||gpus.length>1)errors.push(tr('仅支持单卡、并发 1。','Select one GPU and concurrency 1.'));
+        if(!['none','mtp'].includes(mode)||mode==='mtp'&&get('DraftModel')?.value.trim())errors.push(tr('请关闭草稿或选择内置 MTP，清空外部草稿模型。','Disable drafts or select embedded MTP and clear the external draft model.'));
+        if(mode==='mtp'&&(!profile?.speculative?.mtp?.available||![1,2,3].includes(Number(get('DraftTokens')?.value))))errors.push(tr('内置 MTP 需要支持该功能的 worker，草稿长度为 1–3。','Embedded MTP requires a compatible worker and 1–3 draft tokens.'));
+        if(mode==='mtp'&&profile?.speculative?.mtp?.adaptive===true&&get('DraftPolicy')?.value==='fixed')
+          errors.push(tr('内置 MTP 会自动调整长度，请选择自动调整。填写的 token 数是上限。','Select Adaptive for embedded MTP. The token count is a ceiling.'));
+        if(!['f16','q8_0'].includes(get('KvType')?.value))errors.push(tr('请选择 F16 或 Q8_0 KV。','Choose F16 or Q8_0 KV.'));
+        if(Number(get('Reserve')?.value)<3*Number(get('BlockTokens')?.value||32))errors.push(tr('生成预留至少需要三页。','Reserve at least three pages.'));
+      }
+    }
+    const warning=root.querySelector('[data-recall-warning]');
+    warning.textContent=errors.join(' ');warning.hidden=!errors.length;
+    summary.textContent=errors.length?'':reasons.join(' ');
+    summary.hidden=!summary.textContent;
+    const description=root.querySelector('[data-recall-description]');
+    description.classList.add('l-wide');
+    if(!generic&&layerwise)description.textContent=(selected==='custom'?tr('自定义 · ','Custom · '):'')+
+      query.value+' / '+prefill.value+(raw?' · '+tr('半衰期 ','Half-life ')+decay:'');
+    if(errors.length)select.setCustomValidity(warning.textContent);
+  }
+
   function syncDependencies(){
     const get=key=>root.querySelector(`[data-param=${key}]`);
     if(!get('Backend'))return;
@@ -1170,6 +1328,9 @@
     const historyInput=get('LayerwiseMtpHistory');if(historyInput){historyInput.required=layerwise&&mode==='mtp'&&!historyDefault;const blank=[...historyInput.options].find(option=>!option.value);if(blank)blank.textContent=historyDefault?tr('后端默认：','Worker default: ')+historyDefault:tr('请选择，无默认值','Choose; no default');}
     const policyCap=mode==='mtp'?baseCap.history_policy_caps?.[selectedHistory]:null;
     const cap=policyCap?{...baseCap,...policyCap}:baseCap,enabled=mode!=='none';
+    const nativeMtp=backend==='polystrata'&&layerwise&&mode==='mtp'&&cap.adaptive===true;
+    const fixed=get('DraftPolicy')?.querySelector('option[value=fixed]');
+    if(fixed)fixed.disabled=nativeMtp;
     dependency('DraftTokens',enabled,tr('先选择草稿方式。','Select a draft method first.'));
     if(get('DraftTokens')){get('DraftTokens').required=enabled;if(layerwise&&!Number.isInteger(cap.max_draft_tokens))get('DraftTokens').removeAttribute('max');else get('DraftTokens').max=String(cap.max_draft_tokens||15);}
     dependency('DraftPolicy',enabled&&(layerwise||!!cap.adaptive),tr('所选后端或草稿方式仅支持固定长度。','The selected backend or draft method supports fixed length only.'));
@@ -1240,6 +1401,7 @@
     historyChoice?.setCustomValidity(layerwise&&mode==='mtp'&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');
     for(const option of historyChoice?.options||[])option.disabled=layerwise&&mode==='mtp'&&!!option.value&&!baseCap.history_policies?.includes(option.value);
     syncRecallOptions();
+    if(backend==='polystrata')syncPolyRecall(get,profile,layerwise,mode,selectedGpuIds);
     dependency('FastPrefill',['int8','rk8v4','rk4v4','rk4v4-e8','rk2v4-e8'].includes(get('KvType')?.value),tr('当前 KV 格式不支持快速预填充。','The current KV format does not support fast prefill.'));
     const gpu=get('Gpu'),gpuCount=gpu?.multiple?gpu.selectedOptions.length:(gpu?.value||'').split(',').filter(Boolean).length;
     const gpuLimit=root.querySelector('[data-gpu-limit]'),selectionError=gpuLimit&&!gpuLimit.hidden?gpuLimit.textContent:'';
@@ -1732,6 +1894,12 @@
       perBackend[before.Backend] = captureDraft();
       const assets = perBackend[preset.parameters.Backend]?.parameters || {};
       const next = {...defaults, ...structuredClone(preset.parameters)};
+      if(before.Backend==='polystrata'&&next.Backend==='polystrata'){
+        // Speed and Quality change launch settings, independently of retrieval.
+        for(const [key,value] of Object.entries(before)){
+          if(key==='RecallStrategy'||key.startsWith('Layerwise')||key.startsWith('Pin'))next[key]=value;
+        }
+      }
       for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DmtpDir','DiskPath']) {
         if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality')) continue;
         if (key === 'DmtpDir' && preset.parameters.SpeculativeMode !== 'dmtp') continue;
@@ -2011,6 +2179,7 @@
     p=migrateLegacyEmbedding(p);
     if(configLocked&&runningParameters)p=runningParameters;
     // Migrate old templates in memory; only canonical fields are submitted.
+    const explicitFixed=p.DraftPolicy==='fixed';
     const resolvedSpecMode=p.SpeculativeMode??(p.DmtpDir?'dmtp':p.MtpEnabled===false?'none':Number(p.MtpDrafts)>0?'mtp':'none');
     p={...p,SpeculativeMode:resolvedSpecMode,
       DraftTokens:p.DraftTokens??p.MtpDrafts??(p.RecallStrategy==='layerwise'?undefined:resolvedSpecMode==='dmtp'?7:p.Backend==='polystrata'?3:4),DraftPolicy:p.DraftPolicy??(p.AdaptiveMtp?'adaptive':'fixed')};
@@ -2032,7 +2201,8 @@
       p.ThinkingMode='off';delete p.ReasoningEffort;
     }else if(!p.ThinkingMode||(p.ThinkingMode==='default'&&(l||poly)))p.ThinkingMode=l?'off':'on';
     if(poly&&!p.ReasoningEffort)p.ReasoningEffort='medium';
-    if(poly&&['mtp','dmtp','guess'].includes(p.SpeculativeMode))p.DraftPolicy='adaptive';
+    if(poly&&['mtp','dmtp','guess'].includes(p.SpeculativeMode)&&
+        !(p.RecallStrategy==='layerwise'&&p.SpeculativeMode==='mtp'&&explicitFixed))p.DraftPolicy='adaptive';
     if(poly&&p.PreserveThinking===undefined)p.PreserveThinking=true;
     if(poly&&p.BlockTokens===undefined)p.BlockTokens=32;
     if(poly&&p.VramReserveMiB===undefined)p.VramReserveMiB=256;
@@ -2209,6 +2379,10 @@
     ]);
     recallChoice.addEventListener('focus',()=>{if(workerError&&!workerContract&&!configurationLocked()){scheduleWorkerCapabilities(true);syncDependencies();updateStatus(runtime);}});
     strategy.append(make('p',{class:'l-recall-description','data-recall-description':''}));
+    if(poly){
+      polyRecallControls(strategy,p,recallChoice,recallAdvanced);
+      strategy.querySelector('.l-recall-choices').after(strategy.querySelector('[data-recall-description]'));
+    }
     const scoring=recallSection('历史检索','History retrieval','调整经典召回的相关性评分。','Tune relevance scoring for classic recall.');
     scoring.parentElement.setAttribute('data-graph-recall','');
     const layerwise=recallSection('分层暂存','Layerwise storage',
@@ -2275,7 +2449,11 @@
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
     specMode.addEventListener('change',()=>{
       polyAutoSpecMode='';
-      if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise')return;
+      if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise'){
+        if(poly&&specMode.value==='mtp'&&currentWorkerProfile()?.speculative?.mtp?.adaptive===true)
+          draftPolicy.value='adaptive';
+        return;
+      }
       if(specMode.value==='dmtp'){
         draftTokens.value='7';
         draftPolicy.value='adaptive';
@@ -2558,7 +2736,7 @@
     updateStatus(runtime);
     draftStatus();
   }
-  function updateStatus(status,confirmed=false){runtime=status;if(!status)return;if(confirmed)configUncertain=false;syncRunningConfiguration(status);window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:status}));const running=['starting','ready'].includes(status.state);const label=root.querySelector('[data-runtime-state]');if(!label)return;const translations={stopped:['未启动','Stopped'],starting:['正在加载模型','Loading model'],ready:['服务已就绪','Ready'],exited:['进程已退出','Process exited']};label.textContent=tr(...(translations[status.state]||translations.stopped));label.dataset.state=status.state;const dl=root.querySelector('[data-runtime-details]');dl.replaceChildren();const p=status.active_config?.parameters,o=status.effective_scoring;for(const [zh,en,value] of [['召回策略','Recall strategy',o?.strategy??(p?p.RecallStrategy||'legacy':null)],['MTP 历史来源','MTP history',o?.mtp_history??p?.LayerwiseMtpHistory],['当前层 Q','Current-layer Q',o?.current_layer_q===undefined?null:o.current_layer_q?tr('开启','On'):tr('关闭','Off')],['Query 回放','Query replay',o?.query_replay===undefined?null:o.query_replay?tr('开启','On'):tr('关闭','Off')],['思考期采样','Thinking sampling',o?.sample_thinking===undefined?null:o.sample_thinking?tr('开启','On'):tr('关闭','Off')],['引擎','Backend',p?names[p.Backend]:null],['模型','Model',p?.Model],['监听地址','Listen address',p?p.ListenHost||'127.0.0.1':null],['本机地址','Local URL',status.url],['进程','PID',status.pid],['退出码','Exit code',status.exit_code],['KV 块大小','KV block size',o?.block_tokens],['评分器','Query scorer',o?.scorer],['聚合','Aggregation',o?.agg],['图传播强度','Graph strength',o?.graph_alpha],['历史累计','LRFU',o?.lrfu===undefined?null:o.lrfu?tr('开启','On'):tr('关闭','Off')],['问题／回放上限','Query / replay limits',o?.query_max_tokens===undefined?null:`${o.query_max_tokens} / ${o.query_replay_max_tokens??'—'}`],['配置确认','Configuration',p?(status.scoring_confirmed?tr('服务已确认','Confirmed by service'):status.scoring_mismatch?tr('与启动计划不一致','Differs from launch plan'):tr('等待完整服务报告','Awaiting full service report')):null],['程序校验值','Worker SHA-256',status.worker?.executable_sha256?.slice(0,12)]]){if(value!==null&&value!==undefined){dl.append(make('dt',{},tr(zh,en)),make('dd',{title:String(value)},zh==='模型'?String(value).split(/[\\/]/).pop():String(value)));}}root.querySelector('[data-action=start]').disabled=busy||running||status.budget_planning||configurationLocked()||healthBlocks()||workerBlocks();root.querySelector('[data-action=stop]').disabled=busy||!running;const chat=document.querySelector('[data-chat-link]');if(info){chat.hidden=false;chat.href='/chat/';chat.removeAttribute('aria-disabled');}renderLaunchProgress();renderMemoryRecovery();renderBudgetAdjustment();}
+  function updateStatus(status,confirmed=false){runtime=status;if(!status)return;if(confirmed)configUncertain=false;syncRunningConfiguration(status);window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:status}));const running=['starting','ready'].includes(status.state);const label=root.querySelector('[data-runtime-state]');if(!label)return;const translations={stopped:['未启动','Stopped'],starting:['正在加载模型','Loading model'],ready:['服务已就绪','Ready'],exited:['进程已退出','Process exited']};label.textContent=tr(...(translations[status.state]||translations.stopped));label.dataset.state=status.state;const dl=root.querySelector('[data-runtime-details]');dl.replaceChildren();const p=status.active_config?.parameters,o=status.effective_scoring;for(const [zh,en,value] of [['召回策略','Recall strategy',o?.strategy??(p?p.RecallStrategy||'legacy':null)],['MTP 历史来源','MTP history',o?.mtp_history],['MTP 历史来源（配置）','MTP history (configured)',!o?.mtp_history?p?.LayerwiseMtpHistory:null],['当前层 Q','Current-layer Q',o?.current_layer_q===undefined?null:o.current_layer_q?tr('开启','On'):tr('关闭','Off')],['Query 回放','Query replay',o?.query_replay===undefined?null:o.query_replay?tr('开启','On'):tr('关闭','Off')],['思考期采样','Thinking sampling',o?.sample_thinking===undefined?null:o.sample_thinking?tr('开启','On'):tr('关闭','Off')],['引擎','Backend',p?names[p.Backend]:null],['模型','Model',p?.Model],['监听地址','Listen address',p?p.ListenHost||'127.0.0.1':null],['本机地址','Local URL',status.url],['进程','PID',status.pid],['退出码','Exit code',status.exit_code],['KV 块大小','KV block size',o?.block_tokens],['评分器','Query scorer',o?.query_scorer??o?.scorer],['Prefill 淘汰评分','Prefill scoring',o?.prefill_scorer],['Indexer 半衰期','Indexer half-life',o?.indexer_half_life],['文件保护','File protection',o?.pins_enabled==null?null:o.pins_enabled?tr('开启','On'):tr('关闭','Off')],['聚合','Aggregation',o?.agg],['图传播强度','Graph strength',o?.graph_alpha],['历史累计','LRFU',o?.lrfu===undefined?null:o.lrfu?tr('开启','On'):tr('关闭','Off')],['问题／回放上限','Query / replay limits',o?.query_max_tokens===undefined?null:`${o.query_max_tokens} / ${o.query_replay_max_tokens??'—'}`],['配置确认','Configuration',p?(status.scoring_confirmed?tr('服务已确认','Confirmed by service'):status.scoring_mismatch?tr('与启动计划不一致','Differs from launch plan'):tr('等待完整服务报告','Awaiting full service report')):null],['程序校验值','Worker SHA-256',status.worker?.executable_sha256?.slice(0,12)]]){if(value!==null&&value!==undefined){dl.append(make('dt',{},tr(zh,en)),make('dd',{title:String(value)},zh==='模型'?String(value).split(/[\\/]/).pop():String(value)));}}root.querySelector('[data-action=start]').disabled=busy||running||status.budget_planning||configurationLocked()||healthBlocks()||workerBlocks();root.querySelector('[data-action=stop]').disabled=busy||!running;const chat=document.querySelector('[data-chat-link]');if(info){chat.hidden=false;chat.href='/chat/';chat.removeAttribute('aria-disabled');}renderLaunchProgress();renderMemoryRecovery();renderBudgetAdjustment();}
   function renderBudgetAdjustment(){
     const button=root.querySelector('[data-budget-auto]'),status=root.querySelector('[data-budget-status]');if(!button||!status)return;
     const gpu=root.querySelector('[data-param=Gpu]'),selection=gpu?.multiple?Array.from(gpu.selectedOptions).map(x=>x.value):(gpu?.value||'').split(',').filter(Boolean);

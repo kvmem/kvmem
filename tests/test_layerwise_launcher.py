@@ -42,6 +42,57 @@ class LayerwiseLauncherTest(unittest.TestCase):
     def config(self, backend='ninfer', **values):
         return self.fixture.config(backend, RecallStrategy='layerwise', **values)
 
+    def test_polystrata_indexer_and_pin_contract(self):
+        from launcher.recall import pin_args, pin_settings
+        base = dict(Backend='polystrata', RecallStrategy='layerwise', KvType='q8_0')
+        options = dict(LayerwiseQueryScorer='qsa_indexer', LayerwisePrefillScorer='indexer_raw',
+                       LayerwiseIndexerHalfLife=4096, PinReadSteps=20, PinRereadSteps=40, PinEditSteps=20,
+                       PinRatio=.125, PinCap=8192)
+        def checked(**extra):
+            data = dict(schema_version=1, parameters={**base, **extra})
+            return normalize(data, ['polystrata', 'ninfer'])['parameters']
+        p = checked(**options)
+        caps = contract(qsa_indexer=True, indexer_half_life=True, working_set_pins=True, dynamic_pin_budget=True)
+        require_recall_features(caps, p)
+        for feature in ('qsa_indexer', 'indexer_half_life', 'working_set_pins', 'dynamic_pin_budget'):
+            missing = copy.deepcopy(caps)
+            del missing['recall_strategies']['layerwise'][feature]
+            with self.subTest(feature=feature), self.assertRaises(ValueError):
+                require_recall_features(missing, p)
+        require_recall_features(contract(), checked())
+        self.assertEqual(recall_args(checked()), ['--kvmem-recall-strategy', 'layerwise'])
+        native = recall_args(p)
+        self.assertFalse(any('pin-' in x for x in native))
+        settings = scoring_settings(native)
+        self.assertEqual(settings['query_scorer'], 'qsa_indexer')
+        self.assertEqual(settings['prefill_scorer'], 'indexer_raw')
+        self.assertEqual(settings['indexer_half_life'], 4096)
+        self.assertEqual(pin_settings(p)['pin_ratio_ppm'], 125000)
+        self.assertEqual(pin_settings(checked(PinReadSteps=1))['pin_cap'], 'unlimited')
+        self.assertEqual(pin_settings(checked(PinReadSteps=1))['pin_ratio_ppm'], 200000)
+        self.assertEqual(pin_args(checked(PinRatio=.000001)), ['--pin-ratio', '0.000001'])
+        for off in ({'PinCap': 0}, {'PinRatio': 0}, {'PinEditSteps': 0, 'PinReadSteps': 0, 'PinRereadSteps': 0}):
+            self.assertFalse(pin_settings({**p, **off})['pins_enabled'])
+        for bad in (dict(Backend='ninfer'), dict(RecallStrategy='legacy'), dict(LayerwiseQueryScorer='page-softmax'),
+                    dict(LayerwisePrefillScorer='attention'), dict(LayerwiseIndexerHalfLife=2**32),
+                    dict(PinCap=2**32), dict(PinReadSteps=True), dict(PinEditSteps=-1),
+                    dict(PinRatio=.0000001), dict(PinRatio=1.1), dict(WorkerArgs=['--pin-ratio', '.5'])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                checked(**{**options, **bad})
+        for life in (0, 2**32-1):
+            raw = checked(LayerwisePrefillScorer='indexer_raw', LayerwiseIndexerHalfLife=life)
+            self.assertEqual(scoring_settings(recall_args(raw))['indexer_half_life'], life)
+        conditional = checked(LayerwiseQueryScorer='qsa_indexer', LayerwisePrefillScorer='attention')
+        require_recall_features(contract(qsa_indexer=True), conditional)
+        self.assertNotIn('indexer_half_life', scoring_settings(recall_args(conditional)))
+
+    def test_polystrata_qwen4_layerwise_rejects_unsupported_inputs(self):
+        caps = contract(model_architectures=['qwen4exp'])
+        for bad in (dict(DiskMiB=1), dict(LayerwiseActivationDiskMiB=1), dict(RocmPath='hip'),
+                    dict(DraftModel='external.gguf'), dict(SpeculativeMode='dmtp'), dict(WorkerArgs=['--batch-mtp'])):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Qwen4 Layerwise'):
+                require_recall_features(caps, dict(Backend='polystrata', RecallStrategy='layerwise', **bad))
+
     def test_strategy_is_separate_from_legacy_scorer_and_replay(self):
         for backend in ('ninfer', 'llamacpp'):
             result = build_plan(self.config(backend, QueryScorer='meanq-cosine', GraphAlpha=.6,

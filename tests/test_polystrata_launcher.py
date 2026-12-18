@@ -125,6 +125,32 @@ class PolyStrataPlanTest(unittest.TestCase):
         self.assertEqual(resident[resident.index('--vision-worker') + 1], str(vision_hip.resolve()))
         self.assertEqual(resident[resident.index('--vision-device') + 1], 'gpu')
 
+    def test_layerwise_cuda_argv_keeps_pin_flags_in_frontend(self):
+        params = dict(Backend='polystrata', Model='model.gguf',
+                      Gpu='GPU-00000000-0000-0000-0000-000000000001',
+                      RecallStrategy='layerwise', LayerwiseQueryScorer='qsa_indexer',
+                      LayerwisePrefillScorer='indexer_raw', LayerwiseIndexerHalfLife=4096,
+                      PinEditSteps=20, PinRatio=.125, SpeculativeMode='mtp', DraftTokens=3,
+                      LayerwiseMtpHistory='first-layer', WorkerArgs=['--elastic-experts'])
+        plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+        args = plan['argv']
+        for flag, value in [('--backend','cuda'), ('--gpu',params['Gpu']), ('--draft-method','mtp'),
+                            ('--mtp-drafts','3'), ('--layerwise-mtp-history','first-layer'),
+                            ('--layerwise-query-scorer','qsa_indexer'), ('--pin-edit-steps','20'),
+                            ('--pin-ratio','0.125000')]:
+            self.assertLess(args.index(flag), args.index('--'))
+            self.assertEqual(args[args.index(flag)+1], value)
+        self.assertNotIn('--pin-edit-steps', plan['native_argv'])
+        self.assertIn('--kvmem-layerwise-query-scorer', plan['native_argv'])
+        self.assertIn('--kvmem-mtp', plan['native_argv'])
+        self.assertEqual(plan['native_argv'][plan['native_argv'].index('--window') + 1], '4')
+        self.assertEqual(plan['resolved_scoring']['block_tokens'], 32)
+        self.assertEqual(plan['resolved_scoring']['pin_ratio_ppm'], 125000)
+        self.assertEqual(plan['resolved_scoring']['pin_cap'], 'unlimited')
+        with self.assertRaisesRegex(ValueError, 'CUDA'):
+            build_plan(dict(schema_version=1, parameters=dict(params, Gpu='GPU-b3daa19c59249446')),
+                       self.root, platform='linux')
+
     def test_windows_plan_is_rejected(self):
         with self.assertRaises(ValueError):
             build_plan(dict(schema_version=1, parameters=dict(Backend='polystrata', Model=str(self.model),
