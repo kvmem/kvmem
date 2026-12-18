@@ -93,8 +93,8 @@ class PlanTest(unittest.TestCase):
             normalize(poly_cfg(RocmPath='C:/rocm'), ['polystrata'])
         with self.assertRaisesRegex(ValueError, 'AMD HIP'):
             normalize(poly_cfg(Gpu='GPU-' + 'a' * 32), ['polystrata'])
-        with self.assertRaisesRegex(ValueError, 'layerwise'):
-            normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
+        lw = normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
+        self.assertEqual(lw['parameters']['VisionResidency'], 'overlay')
         with self.assertRaisesRegex(ValueError, 'resident, overlay or cpu'):
             normalize(poly_cfg(VisionResidency='invalid'), ['polystrata'])
 

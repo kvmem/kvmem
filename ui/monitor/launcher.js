@@ -1223,13 +1223,25 @@
       if(ready&&enabled&&!pins)errors.push(tr('当前 worker 不支持动态文件保护。请关闭保护或更换 worker。','Dynamic file protection is unavailable. Turn it off or switch worker.'));
       if(qwen){
         if(root.querySelector('[data-native]')?.value.includes('"--batch-mtp"'))errors.push(tr('请从原生参数中移除并发 MTP。','Remove --batch-mtp from native arguments.'));
-        if(get('Vision')?.checked)errors.push(tr('请关闭图像输入。','Turn off vision.'));
+        const placement=get('VisionResidency')?.value||'resident';
+        if(get('Vision')?.checked&&!profile?.vision_residency?.includes(placement))
+          errors.push(tr('此 worker 的分层召回不支持当前视觉模式。请更新 worker 或更改图像输入设置。','This worker does not support the selected Layerwise vision mode. Update the worker or change vision settings.'));
         if(get('DiskEnabled')?.checked||Number(get('LayerwiseActivationDiskMiB')?.value)>0)errors.push(tr('请关闭 SSD 缓存和前向暂存 SSD。','Turn off SSD history and activation spill.'));
         if(Number(get('Concurrency')?.value)>1||gpus.length>1)errors.push(tr('仅支持单卡、并发 1。','Select one GPU and concurrency 1.'));
-        if(!['none','mtp'].includes(mode)||mode==='mtp'&&get('DraftModel')?.value.trim())errors.push(tr('请关闭草稿或选择内置 MTP，清空外部草稿模型。','Disable drafts or select embedded MTP and clear the external draft model.'));
-        if(mode==='mtp'&&(!profile?.speculative?.mtp?.available||![1,2,3].includes(Number(get('DraftTokens')?.value))))errors.push(tr('内置 MTP 需要支持该功能的 worker，草稿长度为 1–3。','Embedded MTP requires a compatible worker and 1–3 draft tokens.'));
-        if(mode==='mtp'&&profile?.speculative?.mtp?.adaptive===true&&get('DraftPolicy')?.value==='fixed')
-          errors.push(tr('内置 MTP 会自动调整长度，请选择自动调整。填写的 token 数是上限。','Select Adaptive for embedded MTP. The token count is a ceiling.'));
+        const draft=profile?.speculative?.[mode],max=draft?.max_draft_tokens;
+        if(mode!=='none'){
+          if(!['mtp','dmtp'].includes(mode)||draft?.available!==true)
+            errors.push(tr('此 worker 的分层召回不支持 ','This Layerwise worker does not support ')+mode.toUpperCase()+tr('。请更新 worker 或切换草稿方式。','. Update the worker or change draft method.'));
+          else{
+            if(get('DraftModel')?.value.trim()&&draft.external_mtp_gguf!==true)
+              errors.push(tr('此 worker 不支持分层召回的外部 MTP。请更新 worker 或清空外部草稿模型。','Update the worker or clear the external draft model for Layerwise MTP.'));
+            const width=Number(get('DraftTokens')?.value);
+            if(!Number.isInteger(width)||width<1||width>max)
+              errors.push(tr('请将草稿长度设为 1–','Set draft length to 1–')+max+' tokens.');
+            if(draft.adaptive===true&&get('DraftPolicy')?.value==='fixed')
+              errors.push(tr('请选择自动调整草稿长度，填写的 token 数是上限。','Select Adaptive. The token count is a ceiling.'));
+          }
+        }
         if(!['f16','q8_0'].includes(get('KvType')?.value))errors.push(tr('请选择 F16 或 Q8_0 KV。','Choose F16 or Q8_0 KV.'));
         if(Number(get('Reserve')?.value)<3*Number(get('BlockTokens')?.value||32))errors.push(tr('生成预留至少需要三页。','Reserve at least three pages.'));
       }
@@ -1291,9 +1303,10 @@
     }
     for(const key of Object.keys(layerwiseResources))dependency(key,layerwise,tr('先选择分层召回。','Select layerwise recall first.'));
     get('LayerwiseActivationRamMiB')?.setCustomValidity(layerwise&&get('LayerwiseActivationRamMiB')?.value==='0'&&get('LayerwiseActivationDiskMiB')?.value==='0'?tr('前向暂存 RAM 或 SSD 预算必须大于 0。','Forward storage RAM or SSD budget must be positive.'):'');
-    dependency('LayerwiseMtpHistory',layerwise&&mode==='mtp',tr('仅分层召回的 OWN MTP 使用此选择。','Applies only to layerwise OWN MTP.'));
-    const draftSection=root.querySelector('[data-layerwise-drafts]');if(draftSection)draftSection.hidden=!layerwise||!['mtp','dflash2','guess'].includes(mode);
-    if(get('LayerwiseMtpHistory'))get('LayerwiseMtpHistory').closest('label').hidden=mode!=='mtp';
+    const nativeHistory=mode==='mtp'||(backend==='polystrata'&&mode==='dmtp');
+    dependency('LayerwiseMtpHistory',layerwise&&nativeHistory,tr('仅分层召回的 OWN MTP 使用此选择。','Applies only to layerwise OWN MTP.'));
+    const draftSection=root.querySelector('[data-layerwise-drafts]');if(draftSection)draftSection.hidden=!layerwise||!['mtp','dmtp','dflash2','guess'].includes(mode);
+    if(get('LayerwiseMtpHistory'))get('LayerwiseMtpHistory').closest('label').hidden=!nativeHistory;
     const keepBlock=backend==='radiance'?128:backend==='ninfer'?64:backend==='polystrata'?Number(get('BlockTokens')?.value||32):32;
     const autoKeep=computeAutoKeepTokens(Number(get('Budget')?.value),keepBlock);
     for(const key of ['SinkTokens','RecentTokens']){const el=get(key);if(el){el.required=false;el.placeholder=autoKeep!==null?tr(`自动（${autoKeep}）`,`Auto (${autoKeep})`):tr('自动','Auto');}}
@@ -1325,10 +1338,10 @@
     }
     const profiles=layerwise?(profile?.speculative||{}):(info.speculative_capabilities?.[backend]||{none:{},...(backend==='ninfer'?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8}}:{})});
     const baseCap=profiles[mode]||{},historyDefault=mtpHistoryDefault(baseCap),selectedHistory=get('LayerwiseMtpHistory')?.value||historyDefault;
-    const historyInput=get('LayerwiseMtpHistory');if(historyInput){historyInput.required=layerwise&&mode==='mtp'&&!historyDefault;const blank=[...historyInput.options].find(option=>!option.value);if(blank)blank.textContent=historyDefault?tr('后端默认：','Worker default: ')+historyDefault:tr('请选择，无默认值','Choose; no default');}
-    const policyCap=mode==='mtp'?baseCap.history_policy_caps?.[selectedHistory]:null;
+    const historyInput=get('LayerwiseMtpHistory');if(historyInput){historyInput.required=layerwise&&nativeHistory&&!historyDefault;const blank=[...historyInput.options].find(option=>!option.value);if(blank)blank.textContent=historyDefault?tr('后端默认：','Worker default: ')+historyDefault:tr('请选择，无默认值','Choose; no default');}
+    const policyCap=nativeHistory?baseCap.history_policy_caps?.[selectedHistory]:null;
     const cap=policyCap?{...baseCap,...policyCap}:baseCap,enabled=mode!=='none';
-    const nativeMtp=backend==='polystrata'&&layerwise&&mode==='mtp'&&cap.adaptive===true;
+    const nativeMtp=backend==='polystrata'&&layerwise&&nativeHistory&&cap.adaptive===true;
     const fixed=get('DraftPolicy')?.querySelector('option[value=fixed]');
     if(fixed)fixed.disabled=nativeMtp;
     dependency('DraftTokens',enabled,tr('先选择草稿方式。','Select a draft method first.'));
@@ -1367,8 +1380,8 @@
         const hasRocm=!!get('RocmPath')?.value?.trim();
         if(hasHipGpu||hasRocm||workerContract?.worker?.vision_overlay===false){
           reason=tr('PolyStrata GPU Overlay 仅支持 NVIDIA CUDA 单卡，暂不支持 AMD HIP。','PolyStrata GPU Overlay requires a single NVIDIA CUDA GPU and is not supported on AMD HIP.');
-        }else if(layerwise){
-          reason=tr('PolyStrata 分层召回暂不支持 GPU Overlay。','PolyStrata layerwise recall does not support GPU Overlay.');
+        }else if(layerwise&&!profile?.vision_residency?.includes('overlay')){
+          reason=tr('此 worker 未声明分层召回的 GPU Overlay 支持。','This worker does not advertise GPU Overlay for Layerwise recall.');
         }
       }else if(workerContract?.worker?.vision_overlay===false){
         reason=tr('所选 NInfer 后端不支持 GPU Overlay。','The selected NInfer worker does not support GPU Overlay.');
@@ -1398,8 +1411,8 @@
         ? tr('自动 · '+defaultOption.textContent,'Auto · '+defaultOption.textContent)
         : tr('请选择历史来源','Choose a history source');
     }
-    historyChoice?.setCustomValidity(layerwise&&mode==='mtp'&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');
-    for(const option of historyChoice?.options||[])option.disabled=layerwise&&mode==='mtp'&&!!option.value&&!baseCap.history_policies?.includes(option.value);
+    historyChoice?.setCustomValidity(layerwise&&nativeHistory&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');
+    for(const option of historyChoice?.options||[])option.disabled=layerwise&&nativeHistory&&!!option.value&&!baseCap.history_policies?.includes(option.value);
     syncRecallOptions();
     if(backend==='polystrata')syncPolyRecall(get,profile,layerwise,mode,selectedGpuIds);
     dependency('FastPrefill',['int8','rk8v4','rk4v4','rk4v4-e8','rk2v4-e8'].includes(get('KvType')?.value),tr('当前 KV 格式不支持快速预填充。','The current KV format does not support fast prefill.'));
@@ -2450,8 +2463,14 @@
     specMode.addEventListener('change',()=>{
       polyAutoSpecMode='';
       if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise'){
-        if(poly&&specMode.value==='mtp'&&currentWorkerProfile()?.speculative?.mtp?.adaptive===true)
-          draftPolicy.value='adaptive';
+        const spec=currentWorkerProfile()?.speculative?.[specMode.value];
+        if(poly&&spec?.available&&['mtp','dmtp'].includes(specMode.value)){
+          if(spec.adaptive)draftPolicy.value='adaptive';
+          if(specMode.value==='dmtp'||Number(draftTokens.value)<=0||Number(draftTokens.value)>spec.max_draft_tokens)
+            draftTokens.value=String(spec.max_draft_tokens);
+          const dir=root.querySelector('[data-param=DmtpDir]');
+          if(specMode.value==='dmtp'&&dir&&!dir.value.trim())dir.value='auto';
+        }
         return;
       }
       if(specMode.value==='dmtp'){

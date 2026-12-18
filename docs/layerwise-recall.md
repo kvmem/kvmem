@@ -41,9 +41,14 @@ Legacy 的评分器、聚合、graph alpha、LRFU 和 Query/replay 上限保存�
 `PinCap` 留空表示没有绝对上限。两项限额取较小值并向下取整到整页，任一为 0 时关闭保护。
 这些字段由 PolyStrata Python 前端消费。运行状态等待原生评分器和前端实际策略的报告，旧版缺少的报告会保留未确认状态。
 
-将 `RecallStrategy` 设为 `layerwise`，选单张 CUDA 显卡、`qwen4exp`、纯文本、并发 1、RAM 历史。
-可以关闭草稿，也可以在支持的 worker 上选择内置 MTP，填写 1–3 个草稿 token，历史来源使用 `first-layer`。
-HIP、图像输入、SSD、外部草稿模型、并发 MTP 及 DMTP 与该配置不兼容。
+将 `RecallStrategy` 设为 `layerwise`，选单张 CUDA 显卡、`qwen4exp`、并发 1、RAM 历史。
+Mean-K 和 QSA 共用下列选项，切换评分器时保留图像和草稿设置。请使用声明了相应分层能力的 worker。
+仅更新控制台时，旧 worker 原有的限制仍会生效。
+
+- 图像输入支持 CPU、GPU 常驻和 GPU Overlay。需要配套的视觉 worker 和 mmproj。Overlay 在有图像时从专家缓存借用显存，空闲卸载后归还。
+- 可关闭草稿，或选择 MTP（1–3 个候选）或 DMTP（1–7 个候选）。长度是自动调整的上限。两种方式的原生 MTP 历史均使用 `first-layer`。
+- MTP 默认使用主模型内置预测层。可填写同架构的外部 MTP GGUF 覆盖该层。DMTP 还需要配套权重目录，可选 `auto` 查找相邻目录。
+
 KV 支持 `q8_0` 和 `f16`，物理页为 32 或 64 token。建议从 4,096 的历史预算、2,048 的
 Reserve 和 2,048 的 Prefill 起步。Reserve 至少留三页。控制台可单独设置思考期采样。
 PolyStrata 的保留会话数可以超过 1，这些会话轮流使用同一个 GPU 执行槽。
@@ -61,7 +66,11 @@ PolyStrata 的保留会话数可以超过 1，这些会话轮流使用同一个 
 确认原生日志有实际历史复用、`mode=current_q` 和逐层的 `KVMEM_LAYER_Q`。
 单轮与双轮结果、跨页缺失和实际稀疏索引覆盖见[密集多针专项](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)。
 
-本路径使用原始位置 RoPE 和 eager 执行，暂不支持 HIP、SSD、视觉、批处理、多卡、MTP、DMTP 或 DFlash。
+图像输入按整组计算保护页，优先保护较新的图像，并为滚动生成保留空间。预算不足时，不能保证较旧或超大图像的所有页都常驻。
+恢复历史时按图片内容核对前缀。对齐边界落入图像内部时，向前移动到图像之前的页边界。
+如果包含图像的完整投影超过单批或预留容量，则完整流式预填充，这一轮不执行冷页重选。纯图片消息不构造文本 Query。
+
+本路径使用原始位置 RoPE 和 eager 执行，暂不支持 HIP、SSD、并发 MTP、批处理、多卡或 DFlash。
 启动命令、日志字段和测试方法见 [PolyStrata 集成说明](polystrata-integration.md#layerwise-on-cuda-qwen4)，
 实测结果见 [3080 Ti 验证记录](benchmarks/polystrata-layerwise-qwen4-20261215.md)。
 

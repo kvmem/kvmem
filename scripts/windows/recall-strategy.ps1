@@ -1,7 +1,10 @@
 function Get-KVMemRecallArgs($Bound, [string]$Backend = '', [string]$Mode = '') {
     if (!$Backend) { $Backend=if($Bound.ContainsKey('Backend')){$Bound.Backend}else{'llamacpp'} }
     if (!$Mode) {
-        $Mode=if($Bound.ContainsKey('SpeculativeMode')){$Bound.SpeculativeMode}elseif(($Bound.ContainsKey('MtpDrafts') -and $Bound.MtpDrafts -gt 0) -or $Bound.ContainsKey('Recipe')){'mtp'}else{'none'}
+        $Mode=if($Bound.ContainsKey('SpeculativeMode')){$Bound.SpeculativeMode}
+            elseif($Backend -eq 'polystrata' -and $Bound.ContainsKey('DmtpDir') -and $Bound.DmtpDir){'dmtp'}
+            elseif(($Bound.ContainsKey('MtpDrafts') -and $Bound.MtpDrafts -gt 0) -or $Bound.ContainsKey('Recipe')){'mtp'}
+            else{'none'}
     }
     $strategy=if($Bound.ContainsKey('RecallStrategy')){$Bound.RecallStrategy}else{'legacy'}
     $indexer=[ordered]@{
@@ -27,7 +30,8 @@ function Get-KVMemRecallArgs($Bound, [string]$Backend = '', [string]$Mode = '') 
     }
     if ($strategy -notin @('legacy','layerwise')) {throw 'RecallStrategy must be legacy or layerwise'}
     $history=if($Bound.ContainsKey('LayerwiseMtpHistory')){$Bound.LayerwiseMtpHistory}else{''}
-    if ($history -and ($history -notin @('upstream-global','first-layer') -or $strategy -ne 'layerwise' -or $Mode -ne 'mtp')) {throw 'LayerwiseMtpHistory requires layerwise recall and OWN MTP'}
+    $nativeMtp=$Mode -eq 'mtp' -or ($Backend -eq 'polystrata' -and $Mode -eq 'dmtp')
+    if ($history -and ($history -notin @('upstream-global','first-layer') -or $strategy -ne 'layerwise' -or !$nativeMtp)) {throw 'LayerwiseMtpHistory requires layerwise recall and OWN MTP'}
     if ($Mode -eq 'guess' -and ($strategy -ne 'layerwise' -or $Backend -ne 'polystrata')) {throw 'Guess is the layerwise PolyStrata Gemma shared-target mode'}
     if ($Bound.ContainsKey('LayerwiseCheckpointTarget') -and $strategy -ne 'layerwise') {
         throw 'LayerwiseCheckpointTarget requires layerwise recall'
