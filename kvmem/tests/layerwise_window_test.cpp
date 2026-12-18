@@ -47,6 +47,28 @@ void fixtures(const char * path) {
 
 int main(int argc,char ** argv) {
     try {
+        {
+            kvmem::LayerwiseRequestEnvelope env;
+            env.block_tokens=32; env.generation_tokens=128; env.prompt_end=1024;
+            kvmem::LayerwiseWindowPlan plan(env,128+32*6);
+            using Pages=std::vector<uint64_t>;
+            require(plan.working_set_pages({{33,47},{47,80},{95,120}},{6},1)==Pages({1,2,3,6}),
+                    "shared boundaries and question pin");
+            require(plan.working_set_pages({{32,99},{160,190}},{6},1)==Pages({5,6}),
+                    "whole spans must fit alongside sink, question and one rolling page");
+            // A missing middle page excludes the entire read on resume.
+            // Future append pages remain eligible, and a fresh Query can
+            // select the same read from sealed history.
+            const std::vector<std::pair<int64_t,int64_t>> spans{{32,100},{224,247}};
+            require(plan.working_set_pages(spans,{6},1,[](uint64_t p){return p!=2;})==Pages({6,7}),
+                    "continuation must skip a partially evicted read");
+            require(plan.working_set_pages(spans,{},1)==Pages({1,2,3,7}),"fresh Query lost a read");
+            require(plan.working_set_pages({},{6},1)==Pages({6}),"stale pins survive expiry");
+            require(result([&]{return plan.working_set_pages({{1,33},{31,64}},{},1).size();})==-1,
+                    "overlapping pin spans");
+            require(result([&]{return plan.working_set_pages({{32,1025}},{},1).size();})==-1,
+                    "pin outside prompt");
+        }
         if (argc==2 && std::string(argv[1])=="--native-reference-stream") {
             unsigned kind;uint64_t a,b,c;
             while(std::cin>>kind>>a>>b>>c)

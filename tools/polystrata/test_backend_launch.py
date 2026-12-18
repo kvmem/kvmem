@@ -116,6 +116,53 @@ class BackendLaunch(unittest.TestCase):
                 self.assertEqual(argv.count(name), 1)
                 self.assertEqual(argv[argv.index(name) + 1], value)
 
+    def test_layerwise_embedded_mtp_uses_verified_window(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        options = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--recall-strategy", "layerwise",
+                   "--draft-method", "mtp", "--mtp-drafts", "3", "--history-reuse",
+                   "--layerwise-query-scorer", "qsa_indexer", "--layerwise-prefill-scorer", "indexer_raw",
+                   "--layerwise-indexer-half-life", "4096"]
+        mtp = {"available": True, "max_draft_tokens": 3, "adaptive": True, "state_modes": ["native"],
+               "history_policies": ["first-layer"], "default_history_policy": "first-layer"}
+        profile = {
+            "available": True, "current_layer_q": True, "query_replay": False, "position_policy": "original",
+            "model_architectures": ["qwen4exp"], "max_devices": 1, "max_concurrency": 1,
+            "minimum_reserve_blocks": 3, "parallel_modes": ["single"], "kv_formats": ["f16", "q8_0"],
+            "qsa_indexer": True, "indexer_half_life": True, "speculative": {"mtp": mtp},
+        }
+        caps = {"model_architectures": ["qwen4exp"], "recall_strategy_revision": 1,
+                "recall_strategies": {"legacy": {"available": True}, "layerwise": profile}}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            def launch(extra):
+                return self.invoke(options + extra, dry=False, devices="0, GPU-12345678\n")
+            for extra in ([], ["--layerwise-mtp-history", "first-layer"]):
+                config = launch(extra)
+                argv = config["args"]
+                self.assertEqual(argv[argv.index("--window") + 1], "4")
+                self.assertIn("--kvmem-mtp", argv)
+                self.assertNotIn("--no-draft", argv)
+                self.assertEqual(config["kvmem_mtp_drafts_max"], 3)
+                if extra:
+                    self.assertEqual(argv[argv.index("--kvmem-layerwise-mtp-history") + 1], "first-layer")
+            for extra in (["--layerwise-mtp-history", "upstream-global"],
+                          ["--draft-model", str(Path(self.directory.name) / "model.gguf")]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    launch(extra)
+            self.assertNotIn("kvmem_working_set", config)
+            pins = ["--pin-read-steps", "20", "--pin-reread-steps", "40", "--pin-edit-steps", "20", "--pin-cap", "8192"]
+            with self.assertRaises(SystemExit):
+                launch(pins)
+            profile["working_set_pins"] = True
+            cfg = launch(pins)
+            self.assertEqual(cfg["kvmem_working_set"], {"read_steps": 20, "reread_steps": 40,
+                             "edit_steps": 20, "cap_tokens": 8192, "block_tokens": 32})
+            self.assertNotIn("--pin-read-steps", cfg["args"])
+            with self.assertRaises(SystemExit):
+                launch(["--pin-read-steps", "-1"])
+            profile["speculative"].pop("mtp")
+            with self.assertRaises(SystemExit):
+                launch([])
+
     def test_layerwise_indexer_options(self):
         base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001", "--draft-method", "none", "--kv-type", "q8_0"]
         opts = base + ["--recall-strategy", "layerwise"]
@@ -150,7 +197,7 @@ class BackendLaunch(unittest.TestCase):
                 self.assertNotIn("--no-kvmem-" + key, argv)
         for extra in (["--concurrency", "2"], ["--kv-type", "int8"], ["--reserve", "128"],
                       ["--layerwise-activation-disk-mib", "1"], ["--backend", "hip", "--gpu", "0"],
-                      ["--draft-method", "mtp", "--mtp-drafts", "2"],
+                      ["--draft-method", "mtp", "--mtp-drafts", "4"],
                       ["--", "--no-kvmem-layerwise-sample-thinking"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit) as err:
                 self.invoke(base + extra, dry=False)
