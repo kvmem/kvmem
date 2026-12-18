@@ -1,6 +1,7 @@
 #include "kvmem/layerwise_window.hpp"
 #include <algorithm>
 #include <limits>
+#include <set>
 
 namespace kvmem {
 namespace {
@@ -36,6 +37,39 @@ LayerwiseWindowPlan::LayerwiseWindowPlan(LayerwiseRequestEnvelope envelope,uint6
             e.probe_tokens>e.generation_tokens-rows-e.block_tokens)
             capacity_fail("complete Query must leave the reference native pressure headroom");
     }
+}
+
+std::vector<uint64_t> LayerwiseWindowPlan::working_set_pages(
+        const std::vector<std::pair<int64_t,int64_t>>& spans,
+        const std::vector<uint64_t>& question, uint64_t sinks,
+        const std::function<bool(uint64_t)>& available) const {
+    const auto block=envelope_.block_tokens;
+    const auto budget=(capacity_-envelope_.generation_tokens)/block;
+    std::set<uint64_t> kept(question.begin(),question.end());
+    uint64_t used=sinks;
+    for (auto page:kept) if (page>=sinks) ++used;
+    if (used>=budget) capacity_fail("mandatory pages leave no rolling space");
+    // The gateway already applied its priority and token cap. A request
+    // with an unusually large question can have less space left. Prefer
+    // recent complete spans there, coalescing shared boundary pages.
+    uint64_t end=envelope_.prompt_end;
+    for (auto it=spans.rbegin();it!=spans.rend();++it) {
+        if (it->first<0 || it->second<=it->first || uint64_t(it->second)>end)
+            invalid("working-set spans must be ordered disjoint prompt intervals");
+        end=uint64_t(it->first);
+        const auto first=end/block, last=(uint64_t(it->second)-1)/block+1;
+        if (last-first>=budget) continue;
+        uint64_t need=0;
+        bool complete=true;
+        for (auto p=first;p<last;++p) {
+            if (available && !available(p)) { complete=false; break; }
+            if (p>=sinks && !kept.count(p)) ++need;
+        }
+        if (!complete || used+need>=budget) continue;
+        for (auto p=first;p<last;++p) if (p>=sinks) kept.insert(p);
+        used+=need;
+    }
+    return {kept.begin(),kept.end()};
 }
 
 void LayerwiseWindowPlan::validate(LayerwiseWindowState state) const {

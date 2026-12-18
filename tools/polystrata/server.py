@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from launcher.keep_bands import resolve_keep_bands, worker_supports_unified_keep
 from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
 from launcher.worker import probe_worker
+from launcher.working_set_pins import add_pin_args, pin_config_from_args
 
 
 def ple_direct_env(extra_args, *, environ=None):
@@ -182,6 +183,7 @@ def main():
     parser.add_argument("--sink", type=keep_tokens_arg)
     parser.add_argument("--recent", type=keep_tokens_arg)
     parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    add_pin_args(parser)
     parser.add_argument("--layerwise-query-scorer", choices=("mean_k", "qsa_indexer"))
     parser.add_argument("--layerwise-prefill-scorer", choices=("attention", "indexer_raw"))
     parser.add_argument("--layerwise-indexer-half-life", type=int,
@@ -238,6 +240,12 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("worker_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    try:
+        pins = pin_config_from_args(args, args.kvmem_block_tokens)
+    except ValueError as error:
+        parser.error(str(error))
+    if pins.enabled and args.recall_strategy != "layerwise":
+        parser.error("working-set pins require --recall-strategy layerwise")
     if args.host_mib is None:
         args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 12288
     dmtp_raw = (args.dmtp_dir or '').strip()
@@ -330,8 +338,10 @@ def main():
     # A preview translates the generic strategy contract even for packages
     # that have not been installed yet. Gate this native profile at launch.
     if args.recall_strategy == 'layerwise' and not args.dry_run:
-        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker or draft_method != 'none':
-            parser.error('PolyStrata Layerwise requires one CUDA GPU, text, concurrency 1 and no draft')
+        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker:
+            parser.error('PolyStrata Layerwise requires one CUDA GPU, text and concurrency 1')
+        if draft_method not in ('none', 'mtp') or args.draft_model:
+            parser.error('PolyStrata Layerwise supports embedded Qwen4 MTP only')
         if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
             parser.error('PolyStrata Layerwise supports RAM history only')
         if args.kv_type not in ('f16', 'q8_0') or args.reserve < 3 * args.kvmem_block_tokens:
@@ -497,6 +507,8 @@ def main():
             try:
                 probed_caps = probe_worker(args.worker, 'polystrata')
                 require_recall_features(probed_caps, recall_parameters)
+                if pins.enabled and probed_caps["recall_strategies"]["layerwise"].get("working_set_pins") is not True:
+                    raise ValueError("this worker lacks working-set pin support")
                 if any(value is not None for value in indexer_args.values()):
                     profile = probed_caps["recall_strategies"]["layerwise"]
                     if profile.get("qsa_indexer") is not True:
@@ -686,6 +698,8 @@ def main():
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
     config["preserve_thinking"] = args.preserve_thinking
     config["reasoning_close_retry"] = args.reasoning_close_retry
+    if pins.enabled:
+        config["kvmem_working_set"] = vars(pins)
     config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
     config["kvmem_mtp_drafts_max"] = args.mtp_drafts
     config["kvmem_dmtp"] = dmtp_active

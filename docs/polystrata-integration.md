@@ -217,16 +217,16 @@ rounding rules. The host tests check every finite binary16 value and rounding bo
 
 ## Layerwise on CUDA Qwen4
 
-The patch series extends `native-layerwise` with `qsa-indexer`.
+The patch series extends `native-layerwise` with `qsa-indexer` and `layerwise-mtp-pins`.
 Legacy remains the default in the worker, launcher and UI. Discovering
 Layerwise support leaves the selected strategy unchanged. The profile qualifies
 one CUDA device, one active text request, `qwen4exp`, F16 or Q8_0 KV,
-32/64-token pages, RAM history and ordinary decoding. The managed owner
+32/64-token pages, RAM history and ordinary decoding or embedded MTP. The managed owner
 uses original logical RoPE positions and eager execution. Check
 `--kvmem-capabilities` on the actual worker. Look for
 `recall_strategies.layerwise.current_layer_q=true` and `query_replay=false`.
 The launch preview can describe other workers. This profile rejects HIP,
-drafting, multiple active sequences, split devices, vision, lazy KV growth
+external drafts, DMTP, multiple active sequences, split devices, vision, lazy KV growth
 and SSD, including activation spill. Retained histories share one GPU slot.
 Layerwise uses fixed KV allocations and synchronous capture. Leave
 `STRATA_KVMEM_LAZY_KV` and `KVMEM_ASYNC_CAPTURE` unset or set both to
@@ -304,6 +304,52 @@ fit. Pass `--layerwise-query-scorer qsa_indexer` to `layerwise_probe.py`
 to check every layer's source and the scored row count. `indexer_raw` uses
 the indexer's prefill feedback. A positive half-life in tokens selects
 a decayed mean and requires `indexer_raw`. Zero keeps the raw sum.
+
+### Embedded Qwen4 MTP
+
+For a worker advertising `recall_strategies.layerwise.speculative.mtp`,
+replace `--draft-method none` in the frontend launch with
+`--draft-method mtp --mtp-drafts 3 --layerwise-mtp-history first-layer`.
+The native equivalents are `--kvmem-mtp --window 4 --kvmem-layerwise-mtp-history first-layer`.
+The window includes the target token and one to three draft candidates.
+The embedded draft follows the first target layer's page IDs and moves
+its own KV, scales and pooled index data. Each target layer scores its
+own history. Only accepted rows advance the parser and feedback. A
+rejected draft extending into the next page contributes no extra column.
+Use `--verify-transfers` for native byte checks and `KVMEM_LAYER_VERIFY`
+records of the offered and accepted rows.
+
+### Recent file reads and edits
+
+On a worker advertising `working_set_pins`, the Python frontend can
+prioritize recent file activity from structured calls in text chat history.
+All step windows default to zero. An example for a 32K history budget is
+
+```text
+--pin-edit-steps 20 --pin-reread-steps 40 --pin-read-steps 20 --pin-cap 8192
+```
+
+Each assistant turn advances the step counter. The frontend considers
+edits, redundant reads, then other reads. It charges whole pages against
+the token cap. Tool results become eligible on the next assistant turn.
+The worker reserves space for sinks, the user question and a rolling page.
+It skips spans that cannot fit and releases expired pins on each request.
+
+For ordinary tool continuations each old page of a span must already
+be resident in every target layer. If one is missing, the worker skips
+the whole span. New append pages can be pinned as they arrive. Restoring
+a parked conversation uses only its saved page maps. A new user Query
+can select missing file pages at its aligned evaluation boundary.
+Check `KVMEM_WORKING_SET` for admitted pages, `KVMEM_PIN_COVERAGE` for
+per-layer coverage and `KVMEM_LAYER_PRESSURE` for `cold=0`.
+
+To exercise both continuation paths, start a fresh server with the default
+model alias, Q8_0 KV, 32-token pages, 4096 + 2048 tokens, prefill 512,
+history reuse, two retained sessions, thinking off, the step settings
+above, `--pin-cap 1536` and `--verify-transfers`. Run
+`python tools/polystrata/working_set_smoke.py --port PORT --worker-log LOG --output NEW.json`.
+Add `--mtp` for embedded MTP and `--layerwise-query-scorer qsa_indexer`
+for QSA. The probe saves requests, replies and native evidence per turn.
 
 The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
 `KVMEM_LAYER_Q`, `KVMEM_LAYER_TRANSFER`, `KVMEM_LAYER_ACCEPT` and

@@ -3,6 +3,9 @@
 #include "memory_contract.hpp"
 #include "query_policy.hpp"
 #include <optional>
+#include <functional>
+#include <utility>
+#include <vector>
 
 namespace kvmem {
 
@@ -36,6 +39,11 @@ struct LayerwiseWindowState {
 class LayerwiseWindowPlan {
 public:
     LayerwiseWindowPlan(LayerwiseRequestEnvelope, uint64_t capacity);
+    // Convert optional gateway token spans into hard history pages. Account for
+    // sink, question pins and one rolling page before admitting a whole span.
+    std::vector<uint64_t> working_set_pages(const std::vector<std::pair<int64_t,int64_t>>& spans,
+        const std::vector<uint64_t>& question, uint64_t sink_blocks,
+        const std::function<bool(uint64_t)>& available = {}) const;
     LayerwiseWindowAction action(LayerwiseWindowState) const;
     uint64_t admit(LayerwiseWindowState, uint64_t desired) const;
     uint64_t selection_budget(uint64_t history) const;

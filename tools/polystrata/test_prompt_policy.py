@@ -15,6 +15,8 @@ from serve import kvmem, runconfig, server
 from serve.frontend import ChatTemplate
 from serve.kvmem import Prompt
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+
 
 class PromptPolicy(unittest.TestCase):
     def setUp(self):
@@ -22,6 +24,54 @@ class PromptPolicy(unittest.TestCase):
         self.engine = server.MockEngine(self.tok, "ok", max_context=512)
         self.svc = server.Service(self.engine, self.tok, ChatTemplate(SOURCE / "serve/chat_template.jinja"))
         self.addCleanup(self.svc.drop_embeddings)
+
+    def test_working_set_exact_spans_and_continuation(self):
+        self.engine.info = {"kvmem": 1}
+        turns = [("user", "look at demo.py"), ("assistant", "read"), ("tool", "port=10870"),
+                 ("assistant", "done"), ("user", "Which port?")]
+        messages = [dict(role=role, content=body) for role, body in turns]
+        messages[1]["tool_calls"] = [{"function": {"name": "read", "arguments": '{"path":"demo.py"}'}}]
+        text = "".join(f"<|im_start|>{role}\n{body}<|im_end|>\n" for role, body in turns)
+        ids = Prompt(self.tok.encode(text + "<|im_start|>assistant\n", parse_special=True), (0, 0), "alice")
+        pins = kvmem.WorkingSet(self.tok, {"read_steps": 20})
+        pins.attach(ids, messages)
+        (b, e), = ids.kvmem_working_set
+        self.assertEqual(self.tok.decode(ids[b:e]), "<|im_start|>tool\nport=10870<|im_end|>")
+        self.assertEqual(ids[b:e].kvmem_working_set, ((0, e-b),))
+        self.assertFalse(ids[b+1:].kvmem_working_set)
+        self.engine.turn_ids = set()
+        for continuation in (False, True):
+            key = server.StrataEngine.turn_key(self.engine, ids + [1], continuation=continuation)
+            self.assertIn(f" working_set={b}:{e}", key)
+            self.assertNotIn("tool_result=1", key)
+        # A same-size history rewrite or unmatched markers must clear the old plan.
+        messages[1]["tool_calls"][0]["function"]["name"] = "noop"
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+        pins.attach(ids, messages[:-2])
+        self.assertFalse(ids.kvmem_working_set)
+
+    def test_working_set_reads_wait_until_history_and_preserve_parallel_order(self):
+        calls = [{"function": {"name": name, "arguments": {"file_path": "demo.py"}}}
+                 for name in ("noop", "read")]
+        messages = [{"role": "assistant", "tool_calls": calls}, {"role": "tool"}, {"role": "tool"}]
+        text = "<|im_start|>assistant\ncalls<|im_end|>\n<|im_start|>tool\nfirst<|im_end|>\n<|im_start|>tool\nsecond<|im_end|>\n"
+        ids = Prompt(self.tok.encode(text, parse_special=True), (0, 0))
+        pins = kvmem.WorkingSet(self.tok, {"read_steps": 2})
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+        tail = self.tok.encode("<|im_start|>assistant\n<parameter=command>sed -i test</parameter><|im_end|>\n",
+                               parse_special=True)
+        ids += tail
+        messages.append({"role": "assistant"})
+        pins.attach(ids, messages)
+        (b, e), = ids.kvmem_working_set
+        self.assertIn("second", self.tok.decode(ids[b:e]))
+        ids += tail
+        messages.append({"role": "assistant"})
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+
 
     def test_startup_settings_reject_even_lazy_kvmem(self):
         for lazy in (False, True):
