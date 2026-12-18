@@ -99,6 +99,11 @@ public:
     std::vector<LayerwisePressureChoice> select(const LayerwiseMemoryCatalog&,
         const std::vector<uint64_t>& mandatory, uint64_t budget_tokens,
         uint32_t sink_blocks = 0, uint32_t tail_blocks = 0) const;
+    // A matching tool return may repair explicitly admitted file pages.
+    // Freeze the original resident protections before adding those pages.
+    std::vector<LayerwisePressureChoice> select_pin_repair(const LayerwiseMemoryCatalog&,
+        const std::vector<uint64_t>& mandatory, const std::vector<uint64_t>& files,
+        uint64_t budget_tokens, uint32_t sink_blocks, uint32_t tail_blocks) const;
 private:
     SessionIdentity session_;
     std::vector<uint32_t> layers_;

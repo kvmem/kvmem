@@ -5,6 +5,7 @@ sessions, history reuse, transfer verification and thinking off. See the integra
 """
 import argparse
 import json
+import time
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
@@ -59,30 +60,34 @@ def check_budgets(turn, layers, block):
     for key, group in groups.items():
         if set(group) != layers or len(set(group.values())) != 1:
             raise ValueError(f"Inconsistent file admission at {key}")
-    # The fixture always has an aligned history and a fully resident recent band.
+    # The tool import may have a partial final page in the resident band.
     maps = set()
     band = 1024 // block
     for row in records(turn, "LAYER_MAP"):
-        if row["event"] in ("query", "prefill", "output"):
+        if row["event"] in ("query", "prefill", "output", "pin_restore"):
             maps.add((row["event"], row["frontier"], int(row["layer"])))
-            end = int(row["frontier"]) // block
+            end = (int(row["frontier"]) + block - 1) // block
             pages = set(map(int, row["ids"].split(",")))
             if not (set(range(band)) | set(range(end - band, end))) <= pages:
                 raise ValueError("A file displaced Sink or Recent")
+    # A no-op import may compute budgets without publishing another map.
+    if not list(records(turn, "PIN_RESTORE")):
+        groups = {k: v for k, v in groups.items() if k[0] != "pin_restore"}
     if maps != {(stage, frontier, layer) for stage, frontier in groups for layer in layers}:
         raise ValueError("Missing native map or budget decision")
     return {key: next(iter(group.values())) for key, group in groups.items()}
 
 
-def check(turns, scorer, mtp, block=32):
-    doc, live, other, parked, question = turns
+def check(turns, scorer, mtp, block=32, park_first=False):
+    by_stage = {t["stage"]: t for t in turns}
+    live, parked, question = (by_stage[k] for k in ("live", "parked", "question"))
     layers = set(range(3, 40, 4))
     for turn in turns:
         request, = records(turn, "LAYER_REQUEST")
         cached = turn["response"]["usage"]["prompt_tokens_details"]["cached_tokens"]
         if int(request["reuse"]) != cached:
             raise ValueError("HTTP and worker prefix lengths differ")
-        if turn["stage"] in ("document", "switch") and cached:
+        if turn["stage"] in ("document", "switch", "park_first") and cached:
             raise ValueError("Expected a fresh conversation")
         if turn["stage"] in ("live", "parked"):
             decisions = check_budgets(turn, layers, block)
@@ -91,11 +96,11 @@ def check(turns, scorer, mtp, block=32):
             if (not cached or request["mode"] != "append" or request["query_begin"] != "-1"
                     or any(stage == "query" for stage, _ in decisions)
                     or list(records(turn, "LAYER_Q"))):
-                raise ValueError("Tool continuation must reuse the prefix and pin only available pages")
+                raise ValueError("Tool return lost prefix reuse or ran a Query")
             for move in records(turn, "LAYER_TRANSFER"):
-                if move["event"] not in ("checkpoint", "prefill", "output"):
+                if move["event"] not in ("checkpoint", "prefill", "output", "pin_restore"):
                     raise ValueError("Unexpected transfer on tool continuation")
-                if move["event"] != "checkpoint" and int(move["cold"]):
+                if move["event"] not in ("checkpoint", "pin_restore") and int(move["cold"]):
                     raise ValueError("Cold transfer on append")
         for move in records(turn, "LAYER_TRANSFER"):
             planes = 10 if mtp and move["layer"] == "3" else 5
@@ -103,18 +108,45 @@ def check(turns, scorer, mtp, block=32):
                 raise ValueError("Incomplete Q8_0 plane readback")
         if any(row["cold"] != "0" for row in records(turn, "LAYER_PRESSURE")):
             raise ValueError("Cold Pressure")
-    if list(records(live, "LAYER_CHECKPOINT")):
-        raise ValueError("Expected live prefix reuse")
+    if bool(list(records(live, "LAYER_CHECKPOINT"))) != park_first:
+        raise ValueError("Unexpected reuse path on first tool return")
+    repair, = records(live, "PIN_RESTORE")
+    moves = [r for r in records(live, "LAYER_TRANSFER") if r["event"] == "pin_restore"]
+    kept = [r for r in records(live, "PIN_COVERAGE") if r["event"] == "pin_restore"]
+    admitted, = {(int(r["admitted_spans"]), int(r["added_pages"]) + int(r["overlap_pages"]))
+                 for r in records(live, "PIN_BUDGET") if r["stage"] == "pin_restore"}
+    if (admitted[0] != 2 or int(repair["cold"]) <= 0 or int(repair["cold"]) != sum(int(r["cold"]) for r in moves)
+            or int(repair["h2d_bytes"]) != sum(int(r["h2d_bytes"]) for r in moves)
+            or {int(r["layer"]) for r in moves} != layers or {int(r["layer"]) for r in kept} != layers
+            or any(int(r["kept"]) != admitted[1] or int(r["cold"]) > admitted[1] for r in kept)
+            or any(int(r["cold"]) == 0 and int(r["h2d_bytes"]) != 0 for r in moves)
+            or any(list(records(t, "PIN_RESTORE")) for t in turns if t is not live)):
+        raise ValueError("Missing or duplicated targeted repair")
+    # Reconstruct the accepted view just before repair. A live request
+    # appended a common suffix after its last Pressure. A parked request
+    # starts from the saved map. Count only newly arrived logical IDs.
+    previous = {int(r["layer"]): r for r in records(by_stage["document"], "LAYER_MAP")}
+    previous.update({int(r["layer"]): r for r in records(live, "LAYER_MAP") if r["event"] == "checkpoint"})
+    after = {int(r["layer"]): r for r in records(live, "LAYER_MAP") if r["event"] == "pin_restore"}
+    for move in moves:
+        layer = int(move["layer"])
+        before = previous[layer]
+        old = set(map(int, before["ids"].split(",")))
+        old.update(range((int(before["frontier"]) + block - 1) // block,
+                         (int(repair["frontier"]) + block - 1) // block))
+        restored = set(map(int, after[layer]["ids"].split(","))) - old
+        if len(restored) != int(move["cold"]):
+            raise ValueError("Uploaded page count differs from the actual per-layer delta")
     checkpoint, = records(parked, "LAYER_CHECKPOINT")
     if checkpoint["state_verified"] != "1" or not list(records(parked, "LAYER_PRESSURE")):
         raise ValueError("Missing parked-state readback or Pressure")
     query_pins = check_budgets(question, layers, block)
     (spans, pages), = (value for (stage, _), value in query_pins.items() if stage == "query")
     coverage = [r for r in records(question, "PIN_COVERAGE") if r["event"] == "query"]
-    if (spans != 2 or not parked_pins or any(n != 1 or kept >= pages for n, kept in parked_pins.values())
+    if (spans != 2 or not parked_pins or any(n != 2 or count != pages for n, count in parked_pins.values())
             or {int(r["layer"]) for r in coverage} != layers
             or any(int(r["kept"]) != pages for r in coverage)):
-        raise ValueError("Expected a partially evicted file to be recalled by the new user Query")
+        raise ValueError("Repaired file lost during Pressure or user Query")
     usage = question["response"]["usage"]
     # The fixed question and the Qwen4 no-thinking trailer are 20 and 7 tokens.
     end = usage["prompt_tokens"]
@@ -122,7 +154,7 @@ def check(turns, scorer, mtp, block=32):
                                       block, sorted(layers), (end - 27, end - 7), scorer)
     if question["response"]["choices"][0]["message"]["content"].strip() != "JASPER-742961":
         raise ValueError("Incorrect file answer")
-    return dict(query=proof, pins=next(r for r in records(question, "PIN_BUDGET") if r["stage"] == "query"))
+    return dict(query=proof, repair=repair, pins=next(r for r in records(question, "PIN_BUDGET") if r["stage"] == "query"))
 
 
 def main():
@@ -131,6 +163,7 @@ def main():
     parser.add_argument("--worker-log", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mtp", action="store_true")
+    parser.add_argument("--park-first", action="store_true")
     parser.add_argument("--block-tokens", type=int, default=32, choices=(32, 64))
     parser.add_argument("--layerwise-query-scorer", default="mean_k", choices=("mean_k", "qsa_indexer"))
     args = parser.parse_args()
@@ -144,10 +177,18 @@ def main():
     def save():
         tmp = args.output.with_suffix(args.output.suffix + ".tmp")
         tmp.write_text(json.dumps(evidence, indent=2, ensure_ascii=False), encoding="utf8")
-        tmp.replace(args.output)
+        # Windows can briefly hold the newly written evidence file open.
+        for attempt in range(5):
+            try:
+                tmp.replace(args.output)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def ask(stage, messages, limit=14):
-        key = uuid4().hex if stage == "switch" else owner
+        key = uuid4().hex if stage in ("switch", "park_first") else owner
         body = dict(model="kvmem-polystrata-qwen4", messages=messages, stream=False, temperature=0,
                     seed=17, max_tokens=limit, kvmem=dict(conversation_id=key))
         turn = record_http_turn(http, url, body, stage, args.worker_log, evidence, save, timeout=480)
@@ -165,6 +206,8 @@ def main():
         ack = ask("document", messages, 10)
         if ack["content"].strip() != "OK":
             raise ValueError("Missing neutral acknowledgement")
+        if args.park_first:
+            ask("park_first", [dict(role="user", content="Reply READY.")], 6)
         messages += [ack, perform(call("edit1", "edit", path="config.toml", new_string="owner = river")),
                      result("edit1", "Applied. Reply only OK.")]
         messages += [ask("live", messages), perform(call("b2", "bash", command="pwd")),
@@ -174,7 +217,7 @@ def main():
                      "telemetry.cfg? Reply only with the seal and no other text.")]
         ask("question", messages, 32)
         evidence.update(status="pass", checks=check(evidence["turns"], args.layerwise_query_scorer,
-                                                    args.mtp, args.block_tokens))
+                                                    args.mtp, args.block_tokens, args.park_first))
         print(json.dumps(evidence["checks"]))
     except Exception as error:
         evidence.update(status="fail", error=repr(error))
