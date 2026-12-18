@@ -368,7 +368,7 @@ bool kvmem_stagein_gpu_ready(size_t n_f32, size_t n_packed) {
             stage().dev_f32 = nullptr;
             stage().n_f32 = 0;
         }
-        if (!cuda_ok(cudaMalloc(reinterpret_cast<void **>(&stage().dev_f32), n_f32 * sizeof(float)),
+        if (!cuda_ok(kvmem_alloc_scratch(&stage().dev_f32, n_f32 * sizeof(float)),
                      "f32 scratch")) {
             stage().dev_f32 = nullptr;
             return false;
@@ -382,7 +382,7 @@ bool kvmem_stagein_gpu_ready(size_t n_f32, size_t n_packed) {
             stage().dev_q = nullptr;
             stage().n_q = 0;
         }
-        if (!cuda_ok(cudaMalloc(reinterpret_cast<void **>(&stage().dev_q), want_q), "q scratch")) {
+        if (!cuda_ok(kvmem_alloc_scratch(&stage().dev_q, want_q), "q scratch")) {
             stage().dev_q = nullptr;
             return false;
         }
@@ -394,7 +394,7 @@ bool kvmem_stagein_gpu_ready(size_t n_f32, size_t n_packed) {
             if (stage().pin[i]) {
                 continue;
             }
-            if (!cuda_ok(cudaMallocHost(reinterpret_cast<void **>(&stage().pin[i]), SLAB),
+            if (!cuda_ok(kvmem_alloc_scratch(&stage().pin[i], SLAB, /*pinned_host=*/true),
                          "slab pin")) {
                 stage().pin[i] = nullptr;
                 ok = false;
@@ -418,8 +418,7 @@ bool kvmem_stagein_gpu_ready(size_t n_f32, size_t n_packed) {
         stage().outs.clear();
     }
     if (want_q >= SLAB && !stage().dev_ops) {
-        if (!cuda_ok(cudaMalloc(reinterpret_cast<void **>(&stage().dev_ops),
-                                (size_t) GATHER_MAX * sizeof(CopyOp)),
+        if (!cuda_ok(kvmem_alloc_scratch(&stage().dev_ops, (size_t) GATHER_MAX * sizeof(CopyOp)),
                      "gather ops")) {
             stage().dev_ops = nullptr;
         } else {
@@ -548,8 +547,7 @@ bool kvmem_stagein_rope_neox(int64_t n_tokens, int n_head, int n_embd_head, int 
             stage().dev_theta = nullptr;
             stage().n_theta = 0;
         }
-        if (!cuda_ok(cudaMalloc(reinterpret_cast<void **>(&stage().dev_theta),
-                                (size_t) n_theta * sizeof(float)),
+        if (!cuda_ok(kvmem_alloc_scratch(&stage().dev_theta, (size_t) n_theta * sizeof(float)),
                      "theta")) {
             return false;
         }
@@ -713,8 +711,7 @@ bool kvmem_stagein_flush(int64_t * copy_us, int64_t * rope_us,
                 stage().dev_theta = nullptr;
                 stage().n_theta = 0;
             }
-            if (!cuda_ok(cudaMalloc(reinterpret_cast<void **>(&stage().dev_theta),
-                                    stage().theta.size() * sizeof(float)),
+            if (!cuda_ok(kvmem_alloc_scratch(&stage().dev_theta, stage().theta.size() * sizeof(float)),
                          "theta")) {
                 stage().used = 0;
                 stage().items.clear();
@@ -1047,7 +1044,7 @@ bool kvmem_meank_ready(uint32_t n_layer, uint32_t n_embd) {
         return true;
     }
     kvmem_meank_free();
-    if (!cuda_ok(cudaMalloc(reinterpret_cast<void **>(&mean_k().acc), need), "meank acc")) {
+    if (!cuda_ok(kvmem_alloc_scratch(&mean_k().acc, need), "meank acc")) {
         mean_k().acc = nullptr;
         return false;
     }

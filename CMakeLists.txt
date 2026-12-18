@@ -406,6 +406,13 @@ if (KVMEM_BUILD_LLAMA)
             find_package(CUDAToolkit REQUIRED)
             target_link_libraries(kvmem-mtp-kv-test PRIVATE CUDA::cudart)
             target_compile_definitions(kvmem-mtp-kv-test PRIVATE KVMEM_TEST_CUDA)
+
+            # Exercise the same transfer buffers without loading a model.
+            add_executable(kvmem-cuda-scratch-test tests/cuda-scratch-test.cpp)
+            target_include_directories(kvmem-cuda-scratch-test PRIVATE src/adapter)
+            target_link_libraries(kvmem-cuda-scratch-test PRIVATE llama CUDA::cudart)
+            add_test(NAME kvmem-cuda-scratch-test COMMAND kvmem-cuda-scratch-test)
+            set_tests_properties(kvmem-cuda-scratch-test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         endif()
         add_test(NAME kvmem-mtp-kv-test COMMAND kvmem-mtp-kv-test)
         set_tests_properties(kvmem-mtp-kv-test PROPERTIES SKIP_RETURN_CODE 77)
