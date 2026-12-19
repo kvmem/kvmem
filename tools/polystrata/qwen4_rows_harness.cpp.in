@@ -62,8 +62,12 @@ template<class... A> void mul_sigmoid(A...) {}
 
 struct Qwen4 {
     struct Options { KvFmt kv_format{}; bool batch_mtp = false; struct { int block_tokens = 32; bool verify = false; } memory; } opt_;
-    bool in_step_ = true, memory_step_capture_ = false;
-    float memory_step_keys_[4]{}, memory_step_queries_[4]{}, memory_step_draft_[6]{};
+    bool in_step_ = true, memory_step_capture_ = false, in_step_batch_df2_ = false;
+    bool batch_df2 = false;
+    size_t step_groups_ = 2;
+    bool supports_batch_df2() const { return batch_df2; }
+    int batch_df2_max_rows() const { return batch_df2 ? 4 : 0; }
+    float memory_step_keys_[8]{}, memory_step_queries_[4]{}, memory_step_draft_[6]{};
     float *h_memory_step_keys_ = memory_step_keys_, *h_memory_step_draft_ = memory_step_draft_;
     float h_memory_stats_[4]{};
     Memory* memory_ = nullptr;
@@ -154,6 +158,40 @@ struct Qwen4 {
 
 #ifdef STRATA_KVMEM
 @BATCH_COMMIT@
+void check_dflash2_commit() {
+    // Row zero belongs to a different slot. Each target row has two layers.
+    for (int offset : {30, 31})
+    for (int keep : {1, 2, 3}) {
+        Qwen4 q;
+        q.batch_df2 = true;
+        q.opt_.kv_format = KvFmt::kQ8_0;
+        q.bound_ = 1;
+        q.memory_ = &q.mem[1];
+        q.memory_batch_start_ = q.memory_->frontier = 4096 + offset;
+        q.h_memory_step_draft_ = nullptr;
+        const float rows[] = {-100, -100, 1, 10, 2, 20, 4, 40};
+        std::copy_n(rows, 8, q.memory_step_keys_);
+        q.commit_batch_window(1, keep, 3);
+        const auto& m = *q.memory_;
+        const int left = std::min(keep, 32 - offset);
+        const size_t groups = keep == left ? 1 : 2;
+        check(m.accepted == keep && m.stride == groups, "wrong DFlash2 capture size");
+        for (int layer = 0; layer < 2; ++layer) {
+            const int scale = layer == 0 ? 1 : 10;
+            check(m.keys[layer * groups] == scale * ((1 << left) - 1), "wrong DFlash2 prefix");
+            if (groups == 2)
+                check(m.keys[layer * groups + 1] == scale * ((1 << keep) - (1 << left)),
+                      "wrong DFlash2 second page");
+        }
+        for (int first : {1, 3}) {
+            bool rejected = false;
+            try { q.commit_batch_window(first, 2, first == 1 ? 1 : 2); }
+            catch (const std::logic_error&) { rejected = true; }
+            check(rejected, "invalid DFlash2 prefix or packed row accepted");
+        }
+    }
+}
+
 void check_batch_commit() {
     // Row 0 belongs to another request. Verification packed our two rows
     // starting at 1, while the draft pass put the same request in slot 2.
@@ -276,6 +314,7 @@ int main() try {
 #ifdef STRATA_KVMEM
     check_transfer();
     check_batch_commit();
+    check_dflash2_commit();
 #endif
     int tests = 0;
 #ifdef STRATA_KVMEM
