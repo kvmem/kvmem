@@ -1,0 +1,121 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index a35197adc57fe2bf225ff381ce88c0262e218347..0b3184c4752648f158f48f66c67c0e88aaf0bef5 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -5314,8 +5314,19 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+                                  "--loopcd-ref and (for qwen4exp) --loopcd-hidden cannot be combined with --kvmem-budget");
+     if (o.memory.budget && o.kv_resident > 0)
+         throw std::runtime_error("--kvmem-budget cannot be combined with --kv-resident");
+-    if (o.memory.budget && qwen4 && !o.draft_model.empty() && is_external_block_drafter_path(o.draft_model))
+-        throw std::runtime_error("KVMem for qwen4exp does not yet support external DFlash2 (--dflash2 / safetensors); use embedded or external MTP GGUF, --dmtp, or --no-draft");
++    const bool managed_df2 = o.memory.budget && qwen4 && !o.draft_model.empty() &&
++                             is_external_block_drafter_path(o.draft_model);
++    if (managed_df2) {
++#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
++        throw std::runtime_error("KVMem Qwen4 DFlash2 requires CUDA");
++#endif
++        const char* env_dir = std::getenv("STRATA_POLY_DMTP_DIR");
++        if (!o.memory.mtp || !o.draft || o.window < 2 || o.window > 8 ||
++            o.batch != 0 || o.batch_mtp || o.memory.layerwise() || o.kv_format != KvFmt::kQ8_0 ||
++            !o.layer_split.empty() || o.expert_gpu >= 0 || !o.dmtp_dir.empty() || (env_dir && *env_dir))
++            throw std::invalid_argument("KVMem Qwen4 DFlash2 requires solo CUDA, Q8_0 KV, --kvmem-mtp, "
++                                        "--window 2..8, one GPU and no DMTP");
++    }
+     if (o.memory.budget && kvmem_inkling) {
+ #if !defined(_WIN32) && !defined(STRATA_USE_HIP)
+         throw std::runtime_error("KVMem Inkling 2 requires Windows CUDA or HIP");
+@@ -5374,9 +5385,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+         if (!o.layer_split.empty() || o.expert_gpu >= 0)
+             throw std::runtime_error("--dmtp under KVMem requires a single GPU");
+     }
+-    if (o.memory.budget && o.memory.mtp && o.window > 4 && !(qwen4 && has_dmtp_open))
++    if (o.memory.budget && o.memory.mtp && o.window > 4 && !managed_df2 && !(qwen4 && has_dmtp_open))
+         throw kvmem::MemoryError(kvmem::MemoryErrorCode::InvalidPlan,
+-            "KVMem MTP supports --window 2..4 (one to three drafts); --window 5..8 requires Qwen4 with --dmtp");
++            "KVMem MTP supports --window 2..4 (one to three drafts); --window 5..8 requires Qwen4 with --dmtp or --dflash2");
+ #endif
+     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
+         name != "laguna" && name != "inkling2_loop" &&
+@@ -9835,10 +9846,6 @@ void Engine::load(const Options& o) {
+                          v);
+         }
+     }
+-#endif
+-#ifdef STRATA_KVMEM
+-    if (opt_.memory.budget && opt_.memory.mtp && !draft_ && !own_blocks())
+-        throw std::runtime_error("KVMem MTP requires a supported drafter in this model");
+ #endif
+     if (block_ != dg_.get()) dg_.reset();
+     hi_ = end_ < 0 ? n_layer_ : end_;
+@@ -10374,6 +10381,15 @@ void Engine::load(const Options& o) {
+     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+     partial_window_on_ = partial_window_on_ && opt_.window > 2;
+     load_block_drafter();
++#ifdef STRATA_KVMEM
++    // External block drafters are created here, after the embedded MTP probe.
++    // Never silently serve an embedded fallback for a requested DFlash2 model.
++    if (opt_.memory.budget && !opt_.draft_model.empty() && is_external_block_drafter_path(opt_.draft_model) &&
++        (!own_blocks() || dmtp_active()))
++        throw std::runtime_error("KVMem DFlash2 drafter was not activated");
++    if (opt_.memory.budget && opt_.memory.mtp && !draft_ && !own_blocks())
++        throw std::runtime_error("KVMem speculative decode requires a supported drafter in this model");
++#endif
+     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
+     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
+     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index fb5e3904d4eef6eeee50741013d8be577fe064c6..398756f31a41ee9cf063ee16c9e2700058fa7bc1 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -93,7 +93,7 @@ void KvmemOptions::validate(int context, int batch, int window, bool draft) cons
+             std::isfinite(lrfu_top_fraction) && lrfu_top_fraction > 0 && lrfu_top_fraction <= 1,
+             "invalid KVMem LRFU coefficients");
+     require(mtp ? (window >= 2 && window <= 8 && draft) : (window == 1 && !draft),
+-            "KVMem requires --window 1 --no-draft, or --kvmem-mtp with --window 2..8 (2..4 for MTP, up to 8 for Qwen4 DMTP)");
++            "KVMem requires --window 1 --no-draft, or --kvmem-mtp with --window 2..8 (2..4 for MTP, up to 8 for Qwen4 DMTP or DFlash2)");
+     require(query_max_tokens>0 && query_max_tokens<=8192 && replay_max_tokens>0 && replay_max_tokens<=65536,
+             "invalid bounded Query/replay limits");
+     kvmem::validate_query_scoring(scorer,int(aggregation),graph_alpha);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index b866de31cfb459ea96ae8c5bc1d46e0fbc2bead9..611497952d7aff63948903866525815860cc8775 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -4571,7 +4571,7 @@ int serve(Session& ss) {
+                           kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens);
+         std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+                     "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
+-                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
++                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d dflash2=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+@@ -4581,6 +4581,8 @@ int serve(Session& ss) {
+                     engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+                     m.mtp ? engine.max_window() - 1 : 0, int(engine.dmtp_active()),
++                    int(engine.guesses_at_once() && !engine.dmtp_active() &&
++                        engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0),
+                     int(engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+                     scoring,
+                     int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
+@@ -8641,6 +8643,8 @@ int main(int argc, char** argv) {
+         capabilities.insert(capabilities.size() - 1,
+             ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++        capabilities.insert(capabilities.size() - 1,
++            R"(,"qwen4_dflash2":true,"qwen4_dflash2_max_drafts":7,"qwen4_dflash2_max_concurrency":1,"qwen4_dflash2_kv_formats":["q8_0"])");
+         capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_cap":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
+         const kvmem::LayerwiseOptions limits;
+         capabilities.insert(capabilities.size() - 1,
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index c6d0828df1d3dde5d81929567cbe0c4d3e358a1d..05e29940fc693223eea070a7bad6407b98baf22b 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -15628,6 +15628,7 @@ def make_handler(svc: Service):
+                                   "query_replay_max_tokens":int(info.get("query_replay_max_tokens",2048)),
+                                   "batch_mtp":info.get("batch_mtp") in (1,"1"),"solo_mtp":info.get("mtp") in (1,"1"),
+                                   "mtp": info.get("mtp") in (1,"1"), "mtp_drafts":int(info.get("mtp_drafts",0)),
++                                  "dflash2": info.get("dflash2") in (1,"1"),
+                                   "vision": svc.vision is not None,
+                                   "vision_residency": (
+                                       "cpu" if getattr(svc.vision, "cpu_only", False)

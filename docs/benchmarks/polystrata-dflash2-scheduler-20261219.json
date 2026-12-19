@@ -1,0 +1,5018 @@
+{
+  "initial_smoke": {
+    "dflash2": "physical-print refusal",
+    "none": "physical-print refusal",
+    "mtp": "interrupted on GPU contention"
+  },
+  "date": "2026-12-19",
+  "host": "Windows RTX 5080 16GB CUDA 13",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "tree": "2c2d9c5e5510c62fc41fac38a4f423fecfae30a4",
+  "worker_sha256": "3124e68f6583851a9b9fb4520fecb3bf7057d234bfa9ea89a0a032e4d591f50c",
+  "runs": {
+    "teston": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4847,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 8,
+        "replay": 86
+      },
+      "compact_replays": 9,
+      "steps": {
+        "1x3": 47,
+        "2x3": 47
+      },
+      "page_crossings": 9,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 7966.692,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "cancel",
+          "ms": 1656.299,
+          "out": [
+            22,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 88,
+          "offered": 90,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "cancel",
+            "length"
+          ],
+          "output_hash": [
+            "940a23e230ac24f455d916ea47a80b7bde976b11c8a96dffcaddea9baaa79295",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1908.411,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "long",
+          "ms": 15329.947,
+          "out": [
+            9,
+            8
+          ],
+          "found": [
+            true,
+            true
+          ],
+          "accepted": 8,
+          "offered": 21,
+          "inputs": [
+            "0e75d09f80ecb2d6c1fe0ec81165f3d172036a2c9de8a45e021c75c701a89464",
+            "faad9206948c0fea865288ac2716553973bfb399ee50d3b354ecc80372037a76"
+          ],
+          "finish": [
+            "stop",
+            "stop"
+          ],
+          "output_hash": [
+            "c381485f0fac0d04bc6e48c72a6e80be507d54e106cbdc49c8656ad7c305f814",
+            "ffa86c30524924ec454422e418af4626d102f4a21f58041143b4dc345f79fdc1"
+          ],
+          "exact": true
+        },
+        {
+          "kind": "repeat",
+          "ms": 1257.144,
+          "out": [
+            9,
+            8
+          ],
+          "found": [
+            true,
+            true
+          ],
+          "accepted": 7,
+          "offered": 24,
+          "inputs": [
+            "0e75d09f80ecb2d6c1fe0ec81165f3d172036a2c9de8a45e021c75c701a89464",
+            "faad9206948c0fea865288ac2716553973bfb399ee50d3b354ecc80372037a76"
+          ],
+          "finish": [
+            "stop",
+            "stop"
+          ],
+          "output_hash": [
+            "c381485f0fac0d04bc6e48c72a6e80be507d54e106cbdc49c8656ad7c305f814",
+            "ffa86c30524924ec454422e418af4626d102f4a21f58041143b4dc345f79fdc1"
+          ],
+          "exact": true
+        }
+      ]
+    },
+    "testoff": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4881,
+      "wddm_cliff": false,
+      "graphs": {
+        "eager": 94
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 49,
+        "2x3": 45
+      },
+      "page_crossings": 9,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2649.005,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "cancel",
+          "ms": 1688.047,
+          "out": [
+            18,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 85,
+          "offered": 87,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "cancel",
+            "length"
+          ],
+          "output_hash": [
+            "8dbe120ac1347b1cdfc2be82a273790983efda11c9acd73feb71f14c71e814a0",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1895.372,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "long",
+          "ms": 14377.619,
+          "out": [
+            9,
+            8
+          ],
+          "found": [
+            true,
+            true
+          ],
+          "accepted": 8,
+          "offered": 21,
+          "inputs": [
+            "0e75d09f80ecb2d6c1fe0ec81165f3d172036a2c9de8a45e021c75c701a89464",
+            "faad9206948c0fea865288ac2716553973bfb399ee50d3b354ecc80372037a76"
+          ],
+          "finish": [
+            "stop",
+            "stop"
+          ],
+          "output_hash": [
+            "c381485f0fac0d04bc6e48c72a6e80be507d54e106cbdc49c8656ad7c305f814",
+            "ffa86c30524924ec454422e418af4626d102f4a21f58041143b4dc345f79fdc1"
+          ],
+          "exact": true
+        },
+        {
+          "kind": "repeat",
+          "ms": 1137.322,
+          "out": [
+            9,
+            8
+          ],
+          "found": [
+            true,
+            true
+          ],
+          "accepted": 8,
+          "offered": 21,
+          "inputs": [
+            "0e75d09f80ecb2d6c1fe0ec81165f3d172036a2c9de8a45e021c75c701a89464",
+            "faad9206948c0fea865288ac2716553973bfb399ee50d3b354ecc80372037a76"
+          ],
+          "finish": [
+            "stop",
+            "stop"
+          ],
+          "output_hash": [
+            "c381485f0fac0d04bc6e48c72a6e80be507d54e106cbdc49c8656ad7c305f814",
+            "ffa86c30524924ec454422e418af4626d102f4a21f58041143b4dc345f79fdc1"
+          ],
+          "exact": true
+        }
+      ]
+    },
+    "gear8": {
+      "lanes": 8,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4206,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 17,
+        "replay": 270
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 11,
+        "2x3": 10,
+        "3x2": 11,
+        "4x2": 10,
+        "5x1": 12,
+        "6x1": 18,
+        "7x0": 42,
+        "8x0": 170,
+        "3x1": 1,
+        "4x1": 2
+      },
+      "page_crossings": 10,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 8068.8,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 145,
+          "offered": 147,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 7699.871,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 62,
+          "offered": 127,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "714da9f69cbca9b6d2ce1b33013f004ecd40a151d8a01058ef772b926569a154",
+            "4f8a87477b87a03c7a4d492aa53d84122751e0110ae22dde44fcad4681f24798",
+            "7214799be4269c32ba84f32ba02749d21c18656eb768717e98728d3319d31217",
+            "8126ae9a3a1c1caad243f36ead0c25ab48dbd6418badc63a51027ef9a46c07eb",
+            "d74432ae962c9d36c86e57dd0c6d43becd7a0c2d5778060a2c3271e58633c643",
+            "96173339d92e4d5aba6891f00da2e07bef7699032fad7aab1beb678515da813f",
+            "3123f178670b4d113f7093e93da20636096b582dfaeebc911daa909235ad3367",
+            "e13e1640a92b0accec1165720357fbf589128b922de6e499a8af302eab86b787"
+          ]
+        },
+        {
+          "kind": "gen",
+          "ms": 7213.563,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 142,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        }
+      ]
+    },
+    "control1": {
+      "lanes": 2,
+      "quant": null,
+      "vocab": null,
+      "draft_mib": null,
+      "initial_experts": 5239,
+      "wddm_cliff": false,
+      "graphs": {},
+      "compact_replays": 0,
+      "steps": {},
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2918.691,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 94,
+          "offered": 94,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 2069.558,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 94,
+          "offered": 94,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 2010.131,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 94,
+          "offered": 94,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 2001.261,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 77,
+          "offered": 112,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "7553f993696e2cda0f99ef7089e7aaafe9ff0711d340deb1b0166a86aef8c496",
+            "83359d14b3f781cc89f3107db18af767454617ac426444bd62f9e07f753683af"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 1864.94,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 81,
+          "offered": 109,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "f59d5dc2fc9cf10da21289a082081f18166ca155d568d1454dfb18d217b01249",
+            "da09bfe8050fcc5f8d486bb3bd15e03a7ddc5b307fac0ead430263007579150f"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2026.609,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 77,
+          "offered": 112,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "120ca1805d5777a9d5363af228aee6ae8c4e0bc75759b6e29b03f58f8e108422",
+            "3cbabf28baf636120c26be8d87a4dd8593ebf74c903514613a7287df42eac10e"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 94.12,
+        "accepted": 188,
+        "offered": 188,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 98.68,
+        "accepted": 158,
+        "offered": 221,
+        "rate": 71.49
+      }
+    },
+    "pageson": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4746,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 3,
+        "replay": 72
+      },
+      "compact_replays": 46,
+      "steps": {
+        "1x3": 54,
+        "2x3": 21
+      },
+      "page_crossings": 6,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "compact",
+          "ms": 11105.214,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "440bead17f99451c95b77b2954c4c3889909165c9961997847811513c3944ca5",
+            "a27adc4a359cf3fa8c9707b90f6e10db7cfb87d7b5c74da7954b7641e30cda43"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1"
+          ]
+        },
+        {
+          "kind": "compact",
+          "ms": 1967.135,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "440bead17f99451c95b77b2954c4c3889909165c9961997847811513c3944ca5",
+            "a27adc4a359cf3fa8c9707b90f6e10db7cfb87d7b5c74da7954b7641e30cda43"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1"
+          ]
+        }
+      ]
+    },
+    "pagesoff": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4746,
+      "wddm_cliff": false,
+      "graphs": {
+        "eager": 75
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 54,
+        "2x3": 21
+      },
+      "page_crossings": 6,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "compact",
+          "ms": 11065.912,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "440bead17f99451c95b77b2954c4c3889909165c9961997847811513c3944ca5",
+            "a27adc4a359cf3fa8c9707b90f6e10db7cfb87d7b5c74da7954b7641e30cda43"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1"
+          ]
+        },
+        {
+          "kind": "compact",
+          "ms": 2158.246,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "440bead17f99451c95b77b2954c4c3889909165c9961997847811513c3944ca5",
+            "a27adc4a359cf3fa8c9707b90f6e10db7cfb87d7b5c74da7954b7641e30cda43"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1"
+          ]
+        }
+      ]
+    },
+    "perf-2-fixed-off-q4_0-131072": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4847,
+      "wddm_cliff": false,
+      "graphs": {
+        "eager": 207
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x5": 31,
+        "2x5": 176
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2216.026,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 160,
+          "offered": 160,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1576.319,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 160,
+          "offered": 160,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1450.375,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 160,
+          "offered": 160,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 3466.78,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 97,
+          "offered": 470,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "542ccc8feb9195c2d618a80e0c8285895c6cb6ac4dcd545290de0810b98e214e",
+            "957cc6f40490e18cf1513cd7da5af08e7833363b6de58472a799eb8b47b4c50b"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 3515.164,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 89,
+          "offered": 515,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "6f9b679480d5f90e59e58dac78cd13cf8c75a1ac5afdb59cce80bd13bb891ea3",
+            "09f2303fc208f959f2d2f68cd75d5d53e93e4b7f33a75b0b11b2fb4039ec4b8d"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2966.898,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 102,
+          "offered": 450,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "f14b0b26711cb683b706c2f31245401d0235496d83174c224de7d8f68a156eb5",
+            "545526697d8abcdd4ea5b85508a77ea458ee00e8aabf86b961a88456d2ebe8bc"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 126.87,
+        "accepted": 320,
+        "offered": 320,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 59.24,
+        "accepted": 191,
+        "offered": 965,
+        "rate": 19.79
+      }
+    },
+    "perf-2-adaptive-on-q4_0-131072": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4712,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 7,
+        "replay": 260
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 27,
+        "2x3": 72,
+        "2x1": 125,
+        "2x2": 20,
+        "1x1": 16,
+        "1x2": 7
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2427.034,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1657.015,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1586.369,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 2467.812,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 73,
+          "offered": 141,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "10faa22e3a6f5ee9a0851ea1e286ebd400d558f5d927eb71a9117985bcbd7bcb",
+            "2b8230adcd44126dfaa52c38b065110266f7ba74076c806c15790f7a688e06ae"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2248.019,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 85,
+          "offered": 158,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "bc7f67c8c5a1c6065d5a23b576f6fb5cbfda1e44f390e514505fa8ce550714df",
+            "2b2bf6c69d21fcfb282f18daa629ee153162aa0a4af249450ef818be12dcf27f"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2288.316,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 73,
+          "offered": 142,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "f6bafbf126a35f9012e43ee093616accf4755ae6b4057ef5f848df64250f45fb",
+            "2f3089bec9e0f807ba56810b3490896834c7ad00a862583ab92dd4552d5d2db0"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 118.39,
+        "accepted": 288,
+        "offered": 288,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 84.65,
+        "accepted": 158,
+        "offered": 300,
+        "rate": 52.67
+      }
+    },
+    "perf-4-fixed-off-q4_0-131072": {
+      "lanes": 4,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4478,
+      "wddm_cliff": false,
+      "graphs": {
+        "eager": 219
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x5": 22,
+        "2x5": 27,
+        "3x5": 33,
+        "4x5": 137
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 3898.794,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 320,
+          "offered": 320,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 3023.191,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 320,
+          "offered": 320,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 2987.247,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 320,
+          "offered": 320,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 6146.161,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 209,
+          "offered": 860,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "e55c47edbb638b57900a30095cc48f47461b4138940368e43e65ca87b5848443",
+            "8630398ce539f649472d6e579369a8e99ebdcce159a87e6f43a021e210a6a123",
+            "574b4bec9b081f1363540e00c54f7d5c2a107b64904e2b554e3135c01d5aad2c",
+            "bf7117765ac04dc2183bca737607f8848ece9d5a40a22aa8956178ee2f6e30a1"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 6006.802,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 202,
+          "offered": 905,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "84fb1966a985baea00091285aaa7e19603a0c97cf00f8d132f5ff9f2d083e807",
+            "f74d67937a6907cf6d459fd2d0db96d4ab831e4016d817b4059d02c8ed93d3ac",
+            "5dc30436af058f07034f24b4960ec9af41f52989fbf92508de7ff4df5cac84cc",
+            "2ffb9e41bcb5bb7d46f6ef967c2cae8a91b2051a429112c1a2664576033edbf0"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 5980.946,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 204,
+          "offered": 890,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "6e8adb2b0c2a0725506fc351e07d2792f59943a1cd6f7fe85452715b54988bed",
+            "bb64ed6857e66bf193e57ce73dff94550cd500f7e13d732fec95d99bfb75e625",
+            "a16e1e6655e0b5963f4195880ef42417db7517a2d90f23ff5708d984f85ad31d",
+            "898a981a7dc3e6dd1a4b210f7691d0f44998ac8ad5c20368d44994983354fd00"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 127.78,
+        "accepted": 640,
+        "offered": 640,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 64.07,
+        "accepted": 406,
+        "offered": 1795,
+        "rate": 22.62
+      }
+    },
+    "perf-4-adaptive-on-q4_0-131072": {
+      "lanes": 4,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4545,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 13,
+        "replay": 295
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 25,
+        "2x3": 22,
+        "3x2": 24,
+        "4x2": 91,
+        "3x1": 10,
+        "4x1": 122,
+        "2x1": 11,
+        "1x1": 1,
+        "2x2": 2
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 4029.404,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 258,
+          "offered": 259,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 3043.82,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 258,
+          "offered": 259,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 3150.735,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 258,
+          "offered": 259,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 4294.305,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 156,
+          "offered": 297,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "764d3377a523800c23bf3de9f43066c8b17d788cbc9e99e7912362dbe5779a56",
+            "a7c8fab5a7697c46010c3faf232ccb624ddba9981a4d5bc0aa452aeedb4a424b",
+            "21275741ad3d8124a35ac17ab465051244d90e53f4ab96a8da7d60e5b1b3dbc6",
+            "1bf8267f5afa3b3c431d21b8579997310f607b87b65359666a8cbd8253a380a1"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 3896.864,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 150,
+          "offered": 268,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "864201350a48c93b9e26b9ad7427ca9566c56dd01ad02ecc920da812a834bee1",
+            "6c859332dd660a2f400674d3ecc4f844822986e954ae72ece1ec1580e9767254",
+            "eb882dcdd091b813f46d7cf3bac1d30e8bb51c164440c090bd23f5425cb48c1d",
+            "2928cf7371f4ca9342aca41dc3cb80ac74d65abc1a02016c0800184ac643d2de"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 4032.796,
+          "out": [
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 158,
+          "offered": 286,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "98615eec252e9e417839784495dff1b29f0bc507beabd9f5d7c4be8120521814",
+            "cb6ca596de400bb251d7ac3af4fd6a952d6e0bdab41286ab7803ffc75780fd0d",
+            "8bfa80311ac4806d0da465cda173eae5be7d37ba0f1b181856cc1a49eea2e123",
+            "8b5fa050d82e9b2344ce374f31d4fa0b0a460f3154830a7b6af6c096d33fcf15"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 123.98,
+        "accepted": 516,
+        "offered": 518,
+        "rate": 99.61
+      },
+      "guide": {
+        "tps": 96.85,
+        "accepted": 308,
+        "offered": 554,
+        "rate": 55.6
+      }
+    },
+    "perf-8-fixed-off-q4_0-131072": {
+      "lanes": 8,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4309,
+      "wddm_cliff": false,
+      "graphs": {
+        "eager": 300
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x5": 30,
+        "2x5": 24,
+        "3x5": 25,
+        "4x5": 23,
+        "5x5": 23,
+        "6x4": 24,
+        "7x3": 34,
+        "8x2": 117
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 7161.024,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 603,
+          "offered": 607,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 6549.086,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 596,
+          "offered": 611,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 6366.843,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 596,
+          "offered": 611,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 10608.584,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 367,
+          "offered": 1097,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "5286782be0881d90ceac18ecfb417a977966704994e3b604c2652234812c9c33",
+            "8d2e932616956c982b13a66daf17272db4d32114a9e01ee18681ca0738eacb14",
+            "5b138096ed01038c4e902f9f61fab5bfc3a1495fba347ca96d380f4f546adaa9",
+            "934b57dca8fad6b28f4a1ea020eecf1af27109a6bcac620541836cc7819d9892",
+            "a2658a49dd58704a90af76a097870aa71c4543cccf88eab6260cc001ef6834bc",
+            "e1f1cef382329a32cc63ca1828f387bf6b8c758f1f291d6589861a2ab4a0c6c6",
+            "039b2e91c068fb40599cd58bb8606b71e09e4d90f05de9ec458d757e793e166a",
+            "8783a62603fc4ff87fe6c9019e231b9374dedac4c76c89e26345bab1f4c4d69f"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 9473.025,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 372,
+          "offered": 1006,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "053812ca93cb0d1f45d4953b80e56001c5ffcd89db701da3a0a86d706a0b0012",
+            "5f8c3770c83c18df2c54641bc73931689c565b0cf515dc70cf6b164559f1fe52",
+            "49125e6e9c3a4e50639e454f83a8f818d424d7b860204bb32873caaf99082fe1",
+            "cfface8f59c6a2806c57dcd3aa74ec5bee4a3e4ee69cd1dd616b85f8196647bc",
+            "2bf251e3c3db6cbfd8120e999bd0f31357ee85e5cbd231cb38642371fb372162",
+            "d7d4d6f32934cf01c43f75fae22d14a1dd2f303a55481f4e4625153c26e23d45",
+            "b504c34c64e8230139fb997044362233e57c7be23259c439d9630fa7b3723966",
+            "19b67f73ed0821cbcb7ca7cae8a54f434bf1284765dd743b4c3ced74ecff3b86"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 9171.667,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 382,
+          "offered": 1030,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "8e8c39bbb79fef82698b8e60b93e0b32498fe9ec1afe31c210258a2b17dc853d",
+            "cd0ce13ce6318b4a73736d2954e4d3f4afc23ea4f3de91ebc0537054cd695bc3",
+            "1f877071ba9e19c8e9818ce3546503c641e090a7249c0e1d828b2732c91c8544",
+            "67601e5f0e58984cbfcd5541a2f580f5e8ad443ba9851ec5cc31fcca1ead67f7",
+            "1499e7655e0ed731ea767419ce58814de49983a7d6381ac13145c072b08b3402",
+            "5e37e5c2a2c44772325dbc8fc8135641c5e03194ab2e99419e8d81882eb7f7ff",
+            "52b76c5164437bba7f952e72e2c8b4d92762891b892860f3a4d9706fbfd4240e",
+            "924537c2d862299906e546439cb5f54bbfb1c4256abff4385b6df187517fd34f"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 118.92,
+        "accepted": 1192,
+        "offered": 1222,
+        "rate": 97.55
+      },
+      "guide": {
+        "tps": 82.38,
+        "accepted": 754,
+        "offered": 2036,
+        "rate": 37.03
+      }
+    },
+    "perf-8-adaptive-on-q4_0-131072": {
+      "lanes": 8,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4275,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 21,
+        "replay": 563
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 21,
+        "2x3": 18,
+        "3x2": 19,
+        "4x2": 16,
+        "5x1": 25,
+        "6x1": 37,
+        "7x0": 61,
+        "8x0": 369,
+        "3x1": 7,
+        "4x1": 6,
+        "2x1": 2,
+        "1x1": 3
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 7779.814,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 145,
+          "offered": 147,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 6750.867,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 142,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 6581.947,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 142,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f",
+            "7d1776ef6f7678878cc22a9f3349491b1e65c296f9c217f16e056f776e20aea7",
+            "d54301f6e129952be790a9ea4041ae92156f6ad9b954274f75b426dd1dfc938c",
+            "2fc60c6dd90de0752f6de452d8b6f5c970844549c6b6d99648aeefd2840cf765",
+            "0eb4c06ed990f232ca43300513658dd6e1df4c21f3c9709e420813aaba7d99ba",
+            "46a4e0974db42501255e17a06d836d06094db8e5e3fb3f8aebc5c7e994d3cdc0",
+            "94ba4ebfcdf1a72e22dc13dd1546a36eba53bd7e67a1b6e1a8edf85fe8bd882e"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8",
+            "7ea9b11ee983cff1e2e3bb01a88148ff0e13f0536267621afbaf3f0d74475171",
+            "68d0d2545eef5ab8a75ec59f6899dde2e28878d56a8695f2bc971691d687c44a",
+            "65c29cd468ebf3f7b666ad33176b55fef8977c9573082007eec8f6e955b301b1",
+            "74c49c310beff50935e8a87765a7f865ab3f5ac2f1709398183cf66d56681a58",
+            "b0f8073fabe03a9f27b6727623adf2d335fe4ac0fa33a82dfacad64a9bde0736",
+            "d7d011d569075a0224f477f9eda13fd62c060e6491bbf84c590d3d2a8ced9427"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 7221.52,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 57,
+          "offered": 115,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "84f09e36dbd1db039496974f4fcd0df5a65cf24f279be84deb257593327c08cd",
+            "923f1f79459838aa1bf463e59049e8b435de31e12750da859f0028203931895b",
+            "7a036388970f6ce100a2c1456b0290ab460afe1b2500b5b652d2dfcdd51281e6",
+            "ff6f0d0d7f43827ca996941d868ba61ed7ff6ca6bf31635ce0614ba345c1d416",
+            "d74432ae962c9d36c86e57dd0c6d43becd7a0c2d5778060a2c3271e58633c643",
+            "a3c3fa09a3277e1a95502bb82b5de004b630da50bad4012d4014fa5180452adb",
+            "94d6745d1d32806736b13a4161a4aa9681e824bbd85b1311963367ad42132d06",
+            "7c2b5e86e4deeeb1cc9ea1f3b526858901700d73b9343984cdf2667635fe7359"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 6907.687,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 66,
+          "offered": 131,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "10911dafca1109705b7864a7066325b208d5540bcec82a18767331b28f32029b",
+            "f1e298111bf030d07ff7a4486e558ed5e4e2195a0123475db908b55eb9077a1b",
+            "106dfeb7a20f2537f69f12fd2ffbeadbafd2e265e0df42ba2a33dcac08a2baac",
+            "2bf524bf6631e1f6873e7b4ee3dd6578f5a2bf2567d82e18db4ea8ef4e95ad8c",
+            "8ce20b65eb934e040540f8da32cf7153684b7e54c6e2d6cf5443d769e34ac393",
+            "75abab63028f0d6bb099235bb68683ddc45eec7a91ee458e76a32179b0f7f658",
+            "a080f80c1ad244799d22dcbf152328546f6d0fa66f7a371facbabd5a12d9ff85",
+            "5a8f1bcdfbd882dce5708fa075b752e6c71676c5979aeb3929503dbdbc2ad684"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 6953.979,
+          "out": [
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "accepted": 70,
+          "offered": 131,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87",
+            "7a15751b784586c3efe7c713eee2fd9d821abde05d315c02fd7f95040625a11d",
+            "2916b590afb64a84bb33a6579ad082543f6927f4db26fd4aec78cb2a4a7a1bcc",
+            "0140b43f8129307b256b74c9f9e81550308f9150722ca6797594d5c7aa91b559",
+            "77b1186bb647df59df40bc72b742b18a496e019ac44360c6ec3ba846c0a01d97",
+            "d2b7f5992098e5dbe04a933803427911874d6071e87d145b2f5d9ceeeb768513",
+            "325da7ab73c035e97ba7e077bad263d62e67adb21c3365592d8fdafd9e2a8755"
+          ],
+          "finish": [
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "26dff69eee1777ed04518b7fe47adb8bcd3c6376fad757627a37e13234c317c1",
+            "cff1c72d7a169044a0ca0817bdc9b4234d5a664e6cdd8317d89e211c16d7d712",
+            "35f3d59723b88747d5fc40a2e5200847f4f4b82ec6b1f56e16a5daa8f40c7c55",
+            "78c74c6ecf8770c935ce677a96abfe52b0787ad728dfd0cfa981b7eb43069699",
+            "442bb17c326cdbca336d30b476e74c50bd5fdc55320d6468687f06eaac7c5fcc",
+            "2a78a67672d436698849ead06ee567a6ca1bc04959173c8b72df1135dbf032e3",
+            "dcff778048eb24345fd3b0eaaf82d4ab392b28808074d0ca56279b0600b802f3",
+            "59383e5e0f0a0b083d7230a1b516cb3e9616775eedf2163c259053974043c1cc"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 115.2,
+        "accepted": 284,
+        "offered": 288,
+        "rate": 98.61
+      },
+      "guide": {
+        "tps": 110.81,
+        "accepted": 136,
+        "offered": 262,
+        "rate": 51.91
+      }
+    },
+    "perf-2-upstream-off-q4_0-131072": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4712,
+      "wddm_cliff": false,
+      "graphs": {
+        "eager": 244
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 51,
+        "2x3": 193
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2584.916,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1775.692,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1772.098,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 3062.689,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 92,
+          "offered": 297,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "c33ad5e37b57156e2f3892bedb80403340a6443185608d254e908a09e29b89f8",
+            "bd83f24b282496a53b0729c6ef825df5b8559d1e745553e07b7a4c5219f1fb06"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2711.021,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 99,
+          "offered": 279,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "aeb5ff0ec0ce043a85a56622dd63f10c7f3fdca85671f6073d50231a8934e1d8",
+            "6b8818dced878098493aa3b3324bfa84dcca763087cbd71110d3ac12c7ead446"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2700.801,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 89,
+          "offered": 303,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "120ca1805d5777a9d5363af228aee6ae8c4e0bc75759b6e29b03f58f8e108422",
+            "10bb9f2a30ef4532c25b467ad210183a80eca7228effd2d2a920e9f511e2e946"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 108.24,
+        "accepted": 288,
+        "offered": 288,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 70.96,
+        "accepted": 188,
+        "offered": 582,
+        "rate": 32.3
+      }
+    },
+    "perf-2-upstream-on-q4_0-131072": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 131072,
+      "draft_mib": 230.7,
+      "initial_experts": 4712,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 3,
+        "replay": 241
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 65,
+        "2x3": 179
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2432.999,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1644.515,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1605.915,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 2631.384,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 101,
+          "offered": 270,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "420c06f88ba6746909475949b82ed73e2cfec9564797562de8c23305a083ab86",
+            "c570444c8b233add0ede9bc370fc2e3a31c309095e97ab6608a0979ea8729a78"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2449.981,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 100,
+          "offered": 270,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "ec5d59acffda3999dc8c1a5be08b8d5aa30c4b931bd8d6c2113474638a0c75e8",
+            "122d1916a09374ab93ac105c7341f6d60f77b0cfe126ee30bccae42048644bdb"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2570.423,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 93,
+          "offered": 297,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "f14b0b26711cb683b706c2f31245401d0235496d83174c224de7d8f68a156eb5",
+            "923f1f79459838aa1bf463e59049e8b435de31e12750da859f0028203931895b"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 118.14,
+        "accepted": 288,
+        "offered": 288,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 76.49,
+        "accepted": 193,
+        "offered": 567,
+        "rate": 34.04
+      }
+    },
+    "perf-2-upstream-on-q8_0-131072": {
+      "lanes": 2,
+      "quant": "Q8_0",
+      "vocab": 131072,
+      "draft_mib": 358.5,
+      "initial_experts": 4780,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 3,
+        "replay": 240
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 61,
+        "2x3": 182
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2466.33,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1671.74,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1638.2,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 2916.357,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 94,
+          "offered": 294,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "7ed964e1b26c9fb0bba585a81850c0f5398f65d4bdd5c4afeb7543758e2dcdec",
+            "923f1f79459838aa1bf463e59049e8b435de31e12750da859f0028203931895b"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2401.277,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 102,
+          "offered": 264,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "0c0e0600f24656bcbde1957ffc76470effa59b83633f83f8d8c8497f5017c218",
+            "37eecc8701290a481b73d6f853b4f611ec5317e04678f83b9fd8d16c35d048cf"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2437.445,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 97,
+          "offered": 285,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "ff8efc31ae553839b0963318007d2a209b4e674a730ad6554ee4be813e0d8220",
+            "202eb5004fa18ec8a22806cbb25939ec3b49cd2ae1061effcca808b39d6f3d4b"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 116.01,
+        "accepted": 288,
+        "offered": 288,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 79.36,
+        "accepted": 199,
+        "offered": 549,
+        "rate": 36.25
+      }
+    },
+    "perf-2-upstream-on-bf16-131072": {
+      "lanes": 2,
+      "quant": "BF16",
+      "vocab": 131072,
+      "draft_mib": 598.0,
+      "initial_experts": 4579,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 3,
+        "replay": 235
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 49,
+        "2x3": 189
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2458.781,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1669.685,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1682.722,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 2836.286,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 91,
+          "offered": 297,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "e2738d26706209a126410079cad5da9b05b6214d400475a9aa74fab546f1aec6",
+            "e585badf08f310959b45412375b55255c1f36be2c19399523df0ec9ce92cdf2a"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2703.269,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 95,
+          "offered": 288,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "d0d229b8f1bceed44f02493506032d36b812a4156e2c2894c10e8857746af960",
+            "e33de56da4e9ed305f797a9c385c10d9342f1524247d6ae1f5d680f07ff1f6d6"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2479.431,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 103,
+          "offered": 264,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "aa6a1d270565373c8d5dd06339364b92d87b7eb5b1a820ecd10978ccfd495d78",
+            "787521be8b3f81e6d43b9288f032a1d9c76843af8b2a15308da193e287c734d0"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 114.54,
+        "accepted": 288,
+        "offered": 288,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 74.09,
+        "accepted": 198,
+        "offered": 552,
+        "rate": 35.87
+      }
+    },
+    "perf-2-upstream-on-q4_0-248320": {
+      "lanes": 2,
+      "quant": "Q4_0",
+      "vocab": 248320,
+      "draft_mib": 233.8,
+      "initial_experts": 4915,
+      "wddm_cliff": false,
+      "graphs": {
+        "capture": 3,
+        "replay": 235
+      },
+      "compact_replays": 0,
+      "steps": {
+        "1x3": 51,
+        "2x3": 187
+      },
+      "page_crossings": 0,
+      "errors": 0,
+      "rounds": [
+        {
+          "kind": "gen",
+          "ms": 2458.818,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1658.907,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "gen",
+          "ms": 1614.38,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 144,
+          "offered": 144,
+          "inputs": [
+            "695e0cb69a348a119722722cccb28ab44eb23b5e156f9e3f4c17b45ec8c99cd0",
+            "97ada9f21381ae49ca4a3e745d1dfc8b33f177a3fb321c43e2f69b816bda5e3f"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "af2fb76fd22013fa366734e90bb48752ab99c9dcbaadd061de1ca5b2625254ad",
+            "17ad3b815d9d5826a7353f69cf734782013a76b83a631e3c76ad7e21e67beea8"
+          ],
+          "numbers_correct": true
+        },
+        {
+          "kind": "guide",
+          "ms": 2573.268,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 98,
+          "offered": 279,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "6531359b09facb354588b79d44a375fbb39ef986cb98b641a776555e488dccbe",
+            "581b9a72a67f5a6c49a465e7a6405ec80891cb0a2966c9822ed40e54f7874e34"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2483.656,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 99,
+          "offered": 273,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "08553f9eb1f0c66a4e1406cb367a7aae873c0207450df79eb89c9148e41e0054",
+            "842f6137012fdc687480a876eddcde7cfb77187c88a6746e058d484be1a101e3"
+          ]
+        },
+        {
+          "kind": "guide",
+          "ms": 2589.793,
+          "out": [
+            96,
+            96
+          ],
+          "found": [
+            null,
+            null
+          ],
+          "accepted": 95,
+          "offered": 291,
+          "inputs": [
+            "d3d42428e3e02b7f7ce8f8cb0bb8cca411092d80cf24a56423bf15124883bcdc",
+            "011e73b4ef29d7e930e5c68cb27c6f26797c11ca6d2a2e3d0d465c6717a50a87"
+          ],
+          "finish": [
+            "length",
+            "length"
+          ],
+          "output_hash": [
+            "85ed76901e9933a01c177dc46d45775020671f9ae2a67000a719249432aa2c4a",
+            "ae58c1ab7155763f37ed9cc2ffa4986e737657a6a1dfd54eaa075a346d04e9c0"
+          ]
+        }
+      ],
+      "gen": {
+        "tps": 117.31,
+        "accepted": 288,
+        "offered": 288,
+        "rate": 100.0
+      },
+      "guide": {
+        "tps": 75.69,
+        "accepted": 194,
+        "offered": 564,
+        "rate": 34.4
+      }
+    }
+  },
+  "http": [
+    {
+      "lanes": 2,
+      "native_peak": 2,
+      "native_draft_peak": 2,
+      "anchor_only_steps": 0,
+      "native_full_steps": 12,
+      "first_wave_offered": [
+        53,
+        48
+      ],
+      "followup_cached": [
+        177,
+        181
+      ]
+    },
+    {
+      "lanes": 4,
+      "native_peak": 4,
+      "native_draft_peak": 4,
+      "anchor_only_steps": 0,
+      "native_full_steps": 5,
+      "first_wave_offered": [
+        50,
+        44,
+        45,
+        44
+      ],
+      "followup_cached": [
+        177,
+        181,
+        185,
+        191
+      ]
+    },
+    {
+      "lanes": 8,
+      "native_peak": 8,
+      "native_draft_peak": 6,
+      "anchor_only_steps": 199,
+      "native_full_steps": 173,
+      "first_wave_offered": [
+        36,
+        56,
+        30,
+        32,
+        37,
+        30,
+        34,
+        32
+      ],
+      "followup_cached": [
+        369,
+        373,
+        377,
+        383,
+        389,
+        395,
+        401,
+        407
+      ]
+    }
+  ],
+  "capacity": {
+    "df-3072": {
+      "rounds": [
+        {
+          "warmup": true,
+          "s": 43.13745730003575,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 41.26332640001783,
+          "post_admit_tps": 120.58922885153827,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            24,
+            24
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 900.0,
+          "mean_resident_experts": 4092,
+          "accepted": 1152,
+          "offered": 1152,
+          "slot_steps": 384,
+          "committed": 1528,
+          "full_eight_steps": 0,
+          "batch_steps": 339,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 12.906666200025938,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 3.5413468000479043,
+          "post_admit_tps": 155.68075553337985,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 900.0,
+          "mean_resident_experts": 3842,
+          "accepted": 76,
+          "offered": 79,
+          "slot_steps": 1456,
+          "committed": 1528,
+          "full_eight_steps": 164,
+          "batch_steps": 192,
+          "anchor_only": 177
+        },
+        {
+          "warmup": false,
+          "s": 12.691894699994009,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 3.418802300002426,
+          "post_admit_tps": 156.90558631782,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 900.0,
+          "mean_resident_experts": 3791,
+          "accepted": 74,
+          "offered": 76,
+          "slot_steps": 1458,
+          "committed": 1528,
+          "full_eight_steps": 167,
+          "batch_steps": 191,
+          "anchor_only": 177
+        }
+      ],
+      "initial_experts": 4140,
+      "wddm_cliff": false,
+      "post_admit_tps": 156.29,
+      "tps": 120.01,
+      "accepted": 150,
+      "offered": 155,
+      "mean_experts": 3816,
+      "max_kv": 900.0,
+      "all_admitted_s": 3.48,
+      "cached_total": 68510,
+      "commit_per_slot": 1.049,
+      "full_step_pct": 86.4
+    },
+    "df-4096": {
+      "rounds": [
+        {
+          "warmup": true,
+          "s": 40.879308100033086,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 38.8908311999985,
+          "post_admit_tps": 121.70118747458976,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 1220.0,
+          "mean_resident_experts": 3974,
+          "accepted": 1152,
+          "offered": 1152,
+          "slot_steps": 384,
+          "committed": 1528,
+          "full_eight_steps": 0,
+          "batch_steps": 309,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 11.927889200043865,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 2.284952300018631,
+          "post_admit_tps": 151.61356080181073,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 1260.0,
+          "mean_resident_experts": 3785,
+          "accepted": 73,
+          "offered": 76,
+          "slot_steps": 1459,
+          "committed": 1528,
+          "full_eight_steps": 168,
+          "batch_steps": 191,
+          "anchor_only": 177
+        },
+        {
+          "warmup": false,
+          "s": 11.63273150002351,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 2.179554400034249,
+          "post_admit_tps": 154.65699886249467,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 1260.0,
+          "mean_resident_experts": 3705,
+          "accepted": 73,
+          "offered": 76,
+          "slot_steps": 1459,
+          "committed": 1528,
+          "full_eight_steps": 168,
+          "batch_steps": 191,
+          "anchor_only": 177
+        }
+      ],
+      "initial_experts": 4105,
+      "wddm_cliff": false,
+      "post_admit_tps": 153.12,
+      "tps": 130.39,
+      "accepted": 146,
+      "offered": 152,
+      "mean_experts": 3745,
+      "max_kv": 1260.0,
+      "all_admitted_s": 2.232,
+      "cached_total": 68510,
+      "commit_per_slot": 1.047,
+      "full_step_pct": 88.0
+    },
+    "force2-3072": {
+      "rounds": [
+        {
+          "warmup": true,
+          "s": 40.947121200035326,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 38.58010680001462,
+          "post_admit_tps": 119.55989790240577,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            24,
+            24
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 900.0,
+          "mean_resident_experts": 4216,
+          "accepted": 1024,
+          "offered": 1024,
+          "slot_steps": 512,
+          "committed": 1528,
+          "full_eight_steps": 0,
+          "batch_steps": 345,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 11.257821800012607,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 3.454288100008853,
+          "post_admit_tps": 183.50660803826747,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 900.0,
+          "mean_resident_experts": 3998,
+          "accepted": 1024,
+          "offered": 1024,
+          "slot_steps": 512,
+          "committed": 1528,
+          "full_eight_steps": 54,
+          "batch_steps": 74,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 11.207589099998586,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 3.40432959998725,
+          "post_admit_tps": 183.51305630652416,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 900.0,
+          "mean_resident_experts": 3984,
+          "accepted": 1024,
+          "offered": 1024,
+          "slot_steps": 512,
+          "committed": 1528,
+          "full_eight_steps": 54,
+          "batch_steps": 74,
+          "anchor_only": 0
+        }
+      ],
+      "initial_experts": 4275,
+      "wddm_cliff": false,
+      "post_admit_tps": 183.51,
+      "tps": 136.74,
+      "accepted": 2048,
+      "offered": 2048,
+      "mean_experts": 3991,
+      "max_kv": 900.0,
+      "all_admitted_s": 3.429,
+      "cached_total": 68510,
+      "commit_per_slot": 2.984,
+      "full_step_pct": 73.0
+    },
+    "force2-4096": {
+      "rounds": [
+        {
+          "warmup": true,
+          "s": 40.17406029999256,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 37.723646600032225,
+          "post_admit_tps": 114.2664195864283,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 1220.0,
+          "mean_resident_experts": 4144,
+          "accepted": 1024,
+          "offered": 1024,
+          "slot_steps": 512,
+          "committed": 1528,
+          "full_eight_steps": 0,
+          "batch_steps": 347,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 10.506627700000536,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 2.469543299986981,
+          "post_admit_tps": 178.174065211706,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 1260.0,
+          "mean_resident_experts": 3843,
+          "accepted": 1024,
+          "offered": 1024,
+          "slot_steps": 512,
+          "committed": 1528,
+          "full_eight_steps": 54,
+          "batch_steps": 74,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 10.145446999988053,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 2.2619734999607317,
+          "post_admit_tps": 182.0263618562334,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 1260.0,
+          "mean_resident_experts": 3810,
+          "accepted": 1024,
+          "offered": 1024,
+          "slot_steps": 512,
+          "committed": 1528,
+          "full_eight_steps": 55,
+          "batch_steps": 73,
+          "anchor_only": 0
+        }
+      ],
+      "initial_experts": 4275,
+      "wddm_cliff": false,
+      "post_admit_tps": 180.08,
+      "tps": 148.75,
+      "accepted": 2048,
+      "offered": 2048,
+      "mean_experts": 3826,
+      "max_kv": 1260.0,
+      "all_admitted_s": 2.366,
+      "cached_total": 68510,
+      "commit_per_slot": 2.984,
+      "full_step_pct": 74.1
+    },
+    "mtp-3072": {
+      "rounds": [
+        {
+          "warmup": true,
+          "s": 42.97192839998752,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 39.48042610002449,
+          "post_admit_tps": 102.82106931557834,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            24
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 596.0,
+          "mean_resident_experts": 4325,
+          "accepted": 760,
+          "offered": 760,
+          "slot_steps": 0,
+          "committed": 0,
+          "full_eight_steps": 0,
+          "batch_steps": 0,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 9.939463199989405,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 3.434735900023952,
+          "post_admit_tps": 225.06708313625623,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 630.0,
+          "mean_resident_experts": 4082,
+          "accepted": 760,
+          "offered": 760,
+          "slot_steps": 0,
+          "committed": 0,
+          "full_eight_steps": 0,
+          "batch_steps": 0,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 9.602130000013858,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 3.353548299986869,
+          "post_admit_tps": 233.33294977861976,
+          "admission": {
+            "pressure": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 630.0,
+          "mean_resident_experts": 4022,
+          "accepted": 760,
+          "offered": 760,
+          "slot_steps": 0,
+          "committed": 0,
+          "full_eight_steps": 0,
+          "batch_steps": 0,
+          "anchor_only": 0
+        }
+      ],
+      "initial_experts": 4504,
+      "wddm_cliff": false,
+      "post_admit_tps": 229.12,
+      "tps": 157.2,
+      "accepted": 1520,
+      "offered": 1520,
+      "mean_experts": 4052,
+      "max_kv": 630.0,
+      "all_admitted_s": 3.394,
+      "cached_total": 68510,
+      "commit_per_slot": null,
+      "full_step_pct": null
+    },
+    "mtp-4096": {
+      "rounds": [
+        {
+          "warmup": true,
+          "s": 40.551495100022294,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 37.03995240002405,
+          "post_admit_tps": 103.37336920327965,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 692.0,
+          "mean_resident_experts": 4468,
+          "accepted": 760,
+          "offered": 760,
+          "slot_steps": 0,
+          "committed": 0,
+          "full_eight_steps": 0,
+          "batch_steps": 0,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 8.93813239998417,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 2.2083877999684773,
+          "post_admit_tps": 217.5416879856906,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 738.0,
+          "mean_resident_experts": 4184,
+          "accepted": 760,
+          "offered": 760,
+          "slot_steps": 0,
+          "committed": 0,
+          "full_eight_steps": 0,
+          "batch_steps": 0,
+          "anchor_only": 0
+        },
+        {
+          "warmup": false,
+          "s": 8.64663010003278,
+          "out": [
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192,
+            192
+          ],
+          "inputs": [
+            "33be9e476b904e14249c83143ba338fdd000422b9d39851109017e3c279f4f54",
+            "1517d6da6446c61e25fe80f1b971ae6392a83d20558a36f1c7c28542173521fe",
+            "a9e6db2c1f4c6b5b7d281d50a04bd590f5572aaba6311e11998feafaacbc1792",
+            "ccdc47b4c5f60c1ae0823348c2ae10a6e822e502238a6a1670d747832edcd078",
+            "914efc2809e65022453ebd99518ff425fef3973870b1ed0db1fa333a23da521e",
+            "9c7eb46b973fe6f51b493b0acfc3e858077974193c6ccd4b60b84c848a9dc598",
+            "8258c7b9682dad6324cbf1ee6288b18f1dc3feacbf0422801d50e84173a6985c",
+            "9c678bfa01ac2a84bd9451a14dc059e9992be39e62aaf82caa515d03a56a76a0"
+          ],
+          "prompts": [
+            4237,
+            4261,
+            4285,
+            4313,
+            4338,
+            4363,
+            4388,
+            4413
+          ],
+          "ordered": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "all_admitted_s": 2.281458300014492,
+          "post_admit_tps": 229.0590176993826,
+          "admission": {
+            "resident": 8
+          },
+          "cached": [
+            4196,
+            4220,
+            4244,
+            4269,
+            4294,
+            4319,
+            4344,
+            4369
+          ],
+          "errors": 0,
+          "max_mapped_kv_mib": 738.0,
+          "mean_resident_experts": 3996,
+          "accepted": 760,
+          "offered": 760,
+          "slot_steps": 0,
+          "committed": 0,
+          "full_eight_steps": 0,
+          "batch_steps": 0,
+          "anchor_only": 0
+        }
+      ],
+      "initial_experts": 4706,
+      "wddm_cliff": false,
+      "post_admit_tps": 223.14,
+      "tps": 174.7,
+      "accepted": 1520,
+      "offered": 1520,
+      "mean_experts": 4090,
+      "max_kv": 738.0,
+      "all_admitted_s": 2.245,
+      "cached_total": 68510,
+      "commit_per_slot": null,
+      "full_step_pct": null
+    }
+  },
+  "launcher": {
+    "dflash2": {
+      "props": {
+        "batch_dflash2": true,
+        "dflash2": true,
+        "mtp": false,
+        "batch_mtp": false,
+        "mtp_drafts": 0,
+        "dflash2_drafts": 5,
+        "max_active_requests": 2
+      },
+      "exact": 4,
+      "waves": [
+        {
+          "phase": "short",
+          "tokens": [
+            8,
+            10
+          ],
+          "drafts": [
+            6,
+            11
+          ]
+        },
+        {
+          "phase": "length",
+          "tokens": [
+            96,
+            96
+          ],
+          "drafts": [
+            72,
+            77
+          ]
+        },
+        {
+          "phase": "repeat",
+          "tokens": [
+            8,
+            10
+          ],
+          "drafts": [
+            6,
+            11
+          ]
+        }
+      ]
+    },
+    "mtp": {
+      "props": {
+        "batch_dflash2": false,
+        "dflash2": false,
+        "mtp": true,
+        "batch_mtp": true,
+        "mtp_drafts": 1,
+        "dflash2_drafts": 0,
+        "max_active_requests": 2
+      },
+      "exact": 4,
+      "waves": [
+        {
+          "phase": "short",
+          "tokens": [
+            8,
+            10
+          ],
+          "drafts": [
+            2,
+            5
+          ]
+        },
+        {
+          "phase": "length",
+          "tokens": [
+            96,
+            96
+          ],
+          "drafts": [
+            47,
+            47
+          ]
+        },
+        {
+          "phase": "repeat",
+          "tokens": [
+            8,
+            10
+          ],
+          "drafts": [
+            4,
+            4
+          ]
+        }
+      ]
+    },
+    "none": {
+      "props": {
+        "batch_dflash2": false,
+        "dflash2": false,
+        "mtp": false,
+        "batch_mtp": false,
+        "mtp_drafts": 0,
+        "dflash2_drafts": 0,
+        "max_active_requests": 2
+      },
+      "exact": 4,
+      "waves": [
+        {
+          "phase": "short",
+          "tokens": [
+            8,
+            10
+          ],
+          "drafts": [
+            0,
+            0
+          ]
+        },
+        {
+          "phase": "length",
+          "tokens": [
+            96,
+            96
+          ],
+          "drafts": [
+            0,
+            0
+          ]
+        },
+        {
+          "phase": "repeat",
+          "tokens": [
+            8,
+            10
+          ],
+          "drafts": [
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  }
+}

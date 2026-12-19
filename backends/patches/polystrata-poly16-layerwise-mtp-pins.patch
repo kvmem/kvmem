@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index b23471aaa01e86b2d2ffd14fbfdc5ac0822edd28..53928ef1539bf99cb4d38ce0e227082da3203bb7 100644
+index 6e12e21ed3db94a2b9039bb39e8e5ac2674c51af..55271f11dee2f15697ac81353549daec226bfdef 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -4909,9 +4909,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+@@ -5276,9 +5276,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
  #endif
          if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0))
              throw std::invalid_argument("PolyStrata Layerwise requires qwen4exp and --kv fp16 or q8_0");
@@ -367,10 +367,10 @@ index bdabd8166bd3caa28baff73a2115dbad2892da68..b21205009ea24f2cdb39f6330c138c8b
      struct Metrics {
          uint64_t archive_start = 0, state_start = 0, state_h2d = 0;
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66ba894b9da 100644
+index 206a90d7fb4c73c78208e83bf48f7a18e67e1d60..3529f0e778da074cb074098f02442c792960a9d3 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -1095,7 +1095,8 @@ struct Session {
+@@ -1296,7 +1296,8 @@ struct Session {
                      const std::string& cache_owner = {}, int64_t canonical_end = -1,
                      int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
                      bool allow_user_anchor = true,
@@ -380,7 +380,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
          Result r;
          const int64_t n = (int64_t) ids.size();
          if (canonical_end > n || canonical_end < -1)
-@@ -1339,7 +1340,7 @@ struct Session {
+@@ -1540,7 +1541,7 @@ struct Session {
              };
              if (layerwise) {
                  const bool fresh = has_query && !follow_up;
@@ -389,7 +389,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
              } else if (!has_query) {
                  if (engine.memory().tool_refresh_config().enabled()) {
                      tool_new_input_tokens = uint64_t(std::max<int64_t>(0, (n - 1) - r.resume));
-@@ -2871,13 +2872,13 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
+@@ -3166,13 +3167,13 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
      return !out.empty();
  }
  
@@ -405,7 +405,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
          char* end1 = nullptr;
          errno = 0;
          const int64_t a = std::strtoll(p, &end1, 10);
-@@ -2907,7 +2908,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+@@ -3203,7 +3204,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                 int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end,
                 int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
                 std::vector<std::pair<int64_t, int64_t>>& user_anchors,
@@ -415,7 +415,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
      req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
      const bool geni = line.rfind("GENI ", 0) == 0;
      prefill_only = false;
-@@ -2972,7 +2974,10 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+@@ -3291,7 +3293,10 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
              else return false;
          }
          else if (key == "user_anchors") {
@@ -427,13 +427,14 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
          }
          else if (key == "user_anchor_begin") {
              char* end = nullptr;
-@@ -5582,11 +5587,22 @@ int serve(Session& ss) {
+@@ -6977,12 +6982,23 @@ int serve(Session& ss) {
+         std::vector<std::pair<int64_t, int64_t>> user_anchors;
+         int64_t hold_budget = 0;
          int32_t hold_end = -1;
-         std::vector<uint64_t> img_keys;
-         int req_cvec = 1;
--        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids)) {
 +        std::vector<std::pair<int64_t, int64_t>> working_set;
-+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
+         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
+-                       img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids)) {
++                       img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
 +            (!working_set.empty() && working_set.back().second > int64_t(ids.size()))) {
              std::printf("ERR bad request\n");
              std::fflush(stdout);
@@ -451,8 +452,8 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
          if (req_prefill_only && writing()) {
              std::printf("ERR prefill=1 requires all --batch slots to be idle\n");
              std::fflush(stdout);
-@@ -5813,7 +5829,7 @@ int serve(Session& ss) {
-                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
+@@ -7287,7 +7303,7 @@ int serve(Session& ss) {
+                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(),
                      query_begin, query_end, cache_owner, canonical_end,
                      hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
 -                    user_anchors);
@@ -460,7 +461,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
  #ifdef STRATA_KVMEM
                  running_primary = false;
  #endif
-@@ -6314,7 +6330,8 @@ void usage() {
+@@ -7988,7 +8004,8 @@ void usage() {
          "  --kvmem-layerwise-query-scorer mean_k|qsa_indexer (default mean_k)\n"
          "  --kvmem-layerwise-prefill-scorer attention|indexer_raw (default attention)\n"
          "  --kvmem-layerwise-indexer-half-life N  decayed indexer mean in tokens (default 0, raw sum)\n"
@@ -470,7 +471,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
          "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
          "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
          "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
-@@ -6821,10 +6838,12 @@ int main(int argc, char** argv) {
+@@ -8512,10 +8529,12 @@ int main(int argc, char** argv) {
          const kvmem::LayerwiseOptions limits;
          capabilities.insert(capabilities.size() - 1,
              R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
@@ -485,7 +486,7 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
              R"("activation_ram_bytes":)" + std::to_string(limits.activation_ram_bytes) +
              R"(,"activation_disk_bytes":)" + std::to_string(limits.activation_disk_bytes) +
              R"(,"staging_bytes":)" + std::to_string(limits.staging_bytes) +
-@@ -6997,6 +7016,13 @@ int main(int argc, char** argv) {
+@@ -8718,6 +8737,13 @@ int main(int argc, char** argv) {
              o.memory.indexer_raw=value=="indexer_raw";
          }
          else if (a == "--kvmem-layerwise-indexer-half-life") o.memory.indexer_half_life=uint32_t(integer(UINT32_MAX));
@@ -500,10 +501,10 @@ index ae6e858e66df0fdbba16e7cd4172fec7e35f1193..9c85dc2c13f5c4a6088aec985285b66b
          else if (a == "--kvmem-layerwise-activation-disk-mib") o.memory.layer_limits.activation_disk_bytes = integer(INT32_MAX) << 20;
          else if (a == "--kvmem-layerwise-staging-mib") o.memory.layer_limits.staging_bytes = integer(INT32_MAX) << 20;
 diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
-index bb346356a3c850e6e4837c64d0bdac86907944c8..a30941bc1dba07bd808ca3c26b981a32c3b4b21e 100644
+index 8a6e2d286be85bf70afdf73d2447caaf32df22fe..d3d4aad65670ed14e5e79eadd55b819b1926c51a 100644
 --- a/engine/src/poly/qwen4.cpp
 +++ b/engine/src/poly/qwen4.cpp
-@@ -3144,7 +3144,8 @@ void Qwen4::commit_memory_window(int n) {
+@@ -3184,7 +3184,8 @@ void Qwen4::commit_memory_window(int n) {
      const auto& attention = memory_feedback_.at(size_t(bound_));
      const size_t samples = memory_->capture_samples().size(), pages = memory_->capture_pages().size();
      if (samples) ck(cudaMemcpy2DAsync(attention.host, pages * sizeof(float), attention.mass,
@@ -513,7 +514,7 @@ index bb346356a3c850e6e4837c64d0bdac86907944c8..a30941bc1dba07bd808ca3c26b981a32
                                        cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted window attention");
      const int active_layers = n_attn_ - int(draft_);
      if (samples && memory_output_q_ready_ && memory_->capture_output_q() && memory_output_q_ && h_memory_output_q_ && active_layers > 0) {
-@@ -6416,7 +6417,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -6730,7 +6731,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
  #endif
  
  #ifdef STRATA_KVMEM
@@ -522,7 +523,7 @@ index bb346356a3c850e6e4837c64d0bdac86907944c8..a30941bc1dba07bd808ca3c26b981a32
  #else
      constexpr bool layer_query = false;
  #endif
-@@ -6735,7 +6736,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7061,7 +7062,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                  continue;
              }
  #ifdef STRATA_KVMEM
@@ -532,7 +533,7 @@ index bb346356a3c850e6e4837c64d0bdac86907944c8..a30941bc1dba07bd808ca3c26b981a32
                  const auto& c = memory_feedback_.at(size_t(bound_));
                  if (c.last[6] > 0) {
                      float* dst = c.mass + size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_;
-@@ -7663,7 +7665,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
+@@ -8094,7 +8096,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
  void Qwen4::layer_tail(Layer&, int il, int n) {
      const auto finish_layerwise = [&]() {
  #ifdef STRATA_KVMEM
@@ -664,10 +665,10 @@ index 2d5e5e5a064baf77520f1e255acddae3cc8b7b2d..d03ca7d9b90cb469bf392790bc851888
  
  
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index c5de711bc20d310e5380eea41c4d3dd331a6ba76..b987acab059510d1028a7854f8216fdfaafe971a 100644
+index 855d4e2873a9e31d6fa17203233cf797d8ea574f..cb761825e7d8abe78ba841a84939621332749505 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -2472,6 +2472,9 @@ class StrataEngine:
+@@ -3090,6 +3090,9 @@ class StrataEngine:
                          prev_end = ae
                  if valid_spans:
                      anchor_spans = " user_anchors=" + ",".join(f"{ab}:{ae}" for ab, ae in valid_spans)
@@ -677,7 +678,7 @@ index c5de711bc20d310e5380eea41c4d3dd331a6ba76..b987acab059510d1028a7854f8216fdf
              return f" query_begin={span[0]} query_end={span[1]} canonical_end={canonical}" + (f" turn_at={at}" if at is not None else "") + anchor + anchor_spans + key
          at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
          tail = getattr(self, "effort_tail_ids", ())
-@@ -9922,6 +9925,8 @@ class Service:
+@@ -11671,6 +11674,8 @@ class Service:
                      and messages[-1].get("role") == "user"
                      and all(m.get("role") in ("system", "developer") for m in messages[:-1])):
                  kvmem.single_turn_query(self.tok, ids, getattr(self.engine, "info", None) or {})
@@ -686,7 +687,7 @@ index c5de711bc20d310e5380eea41c4d3dd331a6ba76..b987acab059510d1028a7854f8216fdf
              ids.generated_history = history
          ctx = self.engine.max_context
          if ctx <= 0:
-@@ -15155,6 +15160,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -17764,6 +17769,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      if not isinstance(dlg, bool):
          raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
      svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg

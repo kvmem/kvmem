@@ -44,7 +44,7 @@ def generate_qwen4(source, output):
 def generate(source, output):
     qwen = (source / "engine/src/poly/qwen35.cpp").read_text(encoding="utf-8")
     engine = (source / "engine/src/poly/engine.cpp").read_text(encoding="utf-8")
-    step = function(engine, "void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses)")
+    step = function(engine, "void Engine::step_impl(")
     anchor = step.index("key.assign(1, R);")
     key_start = step.rindex("const int64_t keep = pos_;", 0, anchor)
     key_end = step.index("rows_of_ = rows.data();", anchor)

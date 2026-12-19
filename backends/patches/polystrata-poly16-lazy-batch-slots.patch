@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index 09b9dd3f70b1f2916c9eaa905b363b53b6b711c0..b23471aaa01e86b2d2ffd14fbfdc5ac0822edd28 100644
+index 96281332bdd911f86c3b204d6d7c2174a2ef251a..6e12e21ed3db94a2b9039bb39e8e5ac2674c51af 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -10432,6 +10432,16 @@ void Engine::alloc() {
+@@ -11160,6 +11160,16 @@ void Engine::alloc() {
      h_picks_ = (Likeliest*) hmalloc(pick_rows * sizeof(Likeliest), "pinned memory");
      alloc_caches();
      cover(1);   // a short conversation's rows, before the expert cache is sized
@@ -19,7 +19,7 @@ index 09b9dd3f70b1f2916c9eaa905b363b53b6b711c0..b23471aaa01e86b2d2ffd14fbfdc5ac0
      // --batch: the other sequences, each with a state and caches of its own (bind())
      seqs_.resize((size_t) opt_.batch + 1);
      for (int s = 1; s <= opt_.batch; ++s) {
-@@ -10443,12 +10453,18 @@ void Engine::alloc() {
+@@ -11171,12 +11181,18 @@ void Engine::alloc() {
          ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
          if (draft_) hn_ = state_ + rec_n_;
          alloc_caches();
@@ -37,5 +37,5 @@ index 09b9dd3f70b1f2916c9eaa905b363b53b6b711c0..b23471aaa01e86b2d2ffd14fbfdc5ac0
 +        std::fprintf(stderr, "KVMEM_ELASTIC_SLOTS startup slots=%d mapped_bytes=%zu\n", opt_.batch, mapped);
 +    }
      alloc_ro_verify();
+     alloc_step_ro_verify();
  
-     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types

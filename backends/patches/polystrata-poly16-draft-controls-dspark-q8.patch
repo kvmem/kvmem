@@ -1,0 +1,76 @@
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index 825b83365ccf39156e3c56b69d97705afbd32bd0..bd50fed68627642a8cdce1fd81877bf5d551b0c6 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -1263,28 +1263,29 @@ void Inkling2::ds_load() {
+         ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
+     }
+     {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot)
+-        // Supports F32 (Unsloth DSpark) and Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589).
++        // Mainline GGUFs may store one mask or a mask for each draft slot.
+         const TensorInfo* mt = f.find("mask_embd.weight");
+-        const uint64_t multi_elems = E * (uint64_t) (ds_block_ - 1);
+-        const bool is_multi = mt && !mt->shape.empty() && mt->shape[0] == E && mt->elements() == multi_elems;
+-        if (is_multi && mt->type == kTypeF32) {
+-            ds_mask_multi_ = true;
++        if (!mt || mt->shape.empty() || mt->shape[0] != E ||
++            (mt->elements() != E && mt->elements() != E * (uint64_t) (ds_block_ - 1)))
++            throw std::runtime_error(opt_.draft_model + ": mask_embd.weight has an invalid shape");
++        ds_mask_multi_ = mt->elements() > E;
++        if (mt->type == kTypeF32) {
+             ds_mask_ = (float*) to_dev(mt);
+-        } else if (is_multi && mt->type == kDsparkTypeQ8_0) {
+-            ds_mask_multi_ = true;
+-            f.payload(*mt);
+-            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) multi_elems);
+-            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+-            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+-        } else if (mt && mt->type == kDsparkTypeQ8_0 && mt->elements() == E) {
+-            ds_mask_multi_ = false;
+-            f.payload(*mt);
+-            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) E);
+-            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+-            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+         } else {
+-            ds_mask_multi_ = false;
+-            ds_mask_ = f32("mask_embd.weight", E);
++            const size_t count = (size_t) mt->elements();
++            f.payload(*mt);
++            std::vector<float> mask;
++            if (mt->type == kDsparkTypeQ8_0) {
++                mask = dequant_q8_0_to_f32(f.data(*mt), count);
++            } else if (mt->type == kTypeBF16) {
++                const auto* src = reinterpret_cast<const uint16_t*>(f.data(*mt));
++                mask.resize(count);
++                for (size_t i = 0; i < count; ++i) mask[i] = ds_bf16_to_f32(src[i]);
++            } else {
++                throw std::runtime_error(opt_.draft_model + ": mask_embd.weight requires F32, BF16 or Q8_0");
++            }
++            ds_mask_ = (float*) dmalloc(count * sizeof(float), "the drafter");
++            ck(cudaMemcpy(ds_mask_, mask.data(), count * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+         }
+     }
+     ds_norm_ = f32("output_norm.weight", E);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 228db441af1b78ae603aad020ae05b7b1f521e39..e267d32668b2e379cf2f4fa41fd36676156ac9dc 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -8580,12 +8580,17 @@ int main(int argc, char** argv) {
+                                                              inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
+                                                              inkling2_vision, qwen4, qwen4_nvfp4,
+                                                              inkling2_q4);
++        if (inkling2_dspark)
++            capabilities.insert(capabilities.size() - 1, R"(,"inkling2_dspark_q8":true)");
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_draft_vocab_file":true)");
++#endif
+         // The console reads this to know that --kvmem-plan-budget exists and quotes the same fields,
+         // and that external homogeneous MTP GGUFs can override embedded MTP heads.
+         capabilities.insert(capabilities.size() - 1,
+             ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+-        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
++        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_cap":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
+         const kvmem::LayerwiseOptions limits;
+         capabilities.insert(capabilities.size() - 1,
+             R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"

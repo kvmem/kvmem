@@ -1,0 +1,171 @@
+diff --git a/engine/src/poly/batch_df2_buckets_test.cpp b/engine/src/poly/batch_df2_buckets_test.cpp
+index a3541877cc01144b1031d9c9d8e9ac9abfccb4d2..211e6f35c49b14cde94a834e66707853073ed5c8 100644
+--- a/engine/src/poly/batch_df2_buckets_test.cpp
++++ b/engine/src/poly/batch_df2_buckets_test.cpp
+@@ -29,7 +29,26 @@ int main() {
+                 check(managed_df2_width(cfg, Policy::Fixed, n, w, 7, 31, 1) == std::min(w, 31/n-1), "DF2 fixed");
+             }
+         }
++        for (int n : {7, 8}) {
++            const auto busy = [&](Policy policy, int rows, bool probe, int samples, int hits) {
++                return managed_df2_width(cfg, policy, n, 5, 7, rows, 3, probe, samples, hits);
++            };
++            check(busy(Policy::Adaptive, 31, true, 0, 0) == 1, "DF2 probe at high occupancy");
++            check(busy(Policy::Adaptive, 31, true, 32, 24) == 1, "DF2 keep productive probe");
++            check(busy(Policy::Adaptive, 31, true, 32, 23) == 0, "DF2 avoid low-yield row");
++            check(busy(Policy::Adaptive, n*2-1, true, 32, 32) == 0, "DF2 respect verify cap");
++            check(busy(Policy::Adaptive, 31, false, 32, 32) == 0, "DF2 respect explicit buckets");
++            check(busy(Policy::Upstream, 31, true, 32, 32) == 0, "DF2 preserve upstream");
++            check(busy(Policy::Fixed, 31, true, 32, 0) == 31/n-1, "DF2 preserve fixed");
++        }
+         ManagedDf2Feedback a, b;
++        for (int i = 0; i < 16; ++i) b.observe(2, i < 10 ? 2 : 0);
++        check(b.first_samples == 8 && b.first_hits() == 2, "DF2 count recent first matches");
++        for (int i = 0; i < 11; ++i) b.anchor_only();
++        check(b.first_samples == 8, "DF2 stable backoff");
++        b.anchor_only();
++        check(!b.first_samples && !b.first_hits(), "DF2 recover from backoff");
++        b = {};
+         for (int i = 0; i < 6; ++i) a.observe(3, 1);
+         check(a.ceiling == 1 && b.ceiling == 7, "DF2 shortens only the low-acceptance request");
+         for (int i = 0; i < 6; ++i) a.observe(0, 0);
+diff --git a/engine/src/poly/kvmem_df2.hpp b/engine/src/poly/kvmem_df2.hpp
+index 459cefaea534bf76248f5f95f42ed6c47d279288..f09a97b834e46fcc333731481292e8f8c8ac1ae0 100644
+--- a/engine/src/poly/kvmem_df2.hpp
++++ b/engine/src/poly/kvmem_df2.hpp
+@@ -21,8 +21,25 @@ struct ManagedDf2Feedback {
+     int rounds = 0;
+     int offered = 0;
+     int matches = 0;
++    // Separate the first match from later matches. At seven or eight
++    // slots only one candidate fits the 16-row fast path on Qwen4.
++    unsigned first_mask = 0;
++    int first_samples = 0;
++    int quiet = 0;
++    int first_hits() const {
++        int hits = 0;
++        for (unsigned mask = first_mask; mask; mask &= mask - 1) ++hits;
++        return hits;
++    }
++    void anchor_only() {
++        // Expire stale observations and retest after a short cooldown.
++        if (++quiet >= 12) first_mask = first_samples = quiet = 0;
++    }
+     void observe(int tried, int accepted) {
+         if (tried < 1) return;
++        quiet = 0;
++        first_mask = ((first_mask << 1) | unsigned(accepted > 0)) & 255u;
++        first_samples = std::min(first_samples + 1, 8);
+         offered += tried;
+         matches += accepted;
+         if (++rounds < 6) return;
+@@ -37,10 +54,17 @@ struct ManagedDf2Feedback {
+ };
+ 
+ inline int managed_df2_width(const PolyDf2BucketConfig& cfg, ManagedDf2Policy policy, int slots,
+-                             int target_cap, int draft_cap, int row_cap, int feedback_cap) {
++                             int target_cap, int draft_cap, int row_cap, int feedback_cap,
++                             bool probe_busy = false, int samples = 0, int hits = 0) {
+     if (slots < 1 || row_cap < slots) return 0;
+     const int hard_limit = std::max(0, std::min({target_cap, draft_cap, row_cap / slots - 1}));
+     if (policy == ManagedDf2Policy::Fixed) return hard_limit;
++    // With eight routed experts per row, a second proposal at high
++    // occupancy can exceed the standard 128-job GPU mailbox. Keep the
++    // probe to one and avoid paying for it on low-yield continuations.
++    if (probe_busy && policy == ManagedDf2Policy::Adaptive && cfg.enabled && slots >= 7 && slots <= 8 &&
++        (samples < 4 * slots || 4 * hits >= 3 * samples))
++        return std::min({1, hard_limit, feedback_cap});
+     const int ladder = poly_df2_bucket_extra(cfg, slots, draft_cap, target_cap, hard_limit, row_cap);
+     return policy == ManagedDf2Policy::Upstream ? ladder : std::min(ladder, feedback_cap);
+ }
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 79f8df51a3290607f1acd318c7ec956f490db39d..6561d206bed41925b02609a5151a6785b782a0e4 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -5537,11 +5537,20 @@ int serve(Session& ss) {
+             // next proposals. A parked slot must never receive dummy KV rows.
+             const auto managed_width = [&](const auto& indices, int count) {
+                 static const auto policy = strata::poly::managed_df2_policy();
+-                int feedback = 7;
+-                for (int i = 0; i < count; ++i)
+-                    feedback = std::min(feedback, slots[indices[(size_t) i]].df2_feedback.ceiling);
++                static const bool default_buckets = [] {
++                    const char* value = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
++                    return !value || !*value;
++                }();
++                int feedback = 7, samples = 0, hits = 0;
++                for (int i = 0; i < count; ++i) {
++                    const auto& state = slots[indices[(size_t) i]].df2_feedback;
++                    feedback = std::min(feedback, state.ceiling);
++                    samples += state.first_samples;
++                    hits += state.first_hits();
++                }
+                 return strata::poly::managed_df2_width(kDf2BucketCfg, policy, count, engine.max_window() - 1,
+-                                                       block_cap, max_rows, feedback);
++                                                       block_cap, max_rows, feedback, default_buckets,
++                                                       samples, hits);
+             };
+             if (engine.kvmem_enabled()) {
+                 W = managed_width(which, n_act);
+@@ -5860,7 +5869,10 @@ int serve(Session& ss) {
+                         const size_t b = which[(size_t) i];
+                         Slot& sl = slots[b];
+                         const auto& vr = vres[(size_t) i];
+-                        if (!vr.fin) sl.df2_feedback.observe(b_eff_w[(size_t) i], vr.acc);
++                        if (!vr.fin) {
++                            if (W == 0) sl.df2_feedback.anchor_only();
++                            else sl.df2_feedback.observe(b_eff_w[(size_t) i], vr.acc);
++                        }
+                         if (engine.memory_options().history_reuse)
+                             sl.managed_history.append(b_toks.data() + b_first[(size_t) i], size_t(vr.kept));
+                         for (int j = 0; j < vr.n_toks; ++j) std::printf("BT %zu %d\n", b, (int) vr.toks[(size_t) j]);
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 767246ddddb11f3e9324203e3ccbfacb907b394b..28c390653425f6acb2834cabc12f20535ad410f5 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -4373,6 +4373,14 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+     float* direct_dst = nullptr;
+ #endif
+     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
++#ifdef STRATA_KVMEM
++    // A DFlash2 verify step has one anchor plus zero or more candidates
++    // per live slot. batch_rows() describes ordinary/MTP decode, not this
++    // flattened layout. Only read rows that fit in the allocated scratch.
++    const bool buffered_batch = rows_of_ && n >= 2 && (size_t) n <= h_ple_raw_rows_ &&
++        ((n <= batch_rows() && (fast_batch() || buffered_ple_decode_)) ||
++         (in_step_batch_df2_ && buffered_ple_decode_));
++#endif
+     bool use_raw = ple_direct_;
+     if (ple_direct_) {
+         // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
+@@ -4403,7 +4411,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+         std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
+         for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
+ #ifdef STRATA_KVMEM
+-        const bool batched = rows_of_ && n >= 2 && n <= batch_rows() && (fast_batch() || buffered_ple_decode_);
+         const bool solo = features_.buffered_ple && fast_solo() && !rows_of_ && !in_read_ && !ple_ahead_ &&
+                           (windowed_ || (n == 1 && eval_wants_logits_));
+         const bool solo_dec = buffered_ple_decode_ && !rows_of_ && !in_read_ && !ple_ahead_ &&
+@@ -4415,7 +4422,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+                                                   asked.data(), asked.size()) : 0;
+         pending_ple_ids_.clear();
+         const bool prompt = memory_batch_ && !rows_of_ && n > 1 && ple_prompt_.size();
+-        const bool fetched = (batched || solo || solo_dec || prompt) && read_buffered_ple(asked, first);
++        const bool fetched = (buffered_batch || solo || solo_dec || prompt) && read_buffered_ple(asked, first);
+ #else
+         constexpr bool fetched = false;
+ #endif
+@@ -4428,12 +4435,11 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+     }
+ #ifdef STRATA_KVMEM
+     else if (buffered_ple_) {
+-        const bool batched = rows_of_ && n >= 2 && n <= batch_rows() && (fast_batch() || buffered_ple_decode_);
+         const bool solo = features_.buffered_ple && fast_solo() && !rows_of_ && !in_read_ && !ple_ahead_ &&
+                           (windowed_ || (n == 1 && eval_wants_logits_));
+         const bool solo_dec = buffered_ple_decode_ && !rows_of_ && !in_read_ && !ple_ahead_ &&
+                               (windowed_ || (n == 1 && eval_wants_logits_));
+-        if ((batched || solo || solo_dec) && (size_t) n <= h_ple_raw_rows_) {
++        if (buffered_batch || ((solo || solo_dec) && (size_t) n <= h_ple_raw_rows_)) {
+             std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
+             for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
+             const size_t first = solo ? q4_ple_prefix(pending_ple_ids_.data(), pending_ple_ids_.size(),

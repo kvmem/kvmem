@@ -48,10 +48,10 @@ index 6a7af0f415ff8cd61d2b89413302863eb1466966..70c5c6852a03cb32dce9225f1fea7c9f
      }
  private:
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e3fcc9013 100644
+index 7449fae69d9ce85684e09d6846dad94b128a5131..027d9ea933c06b79b15791fbc3a496983b147b91 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -1105,7 +1105,7 @@ struct Session {
+@@ -1306,7 +1306,7 @@ struct Session {
                      int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
                      bool allow_user_anchor = true,
                      const std::vector<std::pair<int64_t, int64_t>>& user_anchors = {},
@@ -60,7 +60,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
          Result r;
          const int64_t n = (int64_t) ids.size();
          if (canonical_end > n || canonical_end < -1)
-@@ -1135,6 +1135,7 @@ struct Session {
+@@ -1336,6 +1336,7 @@ struct Session {
          bool full_prefix = false;
          bool has_query = false;
          bool follow_up = false;
@@ -68,7 +68,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
          int64_t reuse_anchor = 0;
          int64_t history_bound = 0;
          bool anchor_saved = false;
-@@ -1300,7 +1301,8 @@ struct Session {
+@@ -1501,7 +1502,8 @@ struct Session {
                  }
                  const bool live_follow_up = follow_up && r.resume == history_bound
                      && engine.memory().stamp().session == prev_session;
@@ -78,7 +78,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
              }
              engine.memory().set_user_anchor_allowed(allow_user_anchor);
              if (has_query) engine.memory().set_active_query(query_begin, query_end);
-@@ -1352,6 +1354,9 @@ struct Session {
+@@ -1553,6 +1555,9 @@ struct Session {
              if (layerwise) {
                  const bool fresh = has_query && !follow_up;
                  engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1, working_set.spans);
@@ -88,7 +88,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
              } else if (!has_query) {
                  if (engine.memory().tool_refresh_config().enabled()) {
                      tool_new_input_tokens = uint64_t(std::max<int64_t>(0, (n - 1) - r.resume));
-@@ -1441,8 +1446,7 @@ struct Session {
+@@ -1651,8 +1656,7 @@ struct Session {
          asked += n;
          reused += r.resume;
  #ifdef STRATA_KVMEM
@@ -98,16 +98,16 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
              managed_history.media_input(strata::poly::capture_media_input(pictures.identity,
                  [&](uint64_t bytes) { return engine.memory().reserve_metadata(bytes); }));
              managed_history.canonical_input(strata::poly::capture_canonical_input(ids, canonical_end, pictures.identity,
-@@ -2951,7 +2955,7 @@ bool parse_file_pins(const char* p, FilePinInput& out) {
- bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
+@@ -3247,7 +3251,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                 int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-                std::vector<uint64_t>& img_keys, int& req_cvec,
+                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
+                GenGrammarReq& gram,
 -               int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end,
 +               int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end, int64_t& input_end,
                 int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
                 std::vector<std::pair<int64_t, int64_t>>& user_anchors,
                 const std::vector<int32_t>* bin_ids = nullptr,
-@@ -2968,6 +2972,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+@@ -3267,6 +3271,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
      prefix_at = -1;
      query_begin = query_end = -1;
      canonical_end = -1;
@@ -115,7 +115,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
      hold_budget = 0;
      hold_end = -1;
      user_anchor = true;
-@@ -3039,6 +3044,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+@@ -3358,6 +3363,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
              legacy_anchor_end = std::strtoll(v, &end, 10);
              if (errno || end == v || *end || legacy_anchor_end < -1) return false;
          }
@@ -129,7 +129,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
          else if (key == "canonical_end") {
              char* end = nullptr;
              errno = 0;
-@@ -4126,7 +4138,7 @@ int serve(Session& ss) {
+@@ -4536,7 +4548,7 @@ int serve(Session& ss) {
                      int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
      }
  #endif
@@ -138,7 +138,7 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
      std::fflush(stdout);
      // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
      // where the log of one that hangs before READY does (#195)
-@@ -5265,6 +5277,7 @@ int serve(Session& ss) {
+@@ -6528,6 +6540,7 @@ int serve(Session& ss) {
          int64_t query_begin = -1, query_end = -1;
          std::string cache_owner;
          int64_t canonical_end = -1;
@@ -146,19 +146,19 @@ index eb2a7e8ecf0c077c253eaca32c4ee4456bdf15a2..09df0fa7f7b917f94816602f166feb9e
          std::string file;
          // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
          // that much VRAM to other programs; alone, back to what the engine started with
-@@ -5634,7 +5647,9 @@ int serve(Session& ss) {
-         std::vector<uint64_t> img_keys;
-         int req_cvec = 1;
+@@ -7030,7 +7043,9 @@ int serve(Session& ss) {
+         int32_t hold_end = -1;
          FilePinInput working_set;
--        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
-+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, input_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
+         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
+-                       img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
++                       img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, input_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
 +            (input_end && (input_end > int64_t(ids.size()) || canonical_end > input_end ||
 +                (input_end < int64_t(ids.size()) && (query_begin != 0 || query_end != 0)))) ||
              std::any_of(working_set.spans.begin(),working_set.spans.end(),
                          [&](const auto& span){return span.second>int64_t(ids.size());})) {
              std::printf("ERR bad request\n");
-@@ -5876,7 +5891,7 @@ int serve(Session& ss) {
-                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
+@@ -7350,7 +7365,7 @@ int serve(Session& ss) {
+                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(),
                      query_begin, query_end, cache_owner, canonical_end,
                      hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
 -                    user_anchors, working_set);
@@ -319,18 +319,18 @@ index 2565e99fd498886a4483835652c261c78f7480ee..47d8cad965fcb7d137cac60b7e1baa2a
              kvmem::HostKvStorage account(8192);
              const std::vector<KvmemCanonicalImage> media{{16,4,2,6941615630762764031ULL},{96,4,2,7}};
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e86f74908b 100644
+index 18105165f15634ebdd7e81612f006fa91cd94a9f..87783c7c67f929c13c45e7fead8c5e6abf6a7c32 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -1646,6 +1646,7 @@ class StrataEngine:
+@@ -1930,6 +1930,7 @@ class StrataEngine:
          self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
          self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
          self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
 +        self.can_kvmem_input_end = False
          self.last = {}
-         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
-         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
-@@ -1739,6 +1740,7 @@ class StrataEngine:
+         if "_info_lock" not in self.__dict__:  # restart re-enters __init__ on the same engine
+             self._info_lock = threading.Lock()
+@@ -2034,6 +2035,7 @@ class StrataEngine:
                  self.can_stop = "stop" in f[2:]
                  self.can_hold = "hold" in f[2:]
                  self.can_hold_batch = "holdb" in f[2:]
@@ -338,7 +338,7 @@ index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e8
                  break
          loading.set()
          if self.max_context <= 0:
-@@ -2440,19 +2442,22 @@ class StrataEngine:
+@@ -3058,19 +3060,22 @@ class StrataEngine:
              return f" cvec={int(on)}"
          return " cvec=0" if (CVEC_STATE["loaded"] and not CVEC_STATE["enabled"]) else ""
  
@@ -363,43 +363,22 @@ index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e8
              canonical = getattr(ids, "kvmem_canonical_end", -1)
              if type(canonical) is not int or not 0 < canonical <= len(ids):canonical = -1
              anchor = "" if continuation or span == (0, 0) or getattr(ids, "kvmem_user_anchor", True) else " user_anchor=0"
-@@ -3411,7 +3416,10 @@ class StrataEngine:
-         )   # (the hold's key goes on per leg: leg_keys below)
-         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
-         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
--        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
-+        from serve import kvmem
-+        managed = kvmem.enabled(self)
-+        if not managed and not getattr(self, "hy4_engine", False):
-+            keys0 += self.turn_key(ids)
-         keys0 += "" if embeddings else self.prefix_key(sampling, ids)
-         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
-         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
-@@ -3419,8 +3427,6 @@ class StrataEngine:
-         want_lp = top_logprobs(sampling or {}) is not None
-         if want_lp:
-             cancel._strata_lp_lines = LPLines(cancel)
--        from serve import kvmem
--        managed=kvmem.enabled(self)
-         out: list[int] = []
-         pending: list[int] = []
-         began, first_at = time.time(), None     # the request's own clocks: a slot's live view shows them in every leg
-@@ -3439,8 +3445,12 @@ class StrataEngine:
-                 keys = keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-             else:
-                 keys = keys0
--            return keys + (self.turn_key(ids, continuation=managed_continuation) if managed else "")
+@@ -4257,8 +4262,12 @@ class StrataEngine:
+                 r_cnt = base_greplay + len(out)
+                 if r_cnt > 0:
+                     k += f" greplay={r_cnt}"
+-            return k + (self.turn_key(ids, continuation=managed_continuation) if managed else "")
 -        managed_continuation = False
 +            if managed:
 +                # BYIELD during prefill must still evaluate the original Query.
 +                # Every decode handoff (including a quantum) appends output.
 +                continuation = hasattr(ids, "kvmem_input_end") or len(prompt) > orig_len
-+                keys += self.turn_key(ids, continuation=continuation, prefill_resume=bool(yielded_legs))
-+            return keys
++                k += self.turn_key(ids, continuation=continuation, prefill_resume=bool(yielded_legs))
++            return k
          orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
          reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
          reuse_metadata0 = {}
-@@ -3609,7 +3619,6 @@ class StrataEngine:
+@@ -4533,7 +4542,6 @@ class StrataEngine:
                              else:
                                  prompt_bytes = self._encode_bin_tokens(prompt)
                              cancel._strata_prompt_bytes = prompt_bytes
@@ -407,7 +386,7 @@ index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e8
                  while True:
                      if slot is None:
                          # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
-@@ -4013,7 +4022,6 @@ class StrataEngine:
+@@ -5031,7 +5039,6 @@ class StrataEngine:
                              if bin_ok:
                                  prompt_bytes = self._encode_bin_tokens(prompt)
                                  cancel._strata_prompt_bytes = prompt_bytes
@@ -415,16 +394,16 @@ index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e8
                              solo_again += 1
                              btrace("back to the solo path")
                              break
-@@ -4289,7 +4297,7 @@ class StrataEngine:
-         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-         hy4 = getattr(self, 'hy4_engine', False)
-         keys = (self.sampling_keys(sampling or {}, hy4=hy4)
+@@ -5417,7 +5424,7 @@ class StrataEngine:
+         keys = (self.sampling_keys(
+                     {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
+                     hy4=hy4, split=split)
 -                + ("" if hy4 else self.turn_key(ids))
 +                + ("" if hy4 else self.turn_key(ids, continuation=hasattr(ids, "kvmem_input_end")))
-                 + ("" if embeddings else self.prefix_key(sampling, ids)))
+                 + ("" if embeddings else self.prefix_key(sampling, ids))
+                 + ("" if embeddings else self.extra_marks_key(sampling, ids)))
          if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
-             if embeddings or int(max_new) != 0:
-@@ -10720,6 +10728,7 @@ class Service:
+@@ -13085,6 +13092,7 @@ class Service:
                      before = getattr(self.engine, "last", None)
                      last_print = time.time()
                      prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
@@ -432,8 +411,8 @@ index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e8
                      # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
                      # only when its slots say they hold too (READY holdb)
                      hold_end = None
-@@ -10734,6 +10743,10 @@ class Service:
-                         yield "event", ev
+@@ -13104,6 +13112,10 @@ class Service:
+                                 yield "event", ev
                      while True:
                          pass_count += 1
 +                        # All appended passes share one external input. Retrying
@@ -443,7 +422,7 @@ index a92baf86718110725a68b353c956815e39bb1f3e..09c8d2464b3a38e5a87dc1fff8ae34e8
                          segment_before = getattr(self.engine, "last", None)
                          segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                          prefix_at = None
-@@ -11131,6 +11144,12 @@ class Service:
+@@ -13572,6 +13584,12 @@ class Service:
                                               for k in ("temperature", "presence_penalty")):
                                  sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
                              prompt = recover_prompt

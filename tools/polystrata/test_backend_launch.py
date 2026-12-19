@@ -71,6 +71,84 @@ class BackendLaunch(unittest.TestCase):
         index = cfg["args"].index("--elastic-experts-headroom")
         self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
 
+    def test_qwen4_dflash2_requires_verified_worker(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        draft = Path(self.directory.name) / 'model.safetensors'
+        header = json.dumps({'fc.weight': {'shape': [2048, 10240], 'data_offsets': [0, 2]}}).encode()
+        draft.write_bytes(len(header).to_bytes(8, 'little') + header + bytes(2))
+        draft.with_name('config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'], 'block_size': 8, 'hidden_size': 2048,
+            'dflash_config': {'target_layer_ids': [19, 23, 27, 31, 35]},
+        }), encoding='utf-8')
+        args = ['--gpu', 'GPU-12345678', '--kv-type', 'q8_0', '--draft-method', 'dflash2',
+                '--draft-model', str(draft)]
+        with mock.patch.dict(os.environ, {'STRATA_POLY_DMTP_DIR': ''}):
+            for extra, window in [([], 6), (['--mtp-drafts', '7'], 8), (['--mtp-drafts', '1'], 2)]:
+                native = self.invoke(args + extra)['args']
+                self.assertEqual(native[native.index('--dflash2') + 1], str(draft.resolve()))
+                self.assertIn('--kvmem-mtp', native)
+                self.assertNotIn('--draft-model', native)
+                self.assertEqual(native[native.index('--window') + 1], str(window))
+            for extra in (['--concurrency', '9'], ['--backend', 'hip'], ['--mtp-drafts', '0'],
+                          ['--kv-type', 'f16'], ['--dmtp-dir', 'auto'], ['--recall-strategy', 'layerwise'],
+                          ['--batch-mtp'], ['--', '--dflash2', 'override']):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    self.invoke(args + extra)
+            with self.assertRaises(SystemExit):
+                self.invoke(args[:-2])
+            caps = {'model_architectures': ['qwen4exp'], 'qwen4_dmtp': True}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+                caps.update(qwen4_dflash2=True, qwen4_dflash2_max_drafts=7,
+                            qwen4_dflash2_max_concurrency=1, qwen4_dflash2_kv_formats=['q8_0'])
+                cfg = self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+                self.assertTrue(cfg['kvmem_dflash2'])
+                self.assertFalse(cfg['kvmem_batch_dflash2'])
+                self.assertFalse(cfg['kvmem_dmtp'])
+                batch = args + ['--concurrency','8']
+                with self.assertRaises(SystemExit):
+                    self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                caps.update(qwen4_dflash2_max_concurrency=8)
+                cfg = self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                self.assertEqual(cfg['args'][cfg['args'].index('--batch') + 1], '8')
+                self.assertIn('--dflash2', cfg['args'])
+                self.assertTrue(cfg['kvmem_batch_dflash2'])
+                self.assertNotIn('--batch-mtp', cfg['args'])
+                with self.assertRaises(SystemExit):
+                    self.invoke(batch + ['--prefill', '1'])
+                buckets = 'STRATA_POLY_BATCH_DF2_BUCKETS'
+                probe = 'KVMEM_POLY_DF2_BUSY_PROBE'
+                with mock.patch.dict(os.environ, {buckets:'', probe:'0', 'KVMEM_POLY_DF2_SCHEDULE':'adaptive'}):
+                    self.assertEqual(self.invoke(batch)['env'][buckets], 'default')
+                    self.assertNotIn(buckets, self.invoke(args + ['--concurrency','6'])['env'])
+                    with mock.patch.dict(os.environ, {probe:'1'}):
+                        self.assertNotIn(buckets, self.invoke(batch)['env'])
+                    with mock.patch.dict(os.environ, {buckets:'3,3,2,2,1,1,1,1'}):
+                        self.assertNotIn(buckets, self.invoke(batch)['env'])
+                    with mock.patch.dict(os.environ, {'KVMEM_POLY_DF2_SCHEDULE':'fixed'}):
+                        self.assertNotIn(buckets, self.invoke(batch)['env'])
+                for key, value in [('KVMEM_POLY_DF2_SCHEDULE','mtp'),('KVMEM_POLY_DF2_GRAPH','yes'),
+                                   (probe, 'yes')]:
+                    with mock.patch.dict(os.environ, {key:value}), self.assertRaises(SystemExit):
+                        self.invoke(batch)
+                with mock.patch.dict(os.environ, {'KVMEM_POLY_DF2_SCHEDULE':'adaptive', 'KVMEM_POLY_DF2_GRAPH':'1'}):
+                    with self.assertRaises(SystemExit):
+                        self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                    caps['qwen4_dflash2_schedule'] = True
+                    with self.assertRaises(SystemExit):
+                        self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                    caps['qwen4_dflash2_slot_graph'] = True
+                    configured = self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                    self.assertTrue(configured['kvmem_batch_dflash2'])
+                    self.assertNotIn('--batch-mtp', configured['args'])
+                for forbidden in ('STRATA_POLY_BATCH_DF2', 'STRATA_POLY_MULTI_SEG_ATTN'):
+                    with mock.patch.dict(os.environ, {forbidden:'0'}), self.assertRaises(SystemExit):
+                        self.invoke(batch)
+            self.write_arch('qwen35moe')
+            with self.assertRaises(SystemExit):
+                self.invoke(args)
+
     def test_nvfp4_kv_requires_qwen4_cuda_and_worker_support(self):
         args = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--draft-method", "none"]
         self.write_arch("qwen35moe", tensor="blk.0.attn_q.weight")
@@ -554,7 +632,7 @@ class BackendLaunch(unittest.TestCase):
                 self.invoke(args, dry=False, devices='0, GPU-12345678\n')
             caps['inkling2_dspark_q8'] = True
             cfg = self.invoke(args, dry=False, devices='0, GPU-12345678\n')
-            self.assertIn(str(draft), cfg['args'])
+            self.assertIn(str(draft.resolve()), cfg['args'])
 
     def test_batch_mtp_limit_and_curated_vocab(self):
         self.write_arch("qwen4exp")

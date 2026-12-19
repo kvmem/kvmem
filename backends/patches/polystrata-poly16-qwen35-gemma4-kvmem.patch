@@ -1,5 +1,5 @@
 diff --git a/engine/src/poly/gemma4.cpp b/engine/src/poly/gemma4.cpp
-index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f537e52276b 100644
+index cdecaba969559b8f1bf139f75083045f2606dfd1..71e7c17cac4c0c1d619407d407e3b12afd78b8bb 100644
 --- a/engine/src/poly/gemma4.cpp
 +++ b/engine/src/poly/gemma4.cpp
 @@ -3,6 +3,9 @@
@@ -29,7 +29,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      // the dense MLP's width is its matrix's: a file may give it once a layer
      const TensorInfo* gate = tensor(0, "ffn_gate.weight");
      need(gate && gate->shape.size() == 2, "no blk.0.ffn_gate.weight");
-@@ -200,6 +213,7 @@ void Gemma4::load_layer(int il) {
+@@ -201,6 +214,7 @@ void Gemma4::load_layer(int il) {
      auto has = [&](const char* n) { return tensor(il, n) != nullptr; };
  
      B.swa = swa_[(size_t) il] != 0;
@@ -37,7 +37,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      B.dim = B.swa ? dim_swa_ : dim_full_;
      B.n_kv = kv_[(size_t) il];
      B.n_rot = B.swa ? rot_swa_ : rot_full_;
-@@ -258,6 +272,11 @@ int Gemma4::widest() const {
+@@ -259,6 +273,11 @@ int Gemma4::widest() const {
  // are one aligned load - which is also why the rings, one block for the whole model as the fp16 ones are, take two.
  void Gemma4::alloc_caches() {
      ring_ = std::min(opt_.max_context, window_ + rows_);
@@ -49,7 +49,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      keep_ = std::min(window_, ring_);
      max_dim_ = std::max(dim_full_, dim_swa_);
      if (int8()) {
-@@ -315,7 +334,7 @@ void Gemma4::alloc_caches() {
+@@ -316,7 +335,7 @@ void Gemma4::alloc_caches() {
          // fp16 cache the quantization replaced), as wide as the widest layer's rows and as long as that layer's
          // rows.  --kv int8k needs only the keys' side: the values are the fp16 cache itself.
          for (const Block& B : blocks_) {
@@ -58,7 +58,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
              twin_halves_ = std::max(twin_halves_, rows * (size_t) B.n_kv * B.dim);
          }
          if (vmm_) {
-@@ -358,7 +377,7 @@ void Gemma4::alloc_caches() {
+@@ -359,7 +378,7 @@ void Gemma4::alloc_caches() {
              B.k_f16 = sh_k_f16_;
              B.v_f16 = sh_v_f16_;
          }
@@ -67,7 +67,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
          return;
      }
      size_t rings = 0;   // a window layer's rows are a ring, whatever the sequence's length
-@@ -379,7 +398,7 @@ void Gemma4::alloc_caches() {
+@@ -380,7 +399,7 @@ void Gemma4::alloc_caches() {
              B.vals = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
          }
      }
@@ -76,7 +76,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
  }
  
  Gemma4::~Gemma4() {
-@@ -395,9 +414,12 @@ Gemma4::~Gemma4() {
+@@ -396,9 +415,12 @@ Gemma4::~Gemma4() {
  void Gemma4::twin_cover(size_t halves) {
      if (halves <= twin_mapped_) return;
      const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
@@ -92,7 +92,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
      if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
          free_b = vpool_bytes();
-@@ -432,7 +454,7 @@ void Gemma4::assign_scratch() {
+@@ -433,7 +455,7 @@ void Gemma4::assign_scratch() {
      vraw_ = fbuf(kv);
      v_ = fbuf(kv);
      att_ = fbuf(heads);
@@ -101,7 +101,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      mlp_ = fbuf(n * n_embd_);
      rin_ = fbuf(n * n_embd_);
      if (!guess_.empty()) {   // one token at a time
-@@ -441,6 +463,27 @@ void Gemma4::assign_scratch() {
+@@ -442,6 +464,27 @@ void Gemma4::assign_scratch() {
          dg_up_ = fbuf((size_t) d_ff_);
          dg_h_ = fbuf((size_t) d_ff_);
      }
@@ -129,7 +129,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      // assign_scratch() runs twice (the first pass only counts), so this is guarded: without it the counting
      // pass's pair is allocated and dropped.
      if (int8() && !q8c_) {   // this call's queries in the cache's own form, for attend_int8's dp4a
-@@ -452,6 +495,151 @@ void Gemma4::assign_scratch() {
+@@ -453,6 +496,151 @@ void Gemma4::assign_scratch() {
      if (rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
  }
  
@@ -281,7 +281,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
  // A sequence's rows are the full layers': a window layer's are part of its state (save_layer()).  Under --kv int8
  // a row is its codes and, in a second array, a delta every kQ8_0Values of them; the two are saved one after the
  // other, as the layer's other side is.
-@@ -638,7 +826,16 @@ void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
+@@ -654,7 +842,16 @@ void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
  
  // The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never
  // reads more than its window.
@@ -299,7 +299,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
  
  // One side of a layer's cache as the pair attend_int8 reads.  The fp16 pointers are null under --kv int8, so the
  // attention asks for the side it wants rather than naming keys or vals itself.
-@@ -651,11 +848,17 @@ KvInt8 Gemma4::cache_int8(const Block& B, bool value) const {
+@@ -667,11 +864,17 @@ KvInt8 Gemma4::cache_int8(const Block& B, bool value) const {
  // same shape, and under --kv int8 the codes and the deltas are two arrays either way.
  void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool value) {
      const int width = B.n_kv * B.dim;
@@ -318,7 +318,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
          if (!B.swa) return store_int8(x, code, delta, B.n_kv, B.dim, pos, n, st_);
          const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
          store_int8(x, code, delta, B.n_kv, B.dim, at, head, st_);
-@@ -663,7 +866,7 @@ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool valu
+@@ -679,7 +882,7 @@ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool valu
          return;
      }
      uint16_t* cache = value ? B.vals : B.keys;
@@ -327,7 +327,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      if (!B.swa) return store_f16(x, cache, width, pos, n, st_);
      const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
      store_f16(x, cache, width, at, head, st_);
-@@ -689,6 +892,11 @@ int64_t Gemma4::whole(int64_t at, int64_t m) const {
+@@ -705,6 +908,11 @@ int64_t Gemma4::whole(int64_t at, int64_t m) const {
  // are not scaled: the norms set their size.
  void Gemma4::attn(Block& B, int64_t pos, int n) {
      if (rows_of_) return attn_rows(B, n);
@@ -339,7 +339,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      // a call is a picture or has no row of one (whole())
      const Image* im = image_at(pos);
      for (const Image& o : images_)
-@@ -696,13 +904,39 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+@@ -712,13 +920,39 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
              throw std::logic_error("a picture's rows in a call with other rows");
      const bool sees_all = B.swa && im != nullptr;
      const float* freq = B.swa ? nullptr : fp(freq_);
@@ -382,7 +382,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      const float* values = kraw_;   // a layer without a value projection takes the keys'
      if (B.wv.p) {
          lin(B.wv, xn_, vraw_, n, xq_);
-@@ -711,6 +945,12 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+@@ -727,6 +961,12 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
      head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, pos, n, rms_eps_, st_);
      store(k_, B, pos, n, false);
      store(v_, B, pos, n, true);
@@ -395,7 +395,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
      // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company.
      // Under --kv int8 a batch goes the other way round: the codes are converted to halves once per token - O(rows)
-@@ -727,7 +967,7 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+@@ -743,7 +983,7 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
              uint16_t* v = B.v_f16;
              if (int8k()) v = B.vals;   // --kv int8k: the values are the fp16 cache itself
              else dequant_int8_to_f16(B.v_code, B.v_delta, B.v_f16, blocks, st_);
@@ -404,7 +404,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
                           awork_, att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, sees_all);
          } else if (int8k()) {
              attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, pos, n, score_, chunk_, att_,
-@@ -739,11 +979,19 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
+@@ -755,11 +995,19 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
                        !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n));
          }
      } else if (n >= kStageRows)
@@ -425,7 +425,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      lin(B.wo, att_, ao_, n);
  }
  
-@@ -765,14 +1013,36 @@ void Gemma4::attn_rows(Block& B, int n) {
+@@ -781,14 +1029,36 @@ void Gemma4::attn_rows(Block& B, int n) {
      for (int i = 0; i < n; ++i) {
          const Row& r = rows_of_[i];
          const long long* ai = at_ + 2 * i;
@@ -465,7 +465,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
          if (int8()) {
              // A row reads and writes the codes of the sequence it belongs to, not the bound one's (seq_buf is how
              // the fp16 path reaches them), and the values' side of a row is the codes the mode asks for: both
-@@ -781,29 +1051,42 @@ void Gemma4::attn_rows(Block& B, int n) {
+@@ -797,29 +1067,42 @@ void Gemma4::attn_rows(Block& B, int n) {
              uint16_t* kd8 = (uint16_t*) seq_buf(r.seq, B.k_delta);
              // The row's own key goes to the cache at its own position (the ring's row included), as the fp16
              // path's store_f16_at does: the position is the one the card holds for this row.
@@ -521,7 +521,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
      }
      lin(B.wo, att_, ao_, n);
  }
-@@ -904,19 +1187,23 @@ void Gemma4::draft_step(int32_t token, int i) {
+@@ -920,19 +1203,23 @@ void Gemma4::draft_step(int32_t token, int i) {
      lin(d_pre_, dxh_, x, 1);
      for (const Guess& G : guess_) {
          const Block& B = blocks_[(size_t) G.of];
@@ -549,7 +549,7 @@ index 6875dfe941704eb91a5d8fc9d17cb13db6ff684e..06f9084fe3c53fb1e3a8d17ba8249f53
          lin(G.wo, att_, ao_, 1);
          rms_norm(ao_, fp(G.post_attn), cur_, a, 1, d_eps_, st_);
 diff --git a/engine/src/poly/gemma4.hpp b/engine/src/poly/gemma4.hpp
-index d0a943651d036e1de7c42fc859ed36443c7b5733..926117ad8bc8a1acdbea065dd35f1e33554ddf0d 100644
+index 317e5e941b7812b6fcfe373d7df329b227b3a818..879e714ccc70a0964fb83021552ec757f8dfae15 100644
 --- a/engine/src/poly/gemma4.hpp
 +++ b/engine/src/poly/gemma4.hpp
 @@ -12,6 +12,7 @@
@@ -576,7 +576,7 @@ index d0a943651d036e1de7c42fc859ed36443c7b5733..926117ad8bc8a1acdbea065dd35f1e33
      void load_geometry() override;
      void load_layer(int il) override;
      void begin_pass() override;
-@@ -60,6 +70,7 @@ private:
+@@ -62,6 +72,7 @@ private:
  
      /// A layer's weights beside the ones every architecture has (Layer), and its caches.
      struct Block {
@@ -584,7 +584,7 @@ index d0a943651d036e1de7c42fc859ed36443c7b5733..926117ad8bc8a1acdbea065dd35f1e33
          bool swa = false;   ///< attends a sliding window; its caches are rings
          int dim = 0, n_kv = 0, n_rot = 0;   ///< a head's width, the heads that have keys of their own
          float theta_scale = 0;
-@@ -116,6 +127,28 @@ private:
+@@ -118,6 +129,28 @@ private:
      Dev freq_;         ///< the full layers' rotary frequency factors
      int chunk_ = 1;    ///< tokens the attention takes at a time
  
@@ -614,7 +614,7 @@ index d0a943651d036e1de7c42fc859ed36443c7b5733..926117ad8bc8a1acdbea065dd35f1e33
      float *qraw_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *vraw_ = nullptr, *v_ = nullptr,
            *att_ = nullptr, *score_ = nullptr, *mlp_ = nullptr, *rin_ = nullptr;
 diff --git a/engine/src/poly/qwen35.cpp b/engine/src/poly/qwen35.cpp
-index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b626f48fa7 100644
+index d4e1c6f7d3b0195f7fe776bc64b9c07a92609ca2..eb604ba437947ca558211334878fb180d3e8df8f 100644
 --- a/engine/src/poly/qwen35.cpp
 +++ b/engine/src/poly/qwen35.cpp
 @@ -6,6 +6,9 @@
@@ -942,7 +942,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
          throw std::logic_error("load_rows: the rows are outside what was saved");
      cover(first + n);
-@@ -964,8 +1159,31 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+@@ -972,8 +1167,31 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
      const int32_t* axes = turns(pos, n, &first);
      const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
      lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
@@ -976,7 +976,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      if (basinkv_on()) {
          BasinKvPool* pool = basinkv_cur();
          if (!pool) throw std::logic_error("Qwen35 BasinKV: missing current sequence pool");
-@@ -981,6 +1199,10 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+@@ -989,6 +1207,10 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
          }
          return;
      }
@@ -987,7 +987,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      if (kv_ring() > 0) {
          store_ring(B, pos, n, k_, v_);
          return;
-@@ -1007,15 +1229,15 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+@@ -1015,15 +1237,15 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
              store_q8_at(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, at, n, 0, st_, kv_rs_);
              store_q8_at(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, at, n, 0, st_, kv_rs_);
          } else {
@@ -1007,7 +1007,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      }
  }
  
-@@ -1182,7 +1404,7 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
+@@ -1190,7 +1412,7 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
  // sum) pairs, an exact online softmax.  The hot rows, the ring's, come last.  whole: each token sees the call's rows.
  void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out) {
      const int ring = kv_ring();
@@ -1016,7 +1016,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      const float scale = 1.f / std::sqrt((float) head_dim_);
      const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
      const bool fd = fdec_ && pos >= fdec_from_;   // HEAD's rule for the decode kernels: from fdec_from_ positions
-@@ -1374,6 +1596,15 @@ int Qwen35::head_key(int il, int n) const {
+@@ -1382,6 +1604,15 @@ int Qwen35::head_key(int il, int n) const {
          const BasinKvPool* pool = basinkv_cur();
          if (pool) return pos_ < pool->resident_tokens() ? room_key(n) : 30;
      }
@@ -1032,7 +1032,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      return room_key(n);
  }
  
-@@ -1611,11 +1842,28 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
+@@ -1626,11 +1857,28 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
      const int32_t* axes = turns(pos, n, &first);
      const long long* at = recording_ ? at_ : nullptr;
      lin(B.wq, xn_, qg_, n, xq_);
@@ -1064,7 +1064,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
      if (n >= kStageRows) {
          // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under q8);
-@@ -1624,24 +1872,34 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
+@@ -1639,24 +1887,34 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
          const uint16_t* vc = q8 ? nullptr : B.vals;
          uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
          uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
@@ -1109,7 +1109,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
      lin(B.wo, att_, ao_, n);
  }
-@@ -1658,7 +1916,7 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
+@@ -1673,7 +1931,7 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
      head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                     st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
      attn_store(B, pos, n);
@@ -1118,7 +1118,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_,
             1.f / std::sqrt((float) head_dim_), st_, 0, 0, true, at, at ? room(n) : 0, 0,
             q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{});
-@@ -1677,12 +1935,17 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+@@ -1692,12 +1950,17 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
      const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
      const bool codes = q8 || q4;   // the attention reads Q8_0 codes (q4_0's are dequantized into them)
      const int ring = kv_ring();
@@ -1137,7 +1137,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
          head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n,
                              rms_eps_, st_, sections_, at + 1);
          head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
-@@ -1750,7 +2013,7 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+@@ -1765,7 +2028,7 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
      }
      // The same for an fp16 cache, when attend_seqs() has the launches attend() would run for every sequence.
      // Otherwise the loop below, a sequence at a time.
@@ -1146,7 +1146,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
          RowHalves keys, vals;
          for (int r = 0; r < n; ++r) {
              keys.rows[r] = (uint16_t*) seq_buf(rows_of_[r].seq, B.keys);
-@@ -1805,6 +2068,14 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+@@ -1820,6 +2083,14 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
          m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
          head_norm_rope(qg_ + 2 * i * hq, 2 * head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
                         theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
@@ -1161,7 +1161,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
          head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
                         rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
          if (basinkv_on()) {
-@@ -1892,18 +2163,31 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
+@@ -1907,18 +2178,31 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
              store_f16_at(k_ + i * kv, kc, (int) kv, ai, m, 0, st_);
              store_f16_at(v_ + i * kv, vc, (int) kv, ai, m, 0, st_);
          }
@@ -1202,7 +1202,7 @@ index 2225906fd782d5bc874610a4ab4919baf2d6f687..55d641af0105b1929af86b01976733b6
      mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
      lin(B.wo, att_, ao_, n);
 diff --git a/engine/src/poly/qwen35.hpp b/engine/src/poly/qwen35.hpp
-index d6fa78ffc075fd25e0ca61b0389c6b7ea9c1f4f7..1456bfce818e76bc14979358e0d2f1d001e365bd 100644
+index 41874f3caebb4e623454519636762f870d6d0789..3c4cdd991a3878b8018bf661a67816c3be71896c 100644
 --- a/engine/src/poly/qwen35.hpp
 +++ b/engine/src/poly/qwen35.hpp
 @@ -10,6 +10,7 @@
@@ -1230,7 +1230,7 @@ index d6fa78ffc075fd25e0ca61b0389c6b7ea9c1f4f7..1456bfce818e76bc14979358e0d2f1d0
      void load_geometry() override;
      void load_layer(int il) override;
      void begin_pass() override;
-@@ -80,6 +91,9 @@ protected:
+@@ -82,6 +93,9 @@ protected:
  private:
      /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
      struct Block {
@@ -1240,7 +1240,7 @@ index d6fa78ffc075fd25e0ca61b0389c6b7ea9c1f4f7..1456bfce818e76bc14979358e0d2f1d0
          bool gdn = false;   ///< the gated delta net; else attention over the cache
          Dev wo;
          // gated delta net
-@@ -187,6 +201,27 @@ private:
+@@ -189,6 +203,27 @@ private:
      float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
      float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
      float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)

@@ -26,10 +26,10 @@ $dmtpWeights=Setting 'DmtpWeights' 'auto'
 $draftScreen=[bool](Setting 'DraftScreen' $false)
 $leviathan=[bool](Setting 'Leviathan' $false)
 $mode=Setting 'SpeculativeMode' $(if($dmtpDir){'dmtp'}elseif((Setting 'MtpDrafts' 0) -gt 0){'mtp'}else{'none'})
-$count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -eq 'dmtp'){7}elseif($mode -eq 'mtp'){3}elseif($mode -eq 'guess'){2}else{0}))
+$count=Setting 'DraftTokens' (Setting 'MtpDrafts' $(if($mode -eq 'dmtp'){7}elseif($mode -eq 'dflash2'){5}elseif($mode -eq 'mtp'){3}elseif($mode -eq 'guess'){2}else{0}))
 if($Parameters.ContainsKey('MtpDrafts') -and $Parameters.ContainsKey('DraftTokens') -and $Parameters.MtpDrafts -ne $count) { throw 'DraftTokens conflicts with MtpDrafts' }
-$maxDrafts=if($mode -eq 'dmtp'){7}else{3}
-if($mode -notin @('none','mtp','dmtp','guess') -or ($mode -eq 'none' -and ($count -or $dmtpDir)) -or ($mode -in @('mtp','dmtp','guess') -and ($count -lt 1 -or $count -gt $maxDrafts)) -or (Setting 'DraftPolicy' 'adaptive') -notin @('fixed','adaptive')) { throw "PolyStrata $mode supports a draft ceiling from 1 to $maxDrafts" }
+$maxDrafts=if($mode -in @('dmtp','dflash2')){7}else{3}
+if($mode -notin @('none','mtp','dmtp','dflash2','guess') -or ($mode -eq 'none' -and ($count -or $dmtpDir)) -or ($mode -in @('mtp','dmtp','dflash2','guess') -and ($count -lt 1 -or $count -gt $maxDrafts)) -or (Setting 'DraftPolicy' 'adaptive') -notin @('fixed','adaptive')) { throw "PolyStrata $mode supports a draft ceiling from 1 to $maxDrafts" }
 if($mode -eq 'dmtp' -and (Setting 'Concurrency' 1) -gt 1) { throw 'PolyStrata DMTP requires Concurrency=1 (solo mode)' }
 if($dmtpWeights -notin @('auto','nvfp4','q8','bf16')) { throw 'DmtpWeights must be auto, nvfp4, q8 or bf16' }
 $worker=Setting 'Worker' (Join-Path $Root 'workers/polystrata/strata-poly.exe')
@@ -121,14 +121,22 @@ foreach($key in $map.Keys) {
     if($Parameters.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$Parameters[$name]) }
     elseif($defaults.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$defaults[$name]) }
 }
-$kv=Setting 'KvType' 'f16'
+$kv=Setting 'KvType' $(if($mode -eq 'dflash2'){'q8_0'}else{'f16'})
 if($kv -notin @('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0')) { throw 'PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)' }
 if($kv -eq 'q4_0' -and ($useHip -or (Setting 'Concurrency' 1) -ne 1)) { throw 'Inkling Q4_0 KV requires Windows CUDA SM80+ and concurrency 1' }
 if($kv -eq 'nvfp4' -and $useHip) { throw 'PolyStrata NVFP4 KV requires Qwen4 on CUDA SM80+' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
-if($layerwise -or $mode -eq 'dmtp'){$arguments+=@('--draft-method',$mode)}
+if($layerwise -or $mode -in @('dmtp','dflash2')){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''
-if($draft) {
+if($mode -eq 'dflash2') {
+    if($useHip -or $layerwise -or $kv -ne 'q8_0' -or $dmtpDir -or (Setting 'Vision' $false) -or (Setting 'Concurrency' 1) -gt 8) {
+        throw 'PolyStrata DFlash2 requires one CUDA GPU, 1..8 slots, legacy Q8_0 KV, text-only and no DMTP'
+    }
+    if(!$draft -or !(Test-Path -LiteralPath $draft -PathType Leaf) -or [IO.Path]::GetExtension($draft) -ne '.safetensors') {
+        throw 'PolyStrata DFlash2 requires a .safetensors DraftModel with adjacent config.json'
+    }
+    $arguments+=@('--draft-model',(Resolve-Path -LiteralPath $draft).Path)
+} elseif($draft) {
     if(!$count -or !(Test-Path -LiteralPath $draft -PathType Leaf) -or [IO.Path]::GetExtension($draft) -ne '.gguf') {throw 'DraftModel requires enabled MTP/DMTP and an existing matching GGUF'}
     $arguments+=@('--draft-model',(Resolve-Path -LiteralPath $draft).Path)
 }
@@ -214,7 +222,7 @@ if(Setting 'Vision' $false) {
 if($WorkerArgs.Count) { $arguments+=@('--')+$WorkerArgs }
 $effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$effective[$key]=$Parameters[$key]}}
 $effective.Backend='polystrata';$effective.Model=$model;$effective.Worker=$worker;$effective.Gpu=$gpu
-$effective.SpeculativeMode=$mode;$effective.DraftTokens=$count;$effective.DraftPolicy=if($count -and !($draft -and (Setting 'Concurrency' 1) -gt 1)){'adaptive'}else{'fixed'}
+$effective.SpeculativeMode=$mode;$effective.DraftTokens=$count;$effective.DraftPolicy=if($count -and ($mode -eq 'dflash2' -or !($draft -and (Setting 'Concurrency' 1) -gt 1))){'adaptive'}else{'fixed'}
 $effective.KvType=$kv;$effective.Concurrency=[int](Setting 'Concurrency' 1);$effective.BlockTokens=[int](Setting 'BlockTokens' 32)
 $effective.Reserve=[int](Setting 'Reserve' 2048);$effective.Vision=[bool](Setting 'Vision' $false);$effective.VisionResidency=$visionResidency
 $effective.CacheMinTokens=[int](Setting 'CacheMinTokens' 0)
@@ -249,10 +257,16 @@ if(Setting 'DryRun' $false) {
             if($null -ne $setting) { $safeEnv[$key]=$setting.Value }
         }
     } finally { $check.Dispose() }
-    $plan=@{token_settings=$TokenPlan;effective_parameters=$effective;effective_settings=@{block_tokens=[int](Setting 'BlockTokens' 32);draft_policy=$effective.DraftPolicy;draft_tokens=$count;model_alias=$resolved.model_name;max_tokens=$resolved.kvmem_default_max_tokens;preserve_thinking=$resolved.preserve_thinking;vram_reserve_mib=$resolved.kvmem_vram_reserve_mib};backend='polystrata';gpu_backend=$polyBackend;native_argv=@($resolved.exe)+@($resolved.args);argv=@($python)+$arguments;environment=$safeEnv;capabilities=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');gpu_count=1;batch_mtp=[bool]$resolved.kvmem_batch_mtp;solo_mtp=($count -gt 0);concurrency=(Setting 'Concurrency' 1);kv_type=$kv;storage_quota='process'}}
+    $plan=@{token_settings=$TokenPlan;effective_parameters=$effective;effective_settings=@{block_tokens=[int](Setting 'BlockTokens' 32);draft_policy=$effective.DraftPolicy;draft_tokens=$count;model_alias=$resolved.model_name;max_tokens=$resolved.kvmem_default_max_tokens;preserve_thinking=$resolved.preserve_thinking;vram_reserve_mib=$resolved.kvmem_vram_reserve_mib};backend='polystrata';gpu_backend=$polyBackend;native_argv=@($resolved.exe)+@($resolved.args);argv=@($python)+$arguments;environment=$safeEnv;capabilities=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');gpu_count=1;batch_mtp=[bool]$resolved.kvmem_batch_mtp;solo_mtp=($count -gt 0 -and $mode -ne 'dflash2');dflash2=($mode -eq 'dflash2');batch_dflash2=[bool]$resolved.kvmem_batch_dflash2;concurrency=(Setting 'Concurrency' 1);kv_type=$kv;storage_quota='process'}}
     if($resolved.PSObject.Properties['kvmem_working_set']) { $plan.kvmem_working_set=$resolved.kvmem_working_set }
     if($monitorDevices.Count) { $plan.monitor_devices=$monitorDevices }
-    $plan | ConvertTo-Json -Depth 8
+    $json = $plan | ConvertTo-Json -Depth 8
+    # Windows PowerShell may encode redirected output in the system code page.
+    # Keep file paths round-trippable in the launcher's UTF-8 JSON protocol.
+    if ([Console]::IsOutputRedirected -and [Console]::OutputEncoding.CodePage -ne 65001) {
+        $json = [regex]::Replace($json, '[^\x00-\x7f]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    }
+    $json
     return
 }
 Invoke-KVMemRecallWorkerCheck $worker $effective $Root

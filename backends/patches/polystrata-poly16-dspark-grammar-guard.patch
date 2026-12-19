@@ -1,0 +1,57 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index e267d32668b2e379cf2f4fa41fd36676156ac9dc..b7c162b7d29509e340a93a6b7b8a1e17e8d79cfc 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -4481,6 +4481,11 @@ int serve(Session& ss) {
+ #if defined(STRATA_GPU_METAL)
+     engine.warmup_serve_graphs();
+ #endif
++    const bool grammar_available = ss.grammar_engine
++#ifdef STRATA_KVMEM
++                                   && !dspark_slots
++#endif
++                                   ;
+     const bool extra_conv_info =
+         engine.checkpoint_packed() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
+     const int total_experts = engine.total_experts();
+@@ -4499,7 +4504,7 @@ int serve(Session& ss) {
+                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
+                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
+                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
+-                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
++                grammar_available ? 1 : 0, grammar_available ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
+     if (extra_conv_info) {
+         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
+                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
+@@ -6039,14 +6044,14 @@ int serve(Session& ss) {
+                 int32_t t = 0;
+                 bool accepted = false;
+ #ifdef KVMEM_Q4_HAS_TOPK
+-            if (!proposals.empty() && proposals[i].n > 0) {
+-                const auto& q = proposals[i];
+-                const int r = row_of[i];
+-                const auto* c = selected ? &selected[r] : nullptr;
+-                accepted = sp.verify_leviathan(c ? c->values : engine.logits_of(r), c ? c->kSize : engine.n_vocab(),
+-                                               sl.s, sl.held, sl.rng, guess[i], q.ids, q.weights, q.n, t, nullptr,
+-                                               c ? c->ids : nullptr, engine.n_vocab());
+-            } else
++                if (!proposals.empty() && proposals[i].n > 0) {
++                    const auto& q = proposals[i];
++                    const int r = row_of[i];
++                    const auto* c = selected ? &selected[r] : nullptr;
++                    accepted = sp.verify_leviathan(c ? c->values : engine.logits_of(r), c ? c->kSize : engine.n_vocab(),
++                                                   sl.s, sl.held, sl.rng, guess[i], q.ids, q.weights, q.n, t, nullptr,
++                                                   c ? c->ids : nullptr, engine.n_vocab());
++                } else
+ #endif
+                 if (lev) {
+                     const int32_t* mask1 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+@@ -7072,7 +7077,7 @@ int serve(Session& ss) {
+         }
+         std::unique_ptr<PolyGrammarState> req_grammar;
+         if (gen_gram.enabled()) {
+-            if (!ss.grammar_engine) {
++            if (!grammar_available) {
+                 std::printf("ERR grammar is disabled\n");
+                 std::fflush(stdout);
+                 continue;

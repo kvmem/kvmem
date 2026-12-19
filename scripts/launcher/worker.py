@@ -200,6 +200,12 @@ def require_launch_features(capabilities, parameters):
             and not supports_qwen4(capabilities)):
         raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 (qwen4exp)，请更新后端程序。 / '
                          'This PolyStrata worker does not support Qwen4 (qwen4exp); update the worker.')
+    if parameters.get('Backend') == 'polystrata' and parameters.get('SpeculativeMode') == 'dflash2':
+        if (capabilities.get('qwen4_dflash2') is not True
+                or parameters.get('DraftTokens', 5) > capabilities.get('qwen4_dflash2_max_drafts', 0)
+                or parameters.get('KvType') not in capabilities.get('qwen4_dflash2_kv_formats', [])
+                or parameters.get('Concurrency', 1) > capabilities.get('qwen4_dflash2_max_concurrency', 0)):
+            raise ValueError('This PolyStrata worker does not support the selected Qwen4 DFlash2 configuration')
     if (parameters.get('Backend') == 'polystrata'
             and (parameters.get('SpeculativeMode') == 'dmtp' or parameters.get('DmtpDir'))
             and not supports_qwen4_dmtp(capabilities)):

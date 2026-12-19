@@ -465,7 +465,7 @@
     }
     const visionInput=root.querySelector('[data-param=Vision]');
     const visionRes=root.querySelector('[data-param=VisionResidency]');
-    const visionReady=result.model?.vision_auto_ready===true&&result.features?.vision!=='unsupported';
+    const visionReady=spec.value!=='dflash2'&&result.model?.vision_auto_ready===true&&result.features?.vision!=='unsupported';
     if(visionInput&&!polyVisionManuallySet){
       const targetRes=polyVisionOverlayAllowed(parameters.Gpu,result)?'overlay':'cpu';
       if(visionReady&&(!visionInput.checked||polyAutoVision)){
@@ -1354,7 +1354,7 @@
     syncWorkerTokenConstraints(profile,cap,layerwise,enabled);
     dependency('NgramMinMatch',enabled&&!!cap.ngram&&Number(get('NgramDrafts')?.value)>0,tr('先启用 N-gram 草稿。','Enable N-gram drafts first.'));
     dependency('DraftModel',enabled&&['llamacpp','polystrata'].includes(backend),tr('NInfer 使用模型内置草稿组件；llama.cpp 需先选择草稿方式。','NInfer uses an embedded draft component. Select a draft method for llama.cpp first.'));
-    if(get('DraftModel'))get('DraftModel').required=enabled&&cap.draft_asset==='required_gguf';
+    if(get('DraftModel'))get('DraftModel').required=enabled&&['required_gguf','required_safetensors'].includes(cap.draft_asset);
     const polyDmtp=backend==='polystrata'&&mode==='dmtp';
     const polySpec=backend==='polystrata'&&(mode==='dmtp'||mode==='mtp');
     dependency('DmtpDir',polyDmtp,tr('选择 Qwen4 DMTP 草稿方式后生效。','Applies when Qwen4 DMTP draft method is selected.'));
@@ -2229,7 +2229,7 @@
       p.ThinkingMode='off';delete p.ReasoningEffort;
     }else if(!p.ThinkingMode||(p.ThinkingMode==='default'&&(l||poly)))p.ThinkingMode=l?'off':'on';
     if(poly&&!p.ReasoningEffort)p.ReasoningEffort='medium';
-    if(poly&&['mtp','dmtp','guess'].includes(p.SpeculativeMode)&&
+    if(poly&&['mtp','dmtp','dflash2','guess'].includes(p.SpeculativeMode)&&
         !(p.RecallStrategy==='layerwise'&&p.SpeculativeMode==='mtp'&&explicitFixed))p.DraftPolicy='adaptive';
     if(poly&&p.PreserveThinking===undefined)p.PreserveThinking=true;
     if(poly&&p.BlockTokens===undefined)p.BlockTokens=32;
@@ -2467,7 +2467,7 @@
     const specModes=info.speculative_capabilities?.[b]||{none:{},...(n?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8,draft_asset:'embedded'}}:{})};
     const specMode=field(panels[1],p,'SpeculativeMode','草稿方式','Draft method','text',[
       ['none',tr('关闭','Off')],['mtp','MTP'],...(poly?[['dmtp','Qwen4 DMTP']]:[]),['dflash2','DFlash2'],...(poly?[['guess','Gemma SharedTarget Guess']]:[])
-    ],poly?['选择 MTP 后，Qwen4 / Qwen3.5 MoE 默认使用内置头，也可指定同架构 MTP GGUF。Qwen4 并发 MTP 默认关闭。使用 CUDA、Legacy 召回、Q8_0 或 NVFP4 KV、内置 MTP 和 2–8 路并发时，可在「并发 MTP」中选择自动分配或每步上限。Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','MTP uses the embedded Qwen4 / Qwen3.5 MoE head unless overridden with a matching GGUF. Qwen4 batch MTP defaults to off. To enable it with CUDA, Legacy recall, Q8_0 or NVFP4 KV, embedded MTP and 2–8 slots, choose automatic allocation or a slot limit under Batch MTP. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
+    ],poly?['Qwen4 的 MTP 与 DFlash2 二选一，运行中不会相互切换。选择 MTP 后，Qwen4 / Qwen3.5 MoE 默认使用内置头，也可指定同架构 MTP GGUF。Qwen4 并发 MTP 默认关闭。使用 CUDA、Legacy 召回、Q8_0 或 NVFP4 KV、内置 MTP 和 2–8 路并发时，可在「并发 MTP」中选择自动分配或每步上限。Qwen4 支持 DMTP 级联草稿（最多 7 tokens，需本地 DMTP 权重目录或填 auto 自动发现）；Inkling 2 Mini 可用配套 dSpark GGUF 并发生成。','Choose either MTP or DFlash2 for Qwen4. The worker keeps that choice until restart. MTP uses the embedded Qwen4 / Qwen3.5 MoE head unless overridden with a matching GGUF. Qwen4 batch MTP defaults to off. To enable it with CUDA, Legacy recall, Q8_0 or NVFP4 KV, embedded MTP and 2–8 slots, choose automatic allocation or a slot limit under Batch MTP. Qwen4 also supports DMTP cascade drafting (up to 7 tokens; local DMTP directory or "auto"). Inkling 2 Mini uses a matching dSpark GGUF.']:['需要模型支持。可用选项取决于后端、并发和显卡数量。','Requires model support. Availability depends on backend, concurrency and GPU count.']);
     for(const option of specMode.options)option.disabled=!specModes[option.value];
     const draftTokens=field(panels[1],p,'DraftTokens','草稿长度 · tokens','Draft length · tokens','number',null,
       ['主模型会验证草稿；分层模式须显式填写当前 worker 支持的长度。Radiance DFlash2 长度须匹配容器训练块。','The target verifies the drafts. Layerwise mode requires an explicit width qualified by the selected worker. Radiance DFlash2 depth must match the trained container block.']);
@@ -2475,8 +2475,26 @@
     const draftPolicy=field(panels[1],p,'DraftPolicy','草稿长度策略','Draft length policy','text',[
       ['fixed',tr('固定','Fixed')],['adaptive',tr('自动调整','Adaptive')]
     ],['自动调整仅在后端和所选草稿方式支持时生效。','Adaptive mode applies only when supported by the backend and draft method.']);
+    // Switching between the embedded head and an external drafter should
+    // not pass a safetensors file to MTP, or a GGUF to DFlash2.
+    const polyDraftPaths=new Map();
+    let lastPolyDraftKind=specMode.value==='dflash2'?'safetensors':'gguf';
     specMode.addEventListener('change',()=>{
       polyAutoSpecMode='';
+      if(poly){
+        const file=root.querySelector('[data-param=DraftModel]');
+        if(file){
+          const path=file.value.trim();
+          const kind=specMode.value==='dflash2'?'safetensors':'gguf';
+          const ext=path.match(/\.(gguf|safetensors)$/i)?.[1].toLowerCase();
+          if(kind!==lastPolyDraftKind){
+            if(path)polyDraftPaths.set(ext||lastPolyDraftKind,path);
+            else polyDraftPaths.delete(lastPolyDraftKind);
+            file.value=polyDraftPaths.get(kind)||'';
+            lastPolyDraftKind=kind;
+          }
+        }
+      }
       if(root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise'){
         const spec=currentWorkerProfile()?.speculative?.[specMode.value];
         if(poly&&spec?.available&&['mtp','dmtp'].includes(specMode.value)){
@@ -2495,13 +2513,20 @@
         if(dmtpInput&&!dmtpInput.value.trim())dmtpInput.value='auto';
       }else if(specMode.value==='dflash2'){
         draftTokens.value=String(rad?7:5);
+        if(poly){
+          draftPolicy.value='adaptive';
+          const dmtpInput=root.querySelector('[data-param=DmtpDir]');
+          if(dmtpInput?.value==='auto')dmtpInput.value='';
+          const vision=root.querySelector('[data-param=Vision]');
+          if(vision&&polyAutoVision&&!polyVisionManuallySet){vision.checked=false;polyAutoVision=false;}
+        }
       }else if(specMode.value!=='none'){
         if(poly)draftPolicy.value='adaptive';
         if(Number(draftTokens.value)<=0||(poly&&Number(draftTokens.value)>3))draftTokens.value=String(rad||poly?3:4);
       }
     });
-    const draftModel=field(panels[1],p,'DraftModel','草稿模型 GGUF','Draft model GGUF','text',null,
-      ['Inkling 2 Mini dSpark、Gemma 4 Guess 和 llama.cpp DFlash2 需要配套草稿 GGUF；Qwen4 / Qwen3.5 MoE 选填外部同架构 MTP GGUF 时将忽略模型自带 MTP 头。','Inkling 2 Mini dSpark, Gemma 4 Guess and llama.cpp DFlash2 require matching draft GGUFs; on Qwen4 / Qwen3.5 MoE an optional homogeneous MTP GGUF overrides the embedded MTP head.'],n||rad);
+    const draftModel=field(panels[1],p,'DraftModel',poly?'草稿模型文件':'草稿模型 GGUF',poly?'Draft model file':'Draft model GGUF','text',null,
+      poly?['Qwen4 DFlash2 请选择与 config.json 同目录的 model.safetensors。仅支持 CUDA、1–8 路并发、传统召回、Q8_0 KV 和纯文本。其他草稿模式请选择匹配的 GGUF。','For Qwen4 DFlash2 select model.safetensors beside config.json. Use CUDA, 1–8 requests, legacy recall, Q8_0 KV and text only. Other draft methods use GGUF.']:['Inkling 2 Mini dSpark、Gemma 4 Guess 和 llama.cpp DFlash2 需要配套草稿 GGUF；Qwen4 / Qwen3.5 MoE 选填外部同架构 MTP GGUF 时将忽略模型自带 MTP 头。','Inkling 2 Mini dSpark, Gemma 4 Guess and llama.cpp DFlash2 require matching draft GGUFs; on Qwen4 / Qwen3.5 MoE an optional homogeneous MTP GGUF overrides the embedded MTP head.'],n||rad);
     if(!n&&!rad&&hasPickerButton()){
       const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-draft':''},tr('选择文件','Choose file'));row.append(choose);
       choose.onclick=async()=>{
@@ -2512,7 +2537,7 @@
           await pickLocalPath({
             mode:'draft',backend:b,currentPath:original||originalModel,
             legacyEndpoint:'browse-model',legacyBackend:'llamacpp',
-            titleZh:'选择草稿模型 GGUF',titleEn:'Select draft model GGUF',
+            titleZh:poly?'选择草稿模型文件':'选择草稿模型 GGUF',titleEn:poly?'Select draft model file':'Select draft model GGUF',
             onSelect:chosen=>{
               if(draftModel.isConnected&&!configurationLocked()&&draftModel.value===original&&(modelInput?.value||'')===originalModel){
                 draftModel.value=chosen;draftModel.title=chosen;

@@ -1115,7 +1115,7 @@ index 0000000000000000000000000000000000000000..78583311ef7bb872fc4e3612aeaf50e8
 +            'dropped_records': max(0, totals.get('requests', 0)-len(history)),
 +            'hardware': hardware, 'kvmem': usage}
 diff --git a/terminal/serve/runconfig.py b/terminal/serve/runconfig.py
-index ca026efdd185f6909297430e951b07beb93d0ecc..68d302c4e7217dc4c2788b3b196f3e7742b30243 100644
+index 822e02a35e56606c08273ceb329187ed3fa05c89..2a7cb28b7e95a6e315a3a26a28d93ffbd950f01f 100644
 --- a/terminal/serve/runconfig.py
 +++ b/terminal/serve/runconfig.py
 @@ -39,7 +39,7 @@ EDITABLE = [
@@ -1127,7 +1127,7 @@ index ca026efdd185f6909297430e951b07beb93d0ecc..68d302c4e7217dc4c2788b3b196f3e77
      ("preserve_thinking", "bool", "Keep the thinking of earlier turns in the prompt (templates that support it: "
                                    "Qwen3.6, Ornith, Tiel Coder)"),
      ("anthropic_thinking", ("enum", ["model", "on_request"]),
-@@ -187,6 +187,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
+@@ -189,6 +189,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
          else:
              new[key] = v
          changed.append(key)
@@ -1141,10 +1141,10 @@ index ca026efdd185f6909297430e951b07beb93d0ecc..68d302c4e7217dc4c2788b3b196f3e77
  
  
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb8468376f 100644
+index ec8eeb5f1eb554d9e7c8e3e5183624332261d318..d770cd5a6384702ce858c6efc3ce9e68b51e77a8 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -1509,6 +1509,7 @@ class StrataEngine:
+@@ -1793,6 +1793,7 @@ class StrataEngine:
      gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
      last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
      batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
@@ -1152,7 +1152,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
      effort_tail_ids: tuple[int, ...] = ()   # Service: trailing effort turn header after <|im_start|> (turn_key()); survives restart()
      # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
-@@ -1554,6 +1555,66 @@ class StrataEngine:
+@@ -1838,6 +1839,66 @@ class StrataEngine:
      DECODE_QUANTUM_DEFAULT = 64          # tokens per time-slice when max_active_decode caps active slots (0 = turn-boundary only)
      SLICE_MIN_TAIL = 8                   # do not BSTOP-yield a slot with <= this many tokens left before max_new
  
@@ -1219,16 +1219,16 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                   env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                   retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-@@ -1596,6 +1657,8 @@ class StrataEngine:
+@@ -1882,6 +1943,8 @@ class StrataEngine:
          self.prefill_tok_s_mean = None
          self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
          self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
 +        self.progress_compute_ms = None
 +        self.progress_kvmem_ms = None
          self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
+         self._solo_live: dict | None = None
          self.silent_note = None
-         self.last_err = None
-@@ -1859,6 +1922,16 @@ class StrataEngine:
+@@ -2198,6 +2261,16 @@ class StrataEngine:
                      log.flush()
                  except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
                      pass
@@ -1245,7 +1245,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              # checked before batch routing: a fatal line is never a slot's own
              if line.startswith(FATAL_PREFIXES):
                  # release_gpu_waits invalidates the verifier, even if the native
-@@ -2154,11 +2227,25 @@ class StrataEngine:
+@@ -2498,11 +2571,25 @@ class StrataEngine:
              self.last.update(offloaded=int(f[15]))
          for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
              key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
@@ -1271,8 +1271,8 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
 +            self.cache_reuse = {key:self.last[key] for key in ('planned_cached_tokens','actual_cached_tokens','cache_source','cache_semantics_revision','restore_path') if key in self.last}
  
      @contextlib.contextmanager
-     def _exclusive_control(self):
-@@ -2353,11 +2440,39 @@ class StrataEngine:
+     def _exclusive_control(self, busy_exc=ValueError, cancel=None, deadline=None, wake_solo: bool = False):
+@@ -2971,11 +3058,39 @@ class StrataEngine:
              return f" cvec={int(on)}"
          return " cvec=0" if (CVEC_STATE["loaded"] and not CVEC_STATE["enabled"]) else ""
  
@@ -1313,10 +1313,10 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
          tail = getattr(self, "effort_tail_ids", ())
          if at is not None and at > 0 and tail:
-@@ -2617,6 +2732,31 @@ class StrataEngine:
-                     self.progress = (int(f[1]), int(f[2]))
-                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+@@ -3270,6 +3385,31 @@ class StrataEngine:
+                         live["prefill_started"] = True
+                     if tracker is not None:
+                         tracker.mark_prefill(at_tok, tot_tok)
 +                    pp_compute_ms = pp_kvmem_ms = None
 +                    for tok in f[5:]:
 +                        k, eq, v = tok.partition("=")
@@ -1345,16 +1345,18 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  if not stopped and cancel.is_set():
                      # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                      # silence, which a stream of PP lines never allows): the engine read the whole prompt first
-@@ -2625,9 +2765,16 @@ class StrataEngine:
-                 yield None
-             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
+@@ -3280,6 +3420,9 @@ class StrataEngine:
                  try:
--                    self.reused = int(line.split()[1])
-+                    reused_n = int(line.split()[1])
-+                    self.reused = reused_n
+                     reused = int(line.split()[1])
+                     self.reused = reused
 +                    record = getattr(self, "_record_prefill_progress", None)
 +                    if record is not None:
-+                        record(reused=reused_n)
++                        record(reused=reused)
+                     if live is not None:
+                         if live.get("initial_reused") is None:
+                             live["initial_reused"] = reused
+@@ -3290,6 +3433,9 @@ class StrataEngine:
+                         yield None
                  except (IndexError, ValueError):
                      pass
 +            elif line.startswith("CACHE_REUSE "):
@@ -1363,7 +1365,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              elif line.startswith("DONE"):
                  self._parse_done(line)
                  self._last_done = line
-@@ -2683,6 +2830,8 @@ class StrataEngine:
+@@ -3345,6 +3491,8 @@ class StrataEngine:
              if line is None:
                  return None
              end = time.monotonic() + wait_s                  # any line is progress
@@ -1372,7 +1374,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              if line.startswith("DONE"):
                  self._parse_done(line)
              if line.startswith(until) or line.startswith("ERR"):
-@@ -2691,6 +2840,8 @@ class StrataEngine:
+@@ -3353,6 +3501,8 @@ class StrataEngine:
  
      def _apply_bdone(self, f: list[str]) -> None:
          """BDONE counts the admission token too, but its clock starts after the admission's DONE."""
@@ -1381,7 +1383,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          if len(f) >= 5 and isinstance(self.last, dict):
              admission_ms = self.last.get("decode_ms")
              self.last = {**self.last, "finish": f[3],
-@@ -3142,11 +3293,16 @@ class StrataEngine:
+@@ -3898,11 +4048,16 @@ class StrataEngine:
      SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
      SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
  
@@ -1399,7 +1401,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
              return False
          if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
-@@ -3240,6 +3396,8 @@ class StrataEngine:
+@@ -3996,6 +4151,8 @@ class StrataEngine:
          if not self.alive():
              raise EngineDied("the engine is unavailable; this request was not sent")
          self.progress, self.progress_ms, self.reused = None, 0, 0
@@ -1407,26 +1409,32 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
 +        self.prefill_progress = None
          born = self.gen                                 # the engine process this request is sent to
          hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-         keys0 = self.sampling_keys(
-@@ -3256,6 +3414,8 @@ class StrataEngine:
-         want_lp = top_logprobs(sampling or {}) is not None
-         if want_lp:
-             cancel._strata_lp_lines = LPLines(cancel)
+         hy4 = getattr(self, "hy4_engine", False)
+@@ -4049,6 +4206,9 @@ class StrataEngine:
+             if isinstance(raw_gr, int) and not isinstance(raw_gr, bool) and raw_gr > 0:
+                 base_greplay = raw_gr
+ 
 +        from serve import kvmem
-+        managed=kvmem.enabled(self)
-         out: list[int] = []
-         pending: list[int] = []
-         began, first_at = time.time(), None     # the request's own clocks: a slot's live view shows them in every leg
-@@ -3271,12 +3431,23 @@ class StrataEngine:
-             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
-             once </think> is in `out` the hold is over and no key goes."""
-             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
--                return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
--            return keys0
-+                keys = keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-+            else:
-+                keys = keys0
-+            return keys + (self.turn_key(ids, continuation=managed_continuation) if managed else "")
++        managed = kvmem.enabled(self)
++
+         def _build_keys0(eff_sampling) -> str:
+             k0 = self.sampling_keys(
+                 {k: v for k, v in (eff_sampling or {}).items()
+@@ -4058,7 +4218,7 @@ class StrataEngine:
+             )   # (hold= and greplay= go on per leg: leg_keys below)
+             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
+             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
+-            k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
++            k0 += "" if managed or getattr(self, "hy4_engine", False) else self.turn_key(ids)
+             k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
+             k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+             return k0
+@@ -4092,11 +4252,20 @@ class StrataEngine:
+                 r_cnt = base_greplay + len(out)
+                 if r_cnt > 0:
+                     k += f" greplay={r_cnt}"
+-            return k
++            return k + (self.turn_key(ids, continuation=managed_continuation) if managed else "")
 +        managed_continuation = False
          orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
          reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
@@ -1443,27 +1451,29 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          yielded_legs = []    # prompt reads that gave way before producing output
          bin_ok = self._can_bin_tok()
          prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
-@@ -3345,7 +3516,7 @@ class StrataEngine:
-                         alone = not any(self.slot_busy) and self.waiting == 0
+@@ -4181,7 +4350,7 @@ class StrataEngine:
+                                  and getattr(self, "ctl_waiters", 0) == 0)
                  else:
                      alone = False
--                if alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
-+                if not self.pin_parallel_slots and alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
+-                if alone and left > 1 and not (has_grammar and not has_tool_grammar) and not (not embeddings and self._turn_in_slot(prompt)):
++                if not self.pin_parallel_slots and alone and left > 1 and not (has_grammar and not has_tool_grammar) and not (not embeddings and self._turn_in_slot(prompt)):
                      pf = self.pen_from_key(orig_len, len(prompt))
                      self._last_done = None                  # (#879: this request's DONE decides below)
                      deadline = getattr(cancel, "_strata_queue_deadline", None)
-@@ -3421,8 +3592,8 @@ class StrataEngine:
+@@ -4345,10 +4514,10 @@ class StrataEngine:
                              return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                          if reused0 is None:
                              reused0 = (self.last or {}).get("reused")
++                            reuse_metadata0 = {k:self.last[k] for k in ("planned_cached_tokens", "actual_cached_tokens", "cache_source", "cache_semantics_revision", "restore_path") if k in self.last}
+                         if initial_reused is None and reused0 is not None:
+                             initial_reused = max(0, min(int(reused0), orig_len))
 -                        carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
 -                        carried_last = self.last
-+                            reuse_metadata0 = {k:self.last[k] for k in ("planned_cached_tokens", "actual_cached_tokens", "cache_source", "cache_semantics_revision", "restore_path") if k in self.last}
 +                        save_leg(self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                              # the held prefix: prompt_read 1) and BDONE replace them
                          prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                          if bin_ok:
-@@ -3433,6 +3604,7 @@ class StrataEngine:
+@@ -4359,6 +4528,7 @@ class StrataEngine:
                              else:
                                  prompt_bytes = self._encode_bin_tokens(prompt)
                              cancel._strata_prompt_bytes = prompt_bytes
@@ -1471,7 +1481,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  while True:
                      if slot is None:
                          # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
-@@ -3610,7 +3782,7 @@ class StrataEngine:
+@@ -4564,7 +4734,7 @@ class StrataEngine:
  
                      def ask():        # as give_way above, for the slot this admission reads into
                          nonlocal asked
@@ -1480,7 +1490,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                  self._shorter_waiting(len(prompt))):
                              self._send_for(born, f"BYIELD {slot}")
                              asked = True
-@@ -3798,10 +3970,11 @@ class StrataEngine:
+@@ -4818,10 +4988,11 @@ class StrataEngine:
                                  and not (out and out[-1] in self.eos_ids)):
                              # Yielded our decode quantum to a waiting resident slot: retain this slot's KV cache
                              # (stay in slot_claims / slot_busy) and rejoin the FIFO decode_waiters tail.
@@ -1494,7 +1504,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                              prompt, left = list(ids) + out, int(max_new) - len(out)
                              gen0 = len(out)                      # guard (a): reset gen0 before next quantum leg
                              if bin_ok:
-@@ -3819,8 +3992,7 @@ class StrataEngine:
+@@ -4839,8 +5010,7 @@ class StrataEngine:
                                  and not (out and out[-1] in self.eos_ids)):
                              # the solo path continues it: the engine copies the slot's sessions back (all but the
                              # last token are in them) and decodes with MTP drafts again
@@ -1504,7 +1514,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                              self.slot_live[slot] = None
                              self.slot_used[slot] = time.time()
                              with self.slot_cv:
-@@ -3831,10 +4003,12 @@ class StrataEngine:
+@@ -4851,10 +5021,12 @@ class StrataEngine:
                              slot, gen0 = None, None
                              if reused0 is None:
                                  reused0 = (self.last or {}).get("reused")
@@ -1517,7 +1527,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                              solo_again += 1
                              btrace("back to the solo path")
                              break
-@@ -3876,7 +4050,13 @@ class StrataEngine:
+@@ -4898,7 +5070,13 @@ class StrataEngine:
                      cvec_gate_handled = True            # quarantine's thread will call done exactly once
                  holding, handed = False, True
              bdone_in = False
@@ -1532,7 +1542,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  bd = self._bdone_after_eos(slot, q=sq[slot])    # (#1869) the slot's figures, not the admission's
                  if bd is not None:
                      self._apply_bdone(bd.split())
-@@ -3893,6 +4073,8 @@ class StrataEngine:
+@@ -4915,6 +5093,8 @@ class StrataEngine:
              earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
              if earlier_reads and isinstance(self.last, dict):
                  self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
@@ -1541,9 +1551,9 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              if holding:
                  self.ctl.release()
              if admit_wait:
-@@ -4087,6 +4269,9 @@ class StrataEngine:
+@@ -5212,6 +5392,9 @@ class StrataEngine:
  
-     def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+     def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
          self.progress, self.progress_ms, self.reused = None, 0, 0
 +        self.progress_compute_ms = self.progress_kvmem_ms = None
 +        self.prefill_progress = None
@@ -1551,8 +1561,8 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          self.prefill_tok_s_mean = None
          lines_q, wlock, stop_line = self.lines, getattr(self, "wlock", None), "STOP\n"
          proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
-@@ -4218,6 +4403,31 @@ class StrataEngine:
-                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
+@@ -5371,6 +5554,31 @@ class StrataEngine:
+                         self.progress = (at_tok, tot_tok)                  # prompt progress, one per chunk: also a heartbeat (the
                          self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                          self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
 +                        pp_compute_ms = pp_kvmem_ms = None
@@ -1580,17 +1590,19 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
 +                            compute_ms=pp_compute_ms,
 +                            kvmem_ms=pp_kvmem_ms,
 +                        )
-                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
-                         read_to = int(f[1])
+                         rate, chunk = self.prefill_tok_s_mean or 0.0, at_tok - read_to
+                         read_to = at_tok
                          if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
-@@ -4227,9 +4437,13 @@ class StrataEngine:
-                     yield None
-                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
+@@ -5387,6 +5595,7 @@ class StrataEngine:
                      try:
--                        read_to = self.reused = int(line.split()[1])
-+                        reused_n = int(line.split()[1])
-+                        read_to = self.reused = reused_n
-+                        self._record_prefill_progress(reused=reused_n)
+                         reused = int(line.split()[1])
+                         read_to = self.reused = reused
++                        self._record_prefill_progress(reused=reused)
+                         if solo_live is not None:
+                             if solo_live["initial_reused"] is None:
+                                 solo_live["initial_reused"] = reused
+@@ -5396,6 +5605,8 @@ class StrataEngine:
+                             yield None
                      except (IndexError, ValueError):
                          pass
 +                elif line.startswith("CACHE_REUSE "):
@@ -1598,7 +1610,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  elif line.startswith("DONE"):
                      self._parse_done(line)
                      done = True
-@@ -4275,6 +4489,8 @@ class StrataEngine:
+@@ -5445,6 +5656,8 @@ class StrataEngine:
                                             f"within {allow:.0f} s") from None
                      if line is None or line.startswith("ERR"):
                          break
@@ -1607,7 +1619,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                      if line.startswith("DONE"):
                          self._parse_done(line)
                          break
-@@ -4647,6 +4863,7 @@ class StrataEngine:
+@@ -5831,6 +6044,7 @@ class StrataEngine:
                  self._pump_terminated = False
                  self.progress, self.last = None, {}
                  self.progress_ms, self.reused = 0, 0
@@ -1615,7 +1627,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
  
  
  IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
-@@ -5421,6 +5638,11 @@ class Vision:
+@@ -6605,6 +6819,11 @@ class Vision:
                  obj.mark_evicted()
          if hasattr(self, "cache"):
              self.cache.clear()
@@ -1627,7 +1639,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          shutil.rmtree(self.dir, ignore_errors=True)
  
      def __del__(self):
-@@ -6683,6 +6905,60 @@ def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
+@@ -7897,6 +8116,60 @@ def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
  
  
  class Service:
@@ -1688,16 +1700,16 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                   vision: Vision | None = None, sampling_defaults: dict | None = None,
                   fit_max_tokens: bool = True):
-@@ -6714,6 +6990,8 @@ class Service:
-         # cached conversation and shared system prefix
+@@ -7939,6 +8212,8 @@ class Service:
          self._effort_end = False
+         self._effort_tail_ids: tuple[int, ...] = ()
          self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
 +        from serve.kvmem_monitor import StorageLog
 +        self.kvmem_monitor_log = StorageLog()
          self.config_path = None                         # #564: the run config the web page's Settings view edits
          self.config_lock = threading.Lock()
          # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
-@@ -6852,6 +7130,8 @@ class Service:
+@@ -8077,6 +8352,8 @@ class Service:
              self._exact_prompt_cache.clear()
              self._render_inc_cache.clear()
              self._tpl_const_cache.clear()
@@ -1706,7 +1718,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
          self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
          im_end = tokenizer.encode(IM_END, parse_special=True)
-@@ -6884,6 +7164,7 @@ class Service:
+@@ -8109,6 +8386,7 @@ class Service:
          self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
              "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
              "inkling" if pre == "inkling2" else "function"
@@ -1714,7 +1726,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          self.text_open_ids = []
          if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
              self.parser_cls = InklingOutputParser
-@@ -7391,7 +7672,7 @@ class Service:
+@@ -8659,7 +8937,7 @@ class Service:
          tok = load_tokenizer(tpath)
          if tok is None:
              raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
@@ -1723,7 +1735,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
  
      def _switch_to(self, target: dict) -> None:
-@@ -7584,6 +7865,8 @@ class Service:
+@@ -8923,6 +9201,8 @@ class Service:
          spawn = getattr(self.engine, "spawn", None)
          if spawn and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
              args = spawn[1]
@@ -1732,7 +1744,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              if "--mtp" in args:
                  idx = args.index("--mtp")
                  if idx + 1 < len(args):
-@@ -7593,10 +7876,15 @@ class Service:
+@@ -8932,10 +9212,15 @@ class Service:
                  else:
                      return True
          info = getattr(self.engine, "info", None)
@@ -1749,7 +1761,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      @has_mtp.setter
      def has_mtp(self, val: bool | None) -> None:
          self._has_mtp = val
-@@ -7772,11 +8060,19 @@ class Service:
+@@ -9111,11 +9396,19 @@ class Service:
  
      def apply_settings(self, settings: dict) -> None:
          """#37: a model's own settings (model_settings()), at the start and at every switch to it."""
@@ -1769,7 +1781,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
  
      def read_shared(self, config_path) -> None:
          """The settings shared with other apps (POST /settings), kept next to the model's run config as
-@@ -8020,6 +8316,16 @@ class Service:
+@@ -9355,6 +9648,16 @@ class Service:
                      self.vision_held = True
                      print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                            f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
@@ -1786,7 +1798,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  except ValueError as e:
                      self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                      note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
-@@ -8088,6 +8394,8 @@ class Service:
+@@ -9423,6 +9726,8 @@ class Service:
              was_alive = v.alive()
              if was_alive:
                  v.unload()
@@ -1795,7 +1807,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              back = ""
              if self.vision_held:
                  if hasattr(self.engine, "vram") and self.loaded():
-@@ -8559,6 +8867,29 @@ class Service:
+@@ -9896,6 +10201,29 @@ class Service:
                  print(f"[strata] could not save the shared settings: {e}", flush=True)
          return self.shared
  
@@ -1825,7 +1837,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      def effort_default(self):
          """The thinking level of a request that names none: the settings shared with apps first, then the config's
          "reasoning_effort" (#1641).  Every API reads it here (the Responses API did not: 0.1.44.1)."""
-@@ -8603,7 +8934,7 @@ class Service:
+@@ -9940,7 +10268,7 @@ class Service:
              return req
          req = dict(req)
          req.pop("_strata_effort_defaulted", None)
@@ -1834,7 +1846,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              req["max_tokens"] = s["max_tokens"]
          if effort is not None:
              if api == "openai":
-@@ -9125,7 +9456,7 @@ class Service:
+@@ -10829,7 +11157,7 @@ class Service:
          off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
          # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
          # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
@@ -1843,7 +1855,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                    "enable_thinking": not off}
          if off:
              kwargs.pop("reasoning_effort", None)
-@@ -9177,6 +9508,9 @@ class Service:
+@@ -10903,6 +11231,9 @@ class Service:
          A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
          the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
          prompts without adding or replacing one."""
@@ -1853,7 +1865,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                       bool(self.effort_end), bool(self.preserve_thinking))
          with self._prompt_cache_lock:
-@@ -9296,6 +9630,8 @@ class Service:
+@@ -11022,6 +11353,8 @@ class Service:
          Leave room for an explicitly requested answer, or one eighth of the context when no answer limit was given.
          Image prompts are excluded by the caller because cutting encoded image embeddings would corrupt their layout.
          """
@@ -1862,15 +1874,16 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
          if ctx <= 0:
              return ids
-@@ -9320,9 +9656,18 @@ class Service:
+@@ -11047,9 +11380,19 @@ class Service:
  
- 
-     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None,
+                 anthropic_req=None, cache_marks_out=None):
 +        from serve.kvmem_monitor import media_preparation
 +        with media_preparation(self, bool(images_of(messages))):
-+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel)
++            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, anthropic_req, cache_marks_out)
 +
-+    def _prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
++    def _prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None,
++                anthropic_req=None, cache_marks_out=None):
          """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
          the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
          prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -1881,10 +1894,16 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
          # between pictures and raise ClientGone
          # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
-@@ -9344,12 +9689,64 @@ class Service:
-                     else:
-                         part["source"] = str(image)
-         fetched = self._note_unreadable_tool_images(messages, cancel)
+@@ -11083,20 +11426,72 @@ class Service:
+         raw_bps = (anthropic_cache_breakpoints(anthropic_req, messages, has_tools=bool(tools))
+                    if want_anthropic_marks else [])
+         conv_digest = b""
+-        if getattr(self, "restore_reasoning_enabled", True) and hasattr(self, "_reasoning_lock"):
++        if not getattr(self, "client_reasoning_history", False) and getattr(self, "restore_reasoning_enabled", True) and hasattr(self, "_reasoning_lock"):
+             if kwargs.get("preserve_thinking") is False:
+                 conv_digest = self._conv_digest(messages)
+             else:
+                 messages, conv_digest = self._restore_reasoning_and_digest(messages)
 -        if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
 +        if self.preserve_thinking and not getattr(self, "client_reasoning_history", False) and kwargs.get("preserve_thinking") is not False:
              messages = self.restore_reasoning(messages)
@@ -1939,8 +1958,11 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
 +        else:
 +            ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
          if self.drop_oldest:
+             pre_drop_messages = messages
              messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
              encoded_ids = ids
+             if raw_bps and len(messages) < len(pre_drop_messages):
+                 raw_bps = self._shift_breakpoints_after_drop(raw_bps, pre_drop_messages, messages)
 +        if req is not None and "kvmem_query" in req:
 +            if not kvmem.enabled(self.engine):
 +                raise ValueError("kvmem_query requires the KVMem-enabled PolyStrata worker")
@@ -1948,7 +1970,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          thinking_on = (kwargs.get("enable_thinking", True) is not False
                         and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
          if force and not thinking_on:
-@@ -9429,21 +9826,99 @@ class Service:
+@@ -11180,21 +11575,99 @@ class Service:
              # images, and the model's own tokens go around each image's rows here, as llama.cpp puts them.
              literal = self.tok.encode(mark, parse_special=False)
              begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
@@ -2063,30 +2085,35 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          ctx = self.engine.max_context
          if ctx <= 0:
              if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-@@ -9893,13 +10368,17 @@ class Service:
+@@ -12023,16 +12496,21 @@ class Service:
          if ka is not None:
              ka.acquire()
          try:
--            if not self.preserve_thinking:
--                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
--                                     suppress_tools=suppress_tools)
+-            capture_recent = bool(getattr(self, "restore_reasoning_enabled", False) and hasattr(self, "_reasoning_lock"))
+-            capture_legacy = bool(self.preserve_thinking)
 +            events = self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-+                               suppress_tools=suppress_tools)
++                               suppress_tools=suppress_tools, cache_marks=cache_marks)
 +            history = getattr(ids, "generated_history", None)
 +            if history is not None:
 +                history.output = None
 +                events = history.observe(self, ids, events, cancel)
-+            if not self.preserve_thinking or getattr(self, "client_reasoning_history", False):
++            client_history = getattr(self, "client_reasoning_history", False)
++            capture_recent = bool(not client_history and getattr(self, "restore_reasoning_enabled", False) and hasattr(self, "_reasoning_lock"))
++            capture_legacy = bool(not client_history and self.preserve_thinking)
+             if not capture_recent and not capture_legacy:
+-                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+-                                     suppress_tools=suppress_tools, cache_marks=cache_marks)
 +                yield from events
                  return
-             reasoning, text = [], []
+             reasoning, text, calls = [], [], []
+             legacy_saved = False
 -            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
--                                           suppress_tools=suppress_tools):
+-                                           suppress_tools=suppress_tools, cache_marks=cache_marks):
 +            for kind, payload in events:
-                 if kind == "event" and payload.kind in ("reasoning", "content"):
-                     (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
-                 yield kind, payload
-@@ -9937,12 +10416,12 @@ class Service:
+                 if kind == "event":
+                     if payload.kind == "reasoning":
+                         reasoning.append(payload.text or "")
+@@ -12265,7 +12743,7 @@ class Service:
          `force` (forced_call): the opening of the call the reply must make - see prepare()."""
          # the model card's sampling for this thinking state, then the config's block, then the settings shared with
          # apps; the request's own fields win over all of them
@@ -2094,6 +2121,9 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
 +        # #3354: when MTP drafting is active (has_mtp) on an engine that disables drafts under sampling,
          # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
          explicit_thinking = self._explicitly_asked_thinking(sampling)
+         raw_grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
+@@ -12292,7 +12770,7 @@ class Service:
+             grammar_spec = None
          if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
              sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
 -        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
@@ -2101,7 +2131,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          card = {} if mtp_greedy else model_card_sampling(
              self.model_arch, thinking,
              greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
-@@ -10042,7 +10521,8 @@ class Service:
+@@ -12394,7 +12872,8 @@ class Service:
              opening, force = parser.feed(force), None
          tail = ""                                       # the last characters written (the newlines before a call)
          answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
@@ -2111,7 +2141,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          timings, before = None, None                    # this request's timings; the engine's `last` before it
          recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
          loop_recovery = self.reasoning_loop_recovery
-@@ -10156,9 +10636,15 @@ class Service:
+@@ -12519,9 +12998,15 @@ class Service:
                      if not par:
                          self.ensure_loaded()
                          with self.status_lock:
@@ -2128,7 +2158,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                              if wrap_loops:
                                  st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
                              elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
-@@ -10200,9 +10686,15 @@ class Service:
+@@ -12566,9 +13051,15 @@ class Service:
                                      queued_counted = False
                                      self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                                      self._terminal_event_locked(request_id, "admitted")
@@ -2145,15 +2175,15 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                      if wrap_loops:
                                          st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
                                      elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
-@@ -10231,6 +10723,7 @@ class Service:
-                     for ev in opening:
-                         yield "event", ev
+@@ -12602,6 +13093,7 @@ class Service:
+                             for ev in opening:
+                                 yield "event", ev
                      while True:
 +                        pass_count += 1
                          segment_before = getattr(self.engine, "last", None)
                          segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                          prefix_at = None
-@@ -10294,6 +10787,8 @@ class Service:
+@@ -12729,6 +13221,8 @@ class Service:
                              last_print_pc = last_out
                              pending_note_evs = []
                              for raw_item in gen:
@@ -2162,7 +2192,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                  if raw_item is None:               # heartbeat while the engine is quiet
                                      if pending_note_evs or n > 0:
                                          self._note(n, pending_note_evs, st, rate)
-@@ -10591,6 +11086,7 @@ class Service:
+@@ -13030,6 +13524,7 @@ class Service:
                                      raise
                              segment_done = getattr(self.engine, "last", None)
                              if segment_done is not None and segment_done is not segment_before:
@@ -2170,7 +2200,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                  segments.append(dict(segment_done))
                          if nonfinite and not cancel.is_set():
                              # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
-@@ -10811,6 +11307,11 @@ class Service:
+@@ -13263,6 +13758,11 @@ class Service:
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                              self.history.append({
                                  "id": request_id,
@@ -2182,7 +2212,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                  "projection": ((sampling or {}).get("cvec", (sampling or {}).get(
                                      "experimental_speed_projection")) is not False)
                                  if loaded else None,
-@@ -10818,6 +11319,11 @@ class Service:
+@@ -13270,6 +13770,11 @@ class Service:
                                  "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                  "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                  "first_engine_token_s": first_engine_token_s,
@@ -2194,7 +2224,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                  # the request's whole prompt, and the tokens read of it (None: an older engine)
                                  "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                  "reasoning_recoveries": recovery_count,
-@@ -10826,6 +11332,12 @@ class Service:
+@@ -13278,6 +13783,12 @@ class Service:
                                     if st.get("reasoning_hesitation_score") is not None else {}),
                                  "engine_generated": last.get("generated"),
                                  "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
@@ -2207,7 +2237,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                  "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                  if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
                                  "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
-@@ -10965,6 +11477,10 @@ class Service:
+@@ -13417,6 +13928,10 @@ class Service:
          done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                  "timings": timings, "reasoning_tokens": thinking_n,
                  "reasoning_recoveries": recovery_count}
@@ -2218,7 +2248,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          if stops is not None and stops.hit is not None:
              done["stop_sequence"] = stops.hit
              if finish == "length":
-@@ -10990,6 +11506,14 @@ class Service:
+@@ -13442,6 +13957,14 @@ class Service:
                  # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                  # never ran for it, and a cut by max tokens would only meet the same cap again.
                  done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
@@ -2233,7 +2263,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          yield "done", done
  
  
-@@ -11782,6 +12306,7 @@ def make_handler(svc: Service):
+@@ -14268,6 +14791,7 @@ def make_handler(svc: Service):
              auth = self.headers.get("Authorization", "")
              given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
              if key_matches(given, svc.api_key):
@@ -2241,7 +2271,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  return True
              self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
              return False
-@@ -11801,6 +12326,19 @@ def make_handler(svc: Service):
+@@ -14287,6 +14811,19 @@ def make_handler(svc: Service):
              path = self.path.split("?")[0].rstrip("/")
              if path.startswith("/v1/") and self._foreign_page(body=False):
                  return
@@ -2261,7 +2291,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              if path.startswith("/tool-media/"):
                  if not self._authorized():
                      return
-@@ -11858,6 +12396,10 @@ def make_handler(svc: Service):
+@@ -14344,6 +14881,10 @@ def make_handler(svc: Service):
                  name = path[len("/web/"):]
                  types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                           ".svg": "image/svg+xml"}
@@ -2272,7 +2302,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  f = ROOT / "serve" / "web" / name
                  ext = os.path.splitext(name)[1]
                  if "/" in name or "\\" in name or ext not in types or not f.is_file():
-@@ -11871,6 +12413,14 @@ def make_handler(svc: Service):
+@@ -14357,6 +14898,14 @@ def make_handler(svc: Service):
                  self.end_headers()
                  self.wfile.write(body)
                  return
@@ -2287,7 +2317,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              if path == "/metrics/prometheus":
                  if self._authorized():
                      body = svc.prometheus().encode()
-@@ -12102,7 +12652,7 @@ def make_handler(svc: Service):
+@@ -14588,7 +15137,7 @@ def make_handler(svc: Service):
                  return
              if path == "/settings":
                  if self._authorized():
@@ -2296,7 +2326,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  return
              if path == "/config":                            # #564: the Settings view's keys of the run config
                  if self._authorized():
-@@ -12114,11 +12664,14 @@ def make_handler(svc: Service):
+@@ -14600,11 +15149,14 @@ def make_handler(svc: Service):
                      self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                  return
              if path == "" or (path == "/api-monitor" and svc.api_monitor):
@@ -2313,7 +2343,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  self.send_header("Content-Length", str(len(body)))
                  self.end_headers()
                  self.wfile.write(body)
-@@ -12527,7 +13080,7 @@ def make_handler(svc: Service):
+@@ -14997,7 +15549,7 @@ def make_handler(svc: Service):
              if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                  self._json(503, {"error": {"message": "the engine is not running"}})
                  return
@@ -2322,7 +2352,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                  model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
              defaults = {**card_defaults,
                          **svc.sampling_defaults, **svc.shared}
-@@ -12535,8 +13088,9 @@ def make_handler(svc: Service):
+@@ -15005,8 +15557,9 @@ def make_handler(svc: Service):
              params = {names.get(k, k): v for k, v in defaults.items()
                        if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                 "presence_penalty", "frequency_penalty", "penalty_last_n")}
@@ -2333,7 +2363,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                       "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                       "model_alias": svc.model, "chat_template": svc.template.source,
                       "chat_template_caps": svc.template.caps,
-@@ -12544,6 +13098,44 @@ def make_handler(svc: Service):
+@@ -15015,6 +15568,44 @@ def make_handler(svc: Service):
                       "is_sleeping": not svc.loaded()}
              if getattr(svc.engine, "model_path", None):
                  props["model_path"] = svc.engine.model_path
@@ -2378,7 +2408,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              version = getattr(svc.engine, "info", {}).get("version")
              if version:
                  props["build_info"] = "PolyStrata " + str(version)
-@@ -12668,6 +13260,9 @@ def make_handler(svc: Service):
+@@ -15139,6 +15730,9 @@ def make_handler(svc: Service):
                  with svc.config_lock:
                      cfg = runconfig.load(svc.config_path)
                      new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
@@ -2388,7 +2418,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                      if changed:
                          bak = runconfig.save(svc.config_path, new)
              except ValueError as e:
-@@ -12719,7 +13314,7 @@ def make_handler(svc: Service):
+@@ -15190,7 +15784,7 @@ def make_handler(svc: Service):
                  return
              print("[strata] other apps now use the settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
                    if shared else "[strata] other apps use their own settings again", flush=True)
@@ -2397,21 +2427,21 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
  
          def _sse(self):
              use_chunked = (getattr(self, "request_version", "") >= "HTTP/1.1") and not self.close_connection
-@@ -12817,9 +13412,7 @@ def make_handler(svc: Service):
-             if validator is not None and req.get("strata_mcp"):
-                 raise ValueError("structured response_format with MCP is not supported")
-             svc.load()
--            limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
--            limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
--            max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
-+            max_req = max_new = svc.output_limit(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest
-             # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
-             # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
-             # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
-@@ -13162,6 +13755,10 @@ def make_handler(svc: Service):
-             responses_api.check_request(req)
-             if isinstance(req, dict) and "_strata_effort_defaulted" in req:
-                 req = {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
+@@ -15355,9 +15949,7 @@ def make_handler(svc: Service):
+             else:
+                 svc.load()
+             if chunks is None:
+-                limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+-                limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
+-                max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
++                max_req = max_new = svc.output_limit(req, "max_completion_tokens", "max_tokens")
+                 # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
+                 # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
+                 # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
+@@ -15714,6 +16306,10 @@ def make_handler(svc: Service):
+             internal_keys = ("_strata_effort_defaulted", *_GRAMMAR_KEYS)
+             if isinstance(req, dict) and any(k in req for k in internal_keys):
+                 req = {k: v for k, v in req.items() if k not in internal_keys}
 +            from serve import kvmem
 +            if ((kvmem.enabled(svc.engine) or getattr(svc, 'kvmem_default_max_tokens', None) is not None)
 +                    and req.get('max_output_tokens') in (0, -1)):
@@ -2419,7 +2449,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              messages = responses_api.input_messages(req)
              no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
              prompt_tools, names, skipped = responses_api.request_tools(req, keep_none=True)
-@@ -13203,13 +13800,13 @@ def make_handler(svc: Service):
+@@ -15755,13 +16351,13 @@ def make_handler(svc: Service):
              shown = responses_api.prompt_tools(req, prompt_tools) if svc.codex_compaction_cache else prompt_tools
              try:
                  try:
@@ -2435,7 +2465,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
                                                            req=req, cancel=cancel)
              except ResponsesError:
                  raise
-@@ -13254,7 +13851,7 @@ def make_handler(svc: Service):
+@@ -15821,7 +16417,7 @@ def make_handler(svc: Service):
              if no_tools:
                  callable_tools, deferred = None, False
              force = svc.force_text(forced_call(req.get("tool_choice"), None if no_tools else prompt_tools, callable_tools))   # "any" / {"type": "tool", "name": N}
@@ -2444,7 +2474,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
              validate_script_filter(req.get("script_filter"))
              validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
-@@ -13640,6 +14237,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+@@ -16227,6 +16823,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
      --min-free-vram-mib and --before-load, which win for every model.  ValueError names a bad value; nothing is set
      then, so a switch to a model with a bad config leaves the loaded one alone.  The keys of the server itself (host,
      api_key, allowed_hosts, cors_origins, ...) are main()'s: they come from the config the server started with."""
@@ -2452,8 +2482,8 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
 +    kvmem.check_truncate_middle(cfg.get("truncate_middle") is True, args=cfg.get("args"))
      over = {k: v for k, v in (overrides or {}).items() if v is not None}
  
-     def flag(key):                                     # an opt-in that is true or false (absent: false)
-@@ -13708,6 +14307,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+     def flag(key, default=False):                      # a boolean config option (true or false)
+@@ -16298,6 +16896,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
          "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
          "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
          "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
@@ -2462,7 +2492,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
          "config_effort": effort,
          "codex_thread_titles": cfg.get("codex_thread_titles") is True,       # #923: opt-in, off by default
-@@ -13736,11 +14337,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+@@ -16327,11 +16927,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
          "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
          "before_load_strict": cfg.get("before_load_strict") is True,
          "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
@@ -2477,7 +2507,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
          "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
      }
  
-@@ -13794,10 +14393,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
+@@ -16385,10 +16983,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
          pw_cap = _configured_pool_workers(cfg)
          if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
              vcfg["threads"] = pw_cap
@@ -2494,7 +2524,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
              # the engine turns --vram-elastic off on a layer split (a cache per GPU): the encoder still starts
              # with the first picture and stops when idle, but its VRAM has to be free already
              print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
-@@ -13888,7 +14489,7 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
+@@ -16479,7 +17079,7 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
      engine, vision = svc.engine, svc.vision
      svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
      closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
@@ -2503,7 +2533,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      for close in filter(None, closers):
          try:
              close()
-@@ -14452,8 +15053,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -17062,8 +17662,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      # some of the same attributes from the config as the Strata project's server does
      svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
      svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
@@ -2515,7 +2545,7 @@ index e9f3573aa94d6abc5b5f9e38bea72ccd97df3323..25c1e4510c3a9169627d453ec39b3ccb
      svc.answer_room = cfg.get("answer_room") is not False
      svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
      if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
-@@ -14548,6 +15151,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -17158,6 +17760,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      if not isinstance(dlg, bool):
          raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
      svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg
@@ -2604,10 +2634,10 @@ index 9ccdd078dc546e79810d232384e47ab088d1e970..e0fbd1ad882b2f18dc08cb5cde737988
      card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
      if greedy:
 diff --git a/terminal/serve/telemetry.py b/terminal/serve/telemetry.py
-index f31623fe356ae9459fe21565bbb9178455733443..514881c45079d3eda9e7d5eae25a5429156bfc56 100644
+index 8b5af305f005b5df882cfb986f3ce7b85d3a3c26..2fef9d1caf6ae4d8c3b6780be45749b5cd8c798d 100644
 --- a/terminal/serve/telemetry.py
 +++ b/terminal/serve/telemetry.py
-@@ -2023,6 +2023,7 @@ class Telemetry:
+@@ -2046,6 +2046,7 @@ class Telemetry:
                  continue
              with self.lock:
                  self.now = s
@@ -2615,7 +2645,7 @@ index f31623fe356ae9459fe21565bbb9178455733443..514881c45079d3eda9e7d5eae25a5429
                  for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                            "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                      v = s.get(k)
-@@ -2032,4 +2033,4 @@ class Telemetry:
+@@ -2055,4 +2056,4 @@ class Telemetry:
      def snapshot(self):
          with self.lock:
              return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
@@ -4484,10 +4514,10 @@ index 5474038dcbbf224d9640e53e42dc0d2f54286f68..978a46d4b54cb1d9c28cf929fad849b2
          self.assertFalse(request_asks_sampling())
          self.assertFalse(request_asks_sampling({}))
 diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
-index c8321050672885ca07512d98ab6ea73c1f7c27bb..9c5648ee8d7b162afdddd07a5497a24510631ea0 100644
+index 88bc656a8c098d6b18bb828f1a2e591b20711ffb..64a6ead43ebf6b3c0df2fccf8c75e454293937b4 100644
 --- a/terminal/serve/test_server.py
 +++ b/terminal/serve/test_server.py
-@@ -3033,6 +3033,7 @@ class DoneLineEngine(MockEngine):
+@@ -3057,6 +3057,7 @@ class DoneLineEngine(MockEngine):
          self.done_lines = list(done_lines)
  
      def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -4495,7 +4525,7 @@ index c8321050672885ca07512d98ab6ea73c1f7c27bb..9c5648ee8d7b162afdddd07a5497a245
          try:
              yield from super().generate(ids, max_new, sampling, cancel, embeddings)
          finally:
-@@ -3809,7 +3810,7 @@ class CancelledRead(unittest.TestCase):
+@@ -3833,7 +3834,7 @@ class CancelledRead(unittest.TestCase):
      line's 15th field), not the whole prompt; an older engine's line (no such field) keeps the whole prompt."""
  
      def test_parse_done_read_field(self):
@@ -4504,7 +4534,7 @@ index c8321050672885ca07512d98ab6ea73c1f7c27bb..9c5648ee8d7b162afdddd07a5497a245
          StrataEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0 12288")
          self.assertEqual((e.last["prompt_tokens"], e.last["prompt_read"], e.last["finish"]), (98179, 12288, "cancel"))
          StrataEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0")
-@@ -3818,7 +3819,7 @@ class CancelledRead(unittest.TestCase):
+@@ -3842,7 +3843,7 @@ class CancelledRead(unittest.TestCase):
      def test_parse_done_chunk_fields(self):
          """The prompt's first chunk and its streamed expert blobs come as key=value fields after the positional ones,
          with or without the five --lookup-chain fields; an older line has neither."""
@@ -4513,7 +4543,7 @@ index c8321050672885ca07512d98ab6ea73c1f7c27bb..9c5648ee8d7b162afdddd07a5497a245
          StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=1536 "
                                      "experts_streamed=24576")
          self.assertEqual((e.last["chunk"], e.last["experts_streamed"], e.last["offloaded"]), (1536, 24576, 2))
-@@ -4546,7 +4547,8 @@ class WebApp(unittest.TestCase):
+@@ -4570,7 +4571,8 @@ class WebApp(unittest.TestCase):
                  self.assertFalse(props["models_autoload"])
              svc.shared = {}
              props = json.loads(self.get("/props")[2])
@@ -4523,7 +4553,7 @@ index c8321050672885ca07512d98ab6ea73c1f7c27bb..9c5648ee8d7b162afdddd07a5497a245
              self.assertEqual(self.get("/props?model=not-loaded&autoload=true")[0], 404)
          finally:
              svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared = previous
-@@ -7637,10 +7639,14 @@ class VisionShutdown(unittest.TestCase):
+@@ -7668,10 +7670,14 @@ class VisionShutdown(unittest.TestCase):
                  def kill(self):
                      pass
  

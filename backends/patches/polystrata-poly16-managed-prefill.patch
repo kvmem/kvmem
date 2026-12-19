@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index d4899d400e98461ab1e6dd4c9f018a903f944597..0d3ec132f78710004771090176ee3bd961bdac1d 100644
+index b75f1cadeb31134cec19424c95c72d9c994e9bff..432ff31ccf7f3f48e8911363662433d9ece6b3fe 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -5,6 +5,7 @@
+@@ -6,6 +6,7 @@
  #include "cold_lut_cache.hpp"
  #include "basinkv.hpp"
  #ifdef STRATA_KVMEM
@@ -10,7 +10,7 @@ index d4899d400e98461ab1e6dd4c9f018a903f944597..0d3ec132f78710004771090176ee3bd9
  #include "kvmem_prompt_timing.hpp"
  #endif
  #include "device_pick.hpp"
-@@ -9116,6 +9117,10 @@ void Engine::load(const Options& o) {
+@@ -9771,6 +9772,10 @@ void Engine::load(const Options& o) {
      if (!std::isfinite(opt_.prefill_skip_weight) ||
          !(opt_.prefill_skip_weight == -1.f || (opt_.prefill_skip_weight >= 0.f && opt_.prefill_skip_weight < 1.f)))
          throw std::runtime_error("--prefill-skip-weight must be -1 (default) or a finite number in [0, 1)");
@@ -21,7 +21,7 @@ index d4899d400e98461ab1e6dd4c9f018a903f944597..0d3ec132f78710004771090176ee3bd9
      load_geometry();
      {
          const MetaValue* ga = gg_->get("general.architecture");
-@@ -22208,11 +22213,46 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+@@ -25469,7 +25474,39 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
      const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
      float* const r0 = r_;
      const int64_t pos0 = pos_;
@@ -61,16 +61,19 @@ index d4899d400e98461ab1e6dd4c9f018a903f944597..0d3ec132f78710004771090176ee3bd9
 +    const bool host = n_packs > 2 && !tail;
      if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
          alloc_h_res(all, r_bytes);
+ #if defined(STRATA_GPU_METAL)
+@@ -25489,7 +25526,9 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+ #endif
      const auto home = [&](int p) { return h_res_buf_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
--    const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
-+    const auto half = [&](int p) {
+     const auto half = [&](int p) {
+-        return uma_res ? d_h_res + (size_t) packs_[(size_t) p].at * r_row : r0 + (size_t) (host ? p % 2 : p) * part;
++        if (uma_res) return d_h_res + size_t(packs_[size_t(p)].at) * r_row;
 +        if (tail && p >= 2) return tail + size_t(p - 2) * part;
 +        return r0 + size_t(p % 2) * part;
-+    };
+     };
      // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack
      const auto fetch = [&](int p) {
-         ck(cudaMemcpyAsync(half(p), home(p), (size_t) packs_[(size_t) p].m * r_bytes, cudaMemcpyHostToDevice,
-@@ -22405,6 +22445,17 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+@@ -25963,6 +26002,17 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
              if (m.state) m.state += card_raw_state_bytes();
          if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
      }
@@ -125,10 +128,10 @@ index 0000000000000000000000000000000000000000..cbec2ae6134ad3a99c255acec57af9db
 +
 +}  // namespace strata::poly
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index ec79e86e14ef5f05e4fe5b48e40875d7f91e36be..9b9ab38a1dfbf8b97bf6bf1a4d364277945d3904 100644
+index 938090e88e5e55db1eb0b89fc1000b291a00f05f..1615b564ae0a6c2334d8800dff500ce58aa70e5f 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -14,6 +14,7 @@
+@@ -17,6 +17,7 @@
  #include "qwen4_backend.hpp"
  #include "qwen4_batch.hpp"
  #ifdef STRATA_KVMEM
@@ -136,7 +139,7 @@ index ec79e86e14ef5f05e4fe5b48e40875d7f91e36be..9b9ab38a1dfbf8b97bf6bf1a4d364277
  #include "inkling2.hpp"
  #include "kvmem/keep_bands.hpp"
  #include "kvmem/launch_contract.hpp"
-@@ -1674,6 +1675,21 @@ struct Session {
+@@ -1884,6 +1885,21 @@ struct Session {
              }
              if (managed && passive_capture_idx < passive_captures.size()) {
                  const auto& seg = passive_captures[passive_capture_idx];
@@ -159,10 +162,10 @@ index ec79e86e14ef5f05e4fe5b48e40875d7f91e36be..9b9ab38a1dfbf8b97bf6bf1a4d364277
                  else if (passive_capture_started && i < seg.end) m = std::min(m, seg.end - i);
              }
 diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
-index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603aebdf02215 100644
+index a2e80ef88d4dd90159556b5632333e0f7170a2cd..904cb77acd6963cdfb5a1f09c2baa69522ce26dc 100644
 --- a/engine/src/poly/qwen4.cpp
 +++ b/engine/src/poly/qwen4.cpp
-@@ -562,6 +562,7 @@ void Qwen4::load_geometry() {
+@@ -547,6 +547,7 @@ void Qwen4::load_geometry() {
          std::getenv("STRATA_RDNA_Q80_WMMA")) features_.head = false;
  #endif
      fast_solo_ &= features_.any();
@@ -170,7 +173,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
      if (fast_solo_)
          std::fprintf(stderr, "strata-poly: managed Qwen4 fast solo enabled (%s window %d)\n",
                       dmtp ? "DMTP" : "MTP", opt_.window);
-@@ -704,7 +705,8 @@ void Qwen4::load_geometry() {
+@@ -689,7 +690,8 @@ void Qwen4::load_geometry() {
              }
          }
          if (want_direct && have_loc) {
@@ -180,7 +183,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
              if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
                  char* end = nullptr;
                  const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
-@@ -716,6 +718,31 @@ void Qwen4::load_geometry() {
+@@ -701,6 +703,31 @@ void Qwen4::load_geometry() {
                      cache_rows = (size_t) parsed;
                  }
              }
@@ -212,7 +215,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
              ple_reader_ = std::make_unique<strata::ngram::PleReader>();
              std::string err;
              if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
-@@ -724,14 +751,7 @@ void Qwen4::load_geometry() {
+@@ -709,14 +736,7 @@ void Qwen4::load_geometry() {
                  ple_direct_ = true;
                  std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
                  drop_ple_mmap_pages(table_bytes, payload);
@@ -228,7 +231,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
                  if (ple_ahead_)
                      ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
              } else {
-@@ -742,20 +762,22 @@ void Qwen4::load_geometry() {
+@@ -727,20 +747,22 @@ void Qwen4::load_geometry() {
              }
          }
  #ifdef STRATA_KVMEM
@@ -254,7 +257,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
                  std::fprintf(stderr, "strata-poly: Qwen4 buffered PLE reader unavailable (%s)\n", berr.c_str());
              }
          }
-@@ -1955,7 +1977,10 @@ size_t Qwen4::extra_bytes() const { return extra_bytes_; }
+@@ -1979,7 +2001,10 @@ size_t Qwen4::extra_bytes() const { return extra_bytes_; }
  
  size_t Qwen4::host_extra_bytes() const {
      if (!ple_reader_ || !ple_reader_->is_open() || ple_row_bytes_ == 0) return 0;
@@ -266,7 +269,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
      const size_t entry_bytes = ple_row_bytes_ + sizeof(uint32_t);
      return cap <= (uint64_t) (SIZE_MAX / entry_bytes) ? (size_t) cap * entry_bytes : SIZE_MAX;
  }
-@@ -4021,18 +4046,37 @@ void Qwen4::prefetch_ple(int32_t first, int32_t second) {
+@@ -4101,18 +4126,37 @@ void Qwen4::prefetch_ple(int32_t first, int32_t second) {
  bool Qwen4::read_buffered_ple(const std::vector<uint32_t>& ids, size_t first) {
      if (!buffered_ple_ || !h_ple_raw_ || ids.size() > h_ple_raw_rows_ * (size_t) ple_n_heads_) return false;
      std::vector<DirectReadSpan> spans;
@@ -304,7 +307,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
      buffered_ple_rows_ += spans.size();
      if (buffered_ple_verify_) {
          for (size_t i = 0; i < ids.size(); ++i) {
-@@ -4045,6 +4089,10 @@ bool Qwen4::read_buffered_ple(const std::vector<uint32_t>& ids, size_t first) {
+@@ -4125,6 +4169,10 @@ bool Qwen4::read_buffered_ple(const std::vector<uint32_t>& ids, size_t first) {
          else
              std::fprintf(stderr, "KVMEM_POLY batch_ple_verified rows=%zu\n", ids.size());
      }
@@ -315,7 +318,7 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
      return true;
  }
  #endif
-@@ -4254,7 +4302,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+@@ -4340,7 +4388,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
          const size_t first = solo ? q4_ple_prefix(pending_ple_ids_.data(), pending_ple_ids_.size(),
                                                    asked.data(), asked.size()) : 0;
          pending_ple_ids_.clear();
@@ -326,10 +329,10 @@ index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603ae
          constexpr bool fetched = false;
  #endif
 diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
-index ea398d4e1ad60e841aa5e48dc3c8a0849f0d6b8c..bc714965b53f843cb1151ceb6257b074825b8b5b 100644
+index 13fe4b152c9b22da4d5dac0ca828f9a787d2db87..d9ce4988ad90c48d6adf07b81261476fbf9bbc10 100644
 --- a/engine/src/poly/qwen4.hpp
 +++ b/engine/src/poly/qwen4.hpp
-@@ -16,6 +16,9 @@
+@@ -18,6 +18,9 @@
  #include "qwen4_kernels.hpp"
  #include "qwen4_kv_nvfp4.hpp"
  #include "qwen4_backend.hpp"
@@ -339,7 +342,7 @@ index ea398d4e1ad60e841aa5e48dc3c8a0849f0d6b8c..bc714965b53f843cb1151ceb6257b074
  #include "qwen4_batch.hpp"
  #include "qwen4_loop.hpp"
  #include "strata/ngram/ple_reader.hpp"
-@@ -74,6 +77,7 @@ public:
+@@ -81,6 +84,7 @@ public:
          if (!fast_solo_ || !memory_ready_ || in_step_ || split_ || loop_on() || mega_graph_ || df2_) return false;
          return opt_.dmtp_dir.empty() ? (draft_ && !block_guess_ && !dmtp_) : bool(dmtp_);
      }
@@ -347,7 +350,7 @@ index ea398d4e1ad60e841aa5e48dc3c8a0849f0d6b8c..bc714965b53f843cb1151ceb6257b074
      bool fast_batch() const {
          return fast_batch_ && memory_ready_ && in_step_ && !split_ && (!opt_.batch_mtp || memory_step_capture_) &&
                 !loop_on() && !df2_ && !dmtp_ && !mega_graph_;
-@@ -693,6 +697,8 @@ private:
+@@ -725,6 +729,8 @@ private:
      /// (ple_ahead_raw_, ple_pr_) are freed.
      std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
  #ifdef STRATA_KVMEM
