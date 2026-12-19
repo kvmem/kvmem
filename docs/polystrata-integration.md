@@ -618,7 +618,15 @@ paired `solo_refill` and `solo_drain` records, and the accepted frontier
 after a hold and resume. Run the explicit `poly_qwen4_solo_test` target
 on one device to compare GR and output projections against native operations.
 
-### Single-request prefill
+### Managed prefill
+
+Multi-slot workers prefill one bound sequence at a time. They can
+merge a query when no other slot is generating. While other slots
+generate, keep the prefix boundary so the scheduler can run decode
+steps there. PLE rows are immutable and shared across slots. The
+residual path usually applies to a long first request because the
+scheduler limits each prefill piece to 512 tokens or less while
+other slots are generating.
 
 Managed prefill uses the capabilities of each read. GPU names, expert
 quantization, KV format, draft choice and fast decode kernels do not
