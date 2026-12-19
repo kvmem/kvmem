@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <set>
@@ -1450,6 +1451,11 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
                 llama_kvmem_can_append(eval_end, st.spec.ok ? st.spec_n_max + 1 : 0, true, reason);
         }
         if (all_resident) llama_kvmem_keep_selected();
+        // An independent text turn with a proven resident attention view
+        // cannot enter query replay. Keep the rollback base for cancellation.
+        const char * independent = std::getenv("KVMEM_INDEPENDENT_TEXT");
+        st.independent_resident = all_resident && ranges.empty() &&
+            independent && std::strcmp(independent, "1") == 0;
         const uint32_t block = st.kparams.block_tokens ? st.kparams.block_tokens : 32;
         const auto admission = kvmem::query_replay_plan(
             {uint64_t(query), uint64_t(eval_end)}, query, eval_end, st.query_replay_max_tokens,
@@ -1465,7 +1471,8 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
         if (n_cache_hit) *n_cache_hit = base.row;
         std::vector<kvmem::PrefixRange> input_groups;
         for (const auto & range : ranges) input_groups.push_back({range.first, range.second});
-        const int anchor = int(kvmem::prefix_anchor(base.row, observed_lcp, query, input_groups));
+        const int anchor = st.independent_resident ? base.row :
+            int(kvmem::prefix_anchor(base.row, observed_lcp, query, input_groups));
         const auto legal_cut = [&](uint64_t cut) {
             if (!cut || cut > uint64_t(eval_end)) return uint64_t(0);
             for (const auto & group : input_groups) if (group.begin < cut && cut < group.end) return uint64_t(0);
@@ -1475,7 +1482,7 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
             legal_cut(st.mm_root_boundary), legal_cut(st.mm_tail_boundary));
         if (multimodal_decode_span(st, base.row, anchor, false, io) != 0)
             throw std::runtime_error("multimodal prefix prefill failed or cancelled");
-        if (anchor > 0 && !checkpoint_nearby(st,anchor)) {
+        if (!st.independent_resident && anchor > 0 && !checkpoint_nearby(st,anchor)) {
             try {
                 auto checkpoint = multimodal_checkpoint(st, anchor);
                 checkpoint.purposes = kvmem::CheckpointPurpose::ReuseAnchor;
@@ -1484,12 +1491,15 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
                 kvmem_diag("KVMEM_TRACE reuse_anchor_skipped row=%d reason=%s\n", anchor, error.what());
             }
         }
-        if (multimodal_decode_span(st, anchor, query, false, io) != 0) throw std::runtime_error("multimodal prefill failed or cancelled");
-        auto query_checkpoint = multimodal_checkpoint(st, query);
-        query_checkpoint.purposes = kvmem::CheckpointPurpose::QueryReplay;
-        multimodal_remember(st, query_checkpoint);
+        MultimodalCheckpoint query_checkpoint;
+        if (!st.independent_resident) {
+            if (multimodal_decode_span(st, anchor, query, false, io) != 0) throw std::runtime_error("multimodal prefill failed or cancelled");
+            query_checkpoint = multimodal_checkpoint(st, query);
+            query_checkpoint.purposes = kvmem::CheckpointPurpose::QueryReplay;
+            multimodal_remember(st, query_checkpoint);
+        }
         const auto probe_view = llama_kvmem_get_attention_view();
-        if (multimodal_decode_span(st, query, eval_end, false, io) != 0) throw std::runtime_error("multimodal query prefill failed or cancelled");
+        if (multimodal_decode_span(st, st.independent_resident ? base.row : query, eval_end, false, io) != 0) throw std::runtime_error("multimodal query prefill failed or cancelled");
         if (retrieve) {
             bool replay = true;
             bool replay_fits = true;
@@ -1573,7 +1583,7 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
         llama_kvmem_pin_working_set();
         // History changed even when the native view did not.
         if (st.kparams.lrfu) st.mm_live_checkpoint.reset();
-        multimodal_remember(st, multimodal_checkpoint(st, eval_end));
+        if (!st.independent_resident) multimodal_remember(st, multimodal_checkpoint(st, eval_end));
         std::vector<uint8_t> carry;
         llama_pos synced = 0;
         if (st.spec.ok) {
@@ -1638,7 +1648,7 @@ static void multimodal_commit(LlamaEngineState & st, const std::vector<llama_tok
     st.cached_prompt = st.active_prompt->with_generated(gen);
     st.mm_live_row = st.kparams.enabled ? (int) llama_kvmem_store_n_tokens()
         : st.mm_live_row;
-    multimodal_remember(st, multimodal_checkpoint(st, st.mm_live_row));
+    if (!st.independent_resident) multimodal_remember(st, multimodal_checkpoint(st, st.mm_live_row));
     st.mm_query = st.mm_pending_query;
     st.mm_pending_query.reset();
     st.mm_committed = true;
