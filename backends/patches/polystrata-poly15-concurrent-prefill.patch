@@ -1,0 +1,44 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 0d3ec132f78710004771090176ee3bd961bdac1d..47a7bb07dfdbbe2744a08f5330547dd21be67502 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -22220,7 +22220,7 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+     static const bool keep_tail = prefill_enabled(
+         "KVMEM_POLY_PREFILL_RESIDUAL", "KVMEM_POLY_QWEN4_PREFILL_RESIDUAL");
+     const size_t bytes = prefill_tail_bytes(n_packs, part * sizeof(float));
+-    if (bytes && keep_tail && memory_batch_ && !opt_.batch && !split_ && !carry_rows() &&
++    if (bytes && keep_tail && memory_batch_ && !split_ && !carry_rows() &&
+         vmm_ && exp_ && !freeze_experts_) {
+         if (!carry_map_.base) {
+             try {
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 9b9ab38a1dfbf8b97bf6bf1a4d364277945d3904..807db315c833599ffb715d7ffd8358576fc83119 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1679,8 +1679,11 @@ struct Session {
+                 // Capture only the user span inside the first native text call.
+                 static const bool join_query = strata::poly::prefill_enabled(
+                     "KVMEM_POLY_PREFILL_QUERY", "KVMEM_POLY_QWEN4_PREFILL_QUERY");
+-                if (join_query && i == 0 && full_prefix && !layerwise && !pictures_any &&
+-                    engine.sequences() == 1 && !resident_input && !tool_refresh_planned &&
++                // An active decode slot gets a turn at the prefix/query boundary.
++                // Keep that turn when the scheduler is slicing prefill for writers.
++                const bool writers_active = between && piece_max_tokens > 0;
++                if (join_query && !writers_active && i == 0 && full_prefix && !layerwise && !pictures_any &&
++                    !resident_input && !tool_refresh_planned &&
+                     passive_captures.size() == 1 && seg.begin > 0 && seg.end <= m && seg.end <= engine.max_rows() &&
+                     seg.role == strata::poly::KvmemMemory::PassiveCaptureKind::UserTask &&
+                     !engine.memory().capture_query() && !engine.memory().replaying()) {
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index ff88f868f702de0fd9627e0d531603aebdf02215..28f92db1ac6dc1e9153e3bb1be768901d926dd36 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -730,7 +730,7 @@ void Qwen4::load_geometry() {
+             // Both automatic modes have already selected Direct. Honor forced
+             // Direct, custom cache budgets and active read-ahead.
+             if ((auto_ple_direct_ || opt_.ple_direct < 0) && !read_ahead && cache_rows == default_cache_rows &&
+-                opt_.memory.budget && !opt_.batch && opt_.prompt_batch > 1 &&
++                opt_.memory.budget && opt_.prompt_batch > 1 &&
+                 q4_capabilities().buffered_ple && ple_table_rows_ <= UINT32_MAX &&
+                 ple_row_bytes_ && ple_row_bytes_ <= 4096 &&
+                 Q4Features::enabled("KVMEM_POLY_QWEN4_BUFFERED_PLE") &&
