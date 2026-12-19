@@ -1,0 +1,410 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index d4899d400e98461ab1e6dd4c9f018a903f944597..0d3ec132f78710004771090176ee3bd961bdac1d 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -5,6 +5,7 @@
+ #include "cold_lut_cache.hpp"
+ #include "basinkv.hpp"
+ #ifdef STRATA_KVMEM
++#include "kvmem_prefill.hpp"
+ #include "kvmem_prompt_timing.hpp"
+ #endif
+ #include "device_pick.hpp"
+@@ -9116,6 +9117,10 @@ void Engine::load(const Options& o) {
+     if (!std::isfinite(opt_.prefill_skip_weight) ||
+         !(opt_.prefill_skip_weight == -1.f || (opt_.prefill_skip_weight >= 0.f && opt_.prefill_skip_weight < 1.f)))
+         throw std::runtime_error("--prefill-skip-weight must be -1 (default) or a finite number in [0, 1)");
++#ifdef STRATA_KVMEM
++    if (auto* q4 = dynamic_cast<Qwen4*>(this))
++        q4->set_auto_ple_direct(o.ple_direct == 0 && opt_.ple_direct == 1);
++#endif
+     load_geometry();
+     {
+         const MetaValue* ga = gg_->get("general.architecture");
+@@ -22208,11 +22213,46 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
+     float* const r0 = r_;
+     const int64_t pos0 = pos_;
+-    const bool host = n_packs > 2;
++    float* tail = nullptr;
++#ifdef KVMEM_PREFILL_CUDA_VMM
++    // Only the ordinary per-layer read owns these two slots. Group reads
++    // use carry_map_ for their own state and return above.
++    static const bool keep_tail = prefill_enabled(
++        "KVMEM_POLY_PREFILL_RESIDUAL", "KVMEM_POLY_QWEN4_PREFILL_RESIDUAL");
++    const size_t bytes = prefill_tail_bytes(n_packs, part * sizeof(float));
++    if (bytes && keep_tail && memory_batch_ && !opt_.batch && !split_ && !carry_rows() &&
++        vmm_ && exp_ && !freeze_experts_) {
++        if (!carry_map_.base) {
++            try {
++                vmm_reserve(carry_map_, prefill_tail_limit);
++            } catch (const std::runtime_error&) {
++                // Address reservation is optional. Keep stream and cache errors visible.
++            }
++        }
++        if (carry_map_.base) {
++            const size_t before = arena_.mapped;
++            const size_t mapped = carry_map_.mapped;
++            const size_t cut = carry_cut_;
++            tail = carry_take(bytes, prefill_tail_limit);
++            // Windows headroom repayment can evict experts before carry_take
++            // records its own cut. Register the overlap once, even for a short
++            // prompt whose loan is returned by end_read().
++            if (tail && bytes > mapped && before > arena_.mapped)
++                carry_cut_ = std::max(carry_cut_, cut + std::min(bytes - mapped, before - arena_.mapped));
++        }
++        if (opt_.memory.verify)
++            std::fprintf(stderr, "KVMEM_POLY prefill_residual packs=%d resident_tail=%zu\n",
++                         n_packs, tail ? bytes : 0);
++    }
++#endif
++    const bool host = n_packs > 2 && !tail;
+     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
+         alloc_h_res(all, r_bytes);
+     const auto home = [&](int p) { return h_res_buf_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
+-    const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
++    const auto half = [&](int p) {
++        if (tail && p >= 2) return tail + size_t(p - 2) * part;
++        return r0 + size_t(p % 2) * part;
++    };
+     // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack
+     const auto fetch = [&](int p) {
+         ck(cudaMemcpyAsync(half(p), home(p), (size_t) packs_[(size_t) p].m * r_bytes, cudaMemcpyHostToDevice,
+@@ -22405,6 +22445,17 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+             if (m.state) m.state += card_raw_state_bytes();
+         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
+     }
++#ifdef KVMEM_PREFILL_CUDA_VMM
++    // Once the resident window fills, appends that fit in r_ need no loan.
++    // Release after synchronization and pointer restoration, before replay.
++    if (tail && pos0 + n == memory_->capacity() && opt_.memory.reserve <= 2u * unsigned(rows_)) {
++        const size_t before = arena_.mapped;
++        carry_give();
++        if (opt_.memory.verify)
++            std::fprintf(stderr, "KVMEM_POLY prefill_return arena_before=%zu arena_after=%zu pending=%zu\n",
++                         before, arena_.mapped, carry_cut_);
++    }
++#endif
+     if (n_co == 0 && n > 0) on_read_done(pos0, n);
+     pos_ = pos0 + n;
+     if (!draft_) draft_pos_ = pos_;
+diff --git a/engine/src/poly/kvmem_prefill.hpp b/engine/src/poly/kvmem_prefill.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbec2ae6134ad3a99c255acec57af9db45915f40
+--- /dev/null
++++ b/engine/src/poly/kvmem_prefill.hpp
+@@ -0,0 +1,30 @@
++// Shared KVMem prompt policy. No model, draft or decode-kernel dependencies.
++#pragma once
++
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++
++#if defined(STRATA_KVMEM) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && \
++    !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
++#define KVMEM_PREFILL_CUDA_VMM 1
++#endif
++
++namespace strata::poly {
++
++// The first preview used Qwen4-specific names for both shared controls.
++inline bool prefill_enabled(const char* name, const char* legacy) {
++    const char* value = std::getenv(name);
++    if (!value) value = std::getenv(legacy);
++    return !value || std::strcmp(value, "1") == 0;
++}
++
++// Two packs already fit in the native residual buffer. Bound the extra
++// allocation by bytes across models with different widths and stream counts.
++constexpr size_t prefill_tail_limit = size_t(1) << 30;
++constexpr size_t prefill_tail_bytes(int packs, size_t stride) {
++    return packs > 2 && stride <= prefill_tail_limit / size_t(packs - 2)
++               ? size_t(packs - 2) * stride : 0;
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index ec79e86e14ef5f05e4fe5b48e40875d7f91e36be..9b9ab38a1dfbf8b97bf6bf1a4d364277945d3904 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -14,6 +14,7 @@
+ #include "qwen4_backend.hpp"
+ #include "qwen4_batch.hpp"
+ #ifdef STRATA_KVMEM
++#include "kvmem_prefill.hpp"
+ #include "inkling2.hpp"
+ #include "kvmem/keep_bands.hpp"
+ #include "kvmem/launch_contract.hpp"
+@@ -1674,6 +1675,21 @@ struct Session {
+             }
+             if (managed && passive_capture_idx < passive_captures.size()) {
+                 const auto& seg = passive_captures[passive_capture_idx];
++                // The planner already clipped m at every mandatory boundary.
++                // Capture only the user span inside the first native text call.
++                static const bool join_query = strata::poly::prefill_enabled(
++                    "KVMEM_POLY_PREFILL_QUERY", "KVMEM_POLY_QWEN4_PREFILL_QUERY");
++                if (join_query && i == 0 && full_prefix && !layerwise && !pictures_any &&
++                    engine.sequences() == 1 && !resident_input && !tool_refresh_planned &&
++                    passive_captures.size() == 1 && seg.begin > 0 && seg.end <= m && seg.end <= engine.max_rows() &&
++                    seg.role == strata::poly::KvmemMemory::PassiveCaptureKind::UserTask &&
++                    !engine.memory().capture_query() && !engine.memory().replaying()) {
++                    engine.memory().begin_passive_query_capture(seg.begin, seg.end, seg.role);
++                    passive_capture_started = true;
++                    if (engine.memory_options().verify)
++                        std::fprintf(stderr, "KVMEM_POLY prefill_query begin=%lld end=%lld\n",
++                                     (long long) seg.begin, (long long) seg.end);
++                }
+                 if (!passive_capture_started && i < seg.begin) m = std::min(m, seg.begin - i);
+                 else if (passive_capture_started && i < seg.end) m = std::min(m, seg.end - i);
+             }
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 07a5cb608827dccf88b1e0ffe12197ca7cfbb795..ff88f868f702de0fd9627e0d531603aebdf02215 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -562,6 +562,7 @@ void Qwen4::load_geometry() {
+         std::getenv("STRATA_RDNA_Q80_WMMA")) features_.head = false;
+ #endif
+     fast_solo_ &= features_.any();
++    ple_prompt_ = {};
+     if (fast_solo_)
+         std::fprintf(stderr, "strata-poly: managed Qwen4 fast solo enabled (%s window %d)\n",
+                      dmtp ? "DMTP" : "MTP", opt_.window);
+@@ -704,7 +705,8 @@ void Qwen4::load_geometry() {
+             }
+         }
+         if (want_direct && have_loc) {
+-            size_t cache_rows = size_t(1) << 20;
++            constexpr size_t default_cache_rows = size_t(1) << 20;
++            size_t cache_rows = default_cache_rows;
+             if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
+                 char* end = nullptr;
+                 const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
+@@ -716,6 +718,31 @@ void Qwen4::load_geometry() {
+                     cache_rows = (size_t) parsed;
+                 }
+             }
++            const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
++#ifdef _WIN32
++            // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
++            // with it, and its chunks made 15% more SSD reads)
++            const bool read_ahead = ahead && ahead[0] == '1';
++#else
++            const bool read_ahead = !(ahead && ahead[0] == '0');
++#endif
++#ifdef STRATA_KVMEM
++            // Both automatic modes have already selected Direct. Honor forced
++            // Direct, custom cache budgets and active read-ahead.
++            if ((auto_ple_direct_ || opt_.ple_direct < 0) && !read_ahead && cache_rows == default_cache_rows &&
++                opt_.memory.budget && !opt_.batch && opt_.prompt_batch > 1 &&
++                q4_capabilities().buffered_ple && ple_table_rows_ <= UINT32_MAX &&
++                ple_row_bytes_ && ple_row_bytes_ <= 4096 &&
++                Q4Features::enabled("KVMEM_POLY_QWEN4_BUFFERED_PLE") &&
++                Q4Features::enabled("KVMEM_POLY_QWEN4_PREFILL_PLE")) {
++                try {
++                    ple_prompt_.init(ple_row_bytes_);
++                    cache_rows -= ple_prompt_.size();
++                } catch (const std::bad_alloc&) {
++                    ple_prompt_ = {};
++                }
++            }
++#endif
+             ple_reader_ = std::make_unique<strata::ngram::PleReader>();
+             std::string err;
+             if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
+@@ -724,14 +751,7 @@ void Qwen4::load_geometry() {
+                 ple_direct_ = true;
+                 std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
+                 drop_ple_mmap_pages(table_bytes, payload);
+-                const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+-#ifdef _WIN32
+-                // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
+-                // with it, and its chunks made 15% more SSD reads)
+-                ple_ahead_ = ahead && ahead[0] == '1';
+-#else
+-                ple_ahead_ = !(ahead && ahead[0] == '0');
+-#endif
++                ple_ahead_ = read_ahead;
+                 if (ple_ahead_)
+                     ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
+             } else {
+@@ -742,20 +762,22 @@ void Qwen4::load_geometry() {
+             }
+         }
+ #ifdef STRATA_KVMEM
+-        if (want_buffered_ple && have_loc) {
++        if (!ple_direct_) ple_prompt_ = {};
++        if ((want_buffered_ple || ple_prompt_.size()) && have_loc) {
+             auto reader = std::make_unique<DirectIoReader>();
+             std::string berr;
+             // The GGUF is already mapped. Overlapped buffered reads avoid serializing
+             // unbuffered I/O with faults on the same file, and FILE_FLAG_RANDOM_ACCESS avoids
+-            // Windows mmap readahead amplification during decode while prefill keeps mmap gather.
++            // Windows mmap readahead amplification for scattered reads.
+             if (reader->open(ple_path, berr, 4, /*mapped_elsewhere=*/true, DirectAccessHint::kRandom)) {
+                 buffered_ple_ = std::move(reader);
+                 buffered_ple_base_ = ple_off;
+                 if (opt_.memory.verify) buffered_ple_verify_ = table_bytes;
+                 std::fprintf(stderr, "strata-poly: managed Qwen4 %s PLE buffered reads enabled (%s prefill)\n",
+                              fast_batch_ ? "batch" : (fast_solo_ ? "solo" : "decode"),
+-                             ple_direct_ ? "direct" : "mmap");
++                             ple_prompt_.size() ? "buffered" : ple_direct_ ? "direct" : "mmap");
+             } else {
++                ple_prompt_ = {};
+                 std::fprintf(stderr, "strata-poly: Qwen4 buffered PLE reader unavailable (%s)\n", berr.c_str());
+             }
+         }
+@@ -1955,7 +1977,10 @@ size_t Qwen4::extra_bytes() const { return extra_bytes_; }
+ 
+ size_t Qwen4::host_extra_bytes() const {
+     if (!ple_reader_ || !ple_reader_->is_open() || ple_row_bytes_ == 0) return 0;
+-    const uint64_t cap = ple_reader_->cache_capacity();
++    uint64_t cap = ple_reader_->cache_capacity();
++#ifdef STRATA_KVMEM
++    cap += ple_prompt_.size();
++#endif
+     const size_t entry_bytes = ple_row_bytes_ + sizeof(uint32_t);
+     return cap <= (uint64_t) (SIZE_MAX / entry_bytes) ? (size_t) cap * entry_bytes : SIZE_MAX;
+ }
+@@ -4021,18 +4046,37 @@ void Qwen4::prefetch_ple(int32_t first, int32_t second) {
+ bool Qwen4::read_buffered_ple(const std::vector<uint32_t>& ids, size_t first) {
+     if (!buffered_ple_ || !h_ple_raw_ || ids.size() > h_ple_raw_rows_ * (size_t) ple_n_heads_) return false;
+     std::vector<DirectReadSpan> spans;
++    const bool prompt = in_read_ && !rows_of_ && !first && ple_prompt_.size();
+     spans.reserve(ids.size() - first);
+     for (size_t i = first; i < ids.size(); ++i) {
+         if (ids[i] >= ple_table_rows_) throw std::runtime_error("Qwen4 PLE row is outside the embedding table");
++        if (prompt && ple_prompt_.get(ids[i], h_ple_raw_ + i * ple_row_bytes_)) continue;
+         spans.push_back({buffered_ple_base_ + uint64_t(ids[i]) * ple_row_bytes_, ple_row_bytes_,
+                          h_ple_raw_ + i * ple_row_bytes_});
+     }
++    // Only sort prompt misses. Send one read per distinct row, then scatter
++    // to the original destinations after the entire batch has succeeded.
++    std::vector<std::pair<uint8_t*, const uint8_t*>> copies;
++    if (prompt && spans.size() >= 256) {
++        std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
++        size_t count = 0;
++        for (const auto& span : spans) {
++            if (count && span.offset == spans[count - 1].offset)
++                copies.emplace_back(span.dst, spans[count - 1].dst);
++            else
++                spans[count++] = span;
++        }
++        spans.resize(count);
++    }
+     std::string error;
+     if (!spans.empty() && !buffered_ple_->read_batch(spans.data(), spans.size(), error)) {
+         std::fprintf(stderr, "strata-poly: Qwen4 buffered PLE read failed (%s), using normal reader\n", error.c_str());
+         buffered_ple_.reset();
+         return false;
+     }
++    if (prompt) {
++        for (const auto& copy : copies) std::memcpy(copy.first, copy.second, ple_row_bytes_);
++    }
+     buffered_ple_rows_ += spans.size();
+     if (buffered_ple_verify_) {
+         for (size_t i = 0; i < ids.size(); ++i) {
+@@ -4045,6 +4089,10 @@ bool Qwen4::read_buffered_ple(const std::vector<uint32_t>& ids, size_t first) {
+         else
+             std::fprintf(stderr, "KVMEM_POLY batch_ple_verified rows=%zu\n", ids.size());
+     }
++    // Keep a failed verification out of the prompt cache if the caller retries.
++    if (prompt) {
++        for (const auto& span : spans) ple_prompt_.put(ids[(span.dst - h_ple_raw_) / ple_row_bytes_], span.dst);
++    }
+     return true;
+ }
+ #endif
+@@ -4254,7 +4302,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+         const size_t first = solo ? q4_ple_prefix(pending_ple_ids_.data(), pending_ple_ids_.size(),
+                                                   asked.data(), asked.size()) : 0;
+         pending_ple_ids_.clear();
+-        const bool fetched = (batched || solo || solo_dec) && read_buffered_ple(asked, first);
++        const bool prompt = memory_batch_ && !rows_of_ && n > 1 && ple_prompt_.size();
++        const bool fetched = (batched || solo || solo_dec || prompt) && read_buffered_ple(asked, first);
+ #else
+         constexpr bool fetched = false;
+ #endif
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index ea398d4e1ad60e841aa5e48dc3c8a0849f0d6b8c..bc714965b53f843cb1151ceb6257b074825b8b5b 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -16,6 +16,9 @@
+ #include "qwen4_kernels.hpp"
+ #include "qwen4_kv_nvfp4.hpp"
+ #include "qwen4_backend.hpp"
++#ifdef STRATA_KVMEM
++#include "qwen4_prefill.hpp"
++#endif
+ #include "qwen4_batch.hpp"
+ #include "qwen4_loop.hpp"
+ #include "strata/ngram/ple_reader.hpp"
+@@ -74,6 +77,7 @@ public:
+         if (!fast_solo_ || !memory_ready_ || in_step_ || split_ || loop_on() || mega_graph_ || df2_) return false;
+         return opt_.dmtp_dir.empty() ? (draft_ && !block_guess_ && !dmtp_) : bool(dmtp_);
+     }
++    void set_auto_ple_direct(bool enabled) { auto_ple_direct_ = enabled; }
+     bool fast_batch() const {
+         return fast_batch_ && memory_ready_ && in_step_ && !split_ && (!opt_.batch_mtp || memory_step_capture_) &&
+                !loop_on() && !df2_ && !dmtp_ && !mega_graph_;
+@@ -693,6 +697,8 @@ private:
+     /// (ple_ahead_raw_, ple_pr_) are freed.
+     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
+ #ifdef STRATA_KVMEM
++    Q4PromptRows ple_prompt_;
++    bool auto_ple_direct_ = false;
+     Q4Features features_;
+     bool fast_solo_ = false, fast_batch_ = false;
+ #ifdef KVMEM_Q4_HAS_TOPK
+diff --git a/engine/src/poly/qwen4_prefill.hpp b/engine/src/poly/qwen4_prefill.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c96047ade18130ab6af0a2ba4630aaa72b192af
+--- /dev/null
++++ b/engine/src/poly/qwen4_prefill.hpp
+@@ -0,0 +1,46 @@
++// Exact host-side PLE rows for one immutable Qwen4 table. Device policy lives
++// at model load. Neither hits nor duplicate reads change token/head order.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace strata::poly {
++
++class Q4PromptRows {
++    static constexpr unsigned bits = 19;
++    size_t width_ = 0;
++    std::vector<uint32_t> keys_;
++    std::vector<uint8_t> data_;
++
++    static size_t slot(uint32_t row) {
++        return uint32_t(row * 0x9e3779b9u) >> (32 - bits);
++    }
++
++public:
++    static constexpr size_t capacity = size_t(1) << bits;
++    size_t size() const { return keys_.size(); }
++
++    // Allocate only from the direct reader's default row budget. UINT32_MAX
++    // cannot be a valid index. An occupied slot with a different key is a miss.
++    void init(size_t width) {
++        data_.resize(capacity * width);
++        keys_.assign(capacity, UINT32_MAX);
++        width_ = width;
++    }
++    bool get(uint32_t row, uint8_t* dst) const {
++        const size_t i = slot(row);
++        if (keys_[i] != row) return false;
++        std::memcpy(dst, data_.data() + i * width_, width_);
++        return true;
++    }
++    void put(uint32_t row, const uint8_t* src) {
++        const size_t i = slot(row);
++        std::memcpy(data_.data() + i * width_, src, width_);
++        keys_[i] = row;
++    }
++};
++
++}  // namespace strata::poly

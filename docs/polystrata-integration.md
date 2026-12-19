@@ -618,6 +618,42 @@ paired `solo_refill` and `solo_drain` records, and the accepted frontier
 after a hold and resume. Run the explicit `poly_qwen4_solo_test` target
 on one device to compare GR and output projections against native operations.
 
+### Single-request prefill
+
+Managed prefill uses the capabilities of each read. GPU names, expert
+quantization, KV format, draft choice and fast decode kernels do not
+select these optimizations. Existing model and backend support rules
+still apply. The quality presets are unchanged.
+
+| Switch | When it runs |
+| --- | --- |
+| `KVMEM_POLY_PREFILL_QUERY` | A fresh text prefix and one passive user query fit in one native call. Capture only the requested rows. Keep the planner's limits for checkpoints, images and replay. Layerwise requests use their own boundaries. |
+| `KVMEM_POLY_PREFILL_RESIDUAL` | The CUDA per-layer reader needs more than two residual packs and can borrow up to 1 GiB via VMM. The existing host path handles larger or unavailable loans. Grouped reads keep their own storage. |
+| `KVMEM_POLY_QWEN4_PREFILL_PLE` | Windows automatically selects Direct for a Qwen4 PLE table. Read distinct missing rows in batches, scatter them in token order and use half of the existing row budget for exact prompt hits. Failed reads fall back to Direct for the entire batch. |
+
+Set a switch to `0` before starting the worker to turn off that path.
+The two shared switches accept the earlier `KVMEM_POLY_QWEN4_PREFILL_QUERY`
+and `KVMEM_POLY_QWEN4_PREFILL_RESIDUAL` names when the new names are
+unset. Disabling `KVMEM_POLY_QWEN4_BUFFERED_PLE` also disables prompt
+buffering. Both `STRATA_POLY_AUTO_PLE_DIRECT=1` and `STRATA_PLE_DIRECT=auto`
+can use buffering when their usual memory checks select Direct. Explicit
+`--ple-direct` and `--ple-mmap` keep their original behavior. Active
+read-ahead or a nondefault cache size takes precedence. Specifying the
+defaults (`STRATA_QWEN4_PLE_AHEAD=0` and `STRATA_PLE_CACHE_ROWS=1048576`)
+does not disable buffering. Other architectures do not allocate this cache.
+
+A loan ends with the prompt. When the resident window fills and the
+next appends fit in the two original slots, the worker can return it
+earlier. It accounts for the expert space released by that loan and
+checks current headroom before growing the cache. HIP memory policy
+and decode kernel eligibility are unchanged.
+
+Batch boundaries and CPU/GPU expert placement can change floating-point
+results. Greedy output can differ across runs. To inspect the actual
+paths, use `--kvmem-verify-transfers` in a validation run and look for
+`prefill_query`, `prefill_residual`, `prefill_return` and the PLE reader
+message. Avoid timing with transfer verification enabled.
+
 ### Windows HIP single-request decode (opt-in)
 
 Set `KVMEM_POLY_QWEN4_HIP_SOLO=1` before starting the HIP worker. Leave
