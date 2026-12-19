@@ -1,0 +1,1122 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 6fc51a4..9fbb1b8 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -469,6 +469,27 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+   else()
+     set(_strata_poly_driver CUDA::cuda_driver)
+   endif()
++  set(STRATA_NINFER_SOURCE_DIR "" CACHE PATH "Optional NInfer (Apache-2.0) source directory for Qwen4 SealKV CUDA kernels")
++  set(_strata_ninfer_dir "${STRATA_NINFER_SOURCE_DIR}")
++  if(NOT _strata_ninfer_dir AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../ninfer/src/ops/sparse_attention/sealed_runs.cuh")
++    set(_strata_ninfer_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../ninfer")
++  endif()
++  if(STRATA_ENABLE_CUDA AND _strata_ninfer_dir AND EXISTS "${_strata_ninfer_dir}/src/ops/sparse_attention/sealed_runs.cuh")
++    add_library(strata_poly_sealkv_obj OBJECT src/poly/qwen4_sealkv.cu)
++    set_target_properties(strata_poly_sealkv_obj PROPERTIES
++      CUDA_STANDARD 20
++      CUDA_STANDARD_REQUIRED ON
++      CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
++    target_include_directories(strata_poly_sealkv_obj PRIVATE
++      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
++      "${_strata_ninfer_dir}/include"
++      "${_strata_ninfer_dir}/src"
++      ${_strata_gpu_include_directories})
++    target_compile_definitions(strata_poly_sealkv_obj PRIVATE NINFER_TIER_AMPERE=1)
++    target_compile_options(strata_poly_sealkv_obj PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
++    target_sources(strata-poly PRIVATE $<TARGET_OBJECTS:strata_poly_sealkv_obj>)
++    target_compile_definitions(strata-poly PRIVATE STRATA_SEAL=1)
++  endif()
+   target_link_libraries(strata-poly PRIVATE strata_poly_kernels strata_poly_mmq strata_poly_xgrammar strata_kernels strata_spec strata_quant
+                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                            ${_strata_poly_driver}
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 6ecf2cd..63e23e5 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -5288,6 +5288,22 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
+     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
+     const bool qwen4 = name == "qwen4exp";
++    if (o.kv_format == KvFmt::kSk44 || o.kv_format == KvFmt::kSk42) {
++#ifndef STRATA_SEAL
++        throw std::invalid_argument("SealKV experimental support not compiled");
++#else
++        int did = 0, major = 0;
++        if (!qwen4 || o.batch || o.graphs || o.kv_grow || o.draft || o.window!=1 ||
++            cudaGetDevice(&did)!=cudaSuccess || cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,did)!=cudaSuccess || major<8)
++            throw std::invalid_argument("SealKV pilot requires Qwen4 on CUDA SM80+ without graphs or speculation");
++#ifdef STRATA_KVMEM
++        if(o.memory.budget && (!o.memory.layerwise() || !o.memory.indexer_query || !o.memory.indexer_raw ||
++            o.memory.disk_mib || o.memory.mtp || o.memory.block_tokens!=64 || o.memory.sink<64 ||
++            o.memory.recent<128 || o.memory.budget%64 || o.memory.reserve%64))
++            throw std::invalid_argument("SealKV requires Layerwise, qsa_indexer, indexer_raw, 64-token pages, sink>=64, recent>=128, RAM and no MTP");
++#endif
++#endif
++    }
+     if (!o.ple_gguf.empty() && !qwen4)
+         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
+ #ifdef STRATA_KVMEM
+@@ -5296,7 +5312,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+ #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+         throw std::invalid_argument("PolyStrata Layerwise requires CUDA");
+ #endif
+-        if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kNvfp4))
++        if (!qwen4 || (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kNvfp4 && o.kv_format != KvFmt::kSk44 && o.kv_format != KvFmt::kSk42))
+             throw std::invalid_argument("PolyStrata Layerwise requires qwen4exp and --kv fp16, q8_0 or nvfp4");
+         if (o.batch || o.expert_gpu >= 0 || !o.layer_split.empty())
+             throw std::invalid_argument("PolyStrata Layerwise requires one GPU and no --batch");
+@@ -6527,6 +6543,14 @@ void Engine::fill_expert_cache() {
+     }
+     std::sort(taken.begin(), taken.end(),
+               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
++#ifdef STRATA_SEAL
++    if(std::getenv("POLY_SEAL_BENCH")){
++        unsigned long long h=14695981039346656037ULL;
++        for(const auto &x:taken){h=(h^unsigned(x.il))*1099511628211ULL;h=(h^unsigned(x.e))*1099511628211ULL;}
++        std::fprintf(stderr,"SEAL_EXPERTS slots=%zu layout=%llx arena=%zu payload=%zu reserve=%zu free=%zu\n",
++                     taken.size(),h,arena,arena-room,reserve,free_b);
++    }
++#endif
+ #if !defined(STRATA_GPU_METAL)
+     // A layer's experts on the card leave the working set once they are uploaded, as the dense weights do
+     // (upload_as()): the CPU does not read them, and all of them held were most of the load's peak.
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 0d733f0..83ca727 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -80,7 +80,7 @@ struct KvFull : std::runtime_error {
+ /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
+ /// 2's: E4M3 codes and a float scale a head and row.  nvfp4 is Qwen4's native unrotated NVFP4-G16 (E2M1 4-bit values
+ /// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
+-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
++enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6, kSk44 = 7, kSk42 = 8 };
+ 
+ /// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
+ enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
+@@ -96,6 +96,8 @@ inline const char* kv_fmt_name(KvFmt fmt) noexcept {
+         case KvFmt::kInt8: return "int8";
+         case KvFmt::kInt8K: return "int8k";
+         case KvFmt::kNvfp4: return "nvfp4";
++        case KvFmt::kSk44: return "sk4v4";
++        case KvFmt::kSk42: return "sk4v2";
+         default: return "fp16";
+     }
+ }
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 398756f..4c69127 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -172,7 +172,9 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+     const bool q8 = !inkling && (engine.opt_.kv_format == KvFmt::kQ8_0 || engine.opt_.kv_format == KvFmt::kInt8 || engine.opt_.kv_format == KvFmt::kInt8K);
+     const bool mixed = !inkling && engine.opt_.kv_format == KvFmt::kInt8K;
+     const bool has_idx = std::any_of(planes_.begin(), planes_.end(), [](const KvmemPlane& p) { return p.idx_pool != nullptr; });
+-    layout.format = inkling_q4 ? "polystrata-inkling2-native-q4_0-v1" :
++    layout.format = engine.opt_.kv_format==KvFmt::kSk44 ? "polystrata-qwen4-sk4v4-runs-v1" :
++        engine.opt_.kv_format==KvFmt::kSk42 ? "polystrata-qwen4-sk4v2-runs-v1" :
++        inkling_q4 ? "polystrata-inkling2-native-q4_0-v1" :
+         inkling ? (fp8 ? "polystrata-inkling2-native-fp8-v1" :
+         inkling_q8 ? "polystrata-inkling2-native-q8_0-v1" : "polystrata-inkling2-native-f16-v1") :
+         gemma ? (mixed ? "polystrata-gemma4-native-int8k-v1" :
+@@ -182,7 +184,7 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+         q8 ? "polystrata-qwen35-native-q8_0-v1" : "polystrata-qwen35-native-f16-v1";
+     layout.version = 1;
+     layout.block_tokens = block_tokens;
+-    layout.alignment = (fp8 || has_idx) ? alignof(float) : alignof(uint16_t);
++    layout.alignment = (engine.opt_.kv_format == KvFmt::kSk44 || engine.opt_.kv_format == KvFmt::kSk42) ? 16 : ((fp8 || has_idx) ? alignof(float) : alignof(uint16_t));
+     const auto add = [&](uint32_t layer, kvmem::PayloadPlaneKind kind, void* pointer, uint64_t row, uint64_t alignment) {
+         require(pointer != nullptr, "KVMem native plane has no device allocation");
+         layout.planes.push_back({layer,kind,layout.record_bytes,row*block_tokens,alignment,row});
+@@ -200,6 +202,13 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+             const size_t row = inkling_q4 ? ink_kvq4_row(kv_heads_, dim_) : ink_kvq8_row(kv_heads_, dim_);
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.keys,row,alignof(uint16_t));
+             add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,row,alignof(uint16_t));
++        } else if(plane.sealed_key) {
++            require(block_tokens==64 && plane.key_page%64==0 && plane.value_page%64==0 &&
++                    plane.idx_block==4 && plane.idx_pool,"SealKV missing QSA planes");
++            using Kind=kvmem::PayloadPlaneKind;
++            add(plane.layer,Kind::Key,plane.sealed_key,plane.key_page/64,16);
++            add(plane.layer,Kind::Value,plane.sealed_value,plane.value_page/64,16);
++            add(plane.layer,Kind::RawKey,plane.idx_pool,size_t(plane.idx_dim)*sizeof(float)/4,alignof(float));
+         } else native_kv_planes(plane,key_width_,block_tokens,q8,mixed,add,
+                                 nvfp4 ? kv_nvfp4_bytes_per_row(kv_heads_, dim_) : 0);
+     }
+@@ -347,7 +356,7 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+             if (a.keys != b.keys || a.values != b.values || a.key_codes != b.key_codes ||
+                 a.value_codes != b.value_codes || a.key_scales != b.key_scales ||
+                 a.value_scales != b.value_scales || a.idx_pool != b.idx_pool ||
+-                a.key_nvfp4 != b.key_nvfp4 || a.value_nvfp4 != b.value_nvfp4) {
++                a.key_nvfp4 != b.key_nvfp4 || a.value_nvfp4 != b.value_nvfp4 || a.sealed_key!=b.sealed_key || a.sealed_value!=b.sealed_value) {
+                 parked_view_.reset();
+                 publish_archive();
+                 break;
+@@ -361,7 +370,10 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+     const bool q8 = !inkling && (format == KvFmt::kQ8_0 || format == KvFmt::kInt8 || format == KvFmt::kInt8K);
+     const bool mixed = !inkling && format == KvFmt::kInt8K;
+     for(const auto& p:planes_) {
+-        if (format == KvFmt::kNvfp4) {
++        if (p.sealed_key) {
++            payload_.push_back(p.sealed_key);
++            payload_.push_back(p.sealed_value);
++        } else if (format == KvFmt::kNvfp4) {
+             payload_.push_back(p.key_nvfp4);
+             payload_.push_back(p.value_nvfp4);
+         } else if(q8) {
+@@ -1452,7 +1464,11 @@ void KvmemMemory::copy_to_record(uint32_t id, kvmem::HostKvRecord& record, const
+     size_t offset=0;
+     for (const auto& plane:descriptor_.layout.planes) {
+         const size_t row=size_t(plane.token_stride);
+-        std::memcpy(dst+plane.offset,src+offset+at*row,size_t(b.valid_tokens)*row);
++        if (planes_.front().sealed_key && plane.kind!=kvmem::PayloadPlaneKind::RawKey) {
++            require(at%64==0,"Unaligned SealKV archive");
++            if(id && b.valid_tokens==64) std::memcpy(dst+plane.offset,src+offset+at*row,plane.bytes);
++            else std::memset(dst+plane.offset,0,plane.bytes);
++        } else std::memcpy(dst+plane.offset,src+offset+at*row,size_t(b.valid_tokens)*row);
+         offset+=size_t(rows)*row;
+     }
+     record.seal();
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 521363b..216db67 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -76,6 +76,8 @@ struct KvmemPlane {
+     uint32_t idx_heads = 0, idx_budget = 0;
+     uint8_t* key_nvfp4 = nullptr;
+     uint8_t* value_nvfp4 = nullptr;
++    uint8_t *sealed_key=nullptr, *sealed_value=nullptr;
++    uint32_t key_page=0, value_page=0;
+ };
+ 
+ struct StoredQueryTensor {
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+index a516281..aa1fb79 100644
+--- a/engine/src/poly/kvmem_layerwise.cpp
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -357,6 +357,12 @@ kvmem::ExecutionView PolyLayerwise::transfer(PolyLayerMap& v, const kvmem::Layer
+     }
+     v.pages.clear();
+     for (const auto& b : next.blocks) v.pages.push_back(b.block.id);
++    if(m.planes_.front().sealed_key && !v.pages.empty()){
++        const auto last=m.versions_.size()-1;
++        layer_check(v.pages.front()==0 && v.pages.back()==last &&
++            (last==0 || (v.pages.size()>=2 && v.pages[v.pages.size()-2]+1==last)),
++            "SealKV requires sink and contiguous tail on every layer");
++    }
+     ++v.version;
+     kvmem::ExecutionView actual;
+     actual.stamp=m.stamp_;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 6561d20..745c637 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -9175,6 +9175,10 @@ int main(int argc, char** argv) {
+             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
+             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
+             else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
++#ifdef STRATA_SEAL
++            else if (fmt == "sk4v4") o.kv_format = KvFmt::kSk44;
++            else if (fmt == "sk4v2") o.kv_format = KvFmt::kSk42;
++#endif
+             else {
+                 std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n",
+                              fmt.c_str());
+@@ -9567,6 +9571,16 @@ int main(int argc, char** argv) {
+         o.freeze_experts = true;
+         o.cpu_share = 0;
+     }
++#ifdef STRATA_SEAL
++    if (o.kv_format == KvFmt::kSk44 || o.kv_format == KvFmt::kSk42) {
++        if (want_serve || !images.empty() || lookup != 0 || o.batch || check || o.draft ||
++            o.window != 1 || o.graphs || o.kv_grow || o.kv_resident || o.kv_block_cache ||
++            !o.draft_model.empty() || !o.layer_split.empty() || o.basinkv || o.expert_gpu>=0) {
++            std::fprintf(stderr,"SealKV pilot requires single --tokens, --kv-whole --no-graphs --no-draft --lookup 0 --window 1 on one GPU\n");
++            return 2;
++        }
++    }
++#endif
+     if (o.kv_block_cache > 0 || kv_block_stage_arg >= 0) {
+         // The block cache has its own ring, like --basinkv has its own hot slab: --kv-resident keeps its meaning, so the two
+         // are not combined.
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 28c3906..2e21187 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -1065,6 +1065,9 @@ void Qwen4::load_layer(int il) {
+             for (int p = 0; p < passes; ++p) {
+                 slots_[(size_t) slot_of(il, p)].extra_off = extra_bytes_;
+                 extra_bytes_ += (size_t) (B.idx_block - 1) * (size_t) idx_dim_ * sizeof(float);
++#ifdef STRATA_SEAL
++                if(sealed())extra_bytes_+=2*poly_seal::edge_bytes;
++#endif
+             }
+             ++n_qsa_;
+             n_qsa_slots_ += passes;
+@@ -2058,6 +2061,18 @@ void Qwen4::upload_loop_adapter() {
+ }
+ 
+ void Qwen4::alloc_caches() {
++#ifdef STRATA_SEAL
++    if (sealed()) {
++        if (head_dim_!=256 || n_head_!=16 || n_kv_!=2 || draft_ || idx_top_k_!=2048 || qsa_sel_cap_!=2051)
++            throw std::runtime_error("SealKV pilot requires Qwen4-35B-A3B, D=256, GQA=16/2, QSA 2048/4, no draft");
++        const int pages = (cache_capacity()+63)/64;
++        const size_t bytes=poly_seal::scratch_bytes(pages);
++        // Reuse attention scratch after QSA selection and raw feedback.
++        // Never allocate a second 5.7 MiB workspace beside the scores.
++        std::fprintf(stderr,"SealKV fmt=%s active_pages=%d scratch=%zu edge_per_layer=%d\n",
++                       kv_fmt_name(opt_.kv_format),pages,bytes,2*poly_seal::edge_bytes);
++    }
++#endif
+     const int ring = kv_ring_alloc();
+     if (ring > 0 && !axes_)
+         std::fprintf(stderr, "strata-poly: Qwen4 KV resident: %d cells in VRAM, %d in pinned RAM\n",
+@@ -2152,6 +2167,21 @@ void Qwen4::alloc_caches() {
+             const bool hk_live = hk_cache() > 0;
+ #else
+             const bool hk_live = false;
++#endif
++#ifdef STRATA_SEAL
++            if(sealed()) {
++                if(B.idx_block!=4) throw std::runtime_error("SealKV pilot expects four-token QSA groups");
++                auto &c=S.seal;
++                c.kb=4; c.vb=(opt_.kv_format==KvFmt::kSk44?4:2);
++                c.pages=(cache_capacity()+63)/64;
++                c.k=(uint8_t*)kv_alloc(poly_seal::page_bytes(c.kb),64);
++                c.v=(uint8_t*)kv_alloc(poly_seal::page_bytes(c.vb),64);
++                c.ke=(uint8_t*)seq_alloc(poly_seal::edge_bytes,"SealKV edge K");
++                c.ve=(uint8_t*)seq_alloc(poly_seal::edge_bytes,"SealKV edge V");
++                zero_vram(c.k,size_t(c.pages)*poly_seal::page_bytes(c.kb));
++                zero_vram(c.v,size_t(c.pages)*poly_seal::page_bytes(c.vb));
++                zero_vram(c.ke,poly_seal::edge_bytes); zero_vram(c.ve,poly_seal::edge_bytes);
++            } else
+ #endif
+             if (codes) {
+                 S.k_codes = codes;
+@@ -2375,6 +2405,13 @@ void Qwen4::alloc_caches() {
+     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
++#ifdef STRATA_SEAL
++    if(sealed()){
++        if(score_floats_*sizeof(float)<poly_seal::scratch_bytes((cache_capacity()+63)/64))
++            throw std::runtime_error("SealKV workspace exceeds preallocated score storage");
++        seal_workspace_=score_;
++    }
++#endif
+ #endif
+ #ifdef KVMEM_Q4_HAS_TOPK
+     const int candidate_rows = fast_batch_ ? batch_rows() : (fast_solo_ ? opt_.window : 0);
+@@ -2883,6 +2920,14 @@ void Qwen4::init_memory() {
+                               uint32_t(b.idx_block > 0 ? b.idx_block : 0),
+                               uint32_t(b.idx_block > 0 ? idx_dim_ : 0),
+                               uint32_t(idx_heads_),uint32_t(idx_top_k_), s.k_nvfp4, s.v_nvfp4});
++#ifdef STRATA_SEAL
++            if(sealed()){
++                auto &plane=planes.back();
++                plane.sealed_key=s.seal.k;plane.sealed_value=s.seal.v;
++                plane.key_page=poly_seal::page_bytes(s.seal.kb);
++                plane.value_page=poly_seal::page_bytes(s.seal.vb);
++            }
++#endif
+         }
+     if (memory_) memory_->rebind(std::move(planes));
+     else memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_, attn_scale_, kv_rs_);
+@@ -4806,7 +4851,11 @@ void Qwen4::on_loaded() {
+ #if !defined(STRATA_USE_HIP)
+     q4_qsa_v3_warmup(device_);
+ #endif
+-    if (!basinkv_on() && kv_ring() == 0 && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
++    if (!basinkv_on() && kv_ring() == 0 && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255
++#ifdef STRATA_SEAL
++        && !sealed()
++#endif
++    ) {
+         const int n_seq = sequences();
+         std::vector<QsaSegSlot> h_slots((size_t) n_attn_slots_ * (size_t) n_seq);
+         for (const CacheSlot& S : slots_) {
+@@ -5626,6 +5675,10 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+         else store_ring(S, pos, n, k_, v_);
+         return;
+     }
++#ifdef STRATA_SEAL
++    // Delay the actual store until the matching query chunk to protect the Edge ring.
++    if (sealed()) return;
++#endif
+     const int kv_stride = n_kv_ * head_dim_;
+     if (nvfp4_kv()) {
+ #if !defined(STRATA_GPU_METAL)
+@@ -7179,6 +7232,21 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+ #endif
+         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
+     bool attn_gated_done = false;
++#ifdef STRATA_SEAL
++    poly_seal::Feedback seal_feedback{};
++    if(sealed() && (pos<compact || (pos-compact)%64))throw std::logic_error("SealKV requires aligned compact suffix");
++#ifdef STRATA_KVMEM
++    if(sealed() && memory_){
++        memory_capture_call(pos,n);
++        auto &cap=memory_feedback_.at(size_t(bound_));
++        if(!memory_->raw_indexer_feedback() && cap.last[6]>0){
++            auto dst=cap.mass+(memory_lw_stream_?0:size_t(B.memory_layer)*memory_lw_decode_samples_*memory_page_stride_);
++            seal_feedback={cap.config,cap.rows+(memory_lw_stream_?cap.sample_begin:0),dst,
++                           int(memory_page_stride_),int(cap.last[6]),0};
++        }
++    }
++#endif
++#endif
+ 
+ #if !defined(STRATA_GPU_SYCL)
+     if (tree_verify_ && d_tree_ && !use_qsa) {
+@@ -7251,6 +7319,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+         if (hk_rec) q_chunk = std::min(q_chunk, hk_rows_per_call());
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+         bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec;
++#ifdef STRATA_SEAL
++        if (sealed()) try_v3_fused = false;
++#endif
+         bool all_v3_fused = try_v3_fused;
+ #elif defined(STRATA_GPU_METAL)
+         bool try_metal_gated = q_wo && !hk_rec && q4_metal_qsa_merge_gate_q8_enabled();
+@@ -7290,6 +7361,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                         kvmem_qsa_raw_peaks(score_,max_blocks,int(c.last[6]),c.config,srows,dst,
+                             int(memory_page_stride_),int(opt_.memory.block_tokens),st_,qsa_sel_ids_,
+                             qsa_sel_count_,qsa_sel_cap_,off,m,B.idx_block,top_blocks);
++#ifdef STRATA_SEAL
++                    else if(sealed()) { /* sampled by the sealed attention below */ }
++#endif
+                     else kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, grid_rows, c.config, srows,
+                                         dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
+                                         qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_, S.k_nvfp4);
+@@ -7299,6 +7373,15 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                 memory_->trace_sparse(uint32_t(B.memory_layer), pos + off, m, qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_);
+ #endif
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
++#ifdef STRATA_SEAL
++            if(sealed()){
++                seal_feedback.offset=off;
++                poly_seal::attend(S.seal,seal_workspace_,q_+off*hq,k_+off*512,v_+off*512,
++                    att_+off*hq,int(compact+off),m,attn_scale_,qsa_sel_ids_,qsa_sel_count_,qsa_sel_cap_,st_,
++                    int((pos-compact)/64),seal_feedback);
++                continue;
++            }
++#endif
+             if (try_v3_fused) {
+                 const float* qg_sub = qg_ + (size_t) off * (2 * hq);
+                 void* q8_sub = q_wo ? (static_cast<uint8_t*>(q8_) + (size_t) off * (hq >> 5) * 36) : nullptr;
+@@ -7381,6 +7464,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+         attn_gated_done = all_metal_gated;
+ #endif
+ #if !defined(STRATA_GPU_METAL)
++#ifdef STRATA_SEAL
++    } else if (sealed()) {
++        poly_seal::attend(S.seal, seal_workspace_, q_, k_, v_, att_, int(compact), n, attn_scale_, nullptr, nullptr, 0, st_, int((pos - compact) / 64), seal_feedback);
++#endif
+     } else if (nvfp4_kv()) {
+         if (n >= kStageRows) {
+ #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+@@ -7431,6 +7518,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                 : 0;
+             const int grid_rows = (recording_ && !(per_layer && memory_lw_stream_))
+                 ? n : std::max(1, int(capture.last[6]));
++#ifdef STRATA_SEAL
++            if(!sealed())
++#endif
+             kvmem_page_mass(q_, S.keys, kq8, head_dim_, n_head_, n_kv_,
+                             grid_rows, capture.config, srows, capture.mass + offset,
+                             int(memory_page_stride_), per_layer ? 1 : n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
+@@ -11517,6 +11607,13 @@ void Qwen4::save_extra_only(uint8_t* dst) {
+         const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+         const int tail = (int) (pos_ % B.idx_block);
+         std::memset(edst, 0, (size_t) (B.idx_block - 1) * row_b);
++#ifdef STRATA_SEAL
++        if(sealed()){
++            auto edge=edst+(B.idx_block-1)*row_b;
++            ck(cudaMemcpyAsync(edge,S.seal.ke,poly_seal::edge_bytes,cudaMemcpyDeviceToHost,cs(st_)),"save Edge K");
++            ck(cudaMemcpyAsync(edge+poly_seal::edge_bytes,S.seal.ve,poly_seal::edge_bytes,cudaMemcpyDeviceToHost,cs(st_)),"save Edge V");
++        }
++#endif
+         for (int k = 0; k < tail; ++k) {
+             const int64_t pt = pos_ - tail + k;
+             const int slot = (int) (pt & (kIdxRawRing - 1));
+@@ -11556,6 +11653,13 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
+             const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+             const int tail = (int) (pos % B.idx_block);
+             std::memset(edst, 0, (size_t) (B.idx_block - 1) * row_b);
++#ifdef STRATA_SEAL
++        if(sealed()){
++            auto edge=edst+(B.idx_block-1)*row_b;
++            ck(cudaMemcpyAsync(edge,S.seal.ke,poly_seal::edge_bytes,cudaMemcpyDeviceToHost,cs(st_)),"save Edge K");
++            ck(cudaMemcpyAsync(edge+poly_seal::edge_bytes,S.seal.ve,poly_seal::edge_bytes,cudaMemcpyDeviceToHost,cs(st_)),"save Edge V");
++        }
++#endif
+             for (int k = 0; k < tail; ++k) {
+                 const int64_t pt = pos - tail + k;
+                 const int slot = (int) (pt & (kIdxRawRing - 1));
+@@ -11583,6 +11687,14 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
+         const uint8_t* esrc = src + S.extra_off;
+         const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+         const int tail = (int) (pos % B.idx_block);
++#ifdef STRATA_SEAL
++        if(sealed()){
++            auto edge=esrc+(B.idx_block-1)*row_b;
++            h2d(S.seal.ke,edge,poly_seal::edge_bytes);
++            h2d(S.seal.ve,edge+poly_seal::edge_bytes,poly_seal::edge_bytes);
++            copied=true;
++        }
++#endif
+         for (int k = 0; k < tail; ++k) {
+             const int64_t p = pos - tail + k;
+             const int slot = (int) (p & (kIdxRawRing - 1));
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index d9ce498..265858c 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -17,6 +17,9 @@
+ #include "ple_warmer.hpp"
+ #include "qwen4_kernels.hpp"
+ #include "qwen4_kv_nvfp4.hpp"
++#ifdef STRATA_SEAL
++#include "qwen4_sealkv.hpp"
++#endif
+ #include "qwen4_backend.hpp"
+ #ifdef STRATA_KVMEM
+ #include "qwen4_prefill.hpp"
+@@ -394,7 +397,14 @@ private:
+ 
+     /// Mutable recurrent / KV / QSA / BasinKV state for one `(layer, pass)` application.
+     /// When looping is off (`!loop_on()`), `slots_[il]` corresponds 1:1 with `blocks_[il]`.
++#ifdef STRATA_SEAL
++    void *seal_workspace_ = nullptr;
++    bool sealed() const {return opt_.kv_format == KvFmt::kSk44 || opt_.kv_format == KvFmt::kSk42;}
++#endif
+     struct CacheSlot {
++#ifdef STRATA_SEAL
++        poly_seal::Cache seal{};
++#endif
+         int il = 0;
+         int pass = 0;
+         size_t extra_off = 0;      ///< byte offset in extra_bytes() for incomplete raw indexer tail
+diff --git a/engine/src/poly/qwen4_sealkv.cu b/engine/src/poly/qwen4_sealkv.cu
+new file mode 100644
+index 0000000..03a351d
+--- /dev/null
++++ b/engine/src/poly/qwen4_sealkv.cu
+@@ -0,0 +1,107 @@
++// SPDX-License-Identifier: Apache-2.0
++// Adapted from Dao-AILab/sealkv-kv-quant-inference and iamwavecut/ninfer-all (Apache-2.0).
++#include "qwen4_sealkv.hpp"
++#include "qwen4_sealkv_kernels.cuh"
++#include <stdexcept>
++
++namespace poly_seal {
++using namespace ninfer;
++using namespace ninfer::ops;
++using namespace ninfer::ops::sealed;
++constexpr int H=16, KV=2, DIM=256, chunk=64, cap=512;
++constexpr int edge=64*258;
++static_assert(edge==sealed_kv_edge_page_bytes(DIM));
++static_assert(page_bytes(4)==2*sealed_page_bytes(4,DIM));
++static_assert(page_bytes(2)==2*sealed_page_bytes(2,DIM));
++struct alignas(256) Scratch {
++    __nv_bfloat16 q[chunk*H*DIM], out[chunk*H*DIM];
++    float sums[8*36*H*DIM];
++    float4 stats[8*36*H];
++    int selected[chunk*cap], counts[chunk], start, dropped;
++};
++size_t scratch_bytes(int pages){return sizeof(Scratch);}
++static void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
++void init(void*,int,void*) {}
++#include "qwen4_sealkv_feedback.cuh"
++__global__ void stage(Cache c,Scratch *s,const float *q,const float *k,const float *v,int first,
++                      const int *ids,const int *count,int stride,int dropped){
++    int t=blockIdx.x, lane=threadIdx.x%32, w=threadIdx.x/32;
++    int p=first+t, page=sealed_kv_edge_index(p/64?p/64+dropped:0);
++    if(t==0 && threadIdx.x==0){s->start=first;s->dropped=dropped;}
++    if(w<4){
++        bool val=w>=KV;
++        int h=w%KV;
++        uint8_t *dst=(val?c.ve:c.ke)+(h*4+page)*edge;
++        store_edge_row<DIM>(Rows{val?v:k,RowType::Fp32},t*KV+h,val,ValueOrder::Runs,p%64,dst,nullptr,lane);
++    }
++    for(int i=threadIdx.x;i<H*DIM;i+=blockDim.x)
++        s->q[t*H*DIM+i]=__float2bfloat16_rn(q[t*H*DIM+i]);
++    // Qwen4 selector emits complete aligned blocks in position order followed by
++    // the causal suffix. NInfer's own=true adds that incomplete run exactly once.
++    int n=(count?count[t]:p+1)/4;
++    if(!threadIdx.x)s->counts[t]=n;
++    for(int i=threadIdx.x;i<n;i+=blockDim.x)
++        s->selected[t*cap+i]=ids?ids[t*stride+4*i]/4:i;
++}
++__global__ void convert(const __nv_bfloat16 *in,float *out,int n){
++    int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if(i<n)out[i]=__bfloat162float(in[i]);
++}
++// One launch for both roles at each phase. The CTA never mixes K and V.
++template<int VB,bool Stats> __global__ void pair_seal(Cache c,int page,int dropped){
++    int h=blockIdx.x & 1;
++    int slot=sealed_kv_edge_index(page+dropped);
++    if(blockIdx.x<2){
++        auto src=c.ke+(4*h+slot)*edge;
++        auto dst=c.k+(page*2+h)*SealedPage<4>::bytes(256);
++        if constexpr(Stats)seal_statistics<256,4,false,ValueOrder::Runs>(src,dst);
++        else seal_codes<256,4,false,ValueOrder::Runs>(src,dst,blockIdx.z*32);
++    }else{
++        auto src=c.ve+(4*h+slot)*edge;
++        auto dst=c.v+(page*2+h)*SealedPage<VB>::bytes(256);
++        if constexpr(Stats)seal_statistics<256,VB,true,ValueOrder::Runs>(src,dst);
++        else seal_codes<256,VB,true,ValueOrder::Runs>(src,dst,blockIdx.z*32);
++    }
++}
++template<int KB,int VB,bool Split> static void run(SparseCall a,SparseCache c,Scratch *s,cudaStream_t stream){
++    Caches<Split> caches{};
++    for(int t=0;t<(Split?a.tokens:1);++t){caches.of[t]=c;caches.of[t].offset=t;}
++    Partials tmp{};
++    tmp.sums=s->sums; tmp.stats=s->stats;
++    sparse_runs_kernel<Split?1:2,KB,VB,Split><<<dim3(a.tokens,KV,Split?kSplits:1),kThreads,0,stream>>>(a,caches,tmp,s->out);
++    if constexpr(Split)
++        sparse_merge_kernel<<<a.tokens*H,kReduceWarps*32,0,stream>>>(tmp,a.tokens*H,nullptr,s->out);
++}
++template<int KB,int VB> static void execute(Cache c,Scratch *s,const float *q,const float *k,
++        const float *v,float *out,int first,int n,float scale,const int *ids,const int *count,int stride,cudaStream_t stream,int dropped,Feedback f){
++    stage<<<n,256,0,stream>>>(c,s,q,k,v,first,ids,count,stride,dropped);
++    SparseCall a{};
++    a.q=s->q;a.selected=s->selected;a.counts=s->counts;a.stride=cap;a.own=true;
++    a.scale=scale;a.tokens=n;a.kv_heads=KV;a.group=H/KV;a.format={KB,VB,ValueOrder::Runs};
++    SparseCache cache{&s->start,0,c.k,c.v,&s->dropped,c.ke,c.ve};
++    if(n<=8)run<KB,VB,true>(a,cache,s,stream);
++    else run<KB,VB,false>(a,cache,s,stream);
++    convert<<<n*H,256,0,stream>>>(s->out,out,n*H*DIM);
++    if(f.samples)feedback_mass<<<dim3(H,f.samples),256,0,stream>>>(c,f,q,ids,count,stride,n,scale,dropped);
++    // This prototype only accepts committed, contiguous rows. A chunk of at
++    // most 64 cannot read its freshly completed page as a sealed one.
++    if((first+n)/64>first/64 && first/64>0){
++        pair_seal<VB,true><<<4,256,0,stream>>>(c,first/64,dropped);
++        pair_seal<VB,false><<<dim3(4,1,8),32,0,stream>>>(c,first/64,dropped);
++    }
++}
++void attend(const Cache &c,void *tmp,const float *q,const float *k,const float *v,float *out,
++        int pos,int rows,float scale,const int *ids,const int *counts,int stride,void *stream,int dropped,Feedback f){
++    if(dropped<0 || (dropped && pos<128) || pos<0 || rows<1 || pos+rows>c.pages*64 || (ids==nullptr)!=(counts==nullptr) ||
++       (ids?stride>2051:pos+rows>2051) || c.kb!=4 || (c.vb!=2 && c.vb!=4))
++        throw std::runtime_error("Unsupported SealKV shape");
++    for(int i=0;i<rows;i+=chunk) {
++        int n=std::min(chunk,rows-i);
++        auto call=c.vb==2?execute<4,2>:execute<4,4>;
++        call(c,(Scratch*)tmp,q+i*H*DIM,k+i*KV*DIM,v+i*KV*DIM,out+i*H*DIM,pos+i,n,scale,
++             ids?ids+i*stride:nullptr,counts?counts+i:nullptr,stride,(cudaStream_t)stream,dropped,f);
++        f.offset+=n;
++        check(cudaGetLastError());
++    }
++}
++}
+diff --git a/engine/src/poly/qwen4_sealkv.hpp b/engine/src/poly/qwen4_sealkv.hpp
+new file mode 100644
+index 0000000..fc4f32e
+--- /dev/null
++++ b/engine/src/poly/qwen4_sealkv.hpp
+@@ -0,0 +1,22 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++// Experimental Qwen4 D=256, 16 queries, 2 KV heads. All buffers owned by PolyStrata.
++namespace poly_seal {
++struct Cache {
++    uint8_t *k, *v, *ke, *ve;
++    int kb, vb, pages;
++};
++constexpr int edge_bytes=2*4*64*258;
++constexpr int page_bytes(int bits){return 2*64*(bits==4?139:75);}
++struct Feedback {
++    const int64_t *cfg=nullptr;
++    const int *sample=nullptr;
++    float *mass=nullptr;
++    int page_stride=0, samples=0, offset=0;
++};
++size_t scratch_bytes(int pages);
++void init(void *scratch,int pages,void *stream);
++void attend(const Cache &cache,void *scratch,const float *q,const float *k,const float *v,
++            float *out,int pos,int rows,float scale,const int *ids,const int *counts,int stride,void *stream,int dropped_pages=0,Feedback feedback={});
++}
+diff --git a/engine/src/poly/qwen4_sealkv_feedback.cuh b/engine/src/poly/qwen4_sealkv_feedback.cuh
+new file mode 100644
+index 0000000..09ca86d
+--- /dev/null
++++ b/engine/src/poly/qwen4_sealkv_feedback.cuh
+@@ -0,0 +1,66 @@
++// Qwen4 SK4V4 and SK4V2 share a 4-bit key plane. Reconstruct just the key
++// dimensions sampled by KVMem's output-pressure policy, without a shadow pool.
++__device__ float key_value(Cache c,int i,int head,int d,int query,int dropped) {
++    int page=i/64, row=i%64;
++    if(!page || page>=sealed_kv_window_page(query)) {
++        const auto* ptr=c.ke+(4*head+sealed_kv_edge_index(page?page+dropped:0))*edge;
++        float unit=__bfloat162float(((const __nv_bfloat16*)(ptr+64*DIM))[row_scale_index(row)]);
++        return (int(ptr[decoded_key_byte(DIM,row,d)])-128)*unit;
++    }
++    using L=SealedPage<4>;
++    const auto *ptr=c.k+(page*2+head)*L::bytes(DIM);
++    auto r=row_place(row);
++    int chain=r.tile*32+4*r.gid+((d>>2)&3),step=d>>5;
++    auto *words=(const unsigned*)ptr;
++    unsigned x=words[key_chain_word<Code4>(chain,step)];
++    unsigned prev=words[key_chain_word<Code4>(chain,(step+7)%8)],decoded[2];
++    decode_word(Code4{},x,step?prev:chain_wrap(prev),decoded);
++    int resid=int((decoded[(d>>4)&1]>>(8*(d&3)))&255u)-128;
++    int nibble=key_mean_nibble(DIM,row/16,d);
++    int mean=int((ptr[L::means_at(DIM)+nibble/2]>>((nibble&1)*4))&15)-8;
++    return resid*__bfloat162float(((const __nv_bfloat16*)(ptr+L::row_scales_at(DIM)))[row_scale_index(row)])+
++            mean*__bfloat162float(((const __nv_bfloat16*)(ptr+L::mean_scales_at(DIM)))[row/16]);
++}
++
++__global__ void feedback_mass(Cache c,Feedback f,const float *q,const int *ids,const int *counts,
++                             int stride,int n,float scale,int dropped) {
++    if(blockIdx.y>=f.cfg[6])return;
++    int sample=int(f.cfg[5])+int(blockIdx.y);
++    int rel=f.sample[sample], row=rel-int(f.cfg[0]-f.cfg[2]);
++    int local=row-f.offset;
++    if(rel<0||rel>=f.cfg[3]||local<0||local>=n)return;
++    int head=blockIdx.x,query=int(f.cfg[1])+row;
++    int lane=threadIdx.x%32,warp=threadIdx.x/32;
++    int count=ids?counts[local]:query+1;
++    __shared__ float query_rot[256],logits[2051],buf[8],top,den;
++    if(!warp){
++        float a[8];
++        for(int j=0;j<8;j++)a[j]=q[(local*H+head)*DIM+32*j+lane];
++        rotate_row<DIM>(a,lane);
++        for(int j=0;j<8;j++)query_rot[32*j+lane]=a[j];
++    }
++    __syncthreads();
++    float best=-CUDART_INF_F;
++    for(int j=warp;j<count;j+=8){
++        int id=ids?ids[local*stride+j]:j;
++        float dot=0;
++        for(int d=lane;d<256;d+=32)dot+=query_rot[d]*key_value(c,id,head/8,d,query,dropped);
++        for(int k=16;k;k>>=1)dot+=__shfl_down_sync(0xffffffff,dot,k);
++        if(!lane){logits[j]=dot*scale;best=fmaxf(best,dot*scale);}
++    }
++    if(!lane)buf[warp]=best;
++    __syncthreads();
++    if(threadIdx.x==0){top=buf[0];for(int i=1;i<8;i++)top=fmaxf(top,buf[i]);}
++    __syncthreads();
++    float sum=0;
++    for(int j=threadIdx.x;j<count;j+=256){logits[j]=expf(logits[j]-top);sum+=logits[j];}
++    for(int k=16;k;k>>=1)sum+=__shfl_down_sync(0xffffffff,sum,k);
++    if(!lane)buf[warp]=sum;
++    __syncthreads();
++    if(threadIdx.x==0){den=0;for(int i=0;i<8;i++)den+=buf[i];den*=H;}
++    __syncthreads();
++    for(int j=threadIdx.x;j<count;j+=256){
++        int id=ids?ids[local*stride+j]:j;
++        atomicAdd(f.mass+size_t(sample)*f.page_stride+id/64,logits[j]/den);
++    }
++}
+diff --git a/engine/src/poly/qwen4_sealkv_kernels.cuh b/engine/src/poly/qwen4_sealkv_kernels.cuh
+new file mode 100644
+index 0000000..163fcf9
+--- /dev/null
++++ b/engine/src/poly/qwen4_sealkv_kernels.cuh
+@@ -0,0 +1,405 @@
++// Derived from iamwavecut/ninfer-all 5d61a1a2373f0cfa718371d9247914a8f4b6eec8 (Apache-2.0). Runtime dispatch replaced by PolyStrata adapters.
++// ninfer::ops::sealed - sealing pages whose edge rows lie in the edge store: the Program calls it
++// once a sequence's committed rows fill a page (docs/maintainer/sealed-kv.md).
++#include "ops/kv_cache/sealed/seal.cuh"
++
++#include "core/device_launch.h" // CUDA_CHECK
++#include "ops/common/load_kernel.h"
++#include "ops/kv_cache/sealed/launch.h"
++
++#include <stdexcept>
++
++namespace ninfer::ops::sealed {
++
++namespace {
++
++struct Jobs {
++    SealJob job[kSealJobs];
++};
++
++template <int D, int Bits, bool Values, ValueOrder Order>
++__global__ void __launch_bounds__(D) seal_statistics_kernel(Jobs jobs, std::int64_t source_stride) {
++    const int head    = static_cast<int>(blockIdx.x);
++    const SealJob job = jobs.job[blockIdx.y];
++    seal_statistics<D, Bits, Values, Order>(
++        job.source + source_stride * head,
++        job.destination + static_cast<std::int64_t>(SealedPage<Bits>::bytes(D)) * head);
++}
++
++template <int D, int Bits, bool Values, ValueOrder Order>
++__global__ void __launch_bounds__(kLanes) seal_codes_kernel(Jobs jobs, std::int64_t source_stride) {
++    const int head    = static_cast<int>(blockIdx.x);
++    const SealJob job = jobs.job[blockIdx.y];
++    seal_codes<D, Bits, Values, Order>(
++        job.source + source_stride * head,
++        job.destination + static_cast<std::int64_t>(SealedPage<Bits>::bytes(D)) * head,
++        static_cast<int>(blockIdx.z) * kLanes);
++}
++
++} // namespace
++
++}
++// ninfer::ops::sealed - the sparse attention of Qwen3.8-Flash-Next and Qwen4 over a sealed KV cache
++// (contract in include/ninfer/ops/sparse_attention.h, formats in docs/maintainer/sealed-kv.md).
++//
++// A query's list, at most 512 selected blocks of four positions and its own incomplete one, passes
++// the query heads of one KV head in tiles of sixteen runs, each by one warp: the runs of sealed
++// pages first, then those of edge pages, which are the sequence's first page and the one to two
++// before the query. A tile is a page to the products of dense attention (row_tile.cuh); the runs'
++// code words go from the pool through registers into them. Up to eight queries spread their tiles
++// over nine CTAs and a second launch merges the warps' partial softmaxes; in wider calls one CTA of
++// four warps takes a query and KV head whole.
++//
++// Mistral 5 reads up to 2048 single positions a query: its list holds their blocks, each with a mask
++// of the rows read, and no own block apart; a tile's rows outside the masks score nothing.
++#include "ops/sparse_attention/sealed.h"
++
++#include "core/arena.h"
++#include "core/device_launch.h"
++#include "core/layout.h"
++#include "ops/common/device_limits.h"
++#include "ops/common/load_kernel.h"
++#include "ops/common/math.h"
++#include "ops/common/warp.cuh"
++#include "ops/softmax_attention/dense/sealed/prepare.cuh"
++#include "ops/softmax_attention/dense/sealed/reduce.cuh"
++#include "ops/softmax_attention/dense/sealed/row_tile.cuh"
++#include "ops/sparse_attention/sealed_runs.cuh"
++
++#include <math_constants.h>
++
++#include <algorithm>
++#include <stdexcept>
++#include <utility>
++
++namespace ninfer::ops::sealed {
++namespace {
++
++constexpr int D           = kRunDim;
++constexpr int kPageBlocks = kPageRows / 4; // selected blocks a page, the runs of a tile
++constexpr int kWarps      = 4;
++constexpr int kThreads    = kWarps * 32;
++// 513 runs in two kinds of tiles take at most 33, a few more than the warps of the split CTAs; 2048
++// take up to 130, four times as many.
++constexpr int kSplits = 9;
++
++// The query's list: blocks [0, sink) of the sequence's first page, [sink, window) of sealed pages,
++// [window, count) of later edge pages, then its own incomplete block, if `own`.
++struct List {
++    const int* blocks;
++    const std::uint8_t* masks; // null: every row of a block
++    int sink;
++    int window;
++    int count;
++    int position;
++    bool own;
++
++    __device__ __forceinline__ int own_rows() const { return own ? (position + 1) & 3 : 0; }
++
++    __device__ __forceinline__ int sealed_runs() const { return window - sink; }
++
++    __device__ __forceinline__ int edge_runs() const {
++        return sink + count - window + (own_rows() != 0 ? 1 : 0);
++    }
++
++    // The entry of the list's edge run `j`; `count` for the own block.
++    __device__ __forceinline__ int edge_entry(int j) const {
++        const int at = j < sink ? j : window + j - sink;
++        return at < count ? at : count;
++    }
++
++    // The block of the list's edge run `j`.
++    __device__ __forceinline__ int edge_block(int j) const {
++        const int at = edge_entry(j);
++        return at < count ? blocks[at] : (position + 1) >> 2;
++    }
++
++    // The rows of a tile that its runs' masks read, bit 4 r + j for row j of run r: lane r < 16
++    // holds entry `entry` of run r (`count` for the own block).
++    __device__ __forceinline__ std::uint64_t visible(int entry, int lane) const {
++        if (masks == nullptr) { return ~std::uint64_t{0}; }
++        const unsigned own_mask = lane < 16 && entry < count ? masks[entry] & 15U : 15U;
++        std::uint64_t rows      = 0;
++#pragma unroll
++        for (int r = 0; r < 16; ++r) {
++            rows |= static_cast<std::uint64_t>(__shfl_sync(0xffffffffu, own_mask, r)) << (4 * r);
++        }
++        return rows;
++    }
++};
++
++// The caches of a split call's queries, or a wider call's one.
++template <bool Split>
++struct Caches {
++    SparseCache of[Split ? kSparseSplitTokens : 1];
++};
++
++template <int Sets, int KeyBits, int ValueBits, bool Split>
++__global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
++    sparse_runs_kernel(SparseCall call, Caches<Split> caches, Partials partials,
++                       __nv_bfloat16* __restrict__ out) {
++    constexpr int kRows = 8 * Sets;
++    __shared__ __align__(16) std::uint8_t query_bytes[16 * D];
++    __shared__ float query_scale[16];
++    __shared__ int query_sum[16];
++    __shared__ int below[2][kWarps];
++    __shared__ SparseCache held;
++    __shared__ float merged[Split ? 1 : kRows][Split ? 1 : D];
++    __shared__ float stats[Split ? 1 : kWarps][3][16];
++
++    const int lane       = static_cast<int>(threadIdx.x) & 31;
++    const int warp       = static_cast<int>(threadIdx.x) >> 5;
++    const int t          = static_cast<int>(blockIdx.x);
++    const int head       = static_cast<int>(blockIdx.y) / call.head_groups;
++    const int head_group = static_cast<int>(blockIdx.y) % call.head_groups;
++    const int q_heads    = call.kv_heads * call.head_groups * call.group;
++    // The call's query row of the CTA's first.
++    const int group_row = ((t * call.kv_heads + head) * call.head_groups + head_group) * call.group;
++
++    List list;
++    list.position = *caches.of[Split ? t : 0].first + (Split ? caches.of[t].offset : t);
++    // A pointer of the query's cache. A split call reads it from shared memory at each tile, so
++    // that the registers hold the tile's work; a wider call's is a kernel parameter.
++    if (Split && threadIdx.x == 0) { held = caches.of[t]; }
++    const auto cache = [&]<class T>(T* SparseCache::* pointer) -> T* {
++        if constexpr (Split) {
++            return *const_cast<T* const volatile*>(&(held.*pointer));
++        } else {
++            return caches.of[0].*pointer;
++        }
++    };
++    list.count            = call.counts[t];
++    list.blocks           = call.selected + static_cast<std::int64_t>(t) * call.stride;
++    list.masks = call.masks ? call.masks + static_cast<std::int64_t>(t) * call.stride : nullptr;
++    list.own   = call.own;
++    const int window_page = sealed_kv_window_page(list.position);
++    {
++        int sink = 0, window = 0;
++        for (int i = static_cast<int>(threadIdx.x); i < list.count; i += kThreads) {
++            const int block = list.blocks[i];
++            sink += block < kPageBlocks ? 1 : 0;
++            window += block < window_page * kPageBlocks ? 1 : 0;
++        }
++        sink   = warp_sum(sink);
++        window = warp_sum(window);
++        if (lane == 0) {
++            below[0][warp] = sink;
++            below[1][warp] = window;
++        }
++    }
++    for (int row = warp; row < 16; row += kWarps) {
++        if (row < call.group) {
++            store_query_row<D>(Rows{call.q, RowType::Bf16}, group_row + row,
++                               Queries{query_bytes, query_scale, query_sum}, 0, row, call.scale,
++                               lane);
++        } else if (lane == 0) {
++            query_scale[row] = 0.0F;
++            query_sum[row]   = 0;
++        }
++    }
++    __syncthreads();
++    list.sink   = below[0][0] + below[0][1] + below[0][2] + below[0][3];
++    list.window = below[1][0] + below[1][1] + below[1][2] + below[1][3];
++
++    RowTile<D, Sets> rows;
++    rows.clear();
++    bool used[Sets];
++#pragma unroll
++    for (int r = 0; r < Sets; ++r) {
++        const int row       = (lane >> 2) + 8 * r;
++        used[r]             = row < call.group;
++        rows.query_scale[r] = query_scale[row];
++        rows.query_sum[r]   = query_sum[row];
++    }
++    const QueryTile<D, false> query{SharedBytes{smem_addr(query_bytes)}};
++    const int none[Sets]  = {};
++    const int sealed_runs = list.sealed_runs(), edge_runs = list.edge_runs();
++    const int sealed_tiles = (sealed_runs + kPageBlocks - 1) / kPageBlocks;
++    const int tiles        = sealed_tiles + (edge_runs + kPageBlocks - 1) / kPageBlocks;
++    const int step         = Split ? kSplits * kWarps : kWarps;
++    for (int i = (Split ? static_cast<int>(blockIdx.z) * kWarps : 0) + warp; i < tiles; i += step) {
++        const bool coded = i < sealed_tiles;
++        const int first  = (coded ? i : i - sealed_tiles) * kPageBlocks;
++        const int runs   = min(kPageBlocks, (coded ? sealed_runs : edge_runs) - first);
++        // The last edge run may be the query's own, of fewer rows.
++        const bool own = !coded && list.own_rows() != 0 && first + runs == edge_runs;
++        const int live = own ? 4 * (runs - 1) + list.own_rows() : 4 * runs;
++        int last[Sets];
++#pragma unroll
++        for (int r = 0; r < Sets; ++r) { last[r] = used[r] ? live - 1 : -1; }
++        // Places past the list repeat its last run, whose rows there are hidden.
++        int run[kBlocks];
++        if (coded) {
++            
++            const std::uint64_t visible =
++                list.visible(list.sink + first + min(lane & 15, runs - 1), lane);
++#pragma unroll
++            for (int b = 0; b < kBlocks; ++b) {
++                run[b] = list.blocks[list.sink + first + min(4 * b + (lane & 3), runs - 1)];
++            }
++#pragma unroll
++            for (int b = 0; b < kBlocks; ++b) {
++                run[b] = ((run[b] >> 4) * call.kv_heads + head) * kPageBlocks +
++                         (run[b] & (kPageBlocks - 1));
++            }
++            CodedRuns<KeyBits, ValueBits> page;
++            page.key_pages   = cache(&SparseCache::key_pages);
++            page.value_pages = cache(&SparseCache::value_pages);
++            page.runs.set(run, lane);
++            rows.visit(page, query, page, 8, last, lane, NoBias{}, 0, none, visible);
++        } else {
++            const std::uint64_t visible =
++                list.visible(list.edge_entry(first + min(lane & 15, runs - 1)), lane);
++            const int window_first = sealed_kv_window_page(*cache(&SparseCache::first));
++#pragma unroll
++            for (int b = 0; b < kBlocks; ++b) {
++                const int block = list.edge_block(first + min(4 * b + (lane & 3), runs - 1));
++                const int page  = block >> 4;
++                const bool far  = page != 0 && call.key_window != nullptr;
++                const int place = far ? head * call.window_pages + page - window_first
++                                      : head * kSealedKVEdgePages + sealed_kv_edge_index(page ? page + *cache(&SparseCache::table) : 0);
++                run[b] = place * kPageBlocks + (block & (kPageBlocks - 1)) + (far ? kWindowRun : 0);
++            }
++            EdgeRuns page{cache(&SparseCache::key_store),
++                          cache(&SparseCache::value_store),
++                          call.key_window,
++                          call.value_window,
++                          {}};
++            page.runs.set(run, lane);
++            rows.visit(page, query, page, 2 * div_up(live, kBlockRows), last, lane, NoBias{}, 0,
++                       none, visible);
++        }
++    }
++    rows.finish();
++
++    if constexpr (Split) {
++        const std::int64_t base =
++            static_cast<std::int64_t>(static_cast<int>(blockIdx.z) * kWarps + warp) * call.tokens *
++                q_heads +
++            group_row + (lane >> 2);
++#pragma unroll
++        for (int r = 0; r < Sets; ++r) {
++            if (!used[r]) { continue; }
++            if ((lane & 3) == 0) {
++                partials.stats[base + 8 * r] =
++                    make_float4(rows.maximum[r], rows.mass[r], rows.offset[r], 0.0F);
++            }
++            if (rows.mass[r] <= 0.0F) { continue; }
++            float* to = partials.sums + (base + 8 * r) * D;
++#pragma unroll
++            for (int n = 0; n < D / 8; ++n) {
++                *reinterpret_cast<float2*>(to + 8 * n + 2 * (lane & 3)) =
++                    make_float2(rows.sum[n][0][r], rows.sum[n][1][r]);
++            }
++        }
++    } else {
++        // The warps' sums meet under the row's largest score, one warp after the other.
++        if ((lane & 3) == 0) {
++#pragma unroll
++            for (int r = 0; r < Sets; ++r) {
++                stats[warp][0][(lane >> 2) + 8 * r] =
++                    rows.mass[r] > 0.0F ? rows.maximum[r] : -CUDART_INF_F;
++                stats[warp][1][(lane >> 2) + 8 * r] = rows.mass[r];
++                stats[warp][2][(lane >> 2) + 8 * r] = rows.offset[r];
++            }
++        }
++        __syncthreads();
++        float share[Sets];
++#pragma unroll
++        for (int r = 0; r < Sets; ++r) {
++            const int row = (lane >> 2) + 8 * r;
++            float top     = -CUDART_INF_F;
++#pragma unroll
++            for (int w = 0; w < kWarps; ++w) { top = fmaxf(top, stats[w][0][row]); }
++            float mass = 0.0F;
++#pragma unroll
++            for (int w = 0; w < kWarps; ++w) {
++                const float own = stats[w][0][row];
++                const float x   = own > -CUDART_INF_F ? exp2_approx(own - top) : 0.0F;
++                if (w == warp) { share[r] = x; }
++                mass += x * stats[w][1][row];
++            }
++#pragma unroll
++            for (int n = 0; n < D / 8; ++n) {
++                rows.sum[n][0][r] = share[r] * (rows.sum[n][0][r] - rows.offset[r]);
++                rows.sum[n][1][r] = share[r] * (rows.sum[n][1][r] - rows.offset[r]);
++            }
++            rows.maximum[r] = top;
++            rows.mass[r]    = mass;
++            rows.offset[r]  = 0.0F;
++        }
++        for (int turn = kWarps - 1; turn >= 0; --turn) {
++            if (turn == warp) {
++#pragma unroll
++                for (int r = 0; r < Sets; ++r) {
++                    auto* const to = reinterpret_cast<float2*>(merged[(lane >> 2) + 8 * r]);
++#pragma unroll
++                    for (int n = 0; n < D / 8; ++n) {
++                        float2& cell = to[4 * n + (lane & 3)];
++                        if (turn != kWarps - 1) {
++                            const float2 x = cell;
++                            rows.sum[n][0][r] += x.x;
++                            rows.sum[n][1][r] += x.y;
++                        }
++                        if (turn != 0) { cell = make_float2(rows.sum[n][0][r], rows.sum[n][1][r]); }
++                    }
++                }
++            }
++            __syncthreads();
++        }
++        if (warp != 0) { return; }
++        float sinks[Sets];
++#pragma unroll
++        for (int r = 0; r < Sets; ++r) { sinks[r] = -CUDART_INF_F; }
++        rows.normalize(lane, sinks);
++#pragma unroll
++        for (int r = 0; r < Sets; ++r) {
++            if (!used[r]) { continue; }
++            __nv_bfloat16* to = out +
++                                static_cast<std::int64_t>(group_row + (lane >> 2) + 8 * r) * D +
++                                2 * (lane & 3);
++#pragma unroll
++            for (int n = 0; n < D / 8; ++n) {
++                *reinterpret_cast<__nv_bfloat162*>(to + 8 * n) =
++                    __floats2bfloat162_rn(rows.sum[n][0][r], rows.sum[n][1][r]);
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(kReduceWarps * 32)
++    sparse_merge_kernel(Partials partials, int rows, const __nv_bfloat16* gate,
++                        __nv_bfloat16* __restrict__ out) {
++    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
++    reduce_row<D>(partials, row, rows, kSplits * kWarps, -CUDART_INF_F,
++                  GateRow{gate == nullptr ? nullptr : gate + row * D, nullptr}, out + row * D);
++}
++
++template <class Allocator>
++Partials allocate(Allocator& workspace, std::int32_t q_heads, std::int32_t tokens) {
++    const auto rows = static_cast<std::size_t>(q_heads) * tokens * kSplits * kWarps;
++    Partials partials;
++    partials.sums  = static_cast<float*>(workspace.alloc_bytes(rows * D * sizeof(float)).data);
++    partials.stats = static_cast<float4*>(workspace.alloc_bytes(rows * sizeof(float4)).data);
++    return partials;
++}
++
++// Calls body<Sets, KeyBits, ValueBits, Split>(). One row set would do for a group of at most eight
++// heads, and does in narrow calls; in wide ones the compiler moves its sums in and out of
++// registers, and the kernel of two sets takes half the time (RTX 3090).
++template <class Body>
++void with_call(Format format, int group, bool split, Body&& body) {
++    with_format(format, [&]<int KeyBits, int ValueBits>() {
++        if (!split) {
++            body.template operator()<2, KeyBits, ValueBits, false>();
++        } else if (group <= 8) {
++            body.template operator()<1, KeyBits, ValueBits, true>();
++        } else {
++            body.template operator()<2, KeyBits, ValueBits, true>();
++        }
++    });
++}
++
++} // namespace
++
++}
