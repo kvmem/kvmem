@@ -94,6 +94,45 @@ def validate_polystrata_external_mtp(target_arch, target_meta, draft_info):
     return True, src_layer, None
 
 
+def validate_polystrata_dflash2(target_arch, target_meta, draft_path):
+    """Check the local draft pair before allocating a GPU. Tensor loading stays in the native worker."""
+    if target_arch != 'qwen4exp':
+        raise ValueError('DFlash2 requires a Qwen4 target (qwen4exp)')
+    path = Path(draft_path or '')
+    if path.suffix.lower() != '.safetensors' or not path.is_file():
+        raise ValueError('DFlash2 requires an existing .safetensors DraftModel')
+    config = path.with_name('config.json')
+    try:
+        if config.stat().st_size > 1024 * 1024:
+            raise ValueError('config.json is too large')
+        cfg = json.loads(config.read_text(encoding='utf-8'))
+        if not isinstance(cfg, dict) or 'DFlash2DraftModel' not in (cfg.get('architectures') or []):
+            raise ValueError('expected DFlash2DraftModel in config.json')
+        taps = (cfg.get('dflash_config') or {}).get('target_layer_ids')
+        width = cfg.get('hidden_size')
+        if (not isinstance(taps, list) or not taps or type(width) is not int or width <= 0
+                or any(type(i) is not int or not 0 <= i < target_meta.get('qwen4exp.block_count', 41) for i in taps)
+                or width != target_meta.get('qwen4exp.embedding_length', width)
+                or cfg.get('block_size') != 8):
+            raise ValueError('incompatible Qwen4 hidden size, block size or target layers')
+        with path.open('rb') as fp:
+            size = int.from_bytes(fp.read(8), 'little')
+            payload = path.stat().st_size - 8 - size
+            if not 0 < size <= 16 * 1024 * 1024 or payload <= 0:
+                raise ValueError('invalid safetensors header size')
+            header = json.loads(fp.read(size))
+        if header.get('fc.weight', {}).get('shape') != [width, len(taps) * width]:
+            raise ValueError('incompatible DFlash2 fc.weight')
+        for key, tensor in header.items():
+            if key == '__metadata__':
+                continue
+            begin, end = tensor['data_offsets']
+            if not 0 <= begin <= end <= payload:
+                raise ValueError('truncated DFlash2 tensor data')
+    except (OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
+        raise ValueError(f'Invalid DFlash2 weights or adjacent config.json ({exc})') from exc
+
+
 def _is_dmtp_dir_candidate(directory):
     try:
         path = Path(directory)
@@ -783,13 +822,26 @@ class Inspection:
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
-            if arch in ('qwen4exp', 'qwen35moe', 'clover_moe') and self.p.get('DraftModel'):
+            if self.p.get('SpeculativeMode') == 'dflash2':
+                try:
+                    draft = self.path(self.p['DraftModel']) if self.p.get('DraftModel') else None
+                    validate_polystrata_dflash2(arch, meta, draft)
+                except ValueError as exc:
+                    self.report['features']['dflash2'] = 'invalid'
+                    self.check('poly_dflash2', 'error', '请检查 Qwen4 DFlash2 草稿权重及同目录 config.json',
+                               'Check the Qwen4 DFlash2 weights and adjacent config.json',
+                               str(exc), 'config', 'disable_speculative')
+                else:
+                    self.report['features']['dflash2'] = 'present'
+                    self.check('poly_dflash2', 'pass', 'Qwen4 DFlash2 草稿文件检查通过',
+                               'Validated Qwen4 DFlash2 draft files', draft.name, 'config')
+            elif arch in ('qwen4exp', 'qwen35moe', 'clover_moe') and self.p.get('DraftModel'):
                 draft_path = self.path(self.p['DraftModel'])
                 if draft_path.suffix.lower() != '.gguf':
                     err_code = 'qwen4_draft_model_unsupported' if arch == 'qwen4exp' else 'poly_external_mtp_incompatible'
                     self.check(err_code, 'error',
-                               'PolyStrata KVMem 外部草稿仅支持同架构 MTP GGUF，不支持 DFlash2/safetensors',
-                               'External draft under PolyStrata KVMem supports homogeneous MTP GGUF only (not DFlash2/safetensors)',
+                               '外部 MTP 需要同架构 GGUF。使用 DFlash2 权重时请选择 DFlash2 模式',
+                               'External MTP requires a matching GGUF. Select DFlash2 for a Qwen4 DFlash2 safetensors file.',
                                str(draft_path.name), 'config', 'disable_speculative')
                 elif self.required_file(draft_path, 'draft', '外部 MTP 草稿模型', 'External MTP draft model', 'disable_speculative'):
                     draft_info = self.gguf(draft_path)

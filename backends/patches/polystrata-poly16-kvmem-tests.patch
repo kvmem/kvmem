@@ -54,7 +54,7 @@ index 0000000000000000000000000000000000000000..f6c1b3f19ceea340c19c886a706a2e8f
 +    return 0;
 +}
 diff --git a/engine/src/poly/moe_grouped_test.cu b/engine/src/poly/moe_grouped_test.cu
-index 283569eec7cfce2959e62bddef74f23025559b7f..cb0c29d4b33cd4fcbb374a53fef063f3a57e139e 100644
+index 7719a071790c3f16863fc087d7837a49227a72a3..331080cfd49a8d07052bba8ecaa26f453cb5861a 100644
 --- a/engine/src/poly/moe_grouped_test.cu
 +++ b/engine/src/poly/moe_grouped_test.cu
 @@ -234,6 +234,9 @@ void run_case(const FormatCase& fc, int n_embd, int n_ff, int n_expert, int n_us
@@ -80,13 +80,13 @@ index 283569eec7cfce2959e62bddef74f23025559b7f..cb0c29d4b33cd4fcbb374a53fef063f3
      run_case({17, 17, "IQ2_XS(clamp+sc)"}, 512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
      run_case({12, 12, "Q4_K(clamp+sc)"},   512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
 diff --git a/engine/src/poly/qsa_gdn_opt_test.cu b/engine/src/poly/qsa_gdn_opt_test.cu
-index fda39c338161555e8490d06a7c181db80cccad2d..1a20647e8f8e6fe12bf3cf9674e4ef37d65af71c 100644
+index 2daf22823acb2e4938d8c55e112171647564f5c1..fb200d997e23349ad6b0a0138eca40540664c0dd 100644
 --- a/engine/src/poly/qsa_gdn_opt_test.cu
 +++ b/engine/src/poly/qsa_gdn_opt_test.cu
-@@ -951,6 +951,44 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
-     std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
- }
+@@ -1218,6 +1218,42 @@ void test_batch_ro_gdn_ple_taps(std::mt19937& rng, cudaStream_t st) {
+     }
  
+     std::printf("[PASS] test_batch_ro_gdn_ple_taps (GDN RO+partial commit kept={0,1,2,4}, PLE RO+commit, DF2 tap gather)\n");
 +void test_segmented_topk(std::mt19937& rng, cudaStream_t st) {
 +    constexpr int rows = 6, block = 8, top = 512, cap = (top + 1) * block;
 +    q4_qsa_select_v2_override(1);
@@ -123,12 +123,10 @@ index fda39c338161555e8490d06a7c181db80cccad2d..1a20647e8f8e6fe12bf3cf9674e4ef37
 +    }
 +    q4_qsa_select_v2_override(-1);
 +    std::printf("[PASS] segmented top-k matches stock counts and indices\n");
-+}
-+
- }  // namespace
+ }
  
- int main() {
-@@ -974,6 +1012,7 @@ int main() {
+ }  // namespace
+@@ -1243,6 +1279,7 @@ int main() {
      ck(cudaStreamCreate(&st), "cudaStreamCreate");
      std::mt19937 rng(20261207u);
  
@@ -1107,11 +1105,11 @@ index 0000000000000000000000000000000000000000..12889bb565985930df461a1dd35319b0
 +    return 0;
 +}
 diff --git a/engine/src/poly/vram_budget_test.cpp b/engine/src/poly/vram_budget_test.cpp
-index 8f9aefd83bdeb65d53dce40b6a4f5dc0a3045a34..14c6f60727c0156053e87d2ff99ae2c6c61c0a14 100644
+index 8bc009cfe59bfdae003175dff8c61e6c2773d48a..c6a7c50b10bf01e677c02872acad5b39d69a5f23 100644
 --- a/engine/src/poly/vram_budget_test.cpp
 +++ b/engine/src/poly/vram_budget_test.cpp
-@@ -814,6 +814,96 @@ void test_kv_growth_fallback_low_vram_742() {
-     CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
+@@ -1091,6 +1091,96 @@ void test_wait_with_periodic_kick() {
+     }
  }
  
 +void test_adaptive_wddm_headroom() {
@@ -1207,10 +1205,10 @@ index 8f9aefd83bdeb65d53dce40b6a4f5dc0a3045a34..14c6f60727c0156053e87d2ff99ae2c6
  }  // namespace
  
  int main() {
-@@ -835,6 +925,7 @@ int main() {
-     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
-     test_vpool_post_prompt_expert_cache_recovery_677();
-     test_kv_growth_fallback_low_vram_742();
+@@ -1121,6 +1211,7 @@ int main() {
+     test_parse_max_vram_mib_strict_758();
+     test_wddm_8gb_secondary_request_floor_guard();
+     test_wait_with_periodic_kick();
 +    test_adaptive_wddm_headroom();
      if (failed) {
          std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);

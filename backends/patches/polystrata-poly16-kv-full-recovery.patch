@@ -24,10 +24,10 @@ index a730becf6b838f31c02844473ee8e56bf82b56bd..09782efc44729e54d6cc8cca3ab083c8
              "KVMem commit is not a complete evaluated prefix");
      const uint64_t first = stamp_.frontier, end = first + uint64_t(n);
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index c71358f26ad408a9361c007d69dd5028e628b9b5..0d40b92a0ac75e186dd0478f418957c7b1d698fa 100644
+index 4d750ba4f251bc411e855ab0ac7b70da3f93988d..4dff50928f793cc810939c0f2ef4a6d30dcdcc8c 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -699,6 +699,33 @@ struct Session {
+@@ -840,6 +840,33 @@ struct Session {
      // request still clears Query capture and does not authorize cold recall.
      int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
      kvmem::SessionIdentity prev_session{};
@@ -60,8 +60,8 @@ index c71358f26ad408a9361c007d69dd5028e628b9b5..0d40b92a0ac75e186dd0478f418957c7
 +    }
  #endif
      Sampler sampler;
-     std::mt19937_64 rng{std::random_device{}()};
-@@ -5610,6 +5637,9 @@ int serve(Session& ss) {
+     std::unique_ptr<PolyGrammarEngine> grammar_engine;
+@@ -7058,6 +7085,9 @@ int serve(Session& ss) {
          resume = 0;
          Session::Result r;
          int32_t first = -1;   // the token BGEN's read picks
@@ -71,7 +71,7 @@ index c71358f26ad408a9361c007d69dd5028e628b9b5..0d40b92a0ac75e186dd0478f418957c7
          std::vector<const CoReq*> co_used;
          bool co_ok = false;   // and the BCO prompts went with it: their last tokens go in a step after its BADM
          // A BGEN whose slot holds its whole prompt, read with another's and its last token in the step after that
-@@ -5748,6 +5778,8 @@ int serve(Session& ss) {
+@@ -7221,6 +7251,8 @@ int serve(Session& ss) {
                              }
  #ifdef STRATA_KVMEM
                              if (engine.kvmem_enabled()) {
@@ -80,7 +80,7 @@ index c71358f26ad408a9361c007d69dd5028e628b9b5..0d40b92a0ac75e186dd0478f418957c7
                                  const auto& cache = ss.cache_observation;
                                  std::printf("CACHE_REUSE planned_cached_tokens=%lld actual_cached_tokens=%lld cache_source=%s cache_semantics_revision=2 restore_path=%s\n",
                                      (long long) cache.planned, (long long) cache.actual, cache.source, Session::restore_path(cache.source));
-@@ -5779,6 +5811,9 @@ int serve(Session& ss) {
+@@ -7253,6 +7285,9 @@ int serve(Session& ss) {
                      query_begin, query_end, cache_owner, canonical_end,
                      hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
                      user_anchors);
@@ -89,8 +89,8 @@ index c71358f26ad408a9361c007d69dd5028e628b9b5..0d40b92a0ac75e186dd0478f418957c7
 +#endif
                  co_ok = ss.co_done;
                  ss.co_read.clear();
-                 if (!engine.kvmem_enabled() && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
-@@ -5821,6 +5856,16 @@ int serve(Session& ss) {
+                 if (!engine.kvmem_enabled()) ss.kept.mark_cur_ephemeral(req_ephemeral);
+@@ -7299,6 +7334,16 @@ int serve(Session& ss) {
              if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, true);
              seq0_lost = false;
  #ifdef STRATA_KVMEM

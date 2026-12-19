@@ -6,21 +6,22 @@ The shared contract covers configuration, launcher capabilities and completed-re
 
 ## Configuration and UI
 
-The console offers Off, MTP and DFlash2, a draft length, a fixed/adaptive policy and a draft GGUF field where applicable. Unsupported methods and combinations are disabled according to backend, concurrency and selected GPU count. Disabled dependent fields remain in saved browser drafts but are omitted from launch requests. Old MTP templates are migrated in memory; existing `MtpDrafts` and `AdaptiveMtp` script parameters remain accepted. Conflicting explicitly supplied old and new settings are rejected.
+The console offers Off, MTP and DFlash2, a draft length, a fixed/adaptive policy and a draft model field where applicable. Unsupported methods and combinations are disabled according to backend, concurrency and selected GPU count. Disabled dependent fields remain in saved browser drafts but are omitted from launch requests. Old MTP templates are migrated in memory; existing `MtpDrafts` and `AdaptiveMtp` script parameters remain accepted. Conflicting explicitly supplied old and new settings are rejected.
 
 | Common parameter | Meaning |
 |---|---|
 | `-SpeculativeMode none/mtp/dflash2` | Select a method; `none` disables drafts |
 | `-DraftTokens N` | Fixed length or adaptive upper bound; defaults to MTP4/DFlash2-5 when enabling a method |
-| `-DraftPolicy fixed/adaptive` | Adaptive is available only for NInfer MTP |
-| `-DraftModel PATH` | Existing compatible GGUF; required for llama.cpp DFlash2, optional for llama.cpp MTP, absent for NInfer |
+| `-DraftPolicy fixed/adaptive` | NInfer MTP supports adaptive width. PolyStrata Qwen4 DFlash2 uses an adaptive ceiling |
+| `-DraftModel PATH` | Matching safetensors for PolyStrata Qwen4 DFlash2. GGUF required for llama.cpp DFlash2 and optional for llama.cpp MTP. Omit for NInfer |
 
 | Backend | MTP | DFlash2 |
 |---|---|---|
 | llama.cpp common launcher | Fixed 1-5; embedded or sidecar head | Fixed 1-5; separate GGUF; up to eight requests on one GPU; no n-gram |
+| PolyStrata Qwen4 | Embedded MTP or external MTP GGUF | [CUDA DFlash2](polystrata-integration.md#qwen4-dflash2-on-cuda), 1–8 requests with a ceiling of 1–7 drafts, external safetensors with config.json, legacy Q8_0 KV and text only |
 | NInfer common launcher | Fixed/adaptive 1-15; embedded component; native n-gram options | Fixed 1-15; embedded component; up to eight requests; one GPU or 2–8 layer-pipeline devices; native n-gram options |
 
-Other existing restrictions still apply, including llama.cpp concurrency versus GPU split and cache settings. The common llama.cpp width limit of five follows the default ReplaySSM profile. Advanced native snapshot configurations have their own limits and are not enabled by increasing the common UI limit. Actual effective width can be smaller because of native model block limits. DFlash2 has no adaptive-width mode in this integration.
+Other existing restrictions still apply, including llama.cpp concurrency versus GPU split and cache settings. The common llama.cpp width limit of five follows the default ReplaySSM profile. Advanced native snapshot configurations have their own limits and are not enabled by increasing the common UI limit. Actual effective width can be smaller because of native model block limits. The llama.cpp and NInfer launchers use fixed-width DFlash2.
 
 Example using a separately built llama.cpp worker:
 

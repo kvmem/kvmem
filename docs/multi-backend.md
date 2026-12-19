@@ -199,7 +199,7 @@ H 必须容纳所有并发 lane 的基本工作区，H+D 还需为换页预留�
 
 ## PolyStrata 接入
 
-当前源码固定 PolyStrata `v0.2.20-poly.15` / `d729601e0ee3`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、`Qwen4-35B-A3B`（`qwen4exp`，F16/Q8_0 KV，CUDA SM80+ 另支持 NVFP4 KV，QSA indexer + PLE 状态归档与内嵌 MTP）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV 和单路 Q4_0 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
+当前源码固定 PolyStrata `v0.2.20-poly.16` / `bb3381bda362`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、`Qwen4-35B-A3B`（`qwen4exp`，F16/Q8_0 KV，CUDA SM80+ 另支持 NVFP4 KV，QSA indexer + PLE 状态归档与内嵌 MTP）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV 和单路 Q4_0 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
 
 Qwen4 在支持的 CUDA 后端上可将控制台的 KV 格式设为 `nvfp4`，也可用 PowerShell 参数 `-KvType nvfp4` 或 Python 参数 `--kv-type nvfp4`。Legacy 和 Layerwise 都支持，控制台预设仍使用 `q8_0`。Qwen4 在单卡 CUDA、Legacy 召回和内置 MTP 下可用 `--kv-type nvfp4 --concurrency 4 --mtp-drafts 3 --batch-mtp`。新 worker 需要在 `qwen4_batch_mtp_kv_formats` 声明 `nvfp4`，原先的 `q8_0` 组合保持可用。上游的 `k8v4` 仅在独立的 `strata` 引擎中提供，KVMem 使用的 `strata-poly` 没有这个选项。
 
@@ -231,7 +231,7 @@ Inkling 2 Mini 选择 MTP 并指定配套的 dSpark GGUF 即可使用 Q8_0 草�
 
 Windows AMD HIP 控制台与启动器支持自动识别打包的 `workers/polystrata/rocm/bin/amdhip64_7.dll`（`start-ui.ps1` 自动注入 `ROCM_PATH`/`HIP_PATH`/`PATH`），校验显卡厂商与 worker 后端匹配，将所选 AMD GPU UUID 解析为 HIP ordinal 并传入 `--backend hip --gpu <ordinal>`，并在控制台监控中补全 ADLX GPU 遥测。源码构建（worker 旁无 `rocm/` 目录）可在启动器或控制台自定义运行环境中指定 `-RocmPath`。
 
-并发使用一个原生 worker 的多个序列，专家矩阵计算共享；每个序列独立拥有 KV、循环状态和检索统计。RAM/SSD KV 与图统计预算按进程共享。原生 batch 还保留一个主序列用于 prompt admission，显存规划需计入这一个额外序列。C2/C4/C8 仍受显存和 Host 容量约束。Qwen/Gemma 在 batch 内使用普通解码，独占执行可恢复 1–3 个 MTP 草稿；声明 `inkling2_dspark_batch` 的 worker 可在 Inkling 2 Mini 并发槽位中独立执行 dSpark 草稿验证。此入口不开放跨 GPU 层切分、其他架构、DFlash2 或 n-gram。
+并发使用一个原生 worker 的多个序列，专家矩阵计算共享；每个序列独立拥有 KV、循环状态和检索统计。RAM/SSD KV 与图统计预算按进程共享。原生 batch 还保留一个主序列用于 prompt admission，显存规划需计入这一个额外序列。C2/C4/C8 仍受显存和 Host 容量约束。Qwen4 可选择内置 batch MTP，或在单卡 CUDA、传统召回、Q8_0 KV、纯文本场景下使用 [DFlash2](polystrata-integration.md#qwen4-dflash2-on-cuda)。并发数为 1–8，实际草稿长度受同时活跃的请求数限制。Inkling 2 Mini 在声明 `inkling2_dspark_batch` 的 worker 上支持并发 dSpark。其他模型的草稿能力以 worker 声明为准。此入口不开放跨 GPU 层切分或 n-gram。
 
 检索使用当前公共的有界 Query/replay、PageSoftmax/图传播和驻留 Pressure。工具续接不触发冷历史召回；原生统计图对没有可证明消息边界的跨度使用公共的 unknown fallback。PolyStrata 的 `RetainedSessions` 包含主序列预留位置，默认取 `max(4, Concurrency+1)`；显式减小会触发正常的 LRU 淘汰。SSD 内容仅在当前进程内有效。
 

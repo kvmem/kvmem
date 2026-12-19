@@ -339,10 +339,10 @@ index 06e9b5fcd01ee8b10cff291e4540fdb99e26f929..bdabd8166bd3caa28baff73a2115dbad
      std::shared_ptr<kvmem::HostKvReservation> live_charge;
      uint64_t max_capacity = 0;
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index 0d40b92a0ac75e186dd0478f418957c7b1d698fa..ae6e858e66df0fdbba16e7cd4172fec7e35f1193 100644
+index 4dff50928f793cc810939c0f2ef4a6d30dcdcc8c..206a90d7fb4c73c78208e83bf48f7a18e67e1d60 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -4052,8 +4052,11 @@ int serve(Session& ss) {
+@@ -4462,8 +4462,11 @@ int serve(Session& ss) {
          char scoring[384];
          if (m.layerwise())
              std::snprintf(scoring, sizeof(scoring), "recall_strategy=layerwise current_layer_q=1 query_replay=0 "
@@ -356,7 +356,7 @@ index 0d40b92a0ac75e186dd0478f418957c7b1d698fa..ae6e858e66df0fdbba16e7cd4172fec7
          else
              std::snprintf(scoring, sizeof(scoring), "query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u",
                            kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens);
-@@ -6308,6 +6311,9 @@ void usage() {
+@@ -7982,6 +7985,9 @@ void usage() {
          "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8 KV, native batch 1..8):\n"
          "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
          "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
@@ -366,7 +366,7 @@ index 0d40b92a0ac75e186dd0478f418957c7b1d698fa..ae6e858e66df0fdbba16e7cd4172fec7
          "  Layerwise: single CUDA qwen4exp, text, F16/Q8_0, RAM, --window 1 --no-draft, R >= 3 pages\n"
          "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
          "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
-@@ -6815,7 +6821,7 @@ int main(int argc, char** argv) {
+@@ -8506,7 +8512,7 @@ int main(int argc, char** argv) {
          const kvmem::LayerwiseOptions limits;
          capabilities.insert(capabilities.size() - 1,
              R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
@@ -375,7 +375,7 @@ index 0d40b92a0ac75e186dd0478f418957c7b1d698fa..ae6e858e66df0fdbba16e7cd4172fec7
              R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
              R"("parallel_modes":["single"],"kv_formats":["f16","q8_0"],"vision_residency":[],)"
              R"("speculative":{"none":{"available":true}},"sample_thinking_default":true,"default_resources":{)"
-@@ -6980,6 +6986,17 @@ int main(int argc, char** argv) {
+@@ -8701,6 +8707,17 @@ int main(int argc, char** argv) {
              try { o.memory.strategy = kvmem::parse_recall_strategy(val()); }
              catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: %s\n", e.what()); return 2; }
          }
@@ -394,10 +394,10 @@ index 0d40b92a0ac75e186dd0478f418957c7b1d698fa..ae6e858e66df0fdbba16e7cd4172fec7
          else if (a == "--kvmem-layerwise-activation-disk-mib") o.memory.layer_limits.activation_disk_bytes = integer(INT32_MAX) << 20;
          else if (a == "--kvmem-layerwise-staging-mib") o.memory.layer_limits.staging_bytes = integer(INT32_MAX) << 20;
 diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
-index 4f0de5fbf89dd834fafede3c33028f6c6245dc27..bb346356a3c850e6e4837c64d0bdac86907944c8 100644
+index 695bf18ca583003a09a90ba9d6ed34bf86e7a29c..8a6e2d286be85bf70afdf73d2447caaf32df22fe 100644
 --- a/engine/src/poly/qwen4.cpp
 +++ b/engine/src/poly/qwen4.cpp
-@@ -2811,7 +2811,8 @@ void Qwen4::init_memory() {
+@@ -2851,7 +2851,8 @@ void Qwen4::init_memory() {
              planes.push_back({uint32_t(il), s.keys, s.vals, s.k_codes, s.k_scales, s.v_codes, s.v_scales,
                                b.idx_block > 0 ? s.idx_pool : nullptr,
                                uint32_t(b.idx_block > 0 ? b.idx_block : 0),
@@ -407,7 +407,7 @@ index 4f0de5fbf89dd834fafede3c33028f6c6245dc27..bb346356a3c850e6e4837c64d0bdac86
          }
      if (memory_) memory_->rebind(std::move(planes));
      else memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_, attn_scale_, kv_rs_);
-@@ -6580,7 +6581,22 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -6902,7 +6903,22 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
              // pre-RoPE Q now, before K capture and QSA scoring reuse score_.
              head_norm_rope_capture(qg_, 2 * head_dim_, fp(B.q_norm), q_, memory_qpre_, head_dim_, n_head_, n_rot_,
                                     theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
@@ -431,7 +431,7 @@ index 4f0de5fbf89dd834fafede3c33028f6c6245dc27..bb346356a3c850e6e4837c64d0bdac86
              compact = memory_->compact_position(pos);
              use_qsa = B.idx_block > 0 && compact + n > qsa_dense_limit(B.idx_block);
              // A restore can move the pooled index. Write the current keys only
-@@ -6680,7 +6696,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7002,7 +7018,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
      } else
  #endif
      if (use_qsa) {
@@ -443,7 +443,7 @@ index 4f0de5fbf89dd834fafede3c33028f6c6245dc27..bb346356a3c850e6e4837c64d0bdac86
              head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
                             first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
          }
-@@ -6719,7 +6739,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7045,7 +7065,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                  const auto& c = memory_feedback_.at(size_t(bound_));
                  if (c.last[6] > 0) {
                      float* dst = c.mass + size_t(B.memory_layer) * memory_->capture_samples().size() * memory_page_stride_;
@@ -456,7 +456,7 @@ index 4f0de5fbf89dd834fafede3c33028f6c6245dc27..bb346356a3c850e6e4837c64d0bdac86
                                          dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
                                          qsa_sel_ids_, qsa_sel_count_, qsa_sel_cap_, off, m, attn_scale_);
                  }
-@@ -6823,7 +6847,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7178,7 +7202,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
          if (!recording_) memory_capture_call(pos, n);
          const auto& capture = memory_feedback_.at(size_t(bound_));
          const bool per_layer = memory_->layerwise();
@@ -623,10 +623,10 @@ index a0b4389081e3e39fd748858c69d9ba3556b09cfa..2d5e5e5a064baf77520f1e255acddae3
      """Explicit, half-open last-user character or rendered-token range.
  
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 25c1e4510c3a9169627d453ec39b3ccb8468376f..c5de711bc20d310e5380eea41c4d3dd331a6ba76 100644
+index d770cd5a6384702ce858c6efc3ce9e68b51e77a8..855d4e2873a9e31d6fa17203233cf797d8ea574f 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -9918,6 +9918,10 @@ class Service:
+@@ -11667,6 +11667,10 @@ class Service:
                  getattr(ids, "kvmem_user_anchor", True),
                  getattr(ids, "kvmem_user_anchor_spans", ()),
              )

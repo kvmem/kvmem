@@ -131,10 +131,10 @@ index 8e41cdc9506721464bbfe2d5760ef601cb881401..2e7f6a26c0091e9234ad5ebe882957b4
  endif()
  
 diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
-index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c855e848e15 100644
+index 6a89b496e19946fa061ffb510215907b8ef1fd1a..6fc51a4545c8b0d181e00785bff680601a01a49f 100644
 --- a/engine/cmake/strata_poly.cmake
 +++ b/engine/cmake/strata_poly.cmake
-@@ -54,6 +54,9 @@ if(STRATA_BUILD_TESTS)
+@@ -105,6 +105,9 @@ if(STRATA_BUILD_TESTS)
      target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
      add_test(NAME poly_metal_compat_fp16_test COMMAND poly_metal_compat_fp16_test)
    endif()
@@ -144,17 +144,17 @@ index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c85
  
  endif()
  
-@@ -102,6 +105,9 @@ if(STRATA_BUILD_TESTS)
-   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
-   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
-   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+@@ -158,6 +161,9 @@ if(STRATA_BUILD_TESTS)
+   target_include_directories(poly_grammar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+   target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
+   add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
 +  add_executable(poly_cuda_tc_test src/kernels/cuda_tc_test.cpp)
 +  target_include_directories(poly_cuda_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 +  add_test(NAME poly_cuda_tc_test COMMAND poly_cuda_tc_test)
  endif()
  
  # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
-@@ -412,6 +418,129 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+@@ -468,6 +474,129 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                             ${_strata_poly_driver}
                                             Threads::Threads)
    _strata_poly_attach_stack(strata-poly)
@@ -275,7 +275,7 @@ index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c85
 +        target_compile_definitions(${_test} PRIVATE KVMEM_Q4_HIP_SOLO=1)
 +      endif()
 +      target_include_directories(${_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-+      target_link_libraries(${_test} PRIVATE kvmem strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
++      target_link_libraries(${_test} PRIVATE kvmem strata_poly_kernels strata_poly_mmq strata_poly_xgrammar strata_kernels strata_spec strata_quant
 +        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${_strata_poly_driver} Threads::Threads)
 +      _strata_poly_attach_stack(${_test})
 +    endforeach()
@@ -284,7 +284,7 @@ index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c85
    # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
    add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
    target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
-@@ -690,6 +819,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+@@ -748,6 +877,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
    add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
    target_link_libraries(poly_workers_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
    add_test(NAME poly_workers_test COMMAND poly_workers_test)
@@ -296,7 +296,7 @@ index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c85
    # the four-row dot products the CPU experts take, bit for bit against the one-row ones, without a model
    add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
    target_link_libraries(poly_cpu_x4_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
-@@ -766,7 +900,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+@@ -824,7 +958,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
      set_tests_properties(poly_moe_grouped_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
    endif()
    # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
@@ -305,7 +305,7 @@ index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c85
      add_executable(poly_kv_q8_test src/poly/kv_q8_test.cpp src/poly/kernels.cu)
      target_include_directories(poly_kv_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                         ${_strata_gpu_include_directories})
-@@ -787,6 +921,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+@@ -855,6 +989,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
  
      # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
      # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
@@ -314,7 +314,7 @@ index fdb8b34a30cd3789f85624968dda2009d5b04348..6fd34aabc330b8b4f4ed0efa0b4d1c85
      add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
                                          src/poly/expert_card.cpp src/poly/glm5next.cpp
                                          src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
-@@ -818,12 +954,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+@@ -886,12 +1022,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
    target_sources(strata_poly_kernels PRIVATE src/poly/dmtp_poly.cu)
    target_link_libraries(strata_poly_kernels PUBLIC strata_poly_mmq)
    if(STRATA_BUILD_TESTS)
@@ -470,10 +470,10 @@ index 0000000000000000000000000000000000000000..3220e60156f5024d94cb7ce643bbb52d
 +
 +}  // namespace strata::kernels
 diff --git a/engine/include/strata/poly/kernels.hpp b/engine/include/strata/poly/kernels.hpp
-index d18b1b10de0d84dc7b285757d86c278f650596c8..b01db6ed1691398755a7b0f8143930436eee3cef 100644
+index 9ec627ca1292e870c543a9d2568f47ca06b11d7e..f5803583260577fc962efaa0d6708f3eb06f07b0 100644
 --- a/engine/include/strata/poly/kernels.hpp
 +++ b/engine/include/strata/poly/kernels.hpp
-@@ -500,6 +500,10 @@ void attend_seqs(const AttnSeqs& seqs, int dim, int n_head, int kv_heads, float
+@@ -541,6 +541,10 @@ void attend_seqs(const AttnSeqs& seqs, int dim, int n_head, int kv_heads, float
  /// turn, from the turn of the first), the bits a call of its own gives the row.  CUDA only.
  void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                           float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns);
@@ -484,7 +484,7 @@ index d18b1b10de0d84dc7b285757d86c278f650596c8..b01db6ed1691398755a7b0f814393043
  /// YaRN as ggml's rope_yarn computes it, for head_norm_rope_yarn() (laguna's full layers).  Pair i's angle is the
  /// interpolated one, freq_scale times the angle head_norm_rope() gives it, mixed with that angle itself by the
  /// ramp ext_factor * (1 - clamp((i - corr_low) / max(0.001, corr_high - corr_low), 0, 1)).  mscale multiplies the
-@@ -516,6 +520,16 @@ struct RopeYarn {
+@@ -557,6 +561,16 @@ struct RopeYarn {
  void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                           float theta_scale, int64_t pos, int rows, float eps, void* stream, const RopeYarn& yarn,
                           const long long* at = nullptr);
@@ -501,7 +501,7 @@ index d18b1b10de0d84dc7b285757d86c278f650596c8..b01db6ed1691398755a7b0f814393043
  /// An attention cache stored as ggml Q8_0: a row is `n` int8 codes and `n / 32` fp16 scales with
  /// `n = kv_heads * dim`, row-major (`codes[row * n + blk * 32 + j]`, `scales[row * (n / 32) + blk]`).
  /// A q8 read is active wherever `codes` is not null.  The value a block holds is
-@@ -594,6 +608,9 @@ struct AttnBias {
+@@ -635,6 +649,9 @@ struct AttnBias {
      const float* sink = nullptr;
      const float* table = nullptr;
      int n_rel = 0, extent = 0;
@@ -512,10 +512,10 @@ index d18b1b10de0d84dc7b285757d86c278f650596c8..b01db6ed1691398755a7b0f814393043
  void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                    float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
 diff --git a/engine/include/strata/poly/vram_budget.hpp b/engine/include/strata/poly/vram_budget.hpp
-index 7e15a24c76dec85a8b71207bbe55e2692d94834c..da0f980a00ae15aff0cce6c45b776ec50d4683de 100644
+index dc3809684a770cb2a61d05e03136bd73d34115c3..2d0987acd2850cb7adbd8fc67f4605778f36dc45 100644
 --- a/engine/include/strata/poly/vram_budget.hpp
 +++ b/engine/include/strata/poly/vram_budget.hpp
-@@ -12,6 +12,54 @@ namespace strata::poly {
+@@ -14,6 +14,54 @@ namespace strata::poly {
  inline constexpr uint64_t kDefaultWddmVramFloorBytes = uint64_t(1) << 30;      // 1 GiB WDDM safety floor
  inline constexpr uint64_t kDefaultArenaHysteresisBytes = uint64_t(64) << 20;  // 64 MiB hysteresis band
  inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    // rate-limit DXGI/CUDA polls

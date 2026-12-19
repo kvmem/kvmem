@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index d6f931150287a64a9adfaae7afda5ad797a0f7ad..845d8e09e493deaedf9771868863ddfc7e6cb8b7 100644
+index 9f284f63c5cc145b15465680072d52432ebde7d0..63c0670b2790e2d7def53d003836510557467536 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -4907,8 +4907,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+@@ -5274,8 +5274,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
  #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
          throw std::invalid_argument("PolyStrata Layerwise requires CUDA");
  #endif
@@ -13,7 +13,7 @@ index d6f931150287a64a9adfaae7afda5ad797a0f7ad..845d8e09e493deaedf9771868863ddfc
          if (o.batch || o.expert_gpu >= 0 || !o.layer_split.empty())
              throw std::invalid_argument("PolyStrata Layerwise requires one GPU and no --batch");
      }
-@@ -4951,8 +4951,6 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+@@ -5318,8 +5318,6 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
          throw std::runtime_error("KVMem layer splitting is not qualified; select one GPU");
      if (o.memory.budget && o.kv_format == KvFmt::kQ4_0)
          throw std::invalid_argument("--kv q4_0 cannot be combined with KVMem");
@@ -288,10 +288,10 @@ index b7e59b5be6999f8d558c1287183118492ccce119..329cb60986cf8363896c86c39c4f3e88
          add(p.layer,Kind::KeyScale,p.key_scales,width/32*2,2);
          if (mixed) add(p.layer,Kind::Value,p.values,uint64_t(width)*2,2);
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index 4410abdff59c964db4e7c07ac32149761c389cd4..63ad74dba380fd735dd631d9bcc68c20fe57a6a3 100644
+index bbd268272a7ddb3459f18d852370efdd8e8b3b2e..ee03c7417be2472794cfc889fc71dc49660120d9 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -4131,6 +4131,7 @@ int serve(Session& ss) {
+@@ -4541,6 +4541,7 @@ int serve(Session& ss) {
                      m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
                      m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
                      engine.int8k() ? "int8k" : engine.int8() ? "int8" :
@@ -299,7 +299,7 @@ index 4410abdff59c964db4e7c07ac32149761c389cd4..63ad74dba380fd735dd631d9bcc68c20
                      engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
                      engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
                      m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
-@@ -6388,14 +6389,14 @@ void usage() {
+@@ -8062,14 +8063,14 @@ void usage() {
  #endif
  #ifdef STRATA_KVMEM
      std::fprintf(stderr,
@@ -316,7 +316,7 @@ index 4410abdff59c964db4e7c07ac32149761c389cd4..63ad74dba380fd735dd631d9bcc68c20
          "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
          "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
          "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
-@@ -6890,9 +6891,14 @@ int main(int argc, char** argv) {
+@@ -8581,9 +8582,14 @@ int main(int argc, char** argv) {
                         inkling2_vision = false;
  #endif
          constexpr bool qwen4 = true;
@@ -332,7 +332,7 @@ index 4410abdff59c964db4e7c07ac32149761c389cd4..63ad74dba380fd735dd631d9bcc68c20
          // The console reads this to know that --kvmem-plan-budget exists and quotes the same fields,
          // and that external homogeneous MTP GGUFs can override embedded MTP heads.
          capabilities.insert(capabilities.size() - 1,
-@@ -6904,7 +6910,7 @@ int main(int argc, char** argv) {
+@@ -8595,7 +8601,7 @@ int main(int argc, char** argv) {
              R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
              R"("layerwise":{"available":true,"qsa_indexer":true,"working_set_pins":true,"dynamic_pin_budget":true,"indexer_half_life":true,"current_layer_q":true,"query_replay":false,"position_policy":"original",)"
              R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
@@ -342,10 +342,10 @@ index 4410abdff59c964db4e7c07ac32149761c389cd4..63ad74dba380fd735dd631d9bcc68c20
              R"("external_mtp_gguf":true,"history_policies":["first-layer"],"default_history_policy":"first-layer","state_modes":["native"]},)"
              R"("mtp":{"available":true,"max_draft_tokens":3,"adaptive":true,"external_mtp_gguf":true,)"
 diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
-index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37d09716d0 100644
+index d3d4aad65670ed14e5e79eadd55b819b1926c51a..ccb8dacbcf60029ac2fea6ec8512664ed5661b58 100644
 --- a/engine/src/poly/qwen4.cpp
 +++ b/engine/src/poly/qwen4.cpp
-@@ -2812,7 +2812,7 @@ void Qwen4::init_memory() {
+@@ -2852,7 +2852,7 @@ void Qwen4::init_memory() {
                                b.idx_block > 0 ? s.idx_pool : nullptr,
                                uint32_t(b.idx_block > 0 ? b.idx_block : 0),
                                uint32_t(b.idx_block > 0 ? idx_dim_ : 0),
@@ -354,7 +354,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
          }
      if (memory_) memory_->rebind(std::move(planes));
      else memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_, attn_scale_, kv_rs_);
-@@ -2996,7 +2996,7 @@ void Qwen4::stage_step_capture(const int* seqs, int n) {
+@@ -3036,7 +3036,7 @@ void Qwen4::stage_step_capture(const int* seqs, int n) {
              kvmem_page_mass(memory_step_queries_ + (layer * n + i) * hq, p.keys, kq,
                              head_dim_, n_head_, n_kv_, m, feedback.config, feedback.rows, feedback.mass,
                              int(memory_page_stride_), layers, int(opt_.memory.block_tokens), st_,
@@ -363,7 +363,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
          }
          ck(cudaMemcpyAsync(feedback.host, feedback.mass, mem->capture_pages().size() * sizeof(float),
                             cudaMemcpyDeviceToHost, cs(st_)), "KVMem accepted step feedback");
-@@ -5253,7 +5253,7 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+@@ -5427,7 +5427,7 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
          if (at)
              q4_kv_store_nvfp4_at(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, at, n, 0, st_);
          else
@@ -372,7 +372,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
  #endif
      } else if (opt_.kv_format == KvFmt::kQ4_0) {
          const int nb = kv_stride / 32;
-@@ -6653,7 +6653,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -6975,7 +6975,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
          if (fdec_) {
              if (nvfp4_kv()) {
                  ok_fdec = fdec_xor_enabled() &&
@@ -381,7 +381,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
                                       n_kv_, attn_scale_, score_, score_floats_, st_, false, nullptr, tmask);
              } else {
                  ok_fdec = q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
-@@ -6747,7 +6747,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7073,7 +7073,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                              qsa_sel_count_,qsa_sel_cap_,off,m,B.idx_block,top_blocks);
                      else kvmem_qsa_page_mass(q_, kc, kq8, head_dim_, n_head_, n_kv_, int(c.last[6]), c.config, c.rows,
                                          dst, int(memory_page_stride_), int(opt_.memory.block_tokens), st_,
@@ -390,7 +390,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
                  }
              }
              if (memory_ && !recording_ && !memory_drafting_ && !in_step_ && !memory_window_ && n>1)
-@@ -6811,19 +6811,19 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7166,19 +7166,19 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
          if (n >= kStageRows) {
  #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
              if (q4_qsa_v3_enabled() &&
@@ -415,7 +415,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
                              attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr);
          }
  #endif
-@@ -6854,7 +6854,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+@@ -7209,7 +7209,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
              kvmem_page_mass(q_, S.keys, kq8, head_dim_, n_head_, n_kv_,
                              std::max(1, int(capture.last[6])), capture.config, capture.rows, capture.mass + offset,
                              int(memory_page_stride_), per_layer ? 1 : n_attn_ - int(draft_), int(opt_.memory.block_tokens), st_,
@@ -424,7 +424,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
          }
      }
  #endif
-@@ -6896,10 +6896,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+@@ -7251,10 +7251,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
          return int(std::min<int64_t>(padded, cache_capacity()));
      };
  #ifdef STRATA_KVMEM
@@ -437,7 +437,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
      };
  #endif
  
-@@ -7015,9 +7015,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+@@ -7370,9 +7370,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                  const uint16_t* keys = nullptr;
                  if (q8)
                      quant = {(int8_t*) seq_buf(seq, S.k_codes), (uint16_t*) seq_buf(seq, S.k_scales), kv_rs_};
@@ -450,7 +450,7 @@ index a30941bc1dba07bd808ca3c26b981a32c3b4b21e..18b388bc09ea311f38dbecc78a547e37
              }
          }
  #endif
-@@ -7435,7 +7436,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+@@ -7821,7 +7822,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
          if (B.memory_layer < n_attn_ - int(draft_)) {
              if (auto* memory = sequence_memory(r.seq)) {
                  auto& capture = memory_feedback_.at(size_t(r.seq));

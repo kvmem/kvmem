@@ -217,7 +217,7 @@ def main():
     parser.add_argument("--layerwise-sample-thinking", action=argparse.BooleanOptionalAction, default=None,
                         help="include accepted thinking tokens in Layerwise output attention sampling")
     parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
-    parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "guess"))
+    parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "dflash2", "guess"))
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
         parser.add_argument(flag.replace('--kvmem-', '--'), type=int)
     parser.add_argument("--score-agg", choices=("mean", "max"), default=None)
@@ -240,7 +240,7 @@ def main():
     parser.add_argument("--draft-vocab-file", metavar="PATH|en-cjk",
                         help="Qwen4 draft token IDs, little-endian int32 file or the bundled en-cjk list")
     parser.add_argument("--draft-model", type=Path,
-                        help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
+                        help="Qwen4 DFlash2 .safetensors with adjacent config.json, matching external MTP GGUF, Inkling dSpark or Gemma 4 assistant GGUF")
     parser.add_argument("--dmtp-dir", type=str, default=None,
                         help="Qwen4 DMTP safetensors directory (config.json + model.safetensors), or 'auto' for adjacent discovery with MTP-3 fallback")
     parser.add_argument("--dmtp-weights", choices=("auto", "nvfp4", "q8", "bf16"), default="auto",
@@ -252,7 +252,7 @@ def main():
     parser.add_argument("--leviathan", action="store_true",
                         help="enable exact Leviathan rejection sampling for non-greedy speculative decode")
     parser.add_argument("--mtp-drafts", type=int, choices=range(8), default=None,
-                        help="opt-in speculative draft tokens (1..3 for MTP, 1..7 for Qwen4 DMTP); external --draft-model overrides embedded MTP when provided")
+                        help="opt-in speculative draft tokens (1..3 for MTP, 1..7 for Qwen4 DMTP or DFlash2); DFlash2 takes a .safetensors --draft-model")
     parser.add_argument("--vision-worker", type=Path, help="strata-vision executable; requires --mmproj")
     parser.add_argument("--mmproj", type=Path, help="matching multimodal projection GGUF; requires --vision-worker")
     parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
@@ -278,6 +278,27 @@ def main():
         parser.error("working-set pins require --recall-strategy layerwise")
     if args.host_mib is None:
         args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 12288
+    dflash2 = args.draft_method == 'dflash2'
+    if dflash2:
+        if (args.backend != 'cuda' or args.concurrency > 8 or args.kv_type != 'q8_0'
+                or args.recall_strategy != 'legacy' or args.dmtp_dir or os.environ.get('STRATA_POLY_DMTP_DIR')
+                or args.batch_mtp or args.draft_vocab_file or args.vision_worker):
+            parser.error('DFlash2 requires CUDA, 1..8 slots, legacy Q8_0 KV, text-only, no DMTP or batch MTP')
+        if args.mtp_drafts is None:
+            args.mtp_drafts = 5
+        if not args.mtp_drafts or not args.draft_model:
+            parser.error('DFlash2 requires a .safetensors --draft-model and 1..7 draft tokens')
+        if args.concurrency > 1:
+            if os.environ.get('KVMEM_POLY_DF2_SCHEDULE', 'adaptive') not in ('fixed','upstream','adaptive'):
+                parser.error('KVMEM_POLY_DF2_SCHEDULE requires fixed, upstream or adaptive')
+            if os.environ.get('KVMEM_POLY_DF2_GRAPH', '1') not in ('0','1'):
+                parser.error('KVMEM_POLY_DF2_GRAPH requires 0 or 1')
+            if os.environ.get('KVMEM_POLY_DF2_BUSY_PROBE', '0') not in ('0','1'):
+                parser.error('KVMEM_POLY_DF2_BUSY_PROBE requires 0 or 1')
+            if args.prefill < args.concurrency * (1 + args.mtp_drafts):
+                parser.error('DFlash2 batch requires prefill >= concurrency * (1 + drafts)')
+            if os.environ.get('STRATA_POLY_BATCH_DF2') == '0' or os.environ.get('STRATA_POLY_MULTI_SEG_ATTN') == '0':
+                parser.error('Batched DFlash2 requires native batched drafting and segmented attention')
     dmtp_raw = (args.dmtp_dir or '').strip()
     dmtp_auto = dmtp_raw.lower() == 'auto'
     resolved_dmtp_dir = None
@@ -331,7 +352,7 @@ def main():
         if args.mtp_drafts > 3:
             args.mtp_drafts = 3
     else:
-        if args.mtp_drafts > 3:
+        if not dflash2 and args.mtp_drafts > 3:
             parser.error('--mtp-drafts > 3 requires Qwen4 --dmtp-dir (plain MTP supports 0..3)')
     draft_method = args.draft_method or ('dmtp' if dmtp_active else ('mtp' if args.mtp_drafts else 'none'))
     if dmtp_auto and not dmtp_active and draft_method == 'dmtp':
@@ -576,7 +597,9 @@ def main():
     worker_args += ["--kvmem-mtp"] if args.mtp_drafts else ["--no-draft"]
     if args.verify_transfers:
         worker_args += ["--kvmem-verify-transfers"]
-    if args.draft_model:
+    if dflash2:
+        worker_args += ['--dflash2', str(args.draft_model.resolve())]
+    elif args.draft_model:
         if not args.mtp_drafts or not args.draft_model.is_file() or args.draft_model.suffix.lower() != '.gguf':
             parser.error('--draft-model requires enabled MTP and an existing matching GGUF')
         worker_args += ['--draft-model', str(args.draft_model.resolve())]
@@ -652,7 +675,13 @@ def main():
         if not native_vocab:
             recall_parameters["DraftVocabFile"] = str(vocab_path)
     is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
-    if is_homogeneous_mtp_arch and args.draft_model:
+    if dflash2:
+        import model_health
+        try:
+            model_health.validate_polystrata_dflash2(model_arch, (model_info or {}).get('metadata', {}), args.draft_model)
+        except ValueError as error:
+            parser.error(str(error))
+    elif is_homogeneous_mtp_arch and args.draft_model:
         try:
             import model_health
             draft_info = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.draft_model)}, args.draft_model.parent).gguf(args.draft_model)
@@ -699,10 +728,17 @@ def main():
                 if args.batch_mtp:
                     launch_params['WorkerArgs'] = ['--batch-mtp']
                 require_launch_features(capabilities, launch_params)
-                if args.draft_model and is_homogeneous_mtp_arch:
+                if dflash2 and args.concurrency > 1:
+                    if ('KVMEM_POLY_DF2_SCHEDULE' in os.environ
+                            and capabilities.get('qwen4_dflash2_schedule') is not True):
+                        raise ValueError('Update the worker to use DFlash2 batch scheduling')
+                    if ('KVMEM_POLY_DF2_GRAPH' in os.environ
+                            and capabilities.get('qwen4_dflash2_slot_graph') is not True):
+                        raise ValueError('Update the worker to use DFlash2 slot graphs')
+                if args.draft_model and not dflash2 and is_homogeneous_mtp_arch:
                     if capabilities.get('external_mtp_gguf') is not True:
                         raise ValueError(f'This worker does not support external MTP GGUF override for {model_arch}; update the worker')
-                elif args.draft_model:
+                elif args.draft_model and not dflash2:
                     if model_arch in ("inkling2", "inkling2_loop"):
                         try:
                             inspector = model_health.Inspection({"Backend": "polystrata"}, args.draft_model.parent)
@@ -758,6 +794,13 @@ def main():
     }
     config["env"].update(ple_direct_env(extra))
     config["env"].update(batch_optimization_env(args, model_arch, windows=os.name == "nt"))
+    if (dflash2 and args.concurrency >= 7 and os.environ.get("KVMEM_POLY_DF2_SCHEDULE", "adaptive") == "adaptive"
+            and os.environ.get("KVMEM_POLY_DF2_BUSY_PROBE", "0") != "1"
+            and not os.environ.get("STRATA_POLY_BATCH_DF2_BUCKETS")):
+        # An explicit default ladder keeps the native 7/8-slot anchor path
+        # while retaining adaptive feedback on smaller batches. The optional
+        # one-candidate probe increases expert work and graph churn on tools.
+        config["env"]["STRATA_POLY_BATCH_DF2_BUCKETS"] = "default"
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
@@ -787,6 +830,8 @@ def main():
         config["kvmem_working_set"] = vars(pins)
     config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
     config["kvmem_mtp_drafts_max"] = args.mtp_drafts
+    config["kvmem_dflash2"] = dflash2
+    config["kvmem_batch_dflash2"] = dflash2 and args.concurrency > 1
     config["kvmem_dmtp"] = dmtp_active
     if dmtp_active:
         config["kvmem_dmtp_dir"] = str(resolved_dmtp_dir)

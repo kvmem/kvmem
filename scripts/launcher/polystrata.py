@@ -146,6 +146,8 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         raise ValueError('MaxTokens must be in [0,Context]')
     if not 0 <= p.get('ThinkingBudget', 0) <= p['Context']:
         raise ValueError('ThinkingBudget must be in [0,Context]')
+    if p.get('SpeculativeMode') == 'dflash2':
+        raise ValueError('Qwen4 DFlash2 requires CUDA. The Linux console launches PolyStrata on HIP.')
     if 'BatchMtpCap' in p:
         raise ValueError('BatchMtpCap requires Qwen4 on CUDA. The Linux console launches PolyStrata on HIP.')
     if p.get('KvType') == 'q4_0':
