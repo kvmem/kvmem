@@ -1,0 +1,133 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 5dc12843794cd98d995a5dfbe9999ee12815f153..3795f90047300dea503e860cc090a7b5fbb64ba2 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -622,6 +622,18 @@ bool read_ahead_on() {
+ #endif
+ }
+ 
++#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
++bool prefill_read_ahead_on(const Engine& engine, bool small_card) {
++#ifdef STRATA_KVMEM
++    const bool mapped_qwen4 = engine.kvmem_enabled() && engine.ram_experts_mib() == -1 &&
++                              dynamic_cast<const Qwen4*>(&engine) != nullptr;
++    return kvmem_prefill_read_ahead(mapped_qwen4, small_card, std::getenv("STRATA_READ_AHEAD"));
++#else
++    return read_ahead_on();
++#endif
++}
++#endif
++
+ void read_ahead_cancellable(const uint8_t* p, size_t n, const Shards& model, const std::atomic<bool>& cancel) {
+ #ifdef _WIN32
+     constexpr size_t kPiece = size_t(8) << 20;
+@@ -2609,6 +2621,15 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
+         const bool over_margin =
+             (cf2 < margin_bytes) || (dxgi_ok2 && (dxgi_u2 + (uint64_t) margin_bytes > dxgi_b2));
+         if (!budget_collapsed && !over_margin) continue;
++#ifdef STRATA_KVMEM
++        // A smaller DXGI grant with ample headroom is still usable. The next
++        // iteration rechecks the live grant, CUDA free bytes and any learned cap.
++        if (budget_collapsed && opt_.memory.budget && wddm_cliff_cap_ == 0 &&
++            kvmem_wddm_can_rebase(ct2, cf2, dxgi_b2, dxgi_u2, margin_bytes, step_unit, kCliffDropBytes)) {
++            peak_dxgi_b = dxgi_b2;
++            continue;
++        }
++#endif
+ 
+         const uint64_t cliff_u = dxgi_u2;
+         const uint64_t collapsed_b = dxgi_b2;
+@@ -21982,7 +22003,8 @@ void Engine::run(const int32_t* tokens, int n) {
+     // cold experts per layer: overlap sequential read_ahead() of layer il+1 with periodic cudaEventQuery WDDM
+     // kicks while waiting, and release finished layer's cold working set pages just like Engine::read().
+     const bool win_run_ahead =
+-        !in_read_ && n >= 256 && mmq_ && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
++        !in_read_ && n >= 256 && mmq_ && !all_cached() && gg_ != nullptr && !pool_uncached_ &&
++        prefill_read_ahead_on(*this, wddm_small_gpu_);
+     struct WinRunAhead {
+         std::mutex m;
+         std::condition_variable cv;
+@@ -25572,7 +25594,8 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+     // layer il+1 behind layer il's multi-pack GPU compute with periodic cudaEventQuery WDDM kicks while waiting,
+     // then VirtualUnlock layer il's non-kept cold pages back to Windows Standby RAM so working set stays bounded.
+     const bool win_layer_ahead =
+-        (n_packs >= 2) && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
++        (n_packs >= 2) && !all_cached() && gg_ != nullptr && !pool_uncached_ &&
++        prefill_read_ahead_on(*this, wddm_small_gpu_);
+     struct WinLayerAhead {
+         std::mutex m;
+         std::condition_variable cv;
+diff --git a/engine/src/poly/vram_budget_test.cpp b/engine/src/poly/vram_budget_test.cpp
+index c6a7c50b10bf01e677c02872acad5b39d69a5f23..83538f723abdd002c28c3d69252b672a15cb70a7 100644
+--- a/engine/src/poly/vram_budget_test.cpp
++++ b/engine/src/poly/vram_budget_test.cpp
+@@ -1091,6 +1091,30 @@ void test_wait_with_periodic_kick() {
+     }
+ }
+ 
++void test_kvmem_prefill_read_ahead() {
++    CHECK(!kvmem_prefill_read_ahead(true, false, nullptr));
++    CHECK(kvmem_prefill_read_ahead(true, true, nullptr));
++    CHECK(kvmem_prefill_read_ahead(false, false, nullptr));
++    CHECK(kvmem_prefill_read_ahead(true, false, "1"));
++    CHECK(!kvmem_prefill_read_ahead(true, true, "0"));
++    CHECK(!kvmem_prefill_read_ahead(false, false, "0"));
++}
++
++void test_kvmem_wddm_budget_rebase() {
++    const auto fits = [](uint64_t total, uint64_t free, uint64_t budget, uint64_t used) {
++        return kvmem_wddm_can_rebase(total * GiB, free * MiB, budget * MiB, used * MiB,
++                                     336 * MiB, 128 * MiB, 256 * MiB);
++    };
++    CHECK(fits(16, 3300, 14511, 11156));
++    CHECK(!fits(8, 2500, 7200, 4600));
++    CHECK(!fits(10, 2500, 9100, 6500));
++    CHECK(fits(16, 720, 14511, 13791));
++    CHECK(!fits(16, 719, 14511, 13791));
++    CHECK(!fits(16, 720, 14511, 13792));
++    CHECK(!fits(16, 3300, 14511, 14512));
++    CHECK(!fits(16, 3300, 0, 0));
++}
++
+ void test_adaptive_wddm_headroom() {
+     // 1. Explicit numeric ceiling is preserved verbatim and clamped by learned backoff.
+     {
+@@ -1212,6 +1236,8 @@ int main() {
+     test_wddm_8gb_secondary_request_floor_guard();
+     test_wait_with_periodic_kick();
+     test_adaptive_wddm_headroom();
++    test_kvmem_prefill_read_ahead();
++    test_kvmem_wddm_budget_rebase();
+     if (failed) {
+         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
+         return 1;
+diff --git a/engine/src/poly/wddm_runtime_floor.hpp b/engine/src/poly/wddm_runtime_floor.hpp
+index e2dd759851ca5eae7cd3b905d0c7656d2f1d23d8..593cb2ac383ec234a287a44b1a3e9142b6a1c687 100644
+--- a/engine/src/poly/wddm_runtime_floor.hpp
++++ b/engine/src/poly/wddm_runtime_floor.hpp
+@@ -13,6 +13,25 @@
+ 
+ namespace strata::poly {
+ 
++// Keep load-time read-ahead. For mapped Qwen4 experts, fetching the same
++// spans on every KVMem prefill chunk can compete with staging from hot RAM.
++inline bool kvmem_prefill_read_ahead(bool mapped_qwen4, bool small_card, const char* override_value) noexcept {
++    if (override_value && *override_value)
++        return !(override_value[0] == '0' && override_value[1] == '\0');
++    return !mapped_qwen4 || small_card;
++}
++
++// A WDDM budget reduction on a large card can still leave several GiB for experts.
++// Rebase the peak only if BOTH live budgets can fit another piece, the requested
++// reserve and a full drop-sized cushion. Do not relax the small-card guard.
++inline bool kvmem_wddm_can_rebase(uint64_t total, uint64_t free, uint64_t budget, uint64_t used,
++                                  uint64_t reserve, uint64_t piece, uint64_t cushion) noexcept {
++    if (total <= (uint64_t(10) << 30) || used >= budget) return false;
++    const uint64_t room = std::min(free, budget - used);
++    return room >= reserve && room - reserve >= piece && room - reserve - piece >= cushion;
++}
++
++
+ struct WddmRuntimeMarginInput {
+     bool wddm_small_gpu = false;     ///< <= 10 GiB Windows WDDM adapter
+     uint64_t wddm_cliff_cap = 0;     ///< >0 when piecewise VMM mapping learned a multi-process cliff ceiling

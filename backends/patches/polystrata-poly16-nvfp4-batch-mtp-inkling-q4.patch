@@ -1,8 +1,8 @@
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index 9bbd4ef24b41e5718b635764b1738678f6cda933..23c45e18e356f606ab17ef7863f5b44be7d32a9c 100644
+index 5f8b6858503c7318d9030eb9d63cffc898543e0f..5dc12843794cd98d995a5dfbe9999ee12815f153 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -4935,8 +4935,15 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+@@ -5302,8 +5302,15 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
          if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0)
              throw std::runtime_error("KVMem Inkling 2 on HIP requires FP16 or Q8_0 KV");
  #else
@@ -20,7 +20,7 @@ index 9bbd4ef24b41e5718b635764b1738678f6cda933..23c45e18e356f606ab17ef7863f5b44b
  #endif
          if (o.expert_gpu >= 0)
              throw std::runtime_error("KVMem Inkling 2 requires one GPU");
-@@ -4949,8 +4956,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+@@ -5316,8 +5323,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
      }
      if (o.memory.budget && !o.layer_split.empty())
          throw std::runtime_error("KVMem layer splitting is not qualified; select one GPU");
@@ -31,7 +31,7 @@ index 9bbd4ef24b41e5718b635764b1738678f6cda933..23c45e18e356f606ab17ef7863f5b44b
      const char* env_dmtp_open = std::getenv("STRATA_POLY_DMTP_DIR");
      const bool has_dmtp_open = !o.dmtp_dir.empty() || (env_dmtp_open && *env_dmtp_open);
      if (o.memory.budget && o.batch_mtp) {
-@@ -4959,10 +4966,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+@@ -5326,10 +5333,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
  #else
          if (!qwen4 || o.batch < 2 || o.batch > 8 || !o.memory.mtp || !o.draft || !o.draft_model.empty() ||
              o.window < 2 || o.window > 4 || o.memory.reserve < 2 || o.prompt_batch < 2 * o.batch ||
@@ -45,10 +45,10 @@ index 9bbd4ef24b41e5718b635764b1738678f6cda933..23c45e18e356f606ab17ef7863f5b44b
      }
      if (o.memory.layerwise() && has_dmtp_open)
 diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
-index 02d7113e0373e1cd2f61793851629f2d84b67bbb..6304c3b20c0615f7e33926c753f1bf336c4b6af7 100644
+index 3456be6bb91cc4a3f41feb9145a6904b7bb77083..825b83365ccf39156e3c56b69d97705afbd32bd0 100644
 --- a/engine/src/poly/inkling2.cpp
 +++ b/engine/src/poly/inkling2.cpp
-@@ -3694,7 +3694,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
+@@ -3724,7 +3724,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
              kvmem_inkling_page_mass(q_, S.keys, rr_, fp(B.rel_bias), B.extent, memory_pages_, n_head_, n_kv_,
                  samples, memory_config_, memory_samples_, memory_mass_, memory_page_stride_, memory_planes_, block,
                  st_, score_, score_n_,
@@ -223,10 +223,10 @@ index eca3fdf469b0254b7613ecf03cfa0b067fc8fcfc..ac371deca3ace75fc77bdfdd25b91b8e
  // Inkling conditional attention mass over visible KV pages (the non-KV sink is excluded).
  void kvmem_inkling_page_mass(const float* query,const uint16_t* keys,const float* relative,const float* bias,
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index 9c68a20fc9a88da811693b40c14faea67a4c773b..6c77539ce159a91e69b0dc713a38cdfc7f1e8945 100644
+index 624e65c69825f1d9ef8d37290e4001ce1b69698a..228db441af1b78ae603aad020ae05b7b1f521e39 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -4118,6 +4118,7 @@ int serve(Session& ss) {
+@@ -4528,6 +4528,7 @@ int serve(Session& ss) {
                      m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
                      engine.int8k() ? "int8k" : engine.int8() ? "int8" :
                      engine.kv_format() == int(KvFmt::kNvfp4) ? "nvfp4" :
@@ -234,7 +234,7 @@ index 9c68a20fc9a88da811693b40c14faea67a4c773b..6c77539ce159a91e69b0dc713a38cdfc
                      engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
                      engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
                      m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
-@@ -6372,7 +6373,7 @@ void usage() {
+@@ -8046,7 +8047,7 @@ void usage() {
  #endif
  #ifdef STRATA_KVMEM
      std::fprintf(stderr,
@@ -243,7 +243,7 @@ index 9c68a20fc9a88da811693b40c14faea67a4c773b..6c77539ce159a91e69b0dc713a38cdfc
          "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
          "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
          "  --kvmem-layerwise-query-scorer mean_k|qsa_indexer (default mean_k)\n"
-@@ -6395,7 +6396,7 @@ void usage() {
+@@ -8069,7 +8070,7 @@ void usage() {
          "  --kvmem-history-reuse (opt-in current conversation prefix and state reuse)\n"
          "  --kvmem-mtp (opt-in drafting; Inkling DSpark requires --draft-model; --window 2..4, no --no-draft)\n"
          "  --batch N (single-GPU native slots; solo execution can resume MTP)\n"
@@ -252,7 +252,7 @@ index 9c68a20fc9a88da811693b40c14faea67a4c773b..6c77539ce159a91e69b0dc713a38cdfc
          "  --kvmem-disk-path DIR --kvmem-disk-mib N (optional process-local SSD backing)\n"
          "  --kvmem-sessions N (1..16 retained histories including the GPU owner; requires reuse for N>1)\n"
          "  KVMem without MTP requires --window 1 --no-draft --lookup 0.\n");
-@@ -6878,16 +6879,22 @@ int main(int argc, char** argv) {
+@@ -8569,16 +8570,22 @@ int main(int argc, char** argv) {
          constexpr bool qwen4_nvfp4 = true;
  #else
          constexpr bool qwen4_nvfp4 = false;

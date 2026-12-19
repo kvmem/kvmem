@@ -1,7 +1,7 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.15` at
-`d729601e0ee36f772df3b39a35c6ef296f0e8745`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.16` at
+`bb3381bda362cfac82dd15ae5ff791f95672f9ce`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
 Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
@@ -25,7 +25,7 @@ on model switches. With vision enabled, a user turn containing only images
 keeps the images and uses the `(0, 0)` no-Query marker. Earlier text can still
 provide retrieval anchors. The next text question gets its own query span.
 
-Under `v0.2.20-poly.15` on CUDA, Qwen4 retains resident `DenseTc` prompt scratch by default
+Under `v0.2.20-poly.16` on CUDA, Qwen4 retains resident `DenseTc` prompt scratch by default
 (`STRATA_POLY_DENSE_TC_KEEP=1`) and enables wide masked-MMA MMVQ (`STRATA_POLY_WIDE_MMA=1`),
 in-place Q8_0 planar repacking (`STRATA_POLY_Q8_PLANES=1`), and linear RO15 read-only verify
 (`STRATA_POLY_GDN_RO_VERIFY=1`). Strict byte-exact `window(4) == serial eval(1)` parity checks
