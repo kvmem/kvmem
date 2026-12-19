@@ -364,6 +364,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  assert.equal(await page.locator('[data-param=Context]').inputValue(),'8192');
  await page.locator('[data-preset-undo]').click();
  assert.equal(await page.locator('[data-param=Context]').inputValue(),'9000');
+ await require('./test-template-files.cjs')(page);
  await page.locator('.l-template-menu > summary').click();
  await page.locator('[data-template-edit=rename]').click();
  await page.locator('[data-template-name]').fill('我的日常配置');
