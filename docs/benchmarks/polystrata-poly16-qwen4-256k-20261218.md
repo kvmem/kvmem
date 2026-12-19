@@ -91,6 +91,8 @@ B 是只完成兼容迁移的 poly.16。它在 DXGI 给进程的预算从 15,209
 
 ## DFlash2 和本次升级的适用范围
 
+2026-12-19 已完成 [Qwen4 DFlash2 单并发接入与对照测试](polystrata-dflash2-qwen4-20261219.md)。以下为 12 月 18 日迁移时的状态。
+
 [上游 poly.16 发布说明](https://github.com/simplexai-labs/PolyStrata/releases/tag/v0.2.20-poly.16) 中两项显著加速有各自的条件。
 
 - CUDA 增加了多请求 DFlash2 验证和固定尺寸的图分桶。上游在 Linux 的 RTX 4090 D 上用 IQ2_XS 测得双并发聚合吞吐提升 72.7%，四并发提升 27.2%，基准是优化前的 poly.16。KVMem 的 PolyStrata Qwen4 使用托管 KV 时仍会[拒绝外部 DFlash2](../../backends/polystrata/engine/src/poly/engine.cpp#L5316)。[启动保护用例](../../tools/polystrata/test_backend_launch.py#L723) 已复测通过。本轮只跑内嵌 MTP-3。其他后端各自的支持见[公共推测解码接口](../speculative-interface.md)。

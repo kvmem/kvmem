@@ -231,7 +231,7 @@ Inkling 2 Mini 选择 MTP 并指定配套的 dSpark GGUF 即可使用 Q8_0 草�
 
 Windows AMD HIP 控制台与启动器支持自动识别打包的 `workers/polystrata/rocm/bin/amdhip64_7.dll`（`start-ui.ps1` 自动注入 `ROCM_PATH`/`HIP_PATH`/`PATH`），校验显卡厂商与 worker 后端匹配，将所选 AMD GPU UUID 解析为 HIP ordinal 并传入 `--backend hip --gpu <ordinal>`，并在控制台监控中补全 ADLX GPU 遥测。源码构建（worker 旁无 `rocm/` 目录）可在启动器或控制台自定义运行环境中指定 `-RocmPath`。
 
-并发使用一个原生 worker 的多个序列，专家矩阵计算共享；每个序列独立拥有 KV、循环状态和检索统计。RAM/SSD KV 与图统计预算按进程共享。原生 batch 还保留一个主序列用于 prompt admission，显存规划需计入这一个额外序列。C2/C4/C8 仍受显存和 Host 容量约束。Qwen/Gemma 在 batch 内使用普通解码，独占执行可恢复 1–3 个 MTP 草稿；声明 `inkling2_dspark_batch` 的 worker 可在 Inkling 2 Mini 并发槽位中独立执行 dSpark 草稿验证。此入口不开放跨 GPU 层切分、其他架构、DFlash2 或 n-gram。
+并发使用一个原生 worker 的多个序列，专家矩阵计算共享；每个序列独立拥有 KV、循环状态和检索统计。RAM/SSD KV 与图统计预算按进程共享。原生 batch 还保留一个主序列用于 prompt admission，显存规划需计入这一个额外序列。C2/C4/C8 仍受显存和 Host 容量约束。Qwen4 可选择内置 batch MTP，或在单卡 CUDA、传统召回、Q8_0 KV、纯文本场景下使用 [DFlash2](polystrata-integration.md#qwen4-dflash2-on-cuda)。并发数为 1–8，实际草稿长度受同时活跃的请求数限制。Inkling 2 Mini 在声明 `inkling2_dspark_batch` 的 worker 上支持并发 dSpark。其他模型的草稿能力以 worker 声明为准。此入口不开放跨 GPU 层切分或 n-gram。
 
 检索使用当前公共的有界 Query/replay、PageSoftmax/图传播和驻留 Pressure。工具续接不触发冷历史召回；原生统计图对没有可证明消息边界的跨度使用公共的 unknown fallback。PolyStrata 的 `RetainedSessions` 包含主序列预留位置，默认取 `max(4, Concurrency+1)`；显式减小会触发正常的 LRU 淘汰。SSD 内容仅在当前进程内有效。
 

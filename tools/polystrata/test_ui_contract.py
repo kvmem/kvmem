@@ -59,6 +59,20 @@ class UiContract(unittest.TestCase):
                 merged=self.svc.with_shared(req,'openai')
                 self.assertEqual(self.svc.output_limit(merged,'max_tokens'),expected)
         finally:self.svc.shared={}
+    def test_dflash2_and_mtp_are_reported_separately(self):
+        for external in (False, True):
+            with self.subTest(external=external):
+                info = dict(kvmem=1, kvmem_budget=512, kvmem_reserve=512, mtp=1,
+                            mtp_drafts=5 if external else 1, dflash2=int(external),
+                            batch_dflash2=int(external), batch_mtp=int(not external))
+                with mock.patch.object(self.engine, 'info', info, create=True):
+                    state = self.request('/props')['kvmem']
+                self.assertEqual(state['mtp'], not external)
+                self.assertEqual(state['batch_mtp'], not external)
+                self.assertEqual(state['batch_dflash2'], external)
+                self.assertEqual(state['dflash2'], external)
+                self.assertEqual(state['mtp_drafts'], 0 if external else 1)
+                self.assertEqual(state['dflash2_drafts'], 5 if external else 0)
     def test_effective_settings_and_props(self):
         with urllib.request.urlopen(self.base+'/',timeout=10) as response:
             self.assertEqual(response.headers['Cache-Control'],'no-store')

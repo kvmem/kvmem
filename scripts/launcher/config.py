@@ -294,7 +294,7 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('DraftTokens conflicts with MtpDrafts')
         if 'DraftPolicy' in p and 'AdaptiveMtp' in p and (policy == 'adaptive') != p['AdaptiveMtp']:
             raise ValueError('DraftPolicy conflicts with AdaptiveMtp')
-        if p['Backend'] == 'polystrata' and mode in ('mtp', 'dmtp', 'guess'):
+        if p['Backend'] == 'polystrata' and mode in ('mtp', 'dmtp', 'dflash2', 'guess'):
             policy = 'adaptive'
             p['DraftPolicy'] = policy
             p.pop('AdaptiveMtp', None)
@@ -318,7 +318,14 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('NInfer uses an embedded draft component')
             if profile['draft_asset'] == 'required_gguf' and not draft:
                 raise ValueError(f'{mode} requires DraftModel with a compatible GGUF')
-            if draft and (Path(draft).suffix.lower() != '.gguf' or not Path(draft).is_file()):
+            if profile['draft_asset'] == 'required_safetensors':
+                if not draft or Path(draft).suffix.lower() != '.safetensors' or not Path(draft).is_file():
+                    raise ValueError('PolyStrata DFlash2 requires an existing .safetensors DraftModel')
+                if (p.get('RecallStrategy', 'legacy') != 'legacy' or p.get('KvType', 'q8_0') != 'q8_0'
+                        or p.get('DmtpDir') or p.get('Vision') or p.get('BatchMtpCap') is not None):
+                    raise ValueError('PolyStrata DFlash2 requires legacy Q8_0 KV, text-only and no DMTP or batch MTP')
+                p.setdefault('KvType', 'q8_0')
+            elif draft and (Path(draft).suffix.lower() != '.gguf' or not Path(draft).is_file()):
                 raise ValueError('DraftModel must be an existing GGUF file')
     if p['Backend']=='polystrata':
         if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8','nvfp4','q4_0'}:

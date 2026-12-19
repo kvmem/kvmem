@@ -717,6 +717,8 @@ class Controller:
             extensions = ()
         elif mode == 'template':
             extensions = ('.jinja', '.j2', '.txt')
+        elif mode == 'draft' and backend == 'polystrata':
+            extensions = ('.gguf', '.safetensors')
         elif mode in ('draft', 'mmproj'):
             extensions = ('.gguf',)
         elif backend == 'radiance':
@@ -1412,6 +1414,15 @@ class Controller:
                                     'en': 'This worker does not support the selected KV format for this model',
                                     'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
                                 })
+                        if arch == 'qwen4exp' and worker.get('qwen4_dflash2') is not True:
+                            report['features']['dflash2'] = 'unsupported'
+                            if parameters.get('SpeculativeMode') == 'dflash2':
+                                report['checks'].append({
+                                    'code': 'poly_dflash2_worker', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前 PolyStrata worker 不支持 Qwen4 DFlash2，请选择新版 CUDA worker',
+                                    'en': 'Select a CUDA worker with managed Qwen4 DFlash2 support.',
+                                    'detail': 'qwen4_dflash2', 'fix': 'disable_speculative',
+                                })
                         if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is not True:
                             if report['features'].get('dmtp') == 'present':
                                 report['features']['dmtp'] = 'unsupported'
@@ -1430,6 +1441,8 @@ class Controller:
                             summary.append('KV: ' + ', '.join(model['kv_types']))
                         if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is True:
                             summary.append('DMTP')
+                        if arch == 'qwen4exp' and worker.get('qwen4_dflash2') is True:
+                            summary.append('DFlash2')
                         if arch in ('inkling2_loop', 'inkling2'):
                             caps_list = [name for flag, name in (
                                 ('inkling2_vision', 'vision'),

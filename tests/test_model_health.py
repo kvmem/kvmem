@@ -1226,6 +1226,31 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
                 self.assertFalse(bad['can_start'], bad)
                 self.assertIn('poly_vision_overlay_hip', {c['code'] for c in bad['checks'] if c['status'] == 'error'})
 
+    def test_polystrata_qwen4_dflash2_pair_and_corruption(self):
+        target = self.root / 'qwen4.gguf'
+        gguf(target, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
+                           'qwen4exp.block_count': 41})
+        draft = self.root / 'model.safetensors'
+        header = json.dumps({'fc.weight': {'shape': [2048, 10240], 'data_offsets': [0, 4]}}).encode()
+        draft.write_bytes(len(header).to_bytes(8, 'little') + header + bytes(4))
+        config = self.root / 'config.json'
+        options = dict(KvType='q8_0', SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(draft))
+        self.assertEqual(self.inspect(target, 'polystrata', **options)['features']['dflash2'], 'invalid')
+        cfg = {'architectures': ['DFlash2DraftModel'], 'hidden_size': 2048, 'block_size': 8,
+               'dflash_config': {'target_layer_ids': [19, 23, 27, 31, 35]}}
+        config.write_text(json.dumps(cfg), encoding='utf8')
+        report = self.inspect(target, 'polystrata', **options)
+        self.assertEqual(report['features']['dflash2'], 'present')
+        self.assertFalse(any(c['status'] == 'error' for c in report['checks']), report['checks'])
+        for change in ({'hidden_size': 512}, {'block_size': 16}, {'architectures': ['DMTP']},
+                       {'dflash_config': {'target_layer_ids': [42]}}):
+            config.write_text(json.dumps({**cfg, **change}), encoding='utf8')
+            with self.assertRaises(ValueError):
+                health.validate_polystrata_dflash2('qwen4exp', {}, draft)
+        config.write_text(json.dumps(cfg), encoding='utf8')
+        draft.write_bytes(draft.read_bytes()[:-1])
+        self.assertEqual(self.inspect(target, 'polystrata', **options)['features']['dflash2'], 'invalid')
+
     def test_polystrata_qwen4_dmtp_validation(self):
         q4_with_mtp = self.root / 'qwen4-mtp.gguf'
         gguf(q4_with_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,

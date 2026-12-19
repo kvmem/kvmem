@@ -15,6 +15,119 @@ frontend with multimodal `GeneratedHistory`). Prepare the source with
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
+### Qwen4 DFlash2 on CUDA
+
+KVMem supports Qwen4 DFlash2 for 1–8 text requests on one CUDA GPU with
+legacy recall and Q8_0 KV. Place the matching [RadixArk draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+and its config.json in the same directory. Add these arguments to the usual
+Windows launcher options for the model, worker and GPU.
+
+```powershell
+-SpeculativeMode dflash2 -DraftTokens 5 -KvType q8_0 -Concurrency 2 `
+  -DraftModel 'D:/models/Qwen4-35B-A3B-Dflash2/model.safetensors'
+```
+
+### Choosing the draft method
+
+Choose one method per worker. To switch, relaunch the worker with the new
+selection. The console remembers the GGUF and safetensors paths separately
+while you edit this form. For embedded MTP leave DraftModel empty.
+
+| Mode | Windows options for two concurrent requests |
+|---|---|
+| Embedded Qwen4 MTP | `-SpeculativeMode mtp -DraftTokens 1 -BatchMtpCap 0 -KvType q8_0 -Concurrency 2` |
+| Qwen4 DFlash2 | `-SpeculativeMode dflash2 -DraftTokens 5 -DraftModel PATH -KvType q8_0 -Concurrency 2` |
+| No speculation | `-SpeculativeMode none -DraftTokens 0 -Concurrency 2` |
+
+The Python wrapper accepts `--draft-method dflash2 --draft-model PATH --mtp-drafts 5 --concurrency 2`.
+The native command uses `--kvmem-mtp --window 6 --dflash2 PATH --batch 2`.
+The shared switch allocates verification state. Only the external head proposes
+tokens. Check `/props` for `kvmem.dflash2`, `kvmem.batch_dflash2` and
+`kvmem.dflash2_drafts`. MTP flags and its draft count stay off in this mode.
+DMTP, Layerwise, vision, an explicit draft vocabulary file and batch MTP are
+incompatible with DFlash2. The wrapper checks the model pair and the worker's
+`qwen4_dflash2_max_concurrency` limit.
+
+### DFlash2 batch scheduling
+
+The configured draft ceiling is 1–7, default 5. Provide at least
+`concurrency * (1 + drafts)` prefill rows for batch mode. A launch holds
+up to 31 verification rows including one anchor per active slot. These
+batch policies leave the single-request worker's own width policy unchanged.
+
+| `KVMEM_POLY_DF2_SCHEDULE` | Behavior |
+|---|---|
+| `adaptive` (default) | The KVMem server starts at the upstream width. At 7–8 slots an optional probe can test one candidate per slot. Every six nonterminal windows each request can reduce its own ceiling when fewer than half of proposals match, then recover one level at 75% or more. The batch uses the lowest active ceiling. |
+| `upstream` | Use the upstream slot-count ladder alone. |
+| `fixed` | Use the requested ceiling within the row, model and context limits. |
+
+The default upstream ladder proposes 3 tokens for 1–2 live slots, 2 for 3–4,
+1 for 5–6 and 0 for 7–8. At 7–8 slots the target processes one anchor per
+slot and the external draft rings stay current. The KVMem server selects
+this ladder explicitly by default because the extra rows increased CPU
+expert work and CUDA graph captures on the short tool workload.
+
+Set `KVMEM_POLY_DF2_BUSY_PROBE=1` in the KVMem server environment to try
+the native high-occupancy probe with the adaptive policy. Leave
+`STRATA_POLY_BATCH_DF2_BUCKETS` unset for this experiment. A standalone
+native worker with no explicit buckets enables this probe automatically.
+With the probe, adaptive scheduling can verify one
+candidate per slot at 7–8, keeping the launch within 16 rows. It tracks
+the first candidate of the last eight nonterminal proposals per live request.
+Once there are at least four observations per slot on average, a pooled
+first-match rate below 75% pauses proposals. The target continues processing
+one anchor per slot and updates the external draft rings. Each request drops
+its first-match history after 12 consecutive anchor-only steps. An explicit
+`STRATA_POLY_BATCH_DF2_BUCKETS` setting disables this probe. A new request
+starts with fresh feedback. No policy switches to MTP. The target commits
+only the accepted prefix.
+
+Windows buffered PLE decode also covers flattened DFlash2 verification
+rows that fit the allocated host buffer. If the buffered reader is disabled
+or unavailable, normal PLE reads remain available. See the
+[local eight-agent comparison](benchmarks/polystrata-dflash2-agents-20261219.md)
+for the workload, expert cache settings and verification timings.
+
+The CUDA graph cache distinguishes ordered active slots, compact KV room
+buckets and output modes. It never pads with a parked request. Set
+`KVMEM_POLY_DF2_GRAPH=0` for a comparison without whole-step replay.
+`KVMEM_POLY_BATCH_DF2_METRICS=1` logs widths, anchors and graph use.
+The `qwen4_dflash2_schedule` and `qwen4_dflash2_slot_graph` worker
+capabilities identify builds supporting these controls.
+
+For controlled tests, `STRATA_POLY_DF2_QUANT` selects `q4_0`, `q8_0` or
+`bf16` draft weights. On this Qwen4 model `STRATA_POLY_DF2_VOCAB=248320`
+selects the full head. These controls apply to the drafter only.
+Use `tools/polystrata/concurrency_test.py` with the usual model, tokenizer
+and worker arguments plus `--lanes 2 --dflash2 PATH` to check overlap,
+label isolation and retained history. The test reports simultaneous
+verification and simultaneous proposal counts separately.
+
+See the [scheduler and precision comparison](benchmarks/polystrata-dflash2-scheduler-20261219.md),
+[earlier memory budget tests](benchmarks/polystrata-dflash2-batch-20261219.md)
+and [single-request test](benchmarks/polystrata-dflash2-qwen4-20261219.md).
+
+### Changes in poly.16
+
+The [upstream release](https://github.com/simplexai-labs/PolyStrata/releases/tag/v0.2.20-poly.16)
+adds a per-model VRAM ceiling (`--max-vram-mib`), Windows memory pressure
+checks during allocation, cold expert prefetch, layer-level cancellation
+and XGrammar. KVMem still owns the KV pages, checkpoints and prefix pool.
+Managed Qwen4 can use embedded batch MTP or the CUDA DFlash2 path above.
+Paged BasinKV remains incompatible with `--kvmem-budget`. The wrapper still
+lets the client supply reasoning history. Batched Inkling dSpark does
+not advertise grammar support.
+
+Two Windows CUDA choices follow the [RTX 5080 comparison](benchmarks/polystrata-poly16-qwen4-20261218.md).
+On cards above 10 GiB, the managed allocator can accept a reduced DXGI
+budget when both CUDA and DXGI still have room for the reserve, one more
+mapping and a 256 MiB cushion. Existing limits remain in force. On those
+cards, KVMem Qwen4 with all cold experts mapped (`--ram-experts-mib -1`)
+keeps the load-time read-ahead and skips repeated prefetch during prefill.
+Set `STRATA_READ_AHEAD=1` to try upstream prefetch, especially when weights
+do not fit in RAM. Physical cards up to 10 GiB keep upstream's small-card
+policy. A VRAM reservation on a 16 GiB GPU does not activate that policy.
+
 The local console accepts `["--expert-profile", "counts.bin"]` in PolyStrata
 `WorkerArgs`. Relative paths start at the backend root. Use a dedicated file
 because the worker reads expert counts and writes updated counts back to the
@@ -480,8 +593,9 @@ for the CUDA and host targets, measurements and limits of the comparison.
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE
 recurrent state (`qwen4-gdn-ple-f32-v1`), embedded MTP (`blk.40`), and multi-session
 batching (`Concurrency > 1`). `--kvmem-budget` rejects incompatible `qwen4exp`
-combinations at startup (`--basinkv`, `--kv-resident`, `--kv q4_0`, and external
-`--draft-model` / `--dflash2`). Windows AMD HIP console
+combinations at startup (`--basinkv`, `--kv-resident` and `--kv q4_0`).
+External MTP GGUF overrides and CUDA DFlash2 have separate
+validation paths. Windows AMD HIP console
 launching, ADLX telemetry and ROCm packaging are available for compatible
 RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
 targets and local validation.

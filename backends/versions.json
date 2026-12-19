@@ -273,8 +273,8 @@
     "upstream": "v0.2.20-poly.16",
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 21-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, embedded MTP and dynamically budgeted file pins, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, and KVMem Terminal frontend.",
-    "patched_tree": "b8badcbe7aab462cc4c8d81e5f6eee6a880445e0",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 25-patch KVMem stack for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, embedded MTP and dynamically budgeted file pins, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, and KVMem Terminal frontend.",
+    "patched_tree": "430161c128edae0ba0f6cc56fcbf35444ba795bf",
     "patches": [
       {
         "id": "kvmem-core",
@@ -494,6 +494,51 @@
         ],
         "after_tree": "b8badcbe7aab462cc4c8d81e5f6eee6a880445e0",
         "source": "Recheck available CUDA and DXGI headroom after budget changes on KVMem GPUs above 10 GiB. Avoid repeated Windows prefill read-ahead for fully mapped Qwen4 experts on those cards unless explicitly enabled. Includes policy tests."
+      },
+      {
+        "id": "qwen4-dflash2",
+        "path": "backends/patches/polystrata-poly16-qwen4-dflash2.patch",
+        "sha256": "410f6ffe8590a1f4dd69509bc7a3060d1927d09c4b16a67a18600b2f03564a5f",
+        "requires": [
+          "engine-runtime",
+          "qwen4-kvmem",
+          "kvmem-frontend",
+          "wddm-prefill"
+        ],
+        "after_tree": "d40edda441fad088948ee99782bbf40f6d21836a",
+        "source": "Enable opt-in Qwen4 external DFlash2 for single-request CUDA Q8_0 KVMem. Validate the drafter after loading, exclude incompatible modes and report activation."
+      },
+      {
+        "id": "dflash2-batch",
+        "path": "backends/patches/polystrata-poly16-dflash2-batch.patch",
+        "sha256": "4a6a46352a9deb16425fa25f2ba1ddde99875c64af197b360864017b868ae1fe",
+        "requires": [
+          "qwen4-dflash2",
+          "wddm-prefill",
+          "draft-controls-dspark-q8"
+        ],
+        "after_tree": "0a57798e58621f35e1e9880cbe262ea58b55557e",
+        "source": "Use sliding-window prefill and separate decode scratch for managed DFlash2. Verify native slot batches at compact KV positions and commit accepted per-slot key statistics and histories."
+      },
+      {
+        "id": "dflash2-scheduler",
+        "path": "backends/patches/polystrata-poly16-dflash2-scheduler.patch",
+        "sha256": "db5868a628e9e2a1eb0a5427e9db5ef5dbfdf53759e6578d70fd396ddda2e718",
+        "requires": [
+          "dflash2-batch"
+        ],
+        "after_tree": "ee946c22f799a7aed2f089506a14a104af15e62f",
+        "source": "Schedule Qwen4 DFlash2 verification by active slots and per-request acceptance. Preserve the draft rings in anchor-only batches, key CUDA graphs by compact slot shape and report separate MTP and DFlash2 state."
+      },
+      {
+        "id": "dflash2-verify",
+        "path": "backends/patches/polystrata-poly16-dflash2-verify.patch",
+        "sha256": "7466b43dc09107eb728f9145cac35b4ebdf227e0ccfb75d0623fad7b28d3a9f9",
+        "requires": [
+          "dflash2-scheduler"
+        ],
+        "after_tree": "430161c128edae0ba0f6cc56fcbf35444ba795bf",
+        "source": "Reuse buffered PLE reads for flattened Qwen4 verification steps. Probe one draft at seven or eight active slots with a rolling first-match threshold, cooldown and explicit policy overrides."
       }
     ]
   }

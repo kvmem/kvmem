@@ -1,0 +1,336 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 1f31e0fa39c8828c8245877bed7b359fdc0a6ad7..6e4dbde1791bbaf0070b3777ef571092199dfd6b 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -5321,9 +5321,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+ #endif
+         const char* env_dir = std::getenv("STRATA_POLY_DMTP_DIR");
+         if (!o.memory.mtp || !o.draft || o.window < 2 || o.window > 8 ||
+-            o.batch != 0 || o.batch_mtp || o.memory.layerwise() || o.kv_format != KvFmt::kQ8_0 ||
++            (o.batch != 0 && (o.batch < 2 || o.batch > 8 || o.prompt_batch < o.batch * o.window)) ||
++            o.batch_mtp || o.memory.layerwise() || o.kv_format != KvFmt::kQ8_0 ||
+             !o.layer_split.empty() || o.expert_gpu >= 0 || !o.dmtp_dir.empty() || (env_dir && *env_dir))
+-            throw std::invalid_argument("KVMem Qwen4 DFlash2 requires solo CUDA, Q8_0 KV, --kvmem-mtp, "
++            throw std::invalid_argument("KVMem Qwen4 DFlash2 requires CUDA, 1..8 slots, Q8_0 KV, --kvmem-mtp, "
+                                         "--window 2..8, one GPU and no DMTP");
+     }
+     if (o.memory.budget && kvmem_inkling) {
+@@ -11281,10 +11282,10 @@ void Engine::alloc() {
+ #else
+         // Use native small decode graphs for single managed sequences. An explicit elastic workspace
+         // keeps its existing layout; Qwen4 supports two_scratch_ across retained host sessions and
+-        // embedded/external homogeneous MTP (window < kStageRows, no external block drafter).
++        // homogeneous MTP and Qwen4 DFlash2. Its tap ring and landing buffers live outside scratch.
+         const auto& arch = gg_->get("general.architecture")->s;
+         const bool qwen = arch == "qwen35moe" && !elastic_enabled_ && !draft_ && !block_guess_ && !opt_.memory.mtp;
+-        const bool qwen4 = arch == "qwen4exp" && !elastic_enabled_ && (!block_guess_ || block_draft_uses_target_mtp());
++        const bool qwen4 = arch == "qwen4exp" && !elastic_enabled_ && (!block_guess_ || block_draft_uses_target_mtp() || own_blocks());
+         const bool inkling_arch = arch == "inkling2_loop" || arch == "inkling2";
+         two_scratch_ = two_scratch_ && opt_.batch == 0 &&
+                        ((opt_.memory.sessions == 1 && ((inkling_arch && !opt_.memory.mtp) || qwen)) || qwen4);
+@@ -23855,6 +23856,16 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
+     std::vector<int64_t> at;
+     std::vector<int> first_of((size_t) n, 0);
+     std::vector<int64_t> pos0_of((size_t) n, 0);
++#ifdef STRATA_KVMEM
++    const bool managed = memory_ready_;
++    if (managed && (!can_capture_step(R) || pad_mask && std::any_of(pad_mask, pad_mask + n, [](auto v) { return v != 0; })))
++        throw std::logic_error("KVMem DFlash2 requires live rows with segmented KV capture");
++    struct ResetBatchCapture {
++        bool& flag;
++        ~ResetBatchCapture() { flag = false; }
++    } reset_capture{memory_step_capture_};
++    memory_step_capture_ = managed;
++#endif
+     rseq.reserve((size_t) R);
+     rtok.reserve((size_t) R);
+     at.reserve((size_t) R);
+@@ -23863,7 +23874,17 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
+         const int m = row_counts[i];
+         first_of[(size_t) i] = off;
+         pos0_of[(size_t) i] = pos_;
+-        cover(pos_ + m);
++#ifdef STRATA_KVMEM
++        if (managed) {
++            if (!memory_ || memory_->capture_query() || memory_->capture_output_q())
++                throw std::logic_error("KVMem DFlash2 cannot speculate during query capture");
++            memory_->before(m);
++            memory_batch_start_ = pos_;
++            clear_memory_capture();
++            prepare_memory_capture(tokens + off, m);
++        }
++#endif
++        cover(cache_position() + m);
+         for (int j = 0; j < m; ++j) {
+             rseq.push_back(seqs[i]);
+             rtok.push_back(tokens[off + j]);
+@@ -23893,7 +23914,12 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
+         if (!input(rtok[(size_t) i], at[(size_t) i], r) && scale != 1.f)
+             for (size_t k = 0; k < e_row; ++k) r[k] *= scale;
+         for (int h = 1; h < streams(); ++h) std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
++#ifdef STRATA_KVMEM
++        // KV writes use compact device rows. RoPE and PLE retain original sequence positions.
++        h_at_[2 * i] = managed ? memory_->compact_position(at[(size_t) i]) : at[(size_t) i];
++#else
+         h_at_[2 * i] = at[(size_t) i];
++#endif
+         h_at_[2 * i + 1] = turn(at[(size_t) i]);
+     }
+     copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
+@@ -23975,6 +24001,10 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
+     };
+ 
+     bool whole = replay && card && batch_heads() && !next_;
++#ifdef STRATA_KVMEM
++    // The native whole-step graph key has no per-slot compact frontier.
++    if (managed) whole = false;
++#endif
+     for (int il = lo_; il < hi_ && whole; ++il) {
+         const Layer& L = layers_[(size_t) il];
+         whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
+@@ -24090,6 +24120,9 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
+         logits_rows(0, R);
+     }
+ 
++#ifdef STRATA_KVMEM
++    if (managed) stage_step_capture(rseq.data(), R);
++#endif
+     sync_st("step_batch");
+     step_batch_seqs_.assign(seqs, seqs + n);
+     step_batch_rows_.assign(row_counts, row_counts + n);
+@@ -24141,6 +24174,12 @@ void Engine::keep_step_batch(const int* kept) {
+         pos_ += k;
+         if (!draft_) draft_pos_ = pos_;
+         ahead_pos_ = -1;
++#ifdef STRATA_KVMEM
++        if (memory_) {
++            memory_batch_start_ = step_batch_pos0_[(size_t) i];
++            dynamic_cast<Qwen4&>(*this).commit_batch_window(step_batch_first_[(size_t) i], k, m);
++        }
++#endif
+         stats_.tokens += k;
+     }
+     step_batch_seqs_.clear();
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 6c31219d396edca4de812dbf2e1f5a90fee93a47..ee240767adc775cdde8eb60a7232238a4a5f9947 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1677,7 +1677,13 @@ struct Session {
+         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+         bool allow_end_hint = !managed;
+ #ifdef STRATA_KVMEM
+-        if (managed) allow_end_hint = full_prefix || engine.memory().layerwise();
++        if (managed) {
++            // The DFlash2 context only consumes the final sliding window. Keep
++            // target KV selection and query replay independent of the hint.
++            const bool df2 = engine.guesses_at_once() && !engine.dmtp_active() &&
++                             engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
++            allow_end_hint = full_prefix || engine.memory().layerwise() || df2;
++        }
+ #endif
+         if (allow_end_hint && !pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+ #ifdef STRATA_KVMEM
+@@ -4528,7 +4534,7 @@ int serve(Session& ss) {
+                           kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens);
+         std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+                     "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
+-                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d dflash2=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
++                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d dflash2=%d batch_dflash2=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+@@ -4539,7 +4545,7 @@ int serve(Session& ss) {
+                     m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+                     m.mtp ? engine.max_window() - 1 : 0, int(engine.dmtp_active()),
+                     int(engine.guesses_at_once() && !engine.dmtp_active() &&
+-                        engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0),
++                        engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0), int(engine.batch_df2_active()),
+                     int(!m.layerwise() && engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+                     scoring,
+                     int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
+@@ -5454,11 +5460,11 @@ int serve(Session& ss) {
+         }
+ #elif !defined(STRATA_GPU_SYCL)
+         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
+-        if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
++        if ((which.size() >= 2 || engine.kvmem_enabled()) && engine.batch_df2_active() && !guessing &&
+             (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+             static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg =
+                 strata::poly::parse_poly_df2_buckets(std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS"), /*default_on=*/true);
+-            const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
++            const bool use_fixed_graph = !engine.kvmem_enabled() && strata::poly::poly_batch_fixed_graph_enabled();
+             const int n_act = (int) which.size();
+             std::vector<size_t> idle_pad;
+             if (use_fixed_graph) {
+@@ -5478,6 +5484,10 @@ int serve(Session& ss) {
+             const int block_cap = std::max(0, engine.batch_df2_block_size() - 1);
+             const int max_rows = engine.batch_df2_max_rows();
+             int W = strata::poly::poly_df2_bucket_extra(kDf2BucketCfg, P, block_cap, block_cap, block_cap, max_rows);
++            if (engine.kvmem_enabled()) {
++                // Never pad a parked slot. The worker window is a ceiling, including the anchor.
++                W = std::min({engine.max_window() - 1, block_cap, max_rows / n_act - 1});
++            }
+             if (W > 0 && P > 0) {
+                 for (size_t b : which) {
+                     const int64_t room = engine.max_context() - (int64_t) slots[b].held.size() - 1;
+@@ -5691,7 +5701,10 @@ int serve(Session& ss) {
+                             }
+                             vr.toks[(size_t) vr.n_toks++] = t;
+                             ++prod;
+-                            vr.fin = finish_check(t, prod);
++                            if (engine.kvmem_enabled()) {
++                                strata::core::slot_hold_emitted(sl.hold, t);
++                                vr.fin = finish_reason(sl, t, prod, sl.hold);
++                            } else vr.fin = finish_check(t, prod);
+                             if (vr.fin) {
+                                 if (matched) ++right;
+                                 break;
+@@ -5741,6 +5754,7 @@ int serve(Session& ss) {
+                     Slot& sl = slots[b];
+                     const VerifyRes& vr = vres[(size_t) i];
+                     b_kept[(size_t) i] = vr.kept;
++                    if (engine.kvmem_enabled()) continue; // publish after committing the retained prefix
+                     for (int j = 0; j < vr.n_toks; ++j) std::printf("BT %zu %d\n", b, (int) vr.toks[(size_t) j]);
+                     if (vr.fin) {
+                         emit_bdone(b, sl, vr.fin);
+@@ -5780,6 +5794,19 @@ int serve(Session& ss) {
+                     return false;
+                 }
+ 
++#ifdef STRATA_KVMEM
++                if (engine.kvmem_enabled()) {
++                    for (int i = 0; i < n_act; ++i) {
++                        const size_t b = which[(size_t) i];
++                        Slot& sl = slots[b];
++                        const auto& vr = vres[(size_t) i];
++                        if (engine.memory_options().history_reuse)
++                            sl.managed_history.append(b_toks.data() + b_first[(size_t) i], size_t(vr.kept));
++                        for (int j = 0; j < vr.n_toks; ++j) std::printf("BT %zu %d\n", b, (int) vr.toks[(size_t) j]);
++                        if (vr.fin) finish_slot(b, vr.fin);
++                    }
++                }
++#endif
+                 // Post-step batched DFlash2 context update + draft for all continuing active slots.
+                 std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_seqs{};
+                 std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_anc{};
+@@ -5813,6 +5840,8 @@ int serve(Session& ss) {
+                             ? strata::poly::poly_df2_bucket_extra(kDf2BucketCfg, next_p, block_cap, block_cap,
+                                                                   block_cap, max_rows)
+                             : 1;
++                    if (engine.kvmem_enabled())
++                        next_w = std::min({block_cap, engine.max_window() - 1, max_rows / n_post - 1});
+                     if (next_w > 0) {
+                         std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                                 strata::poly::DFlash2Drafter::kMaxDrafts>
+@@ -5837,6 +5866,16 @@ int serve(Session& ss) {
+                     }
+                 }
+ 
++#ifdef STRATA_KVMEM
++                if (engine.kvmem_enabled()) {
++                    if (std::getenv("KVMEM_POLY_BATCH_DF2_METRICS")) {
++                        int kept_rows = 0;
++                        for (int i = 0; i < n_act; ++i) kept_rows += b_kept[(size_t) i];
++                        std::fprintf(stderr, "KVMEM_DF2 slots=%d width=%d accepted_rows=%d\n", n_act, W, kept_rows);
++                    }
++                    engine.bind(0);
++                }
++#endif
+                 drain_lost(seq0_busy);
+                 if (ss.trace_events) flush_batch_decode_window(!writing());
+                 std::fflush(stdout);
+@@ -8598,7 +8637,7 @@ int main(int argc, char** argv) {
+             ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+         capabilities.insert(capabilities.size() - 1,
+-            R"(,"qwen4_dflash2":true,"qwen4_dflash2_max_drafts":7,"qwen4_dflash2_max_concurrency":1,"qwen4_dflash2_kv_formats":["q8_0"])");
++            R"(,"qwen4_dflash2":true,"qwen4_dflash2_max_drafts":7,"qwen4_dflash2_max_concurrency":8,"qwen4_dflash2_kv_formats":["q8_0"])");
+         capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true,"qwen4_batch_mtp_cap":true,"qwen4_batch_mtp_kv_formats":["q8_0","nvfp4"])");
+         const kvmem::LayerwiseOptions limits;
+         capabilities.insert(capabilities.size() - 1,
+@@ -9587,6 +9626,9 @@ int main(int argc, char** argv) {
+         loaded = Engine::open(o);
+         Engine& engine = *loaded;
+ #ifdef STRATA_KVMEM
++        if (o.memory.budget && o.batch && engine.guesses_at_once() && engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0 &&
++            !engine.batch_df2_active())
++            throw std::runtime_error("KVMem Qwen4 DFlash2 requires active batch slot rings");
+         if (o.memory.budget && o.batch_mtp && !engine.steps_guesses())
+             throw std::runtime_error("KVMem --batch-mtp: no compatible draft block or step snapshots");
+         if (o.memory.budget) {
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index ccb8dacbcf60029ac2fea6ec8512664ed5661b58..5aca6a11a3fcfec03550414c79b1666b4ebfa999 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2873,7 +2873,8 @@ void Qwen4::init_memory() {
+         memory_stats_all_ = static_cast<float*>(dmalloc(bytes, "KVMem attention statistics"));
+         h_memory_stats_all_ = static_cast<float*>(hmalloc(bytes, "KVMem statistics staging"));
+         if (opt_.batch > 0 && (!draft_ || opt_.batch_mtp)) {
+-            const size_t step_rows = size_t(opt_.batch + 1) * (opt_.batch_mtp ? 2 : 1);
++            const size_t step_rows = supports_batch_df2() ? size_t(batch_df2_max_rows())
++                                                         : size_t(opt_.batch + 1) * (opt_.batch_mtp ? 2 : 1);
+             const size_t step_bytes = step_rows * n_attn_ * key * sizeof(float);
+             // A step can interrupt a read. Preserve the read's query sums while
+             // retaining [layer][active row][head] until after graph replay.
+@@ -3022,7 +3023,8 @@ void Qwen4::stage_step_capture(const int* seqs, int n) {
+     ck(cudaMemcpyAsync(h_memory_step_keys_, memory_step_keys_, bytes, cudaMemcpyDeviceToHost, cs(st_)),
+        "KVMem accepted step keys");
+     for (int i = 0, m = 0; i < n; i += m) {
+-        m = i + 1 < n && seqs[i + 1] == seqs[i] ? 2 : 1;
++        m = 1;
++        while (i + m < n && seqs[i + m] == seqs[i]) ++m;
+         const auto* mem = sequence_memory(seqs[i]);
+         if (mem->capture_samples().empty()) continue;
+         const auto& feedback = memory_feedback_.at(size_t(seqs[i]));
+@@ -3083,6 +3085,30 @@ void Qwen4::commit_batch_window(int first, int keep, int offered) {
+     const size_t width = size_t(n_kv_) * head_dim_;
+     const size_t block = opt_.memory.block_tokens;
+     const size_t groups = (size_t(memory_batch_start_ % block) + keep + block - 1) / block;
++    // External DFlash2 never writes a target MTP plane. Pack only accepted
++    // trunk keys, splitting statistics at the same logical pages as solo keep.
++    if (supports_batch_df2()) {
++        if (keep < 1 || keep > offered || groups > step_groups_ || first + keep > batch_df2_max_rows())
++            throw std::logic_error("invalid managed DFlash2 commit");
++        const size_t stride = groups * width;
++        std::fill_n(h_memory_stats_, size_t(n_attn_) * stride, 0.f);
++        for (int i = 0; i < keep; ++i) {
++            const size_t group = (size_t(memory_batch_start_ % block) + i) / block;
++            for (int layer = 0; layer < n_attn_; ++layer) {
++                const auto* key = h_memory_step_keys_ + (size_t(first + i) * n_attn_ + layer) * width;
++                auto* dst = h_memory_stats_ + layer * stride + group * width;
++                for (size_t j = 0; j < width; ++j) dst[j] += key[j];
++            }
++        }
++        if (opt_.memory.verify) {
++            verify_step_capture(h_memory_stats_, stride);
++            std::fprintf(stderr, "KVMEM_POLY df2_keep seq=%d logical=%lld keep=%d groups=%zu offered=%d\n",
++                         bound_, (long long) memory_batch_start_, keep, groups, offered);
++        }
++        memory_->accept_capture(keep, memory_feedback_.at(size_t(bound_)).host, uint32_t(memory_->capture_pages().size()));
++        memory_->commit(keep, h_memory_stats_, stride, nullptr);
++        return;
++    }
+     const int trunk = n_attn_ - 1;
+     auto* dst = h_memory_stats_;
+     for (int layer = 0; layer < n_attn_; ++layer) {
+@@ -7332,7 +7358,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
+             q4_idx_store_pool_seg(idx_kraw_, fp(B.idx_k_norm), layer_slots, row_map, at,
+                                   idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_,
+ #ifdef STRATA_KVMEM
+-                                  in_step_ && memory_step_capture_ && !opt_.batch_mtp
++                                  in_step_ && memory_step_capture_ && !opt_.batch_mtp && !in_step_batch_df2_
+ #else
+                                   false
+ #endif
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 8e908a0a348f729207288ce7619a689d3e9ed32a..a6e5452f66a08c7633ee7823c69faea248763187 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -15607,6 +15607,7 @@ def make_handler(svc: Service):
+                                   "batch_mtp":info.get("batch_mtp") in (1,"1"),"solo_mtp":info.get("mtp") in (1,"1"),
+                                   "mtp": info.get("mtp") in (1,"1"), "mtp_drafts":int(info.get("mtp_drafts",0)),
+                                   "dflash2": info.get("dflash2") in (1,"1"),
++                                  "batch_dflash2": info.get("batch_dflash2") in (1,"1"),
+                                   "vision": svc.vision is not None,
+                                   "vision_residency": (
+                                       "cpu" if getattr(svc.vision, "cpu_only", False)

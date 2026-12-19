@@ -136,6 +136,7 @@ if ($Backend -eq 'polystrata') {
         images=@{residency=@('resident','overlay','cpu');overlay_backend='cuda'}
         inkling2=@{platform='windows-cuda-or-hip';dspark_q8=$true;kv=@('f16','fp8','q8_0','q4_0');q4_0=@{backend='cuda';minimum_sm=80;max_concurrency=1;flash=$true};max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$true;batch_opt_in=$true;batch_fallback='ordinary_decode';batch_architectures=@('qwen4exp');batch_backend='cuda';batch_kv=@('q8_0','nvfp4');batch_recall='legacy';batch_draft='embedded';batch_mtp_cap=@{auto=0;minimum=1;maximum=8};draft_vocab_architectures=@('qwen4exp')}
+        dflash2=@{solo=$true;batch=$true;max_concurrency=8;drafts=@(1..7);architectures=@('qwen4exp');asset='required_safetensors';kv_formats=@('q8_0');device_backends=@('cuda')}
         dmtp=@{solo=$true;batch=$false;drafts=@(1..7);architectures=@('qwen4exp');asset='hf_safetensors_dir';optional_mtp_gguf=$true}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}
         query=@{scorers=@('page-softmax','meanq-cosine');bounded_replay=$true;tool_continuation='resident_pressure'}

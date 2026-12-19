@@ -41,6 +41,24 @@ class PlanTest(unittest.TestCase):
     def plan(self, backend='ninfer', **values):
         return build_plan(self.config(backend, **values))
 
+    def test_polystrata_dflash2_assets_and_policy(self):
+        self.models['polystrata'] = self.models['llamacpp']
+        draft = self.directory / 'draft file.safetensors'
+        draft.touch()
+        good = dict(SpeculativeMode='dflash2', DraftModel=str(draft), DraftTokens=5, KvType='q8_0')
+        def settings(**changes):
+            cfg = self.config('polystrata', **{**good, **changes})
+            return normalize(cfg, ['polystrata'])['parameters']
+        self.assertEqual(settings()['DraftPolicy'], 'adaptive')
+        self.assertEqual(settings(DraftTokens=7)['DraftTokens'], 7)
+        self.assertEqual(settings(Concurrency=8)['Concurrency'], 8)
+        for bad in (dict(Concurrency=9), dict(DraftTokens=8), dict(Vision=True), dict(KvType='f16'),
+                    dict(Concurrency=2, BatchMtpCap=0), dict(DraftVocabFile='en-cjk'),
+                    dict(RecallStrategy='layerwise'), dict(DraftModel=str(self.models['llamacpp'])),
+                    dict(DraftModel=''), dict(SpeculativeMode='mtp', DraftTokens=3)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                settings(**bad)
+
     def test_explicit_ninfer_thinking_flags_and_worker_requirement(self):
         for mode, preserve in (('on', False), ('off', True)):
             with self.subTest(mode=mode, preserve=preserve):

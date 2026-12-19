@@ -268,6 +268,16 @@
             "gemma4": "required_gguf"
           }
         },
+        "dflash2": {
+          "solo": true,
+          "batch": true,
+          "max_concurrency": 8,
+          "drafts": [1, 2, 3, 4, 5, 6, 7],
+          "architectures": ["qwen4exp"],
+          "asset": "required_safetensors",
+          "kv_formats": ["q8_0"],
+          "device_backends": ["cuda"]
+        },
         "dmtp": {
           "solo": true,
           "batch": false,
@@ -355,6 +365,26 @@
             "batch_drafts": false,
             "solo_drafts": true,
             "adaptive_kind": "native_cost"
+          },
+          "dflash2": {
+            "max_draft_tokens": 7,
+            "adaptive": true,
+            "ngram": false,
+            "max_concurrency": 8,
+            "max_devices": 1,
+            "draft_asset": "required_safetensors",
+            "batch_drafts": true,
+            "solo_drafts": true,
+            "adaptive_kind": "native_cost",
+            "model_architectures": [
+              "qwen4exp"
+            ],
+            "kv_formats": [
+              "q8_0"
+            ],
+            "device_backends": [
+              "cuda"
+            ]
           },
           "dmtp": {
             "max_draft_tokens": 7,
