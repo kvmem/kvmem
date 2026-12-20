@@ -345,6 +345,36 @@ vocabulary. Measure acceptance and output quality on the languages you use.
 
 ## Legacy capture and session reuse
 
+### Tool-result replay
+
+Legacy tool refresh scores the incoming tool tail before the final prompt
+token. If the refresh brings a page back, earlier tail tokens have already
+run without that page. With history reuse enabled, text-only requests now
+recompute up to the last **96 captured tokens** against the refreshed pages
+before processing the final token. This lets references in the tool result
+attend to the newly available evidence.
+
+Use `--legacy-tool-replay 32` with `tools/polystrata/server.py` to shorten
+the replay, or `--legacy-tool-replay 0` to disable it. The corresponding
+worker flag is `--kvmem-legacy-tool-replay N` (0 through 2048). Without an
+explicit flag, `KVMEM_POLY_LEGACY_TOOL_REPLAY=0` also disables replay.
+The scoring window still follows `KVMEM_POLY_TOOL_REFRESH_TAIL` and the
+query limit. A larger replay setting cannot extend that window.
+
+The worker checkpoints the start of the requested suffix. On a successful
+swap it restores the prefix and recurrent state, keeps the committed
+retrieval round and user anchors, and rebuilds the suffix at its original
+positions. It checks that the final page IDs match the chosen view.
+This extra forward pass can increase time to first token. Look for
+`KVMEM_TOOL_REPLAY applied=1` with the actual row count and forward time.
+
+Replay is skipped if the checkpoint is unavailable, the refresh was
+suppressed, a required page is absent, or the suffix plus final token
+exceeds the query replay or device limit. Layerwise, ordinary user Query
+replay, internal continuations and media prompts keep their existing paths.
+
+### Capture and session reuse
+
 For Qwen4 batched decode on CUDA, a single accepted token per active
 sequence can use the existing logits synchronization point for K statistics.
 The backend keeps the query rows on the GPU until replay finishes and
