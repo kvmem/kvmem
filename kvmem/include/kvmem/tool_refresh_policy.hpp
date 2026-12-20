@@ -41,6 +41,27 @@ inline ToolRefreshMode parse_tool_refresh_mode(const char* raw,
 
 constexpr uint32_t default_tool_replay_tokens = 96;
 
+// The refresh already selected the view at end. While replay appends the
+// suffix, protect only the intersection of that Recent window and the prefix.
+// Both counts include a partially filled last page.
+inline uint32_t tool_replay_recent_pages(uint32_t begin_pages, uint32_t end_pages,
+                                         uint32_t recent_pages) noexcept {
+    const auto fixed_start = end_pages - std::min(end_pages, recent_pages);
+    return begin_pages > fixed_start ? begin_pages - fixed_start : 0;
+}
+
+// A partially filled checkpoint page belongs to both ranges. Check the
+// append range first so a hole there still diagnoses a suffix gap.
+inline const char* tool_replay_gap(const std::vector<uint64_t>& resident,
+                                   const std::vector<uint64_t>& required,
+                                   uint64_t first_suffix_page, uint64_t end_pages) noexcept {
+    for (auto id = first_suffix_page; id < end_pages; ++id)
+        if (!std::binary_search(resident.begin(), resident.end(), id)) return "suffix_gap";
+    if (!std::includes(resident.begin(), resident.end(), required.begin(), required.end()))
+        return "prefix_gap";
+    return nullptr;
+}
+
 struct ToolRefreshConfig {
     ToolRefreshMode mode = ToolRefreshMode::Prefill;
     uint32_t stride_tokens = 256;

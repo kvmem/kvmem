@@ -1,4 +1,6 @@
 #include "memory_test_support.hpp"
+#include "kvmem/query_policy.hpp"
+#include "kvmem/tool_refresh_policy.hpp"
 #include "kvmem/kvmem_store.hpp"
 #include <algorithm>
 #include <map>
@@ -148,6 +150,33 @@ static void success(int profile) {
     session.publish();
     CHECK(be->device.at(1).bytes() == payload(be->desc, be->state.blocks[1].block).bytes());
     CHECK(be->witness->publishes == 2);
+}
+static void tool_replay_prepare() {
+    auto be = std::make_shared<TestBackend>(0);
+    MemorySession session(be);
+    const auto stamp = be->stamp(); // five pages plus one row
+    const auto recurrent = be->recurrent_state;
+    const auto required = [&](uint32_t recent) {
+        const auto ids = query_prefix_required(stamp.frontier, 32, 1, recent, {});
+        return std::vector<uint64_t>(ids.begin(), ids.end());
+    };
+    // Two newly appended pages move Recent(4) from [2,6) to [4,8).
+    // Page 2 was selected independently, while page 3 was not.
+    const std::vector<uint64_t> prefix{0,2,4,5};
+    const auto keep = required(tool_replay_recent_pages(6,8,4));
+    const MemoryBudget budget{128,32,160,be->desc.layout.record_bytes * 6};
+    const auto normal = [&] { session.prepare(be->stamp(), prefix, required(4), budget); };
+    rejects(MemoryErrorCode::InvalidPlan, normal);
+    rejects(MemoryErrorCode::InvalidPlan, [&] { session.prepare(stamp, {0,2,5}, keep, budget); });
+    const auto& plan = session.prepare(stamp, prefix, keep, budget);
+    CHECK(plan.restore.size() == 2 && plan.next.blocks.size() == prefix.size());
+    ready(session, *be);
+    const auto view = session.publish();
+    CHECK(view.stamp.frontier == stamp.frontier && view.visible_tokens == 97);
+    CHECK(be->state.resident == prefix && be->recurrent_state == recurrent);
+    for (auto id : prefix)
+        CHECK(be->device.at(id).bytes() == payload(be->desc, be->state.blocks[id].block).bytes());
+    rejects(MemoryErrorCode::InvalidPlan, normal);
 }
 static void planning_failures() {
     auto be = std::make_shared<TestBackend>(2);
@@ -361,6 +390,7 @@ int main() {
     }
     tensor_head_layout();
     for (int profile = 0; profile < 3; ++profile) success(profile);
+    tool_replay_prepare();
     planning_failures();
     no_op_and_park();
     failure_lifecycle();
