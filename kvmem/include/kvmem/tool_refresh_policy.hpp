@@ -826,6 +826,17 @@ inline int64_t tool_replay_checkpoint(const PassiveCaptureSegment& segment, int6
     return rows < replay_limit ? segment.end - rows : -1;
 }
 
+// Keep the exact two logical appends. An eviction before the first
+// append is fine (it leaves at least reserve rows). Never combine across
+// an eviction that would occur only before the second append.
+inline bool tool_pack_fits(uint64_t visible, uint64_t capacity, uint32_t reserve,
+                           uint32_t first, uint32_t tail) noexcept {
+    if (!first || !tail || visible > capacity || reserve > capacity ||
+        first > reserve || tail > reserve - first) return false;
+    const auto room = capacity - visible;
+    return first > room || uint64_t(first) + tail <= room;
+}
+
 inline uint32_t effective_text_tokens_in_span(
     int64_t begin,
     int64_t end,

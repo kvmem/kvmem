@@ -440,6 +440,43 @@ suppressed, a required page is absent, or the suffix plus final token
 exceeds the query replay or device limit. Layerwise, ordinary user Query
 replay, internal continuations and media prompts keep their existing paths.
 
+### Experimental Legacy tool prefill on CUDA
+
+The worker uses separate reads by default. To test layer-by-layer execution
+of the prefix and captured tail in a single read, set
+`KVMEM_POLY_LEGACY_TOOL_PACKS=1`. Set
+`KVMEM_POLY_LEGACY_TOOL_REUSE=1` as well to reuse nonresident expert weights
+between those two packs. The second flag alone has no effect. Restart the
+worker with both variables unset to return to the default.
+
+This experiment targets single-stream Qwen4 Q8_0 KV with history reuse,
+text-only tool results, a frozen expert split (`STRATA_FREEZE_EXPERTS=1`),
+a pinned host mirror, window 1, and no draft or CUDA graphs. Both packs
+must fit the existing append allowance and stay below the shared expert
+prefetch threshold. The worker keeps separate reads when a page exchange
+is needed between the two appends. The optional scratch buffer holds one
+layer's weights, uses at most 192 MiB and falls back to the host mirror
+when there is insufficient headroom.
+
+Each pack keeps its original row count. A native mark captures the
+intermediate recurrent state. The worker commits the two sets of KV
+versions, key statistics and attention feedback separately, including
+when the boundary splits a page. Replay still runs on a successful refresh
+under the normal replay rules. Floating-point attention feedback can vary
+across runs, including on the default path. Check the resulting Graph
+scores, ranking and selected pages before relying on a new configuration.
+
+For diagnostics set `KVMEM_POLY_TOOL_PROFILE=1` to log read sizes, packs,
+routing, staging and waits. Level `2` adds CUDA event timing. Check
+`KVMEM_TOOL_PACKS` for actual use, scratch bytes and reused bytes.
+`KVMEM_POLY_TOOL_AUDIT=1` adds fingerprints and extra readbacks to verify
+restored KV and recurrent state. With the audit enabled,
+`KVMEM_POLY_TOOL_VALUES=1` logs individual feedback and page scores,
+required pages and the chosen set. With `KVMEM_POLY_LOGITS_TRACE` set,
+`KVMEM_POLY_TOOL_LOGIT_DUMP` appends the full first-token float logits
+to a file. Use a separate private path per worker. These diagnostics add
+overhead and can produce large logs.
+
 ### Capture and session reuse
 
 For Qwen4 batched decode on CUDA, a single accepted token per active
