@@ -1,0 +1,102 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index bfc5558b3f8ac8d77a1f30f13666f686896c48c8..4dcdeeea6c4884c2468e43abd44ddbeabe0a4d48 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -469,14 +469,17 @@ int64_t KvmemMemory::compact_position(int64_t logical) const {
+     return int64_t(result);
+ }
+ std::vector<uint64_t> KvmemMemory::mandatory() const {
++    return mandatory_at(stamp_.frontier, options_.recent / block_tokens);
++}
++std::vector<uint64_t> KvmemMemory::mandatory_at(uint64_t frontier, uint32_t recent_pages) const {
+     std::vector<uint32_t> media;
+     for(const auto& image:engine_.images_) {
+-        const uint64_t end=std::min<uint64_t>(stamp_.frontier,uint64_t(image.at)+uint64_t(image.n));
++        const uint64_t end=std::min<uint64_t>(frontier,uint64_t(image.at)+uint64_t(image.n));
+         if(image.at<0 || uint64_t(image.at)>=end)continue;
+         for(uint64_t page=uint64_t(image.at)/block_tokens;page<pages(end);++page)media.push_back(uint32_t(page));
+     }
+-    const auto required=kvmem::query_prefix_required(stamp_.frontier,block_tokens,
+-        options_.sink/block_tokens,options_.recent/block_tokens,media);
++    const auto required=kvmem::query_prefix_required(frontier,block_tokens,
++        options_.sink/block_tokens,recent_pages,media);
+     return {required.begin(),required.end()};
+ }
+ std::vector<double> KvmemMemory::score_query_tensor(const StoredQueryTensor& qt, const kvmem::QueryScoreFrame& frame) const {
+@@ -2042,10 +2045,14 @@ std::unique_ptr<kvmem::MemoryTransfer> KvmemMemory::prepare(const kvmem::Working
+     return std::make_unique<KvmemTransfer>(*this, plan);
+ }
+ void KvmemMemory::exchange(const std::vector<uint64_t>& selected) {
++    if (selected == resident_) return;
++    exchange(selected, mandatory());
++}
++void KvmemMemory::exchange(const std::vector<uint64_t>& selected, const std::vector<uint64_t>& required) {
+     if (selected == resident_) return;
+     publish_archive(); // finish D2H before planning spills or overwriting compact slots
+     kvmem::MemorySession session(shared_from_this());
+-    session.prepare(stamp_, selected, mandatory(),
++    session.prepare(stamp_, selected, required,
+         {restoring_view_?uint64_t(capacity()):options_.budget, restoring_view_?0:options_.reserve,
+          uint64_t(capacity()), host_entitlement()});
+     while (session.advance() != kvmem::MemoryPhase::Ready) {}
+@@ -2360,14 +2367,12 @@ bool KvmemMemory::rewind_tool_tail(const KvmemCheckpoint& cp, const ToolRefreshR
+             cp.state_size() == engine_.state_bytes() && begin < end &&
+             end - begin == std::min(report.tool_rows, options_.legacy_tool_replay_tokens) &&
+             end + 1 == prompt_end && last_recall_frontier_ == end, "KVMem tool replay checkpoint mismatch");
+-    // Appending must reconstruct every suffix page (including a shared
+-    // partial page) and preserve the checkpoint's own mandatory prefix.
+-    const auto present = [&](uint64_t id) { return std::binary_search(resident_.begin(), resident_.end(), id); };
+-    for (uint64_t id = begin / block_tokens; id < pages(end); ++id)
+-        if (!present(id)) return skip("suffix_gap");
+-    for (auto id : kvmem::query_prefix_required(begin, block_tokens, options_.sink / block_tokens,
+-                                               options_.recent / block_tokens, {}))
+-        if (!present(id)) return skip("prefix_gap");
++    // Freeze the refresh's Recent start. Rewinding must neither demand
++    // older history nor drop any optional pages chosen by the refresh.
++    const auto recent = kvmem::tool_replay_recent_pages(pages(begin), pages(end), options_.recent / block_tokens);
++    const auto required = mandatory_at(begin, recent);
++    if (const char* gap = kvmem::tool_replay_gap(resident_, required, begin / block_tokens, pages(end)))
++        return skip(gap);
+     const std::vector<uint64_t> prefix(resident_.begin(),
+         std::lower_bound(resident_.begin(), resident_.end(), pages(begin)));
+     const auto plan = kvmem::query_replay_plan({begin,end}, begin, prompt_end, options_.replay_max_tokens,
+@@ -2378,13 +2383,24 @@ bool KvmemMemory::rewind_tool_tail(const KvmemCheckpoint& cp, const ToolRefreshR
+     // Keep that decision and the committed LRFU round across physical rewind.
+     const auto retrieval = selector_->retrieval_checkpoint();
+     auto anchors = user_anchor_state_;
++    const bool trace = std::getenv("KVMEM_POLY_TOOL_REFRESH_TRACE") != nullptr;
++    const auto reads = trace ? io_stats().read_bytes : 0;
++    const auto restored = restored_bytes();
+     try {
+         rewind_state(cp);
+         user_anchor_state_ = std::move(anchors);
+         selector_->restore_retrieval(retrieval);
+         last_recall_frontier_ = end;
+         skipped_tool_turns_ = 0;
+-        exchange(prefix);
++        // Use the exact same mandatory set for this one prepare. The
++        // admitted suffix only appends pages, so Recent regrows naturally.
++        require(stamp_.frontier == begin, "KVMem tool replay rewind frontier mismatch");
++        exchange(prefix, required);
++        require(resident_ == prefix, "KVMem tool replay changed the selected prefix");
++        if (trace) std::fprintf(stderr,
++            "KVMEM_TOOL_REPLAY_VIEW begin=%llu end=%llu recent_pages=%u prefix_pages=%zu visible=%llu restored_bytes=%llu disk_read_bytes=%llu\n",
++            (unsigned long long)begin, (unsigned long long)end, recent, prefix.size(), (unsigned long long)visible_,
++            (unsigned long long)(restored_bytes() - restored), (unsigned long long)(io_stats().read_bytes - reads));
+         replaying_ = true;
+     } catch (...) {
+         invalidate();
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index dd2085d4596696f02b1deb5a46bfa53984dd25ae..29bfbe90f93b55717dce052470b42e9d63d7bddc 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -324,7 +324,9 @@ private:
+     void save_tool_tail_from_current();
+     std::vector<uint64_t> select(bool retrieval) const;
+     std::vector<uint64_t> mandatory() const;
++    std::vector<uint64_t> mandatory_at(uint64_t frontier, uint32_t recent_pages) const;
+     void exchange(const std::vector<uint64_t>&);
++    void exchange(const std::vector<uint64_t>& selected, const std::vector<uint64_t>& required);
+     void download_plane(size_t p, size_t first, size_t rows, uint8_t* dst, void* stream) const;
+     void save_view(uint8_t* dst);
+     void clear_incomplete_idx_pool();

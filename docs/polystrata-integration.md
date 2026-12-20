@@ -425,6 +425,16 @@ positions. It checks that the final page IDs match the chosen view.
 This extra forward pass can increase time to first token. Look for
 `KVMEM_TOOL_REPLAY applied=1` with the actual row count and forward time.
 
+The Recent window keeps its original start during this rewind. Count
+partially filled pages at both boundaries. For example, rewinding three
+whole pages out of eight leaves five protected Recent pages at the
+checkpoint. Older selected pages stay visible, and appending the suffix
+restores the full window. Sink, media and the unfinished append page keep
+their normal protection. The worker restores the selected checkpoint KV
+without fetching extra history to fill a shifted window. With
+`KVMEM_POLY_TOOL_REFRESH_TRACE=1`, `KVMEM_TOOL_REPLAY_VIEW` reports the
+initial window, visible rows, restored payload and disk reads.
+
 Replay is skipped if the checkpoint is unavailable, the refresh was
 suppressed, a required page is absent, or the suffix plus final token
 exceeds the query replay or device limit. Layerwise, ordinary user Query
