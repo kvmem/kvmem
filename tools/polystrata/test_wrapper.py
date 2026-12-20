@@ -33,6 +33,13 @@ class WrapperTest(unittest.TestCase):
             def run(extra):
                 return subprocess.run(command+extra, capture_output=True, text=True, env=env,
                                       creationflags=0x08000000 if os.name == "nt" else 0)
+            for option in (['--backend', 'hip'], ['--kvmem-block-tokens', '32'],
+                           ['--recall-strategy', 'legacy'], ['--layerwise-query-scorer', 'mean_k'],
+                           ['--layerwise-prefill-scorer', 'attention'], ['--concurrency', '2'],
+                           ['--mtp-drafts', '1'], ['--recent', '64'], []):
+                rejected = run(['--kv-type', 'sk4v2'] + option)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn('SealKV', rejected.stderr)
             valid = run(["--", "--stage-mib", "512"])
             self.assertEqual(valid.returncode, 0, valid.stderr)
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FATTN'], '1')

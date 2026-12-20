@@ -559,15 +559,37 @@ jobs:
           nproc
           free -h
           python3 .github/scripts/inspect_ninja.py --build build-polystrata --resolve-regeneration \
-            --target strata-poly --target poly_gdn_mma_state_test --target poly_kvmem_kernel_test \
+            --target strata-poly --target strata_poly_sealkv_obj --target poly_gdn_mma_state_test --target poly_kvmem_kernel_test \
             --target poly_kvmem_mtp_test --target poly_kvmem_history_test \
             --target poly_kvmem_sessions_test --target poly_elastic_test \
             --target poly_regression_test --output polystrata-plan.json
           ccache --zero-stats
           /usr/bin/time -v cmake --build build-polystrata --parallel 8 --target \
-            strata-poly poly_gdn_mma_state_test poly_kvmem_kernel_test poly_kvmem_mtp_test \
+            strata-poly strata_poly_sealkv_obj poly_gdn_mma_state_test poly_kvmem_kernel_test poly_kvmem_mtp_test \
             poly_kvmem_history_test poly_kvmem_sessions_test poly_elastic_test poly_regression_test \
             2>&1 | tee polystrata-build.log
+      - name: Verify SealKV service capabilities and reject unsupported windows
+        # Exercise --serve argument validation without a model or GPU.
+        run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/polystrata-driver-stubs:${LD_LIBRARY_PATH:-}"
+          build-polystrata/strata-poly --kvmem-capabilities > polystrata-capabilities.json
+          python3 - <<'PY'
+          import json
+          with open('polystrata-capabilities.json') as stream:
+              caps = json.load(stream)
+          assert caps['qwen4_sealkv']['serve'] is True
+          for fmt in ('sk4v4', 'sk4v2'):
+              assert fmt in caps['model_kv_formats']['qwen4exp']
+              assert fmt in caps['recall_strategies']['layerwise']['kv_formats']
+          PY
+          for format in sk4v4 sk4v2; do
+            status=0
+            output=$(build-polystrata/strata-poly --model /nonexistent.gguf --kv "$format" --serve \
+              --kv-whole --no-graphs --no-draft --lookup 0 --window 2 2>&1) || status=$?
+            echo "$format $output"
+            test "$status" -eq 2
+            printf '%s\n' "$output" | grep -F 'SealKV requires a single text stream'
+          done
       - name: Run model-free host policy tests
         # Do not run kernel/MTP tests on a runner without an NVIDIA GPU/model.
         run: >-

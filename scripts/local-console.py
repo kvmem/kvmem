@@ -66,7 +66,7 @@ from launcher.recall import PIN_FLAGS, pin_config, pin_settings
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
 from launcher.worker import (require_launch_features, strategy_profile,
-    supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_vision_overlay)
+    supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_qwen4_sealkv, supports_vision_overlay)
 
 
 def private_log(path, *, truncate=False):
@@ -1315,6 +1315,20 @@ class Controller:
                 except (OSError, ValueError):
                     worker = {}
                     probed = False
+                if arch == 'qwen4exp':
+                    for fmt in ('sk4v4', 'sk4v2'):
+                        if supports_qwen4_sealkv(worker, fmt) and not parameters.get('RocmPath'):
+                            continue
+                        if fmt in model.get('kv_types', []):
+                            model['kv_types'].remove(fmt)
+                        if parameters.get('KvType') == fmt:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                                'zh': '请使用支持 SealKV 服务模式的 Qwen4 CUDA 后端（SM80+）',
+                                'en': 'Select a Qwen4 CUDA worker with SealKV serving support (SM80+).',
+                                'detail': fmt,
+                            })
                 if arch == 'qwen4exp' and not supports_qwen4_nvfp4(worker):
                     if 'nvfp4' in model.get('kv_types', []):
                         model['kv_types'].remove('nvfp4')

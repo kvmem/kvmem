@@ -16,7 +16,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from launcher.keep_bands import resolve_keep_bands, worker_supports_unified_keep
-from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
+from launcher.recall import SEALKV_FORMATS, LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
 from launcher.worker import probe_worker
 from launcher.working_set_pins import add_pin_args, pin_config_from_args
 
@@ -179,7 +179,7 @@ def main():
     parser.add_argument("--port", type=int, default=18200)
     parser.add_argument("--context", type=int, default=262144)
     parser.add_argument("--budget", type=int, default=32768)
-    parser.add_argument("--kvmem-block-tokens", type=int, choices=(32, 64), default=32,
+    parser.add_argument("--kvmem-block-tokens", type=int, choices=(32, 64), default=None,
                         help="KVMem block size in tokens; fixed for this worker (default: 32)")
     parser.add_argument("--reserve", type=int, default=2048)
     parser.add_argument("--host-mib", type=int)
@@ -208,7 +208,7 @@ def main():
 
     parser.add_argument("--sink", type=keep_tokens_arg)
     parser.add_argument("--recent", type=keep_tokens_arg)
-    parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default=None)
     add_pin_args(parser)
     parser.add_argument("--layerwise-query-scorer", choices=("mean_k", "qsa_indexer"))
     parser.add_argument("--layerwise-prefill-scorer", choices=("attention", "indexer_raw"))
@@ -225,7 +225,7 @@ def main():
     parser.add_argument("--graph-alpha", type=float)
     parser.add_argument("--query-max-tokens", type=int, default=512)
     parser.add_argument("--replay-max-tokens", type=int, default=2048)
-    parser.add_argument("--kv-type", choices=("f16","q8_0","int8","int8k","fp8","nvfp4","q4_0"), default="f16")
+    parser.add_argument("--kv-type", choices=("f16","q8_0","int8","int8k","fp8","nvfp4","q4_0",*SEALKV_FORMATS), default="f16")
     parser.add_argument("--lrfu", action="store_true")
     parser.add_argument("--no-lrfu", action="store_true")
     parser.add_argument("--history-reuse", action=argparse.BooleanOptionalAction, default=True, help="reuse identical managed conversation prefixes")
@@ -270,6 +270,19 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("worker_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    seal = args.kv_type in SEALKV_FORMATS
+    if args.kvmem_block_tokens is None:
+        args.kvmem_block_tokens = 64 if seal else 32
+    if args.recall_strategy is None:
+        args.recall_strategy = 'layerwise' if seal else 'legacy'
+    if seal:
+        if args.recall_strategy != 'layerwise':
+            parser.error('SealKV requires --recall-strategy layerwise')
+        args.layerwise_query_scorer = args.layerwise_query_scorer or 'qsa_indexer'
+        args.layerwise_prefill_scorer = args.layerwise_prefill_scorer or 'indexer_raw'
+        if (args.backend != 'cuda' or args.dmtp_dir or args.batch_mtp or args.draft_vocab_file
+                or args.disk_mib or args.disk_path or os.environ.get('STRATA_POLY_DMTP_DIR')):
+            parser.error('SealKV requires CUDA SM80+, RAM history and no speculative decoding')
     try:
         pins = pin_config_from_args(args, args.kvmem_block_tokens)
     except ValueError as error:
@@ -370,6 +383,9 @@ def main():
         "prefill-scorer": args.layerwise_prefill_scorer,
         "indexer-half-life": args.layerwise_indexer_half_life,
     }
+    if seal:
+        recall_parameters.update(LayerwiseQueryScorer=args.layerwise_query_scorer,
+                                 LayerwisePrefillScorer=args.layerwise_prefill_scorer)
     if args.recall_strategy != "layerwise" and any(value is not None for value in indexer_args.values()):
         parser.error("Layerwise indexer options require --recall-strategy layerwise")
     if args.layerwise_indexer_half_life is not None and not (
@@ -397,8 +413,8 @@ def main():
             parser.error('PolyStrata Layerwise requires matching Qwen4 MTP or DMTP settings')
         if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
             parser.error('PolyStrata Layerwise supports RAM history only')
-        if args.kv_type not in ('f16', 'q8_0', 'nvfp4') or args.reserve < 3 * args.kvmem_block_tokens:
-            parser.error('PolyStrata Layerwise requires F16, Q8_0 or NVFP4 KV and at least three reserve pages')
+        if args.kv_type not in ('f16', 'q8_0', 'nvfp4', *SEALKV_FORMATS) or args.reserve < 3 * args.kvmem_block_tokens:
+            parser.error('PolyStrata Layerwise requires F16, Q8_0, NVFP4 or SealKV and at least three reserve pages')
     if args.thinking_budget is not None and not 0 <= args.thinking_budget <= 2147483647:
         parser.error("thinking budget must be a nonnegative integer")
     if (args.thinking_mode == "off" and args.reasoning_effort not in (None, "none")) or \
@@ -434,6 +450,8 @@ def main():
         parser.error("invalid vision token or thread limit")
     block = args.kvmem_block_tokens
     token_adjustments = normalize_tokens(args, parser)
+    if seal and (args.reserve < 192 or args.recent < 128):
+        parser.error('SealKV requires at least 192 reserve tokens and 128 recent tokens')
     checks = [
         (2 * block <= args.budget <= 2147483647 and args.budget % block == 0, f"Budget must be at least {2 * block} and aligned to {block}"),
         (block <= args.reserve <= 2147483647 and args.reserve % block == 0, f"Reserve must be >={block} and a multiple of {block}"),
@@ -555,9 +573,11 @@ def main():
                    "--kvmem-query-max-tokens",str(args.query_max_tokens),
                    "--kvmem-query-replay-max-tokens",str(args.replay_max_tokens),
                    "--kv","fp16" if args.kv_type=="f16" else args.kv_type]
-    if args.sink_source == 'explicit':
+    if seal:
+        worker_args += ['--kv-whole', '--no-graphs']
+    if seal or args.sink_source == 'explicit':
         worker_args += ["--kvmem-sink-tokens", str(args.sink)]
-    if args.recent_source == 'explicit':
+    if seal or args.recent_source == 'explicit':
         worker_args += ["--kvmem-recent-tokens", str(args.recent)]
     probed_caps = None
     if args.recall_strategy == 'layerwise':
@@ -644,6 +664,8 @@ def main():
             model_arch = str(arch_val).lower() if arch_val else None
         except Exception:
             model_arch = None
+    if seal and model_arch != 'qwen4exp':
+        parser.error('SealKV requires a Qwen4 (qwen4exp) model on CUDA SM80+')
     if args.kv_type == "nvfp4" and (args.backend != "cuda" or model_arch != "qwen4exp"):
         parser.error("NVFP4 KV requires a Qwen4 (qwen4exp) model on CUDA SM80+")
     if args.kv_type == "q4_0":
@@ -703,7 +725,7 @@ def main():
         )
         if not ok_dmtp:
             parser.error(f'{err[2]} ({err[3]})')
-    needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
+    needs_auto_keep = not seal and (args.sink_source == 'auto' or args.recent_source == 'auto')
     inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
     qwen4_probe = model_arch == "qwen4exp"
     strict_probe = bool(args.cache_min_tokens or args.kv_type in ("fp8", "q4_0") or inkling_q8_probe or qwen4_probe or args.draft_model or dmtp_active)

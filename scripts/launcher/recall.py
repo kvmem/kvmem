@@ -1,5 +1,7 @@
 """Typed recall options shared by launch plans and model-free worker checks."""
 
+SEALKV_FORMATS = ('sk4v4', 'sk4v2')
+
 LAYERWISE_RESOURCES = {
     'LayerwiseActivationRamMiB': ('--kvmem-layerwise-activation-ram-mib', 256),
     'LayerwiseActivationDiskMiB': ('--kvmem-layerwise-activation-disk-mib', 0),
@@ -121,6 +123,15 @@ def speculative_mode(parameters):
 
 def validate_recall(parameters):
     selected = strategy(parameters)
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') in SEALKV_FORMATS:
+        if (selected != 'layerwise' or parameters.get('BlockTokens') != 64
+                or parameters.get('LayerwiseQueryScorer') != 'qsa_indexer'
+                or parameters.get('LayerwisePrefillScorer') != 'indexer_raw'):
+            raise ValueError('SealKV requires Layerwise, 64-token blocks, qsa_indexer and indexer_raw')
+        if (parameters.get('Concurrency', 1) != 1 or speculative_mode(parameters) != 'none'
+                or any(parameters.get(k) for k in ('Vision', 'DiskMiB', 'DiskPath', 'LayerwiseActivationDiskMiB',
+                                                   'DmtpDir', 'DraftModel', 'DraftTokens', 'MtpDrafts', 'RocmPath'))):
+            raise ValueError('SealKV requires one CUDA text stream, RAM history and no drafts')
     if selected not in ('legacy', 'layerwise'):
         raise ValueError('RecallStrategy must be legacy or layerwise')
     if (INDEXER_FLAGS.keys() | PIN_FLAGS.keys()) & parameters.keys():

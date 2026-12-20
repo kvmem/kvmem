@@ -4,7 +4,7 @@ import json
 import math
 import re
 from pathlib import Path
-from .recall import LAYERWISE_RESOURCES, validate_recall
+from .recall import SEALKV_FORMATS, LAYERWISE_RESOURCES, validate_recall
 
 ROOT = Path(__file__).resolve().parents[2]
 SPECULATIVE_PROFILES = json.loads((ROOT / 'scripts/speculative-capabilities.json').read_text(encoding='utf-8-sig'))
@@ -331,8 +331,8 @@ def normalize(data, backends, *, path_root=None):
             elif draft and (Path(draft).suffix.lower() != '.gguf' or not Path(draft).is_file()):
                 raise ValueError('DraftModel must be an existing GGUF file')
     if p['Backend']=='polystrata':
-        if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8','nvfp4','q4_0'}:
-            raise ValueError('PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)')
+        if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8','nvfp4','q4_0',*SEALKV_FORMATS}:
+            raise ValueError('PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4/sk4v4/sk4v2 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)')
         if ',' in p.get('Gpu',''): raise ValueError('PolyStrata currently supports one GPU')
         if p.get('ReasoningEffort') not in (None,'none','minimal','low','medium','high','xhigh','max'): raise ValueError('PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max')
     gpu = p.get('Gpu', '')

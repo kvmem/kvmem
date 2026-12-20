@@ -46,6 +46,24 @@ class PolyStrataPlanTest(unittest.TestCase):
         return build_plan(dict(schema_version=1, parameters=parameters), self.root)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_sealkv_launch_and_incompatible_profiles(self):
+        for fmt in ('sk4v4', 'sk4v2'):
+            settings = dict(Gpu='GPU-00000000-0000-0000-0000-000000000001', KvType=fmt,
+                            RecallStrategy='layerwise', BlockTokens=64, LayerwiseQueryScorer='qsa_indexer',
+                            LayerwisePrefillScorer='indexer_raw', Concurrency=1, SpeculativeMode='none')
+            result = self.plan(**settings)
+            args = result['argv']
+            self.assertEqual(args[args.index('--kv-type') + 1], fmt)
+            self.assertEqual(args[args.index('--backend') + 1], 'cuda')
+            self.assertIn('--kv-whole', result['native_argv'])
+            self.assertIn('--no-graphs', result['native_argv'])
+            for key, value in [('BlockTokens', 32), ('LayerwiseQueryScorer', 'mean_k'),
+                               ('LayerwisePrefillScorer', 'attention'), ('Concurrency', 2),
+                               ('Vision', True), ('RecallStrategy', 'legacy')]:
+                with self.subTest(fmt=fmt, key=key), self.assertRaisesRegex(ValueError, 'SealKV'):
+                    self.plan(**{**settings, key: value})
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_hip_rejects_cuda_only_kv(self):
         for kv in ('nvfp4', 'q4_0'):
             with self.subTest(kv=kv), self.assertRaisesRegex(ValueError, 'CUDA SM80'):

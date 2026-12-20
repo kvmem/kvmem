@@ -1,0 +1,124 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 745c637924389bdb22a2b7181511103a5a5b09af..a55f8eec050f35e22b098598d414c2825ca3edac 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1458,6 +1458,14 @@ struct Session {
+ #endif
+         engine.images(pictures.at.data(), (int) pictures.at.size());
+         drain_completed_prefix_saves();
++#ifdef STRATA_SEAL
++        // Bare --serve has no sealed checkpoint adapter. Replay its supplied
++        // prompt from position zero. Managed requests use Layerwise below.
++        if (!managed && (engine.kv_format() == int(KvFmt::kSk44) || engine.kv_format() == int(KvFmt::kSk42))) {
++            kept.drop();
++            engine.reset();
++        }
++#endif
+         r.resume = managed ? 0 : kept.resume(ids, prefill_only);
+         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
+         if (!managed && engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
+@@ -4585,6 +4593,8 @@ int serve(Session& ss) {
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
++                    engine.kv_format() == int(KvFmt::kSk44) ? "sk4v4" :
++                    engine.kv_format() == int(KvFmt::kSk42) ? "sk4v2" :
+                     engine.kv_format() == int(KvFmt::kNvfp4) ? "nvfp4" :
+                     engine.kv_format() == int(KvFmt::kQ4_0) ? "q4_0" :
+                     engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
+@@ -6707,6 +6717,15 @@ int serve(Session& ss) {
+         }
+         // A refusal is in the session protocol's own words: a bare ERR is a reply out of step there, and the server
+         // ended this engine for it (issue 114).
++#ifdef STRATA_SEAL
++        if ((engine.kv_format() == int(KvFmt::kSk44) || engine.kv_format() == int(KvFmt::kSk42)) &&
++            (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0 ||
++             line.rfind("PIN ", 0) == 0 || line.rfind("PIN_CUR ", 0) == 0 || line.rfind("PIN_LOAD ", 0) == 0)) {
++            std::puts("ERR SealKV does not support generic snapshots or prefix pins");
++            std::fflush(stdout);
++            continue;
++        }
++#endif
+         if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+             const bool save = line[0] == 'S';
+             if (!session_file(ss, save, line.substr(save ? 5 : 8), !slots.empty())) return 1;
+@@ -7249,6 +7268,10 @@ int serve(Session& ss) {
+         }
+         std::string wrong;
+         if (file.empty()) pictures = Pictures{};
++#ifdef STRATA_SEAL
++        else if (engine.kv_format() == int(KvFmt::kSk44) || engine.kv_format() == int(KvFmt::kSk42))
++            wrong = "SealKV requires text-only requests";
++#endif
+         else if (!engine.sees()) wrong = "this model does not read pictures";
+         else wrong = take_pictures(file, pad, engine.n_embd(), ids, pictures, img_keys);
+         if (!wrong.empty()) {
+@@ -8343,6 +8366,10 @@ void usage() {
+                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                  "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+: native unrotated E2M1 + UE4M3 per\n"
+                  "                         16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
++#ifdef STRATA_SEAL
++                 "                         sk4v4 / sk4v2 (Qwen4 CUDA SM80+, single text stream, --serve or --tokens,\n"
++                 "                         --kv-whole --no-graphs --no-draft --lookup 0 --window 1, KVMem Layerwise only)\n"
++#endif
+                  "                         int8 / int8k (Gemma 4's:\n"
+                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
+                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
+@@ -8708,11 +8735,19 @@ int main(int argc, char** argv) {
+         constexpr bool inkling2_q4 = true;
+ #else
+         constexpr bool inkling2_q4 = false;
++#endif
++#ifdef STRATA_SEAL
++        constexpr bool qwen4_sealkv = true;
++#else
++        constexpr bool qwen4_sealkv = false;
+ #endif
+         std::string capabilities = kvmem::launch_capabilities("polystrata", inkling2, inkling2_fp8, inkling2_dspark,
+                                                              inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
+                                                              inkling2_vision, qwen4, qwen4_nvfp4,
+-                                                             inkling2_q4);
++                                                             inkling2_q4, qwen4_sealkv);
++        if (qwen4_sealkv)
++            capabilities.insert(capabilities.size() - 1,
++                R"(,"qwen4_sealkv":{"serve":true,"block_tokens":64,"max_concurrency":1,"minimum_sm":80})");
+         if (inkling2_dspark)
+             capabilities.insert(capabilities.size() - 1, R"(,"inkling2_dspark_q8":true)");
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+@@ -8731,7 +8766,11 @@ int main(int argc, char** argv) {
+             R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
+             R"("layerwise":{"available":true,"qsa_indexer":true,"working_set_pins":true,"dynamic_pin_budget":true,"indexer_half_life":true,"current_layer_q":true,"query_replay":false,"position_policy":"original",)"
+             R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
+-            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0","nvfp4"],"vision_residency":["cpu","resident","overlay"],)"
++            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0","nvfp4")"
++#ifdef STRATA_SEAL
++            R"(,"sk4v4","sk4v2")"
++#endif
++            R"(],"vision_residency":["cpu","resident","overlay"],)"
+             R"("speculative":{"none":{"available":true},"dmtp":{"available":true,"max_draft_tokens":7,"adaptive":true,)"
+             R"("external_mtp_gguf":true,"history_policies":["first-layer"],"default_history_policy":"first-layer","state_modes":["native"]},)"
+             R"("mtp":{"available":true,"max_draft_tokens":3,"adaptive":true,"external_mtp_gguf":true,)"
+@@ -9573,10 +9612,21 @@ int main(int argc, char** argv) {
+     }
+ #ifdef STRATA_SEAL
+     if (o.kv_format == KvFmt::kSk44 || o.kv_format == KvFmt::kSk42) {
+-        if (want_serve || !images.empty() || lookup != 0 || o.batch || check || o.draft ||
++        if (want_serve) {
++            // Generic prompt checkpoints and disk snapshots assume a conventional
++            // KV layout. Only KVMem Layerwise knows the sealed planes and edge ring.
++            if (!cache.shared_prefix_dir.empty() || !cache.conv_cache_dir.empty() || !cache.o.disk_dir.empty()) {
++                std::fprintf(stderr, "SealKV serving requires RAM-only history\n");
++                return 2;
++            }
++            cache.o.checkpoints = cache.o.park_slots = 0;
++            cache.o.park_mib = cache.o.auto_prefix_mib = cache.o.pin_mib = 0;
++            cache.park_auto = false;
++        }
++        if (!images.empty() || lookup != 0 || o.batch || check || o.draft ||
+             o.window != 1 || o.graphs || o.kv_grow || o.kv_resident || o.kv_block_cache ||
+             !o.draft_model.empty() || !o.layer_split.empty() || o.basinkv || o.expert_gpu>=0) {
+-            std::fprintf(stderr,"SealKV pilot requires single --tokens, --kv-whole --no-graphs --no-draft --lookup 0 --window 1 on one GPU\n");
++            std::fprintf(stderr,"SealKV requires a single text stream, --kv-whole --no-graphs --no-draft --lookup 0 --window 1 on one GPU\n");
+             return 2;
+         }
+     }

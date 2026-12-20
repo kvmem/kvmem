@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from .recall import require_recall_features, resource_defaults, token_constraints, mtp_history_default
+from .recall import SEALKV_FORMATS, require_recall_features, resource_defaults, token_constraints, mtp_history_default
 
 
 def strategy_profile(capabilities, selected):
@@ -138,6 +138,14 @@ def supports_qwen4_nvfp4(capabilities):
     return isinstance(formats, list) and 'nvfp4' in formats
 
 
+def supports_qwen4_sealkv(capabilities, fmt):
+    seal = capabilities.get('qwen4_sealkv')
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('qwen4exp') if isinstance(models, dict) else None
+    return (fmt in SEALKV_FORMATS and isinstance(seal, dict) and seal.get('serve') is True
+            and isinstance(formats, list) and fmt in formats)
+
+
 def supports_qwen4_dmtp(capabilities):
     return capabilities.get('qwen4_dmtp') is True
 
@@ -152,6 +160,10 @@ def supports_vision_overlay(capabilities):
 
 
 def require_launch_features(capabilities, parameters):
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') in SEALKV_FORMATS:
+        if (parameters.get('ModelArchitecture', 'qwen4exp') != 'qwen4exp'
+                or not supports_qwen4_sealkv(capabilities, parameters['KvType'])):
+            raise ValueError('SealKV requires a Qwen4 CUDA worker with SealKV serving support')
     if (parameters.get('Backend') == 'ninfer' and parameters.get('Vision')
             and parameters.get('VisionResidency') == 'overlay' and not supports_vision_overlay(capabilities)):
         raise ValueError('所选 NInfer 不支持 GPU Vision Overlay，请更新后端。 / '
