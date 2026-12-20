@@ -826,6 +826,24 @@ inline int64_t tool_replay_checkpoint(const PassiveCaptureSegment& segment, int6
     return rows < replay_limit ? segment.end - rows : -1;
 }
 
+// Only the two Legacy execution optimizations default to automatic use.
+// An explicit 1 still needs all the worker's eligibility checks. Preserve
+// the old fail-closed behavior for empty and unrecognized values.
+inline bool tool_optimization_allowed(const char* value) noexcept {
+    return !value || std::strcmp(value, "1") == 0;
+}
+
+// Keep the larger of the configured device reserve and the transient buffer floor.
+// Too little room simply leaves every expert read on the host mirror.
+inline size_t tool_expert_reserve_bytes(int reserve_mib) noexcept {
+    return size_t(std::max(640, reserve_mib)) << 20;
+}
+
+inline size_t tool_expert_scratch_bytes(size_t free_bytes, size_t reserve_bytes) noexcept {
+    const size_t room = free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
+    return room < (size_t(8) << 20) ? 0 : std::min(size_t(192) << 20, room);
+}
+
 // Keep the exact two logical appends. An eviction before the first
 // append is fine (it leaves at least reserve rows). Never combine across
 // an eviction that would occur only before the second append.

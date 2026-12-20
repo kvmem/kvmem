@@ -1,0 +1,51 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 49d33d90ce96591bd298de933f9397d62aa5dddc..b1d433b819dbee0d4fafbc81ebb9307a784d7549 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1116,14 +1116,14 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+     auto chosen=kvmem::pressure_selection(candidates,feedback_.pressure_scores(starts),required,budget_blocks);
+     return {chosen.begin(),chosen.end()};
+ }
+-// An opt-in path only for the single-card Qwen4 geometry tested here.
++// Only pair reads for the supported single-card Qwen4 geometry.
+ // The two calls stay below stage_ahead so their CPU share and MoE rounds
+ // remain the same as when the caller issued two independent reads.
+ bool KvmemMemory::can_pack_tool_tail(int prefix, int tail) const {
+ #ifndef KVMEM_PREFILL_CUDA_VMM
+     return false;
+ #else
+-    static const bool enabled = tool_experiment("KVMEM_POLY_LEGACY_TOOL_PACKS");
++    static const bool enabled = kvmem::tool_optimization_allowed(std::getenv("KVMEM_POLY_LEGACY_TOOL_PACKS"));
+     if (!enabled) return false;
+     if (tool_profile_level()) {
+         std::fprintf(stderr,"KVMEM_TOOL_CANDIDATE prefix=%d tail=%d visible=%llu fit=%d read=%d batch=%d stage=%d "
+@@ -1141,7 +1141,8 @@ bool KvmemMemory::can_pack_tool_tail(int prefix, int tail) const {
+         !kvmem::tool_pack_fits(visible_,capacity(),options_.reserve,prefix,tail) ||
+         descriptor_.layout.format != "polystrata-qwen4-native-q8_0-v1" ||
+         engine_.opt_.kv_format != KvFmt::kQ8_0 || engine_.opt_.graphs || engine_.opt_.batch ||
+-        options_.mtp || engine_.draft_ || engine_.next_ || engine_.split_ || engine_.checkpoint_packed() ||
++        options_.mtp || engine_.draft_ || engine_.next_ || engine_.split_ || engine_.opt_.expert_gpu >= 0 ||
++        engine_.checkpoint_packed() ||
+         !engine_.h_state_ || engine_.h_state_bytes_ < engine_.raw_state_bytes() ||
+         !engine_.freeze_experts_ || engine_.all_cached() || !engine_.mmq_ ||
+         !engine_.reads_by_layer() || engine_.carry_rows() || engine_.opt_.stage_ring ||
+@@ -1173,15 +1174,15 @@ bool KvmemMemory::read_tool_packs(const int32_t* tokens, int prefix, int tail,
+ #ifdef KVMEM_PREFILL_CUDA_VMM
+     // Do not resize the model's cache to fund an optimization. A miss or
+     // insufficient free memory simply uses the original pinned mirror.
+-    static const bool reuse = tool_experiment("KVMEM_POLY_LEGACY_TOOL_REUSE");
++    static const bool reuse = kvmem::tool_optimization_allowed(std::getenv("KVMEM_POLY_LEGACY_TOOL_REUSE"));
+     if (reuse) {
+         size_t free = 0, total = 0;
+         ck(cudaMemGetInfo(&free,&total), "tool pack headroom");
+-        const size_t reserve = size_t(std::max(640,engine_.opt_.vram_reserve_mib)) << 20;
+-        const size_t limit = free<=reserve ? 0 : std::min(size_t(192)<<20,free-reserve);
++        const size_t reserve = kvmem::tool_expert_reserve_bytes(engine_.opt_.vram_reserve_mib);
++        const size_t limit = kvmem::tool_expert_scratch_bytes(free, reserve);
+         if (tool_profile_level())
+             std::fprintf(stderr,"KVMEM_TOOL_HEADROOM free=%zu reserve=%zu limit=%zu\n",free,reserve,limit);
+-        if (limit >= (size_t(8)<<20)) {
++        if (limit) {
+             void* ptr = nullptr;
+             const auto code = cudaMalloc(&ptr,limit);
+             if (code == cudaErrorMemoryAllocation) cudaGetLastError();

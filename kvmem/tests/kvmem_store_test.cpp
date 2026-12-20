@@ -315,6 +315,33 @@ static void test_topk_budget_sink_recent() {
     for (size_t i = 1; i < sel.size(); ++i) CHECK(sel[i] > sel[i - 1]);
 }
 
+// Legacy tool refresh passes the propagated scores directly to this selector.
+// Two dynamic candidates straddle the final slot. Never round close scores
+// into a tie or let the tie-breaker displace a required page.
+static void test_retrieval_cutoff_near_tie() {
+    KvMemStoreConfig cfg;
+    cfg.block_tokens = 32;
+    cfg.select_budget = 4 * cfg.block_tokens;
+    cfg.sink_blocks = cfg.recent_blocks = 1;
+    KvMemStore store(cfg);
+    store.register_append(8 * cfg.block_tokens);
+    const double boundary = 0.002;
+    auto select = [&](double older, double newer) {
+        std::vector<double> scores(8, 0.0);
+        scores[1] = older;
+        scores[6] = newer;
+        store.begin_retrieval_round();
+        store.set_retrieval_scores(scores);
+        return store.pick_topk_blocks({3});
+    };
+    const std::vector<uint32_t> older{0, 1, 3, 7}, newer{0, 3, 6, 7};
+    CHECK(select(boundary, boundary) == newer);
+    CHECK(select(std::nextafter(boundary, 1.0), boundary) == older);
+    CHECK(select(std::nextafter(boundary, 0.0), boundary) == newer);
+    CHECK(select(boundary + 1e-6 - 3e-10, boundary + 3e-10) == older);
+    CHECK(select(boundary, boundary) == newer);
+}
+
 static void test_topk_zero_recent_keeps_no_suffix() {
     KvMemStoreConfig cfg;
     cfg.block_tokens = 128;
@@ -1250,6 +1277,7 @@ int main() {
     test_stage_in_uses_tier_residency();
     test_stage_in_ablation_forces_full_reload();
     test_topk_budget_sink_recent();
+    test_retrieval_cutoff_near_tie();
     test_topk_zero_recent_keeps_no_suffix();
     test_budget_scaled_keep_allocation();
     test_topk_mandatory_blocks_stay_inside_budget();
