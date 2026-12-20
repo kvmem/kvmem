@@ -1,4 +1,5 @@
 #include "kvmem/tool_refresh_policy.hpp"
+#include "kvmem/query_policy.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -33,6 +34,62 @@ void test_tool_replay_checkpoint() {
     check(tool_replay_checkpoint({15, 16, PassiveCaptureRole::ToolTail}, 17, 96, 2048) == 15, "short tail");
     check(tool_replay_checkpoint({15, 16, PassiveCaptureRole::UserTask}, 17, 96, 2048) == -1, "user task");
     check(tool_replay_checkpoint({}, 17, 96, 2048) == -1, "no captured tail");
+}
+
+void test_tool_replay_recent() {
+    using namespace kvmem;
+    using Pages = std::vector<uint64_t>;
+    const auto count = [](uint32_t n) { return n / 32 + (n % 32 != 0); };
+    const auto required = [&](uint32_t begin, uint32_t end, uint32_t recent) {
+        const auto r = tool_replay_recent_pages(count(begin), count(end), recent);
+        const auto ids = query_prefix_required(begin, 32, 1, r, {17});
+        return Pages(ids.begin(), ids.end());
+    };
+    constexpr uint32_t begin = 97 * 32, end = 100 * 32;
+    const auto keep = required(begin, end, 8);
+    check(keep == Pages{0,17,92,93,94,95,96}, "same Recent start after rewind");
+    for (uint32_t missing = 0; missing <= 3; ++missing) {
+        Pages selected{0,17,36};
+        for (auto id = 89 + missing; id < 100; ++id) selected.push_back(id);
+        check(!tool_replay_gap(selected, keep, 97, 100), "older Recent slots are optional");
+        const auto old = required(begin, begin, 8);
+        check(bool(tool_replay_gap(selected, old, 97, 100)) == (missing != 0), "original gap reproduced");
+        Pages view(selected.begin(), std::lower_bound(selected.begin(), selected.end(), 97));
+        for (auto id : keep) check(std::binary_search(view.begin(), view.end(), id), "protected prefix");
+        for (uint32_t id = 97; id < 100; ++id) view.push_back(id);
+        check(view == selected, "append restores exactly the selected view");
+        for (uint32_t id : {0,17,92,96,97,99}) {
+            auto broken = selected;
+            broken.erase(std::lower_bound(broken.begin(), broken.end(), id));
+            const auto gap = tool_replay_gap(broken, keep, 97, 100);
+            check(gap && std::string(gap) == (id < 97 ? "prefix_gap" : "suffix_gap"), "real hole rejected");
+        }
+    }
+    check(required(16946,17042,8) == Pages{0,17,525,526,527,528,529}, "unaligned 96-token rewind");
+    check(required(3103,3105,2) == Pages{0,17,96}, "two tokens crossing page boundary");
+    check(required(3102,3103,2) == Pages{0,17,95,96}, "within one page");
+    check(required(begin,end,2) == Pages{0,17}, "suffix longer than Recent");
+    check(required(begin-1,end,2) == Pages{0,17,96}, "partial append page survives zero Recent");
+    const auto hole = tool_replay_gap({0,17,97,98,99}, {0,17,96}, 96, 100);
+    check(hole && std::string(hole) == "suffix_gap", "shared partial page is checked first");
+    // The final prompt token needs a fourth append page. MTP may need a fifth.
+    const auto plan = [&](uint32_t capacity, uint32_t workspace) {
+        return query_replay_plan({begin,end}, begin, end+1, 97, 32, 61, capacity, workspace);
+    };
+    check(!plan(64,0).admitted && plan(65,0).admitted, "reserve final prompt page");
+    check(!plan(65,32).admitted && plan(66,32).admitted, "reserve MTP workspace");
+    check(required(0,1,8).empty(), "empty prefix");
+    check(tool_replay_recent_pages(UINT32_MAX-3,UINT32_MAX,8) == 5, "safe at page count limit");
+    // Independent oracle: clip end protection at the actual checkpoint,
+    // keeping its unfinished page even when it predates the fixed boundary.
+    for (uint32_t b = 0; b < 130; ++b) for (uint32_t e = b; e <= 195; ++e)
+        for (uint32_t recent : {0u,1u,3u,8u}) {
+            Pages expected;
+            for (uint32_t id = 0; id < count(b); ++id)
+                if (id == 0 || id + recent >= count(e) || (b % 32 && id == b / 32))
+                    expected.push_back(id);
+            check(required(b,e,recent) == expected, "fixed protection intersection");
+        }
 }
 
 void test_mode_parsing() {
@@ -657,6 +714,7 @@ void test_candidate_evaluation_hysteresis_promote_expire_and_fold() {
 
 int main() {
     test_tool_replay_checkpoint();
+    test_tool_replay_recent();
     test_mode_parsing();
     test_trigger_gating();
     test_score_blending_and_short_tool_downweight();
