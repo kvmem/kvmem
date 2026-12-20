@@ -36,6 +36,27 @@ void test_tool_replay_checkpoint() {
     check(tool_replay_checkpoint({}, 17, 96, 2048) == -1, "no captured tail");
 }
 
+void test_tool_optimization_defaults() {
+    using kvmem::tool_optimization_allowed;
+    check(tool_optimization_allowed(nullptr), "unset permits eligible tool reads");
+    check(tool_optimization_allowed("1"), "explicit opt-in");
+    for (const char* value : {"0", "", "false", "true", "01", "1 ", "2"})
+        check(!tool_optimization_allowed(value), "explicit opt-out or invalid override");
+
+    using kvmem::tool_expert_reserve_bytes;
+    using kvmem::tool_expert_scratch_bytes;
+    constexpr size_t mib = 1u << 20;
+    const auto reserve = tool_expert_reserve_bytes(0);
+    check(reserve == 640 * mib, "keep device headroom");
+    check(tool_expert_reserve_bytes(1024) == 1024 * mib, "larger user reserve");
+    check(!tool_expert_scratch_bytes(0, reserve), "no unsigned underflow");
+    check(!tool_expert_scratch_bytes(reserve, reserve), "no spare memory");
+    check(!tool_expert_scratch_bytes(reserve + 8 * mib - 1, reserve), "host mirror below minimum");
+    check(tool_expert_scratch_bytes(reserve + 8 * mib, reserve) == 8 * mib, "exact minimum");
+    check(tool_expert_scratch_bytes(reserve + 132 * mib, reserve) == 132 * mib, "partial cache");
+    check(tool_expert_scratch_bytes(reserve + 256 * mib, reserve) == 192 * mib, "bounded cache");
+}
+
 void test_tool_pack_fits() {
     using kvmem::tool_pack_fits;
     check(tool_pack_fits(2048,3072,1024,923,96), "one resident span");
@@ -734,6 +755,7 @@ void test_candidate_evaluation_hysteresis_promote_expire_and_fold() {
 int main() {
     test_tool_replay_checkpoint();
     test_tool_replay_recent();
+    test_tool_optimization_defaults();
     test_tool_pack_fits();
     test_mode_parsing();
     test_trigger_gating();

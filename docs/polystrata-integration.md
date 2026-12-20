@@ -440,23 +440,34 @@ suppressed, a required page is absent, or the suffix plus final token
 exceeds the query replay or device limit. Layerwise, ordinary user Query
 replay, internal continuations and media prompts keep their existing paths.
 
-### Experimental Legacy tool prefill on CUDA
+### Automatic Legacy tool prefill on CUDA
 
-The worker uses separate reads by default. To test layer-by-layer execution
-of the prefix and captured tail in a single read, set
-`KVMEM_POLY_LEGACY_TOOL_PACKS=1`. Set
-`KVMEM_POLY_LEGACY_TOOL_REUSE=1` as well to reuse nonresident expert weights
-between those two packs. The second flag alone has no effect. Restart the
-worker with both variables unset to return to the default.
+For eligible text-only Legacy tool returns, the worker runs the prefix
+and captured tail in one layer-by-layer read by default. It reuses
+nonresident expert weights across the two packs within each layer.
 
-This experiment targets single-stream Qwen4 Q8_0 KV with history reuse,
-text-only tool results, a frozen expert split (`STRATA_FREEZE_EXPERTS=1`),
-a pinned host mirror, window 1, and no draft or CUDA graphs. Both packs
-must fit the existing append allowance and stay below the shared expert
-prefetch threshold. The worker keeps separate reads when a page exchange
-is needed between the two appends. The optional scratch buffer holds one
-layer's weights, uses at most 192 MiB and falls back to the host mirror
-when there is insufficient headroom.
+| Environment variable | Unset or `1` | `0` |
+| --- | --- | --- |
+| `KVMEM_POLY_LEGACY_TOOL_PACKS` | Pair eligible reads | Use separate reads and disable reuse |
+| `KVMEM_POLY_LEGACY_TOOL_REUSE` | Reuse weights when reads are paired | Keep paired reads and load weights from the host |
+
+Restart the worker after changing either variable. Empty or unrecognized
+values disable the corresponding optimization. Setting `1` still requires
+all the normal eligibility checks.
+
+The path requires single-card, single-stream CUDA Qwen4 with Q8_0 KV,
+history reuse, frozen expert placement, a pinned host mirror, window 1
+and no draft or CUDA graphs. The worker keeps existing launch settings.
+For example, workers using CUDA graphs or dynamic expert placement still
+use separate reads. The tool checkpoint must coincide with the start of
+the captured tail. Both packs must fit the existing append allowance
+without an intervening page exchange and stay below the shared expert
+prefetch threshold.
+
+The optional scratch buffer holds up to 192 MiB of one layer's weights.
+It leaves at least 640 MiB or the configured VRAM reserve, whichever is
+larger. With less than 8 MiB left for the buffer or a failed device
+allocation, the paired read uses the host mirror.
 
 Each pack keeps its original row count. A native mark captures the
 intermediate recurrent state. The worker commits the two sets of KV
