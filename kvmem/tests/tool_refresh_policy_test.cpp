@@ -16,6 +16,25 @@ bool approx(double a, double b, double eps = 1e-9) {
     return std::abs(a - b) <= eps;
 }
 
+void test_tool_replay_checkpoint() {
+    using kvmem::PassiveCaptureRole;
+    using kvmem::PassiveCaptureSegment;
+    using kvmem::tool_replay_checkpoint;
+    const PassiveCaptureSegment tail{16946, 17042, PassiveCaptureRole::ToolTail};
+    check(kvmem::default_tool_replay_tokens == 96, "default tool replay");
+    check(tool_replay_checkpoint(tail, 17043, kvmem::default_tool_replay_tokens, 2048) == 16946,
+          "page-unaligned tail covers both mentions");
+    check(tool_replay_checkpoint(tail, 17043, 32, 2048) == 17010, "shorter suffix within the original probe");
+    check(tool_replay_checkpoint(tail, 17043, 256, 2048) == 16946, "cannot replay before capture");
+    check(tool_replay_checkpoint(tail, 17043, 0, 2048) == -1, "disabled");
+    check(tool_replay_checkpoint(tail, 17043, 96, 96) == -1, "reserve the last token");
+    check(tool_replay_checkpoint(tail, 17043, 96, 97) == 16946, "exact replay limit");
+    check(tool_replay_checkpoint(tail, 17044, 96, 2048) == -1, "not at prompt end");
+    check(tool_replay_checkpoint({15, 16, PassiveCaptureRole::ToolTail}, 17, 96, 2048) == 15, "short tail");
+    check(tool_replay_checkpoint({15, 16, PassiveCaptureRole::UserTask}, 17, 96, 2048) == -1, "user task");
+    check(tool_replay_checkpoint({}, 17, 96, 2048) == -1, "no captured tail");
+}
+
 void test_mode_parsing() {
     check(kvmem::parse_tool_refresh_mode(nullptr) == kvmem::ToolRefreshMode::Off, "null mode");
     check(kvmem::parse_tool_refresh_mode("") == kvmem::ToolRefreshMode::Off, "empty mode");
@@ -637,6 +656,7 @@ void test_candidate_evaluation_hysteresis_promote_expire_and_fold() {
 } // namespace
 
 int main() {
+    test_tool_replay_checkpoint();
     test_mode_parsing();
     test_trigger_gating();
     test_score_blending_and_short_tool_downweight();

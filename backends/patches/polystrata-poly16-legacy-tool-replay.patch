@@ -1,0 +1,214 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 4c69127fc449bbe97a8ddb399273dcb55dd28de9..bfc5558b3f8ac8d77a1f30f13666f686896c48c8 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -2342,6 +2342,56 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+     trace("tool_refresh");
+     return report;
+ }
++// A tool refresh already scored and committed its working set at the end of
++// the probe. Rebuild just the tail against that view, without a second vote.
++bool KvmemMemory::rewind_tool_tail(const KvmemCheckpoint& cp, const ToolRefreshReport& report,
++                                   uint64_t prompt_end) {
++    const uint64_t begin = cp.identity.stamp.frontier, end = stamp_.frontier;
++    const auto skip = [&](const char* reason) {
++        std::fprintf(stderr, "KVMEM_TOOL_REPLAY applied=0 reason=%s begin=%llu end=%llu\n",
++                     reason, (unsigned long long)begin, (unsigned long long)end);
++        return false;
++    };
++    if (!report.refreshed) return skip(report.reason);
++    if (!report.swapped_in || !report.tool_rows) return skip("no_tool_swap");
++    require(!layers_ && !query_capture_ && !query_frozen_ && !replaying_ && !output_phase_ &&
++            cp.identity.stamp.valid && cp.identity.backend == descriptor_.identity &&
++            cp.identity.layout == descriptor_.layout && cp.identity.stamp.session == stamp_.session &&
++            cp.state_size() == engine_.state_bytes() && begin < end &&
++            end - begin == std::min(report.tool_rows, options_.legacy_tool_replay_tokens) &&
++            end + 1 == prompt_end && last_recall_frontier_ == end, "KVMem tool replay checkpoint mismatch");
++    // Appending must reconstruct every suffix page (including a shared
++    // partial page) and preserve the checkpoint's own mandatory prefix.
++    const auto present = [&](uint64_t id) { return std::binary_search(resident_.begin(), resident_.end(), id); };
++    for (uint64_t id = begin / block_tokens; id < pages(end); ++id)
++        if (!present(id)) return skip("suffix_gap");
++    for (auto id : kvmem::query_prefix_required(begin, block_tokens, options_.sink / block_tokens,
++                                               options_.recent / block_tokens, {}))
++        if (!present(id)) return skip("prefix_gap");
++    const std::vector<uint64_t> prefix(resident_.begin(),
++        std::lower_bound(resident_.begin(), resident_.end(), pages(begin)));
++    const auto plan = kvmem::query_replay_plan({begin,end}, begin, prompt_end, options_.replay_max_tokens,
++        block_tokens, prefix.size(), uint64_t(capacity()) / block_tokens,
++        options_.mtp ? uint32_t(engine_.max_window()) : 0);
++    if (!plan.admitted) return skip(plan.reason);
++    // The completed refresh may promote, fold or expire user anchors.
++    // Keep that decision and the committed LRFU round across physical rewind.
++    const auto retrieval = selector_->retrieval_checkpoint();
++    auto anchors = user_anchor_state_;
++    try {
++        rewind_state(cp);
++        user_anchor_state_ = std::move(anchors);
++        selector_->restore_retrieval(retrieval);
++        last_recall_frontier_ = end;
++        skipped_tool_turns_ = 0;
++        exchange(prefix);
++        replaying_ = true;
++    } catch (...) {
++        invalidate();
++        throw;
++    }
++    return true;
++}
+ void KvmemMemory::log_resident_intervals() const {
+     if (!std::getenv("KVMEM_POLY_TOOL_REFRESH_TRACE")) return;
+     std::fprintf(stderr, "KVMEM_RESIDENT frontier=%llu visible=%llu pages=%zu intervals=",
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 216db6776ebe2103753b253e0298f3f6f120803b..dd2085d4596696f02b1deb5a46bfa53984dd25ae 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -51,6 +51,7 @@ struct KvmemOptions {
+     double graph_alpha = .2;
+     uint32_t query_max_tokens = kvmem::default_query_tokens;
+     uint32_t replay_max_tokens = kvmem::default_query_replay_tokens;
++    uint32_t legacy_tool_replay_tokens = kvmem::default_tool_replay_tokens;
+     int64_t query_begin = -1, query_end = -1;
+     kvmem::RecallStrategy strategy = kvmem::RecallStrategy::Legacy;
+     kvmem::LayerwiseOptions layer_limits;
+@@ -255,6 +256,7 @@ public:
+     size_t user_anchor_candidate_count() const noexcept { return user_anchor_state_.candidates.size(); }
+     bool has_saved_user_query() const noexcept { return user_anchor_state_.has_primary(); }
+     ToolRefreshReport refresh_for_tool_turn(uint64_t new_input_tokens);
++    bool rewind_tool_tail(const KvmemCheckpoint&, const ToolRefreshReport&, uint64_t prompt_end);
+     void log_resident_intervals() const;
+     void set_active_query(int64_t first, int64_t last);
+     void clear_active_query() noexcept { active_query_begin_ = active_query_end_ = -1; }
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 745c637924389bdb22a2b7181511103a5a5b09af..26f2632fdbbc099279901e78d34ec83dfddbf2c4 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1344,6 +1344,10 @@ struct Session {
+         bool anchor_saved = false;
+         bool tool_refresh_planned = false;
+         bool tool_refresh_done = false;
++        std::shared_ptr<strata::poly::KvmemCheckpoint> tool_checkpoint;
++        std::vector<uint64_t> tool_replay_pages;
++        int64_t tool_checkpoint_at = -1, tool_replay_begin = -1;
++        Clock::time_point tool_replay_start{};
+         uint64_t tool_new_input_tokens = 0;
+         std::vector<kvmem::PassiveCaptureSegment> passive_captures;
+         size_t passive_capture_idx = 0;
+@@ -1827,18 +1831,54 @@ struct Session {
+                 !passive_capture_started && i == passive_captures[passive_capture_idx].begin &&
+                 !engine.memory().capture_query() && !engine.memory().replaying()) {
+                 const auto& seg = passive_captures[passive_capture_idx];
++                if (tool_refresh_planned && history_reuse && pictures.at.empty() &&
++                    seg.role == kvmem::PassiveCaptureRole::ToolTail && engine.memory_options().legacy_tool_replay_tokens) {
++                    const auto& options = engine.memory_options();
++                    tool_checkpoint_at = kvmem::tool_replay_checkpoint(seg, n, options.legacy_tool_replay_tokens,
++                                                                       options.replay_max_tokens);
++                    if (tool_checkpoint_at < 0)
++                        std::fprintf(stderr, "KVMEM_TOOL_REPLAY applied=0 reason=replay_limit_or_range\n");
++                }
+                 engine.memory().begin_passive_query_capture(seg.begin, seg.end, seg.role);
+                 passive_capture_started = true;
+             }
++            // Private lease only. A checkpoint inside a passive capture must
++            // never become a reusable endpoint in the history catalog.
++            if (i == tool_checkpoint_at && !tool_refresh_done) {
++                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
++                tool_checkpoint = managed_sessions.checkpoint(engine.memory(), managed_history,
++                    uint64_t(n) + uint64_t(max_new), false, kvmem::CheckpointPurpose::QueryReplay);
++                if (!tool_checkpoint) std::fprintf(stderr, "KVMEM_TOOL_REPLAY applied=0 reason=no_checkpoint\n");
++            }
+             if (managed && tool_refresh_planned && !tool_refresh_done && i == n - 1) {
+                 const auto refresh_timing = Clock::now();
+-                engine.memory().refresh_for_tool_turn(tool_new_input_tokens);
++                const auto refresh = engine.memory().refresh_for_tool_turn(tool_new_input_tokens);
++                if (tool_checkpoint) {
++                    tool_replay_pages = engine.memory().selected();
++                    if (engine.memory().rewind_tool_tail(*tool_checkpoint, refresh, uint64_t(n)))
++                        tool_replay_begin = int64_t(tool_checkpoint->identity.stamp.frontier);
++                    tool_checkpoint.reset();
++                }
+                 const double refresh_ms = ms_since(refresh_timing);
+                 prompt_timing.recall_ms += refresh_ms;
+                 if (memory_profile)
+                     std::fprintf(stderr, "KVMEM_PROFILE phase=tool_refresh first=%lld rows=0 ms=%.3f\n",
+                         (long long) i, refresh_ms);
+                 tool_refresh_done = true;
++                if (tool_replay_begin >= 0) {
++                    i = tool_replay_begin;
++                    managed_history.truncate(i);
++                    if (periodic_interval > 0) next_periodic_cp = i + periodic_interval;
++                    tool_replay_start = Clock::now();
++                    continue;
++                }
++            }
++            if (tool_replay_begin >= 0 && i == n - 1) {
++                if (engine.memory().selected() != tool_replay_pages || engine.memory().stamp().frontier != uint64_t(i) ||
++                    managed_history.size() != size_t(i))
++                    throw std::logic_error("KVMem tool replay did not rebuild the frozen working set");
++                std::fprintf(stderr, "KVMEM_TOOL_REPLAY applied=1 begin=%lld end=%lld rows=%lld same_pages=1 forward_ms=%.3f\n",
++                    (long long)tool_replay_begin, (long long)i, (long long)(i - tool_replay_begin), ms_since(tool_replay_start));
+             }
+             if (managed && !layerwise && i == n - 1) engine.memory().log_resident_intervals();
+             if (history_reuse && i == n - 1 && i != query_begin) {
+@@ -1884,6 +1924,7 @@ struct Session {
+ #endif
+             int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+ #ifdef STRATA_KVMEM
++            if (i < tool_checkpoint_at) m = std::min(m, tool_checkpoint_at - i);
+             if (resident_input && i < query_begin) m = std::min(m, query_begin - i);
+             if (history_reuse && generation_anchor_valid && turn_at>i)
+                 m=std::min(m,turn_at-i);
+@@ -1985,6 +2026,7 @@ struct Session {
+         if (std::strcmp(r.finish, "cancel") == 0) {
+ #ifdef STRATA_KVMEM
+             if (managed) {
++                tool_checkpoint.reset();
+                 query_checkpoint.reset();
+                 if (history_reuse) managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
+                 if (r.gave_way < 0) {
+@@ -8194,6 +8236,7 @@ void usage() {
+         "  --kvmem-block-tokens 32|64 (default 32; fixed at startup)\n"
+         "  --kvmem-query-begin N --kvmem-query-end N (raw token prompt span)\n"
+         "  --kvmem-query-max-tokens N --kvmem-query-replay-max-tokens N (bounded Query/replay)\n"
++        "  --kvmem-legacy-tool-replay N (default 96, 0=off, max 2048, requires history reuse)\n"
+         "  --kvmem-query-scorer page-softmax|meanq-cosine --kvmem-graph-alpha X\n"
+         "  --kvmem-score-agg mean|max --kvmem-lrfu\n"
+         "  --kvmem-lrfu-lambda X --kvmem-lrfu-top-frac X\n"
+@@ -8826,6 +8869,10 @@ int main(int argc, char** argv) {
+         o.batch_mtp_mode = m;
+         o.batch_mtp = m != BatchMtpMode::kOff;
+     }
++#ifdef STRATA_KVMEM
++    if (std::getenv("KVMEM_POLY_LEGACY_TOOL_REPLAY") && !env_flag_truthy("KVMEM_POLY_LEGACY_TOOL_REPLAY"))
++        o.memory.legacy_tool_replay_tokens = 0;
++#endif
+     if (const char* v = std::getenv("STRATA_MAX_VRAM_MIB"); v && *v) {   // --max-vram-mib overrides it
+         int parsed_mib = 0;
+         if (!strata::poly::parse_max_vram_mib(v, parsed_mib)) {
+@@ -8970,6 +9017,7 @@ int main(int argc, char** argv) {
+         else if (a == "--kvmem-verify-transfers") o.memory.verify = true;
+         else if (a == "--kvmem-query-max-tokens") o.memory.query_max_tokens = uint32_t(integer(8192));
+         else if (a == "--kvmem-query-replay-max-tokens") o.memory.replay_max_tokens = uint32_t(integer(65536));
++        else if (a == "--kvmem-legacy-tool-replay") o.memory.legacy_tool_replay_tokens = uint32_t(integer(2048));
+         else if (a == "--kvmem-query-scorer") {
+             try { o.memory.scorer = kvmem::parse_query_scorer(val()); }
+             catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: %s\n", e.what()); return 2; }
+@@ -9683,7 +9731,7 @@ int main(int argc, char** argv) {
+         agg_explicit|=a=="--kvmem-score-agg";
+         lrfu_explicit|=a=="--kvmem-lrfu" || a=="--no-kvmem-lrfu";
+         alpha_explicit|=a=="--kvmem-graph-alpha";
+-        legacy_only |= a=="--kvmem-query-max-tokens" || a=="--kvmem-query-replay-max-tokens" ||
++        legacy_only |= a=="--kvmem-legacy-tool-replay" || a=="--kvmem-query-max-tokens" || a=="--kvmem-query-replay-max-tokens" ||
+                        a=="--kvmem-sample-thinking" || a=="--no-kvmem-sample-thinking" ||
+                        a=="--kvmem-lrfu-lambda" || a=="--kvmem-lrfu-top-frac";
+         layer_only |= a.rfind("--kvmem-layerwise-",0)==0 || a=="--no-kvmem-layerwise-sample-thinking";
+@@ -9754,7 +9802,8 @@ int main(int argc, char** argv) {
+                 m.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
+                 m.aggregation==kvmem::GqaScoreAggregation::Mean?"mean":"max",
+                 int(m.lrfu),m.lrfu_lambda,m.lrfu_top_fraction,m.graph_alpha,int(m.sample_thinking));
+-                std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",m.query_max_tokens,m.replay_max_tokens);
++                std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u legacy_tool_replay=%u\n",
++                    m.query_max_tokens, m.replay_max_tokens, m.legacy_tool_replay_tokens);
+             }
+             std::fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
+                 m.sink,m.recent,kvmem::keep_source_name(m.sink_source),kvmem::keep_source_name(m.recent_source));

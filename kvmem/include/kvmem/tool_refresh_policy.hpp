@@ -39,6 +39,8 @@ inline ToolRefreshMode parse_tool_refresh_mode(const char* raw,
     return default_mode;
 }
 
+constexpr uint32_t default_tool_replay_tokens = 96;
+
 struct ToolRefreshConfig {
     ToolRefreshMode mode = ToolRefreshMode::Prefill;
     uint32_t stride_tokens = 256;
@@ -791,6 +793,17 @@ struct PassiveCaptureSegment {
     int64_t end = -1;
     PassiveCaptureRole role = PassiveCaptureRole::None;
 };
+
+// The probe always scores the original tail. Replay only its requested suffix,
+// reserving one more position for the last prompt token under the query cap.
+inline int64_t tool_replay_checkpoint(const PassiveCaptureSegment& segment, int64_t prompt_end,
+                                      uint32_t requested, uint32_t replay_limit) noexcept {
+    if (!requested || segment.role != PassiveCaptureRole::ToolTail || segment.begin < 0 ||
+        segment.end <= segment.begin || prompt_end <= 0 || segment.end != prompt_end - 1)
+        return -1;
+    const auto rows = std::min<int64_t>(requested, segment.end - segment.begin);
+    return rows < replay_limit ? segment.end - rows : -1;
+}
 
 inline uint32_t effective_text_tokens_in_span(
     int64_t begin,

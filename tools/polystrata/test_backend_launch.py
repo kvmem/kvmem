@@ -60,6 +60,19 @@ class BackendLaunch(unittest.TestCase):
         self.last_stderr = err.getvalue()
         return json.loads(out.getvalue()) if dry else captured
 
+    def test_legacy_tool_replay_override(self):
+        base = ["--backend", "hip", "--gpu", "0"]
+        flag = "--kvmem-legacy-tool-replay"
+        for dry in (True, False):
+            self.assertNotIn(flag, self.invoke(base, dry=dry)["args"])
+            for value, expected in (([], "96"), (["0"], "0"), (["32"], "32"), (["2048"], "2048")):
+                argv = self.invoke(base + ["--legacy-tool-replay"] + value, dry=dry)["args"]
+                self.assertEqual(argv.count(flag), 1)
+                self.assertEqual(argv[argv.index(flag) + 1], expected)
+        for extra in (["-1"], ["2049"], ["--no-history-reuse"], ["--recall-strategy", "layerwise"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(base + ["--legacy-tool-replay"] + extra)
+
     def test_mcp_file_reaches_frontend_only(self):
         path = Path(self.directory.name) / 'mcp config.json'
         path.write_text('{"mcpServers": {}}', encoding='utf-8')
