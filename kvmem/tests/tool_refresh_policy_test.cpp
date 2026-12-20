@@ -36,6 +36,25 @@ void test_tool_replay_checkpoint() {
     check(tool_replay_checkpoint({}, 17, 96, 2048) == -1, "no captured tail");
 }
 
+void test_tool_pack_fits() {
+    using kvmem::tool_pack_fits;
+    check(tool_pack_fits(2048,3072,1024,923,96), "one resident span");
+    check(tool_pack_fits(2053,3072,1024,923,96), "exact fit");
+    check(!tool_pack_fits(2054,3072,1024,923,96), "tail needs its own eviction");
+    check(!tool_pack_fits(2149,3072,1024,923,96), "first ends at capacity");
+    check(tool_pack_fits(2150,3072,1024,923,96), "pressure before first pack");
+    check(!tool_pack_fits(3000,3072,1024,1024,96), "never borrow additional reserve");
+    check(!tool_pack_fits(0,3072,1024,0,96) && !tool_pack_fits(0,3072,1024,96,0), "empty pack");
+    check(!tool_pack_fits(0,UINT64_MAX,UINT32_MAX,UINT32_MAX,1), "safe addition");
+    for (uint32_t v = 0; v <= 3072; ++v) {
+        for (auto first : {32u, 923u, 928u, 1019u, 1024u}) {
+            const auto before = v + first > 3072 ? 2048u : v;
+            check(tool_pack_fits(v,3072,1024,first,96) ==
+                  (first+96<=1024 && before+first+96<=3072), "no intermediate pressure");
+        }
+    }
+}
+
 void test_tool_replay_recent() {
     using namespace kvmem;
     using Pages = std::vector<uint64_t>;
@@ -715,6 +734,7 @@ void test_candidate_evaluation_hysteresis_promote_expire_and_fold() {
 int main() {
     test_tool_replay_checkpoint();
     test_tool_replay_recent();
+    test_tool_pack_fits();
     test_mode_parsing();
     test_trigger_gating();
     test_score_blending_and_short_tool_downweight();
