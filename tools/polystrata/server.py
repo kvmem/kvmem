@@ -225,6 +225,8 @@ def main():
     parser.add_argument("--graph-alpha", type=float)
     parser.add_argument("--query-max-tokens", type=int, default=512)
     parser.add_argument("--replay-max-tokens", type=int, default=2048)
+    parser.add_argument("--legacy-tool-replay", nargs="?", type=int, const=96, metavar="N",
+                        help="Replay up to N tool tail tokens after Legacy refresh (default 96, 0 disables)")
     parser.add_argument("--kv-type", choices=("f16","q8_0","int8","int8k","fp8","nvfp4","q4_0",*SEALKV_FORMATS), default="f16")
     parser.add_argument("--lrfu", action="store_true")
     parser.add_argument("--no-lrfu", action="store_true")
@@ -283,6 +285,13 @@ def main():
         if (args.backend != 'cuda' or args.dmtp_dir or args.batch_mtp or args.draft_vocab_file
                 or args.disk_mib or args.disk_path or os.environ.get('STRATA_POLY_DMTP_DIR')):
             parser.error('SealKV requires CUDA SM80+, RAM history and no speculative decoding')
+    if args.legacy_tool_replay is not None:
+        if args.recall_strategy != "legacy":
+            parser.error("--legacy-tool-replay requires --recall-strategy legacy")
+        if not 0 <= args.legacy_tool_replay <= 2048:
+            parser.error("--legacy-tool-replay must be in 0..2048")
+        if args.legacy_tool_replay and not args.history_reuse:
+            parser.error("--legacy-tool-replay requires --history-reuse")
     try:
         pins = pin_config_from_args(args, args.kvmem_block_tokens)
     except ValueError as error:
@@ -573,6 +582,8 @@ def main():
                    "--kvmem-query-max-tokens",str(args.query_max_tokens),
                    "--kvmem-query-replay-max-tokens",str(args.replay_max_tokens),
                    "--kv","fp16" if args.kv_type=="f16" else args.kv_type]
+    if args.legacy_tool_replay is not None:
+        worker_args += ["--kvmem-legacy-tool-replay", str(args.legacy_tool_replay)]
     if seal:
         worker_args += ['--kv-whole', '--no-graphs']
     if seal or args.sink_source == 'explicit':
