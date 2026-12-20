@@ -192,11 +192,14 @@ maps pages. KVMem controls the compact view and page transfers within that
 limit. Physical page rounding, other slots, and auxiliary buffers also use
 VRAM.
 
-Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Frozen
-expert placement, budget planning, and configurations without VMM also use
-eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
-KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
-`KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
+Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Single-slot
+Windows HIP builds also default to eager allocation under fixed KVMem budgets
+to avoid WDDM DXGI budget overshoots during runtime KV growth (set
+`STRATA_KVMEM_LAZY_KV=1` to opt back into lazy mapping). Frozen expert
+placement, budget planning, and configurations without VMM also use eager
+allocation. `KVMEM_LEDGER` reports the initial mapped and reserved KV bytes
+across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see `KVMEM_RESIDENCY`
+with per-slot row counts and total mapped bytes.
 
 ### Qwen4 batch startup and checkpoint recovery
 
