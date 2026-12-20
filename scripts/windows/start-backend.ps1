@@ -140,7 +140,8 @@ if ($Backend -eq 'ninfer') {
 if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
-        text=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');kv=@('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0');max_concurrency=8;max_devices=1}
+        text=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');kv=@('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0','sk4v4','sk4v2');max_concurrency=8;max_devices=1}
+        sealkv=@{kv=@('sk4v4','sk4v2');backend='cuda';minimum_sm=80;max_concurrency=1;block_tokens=64;recall='layerwise'}
         images=@{residency=@('resident','overlay','cpu');overlay_backend='cuda'}
         inkling2=@{platform='windows-cuda-or-hip';dspark_q8=$true;kv=@('f16','fp8','q8_0','q4_0');q4_0=@{backend='cuda';minimum_sm=80;max_concurrency=1;flash=$true};max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
         mtp=@{drafts=@(0..3);solo=$true;batch=$true;batch_opt_in=$true;batch_fallback='ordinary_decode';batch_architectures=@('qwen4exp');batch_backend='cuda';batch_kv=@('q8_0','nvfp4');batch_recall='legacy';batch_draft='embedded';batch_mtp_cap=@{auto=0;minimum=1;maximum=8};draft_vocab_architectures=@('qwen4exp')}

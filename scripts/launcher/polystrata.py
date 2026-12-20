@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from console_hardware import amd_gpu_inventory
-from .recall import PIN_FLAGS, pin_args, pin_settings
+from .recall import SEALKV_FORMATS, validate_recall, PIN_FLAGS, pin_args, pin_settings
 
 
 def hip_ordinal(uuid):
@@ -154,8 +154,11 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         raise ValueError('Inkling Q4_0 KV requires Windows CUDA SM80+. The Linux console launches PolyStrata on HIP.')
     if p.get('KvType') == 'nvfp4':
         raise ValueError('NVFP4 KV requires Qwen4 on CUDA SM80+. The Linux console launches PolyStrata on HIP.')
-    if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k'):
-        raise ValueError('PolyStrata KV formats are f16, q8_0, int8 or int8k')
+    seal = p.get('KvType') in SEALKV_FORMATS
+    if seal:
+        validate_recall(p)
+    if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k', *SEALKV_FORMATS):
+        raise ValueError('PolyStrata KV formats are f16, q8_0, int8, int8k or SealKV on CUDA')
     tokens = token_settings('polystrata', p, p.get('BlockTokens', 32))
     p.update(tokens['effective'])
     _speculative(p, supplied)
@@ -284,6 +287,8 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if layerwise:
         native_argv += ['--window', str(1 + p['MtpDrafts']), '--lookup', '0',
                         '--kvmem-mtp' if p['MtpDrafts'] else '--no-draft']
+    if seal:
+        native_argv += ['--kv', p['KvType'], '--kv-whole', '--no-graphs']
     if p.get('CacheMinTokens'):
         native_argv += ['--kvmem-cache-min-tokens', str(p['CacheMinTokens'])]
     if p.get('DraftVocabFile'):

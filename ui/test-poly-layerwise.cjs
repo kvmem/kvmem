@@ -140,6 +140,23 @@ module.exports=async({browser,base,info,task,preview,set})=>{
     await page.locator('[data-recall-retry]').waitFor();assert(await quick('qsa').isDisabled());
     probeFailure=false;await page.locator('[data-recall-retry]').click();await ready();
     assert(await quick('qsa').isEnabled());
+    profile={...full,kv_formats:['f16','q8_0','sk4v4','sk4v2']};
+    await page.route('**/api/launcher/inspect-model',r=>r.fulfill({json:{
+      schema_version:1,status:'ready',can_start:true,checks:[],features:{},
+      model:{architecture:'qwen4exp',kv_types:profile.kv_formats}}}));
+    await page.goto(base+'/monitor/?lang=en#config');await tab();await ready();
+    await page.getByRole('tab',{name:/Cache & history|缓存与历史/}).click();
+    for(const format of ['sk4v4','sk4v2']){
+      await field('KvType').selectOption(format);
+      await ready();
+      const launch=await preview(page);
+      assert.deepEqual([launch.KvType,launch.RecallStrategy,launch.BlockTokens,launch.Concurrency,
+        launch.SpeculativeMode,launch.LayerwiseQueryScorer,launch.LayerwisePrefillScorer],
+        [format,'layerwise',64,1,'none','qsa_indexer','indexer_raw']);
+      assert(!launch.Vision&&!launch.DiskMiB);
+    }
+    await tab();await quick('mean').click();
+    assert.match(await page.locator('[data-recall-warning]').textContent(),/SealKV/);
     assert.deepEqual(errors,[]);
     console.log('PASS PolyStrata recall shortcuts, custom scoring, pin windows, templates, drafts, backend changes, old worker, MTP, CUDA/HIP and probe retry');
   }catch(e){

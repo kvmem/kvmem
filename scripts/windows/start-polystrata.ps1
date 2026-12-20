@@ -122,8 +122,11 @@ foreach($key in $map.Keys) {
     elseif($defaults.ContainsKey($name)) { $arguments+=@(('--'+$key.ToLowerInvariant()),[string]$defaults[$name]) }
 }
 $kv=Setting 'KvType' $(if($mode -eq 'dflash2'){'q8_0'}else{'f16'})
-if($kv -notin @('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0')) { throw 'PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)' }
+if($kv -notin @('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0','sk4v4','sk4v2')) { throw 'PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4/sk4v4/sk4v2 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)' }
 if($kv -eq 'q4_0' -and ($useHip -or (Setting 'Concurrency' 1) -ne 1)) { throw 'Inkling Q4_0 KV requires Windows CUDA SM80+ and concurrency 1' }
+if($kv -in @('sk4v4','sk4v2') -and ($useHip -or !$layerwise -or (Setting 'BlockTokens' 32) -ne 64 -or $count -or (Setting 'Vision' $false) -or (Setting 'Concurrency' 1) -ne 1)) {
+    throw 'SealKV requires CUDA SM80+, Layerwise with 64-token blocks, one text stream and no drafts'
+}
 if($kv -eq 'nvfp4' -and $useHip) { throw 'PolyStrata NVFP4 KV requires Qwen4 on CUDA SM80+' }
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
 if($layerwise -or $mode -in @('dmtp','dflash2')){$arguments+=@('--draft-method',$mode)}

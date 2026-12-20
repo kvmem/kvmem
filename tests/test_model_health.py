@@ -1030,6 +1030,19 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             self.assertEqual(next(c for c in result['checks'] if c['code'] == 'worker_capabilities')['status'], 'pass')
 
         qwen4 = self.root / 'qwen4exp.gguf'
+        for fmt in ('sk4v4', 'sk4v2'):
+            report = self.inspect(qwen4, 'polystrata', KvType=fmt)
+            for serve in (True, False):
+                worker_caps = dict(caps, model_kv_formats={'qwen4exp': ['q8_0', fmt]},
+                                   qwen4_sealkv={'serve': serve})
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(
+                        controller, 'worker_capabilities', return_value=worker_caps):
+                    result = controller.inspect_model({'schema_version': 1, 'parameters': {
+                        'Backend': 'polystrata', 'Model': str(qwen4), 'Worker': str(worker), 'KvType': fmt}})
+                self.assertEqual(result['can_start'], serve, result)
+                self.assertEqual(fmt in result['model']['kv_types'], serve)
+
         report = self.inspect(qwen4, 'polystrata', KvType='nvfp4')
         for old_worker in ({'model_architectures': ['qwen4exp']},
                            {'model_kv_formats': {'qwen4exp': ['f16', 'q8_0']}}):
@@ -1116,7 +1129,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         report = self.inspect(p1, 'polystrata', KvType='q8_0')
         self.assertTrue(report['can_start'], report)
         self.assertEqual(report['model']['architecture'], 'qwen4exp')
-        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0', 'nvfp4'])
+        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0', 'nvfp4', 'sk4v4', 'sk4v2'])
         self.assertEqual(report['model']['reasoning_efforts'], ['low', 'high', 'xhigh'])
         self.assertEqual(report['model']['default_reasoning_effort'], 'high')
         self.assertNotIn('gguf_types', {c['code'] for c in report['checks']})

@@ -15,6 +15,63 @@ frontend with multimodal `GeneratedHistory`). Prepare the source with
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
+### Qwen4 SealKV on CUDA (experimental, one active text request)
+
+Preparing just the PolyStrata backend now supplies all SealKV headers. A CUDA
+build of `strata-poly` compiles `strata_poly_sealkv_obj` without a sibling
+NInfer checkout or a `STRATA_NINFER_SOURCE_DIR` setting. The private headers,
+Apache-2.0 license and source revision are under `engine/src/poly/sealkv/`
+in the prepared tree. See `NOTICE` there for the upstream paths and changes.
+The Windows CUDA package copies both notices into `licenses/`.
+
+Use a Qwen4-35B-A3B GGUF on one NVIDIA SM80+ GPU. Supply comma-separated token
+IDs from the model tokenizer and select either `sk4v4` or `sk4v2` explicitly.
+
+```sh
+build-polystrata/strata-poly --model "$MODEL" --tokens "$TOKEN_IDS" \
+  --kv sk4v4 --max-context 4096 --max-new 8 --kv-whole \
+  --no-graphs --no-draft --lookup 0 --window 1
+```
+
+This runs native QSA. For a longer prompt with KVMem Layerwise recall,
+increase `--max-context` to 12288 and add these arguments for a 4096-token
+budget and RAM-backed 64-token blocks.
+
+```sh
+--kvmem-budget 4096 --kvmem-gen-reserve 2048 --kvmem-host-mib 1024 \
+  --kvmem-recall-strategy layerwise --kvmem-layerwise-query-scorer qsa_indexer \
+  --kvmem-layerwise-prefill-scorer indexer_raw --kvmem-block-tokens 64 \
+  --kvmem-sink-tokens 512 --kvmem-recent-tokens 512 --kvmem-verify-transfers
+```
+
+For native line-protocol serving, replace `--tokens "$TOKEN_IDS"` with
+`--serve`. Without KVMem each request resends its prompt from position zero.
+Generic snapshot files and prefix pins are disabled. KVMem Layerwise manages
+the sealed pages and edge buffers for retained histories.
+
+For an OpenAI-compatible API, use the Python server with the matching
+worker and a GPU UUID from `nvidia-smi -L`.
+
+```sh
+python3 tools/polystrata/server.py --source backends/polystrata \
+  --worker build-polystrata/strata-poly --model "$MODEL" --gpu "$GPU_UUID" \
+  --host 127.0.0.1 --port 18200 --kv-type sk4v4 --context 12288 \
+  --budget 4096 --reserve 2048 --host-mib 2048 --prefill 512 \
+  --retained-sessions 2 --thinking-mode off
+```
+
+The wrapper selects Layerwise, `qsa_indexer`, `indexer_raw`, 64-token blocks,
+whole KV allocation and no graphs. Leave at least 192 tokens for generation
+reserve and 128 recent tokens. The default history reuse can keep multiple
+sessions in RAM. Only one request runs at a time. Use `/v1/chat/completions`
+and verify `kvmem.kv_type` and `kvmem.block_tokens` at `/props`.
+
+In the local console, select a compatible PolyStrata CUDA worker and Qwen4
+GGUF. Choose **SealKV · sk4v4** or **SealKV · sk4v2** under **Cache & history**.
+This applies the required retrieval settings and turns off vision, drafts
+and SSD spill. The default format for other launches is unchanged.
+Both formats use 4-bit keys. Values use 4 or 2 bits respectively.
+
 ### Qwen4 DFlash2 on CUDA
 
 KVMem supports Qwen4 DFlash2 for 1–8 text requests on one CUDA GPU with
@@ -162,7 +219,7 @@ Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) support F16 and Q8_0 for KVMem.
 Qwen4 also supports native NVFP4 on NVIDIA CUDA SM80+ with Legacy or Layerwise recall.
 Select `nvfp4` in the console, pass `--kv-type nvfp4` to `tools/polystrata/server.py`
 or use `--kv nvfp4` with `strata-poly`. The worker must advertise `nvfp4` under
-`model_kv_formats.qwen4exp`. The Linux console uses HIP. For concurrent drafting see [Qwen4 batch MTP](#qwen4-batch-mtp-opt-in).
+`model_kv_formats.qwen4exp`. The Linux console also has a CUDA path for Qwen4 Layerwise. For concurrent drafting see [Qwen4 batch MTP](#qwen4-batch-mtp-opt-in).
 
 Each 256-element KV head stores 128 bytes of packed E2M1 and 16 bytes of UE4M3 scales.
 Two KV heads use 576 bytes per token per attention layer for K and V together.
@@ -1395,8 +1452,10 @@ architecture, and the GGML commit pinned by PolyStrata. It does not reuse a
 previously installed worker. Compiler caching speeds up repeated builds; build
 and test diagnostics are saved as a CI artifact.
 
-The hosted runner has no GPU or model. It executes only the history and session
-policy tests; the kernel, MTP, GDN state and elastic targets are compiled and
+The hosted runner has no GPU or model. CUDA CI requires the SealKV object
+target, verifies both advertised service formats and checks that an invalid
+speculative window fails before GPU initialization. It also runs the history and session
+policy tests. The kernel, MTP, GDN state and elastic targets are compiled and
 linked, not executed. Host CI also checks image Query/no-Query boundaries and
 the vision log's unload/shutdown lifetime. The CMake dependency-contract test
 evaluates both backend branches without compiling HIP; it is not a HIP build.

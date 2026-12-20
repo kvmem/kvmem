@@ -327,10 +327,25 @@
       finally{clearTimeout(timeout);if(sequence===workerSequence&&!configurationLocked()){syncDependencies();updateStatus(runtime);}}
     },force?0:250);
   }
+  const isSealKv=value=>value==='sk4v4'||value==='sk4v2';
+  const kvLabel=value=>isSealKv(value)?'SealKV · '+value:value;
+  function selectSealKv(){
+    const get=key=>root.querySelector(`[data-param=${key}]`);
+    if(!isSealKv(get('KvType').value))return;
+    // Apply the compatible settings once. Keep later manual edits visible for validation.
+    for(const [key,value] of Object.entries({RecallStrategy:'layerwise',BlockTokens:64,
+      LayerwiseQueryScorer:'qsa_indexer',LayerwisePrefillScorer:'indexer_raw',
+      Concurrency:1,SpeculativeMode:'none',DraftTokens:0,LayerwiseActivationDiskMiB:0})){
+      if(get(key))get(key).value=String(value);
+    }
+    for(const key of ['Vision','DiskEnabled'])if(get(key))get(key).checked=false;
+    polyAutoSpecMode='';polyAutoVision=false;
+    polyAdaptedModel=polyAdaptationKey(healthParameters());
+  }
   function kvTypes(backend,current){
     if(backend==='polystrata'){
       const types=['f16','q8_0','int8','int8k'];
-      if(current==='fp8'||current==='nvfp4'||current==='q4_0')types.push(current);
+      if(current==='fp8'||current==='nvfp4'||current==='q4_0'||isSealKv(current))types.push(current);
       return types;
     }
     if(backend==='radiance')return ['fp8','bf16','fp8_v4','k6_v4'];
@@ -349,7 +364,7 @@
     const detected=checked?modelKv.types:null;
     const types=Array.isArray(detected)&&detected.length?detected:kvTypes(backend,checked?null:previous);
     if([...select.options].map(option=>option.value).join(',')===types.join(','))return null;
-    select.replaceChildren(...types.map(value=>make('option',{value},value)));
+    select.replaceChildren(...types.map(value=>make('option',{value},kvLabel(value))));
     select.value=preferredKvType(backend,checked?(modelKv.arch||''):'',types,previous);
     return select.value!==previous?select.value:null;
   }
@@ -1219,6 +1234,17 @@
     else if(hip||wrongModel)reasons.push(tr('此分层策略需要 CUDA 单卡和兼容的 Qwen4 模型。','This Layerwise profile requires one CUDA GPU and a compatible Qwen4 model.'));
     else if(!halfLife&&!configurationLocked()&&!generic)reasons.push(tr('当前 worker 不支持完整 QSA 组合。','The full QSA shortcut is unavailable on this worker.'));
     const errors=[];
+    const format=get('KvType')?.value,seal=isSealKv(format);
+    const note=root.querySelector('[data-sealkv-note]');
+    if(note)note.hidden=!seal;
+    if(seal&&!configurationLocked()){
+      if(!layerwise||!qsa||!raw||Number(get('BlockTokens')?.value)!==64)
+        errors.push(tr('SealKV 需要分层 QSA、Indexer Raw 和 64 token 块。','SealKV requires Layerwise QSA, Indexer Raw and 64-token blocks.'));
+      if(mode!=='none'||get('Vision')?.checked||hip)
+        errors.push(tr('SealKV 仅支持 CUDA 纯文本，请关闭草稿和视觉。','SealKV requires CUDA text only. Turn off drafting and vision.'));
+      if(Number(get('RecentTokens')?.value)>0&&Number(get('RecentTokens')?.value)<128)
+        errors.push(tr('SealKV 至少要保留最近 128 token。','SealKV requires at least 128 recent tokens.'));
+    }
     if(layerwise&&!configurationLocked()){
       if(hip||wrongModel)errors.push(reasons[0]);
       if(ready&&((!indexer&&(raw||qsa))||(!halfLife&&raw&&life.value!=='')))errors.push(tr('已保留评分设置，请换用支持它的 worker 或选择 Mean-K。','Scoring settings retained. Select a compatible worker or choose Mean-K.'));
@@ -1244,7 +1270,7 @@
               errors.push(tr('请选择自动调整草稿长度，填写的 token 数是上限。','Select Adaptive. The token count is a ceiling.'));
           }
         }
-        if(!['f16','q8_0'].includes(get('KvType')?.value))errors.push(tr('请选择 F16 或 Q8_0 KV。','Choose F16 or Q8_0 KV.'));
+        if(!(profile?.kv_formats||['f16','q8_0']).includes(format))errors.push(tr('此 worker 的分层召回不支持当前 KV 格式。','This worker does not support the selected Layerwise KV format.'));
         if(Number(get('Reserve')?.value)<3*Number(get('BlockTokens')?.value||32))errors.push(tr('生成预留至少需要三页。','Reserve at least three pages.'));
       }
     }
@@ -2366,7 +2392,13 @@
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
     }else{
       const kv=kvTypes(b,p.KvType);
-      field(panels[0],{...p,KvType:p.KvType||kv[0]},'KvType','KV 格式','KV format','text',kv.map(v=>[v,v]));
+      const format=field(panels[0],{...p,KvType:p.KvType||kv[0]},'KvType','KV 格式','KV format','text',kv.map(v=>[v,kvLabel(v)]));
+      if(poly){
+        format.addEventListener('change',selectSealKv);
+        panels[0].append(make('p',{class:'l-wide l-muted','data-sealkv-note':'',hidden:''},tr(
+          'SealKV 实验模式 · Qwen4 CUDA SM80+。选择后切换至分层 QSA、64 token 块、单路文本和内存缓存，关闭草稿、视觉与 CUDA 图。SK4V4 使用 4 位 K/V，SK4V2 将 V 降为 2 位。',
+          'Experimental SealKV for Qwen4 CUDA SM80+. Selecting it sets Layerwise QSA, 64-token blocks, one text stream and RAM history. Drafts, vision and CUDA graphs are off. SK4V4 uses 4-bit K/V. SK4V2 uses 2-bit V.')));
+      }
     }
     if(b==='llamacpp'){
       field(panels[4],p,'Lora','LoRA 适配器路径 · GGUF','LoRA adapter path · GGUF');

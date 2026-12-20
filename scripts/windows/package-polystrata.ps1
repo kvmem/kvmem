@@ -306,6 +306,11 @@ if(Test-Path -LiteralPath $draftVocab -PathType Leaf) {
 }
 Copy-Item -LiteralPath (Join-Path $terminal 'requirements.txt') -Destination (Join-Path $out 'backends/polystrata/requirements.txt')
 Copy-Item -LiteralPath (Join-Path $poly 'LICENSE') -Destination (Join-Path $out 'licenses/PolyStrata-LICENSE.txt')
+if($Backend -eq 'cuda') {
+    $sealSource=Join-Path $poly 'engine/src/poly/sealkv'
+    Copy-Item -LiteralPath (Join-Path $sealSource 'LICENSE') -Destination (Join-Path $out 'licenses/SealKV-Apache-2.0.txt')
+    Copy-Item -LiteralPath (Join-Path $sealSource 'NOTICE') -Destination (Join-Path $out 'licenses/SealKV-NOTICE.txt')
+}
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $out 'licenses/KVMem-README.md')
 if($GgmlSource) { Copy-Item -LiteralPath (Join-Path $GgmlSource 'LICENSE') -Destination (Join-Path $out 'licenses/llama.cpp-MIT.txt') }
 if($Backend -eq 'cuda' -and $CudaPath -and (Test-Path -LiteralPath (Join-Path $CudaPath 'EULA.txt') -PathType Leaf)) { Copy-Item -LiteralPath (Join-Path $CudaPath 'EULA.txt') -Destination (Join-Path $out 'licenses/CUDA-EULA.txt') }
