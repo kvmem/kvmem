@@ -54,11 +54,14 @@ module.exports=async({browser,base,info})=>{
   await f('Model').fill('C:/fixture/qwen.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('DraftTokens').inputValue(),'3');
+  assert.equal(await f('PreserveThinking').isChecked(),true);
   await f('Model').fill('C:/fixture/qwen4.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(await f('DraftTokens').inputValue(),'3');
+  assert.equal(await f('PreserveThinking').isChecked(),false);
   await f('KvType').selectOption('nvfp4');
   await health('ready');assert.equal(inspections.at(-1).KvType,'nvfp4');
+  assert.equal(await f('PreserveThinking').isChecked(),false);
   await page.locator('#launch-tab-1').click();
   await f('DraftVocabFile').selectOption('en-cjk');
   await f('Concurrency').evaluate(el=>{el.value='4';el.dispatchEvent(new Event('change',{bubbles:true}));});
@@ -73,6 +76,7 @@ module.exports=async({browser,base,info})=>{
   await page.locator('#launch-tab-0').click();
   await f('Model').fill('C:/fixture/inkling.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
+  assert.equal(await f('PreserveThinking').isChecked(),true);
   assert.equal(await f('KvType').inputValue(),'q8_0');assert.equal(await f('DraftTokens').inputValue(),'0');
   assert.equal(await f('DraftVocabFile').isDisabled(),true);
   await f('KvType').selectOption('q4_0');
@@ -151,12 +155,16 @@ module.exports=async({browser,base,info})=>{
   await page.waitForFunction(()=>document.querySelector('[data-param=Vision]')?.checked===false&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
   await f('Model').fill('C:/fixture/qwen4-vision.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=Vision]')?.checked===true&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  await page.locator('#launch-tab-3').click();
+  assert.equal(await f('PreserveThinking').isChecked(),false);
+  await f('PreserveThinking').check();
   await page.locator('#launch-tab-4').click();
   await f('Vision').uncheck();
   await page.locator('[data-gpu-choice="GPU-gemma-fixture-6gb"]').uncheck();
   await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').check();
   await health('ready');
   assert.equal(await f('Vision').isChecked(),false,'manual Vision uncheck is never overridden on GPU switch');
+  assert.equal(await f('PreserveThinking').isChecked(),true,'manual history opt-in survives model inspection');
   assert.deepEqual(errors,[]);
   console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP/DMTP/Vision across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
  }finally{await context.close();}

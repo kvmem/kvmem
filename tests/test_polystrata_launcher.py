@@ -82,6 +82,14 @@ class PolyStrataPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CUDA'):
             self.plan(SpeculativeMode='mtp', DraftTokens=3, Concurrency=2, BatchMtpCap=1)
 
+    def test_history_default_and_overrides(self):
+        for choice, flags in ((None, []), (True, ['--preserve-thinking']), (False, ['--no-preserve-thinking'])):
+            params = dict(Backend='polystrata', Model='model.gguf', Gpu='GPU-b3daa19c59249446')
+            if choice is not None:
+                params['PreserveThinking'] = choice
+            plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+            self.assertEqual([arg for arg in plan['argv'] if arg.endswith('preserve-thinking')], flags)
+
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_default_argv_contract(self):
         p = self.plan(ApiKey='local-secret')
@@ -95,7 +103,6 @@ class PolyStrataPlanTest(unittest.TestCase):
                             ('--budget', '16384'), ('--reserve', '2048'), ('--mtp-drafts', '0'),
                             ('--kv-type', 'q8_0'), ('--thinking-mode', 'on')]:
             self.assertEqual(args.count(flag), 1); self.assertEqual(args[args.index(flag) + 1], value)
-        self.assertIn('--preserve-thinking', args)
         self.assertEqual(args[args.index('--') + 1:], ['--elastic-experts-headroom', '--elastic-headroom-mib',
                                                        'auto', '--elastic-physical-reserve-mib', '512'])
         self.assertEqual(p['environment']['STRATA_API_KEY'], '<redacted>')

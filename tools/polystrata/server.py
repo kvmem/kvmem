@@ -191,7 +191,8 @@ def main():
     parser.add_argument("--thinking-mode", choices=("default", "on", "off"), default="default")
     parser.add_argument("--thinking-budget", type=int)
     parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
-    parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction,
+                        help="Replay assistant reasoning in subsequent prompts (default off for Qwen4, on otherwise)")
     parser.add_argument("--sample-thinking", action=argparse.BooleanOptionalAction, default=True,
                         help="sample attention feedback inside <think> for decode pressure eviction")
     parser.add_argument("--reasoning-close-retry", action=argparse.BooleanOptionalAction, default=True,
@@ -857,7 +858,8 @@ def main():
             effort = "high" if effort in ("xhigh", "max") else "low"
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
-    config["preserve_thinking"] = args.preserve_thinking
+    config["preserve_thinking"] = (model_arch != "qwen4exp" if args.preserve_thinking is None
+                                   else args.preserve_thinking)
     config["reasoning_close_retry"] = args.reasoning_close_retry
     if pins.enabled:
         config["kvmem_working_set"] = vars(pins)

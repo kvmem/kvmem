@@ -139,6 +139,8 @@
         ...(backend==='llamacpp'?{KvTypeK:'q8_0',KvTypeV:'q8_0'}:{}),...(explicitLayerwiseRecipeResources[backend]||{})}
     })),
   ].map(p=>({...p,note:p.note||['256K 上下文 · 46K 驻留 · 2K 生成预留','256K context · 46K resident · 2K reserve']}));
+  // A PolyStrata recipe does not know the model yet. Only a manual choice overrides the GGUF default.
+  for(const preset of presets)if(preset.parameters.Backend==='polystrata')delete preset.parameters.PreserveThinking;
   const enginePreset=backend=>structuredClone(presets.find(p=>p.parameters.Backend===backend).parameters);
   const BACKENDS_KEY='kvmem-launch-backends-v1';
   const defaults={Backend:'ninfer',Model:'',Worker:'',Gpu:'',Context:262144,Budget:32768,HostMiB:16384,Reserve:1024,Prefill:128,MaxTokens:1024,Port:18200,ListenHost:'127.0.0.1',SinkTokens:'',RecentTokens:''};
@@ -505,6 +507,11 @@
     }
     if(modelKv?.key!==modelKey)modelKv=null;
     if(modelEffort?.key!==modelKey)modelEffort=null;
+    const autoHistory=root.querySelector('[data-param=PreserveThinking][data-model-default]');
+    if(autoHistory&&!modelKv){
+      autoHistory.checked=true;
+      autoHistory.dataset.uiOnly='true';
+    }
     if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;}
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
@@ -552,6 +559,10 @@
         if(result.model?.architecture){
           healthRetries=0;
           modelKv={key:modelKey,arch:result.model.architecture,types:result.model.kv_types};
+          if(autoHistory?.hasAttribute('data-model-default')){
+            autoHistory.checked=modelKv.arch!=='qwen4exp';
+            delete autoHistory.dataset.uiOnly;
+          }
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
           const specChanged=adaptPolyModelDefaults(parameters,adaptKey,result);
           if(parameters.Backend==='polystrata'&&!specChanged)syncDependencies();
@@ -717,6 +728,7 @@
     const parameters={};
     root.querySelectorAll('[data-param]').forEach(el=>{
       if((el.disabled&&el.dataset.keepDraft!=='true')||el.dataset.secret==='true')return;
+      if(el.dataset.modelDefault==='true')return;
       if(el.dataset.param==='CudaGraphAllowanceMiB')return;
       if(['LayerwiseCheckpointTarget','LayerwiseSampleThinking','SinkTokens','RecentTokens','BatchMtpCap','DraftVocabFile'].includes(el.dataset.param)&&el.value==='')return;
       if(Object.hasOwn(layerwiseResources,el.dataset.param)&&(el.value===''||!resourceOverride(el)))return;
@@ -2257,7 +2269,6 @@
     if(poly&&!p.ReasoningEffort)p.ReasoningEffort='medium';
     if(poly&&['mtp','dmtp','dflash2','guess'].includes(p.SpeculativeMode)&&
         !(p.RecallStrategy==='layerwise'&&p.SpeculativeMode==='mtp'&&explicitFixed))p.DraftPolicy='adaptive';
-    if(poly&&p.PreserveThinking===undefined)p.PreserveThinking=true;
     if(poly&&p.BlockTokens===undefined)p.BlockTokens=32;
     if(poly&&p.VramReserveMiB===undefined)p.VramReserveMiB=256;
     if(rad&&p.VramReserveMiB===undefined)p.VramReserveMiB=1024;
@@ -2650,7 +2661,16 @@
       const preserve=field(panels[3],{PreserveThinking:p.PreserveThinking===true?'true':'false'},'PreserveThinking','保留历史思考','Preserve previous reasoning','text',[['true',tr('开启','On')],['false',tr('关闭','Off')]],['控制后续提示是否保留已结束轮次的思考内容。聊天请求可单独覆盖。','Control whether later prompts retain reasoning from finished turns. A chat request can override it.']);preserve.dataset.booleanSelect='true';
       panels[3].append(make('p',{class:'l-error l-wide','data-thinking-worker-warning':'',role:'status',hidden:''}));
     }else{
-    field(panels[3],p,'PreserveThinking','保留历史思考','Preserve previous reasoning','checkbox',null,poly?['保留客户端回传的已结束轮次思考；内置聊天页自动回传。不会按回答文本猜测或补回缺失思考。','Retain reasoning supplied by the client. Built-in chat sends it automatically; missing reasoning is never guessed from answer text.']:['在后续提示中保留已结束轮次的 assistant 思考内容。','Retain closed-turn assistant reasoning in later prompts.']);
+      const preserve=field(panels[3],p,'PreserveThinking','保留历史思考','Preserve previous reasoning','checkbox',null,poly?['Qwen4 默认关闭，避免复读历史思考。关闭后也会移除同轮工具调用中的旧思考，保留正文、调用和结果。其他模型默认开启。','Off by default for Qwen4 to prevent reasoning replay, including between tool calls. Answers, calls and results are kept. On by default for other models.']:['在后续提示中保留已结束轮次的 assistant 思考内容。','Retain closed-turn assistant reasoning in later prompts.']);
+      if(poly&&p.PreserveThinking===undefined){
+        preserve.dataset.modelDefault='true';
+        preserve.checked=modelKv?.arch!=='qwen4exp';
+        if(!modelKv)preserve.dataset.uiOnly='true';
+        preserve.addEventListener('input',()=>{
+          delete preserve.dataset.modelDefault;
+          delete preserve.dataset.uiOnly;
+        });
+      }
     }
     const visionBox=field(panels[4],p,'Vision','启用图像输入','Enable vision','checkbox',null,poly?['需要模型及配套资源支持。PolyStrata 检测到匹配的视觉投影（mmproj）与视觉程序时会自动开启（8 GB+ NVIDIA 单卡优先 GPU Overlay，6 GB 或 AMD 优先 CPU）；手动取消勾选后保持关闭。','Requires compatible model and resources. PolyStrata auto-enables vision when a matching mmproj projector and vision worker are found (GPU Overlay on 8 GB+ single NVIDIA GPU, CPU on 6 GB or AMD HIP); manual changes are always respected.']:['需要模型及配套资源支持','Requires compatible model and resources']);
     field(panels[4],p,'VisionTokens','图像 token 上限（可选）','Image token limit (optional)','number',null,['开启图像输入时生效。','Applies when vision input is enabled.']);

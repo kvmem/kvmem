@@ -1,4 +1,5 @@
-"""KVMem forbids middle truncation before changing history, settings or workers."""
+"""KVMem prompt, reasoning history and truncation policies."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest import mock
 
 SOURCE = Path(os.environ.get("POLYSTRATA_SOURCE", Path(__file__).resolve().parents[2] / "backends/polystrata/terminal"))
 sys.path.insert(0, str(SOURCE))
-from serve import kvmem, runconfig, server
+from serve import frontend, kvmem, runconfig, server
 from serve.frontend import ChatTemplate
 from serve.kvmem import Prompt
 
@@ -398,6 +399,96 @@ class PromptPolicyHTTP(unittest.TestCase):
                 self.assertEqual(status, 400, body)
                 self.assertIn("truncate_middle", body["error"]["message"])
                 generate.assert_not_called()
+
+
+class Qwen4History(unittest.TestCase):
+    def setUp(self):
+        self.tok = server.ByteTokenizer()
+        engine = server.MockEngine(self.tok, "ok", max_context=131072)
+        engine.info = {"kvmem": 1}
+        template = frontend.ChatTemplate(SOURCE / "serve/fixtures/qwen4_template.jinja")
+        self.svc = server.Service(engine, self.tok, template)
+        self.addCleanup(self.svc.drop_embeddings)
+        self.svc.client_reasoning_history = True
+        self.svc.preserve_thinking = False
+        self.messages = [
+            dict(role="user", content="Keep <think>user sample</think> literal."),
+            dict(role="assistant", content="Visible answer", reasoning_content="PAST-THOUGHT " * 512),
+            dict(role="user", content="Read the report and return its status."),
+            dict(role="assistant", content="", reasoning_content="TOOL-THOUGHT",
+                 tool_calls=[dict(id="call_a", type="function",
+                                  function=dict(name="read", arguments='{"path":"answer.txt"}'))]),
+            dict(role="tool", tool_call_id="call_a", content="PASSED <think>tool sample</think>"),
+        ]
+
+    def prepare(self, messages, **kwargs):
+        request = dict(messages=messages, chat_template_kwargs=kwargs)
+        args = frontend.openai_to_messages(request)
+        original = copy.deepcopy(args)
+        ids, thinking, _ = self.svc.prepare(*args, 128, req=request)
+        self.assertEqual(args, original)
+        self.assertEqual(ids, self.svc.encode_prompt(*args, store=False))
+        self.assertEqual(self.tok.decode(ids), self.svc.render_prompt(*args))
+        return ids, thinking
+
+    def test_tool_step_and_next_user_match_clean_input(self):
+        for extra in ([], [dict(role="user", content="Now add 17 and 26.")]):
+            messages = self.messages + extra
+            clean = copy.deepcopy(messages)
+            for msg in clean:
+                msg.pop("reasoning_content", None)
+            ids, thinking = self.prepare(messages)
+            expected, _ = self.prepare(clean)
+            self.assertTrue(thinking)
+            self.assertEqual(ids, expected)
+            self.assertEqual(ids.kvmem_query, expected.kvmem_query)
+            self.assertEqual(ids.kvmem_canonical_end, expected.kvmem_canonical_end)
+            self.assertEqual(ids.kvmem_user_anchor_spans, expected.kvmem_user_anchor_spans)
+            text = self.tok.decode(ids)
+            for value in ("Visible answer", "user sample", "answer.txt", "PASSED", "tool sample"):
+                self.assertIn(value, text)
+            if extra:
+                a, b = ids.kvmem_query
+                self.assertEqual(self.tok.decode(ids[a:b]), extra[0]["content"])
+            else:
+                self.assertEqual(ids.kvmem_query, (0, 0))
+
+    def test_request_override_is_local_and_independent_of_new_thinking(self):
+        for default in (False, True):
+            self.svc.preserve_thinking = default
+            for setting in (True, False, None):
+                options = {} if setting is None else {"preserve_thinking": setting}
+                ids, thinking = self.prepare(self.messages, **options)
+                self.assertTrue(thinking)
+                for value in ("PAST-THOUGHT", "TOOL-THOUGHT"):
+                    self.assertEqual(value in self.tok.decode(ids), default if setting is None else setting)
+        ids, thinking = self.prepare(self.messages, preserve_thinking=False, enable_thinking=False)
+        self.assertFalse(thinking)
+        self.assertNotIn("TOOL-THOUGHT", self.tok.decode(ids))
+
+    def test_missing_kwarg_cannot_reenable_template_or_restoration(self):
+        self.svc.client_reasoning_history = False
+        with mock.patch.object(self.svc, "_restore_reasoning_and_digest", side_effect=AssertionError):
+            ids, _ = self.prepare(self.messages)
+        self.assertNotIn("THOUGHT", self.tok.decode(ids))
+
+    def test_only_remove_leading_inline_assistant_thinking(self):
+        self.messages[1].pop("reasoning_content")
+        self.messages[1]["content"] = "  <think>INLINE</think> <think>INLINE2</think>Shown <think>literal</think>"
+        ids, _ = self.prepare(self.messages)
+        self.assertNotIn("INLINE", self.tok.decode(ids))
+        self.assertIn("Shown <think>literal</think>", self.tok.decode(ids))
+        ids, _ = self.prepare(self.messages, preserve_thinking=True)
+        self.assertIn("INLINE", self.tok.decode(ids))
+
+    def test_other_architectures_and_unmanaged_frontend_are_unchanged(self):
+        for qwen4, managed, info in ((False, True, {"kvmem": 1}), (True, False, {})):
+            self.svc.qwen4 = qwen4
+            self.svc.client_reasoning_history = managed
+            self.svc.engine.info = info
+            messages, kwargs = kvmem.prompt_history(self.svc, self.messages, {})
+            self.assertIs(messages, self.messages)
+            self.assertEqual(kwargs, {})
 
 
 if __name__ == "__main__":
