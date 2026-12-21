@@ -311,6 +311,25 @@ v0.20.poly2 wait policy. The worker reads the value once at startup.
 Malformed values and values outside 0–20,000 select the default. Shorter
 waits can reduce CPU use at the cost of more wakeups.
 
+## Qwen4 reasoning history
+
+KVMem disables replay of earlier assistant reasoning by default for Qwen4
+(`qwen4exp`). New answers still use the configured thinking mode and effort.
+Clients can continue sending `reasoning_content`. Before rendering a prompt,
+KVMem excludes historical reasoning and complete leading assistant
+`<think>...</think>` blocks, including those on tool calls since the last
+user message. It retains visible answers, tool calls, arguments and results.
+The same policy applies to token counts and cache lookup. Removing reasoning
+can shorten the reusable prefix after a generation.
+
+To opt in, enable **Preserve previous reasoning** in the console or pass
+`--preserve-thinking` to `tools/polystrata/server.py`. Older saved profiles
+with `PreserveThinking: true` keep that explicit setting. Uncheck it and
+save the profile to disable replay. For a single Chat Completions request,
+`"chat_template_kwargs": {"preserve_thinking": false}` or `true` overrides
+the launch setting. Other PolyStrata model families retain their existing
+default.
+
 ## Automatic settings for concurrent Qwen4 requests
 
 The console and `tools/polystrata/server.py` choose worker settings at launch

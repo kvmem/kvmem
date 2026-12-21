@@ -73,6 +73,19 @@ class BackendLaunch(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.invoke(base + ["--legacy-tool-replay"] + extra)
 
+    def test_reasoning_history_default_and_overrides_reach_frontend(self):
+        for arch in ('qwen4exp', 'qwen35moe'):
+            self.write_arch(arch)
+            for flags, expected in (([], arch != 'qwen4exp'), (['--preserve-thinking'], True),
+                                    (['--no-preserve-thinking'], False)):
+                for dry in (True, False):
+                    caps = {'model_architectures': [arch]}
+                    with self.subTest(arch=arch, flags=flags, dry=dry), \
+                         mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                        cfg = self.invoke(['--backend', 'hip', '--gpu', '0', *flags], dry=dry)
+                        self.assertIs(cfg['preserve_thinking'], expected)
+                        self.assertTrue(cfg['client_reasoning_history'])
+
     def test_mcp_file_reaches_frontend_only(self):
         path = Path(self.directory.name) / 'mcp config.json'
         path.write_text('{"mcpServers": {}}', encoding='utf-8')

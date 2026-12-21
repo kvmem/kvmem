@@ -108,7 +108,9 @@ if ((Setting 'CacheMinTokens' 0) -gt 0) { $arguments+=@('--cache-min-tokens',[st
 $arguments+=@('--thinking-mode',[string](Setting 'ThinkingMode' 'default'))
 if($Parameters.ContainsKey('ThinkingBudget')) { $arguments+=@('--thinking-budget',[string]$Parameters.ThinkingBudget) }
 if(Setting 'ReasoningEffort' '') { $arguments+=@('--reasoning-effort',[string]$Parameters.ReasoningEffort) }
-if(Setting 'PreserveThinking' $true) { $arguments+='--preserve-thinking' } else { $arguments+='--no-preserve-thinking' }
+if($Parameters.ContainsKey('PreserveThinking')) {
+    $arguments += $(if ($Parameters.PreserveThinking) { '--preserve-thinking' } else { '--no-preserve-thinking' })
+}
 if($tokenizer) {
     if(!(Test-Path -LiteralPath (Join-Path $tokenizer 'tokenizer.json') -PathType Leaf)) {throw "Missing PolyStrata tokenizer: $tokenizer"}
     $arguments+=@('--tokenizer',(Resolve-Path -LiteralPath $tokenizer).Path)
@@ -252,6 +254,7 @@ if(Setting 'DryRun' $false) {
             throw "[KVMEM_CONFIG] $reason"
         }
         $resolved=$checkedOutput | ConvertFrom-Json
+        $effective.PreserveThinking=$resolved.preserve_thinking
         $safeEnv.STRATA_FATTN=$resolved.env.STRATA_FATTN
         $safeEnv.STRATA_FDEC=$resolved.env.STRATA_FDEC
         foreach($key in @('STRATA_POLY_AUTO_PLE_DIRECT','KVMEM_ASYNC_CAPTURE','KVMEM_POLY_DIRECT_SLOTS','KVMEM_POLY_COMPACT_STEP',

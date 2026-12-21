@@ -224,8 +224,10 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     argv = [p['Python'], frontend, '--source', p['PolystrataSource'], '--worker', p['Worker'],
             '--model', p['Model'], '--backend', 'cuda' if cuda else 'hip', '--gpu', gpu_ids[0] if cuda else str(ordinal),
             '--kvmem-block-tokens', str(tokens['block_tokens']),
-            '--thinking-mode', p['ThinkingMode'],
-            '--preserve-thinking' if p.get('PreserveThinking', True) else '--no-preserve-thinking']
+            '--thinking-mode', p['ThinkingMode']]
+    # Let the frontend select the model-specific default from the GGUF header.
+    if 'PreserveThinking' in supplied:
+        argv.append('--preserve-thinking' if supplied['PreserveThinking'] else '--no-preserve-thinking')
 
     def pair(flag, value):
         argv.extend((flag, str(value)))

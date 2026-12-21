@@ -1,0 +1,86 @@
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index a6bc85f78936f5c8bf3100280f0554a2e921114f..1877042e9d7f172fbc3ca10f32aab0074e9ac37f 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -63,6 +63,51 @@ def enabled(engine=None, *, args=None) -> bool:
+         return False
+ 
+ 
++_INLINE_THINK = re.compile(r"\s*<think>")
++
++
++def prompt_history(service, messages, kwargs):
++    """Apply the Qwen4 history policy before tokenization, prefix probes and cache lookup.
++
++    Qwen4 defaults to retaining reasoning when the kwarg is missing. Even an explicit
++    false keeps assistant thoughts after the last user, including every tool step.
++    Keep the original messages available to the client and to later opt-in requests.
++    """
++    if not getattr(service, "qwen4", False) or not (
++            getattr(service, "client_reasoning_history", False) or enabled(getattr(service, "engine", None))):
++        return messages, kwargs
++    if not isinstance(kwargs.get("preserve_thinking"), bool):
++        kwargs = {**kwargs, "preserve_thinking": bool(getattr(service, "preserve_thinking", False))}
++    if kwargs["preserve_thinking"]:
++        return messages, kwargs
++    cleaned = None
++    for i, msg in enumerate(messages):
++        if msg.get("role") != "assistant":
++            continue
++        content = msg.get("content")
++        # Only a complete leading assistant block is inline reasoning. Literal tags
++        # in the answer, tool arguments/results and user/code samples are data.
++        end = 0
++        if isinstance(content, str):
++            # More than one completed block may be present after a client retry.
++            while (start := _INLINE_THINK.match(content, end)):
++                close = content.find("</think>", start.end())
++                if close == -1:
++                    break
++                end = close + len("</think>")
++        if not end and "reasoning_content" not in msg and "reasoning" not in msg:
++            continue
++        if cleaned is None:
++            cleaned = list(messages)
++        item = dict(msg)
++        item.pop("reasoning_content", None)
++        item.pop("reasoning", None)
++        if end:
++            item["content"] = content[end:]
++        cleaned[i] = item
++    return (messages if cleaned is None else cleaned), kwargs
++
++
+ def check_truncate_middle(value, *, engine=None, args=None) -> None:
+     """KVMem keeps the original history and Query coordinates; token splicing is unsupported."""
+     if value and (enabled(engine) or enabled(args=args)):
+@@ -689,6 +734,7 @@ def _resolve_user_anchor_spans(service, messages, marked, marked_tools, kwargs,
+ def encode(service, messages, tools, kwargs, history=None, limit=0):
+     from .frontend import mark_think_literals, unmark_think_literals
+ 
++    messages, kwargs = prompt_history(service, messages, kwargs)
+     marked, marked_tools, _ = mark_think_literals(messages, tools, service.literals,
+                                                   keep_tool_wrap=not getattr(service, 'qwen4', False))
+     original = service.render_prompt(marked, marked_tools, kwargs)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index f3db91e9ce80cfb3d4c89465e0e1bdadf5bc9b78..626dfce5b1541342a1cbb0083ab673c27ddc4565 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -11168,6 +11168,9 @@ class Service:
+             raise ValueError("No messages provided.")
+         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
+             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
++        if self.qwen4:
++            from serve.kvmem import prompt_history
++            messages, kwargs = prompt_history(self, messages, kwargs)
+         effort = kwargs.get("reasoning_effort")
+         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
+@@ -11408,6 +11411,7 @@ class Service:
+             max_new = self.kvmem_default_max_tokens
+         from serve import kvmem
+         kvmem.check_truncate_middle(self.truncate_middle, engine=self.engine)
++        messages, kwargs = kvmem.prompt_history(self, messages, kwargs)
+         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
+         # between pictures and raise ClientGone
+         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
