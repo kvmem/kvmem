@@ -108,172 +108,28 @@
   "ninfer": {
     "path": "backends/ninfer",
     "upstream": "https://github.com/iamwavecut/ninfer-all.git",
-    "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
+    "base_commit": "474a055cb43a3327ef132fbf3a3e3333b9585fa7",
     "license_file": "backends/ninfer/LICENSE",
-    "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "d31df82ad759f438e77cf4b3d2bc7802b86e6862",
+    "local_changes": "Rebased KVMem NInfer integration stack (18 patches consolidated) onto iamwavecut/ninfer-all 2026-12-19.11 (474a055c); verify patch and prepared tree.",
+    "patched_tree": "7c1b1fb22ed93908a49eb3a5839fcc7e31f4edd4",
     "patches": [
       {
-        "id": "kvmem-2026-11-25",
-        "path": "backends/patches/ninfer-kvmem-2026-11-25.patch",
-        "sha256": "e8c1c9d2064926b3ef78dfa64459fa491f30cd3627b86c2b2ecc86f68d1890a3",
+        "id": "kvmem-2026-12-19",
+        "path": "backends/patches/ninfer-kvmem-2026-12-19.patch",
+        "sha256": "b67fdfcdb72e37cf3295b5756f07c45917d02a2f0a3aa87617990297dcb91f33",
         "requires": [],
-        "after_tree": "7f21eb21547ae764e191e17ab610ca02afe47902"
+        "after_tree": "eb1e5f87f308bd420e129695a1821bd1785e8577",
+        "source": "Consolidated 18-patch KVMem NInfer stack rebased onto iamwavecut/ninfer-all 2026-12-19.11 (474a055cb43a3327ef132fbf3a3e3333b9585fa7)."
       },
       {
-        "id": "converter-2026-11-25",
-        "path": "backends/patches/ninfer-converter-2026-11-25.patch",
-        "sha256": "3f31a7c33500c743e7b401e7e3eb6cffc33bcd21eb384a6fa49e1da8e943b92b",
+        "id": "glimmer-kvmem",
+        "path": "backends/patches/ninfer-glimmer-kvmem.patch",
+        "sha256": "13e62fb5137bf2a67a6b3b02817dc7edd9aa35086721b33eccaf61069f7a5779",
         "requires": [
-          "kvmem-2026-11-25"
+          "kvmem-2026-12-19"
         ],
-        "after_tree": "8f3b662aa4f2c337e995d2977f8b19fc877b2f98"
-      },
-      {
-        "id": "regressions-2026-11-25",
-        "path": "backends/patches/ninfer-regressions-2026-11-25.patch",
-        "sha256": "709b52f821ce0d96ae9511444c4507a21482276f84f55ddeab4aa9f0fb796253",
-        "requires": [
-          "converter-2026-11-25"
-        ],
-        "after_tree": "df5bf60ed695d86c7cec22b185a6173b6deaa358"
-      },
-      {
-        "id": "bounded-native-re-rope",
-        "path": "backends/patches/ninfer-bounded-native-re-rope.patch",
-        "sha256": "4e51f00eb51f6fcb8708d5f63e242e01dcd3b72a7c83423606ea872683afaffa",
-        "requires": [
-          "regressions-2026-11-25"
-        ],
-        "after_tree": "dcd7db68ecf4ca0038d464980f2498e2e522e4d3",
-        "source": "Bounded native re-RoPE in Legacy and Layerwise recall, ported to the 2026-11-25.3 backend."
-      },
-      {
-        "id": "generated-history",
-        "path": "backends/patches/ninfer-generated-history.patch",
-        "sha256": "c86dcdcd602227a42a37829d0ae6a4ec66129698b3efd404b30a5b276ec37b16",
-        "requires": [
-          "bounded-native-re-rope"
-        ],
-        "after_tree": "72b409bdda5a39466c5f519f7b994d5a8fc45432"
-      },
-      {
-        "id": "ninfer-kvmem-vision-overlay",
-        "path": "backends/patches/ninfer-kvmem-vision-overlay.patch",
-        "sha256": "20d1ceb7956590bc5ed0bb31e9e64414ea3bf52bd5dc1392b51e15f74685decc",
-        "requires": [
-          "generated-history"
-        ],
-        "after_tree": "b8fd493715e22be66b3f2072b05c3a6e3f39a73e"
-      },
-      {
-        "id": "ninfer-layerwise-output-budget",
-        "path": "backends/patches/ninfer-layerwise-output-budget.patch",
-        "sha256": "36652038d009321108e02a66c6e103f78b027a21e1da3e0c5174d54750895497",
-        "requires": [
-          "ninfer-kvmem-vision-overlay"
-        ],
-        "after_tree": "c56b0a27087e32ab26215110bd2732f95eb1f251"
-      },
-      {
-        "id": "ninfer-layerwise-rolling-gen",
-        "path": "backends/patches/ninfer-layerwise-rolling-gen.patch",
-        "sha256": "4497a572468ba29387c0bc13eb008cef74ab6ef9c95a1a557584edd90f9a1140",
-        "requires": [
-          "ninfer-layerwise-output-budget"
-        ],
-        "after_tree": "64d954cc8c7376be64a8ef7153a946c78c3e9994"
-      },
-      {
-        "id": "ninfer-workbuddy-agent-adapter",
-        "path": "backends/patches/ninfer-workbuddy-agent-adapter.patch",
-        "sha256": "93ed1a0a744df5e7b5c7d9a76ccf1f1ab616c8e66a2510d8d34a9bd2912206d4",
-        "requires": [
-          "ninfer-layerwise-rolling-gen"
-        ],
-        "after_tree": "5f6560ff0629cd92ee9da9997b03a08d820248a7"
-      },
-      {
-        "id": "ninfer-layerwise-auto-budget",
-        "path": "backends/patches/ninfer-layerwise-auto-budget.patch",
-        "sha256": "373bda718a604dcc6ac2ea306efdac5cab0f0595ce2d59091edea91406f72651",
-        "requires": [
-          "ninfer-workbuddy-agent-adapter"
-        ],
-        "after_tree": "82ecebce3685c3556c6f26417548c5818a73b1f8"
-      },
-      {
-        "id": "ninfer-layerwise-budget-graph",
-        "path": "backends/patches/ninfer-layerwise-budget-graph.patch",
-        "sha256": "806c46756226c8bc1c60e8f3d301b2b15260595d6fac062dfa43e6e09d081df0",
-        "requires": [
-          "ninfer-layerwise-auto-budget"
-        ],
-        "after_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a"
-      },
-      {
-        "id": "ninfer-layerwise-auto-staging",
-        "path": "backends/patches/ninfer-layerwise-auto-staging.patch",
-        "sha256": "9d92a104f3d6649bb2d7facc72090019327bc48c6c3577863d57efc8c94fbada",
-        "requires": [
-          "ninfer-layerwise-budget-graph"
-        ],
-        "after_tree": "7a63c2fe8042b3003b714c271e253f31e169be62"
-      },
-      {
-        "id": "ninfer-host-kv-capacity-warning",
-        "path": "backends/patches/ninfer-host-kv-capacity-warning.patch",
-        "sha256": "a95a2a2eb7fcfeccb21938a2747b0342da3c0967165574f87c7fa1a25bcc59b2",
-        "requires": [
-          "ninfer-layerwise-auto-staging"
-        ],
-        "after_tree": "4bdab11217bcd67dec26cfac903676107a9fa11c"
-      },
-      {
-        "id": "ninfer-layerwise-pressure-tail-thinking",
-        "path": "backends/patches/ninfer-layerwise-pressure-tail-thinking.patch",
-        "sha256": "fabc333173121baccf4f1172dcbf8d10f93b4a52fba606a93c66aae472acd174",
-        "requires": [
-          "ninfer-host-kv-capacity-warning"
-        ],
-        "after_tree": "fe289faa99ec92c37e82dab9c612079fc33bfbe5"
-      },
-      {
-        "id": "ninfer-unified-auto-keep",
-        "path": "backends/patches/ninfer-unified-auto-keep.patch",
-        "sha256": "7d7460c4d16b77a750379e278828cf065f937a3946ec3fbfd8fec08b11c5e6fa",
-        "requires": [
-          "ninfer-host-kv-capacity-warning"
-        ],
-        "after_tree": "f7e713042944fe83532d4a3f8b444ff69a87b74c",
-        "source": "Unified symmetric auto sink/recent keep-band formula (0/auto/omitted, >= 1 block each) and /props + KVMEM_KEEP reporting."
-      },
-      {
-        "id": "ninfer-generated-history-multimodal",
-        "path": "backends/patches/ninfer-generated-history-multimodal.patch",
-        "sha256": "ee342a608d204bd3a38fed90a2aba87419079cc29ee26710d86e70843a272658",
-        "requires": [
-          "ninfer-unified-auto-keep"
-        ],
-        "after_tree": "a69be17ee190c258bf63bee3f857506216ed5b60"
-      },
-      {
-        "id": "ninfer-startup-stats",
-        "path": "backends/patches/ninfer-startup-stats.patch",
-        "sha256": "c3c9f6b5ae10d5cb36cb8144b668e5f6f2a1056fb179accce58c8562e24513a3",
-        "requires": [
-          "ninfer-generated-history-multimodal"
-        ],
-        "after_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218"
-      },
-      {
-        "id": "ninfer-serve-msvc-unwind",
-        "path": "backends/patches/ninfer-serve-msvc-unwind.patch",
-        "sha256": "49d509e99ba4e79e3ea93f11ae87f4b943a655214fafd0a1841c19544b455685",
-        "requires": [
-          "ninfer-startup-stats"
-        ],
-        "after_tree": "d31df82ad759f438e77cf4b3d2bc7802b86e6862"
+        "after_tree": "7c1b1fb22ed93908a49eb3a5839fcc7e31f4edd4",
+        "source": "Muse Glimmer 1.5 30B legacy KVMem Host KV with Mean-K retrieval; no KVQSA router."
       }
     ]
   },

@@ -370,6 +370,7 @@ if ($Backend -eq 'ninfer') {
     }
     if ($MtpDrafts) { $nativeArgs += @('--spec', $SpeculativeMode, '--draft-tokens', "$MtpDrafts",
         '--ngram-draft-tokens', "$NgramDrafts", '--ngram-min-match', "$NgramMinMatch") }
+    else { $nativeArgs += @('--spec', 'none') }
     if ($AdaptiveMtp) { $nativeArgs += '--adaptive-mtp' }
     if ($FastPrefill) { $nativeArgs += '--fast-prefill-kernel' }
     if ($EmbeddingPlacement -eq 'ram') { $nativeArgs += @('--embedding-residency', 'host') }

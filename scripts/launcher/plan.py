@@ -330,6 +330,10 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             for flag, key in [('--spec', 'SpeculativeMode'), ('--draft-tokens', 'MtpDrafts'),
                               ('--ngram-draft-tokens', 'NgramDrafts'), ('--ngram-min-match', 'NgramMinMatch')]:
                 pair(flag, p[key])
+        else:
+            # SpeculativeMode=none must reach the worker. Without --spec it picks its own drafter
+            # and, when no --spec is given, the legacy lookup-ngram default, which KVMem rejects.
+            pair('--spec', 'none')
         if p['AdaptiveMtp']:
             argv.append('--adaptive-mtp')
         if p['FastPrefill']:
