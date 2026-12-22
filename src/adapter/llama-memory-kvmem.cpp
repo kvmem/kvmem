@@ -942,9 +942,9 @@ llama_memory_i * llama_memory_kvmem_maybe_create(
         return nullptr;
     }
     if (model.hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
-        // Gemma-4 offloads only the base (global) half; the SWA half keeps its
-        // native bounded window.
-        if (model.arch == LLM_ARCH_GEMMA4) {
+        // Gemma-4 and Muse Glimmer offload only the base (global) half; the SWA
+        // half keeps its native bounded window.
+        if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_MUSE_GLIMMER) {
             return new llama_memory_kvmem_iswa(model, params, cparams);
         }
         LLAMA_LOG_WARN("%s: KVMem skips SWA models\n", __func__);
@@ -5645,9 +5645,14 @@ bool llama_kvmem_remove_logical(llama_context * ctx, llama_pos begin, llama_pos 
         if (auto * kv = dynamic_cast<llama_kv_cache *>(native)) return kv->seq_rm_logical(0, begin, end);
         return false;
     }
+    auto * native = llama_get_memory(ctx);
+    if (auto * iswa = dynamic_cast<llama_memory_kvmem_iswa *>(native)) {
+        const bool ok_base = iswa->attn_kvmem()->remove_logical(ctx, begin, end);
+        const bool ok_swa  = iswa->get_swa()->seq_rm_logical(0, begin, end);
+        return ok_base && ok_swa;
+    }
     auto * mem = kvmem_capture_active();
     if (mem) return mem->remove_logical(ctx, begin, end);
-    auto * native = llama_get_memory(ctx);
     auto * hybrid = dynamic_cast<llama_memory_hybrid *>(native);
     auto * kv = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(native);
     if (!kv) return llama_memory_seq_rm(native, 0, begin, end);

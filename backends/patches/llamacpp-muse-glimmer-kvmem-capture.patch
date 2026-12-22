@@ -1,0 +1,19 @@
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index e3f478f..fa532f6 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -104,6 +104,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             cb(Qcur, "Qcur_normed", il);
+             cb(Kcur, "Kcur_normed", il);
+ 
++            // Only the global attention layers participate in KVMem retrieval;
++            // the SWA layers keep their native bounded window.
++            if (!hparams.is_swa(il)) {
++                kvmem_capture_q(Qcur, il);
++                kvmem_capture_k(Kcur, il);
++                kvmem_capture_v(Vcur, il);
++            }
++
+             Qcur = build_rope(Qcur, inp_pos, il);
+             cb(Qcur, "Qcur_rope", il);
+ 
