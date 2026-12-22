@@ -111,7 +111,7 @@
     "base_commit": "474a055cb43a3327ef132fbf3a3e3333b9585fa7",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Rebased KVMem NInfer integration stack (18 patches consolidated) onto iamwavecut/ninfer-all 2026-12-19.11 (474a055c); verify patch and prepared tree.",
-    "patched_tree": "bb27cf51f6fe21a66700e2740049b11de8492e55",
+    "patched_tree": "7c1b1fb22ed93908a49eb3a5839fcc7e31f4edd4",
     "patches": [
       {
         "id": "kvmem-2026-12-19",
@@ -122,14 +122,14 @@
         "source": "Consolidated 18-patch KVMem NInfer stack rebased onto iamwavecut/ninfer-all 2026-12-19.11 (474a055cb43a3327ef132fbf3a3e3333b9585fa7)."
       },
       {
-        "id": "glimmer-kvqsa",
-        "path": "backends/patches/ninfer-glimmer-kvqsa.patch",
-        "sha256": "bff3cdb0785052293f6068b7e0d91a9cc864f37a2db3599837882c6b4a8bff96",
+        "id": "glimmer-kvmem",
+        "path": "backends/patches/ninfer-glimmer-kvmem.patch",
+        "sha256": "13e62fb5137bf2a67a6b3b02817dc7edd9aa35086721b33eccaf61069f7a5779",
         "requires": [
           "kvmem-2026-12-19"
         ],
-        "after_tree": "bb27cf51f6fe21a66700e2740049b11de8492e55",
-        "source": "Muse Glimmer 30B Host KV with legacy Mean-K retrieval or optional frozen KVQSA routers."
+        "after_tree": "7c1b1fb22ed93908a49eb3a5839fcc7e31f4edd4",
+        "source": "Muse Glimmer 1.5 30B legacy KVMem Host KV with Mean-K retrieval; no KVQSA router."
       }
     ]
   },
