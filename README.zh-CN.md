@@ -79,6 +79,8 @@ KVMem 将完整原生 KV 历史保存在系统内存（可选 SSD）中，把活
 2. **启动并选模型：** 双击 **`START-HERE-CN.bat`**（英文 **`START-HERE-EN.bat`**），回车确认端口，在页面内选定本地模型（分片模型选首个 `00001-of-...` 即可）、预设与显卡。
 3. **启动与监控：** 点击 **检查配置 → 启动服务**，随后进入 **聊天** 或 **监控** 查看实时遥测（运行期间请勿关闭启动窗口）。
 
+桌面 Agent 实验可参阅 [DeskDive 与 KVMem 的多模态记忆接入](docs/deskdive.md)。包含 Qwen4-35B-A3B 的源码启动命令、隔离桌面点击测试和 RTX 3090 的视觉 KV 召回对照实验。
+
 > [!NOTE]
 > **Qwen4-35B-A3B（`v0.20.poly2`）选型提示：** 可从 [Hugging Face (`unsloth/Qwen4-35B-A3B-GGUF`)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) 或 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 按内存与硬盘空间自选量化版本（如 `UD-Q3_K_XL`、`UD-Q4_K_M`、`UD-Q4_K_XL`、`Q8_0` 等），控制台会自动适配 `Q8_0` KV、思考分档、自适应 WDDM 显存借用（`auto`）与 `MTP=3`。6 GB+ 显卡均可在 **极速档**（`16K/2K`，`Prefill=1024`，**8K** 思考上限）与 **质量档**（`32K/4K`，`8K+8K` 首尾保留，`CacheMin=2048`，`Prefill=2048`，**16K** 思考上限，侧重 Agent 多轮与长思考）间自由切换。在模型同目录放置 `mmproj-F16.gguf` 或 [Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) 即可零配置自动启用识图（≥ 8 GB NVIDIA 单卡自动 **`GPU Overlay`**，6 GB 或 AMD 自动 **`CPU`**）与 DMTP（≥ 10 GB 显存自动开启）。
 

@@ -1,0 +1,22 @@
+# DeskDive v0.4.0. Start KVMem with vision and --deskdive-frames 16.
+version = 1
+
+[providers.kvmem]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:18200/v1"
+model = "kvmem-polystrata-qwen4"
+thinking = false
+vision_max_edge = 1152
+cache = { prompt_cache_key = "kvmem-deskdive-v1" }
+
+[routing]
+speech = "disabled"
+brain = "kvmem"
+decide = "local"
+motor = "direct"
+verify = "os"
+
+[control]
+execution_mode = "dry_run"
+action_block_enabled = false
+model_timeout_secs = 120

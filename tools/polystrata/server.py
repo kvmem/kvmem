@@ -266,6 +266,8 @@ def main():
                         help="VRAM MiB kept free by expert cache before spawning elastic GPU vision encoder")
     parser.add_argument("--vision-tokens", type=int, default=1024,
                         help="maximum merged image tokens per image")
+    parser.add_argument("--deskdive-frames", type=int, default=0,
+                        help="keep 2..32 screenshots across DeskDive tool calls (0 disables, requires vision and history reuse)")
     parser.add_argument("--vision-threads", type=int, default=max(1, (os.cpu_count() or 8) // 2))
     parser.add_argument("--lrfu-lambda", type=float, default=0.5)
     parser.add_argument("--lrfu-top-frac", type=float, default=0.9)
@@ -438,6 +440,8 @@ def main():
         parser.error("retained sessions must be 1..16 and multiple histories require --history-reuse")
     if bool(args.vision_worker) != bool(args.mmproj):
         parser.error("vision requires both --vision-worker and --mmproj")
+    if args.deskdive_frames and not (2 <= args.deskdive_frames <= 32 and args.vision_worker and args.history_reuse):
+        parser.error("--deskdive-frames requires 2..32, --vision-worker, --mmproj and --history-reuse")
     if args.vision_elastic:
         if not args.vision_worker:
             parser.error("--vision-elastic requires --vision-worker and --mmproj")
@@ -498,6 +502,8 @@ def main():
     args.source = frontend_root(args.source)
     if not (args.source / "serve/server.py").is_file() or not (args.source / "serve/kvmem.py").is_file():
         parser.error("--source must contain the prepared PolyStrata frontend")
+    if args.deskdive_frames and not (args.source / "serve/kvmem_deskdive.py").is_file():
+        parser.error("--deskdive-frames requires the prepared DeskDive frontend patch")
     if not args.worker.is_file() or not args.model.is_file():
         parser.error("worker or model is missing")
     automatic_tokenizer = args.tokenizer is None
@@ -839,6 +845,8 @@ def main():
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
     if model_arch == "qwen4exp":
         config["arch"] = "qwen4exp"
+    if args.deskdive_frames:
+        config["kvmem_deskdive_frames"] = args.deskdive_frames
     if args.log:
         config["log"]=str(args.log.resolve())
     effort = args.reasoning_effort

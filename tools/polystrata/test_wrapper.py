@@ -220,6 +220,16 @@ class WrapperTest(unittest.TestCase):
             self.assertFalse(vision_cfg["gpu"])
             self.assertEqual(vision_cfg["max_tokens"],768)
             self.assertEqual(vision_cfg["threads"],6)
+            self.assertNotIn("kvmem_deskdive_frames", json.loads(vision.stdout))
+            reader = ["--vision-worker", str(root/"vision worker.exe"), "--mmproj", str(root/"mmproj with spaces.gguf")]
+            frames = ["--deskdive-frames", "4"]
+            for extra in (frames, reader + frames, reader + ["--deskdive-frames", "33"],
+                          reader + frames + ["--no-history-reuse"]):
+                self.assertNotEqual(run(extra).returncode, 0)
+            (source / "serve/kvmem_deskdive.py").touch()
+            desktop = run(reader + frames)
+            self.assertEqual(desktop.returncode, 0, desktop.stderr)
+            self.assertEqual(json.loads(desktop.stdout)["kvmem_deskdive_frames"], 4)
             concurrent_vision = run(["--concurrency","2",
                                      "--vision-worker",str(root/"vision worker.exe"),
                                      "--mmproj",str(root/"mmproj with spaces.gguf"),"--vision-device","cpu"])

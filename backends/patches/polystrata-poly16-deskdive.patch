@@ -1,0 +1,404 @@
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 29bfbe90f93b55717dce052470b42e9d63d7bddc..93dbf818e853356abc6bfa33664024763efe5d7e 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -215,7 +215,8 @@ public:
+     bool layerwise() const noexcept { return bool(layers_); }
+     bool current_layer_query() const noexcept;
+     void plan_layerwise(kvmem::LayerwiseWindowPlan, int64_t first, int64_t last,
+-                        const std::vector<std::pair<int64_t,int64_t>>& working_set = {});
++                        const std::vector<std::pair<int64_t,int64_t>>& working_set = {},
++                        uint32_t media_priority = 0);
+     int layerwise_rows(int desired);
+     void project_layer(uint32_t model, uint32_t ordinal, int64_t pos, int n, const float* normalized,
+                        const float* index_query=nullptr, const float* index_suffix=nullptr);
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+index aa1fb7999d6dcff40f67aa73b4e681c563bf8140..b089f5e15d5f6b488f6866f6734f39138714a868 100644
+--- a/engine/src/poly/kvmem_layerwise.cpp
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -449,7 +449,8 @@ void PolyLayerwise::restore(const KvmemCheckpoint& cp) {
+ }
+ 
+ void KvmemMemory::plan_layerwise(kvmem::LayerwiseWindowPlan plan, int64_t first, int64_t last,
+-                                  const std::vector<std::pair<int64_t,int64_t>>& working_set) {
++                                  const std::vector<std::pair<int64_t,int64_t>>& working_set,
++                                  uint32_t media_priority) {
+     auto& s=*layers_;
+     const auto eval=plan.query_evaluation();
+     layer_check(!s.query && (!eval || stamp_.frontier<=eval->begin), "Layerwise reuse crossed the aligned Query");
+@@ -469,6 +470,15 @@ void KvmemMemory::plan_layerwise(kvmem::LayerwiseWindowPlan plan, int64_t first,
+     s.images.clear();
+     for (const auto& image:engine_.images_)
+         s.images.emplace_back(uint64_t(image.at),uint64_t(image.at)+uint64_t(image.n));
++    if (media_priority && media_priority < s.images.size()) {
++        // Only reorder the admission list. The reverse scan still protects the
++        // current screen first, then the requested whole group under the same
++        // page budget. Prompt positions, image identities and KV stay in order.
++        const auto target = s.images.begin() + (media_priority - 1);
++        std::fprintf(stderr, "KVMEM_LAYER_MEDIA_PRIORITY image=%u begin=%llu end=%llu\n", media_priority,
++                     (unsigned long long)target->first, (unsigned long long)target->second);
++        std::rotate(target, target + 1, s.images.end() - 1);
++    }
+     s.file_spans=working_set;
+     if (!working_set.empty())
+         std::fprintf(stderr,"KVMEM_WORKING_SET spans=%zu ratio_ppm=%u cap_tokens=%lld\n",
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 93c1ac977b7c6fe7703b08aceb09918750a659c3..42e8b327a05f17d3f5ffee6987039029b35c9085 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -821,8 +821,9 @@ static bool drafting_enabled(const Engine& engine) {
+ 
+ // The old wire format is a chronological span list. Ranked candidates
+ // carry their request-local limits before the list, in ppm and tokens.
+-struct FilePinInput {
++struct RequestPins {
+     std::vector<std::pair<int64_t,int64_t>> spans;
++    uint32_t media_priority=0;  // one-based image in this prompt, zero for newest-first
+     bool repair=false;
+     uint32_t ratio_ppm=200000;
+     std::optional<uint32_t> cap_tokens;
+@@ -1311,7 +1312,7 @@ struct Session {
+                     int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
+                     bool allow_user_anchor = true,
+                     const std::vector<std::pair<int64_t, int64_t>>& user_anchors = {},
+-                    const FilePinInput& working_set = {}, int64_t input_end = 0) {
++                    const RequestPins& working_set = {}, int64_t input_end = 0) {
+         Result r;
+         const int64_t n = (int64_t) ids.size();
+         if (canonical_end > n || canonical_end < -1)
+@@ -1573,7 +1574,8 @@ struct Session {
+             };
+             if (layerwise) {
+                 const bool fresh = has_query && !follow_up;
+-                engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1, working_set.spans);
++                engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1,
++                                               working_set.spans, working_set.media_priority);
+                 if (working_set.repair && !working_set.spans.empty() && !has_query && !input_end &&
+                     history_reuse && !same_input && r.resume>0 && r.resume<n) {
+                     strata::poly::KvmemTimingAccumulator repair_guard(&prompt_timing.restore_ms);
+@@ -3298,7 +3300,7 @@ bool parse_token_spans(const char* v, std::vector<std::pair<int64_t, int64_t>>&
+     return !out.empty();
+ }
+ 
+-bool parse_file_pins(const char* p, FilePinInput& out) {
++bool parse_file_pins(const char* p, RequestPins& out) {
+     if (!out.spans.empty()) return false;
+     if (!std::strchr(p,'/')) {
+         if (!parse_token_spans(p,out.spans,4096)) return false;
+@@ -3341,7 +3343,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+                int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
+                std::vector<std::pair<int64_t, int64_t>>& user_anchors,
+                const std::vector<int32_t>* bin_ids = nullptr,
+-               FilePinInput* working_set = nullptr) {
++               RequestPins* working_set = nullptr) {
+     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
+     const bool geni = line.rfind("GENI ", 0) == 0;
+     prefill_only = false;
+@@ -3432,6 +3434,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+         else if (key == "user_anchors") {
+             if (!parse_token_spans(v, user_anchors, 8)) return false;
+         }
++        else if (key == "media_priority") {
++            if (!working_set || working_set->media_priority || !std::isdigit((unsigned char)*v)) return false;
++            char* end = nullptr;
++            errno = 0;
++            const auto index = std::strtoul(v, &end, 10);
++            if (errno || *end || !index || index > UINT32_MAX) return false;
++            working_set->media_priority = uint32_t(index);
++        }
+         else if (key == "pin_repair") {
+             if (!working_set || working_set->repair || std::strcmp(v,"1")) return false;
+             working_set->repair=true;
+@@ -4621,7 +4631,7 @@ int serve(Session& ss) {
+         char scoring[384];
+         if (m.layerwise())
+             std::snprintf(scoring, sizeof(scoring), "recall_strategy=layerwise current_layer_q=1 query_replay=0 "
+-                          "position_policy=original pin_repair=1 max_evaluation_tokens=%u "
++                          "position_policy=original pin_repair=1 media_priority=1 max_evaluation_tokens=%u "
+                           "layerwise_query_scorer=%s layerwise_prefill_scorer=%s layerwise_indexer_half_life=%u",
+                           std::min(uint32_t(engine.max_rows()), m.reserve - m.block_tokens),
+                           m.indexer_query?"qsa_indexer":"mean_k",m.indexer_raw?"indexer_raw":"attention",
+@@ -7219,7 +7229,7 @@ int serve(Session& ss) {
+         std::vector<std::pair<int64_t, int64_t>> user_anchors;
+         int64_t hold_budget = 0;
+         int32_t hold_end = -1;
+-        FilePinInput working_set;
++        RequestPins working_set;
+         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
+                        img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, input_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
+             (input_end && (input_end > int64_t(ids.size()) || canonical_end > input_end ||
+@@ -7230,7 +7240,7 @@ int serve(Session& ss) {
+             std::fflush(stdout);
+             continue;
+         }
+-        if (!working_set.spans.empty()
++        if ((!working_set.spans.empty() || working_set.media_priority)
+ #ifdef STRATA_KVMEM
+                 && (!engine.kvmem_enabled() || !engine.memory().layerwise())
+ #endif
+@@ -7316,6 +7326,8 @@ int serve(Session& ss) {
+ #endif
+         else if (!engine.sees()) wrong = "this model does not read pictures";
+         else wrong = take_pictures(file, pad, engine.n_embd(), ids, pictures, img_keys);
++        if (wrong.empty() && working_set.media_priority > pictures.at.size())
++            wrong = "media_priority exceeds the number of images";
+         if (!wrong.empty()) {
+             pictures.release_views();
+             std::printf("ERR %s\n", wrong.c_str());
+diff --git a/terminal/serve/kvmem_deskdive.py b/terminal/serve/kvmem_deskdive.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..12b67285f4f54583983409b9993ee057dd971580
+--- /dev/null
++++ b/terminal/serve/kvmem_deskdive.py
+@@ -0,0 +1,193 @@
++"""Retain DeskDive v0.4 Chat screenshots across a verified tool-call continuation."""
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++import threading
++import time
++from collections import OrderedDict
++from dataclasses import dataclass, replace
++
++from serve.kvmem import cache_owner
++
++
++MARKER = "kvmem-deskdive-v1"
++OMITTED = "[prior screenshot omitted]"
++
++
++def _signature(scope, tools, messages):
++    # Compare exactly the transcript DeskDive retains after Chat::prune_images.
++    data = json.dumps([scope, tools, messages], sort_keys=True, separators=(",", ":"))
++    return hashlib.sha256(data.encode()).digest()
++
++
++@dataclass(frozen=True)
++class Frame:
++    index: int
++    number: int
++    source: str
++    image_only: bool
++    repeats: tuple[int, ...] = ()
++
++
++@dataclass(frozen=True)
++class Window:
++    signature: bytes
++    length: int
++    frames: tuple[Frame, ...]
++    size: int
++
++
++class ScreenHistory:
++    """Process-local cache. Only server-issued call IDs can link two requests."""
++
++    def __init__(self, limit, *, max_bytes=32 << 20, ttl=300):
++        if type(limit) is not int or not 2 <= limit <= 32:
++            raise ValueError("DeskDive requires a window of 2..32 screenshots")
++        self.limit = limit
++        self.max_bytes = max_bytes
++        self.ttl = ttl
++        self.windows = OrderedDict()
++        self.lock = threading.Lock()
++
++    def _expire(self, now):
++        while self.windows and next(iter(self.windows.values()))[0] <= now:
++            self.windows.popitem(last=False)
++
++    def publish(self, calls, window):
++        with self.lock:
++            now = time.monotonic()
++            self._expire(now)
++            key = (calls, window.length)
++            self.windows[key] = (now + self.ttl, window)
++            self.windows.move_to_end(key)
++            # Charge shared immutable JPEGs against each snapshot conservatively.
++            while len(self.windows) > 16 or sum(w.size for _, w in self.windows.values()) > self.max_bytes:
++                self.windows.popitem(last=False)
++
++    def _previous(self, scope, tools, messages):
++        # Match the last tool batch and its receipts, including when DeskDive
++        # has since finished that action and the user asks a follow-up.
++        last = next((i for i in reversed(range(len(messages))) if messages[i]["role"] == "assistant"), -1)
++        i = next((j for j in range(last, -1, -1) if messages[j].get("tool_calls")), -1)
++        if i < 0:
++            return (), ()
++        calls = tuple((c.get("id"), c["function"].get("name"))
++                      for c in messages[i]["tool_calls"])
++        if not all(isinstance(v, str) for pair in calls for v in pair):
++            return (), ()
++        end = i + 1 + len(calls)
++        if [c[0] for c in calls] != [m.get("tool_call_id") for m in messages[i + 1:end] if m["role"] == "tool"]:
++            return (), ()
++        tail = end if last == i else last + 1
++        if tail != len(messages) - int(messages[-1]["role"] == "user"):
++            return (), ()
++        with self.lock:
++            item = self.windows.get((calls, last))
++        if item and item[1].signature == _signature(scope, tools, messages[:last]):
++            return item[1].frames, calls
++        return (), ()
++
++    def begin(self, req, messages, tools, domain=b""):
++        with self.lock:
++            self._expire(time.monotonic())
++        if domain is None or req.get("prompt_cache_key") != MARKER or not messages or req.get("strata_mcp"):
++            return None
++        # The stock Chat client sends text histories plus at most one fresh JPEG.
++        # Leave other clients, explicit full replays and unusual retry batches alone.
++        if any(isinstance(m["content"], list) for m in messages[:-1]):
++            return None
++        last = messages[-1]
++        parts = last["content"]
++        pruned = list(messages)
++        scope = (domain.hex(), cache_owner(req), req.get("model"))
++        previous, parent = self._previous(scope, tools, messages)
++        frames = list(previous)
++        duplicate = False
++        if isinstance(parts, list):
++            if (last["role"] != "user" or len(parts) not in (1, 2) or parts[-1]["type"] != "image"
++                    or (len(parts) == 2 and parts[0]["type"] != "text")):
++                return None
++            src = parts[-1]["source"]
++            if not src.startswith("data:image/jpeg;base64,") or not src.isascii() or len(src) > self.max_bytes:
++                return None
++            index = len(messages) - 1
++            only = len(parts) == 1
++            pruned[-1] = dict(last, content=OMITTED if only else parts[0]["text"])
++            # Exact byte equality only. Never suppress a new user instruction.
++            if frames and only and messages[index - 1]["role"] == "tool" and src == frames[-1].source:
++                duplicate = True
++                frame = frames[-1]
++                frames[-1] = replace(frame, repeats=frame.repeats + (index,))
++            else:
++                number = frames[-1].number + len(frames[-1].repeats) + 1 if frames else 1
++                frames.append(Frame(index, number, src, only))
++        if not frames:
++            return None
++        size = sum(len(f.source) for f in frames)
++        dropped = 0
++        if len(frames) > self.limit or size > self.max_bytes:
++            # Removing an early image invalidates everything after its position,
++            # including GDN/PLE state. Compact once, then append for several turns.
++            size = len(frames[0].source) + len(frames[-1].source)
++            dropped = len(frames) - 2
++            frames = [frames[0], frames[-1]]
++            if size > self.max_bytes:
++                frames = frames[-1:]
++                size = len(frames[0].source)
++                dropped += 1
++        window = Window(_signature(scope, tools, pruned), len(pruned), tuple(frames), size)
++        rendered = list(pruned)
++        for frame in frames:
++            message = pruned[frame.index]
++            content = [] if frame.image_only else [{"type": "text", "text": message["content"]}]
++            content.append({"type": "image", "source": frame.source})
++            rendered[frame.index] = dict(message, content=content)
++            for index in frame.repeats:
++                # Keep this a tool continuation. A synthetic user message would
++                # replace the user's question as KVMem's retrieval anchor.
++                result = pruned[index - 1]
++                rendered[index - 1] = dict(result, content=result["content"] +
++                                          "\n[DeskDive supplied the same screenshot again. This does not verify an action.]")
++                rendered[index] = None
++        stats = {"frames": len(frames), "duplicate": duplicate, "dropped": dropped, "jpeg_url_bytes": size}
++        priority = 0
++        if last["role"] == "user":
++            ref = re.match(r"^@screen:([1-9][0-9]{0,8})(?=\s|$)", pruned[-1]["content"])
++            if ref:
++                number = int(ref[1])
++                priority = next((i for i, f in enumerate(frames, 1)
++                                 if f.number <= number <= f.number + len(f.repeats)), 0)
++                stats.update(screen=number, reference="available" if priority else "unavailable")
++        return Turn(self, window, [m for m in rendered if m is not None], stats, parent, priority)
++
++
++@dataclass
++class Turn:
++    history: ScreenHistory
++    window: Window
++    messages: list
++    stats: dict
++    parent: tuple
++    priority: int
++
++    def observe(self, chunks):
++        """Publish only complete calls. Pass through progress, SSE batches and errors."""
++        calls = []
++        try:
++            for chunk in chunks:
++                if isinstance(chunk, dict) and chunk.get("choices"):
++                    choice = chunk["choices"][0]
++                    for call in choice["delta"].get("tool_calls", ()):
++                        if call.get("id"):
++                            calls.append((call["id"], call["function"]["name"]))
++                    if choice["finish_reason"] == "tool_calls" and calls:
++                        self.history.publish(tuple(calls), self.window)
++                    elif choice["finish_reason"] == "stop" and not calls and self.parent:
++                        self.history.publish(self.parent, self.window)
++                    if "usage" in chunk:
++                        chunk["usage"]["deskdive"] = self.stats
++                yield chunk
++        finally:
++            chunks.close()
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index f3db91e9ce80cfb3d4c89465e0e1bdadf5bc9b78..4676f6bb4d31570891d04f452446a759fd9884b5 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -3095,6 +3095,9 @@ class StrataEngine:
+                         prev_end = ae
+                 if valid_spans:
+                     anchor_spans = " user_anchors=" + ",".join(f"{ab}:{ae}" for ab, ae in valid_spans)
++            priority = getattr(ids, "kvmem_media_priority", 0)
++            if priority and span != (0, 0):
++                key += f" media_priority={priority}"
+             working_set = getattr(ids, "kvmem_working_set", ())
+             if working_set:
+                 if (not continuation and not prefill_resume and span == (0, 0)
+@@ -15923,6 +15926,13 @@ def make_handler(svc: Service):
+             messages, tools, kw = openai_to_messages(req)
+             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
+             self._no_local_images(messages)
++            memory = getattr(svc, "deskdive_memory", None)
++            turn = None
++            if memory is not None:
++                domain = getattr(svc.embeddings, "history_domain", None) if svc.api_key else b""
++                turn = memory.begin(req, messages, tools, domain)
++            if turn is not None:
++                messages = turn.messages
+             no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+             prompt_tools = tools
+             active_tools = None if no_tools else tools
+@@ -16027,6 +16037,10 @@ def make_handler(svc: Service):
+                 stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+                 check_request_sampling(req)                       # ... and a sampling field of the wrong type
+                 ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
++                if (turn is not None and turn.priority and getattr(ids, "kvmem_query", (0, 0)) != (0, 0)
++                        and str((getattr(svc.engine, "info", None) or {}).get("media_priority")) == "1"):
++                    ids.kvmem_media_priority = turn.priority
++                    turn.stats["media_priority"] = turn.priority
+                 pin_resolved = req.pop("_strata_pin_resolved", None)
+                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
+                 if pin_resolved is not None and pin_resolved["prefill_only"]:
+@@ -16068,6 +16082,8 @@ def make_handler(svc: Service):
+                     chunks = base_chunks
+                     if validator is not None and (constrained_spec is None or not req.get("stream")):
+                         chunks = structured_chunks(chunks, validator)
++                    if turn is not None:
++                        chunks = turn.observe(chunks)
+                     chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+                 return self._json(200, openai_collect(chunks))
+@@ -17680,6 +17696,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+                   sampling_defaults=sampling_defaults,
+                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+     svc.launch_attestation = launch_attestation
++    if cfg.get("kvmem_deskdive_frames"):
++        from serve.kvmem_deskdive import ScreenHistory
++        svc.deskdive_memory = ScreenHistory(cfg["kvmem_deskdive_frames"])
+     svc.offline = a.offline
+     svc.max_queue = max_queue
+     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
