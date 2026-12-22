@@ -91,7 +91,7 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     p.speculative.draft.n_max = opts.n_max;
     p.speculative.draft.n_min = opts.n_min;
     p.speculative.draft.p_min = opts.p_min;
-    p.speculative.draft.n_gpu_layers = opts.n_gpu_layers;
+    p.speculative.draft.n_gpu_layers = opts.draft_gpu_layers >= 0 ? opts.draft_gpu_layers : opts.n_gpu_layers;
     if (!opts.draft_model.empty()) {
         p.speculative.draft.mparams.path = opts.draft_model;
     }

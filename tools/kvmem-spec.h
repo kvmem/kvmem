@@ -21,6 +21,7 @@ struct kvmem_spec_opts {
     int32_t n_min = 0;
     float   p_min = 0.0f;
     int32_t n_gpu_layers = 99;
+    int32_t draft_gpu_layers = -1; // <0: same as target n_gpu_layers
     int32_t n_ctx = 0;
     int32_t n_batch = 512;
     int32_t n_ubatch = 512;

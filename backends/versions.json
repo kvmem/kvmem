@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "3b0bb3b18997504016442c30e7122d7f2f4c969a",
+    "patched_tree": "75157abefb5bd23b285ba9ea72546f15db2b9050",
     "patches": [
       {
         "id": "kvmem",
@@ -102,6 +102,16 @@
         ],
         "after_tree": "3b0bb3b18997504016442c30e7122d7f2f4c969a",
         "source": "Capture pre-RoPE Q/K and V in the Qwen3.5 MoE attention builder, as qwen35.cpp does; without it KVMem scores no query and falls back to sink+recent blocks."
+      },
+      {
+        "id": "muse-glimmer-kvmem-capture",
+        "path": "backends/patches/llamacpp-muse-glimmer-kvmem-capture.patch",
+        "sha256": "0ad107772d31e5679c655561f3f63a9ddae31e82db130df0bee1d0f4e4dd6b64",
+        "requires": [
+          "qwen35moe-kvmem-capture"
+        ],
+        "after_tree": "75157abefb5bd23b285ba9ea72546f15db2b9050",
+        "source": "Capture pre-RoPE Q/K and V in the Muse Glimmer attention builder for the global (non-SWA) layers so KVMem retrieval runs on the iSWA base cache."
       }
     ]
   },
