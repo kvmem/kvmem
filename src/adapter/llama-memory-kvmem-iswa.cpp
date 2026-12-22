@@ -69,6 +69,7 @@ llama_memory_kvmem_iswa::llama_memory_kvmem_iswa(
             },
             /* share     */ nullptr) {
     attn_kvmem_ = std::make_unique<llama_memory_kvmem>(model, params, cparams, get_base());
+    disable_qsa();
     LLAMA_LOG_INFO("%s: KVMem iSWA (base=slot-pool offload, swa=native window)\n", __func__);
 }
 

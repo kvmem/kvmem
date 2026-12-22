@@ -184,6 +184,7 @@ static void print_usage(const char * argv0) {
             "  --spec-draft-n-max N       draft tokens (default 3)\n"
             "  --spec-draft-p-min P       min draft probability (default 0)\n"
             "  --spec-draft-model PATH    DFlash2 draft GGUF; optional sidecar for MTP\n"
+            "  --spec-draft-ngl, -ngld N  GPU layers for draft model (default: same as target)\n"
             "  --jinja                    native Jinja rendering (always enabled)\n"
             "  --chat-template TEMPLATE   override model chat template (Jinja text)\n"
             "  --chat-template-file PATH  load a Jinja template file\n"
@@ -926,6 +927,7 @@ int main(int argc, char ** argv) {
     int port = 8080;
     int n_ctx = 2048;
     int ngl = 99;
+    int draft_ngl = -1;
     kvmem_server_devices device_config;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> shared_model(nullptr, llama_model_free);
     std::unique_ptr<llama_adapter_lora, decltype(&llama_adapter_lora_free)> adapter(nullptr, llama_adapter_lora_free);
@@ -1149,6 +1151,8 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             st.spec_enabled = st.spec_algorithm != kvmem::SpeculativeAlgorithm::None;
+        } else if (eq(arg, "--spec-draft-ngl") || eq(arg, "-ngld") || eq(arg, "--n-gpu-layers-draft")) {
+            draft_ngl = kvmem_cli_int(arg, need(arg));
         } else if (eq(arg, "--spec-draft-model") || eq(arg, "-md")) {
             st.spec_draft_model = need(arg);
         } else if (eq(arg, "--spec-draft-n-max")) {
@@ -1517,6 +1521,7 @@ int main(int argc, char ** argv) {
             sopts.n_max = st.spec_n_max;
             sopts.p_min = st.spec_p_min;
             sopts.n_gpu_layers = ngl;
+            sopts.draft_gpu_layers = draft_ngl;
             sopts.n_ctx = n_ctx;
             sopts.n_batch = st.n_batch;
             sopts.n_ubatch = cparams.n_ubatch;
