@@ -302,6 +302,11 @@ class PlanTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.plan('llamacpp', **{key: 0})
 
+    def test_ninfer_explicit_no_drafting(self):
+        args = self.plan('ninfer', SpeculativeMode='none', NgramDrafts=0)['argv']
+        self.assertEqual(args[args.index('--spec') + 1], 'none')
+        self.assertNotIn('--draft-tokens', args)
+
     def test_speculative_capability_boundaries(self):
         for backend, values in [('ninfer', dict(SpeculativeMode='dflash2', DraftPolicy='adaptive')),
                                 ('llamacpp', dict(SpeculativeMode='mtp', DraftTokens=6)),
