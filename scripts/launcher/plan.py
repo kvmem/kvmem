@@ -38,8 +38,11 @@ def scoring_settings(argv):
     """Scoring metadata for UI and CLI consumers of the same native argv."""
     def value(flag, default):
         return argv[argv.index(flag) + 1] if flag in argv else default
+    channels = {}
+    if '--kvmem-query-peak-percent' in argv:
+        channels['query_peak_percent'] = int(value('--kvmem-query-peak-percent', None))
     if value('--kvmem-recall-strategy', 'legacy') == 'layerwise':
-        result = {'strategy': 'layerwise', 'current_layer_q': True, 'query_replay': False}
+        result = {**channels, 'strategy': 'layerwise', 'current_layer_q': True, 'query_replay': False}
         if '--kvmem-layerwise-checkpoint-target' in argv:
             result['checkpoint_target'] = int(value('--kvmem-layerwise-checkpoint-target', None))
         for arg in argv:
@@ -58,7 +61,7 @@ def scoring_settings(argv):
             if flag in argv:
                 result[flag.removeprefix('--kvmem-layerwise-').replace('-', '_').replace('_mib', '_bytes')] = int(value(flag, None)) << 20
         return result
-    return {'scorer': value('--kvmem-query-scorer', 'page-softmax'),
+    return {**channels, 'scorer': value('--kvmem-query-scorer', 'page-softmax'),
             'agg': value('--kvmem-score-agg', 'mean'), 'lrfu': '--kvmem-lrfu' in argv,
             'lambda': float(value('--kvmem-lrfu-lambda', .5)),
             'top_frac': float(value('--kvmem-lrfu-top-frac', .9)),

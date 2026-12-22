@@ -332,20 +332,22 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
+            for marker in ('KVMEM_QUERY_AGGREGATION ', 'KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:
                     continue
                 for key, value in re.findall(r'(\w+)=([^\s]+)', line.split(marker, 1)[1]):
                     key = {'recall_strategy': 'strategy', 'current_layer_query': 'current_layer_q'}.get(key, key)
+                    if marker == 'KVMEM_QUERY_AGGREGATION ' and key == 'peak_percent':
+                        key = 'query_peak_percent'
                     if marker == 'KVMEM_CHECKPOINT_RETENTION ' and key == 'target':
                         key = 'checkpoint_target'
                     if key.startswith('layerwise_'):
                         key = key.removeprefix('layerwise_')
                     if key == 'pin_cap' and value == 'unlimited':
                         self.observed_scoring[key] = value
-                    elif key in {'indexer_half_life', 'pin_edit_steps', 'pin_reread_steps',
+                    elif key in {'query_peak_percent', 'indexer_half_life', 'pin_edit_steps', 'pin_reread_steps',
                                  'pin_read_steps', 'pin_ratio_ppm', 'pin_cap'}:
                         if re.fullmatch(r'[0-9]{1,10}', value):
                             self.observed_scoring[key] = int(value)

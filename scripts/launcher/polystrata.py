@@ -280,7 +280,10 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     scoring_input = dict(supplied)
     if 'QueryReplayMaxTokens' not in scoring_input and 'ReplayMaxTokens' in scoring_input:
         scoring_input['QueryReplayMaxTokens'] = scoring_input['ReplayMaxTokens']
-    scoring_native = scoring_args(scoring_input)
+    from .recall import query_peak_percent
+    p['QueryPeakPercent'] = query_peak_percent(scoring_input)
+    scoring_native = scoring_args(scoring_input) + [
+        '--kvmem-query-peak-percent', str(p['QueryPeakPercent'])]
     scoring = _scoring_flags(scoring_native)
     argv += scoring + pin_args(supplied)
     native_argv = [p['Worker'], '--model', p['Model'], '--max-context', str(p['Context']),

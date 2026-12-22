@@ -117,12 +117,34 @@ def strategy(parameters):
     return parameters.get('RecallStrategy', 'legacy')
 
 
+def query_peak_percent(parameters):
+    """Resolve the PolyStrata row aggregation independently of the GQA head reduction."""
+    if parameters.get('Backend') != 'polystrata':
+        if 'QueryPeakPercent' in parameters:
+            raise ValueError('QueryPeakPercent requires PolyStrata')
+        return None
+    if strategy(parameters) == 'layerwise':
+        supported = parameters.get('LayerwiseQueryScorer') == 'qsa_indexer'
+    else:
+        supported = (parameters.get('QueryScorer', 'page-softmax') == 'page-softmax'
+                     and parameters.get('ScoreAggregation', 'mean') == 'mean'
+                     and not parameters.get('Lrfu', False))
+    percent = parameters.get('QueryPeakPercent', 50 if supported else 0)
+    if type(percent) is not int or not 0 <= percent <= 100:
+        raise ValueError('QueryPeakPercent must be an integer in [0,100]')
+    if percent and not supported:
+        raise ValueError('QueryPeakPercent requires Legacy page-softmax with GQA mean and no LRFU, '
+                         'or Layerwise qsa_indexer')
+    return percent
+
+
 def speculative_mode(parameters):
     return parameters.get('SpeculativeMode') or ('dmtp' if parameters.get('DmtpDir') else 'mtp' if parameters.get('MtpDrafts', 0) else 'none')
 
 
 def validate_recall(parameters):
     selected = strategy(parameters)
+    query_peak_percent(parameters)
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') in SEALKV_FORMATS:
         if (selected != 'layerwise' or parameters.get('BlockTokens') != 64
                 or parameters.get('LayerwiseQueryScorer') != 'qsa_indexer'

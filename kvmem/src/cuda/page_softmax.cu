@@ -101,6 +101,28 @@ __global__ void accumulate_pages(const float* logits, const float* norms, float*
         sum+=expf(logits[size_t(row)*blocks+b]-norms[2*row])*norms[2*row+1];
     output[b]+=sum*weight;
 }
+// Each thread owns one page across all rows and heads. The first logit
+// becomes tile scratch after its last read. Return one peak per page, never
+// the full query-by-page matrix. The native sum keeps its original FP32 order.
+__global__ void accumulate_query_channels(float* logits, const float* norms, float* output,
+                                          int blocks, int rows, int heads, float weight) {
+    const int b=int(blockIdx.x)*128+int(threadIdx.x);
+    if (b>=blocks) return;
+    float sum=0, peak=0;
+    for (int r=0;r<rows;++r) {
+        float row_sum=0;
+        for (int h=0;h<heads;++h) {
+            const int i=r*heads+h;
+            const float probability=expf(logits[size_t(i)*blocks+b]-norms[2*i])*norms[2*i+1];
+            sum+=probability;
+            row_sum+=probability;
+        }
+        peak=fmaxf(peak,row_sum/float(heads));
+    }
+    output[b]+=sum*weight;
+    logits[b]=peak;
+}
+
 // Independent groups own disjoint original head rows. All head probabilities
 // are read before their group's first row is overwritten with max probabilities.
 // This reuses the existing logits workspace without a second full tensor.
@@ -223,6 +245,15 @@ size_t PageSoftmaxCuda::device_bytes() const {
 
 std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView q,
                                          const QueryScoreFrame& frame, GqaScoreAggregation aggregation) {
+    return score_with_peaks(keys,q,frame,aggregation,nullptr);
+}
+
+std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, PageQueryView q,
+        const QueryScoreFrame& frame, GqaScoreAggregation aggregation, std::vector<double>* row_peaks,
+        size_t* scores_d2h) {
+    if (scores_d2h) *scores_d2h=0;
+    if (row_peaks && aggregation != GqaScoreAggregation::Mean)
+        throw std::invalid_argument("Query peak requires GQA mean");
     if (aggregation != GqaScoreAggregation::Mean && aggregation != GqaScoreAggregation::Max)
         throw std::invalid_argument("invalid page softmax CUDA aggregation");
     if ((!q.data && !q.layer_data) || !q.layer_rows || !q.rows || !q.layers || !q.head_dim || !q.kv_heads ||
@@ -238,6 +269,7 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
         if(q.layer_rows[l]>q.rows) throw std::invalid_argument("page softmax CUDA row coverage mismatch");
         active+=q.layer_rows[l]!=0;
     }
+    if (row_peaks) row_peaks->assign(result.size(),0.);
     if(enabled.empty() || !active) return result;
     if(enabled.size()>INT_MAX || q.query_heads>INT_MAX || q.head_dim>INT_MAX)
         throw std::length_error("page softmax CUDA geometry exceeds launch addressing");
@@ -246,6 +278,7 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
     const size_t row_bytes=blocks*q.query_heads*sizeof(float);
     if(row_bytes>max_logits) throw std::length_error("page softmax CUDA needs a larger per-row logits budget");
     const auto batch=uint32_t(std::min<size_t>(impl_->max_batch,max_logits/row_bytes));
+    if (scores_d2h) *scores_d2h=blocks*sizeof(float);
     auto& w=*impl_; DeviceBinding binding(w.device);
     checked(cudaStreamSynchronize(w.stream));
     w.queries.reserve(size_t(batch)*qw*sizeof(half));
@@ -256,6 +289,7 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
     checked(cudaMemsetAsync(w.output.data,0,blocks*sizeof(float),w.stream));
     std::vector<uint16_t> host_means(blocks*kw),host_query(size_t(batch)*qw);
     std::vector<float> key(kw),scores(blocks);
+    std::vector<float> layer_peak(row_peaks ? blocks : 0);
     for(uint32_t layer=0;layer<q.layers;++layer) {
         if(!q.layer_rows[layer]) continue;
         for(size_t j=0;j<blocks;++j) {
@@ -280,7 +314,15 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
                 static_cast<half*>(w.queries.data),static_cast<half*>(w.means.data),
                 static_cast<float*>(w.logits.data),int(blocks),int(q.query_heads),int(q.kv_heads),int(q.head_dim),q.attention_scale > 0 ? q.attention_scale : 1.f/std::sqrt(float(q.head_dim)));
             normalize_pages<<<distributions,128,0,w.stream>>>(static_cast<float*>(w.logits.data),static_cast<float*>(w.norms.data),int(blocks));
-            if (aggregation == GqaScoreAggregation::Mean) {
+            if (row_peaks) {
+                accumulate_query_channels<<<unsigned((blocks+127)/128),128,0,w.stream>>>(
+                    static_cast<float*>(w.logits.data),static_cast<float*>(w.norms.data),
+                    static_cast<float*>(w.output.data),int(blocks),int(rows),int(q.query_heads),
+                    1.f/(active*q.query_heads));
+                checked(cudaGetLastError());
+                checked(cudaMemcpyAsync(scores.data(),w.logits.data,blocks*sizeof(float),cudaMemcpyDeviceToHost,w.stream));
+                if (scores_d2h) *scores_d2h+=blocks*sizeof(float);
+            } else if (aggregation == GqaScoreAggregation::Mean) {
                 accumulate_pages<<<unsigned((blocks+127)/128),128,0,w.stream>>>(static_cast<float*>(w.logits.data),
                     static_cast<float*>(w.norms.data),static_cast<float*>(w.output.data),int(blocks),distributions,1.f/(active*q.query_heads));
             } else {
@@ -293,6 +335,14 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
             checked(cudaGetLastError());
             // Staging arrays are reused only after their asynchronous reads finish.
             checked(cudaStreamSynchronize(w.stream));
+            if (row_peaks) {
+                for (size_t j=0;j<blocks;++j)
+                    layer_peak[j]=first ? std::max(layer_peak[j],scores[j]) : scores[j];
+            }
+        }
+        if (row_peaks) {
+            for (size_t j=0;j<blocks;++j)
+                (*row_peaks)[enabled[j]]+=double(layer_peak[j])/active;
         }
     }
     checked(cudaMemcpyAsync(scores.data(),w.output.data,blocks*sizeof(float),cudaMemcpyDeviceToHost,w.stream));

@@ -556,6 +556,29 @@ The shared page scorer packs FP16 operands in batches on x86 hosts with
 AVX and F16C when built with GCC or Clang. Other hosts use the same scalar
 rounding rules. The host tests check every finite binary16 value and rounding boundaries.
 
+## Query page quotas
+
+The Web console exposes **Query row aggregation** under **Recall policy** for
+Legacy page-softmax with mean GQA aggregation and LRFU off, and for Layerwise
+QSA Indexer. Both default to **Page quota** with a 50% peak share (D50).
+Changing the split takes effect on the next worker start. The running monitor
+uses the percentage reported by the worker.
+
+After protected pages are reserved, native accumulated scores and cross-row
+peak scores each rank the remaining pages. Each round takes both prefixes,
+counts a shared page once and refills vacancies using the same split. Quotas
+round to the nearest page. At an exact half the smaller marginal page ID
+wins. Legacy propagates each ranking's scores through the graph separately
+before selection. QSA selects independently per layer. The Query span, page
+budget, media constraints, replay and decode behavior stay unchanged.
+
+Set `QueryPeakPercent` in launcher parameters, `-QueryPeakPercent` in the
+Windows backend launcher, `--query-peak-percent` in the PolyStrata server or
+`--kvmem-query-peak-percent` in the native worker. Values are integers from
+0 (native) to 100 (peak only). For example, 25 assigns 75% to native scores
+and 25% to peaks. Other PolyStrata scorers keep native aggregation and reject
+a positive share. Use a matching worker built with the query-quota patch.
+
 ## Layerwise on CUDA Qwen4
 
 The patch series extends `native-layerwise` with `qsa-indexer` and `layerwise-mtp-pins`.

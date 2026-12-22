@@ -16,7 +16,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from launcher.keep_bands import resolve_keep_bands, worker_supports_unified_keep
-from launcher.recall import SEALKV_FORMATS, LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
+from launcher.recall import query_peak_percent, SEALKV_FORMATS, LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
 from launcher.worker import probe_worker
 from launcher.working_set_pins import add_pin_args, pin_config_from_args
 
@@ -221,6 +221,8 @@ def main():
     parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "dflash2", "guess"))
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
         parser.add_argument(flag.replace('--kvmem-', '--'), type=int)
+    parser.add_argument("--query-peak-percent", type=int,
+                        help="Peak share of free Query pages, 0 native, 100 peak, default 50 on supported scorers")
     parser.add_argument("--score-agg", choices=("mean", "max"), default=None)
     parser.add_argument("--query-scorer", choices=("page-softmax","meanq-cosine"), default="page-softmax")
     parser.add_argument("--graph-alpha", type=float)
@@ -485,6 +487,17 @@ def main():
     else:
         if args.score_agg is None: args.score_agg="mean"
         if args.graph_alpha is None: args.graph_alpha=.2
+    # The general QSA flags are forwarded separately from recall_args().
+    channels = dict(Backend='polystrata', RecallStrategy=args.recall_strategy,
+                    LayerwiseQueryScorer=args.layerwise_query_scorer,
+                    QueryScorer=args.query_scorer, ScoreAggregation=args.score_agg,
+                    Lrfu=args.lrfu or (args.query_scorer == 'meanq-cosine' and not args.no_lrfu))
+    if args.query_peak_percent is not None:
+        channels['QueryPeakPercent'] = args.query_peak_percent
+    try:
+        peak_percent = query_peak_percent(channels)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not (math.isfinite(args.graph_alpha) and 0<=args.graph_alpha<=1 and
             1<=args.query_max_tokens<=8192 and 1<=args.replay_max_tokens<=65536):
         parser.error("invalid bounded Query or graph settings")
@@ -583,6 +596,7 @@ def main():
                    "--kvmem-query-max-tokens",str(args.query_max_tokens),
                    "--kvmem-query-replay-max-tokens",str(args.replay_max_tokens),
                    "--kv","fp16" if args.kv_type=="f16" else args.kv_type]
+    worker_args += ["--kvmem-query-peak-percent", str(peak_percent)]
     if args.legacy_tool_replay is not None:
         worker_args += ["--kvmem-legacy-tool-replay", str(args.legacy_tool_replay)]
     if seal:
@@ -949,11 +963,11 @@ def main():
                 for line in lines:
                     marker = line.split(' ', 1)[0]
                     recall_report = marker == 'INFO' and 'recall_strategy=layerwise' in line
-                    if line.endswith('\n') and (marker in {'KVMEM_SCORING', 'KVMEM_LIMITS', 'KVMEM_BLOCKS', 'KVMEM_KEEP', 'KVMEM_DSPARK_KV'} or recall_report) and marker not in seen:
+                    if line.endswith('\n') and (marker in {'KVMEM_QUERY_AGGREGATION', 'KVMEM_SCORING', 'KVMEM_LIMITS', 'KVMEM_BLOCKS', 'KVMEM_KEEP', 'KVMEM_DSPARK_KV'} or recall_report) and marker not in seen:
                         print(line.rstrip(), flush=True)
                         seen.add(marker)
                 required = {'INFO', 'KVMEM_BLOCKS'} if args.recall_strategy == 'layerwise' else {'KVMEM_SCORING', 'KVMEM_LIMITS', 'KVMEM_BLOCKS'}
-                if required.issubset(seen):
+                if 'KVMEM_QUERY_AGGREGATION' in seen and required.issubset(seen):
                     return
         thread = threading.Thread(target=relay_scoring, daemon=True)
         thread.start()

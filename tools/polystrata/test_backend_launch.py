@@ -60,6 +60,27 @@ class BackendLaunch(unittest.TestCase):
         self.last_stderr = err.getvalue()
         return json.loads(out.getvalue()) if dry else captured
 
+    def test_query_peak_percent_handoff(self):
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
+                "--draft-method", "none", "--kv-type", "q8_0"]
+        layer = base + ["--recall-strategy", "layerwise"]
+        qsa = layer + ["--layerwise-query-scorer", "qsa_indexer", "--layerwise-prefill-scorer", "indexer_raw"]
+        flag = "--kvmem-query-peak-percent"
+        for args in (base, qsa):
+            for pct in (None, 0, 25, 50, 75, 100):
+                argv = self.invoke(args + ([] if pct is None else ["--query-peak-percent", str(pct)]))["args"]
+                self.assertEqual(argv.count(flag), 1)
+                self.assertEqual(argv[argv.index(flag) + 1], str(50 if pct is None else pct))
+            for invalid in ("-1", "101", "0.5"):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + ["--query-peak-percent", invalid])
+        for args in (layer, base + ["--query-scorer", "meanq-cosine"],
+                     base + ["--score-agg", "max"], base + ["--lrfu"]):
+            argv = self.invoke(args)["args"]
+            self.assertEqual(argv[argv.index(flag) + 1], "0")
+            with self.assertRaises(SystemExit):
+                self.invoke(args + ["--query-peak-percent", "25"])
+
     def test_legacy_tool_replay_override(self):
         base = ["--backend", "hip", "--gpu", "0"]
         flag = "--kvmem-legacy-tool-replay"

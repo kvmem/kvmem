@@ -728,7 +728,7 @@
     const parameters={};
     root.querySelectorAll('[data-param]').forEach(el=>{
       if((el.disabled&&el.dataset.keepDraft!=='true')||el.dataset.secret==='true')return;
-      if(el.dataset.modelDefault==='true')return;
+      if(el.dataset.modelDefault==='true'||el.dataset.param==='QueryAggregation')return;
       if(el.dataset.param==='CudaGraphAllowanceMiB')return;
       if(['LayerwiseCheckpointTarget','LayerwiseSampleThinking','SinkTokens','RecentTokens','BatchMtpCap','DraftVocabFile'].includes(el.dataset.param)&&el.value==='')return;
       if(Object.hasOwn(layerwiseResources,el.dataset.param)&&(el.value===''||!resourceOverride(el)))return;
@@ -935,6 +935,8 @@
       const result=await api('preview',data);if(!el.isConnected)return;
       row(tr('后端程序','Backend executable'),result.native_argv?.[0]||result.argv[0],'Worker');
       const recall=result.resolved_scoring;
+      if(recall?.query_peak_percent!=null)
+        row(tr('Query 行聚合','Query row aggregation'),queryAggregationLabel(recall.query_peak_percent),'QueryAggregation');
       if(recall?.strategy==='layerwise'){
         row(tr('召回策略','Recall policy'),'Layerwise','RecallStrategy');
         if(recall.query_scorer)row(tr('Query 历史评分','Query scoring'),recall.query_scorer,'LayerwiseQueryScorer');
@@ -1134,6 +1136,45 @@
     const state=input.closest('label')?.querySelector('[data-toggle-unavailable]');
     if(state)state.textContent=tr('未生效','Inactive');
   }
+  function queryAggregationLabel(percent){
+    if(percent===0)return tr('原生聚合','Native');
+    if(percent===100)return tr('跨行峰值','Row peak');
+    return tr('原生 '+(100-percent)+'% · 峰值 '+percent+'%','Native '+(100-percent)+'% · Peak '+percent+'%');
+  }
+  function queryAggregationControls(parent,p){
+    // Persist a single integer. The two endpoints are the original single-channel policies.
+    const initial=p.QueryPeakPercent??50;
+    const mode=field(parent,{QueryAggregation:initial===0?'native':initial===100?'peak':'quota'},
+      'QueryAggregation','Query 行聚合','Query row aggregation','text',[
+        ['quota',tr('页面配额 · 默认','Page quota · Default')],
+        ['native',tr('原生聚合','Native')],
+        ['peak',tr('跨行峰值','Row peak')]
+      ],['在各行累加的分数和单行峰值之间分配可选页面。固定保留页不占配额。','Split free pages between accumulated scores and peak scores across query rows. Protected pages are excluded.']);
+    mode.dataset.uiOnly='true';
+    const percent=field(parent,{QueryPeakPercent:initial},'QueryPeakPercent','峰值通道占比 · %','Peak share · %','number',null,
+      ['输入 0 到 100 的整数。页面去重后，按相同比例补齐。','Enter an integer from 0 to 100. Duplicate pages are counted once and remaining slots use the same split.']);
+    percent.max='100';percent.required=true;
+    const summary=make('p',{class:'l-wide l-recall-description','data-query-quota-summary':'','aria-live':'polite'});
+    parent.append(summary);
+    let lastQuota=initial>0&&initial<100?initial:50;
+    mode.addEventListener('change',()=>{
+      if(percent.valueAsNumber>0&&percent.valueAsNumber<100&&percent.validity.valid)lastQuota=percent.valueAsNumber;
+      percent.value=String(mode.value==='quota'?lastQuota:mode.value==='peak'?100:0);
+    });
+  }
+  function syncQueryAggregation(get,layerwise){
+    const mode=get('QueryAggregation'),percent=get('QueryPeakPercent');
+    if(!mode||!percent)return;
+    const available=layerwise?get('LayerwiseQueryScorer')?.value==='qsa_indexer':
+      get('QueryScorer')?.value==='page-softmax'&&get('ScoreAggregation')?.value==='mean'&&!get('Lrfu')?.checked;
+    mode.disabled=percent.disabled=!available;
+    mode.closest('label').hidden=!available;
+    percent.closest('label').hidden=!available||mode.value!=='quota';
+    const summary=root.querySelector('[data-query-quota-summary]');
+    summary.hidden=!available||mode.value!=='quota';
+    summary.textContent=percent.validity.valid?queryAggregationLabel(percent.valueAsNumber):
+      tr('请输入 0 到 100 的整数。','Enter an integer from 0 to 100.');
+  }
   function polyRecallControls(parent,p,choice,advanced){
     const choices=make('div',{class:'l-wide l-recall-choices',role:'group','aria-label':tr('召回快捷选择','Recall shortcuts')});
     for(const [id,title,caption] of [
@@ -1162,6 +1203,7 @@
     const retry=make('button',{class:'s-button l-secondary',type:'button','data-recall-retry':'',hidden:''},tr('重新检测 worker','Retry worker check'));
     retry.onclick=()=>{scheduleWorkerCapabilities(true);syncDependencies();updateStatus(runtime);};
     parent.append(choices,summary,retry,warning);
+    queryAggregationControls(parent,p);
     const fields=advanced(parent,'poly','高级设置 · 评分与文件保护','Advanced · Scoring and file protection');
     const query=field(fields,{LayerwiseQueryScorer:'mean_k',...p},'LayerwiseQueryScorer','Query 历史评分','Query scoring','text',[
       ['mean_k','Mean-K'],['qsa_indexer','QSA Indexer']]);
@@ -1467,7 +1509,10 @@
     historyChoice?.setCustomValidity(layerwise&&nativeHistory&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');
     for(const option of historyChoice?.options||[])option.disabled=layerwise&&nativeHistory&&!!option.value&&!baseCap.history_policies?.includes(option.value);
     syncRecallOptions();
-    if(backend==='polystrata')syncPolyRecall(get,profile,layerwise,mode,selectedGpuIds);
+    if(backend==='polystrata'){
+      syncPolyRecall(get,profile,layerwise,mode,selectedGpuIds);
+      syncQueryAggregation(get,layerwise);
+    }
     dependency('FastPrefill',['int8','rk8v4','rk4v4','rk4v4-e8','rk2v4-e8'].includes(get('KvType')?.value),tr('当前 KV 格式不支持快速预填充。','The current KV format does not support fast prefill.'));
     const gpu=get('Gpu'),gpuCount=gpu?.multiple?gpu.selectedOptions.length:(gpu?.value||'').split(',').filter(Boolean).length;
     const gpuLimit=root.querySelector('[data-gpu-limit]'),selectionError=gpuLimit&&!gpuLimit.hidden?gpuLimit.textContent:'';

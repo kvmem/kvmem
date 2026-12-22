@@ -32,6 +32,32 @@ int main() {
             kvmem::PageQueryView view{query.data(),counts,layers,shape.rows,shape.qheads,shape.kvheads,shape.dim};
             const auto expected=kvmem::page_softmax_scores(keys,view,frame,aggregation);
             const auto actual=scorer.score(keys,view,frame,aggregation);
+            if (shape.blocks==7 && aggregation==kvmem::GqaScoreAggregation::Mean) {
+                // Reference: reduce one row and one layer independently on CPU.
+                // 129 rows crosses two CUDA tile boundaries.
+                std::vector<double> peaks,reference(shape.blocks);
+                size_t transferred=0;
+                const auto native=scorer.score_with_peaks(keys,view,frame,aggregation,&peaks,&transferred);
+                if (native!=actual || peaks.size()!=actual.size() ||
+                    transferred!=(1+layers*3)*(shape.blocks-2)*sizeof(float))
+                    throw std::runtime_error("dual reduction changed native scores or transfer size");
+                for (uint32_t l=0;l<layers;++l) {
+                    uint32_t active[layers]={};
+                    active[l]=1;
+                    std::vector<double> best(shape.blocks);
+                    for (uint32_t r=0;r<shape.rows;++r) {
+                        auto one=view;
+                        one.layer_rows=active;
+                        one.data=query.data()+size_t(r)*qw;
+                        const auto mass=kvmem::page_softmax_scores(keys,one,frame);
+                        for (size_t j=0;j<mass.size();++j) best[j]=std::max(best[j],mass[j]);
+                    }
+                    for (size_t j=0;j<best.size();++j) reference[j]+=best[j]/layers;
+                }
+                for (size_t j=0;j<peaks.size();++j)
+                    if (std::abs(peaks[j]-reference[j])>2e-6+reference[j]*3e-5)
+                        throw std::runtime_error("Query row peak differs from CPU reference");
+            }
             if(shape.blocks==7) {
                 const auto bytes=kvmem::PageSoftmaxCuda::workspace_bytes(shape.blocks,shape.qheads,shape.kvheads,shape.dim);
                 void* workspace=nullptr;
