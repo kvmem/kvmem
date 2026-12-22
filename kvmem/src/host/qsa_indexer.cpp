@@ -1,4 +1,5 @@
 #include "kvmem/qsa_indexer.hpp"
+#include "kvmem/query_quota.hpp"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -16,6 +17,9 @@ IndexerScoring::IndexerScoring(IndexerConfig c, uint64_t history, uint64_t first
     const auto pages = 1 + (history - 1) / c.page_tokens;
     scores_.primary.resize(pages);
     scores_.secondary.resize(pages);
+    if (c.query_peak_percent > 100) throw std::invalid_argument("invalid Query peak percentage");
+    scores_.query_peak_percent = c.query_peak_percent;
+    if (c.query_peak_percent && c.query_peak_percent < 100) scores_.row_peaks.resize(pages);
 }
 
 void IndexerScoring::append(uint64_t first, uint32_t rows, uint32_t groups, const float* logits) {
@@ -65,14 +69,20 @@ void IndexerScoring::append(uint64_t first, uint32_t rows, uint32_t groups, cons
             page = c.peak ? std::max(page, vote) : page + vote;
         }
         for (size_t p = 0; p < pages; ++p) {
-            scores_.primary[p] += votes[p];
+            if (c.query_peak_percent == 100)
+                scores_.primary[p] = std::max(scores_.primary[p], votes[p]);
+            else
+                scores_.primary[p] += votes[p];
+            if (!scores_.row_peaks.empty())
+                scores_.row_peaks[p] = std::max(scores_.row_peaks[p], votes[p]);
             scores_.secondary[p] += soft[p] / std::max(total, 1e-30);
         }
     }
     scores_.rows += rows;
 }
 
-std::vector<double> IndexerScores::ordinals() const {
+static std::vector<double> rank_votes(uint32_t rows, const std::vector<double>& primary,
+                                      const std::vector<double>& secondary) {
     if (!rows || primary.empty() || primary.size() != secondary.size())
         throw std::invalid_argument("incomplete QSA scores");
     std::vector<size_t> order(primary.size());
@@ -87,6 +97,16 @@ std::vector<double> IndexerScores::ordinals() const {
     std::vector<double> ranks(order.size());
     for (size_t i = 0; i < order.size(); ++i) ranks[order[i]] = double(order.size() - i);
     return ranks;
+}
+
+std::vector<double> IndexerScores::ordinals() const {
+    return rank_votes(rows, primary, secondary);
+}
+
+std::vector<double> IndexerScores::query_ordinals(const std::vector<uint32_t>& fixed, uint32_t budget) const {
+    if (query_peak_percent == 0 || query_peak_percent == 100) return ordinals();
+    return query_page_quota(ordinals(), rank_votes(rows, row_peaks, secondary),
+                            fixed, budget, query_peak_percent);
 }
 
 } // namespace kvmem

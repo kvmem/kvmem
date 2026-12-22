@@ -274,7 +274,7 @@ void LayerwiseQuerySelection::indexer(const LayerwiseQueryIdentity& identity, co
         scores.first != identity_.query.end - scores.rows ||
         scores.primary.size() != result_.frame.score_mask.size())
         throw MemoryError(MemoryErrorCode::InvalidPlan,"QSA scores differ from the frozen Query");
-    result_.scores = scores.ordinals();
+    result_.scores = scores.query_ordinals(result_.fixed, policy_.budget_blocks());
     for (size_t i=0; i<result_.scores.size(); ++i)
         if (!result_.frame.score_mask[i]) result_.scores[i] = 0;
     ranked_ = true;

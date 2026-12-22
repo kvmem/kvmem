@@ -936,6 +936,12 @@
     row('cache','RetainedSessions',['额外保留空闲会话','Idle sessions to retain'],retained,
       backend==='polystrata'&&number(config.RetainedSessions)?Math.max(0,config.RetainedSessions-1):config.RetainedSessions,{optional:true});
     row('cache','RecallStrategy',['召回策略','Recall strategy'],scoring.strategy,config.RecallStrategy||'legacy');
+    if(backend==='polystrata'){
+      const planned=running?consoleRuntime.planned_scoring?.query_peak_percent:undefined;
+      row('cache','QueryPeakPercent',['Query 行聚合','Query row aggregation'],scoring.query_peak_percent,
+        first(planned,config.QueryPeakPercent),{optional:true,format:v=>v===0?tr('原生聚合','Native'):
+          v===100?tr('跨行峰值','Row peak'):tr('原生 '+(100-v)+'% · 峰值 '+v+'%','Native '+(100-v)+'% · Peak '+v+'%')});
+    }
     const retention=k.usage?.checkpoint_retention;
     if(retention||scoring.strategy==='layerwise'||config.RecallStrategy==='layerwise'){
       if(retention){

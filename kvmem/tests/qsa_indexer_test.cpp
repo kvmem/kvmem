@@ -1,5 +1,6 @@
 #include "memory_test_support.hpp"
 #include "kvmem/qsa_indexer.hpp"
+#include "kvmem/query_quota.hpp"
 #include "kvmem/kvmem_store.hpp"
 #include "kvmem/layerwise_pressure.hpp"
 #include <cmath>
@@ -9,6 +10,43 @@
 #include <string>
 
 static void close(double a,double b) { CHECK(std::abs(a-b)<1e-12); }
+
+static void quota_test() {
+    // The first two picks overlap. Both channels must refill simultaneously.
+    const std::vector<double> a{99,8,7,6,5,4,3,2,1,99};
+    const std::vector<double> b{99,8,7,1,2,3,4,5,6,99};
+    const std::vector<uint32_t> fixed{0,9,9};
+    auto pick=[&](unsigned percent) { return kvmem::query_page_quota(a,b,fixed,6,percent); };
+    CHECK(pick(0)==std::vector<double>({0,1,1,1,1,0,0,0,0,0}));
+    CHECK(pick(50)==std::vector<double>({0,1,1,1,0,0,0,0,1,0}));
+    CHECK(pick(100)==std::vector<double>({0,1,1,0,0,0,0,1,1,0}));
+    for (unsigned pct=0;pct<=100;++pct) for (unsigned budget=2;budget<=10;++budget) {
+        auto z=kvmem::query_page_quota(a,b,fixed,budget,pct);
+        CHECK(z==kvmem::query_page_quota(b,a,fixed,budget,100-pct));
+        CHECK(!z[0] && !z[9] && std::accumulate(z.begin(),z.end(),0.)==budget-2);
+        CHECK(kvmem::query_page_quota(a,a,fixed,budget,pct)==
+              kvmem::query_page_quota(a,b,fixed,budget,0));
+    }
+    bool rejected=false;
+    try { (void)pick(101); } catch (const std::invalid_argument&) { rejected=true; }
+    CHECK(rejected);
+
+    // Fixed page 0 gets no slot. Strong repeated votes for 1 and 2 compete
+    // with one very strong vote for 3 across two append calls.
+    kvmem::IndexerConfig cfg{1,4,1};
+    cfg.vote=kvmem::IndexerVote::Raw;
+    const float logits[]={0,5,4,0,0,0,0, 0,5,4,0,0,0,0, 0,0,0,7,0,0,0};
+    for (unsigned pct : {0u,50u,100u}) {
+        cfg.query_peak_percent=pct;
+        kvmem::IndexerScoring s(cfg,4,4);
+        s.append(4,2,7,logits);
+        s.append(6,1,7,logits+14);
+        auto z=s.scores().query_ordinals({0},3);
+        if (!pct) CHECK(z[1]>z[2] && z[2]>z[3]);
+        if (pct==50) CHECK(z==std::vector<double>({0,1,0,1}));
+        if (pct==100) CHECK(z[3]>z[1] && z[1]>z[2]);
+    }
+}
 
 static void score_test() {
     // At position 8 only groups 0 and 1 are visible. At 11, the public
@@ -227,6 +265,7 @@ static void replay_pressure() {
 }
 
 int main(int argc,char** argv) {
+    quota_test();
     score_test();
     pressure_test();
     decayed_indexer_test();

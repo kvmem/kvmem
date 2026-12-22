@@ -296,7 +296,8 @@ class ConsoleTests(unittest.TestCase):
         from launcher.recall import pin_settings
         planned = self.controller.scoring_from_argv(['worker', '--kvmem-recall-strategy', 'layerwise',
             '--kvmem-layerwise-query-scorer', 'qsa_indexer', '--kvmem-layerwise-prefill-scorer', 'indexer_raw',
-            '--kvmem-layerwise-indexer-half-life', '4096', '--kvmem-layerwise-mtp-history', 'first-layer'])
+            '--kvmem-layerwise-indexer-half-life', '4096', '--kvmem-layerwise-mtp-history', 'first-layer',
+            '--kvmem-query-peak-percent', '25'])
         planned.update(pin_settings(dict(PinEditSteps=20)))
         self.controller.active = self.config
         self.controller.active_plan = {'resolved_scoring': planned}
@@ -315,7 +316,14 @@ class ConsoleTests(unittest.TestCase):
         with self.controller.log_path.open('a', encoding='utf-8') as stream:
             stream.write('KVMEM_RECALL pins_enabled=1 pin_edit_steps=20 pin_reread_steps=0 '
                          'pin_read_steps=0 pin_ratio_ppm=200000 pin_cap=unlimited\n')
-        self.assertTrue(self.controller.status()['scoring_confirmed'])
+        self.assertFalse(self.controller.status()['scoring_confirmed'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('KVMEM_QUERY_AGGREGATION mode=quota peak_percent=25\n')
+        status = self.controller.status()
+        self.assertEqual(status['effective_scoring']['query_peak_percent'], 25)
+        self.assertTrue(status['scoring_confirmed'])
+        self.controller.active_plan['resolved_scoring'] = dict(planned, query_peak_percent=50)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
         self.controller.active_plan['resolved_scoring'] = dict(planned, indexer_half_life=0)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 

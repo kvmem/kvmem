@@ -138,8 +138,8 @@
     "upstream": "v0.2.20-poly.16",
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 41-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics.",
-    "patched_tree": "947612f8f9d0eb9f93350ca9f8ca18f234ceffc4",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 42-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics.",
+    "patched_tree": "8d614453730b283f69dbefcbda42b7fc3b00dab8",
     "patches": [
       {
         "id": "kvmem-core",
@@ -576,6 +576,16 @@
         ],
         "after_tree": "947612f8f9d0eb9f93350ca9f8ca18f234ceffc4",
         "source": "Apply the Qwen4 reasoning history setting before rendering, counting tokens and reusing prefixes, including tool continuations."
+      },
+      {
+        "id": "query-quota",
+        "path": "backends/patches/polystrata-poly16-query-quota.patch",
+        "sha256": "2889d65eaf3432fafc8613a3ef19277f541ca27c42da397e639c15ceee8afb5c",
+        "requires": [
+          "qwen4-reasoning-history"
+        ],
+        "after_tree": "8d614453730b283f69dbefcbda42b7fc3b00dab8",
+        "source": "Default to equal native and cross-row peak page quotas on Legacy page-softmax and Layerwise QSA queries. Keep protected pages and replay policies."
       }
     ]
   }

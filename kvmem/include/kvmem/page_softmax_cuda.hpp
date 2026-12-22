@@ -19,6 +19,11 @@ public:
     PageSoftmaxCuda(const PageSoftmaxCuda&) = delete;
     PageSoftmaxCuda& operator=(const PageSoftmaxCuda&) = delete;
     std::vector<double> score(const RawKvStore&, PageQueryView, const QueryScoreFrame&, GqaScoreAggregation = GqaScoreAggregation::Mean);
+    // Optional mean-over-heads, max-over-rows channel. Each active layer has
+    // equal weight. Uses the same softmax and bounded scratch as score().
+    std::vector<double> score_with_peaks(const RawKvStore&, PageQueryView, const QueryScoreFrame&,
+                                         GqaScoreAggregation, std::vector<double>* row_peaks,
+                                         size_t* scores_d2h = nullptr);
     // Fresh single-layer native Q stays on its producing CUDA stream/device.
     // Reuses the qualified page-softmax kernels and explicit FP16 boundary;
     // transfers only canonical Mean-K operands and the resulting page masses.
