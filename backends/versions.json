@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "75157abefb5bd23b285ba9ea72546f15db2b9050",
+    "patched_tree": "0991931d50d61f658a2eed117c8411815fede60b",
     "patches": [
       {
         "id": "kvmem",
@@ -112,6 +112,16 @@
         ],
         "after_tree": "75157abefb5bd23b285ba9ea72546f15db2b9050",
         "source": "Capture pre-RoPE Q/K and V in the Muse Glimmer attention builder for the global (non-SWA) layers so KVMem retrieval runs on the iSWA base cache."
+      },
+      {
+        "id": "glimmer-kvqsa",
+        "path": "backends/patches/llamacpp-glimmer-kvqsa.patch",
+        "sha256": "e57c0aa5a637c168dde3a50ba4ae90e85ac81a54aeaff7e8ce1bec241bdaa353",
+        "requires": [
+          "muse-glimmer-kvmem-capture"
+        ],
+        "after_tree": "0991931d50d61f658a2eed117c8411815fede60b",
+        "source": "Muse Glimmer 1.5 30B NoPE sparse attention for frozen KVQSA routers (disabled automatically under KVMem iSWA offload)."
       }
     ]
   },
