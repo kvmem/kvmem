@@ -166,6 +166,9 @@ if(Setting 'DraftVocabFile' '') {
 if($draftScreen) { $arguments+='--draft-screen' }
 if($leviathan) { $arguments+='--leviathan' }
 # Reuse the shared default/validation contract, translating only flag names.
+if ($Parameters.ContainsKey('QueryPeakPercent')) {
+    $arguments+=@('--query-peak-percent',[string]$Parameters.QueryPeakPercent)
+}
 $scoring=@(Get-KVMemQueryScoringArgs $Parameters)
 foreach($value in $scoring) {
     if($value -eq '--no-kvmem-lrfu') { $arguments+='--no-lrfu' }

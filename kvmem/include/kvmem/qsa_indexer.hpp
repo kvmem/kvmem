@@ -16,6 +16,8 @@ struct IndexerConfig {
     IndexerVote vote = IndexerVote::Mass;
     bool peak = true;
     bool secondary = true;
+    // Distinct from peak within one row. Zero keeps native row accumulation.
+    unsigned query_peak_percent = 0;
 };
 
 struct IndexerScores {
@@ -23,6 +25,9 @@ struct IndexerScores {
     uint32_t rows = 0;
     std::vector<double> primary, secondary;
     std::vector<double> ordinals() const;
+    std::vector<double> query_ordinals(const std::vector<uint32_t>& fixed, uint32_t budget) const;
+    std::vector<double> row_peaks{};
+    unsigned query_peak_percent = 0;
 };
 
 class IndexerScoring {

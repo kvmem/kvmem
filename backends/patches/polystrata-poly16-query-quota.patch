@@ -1,0 +1,149 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index b1d433b819dbee0d4fafbc81ebb9307a784d7549..25d1b7ee8365cb43e5b2eb90e1becc52b9e78d63 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1,4 +1,5 @@
+ #include "kvmem.hpp"
++#include "kvmem/query_quota.hpp"
+ #include "kvmem_prefill.hpp"
+ #include "kvmem_tool_packs.hpp"
+ #include "kvmem_prompt_timing.hpp"
+@@ -80,6 +81,11 @@ void PolyLayerwise::account_upload(uint64_t bytes) {
+ void KvmemOptions::normalize(int & batch) {
+     require(block_tokens == 32 || block_tokens == 64, "KVMem block tokens must be 32 or 64");
+     if (!budget) return;
++    const bool channels = layerwise() ? indexer_query :
++        scorer == kvmem::QueryScorer::PageSoftmax && aggregation == kvmem::GqaScoreAggregation::Mean && !lrfu;
++    if (query_peak_percent == -1) query_peak_percent = channels ? 50 : 0;
++    require(query_peak_percent >= 0 && query_peak_percent <= 100 && (!query_peak_percent || channels),
++            "Query peak quota requires Legacy page-softmax with GQA mean and no LRFU, or Layerwise QSA Indexer");
+     require(batch > 0, "Prefill must be positive");
+     sink_source = sink > 0 ? kvmem::KvMemKeepSource::Tokens : kvmem::KvMemKeepSource::Auto;
+     recent_source = recent > 0 ? kvmem::KvMemKeepSource::Tokens : kvmem::KvMemKeepSource::Auto;
+@@ -1081,25 +1087,35 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+             if (planes_[slot].layer >= target_slots) rows[slot] = 0;
+         kvmem::PageQueryView query{query_rows_.data(),rows.data(),uint32_t(planes_.size()),uint32_t(query_tokens_),heads_,kv_heads_,dim_};
+         query.attention_scale=attention_scale;
++        const int percent=options_.query_peak_percent;
++        std::vector<double> peaks;
++        size_t scores_d2h=0;
+         auto scores=options_.scorer==kvmem::QueryScorer::PageSoftmax
+-            ? cuda_recall_->score(*statistics_,query,query_frame_,options_.aggregation)
++            ? cuda_recall_->score_with_peaks(*statistics_,query,query_frame_,options_.aggregation,
++                                            percent>0 ? &peaks : nullptr,&scores_d2h)
+             : kvmem::mean_query_cosine_scores(*statistics_,query,count,options_.aggregation);
+         if (options_.scorer==kvmem::QueryScorer::PageSoftmax && std::getenv("KVMEM_POLY_LAYER_TRACE")) {
+-            // Legacy stages FP16 Mean-K and Q for each active layer and
+-            // downloads one aggregate FP32 score vector. No diagnostic DMA.
++            // A downloads one final vector. Peak also downloads one per row tile.
+             const auto enabled=[](auto x) {return x!=0;};
+             const size_t blocks=std::count_if(query_frame_.score_mask.begin(),query_frame_.score_mask.end(),enabled);
+             const size_t active=std::count_if(rows.begin(),rows.end(),enabled);
+             std::fprintf(stderr,"KVMEM_LEGACY_SCORER mean_h2d=%zu query_h2d=%zu scores_d2h=%zu\n",
+                          blocks*active*key_width_*sizeof(uint16_t),
+                          blocks ? active*query_tokens_*query_width_*sizeof(uint16_t) : 0,
+-                         active ? blocks*sizeof(float) : 0);
++                         scores_d2h);
+         }
++        const auto required=mandatory();
++        const std::vector<uint32_t> small(required.begin(),required.end());
++        if (percent==100) scores.swap(peaks);
+         if (options_.graph_alpha)
+             scores=kvmem::propagate_query_scores(scores,query_frame_,graph_,options_.graph_alpha);
++        if (percent>0 && percent<100 && count>selector_->budget_blocks()) {
++            if (options_.graph_alpha)
++                peaks=kvmem::propagate_query_scores(peaks,query_frame_,graph_,options_.graph_alpha);
++            scores=kvmem::query_page_quota(scores,peaks,selector_->query_fixed_blocks(small),
++                                           selector_->budget_blocks(),unsigned(percent));
++        }
+         selector_->set_retrieval_scores(scores);
+-        const auto required=mandatory();
+-        const std::vector<uint32_t> small(required.begin(),required.end());
+         const auto chosen=selector_->pick_topk_blocks(small);
+         return {chosen.begin(),chosen.end()};
+     }
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 661d2de4d7fb6d0200b07c753cf6ae517146123b..bd55e1ab14500f72e4e47fd7a8ca907f5d535fba 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -59,6 +59,8 @@ struct KvmemOptions {
+     kvmem::LayerwiseOptions layer_limits;
+     kvmem::LayerwiseMtpHistory mtp_history = kvmem::LayerwiseMtpHistory::Unspecified;
+     bool indexer_query = false, indexer_raw = false;
++    // -1 resolves at startup. 0 = native, 100 = cross-row peak.
++    int query_peak_percent = -1;
+     uint32_t indexer_half_life = 0;
+     bool layerwise() const { return strategy == kvmem::RecallStrategy::Layerwise; }
+     void normalize(int & batch);
+diff --git a/engine/src/poly/kvmem_layerwise.cpp b/engine/src/poly/kvmem_layerwise.cpp
+index aa1fb7999d6dcff40f67aa73b4e681c563bf8140..f3f509fb44de3d0f4c274f464d71f5563b7fae2c 100644
+--- a/engine/src/poly/kvmem_layerwise.cpp
++++ b/engine/src/poly/kvmem_layerwise.cpp
+@@ -64,7 +64,7 @@ struct DeviceFloats {
+ };
+ kvmem::IndexerScores score_index(const IndexGeometry& g,const std::vector<kvmem::HostKvLease>& records,
+         uint64_t offset,uint64_t history,const float* queries,uint64_t first,uint32_t rows,
+-        const float* suffix,cudaStream_t stream,uint64_t limit) {
++        const float* suffix,cudaStream_t stream,uint64_t limit,unsigned peak_percent) {
+     const size_t archived=history/g.group;
+     const auto groups=uint32_t((first+rows)/g.group);
+     const auto full=std::min<size_t>(groups,archived);
+@@ -85,7 +85,9 @@ kvmem::IndexerScores score_index(const IndexGeometry& g,const std::vector<kvmem:
+     if (groups>archived)
+         ck(cudaMemcpyAsync(keys+host.size(),suffix,(groups-archived)*g.dim*sizeof(float),
+                            cudaMemcpyDeviceToDevice,stream),"QSA public groups");
+-    kvmem::IndexerScoring scorer({g.group,g.top,g.block},history,first);
++    kvmem::IndexerConfig config{g.group,g.top,g.block};
++    config.query_peak_percent=peak_percent;
++    kvmem::IndexerScoring scorer(config,history,first);
+     std::vector<float> scores(size_t(groups)*tile);
+     for (uint32_t at=0;at<rows;at+=tile) {
+         const auto count=std::min(tile,rows-at);
+@@ -740,7 +742,8 @@ void KvmemMemory::project_layer(uint32_t model, uint32_t ordinal, int64_t pos, i
+         const auto groups=id.query.end/g.group;
+         auto scores=score_index(g,s.index_records(),s.index_offsets.at(ordinal),id.history.frontier,
+                                 index_query+(first-pos)*g.width(),first,rows,index_suffix,
+-                                cs(engine_.st_),options_.layer_limits.activation_ram_bytes);
++                                cs(engine_.st_),options_.layer_limits.activation_ram_bytes,
++                                unsigned(options_.query_peak_percent));
+         q.projected_indexer(id,model,scores);
+         s.metrics.query_h2d+=uint64_t(pos)/g.group*g.dim*sizeof(float);
+         s.metrics.query_d2h+=groups*rows*sizeof(float);
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 6bd56bb9f2b709461b6acf7c99ae467bf787cb0a..8b07017e8ad4c0e3a8a4b5e4cc353a9efea8f53e 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -8299,6 +8299,7 @@ void usage() {
+         "  --kvmem-query-max-tokens N --kvmem-query-replay-max-tokens N (bounded Query/replay)\n"
+         "  --kvmem-legacy-tool-replay N (default 96, 0=off, max 2048, requires history reuse)\n"
+         "  --kvmem-query-scorer page-softmax|meanq-cosine --kvmem-graph-alpha X\n"
++        "  --kvmem-query-peak-percent 0..100 (0 native, 100 peak, default 50 on supported scorers)\n"
+         "  --kvmem-score-agg mean|max --kvmem-lrfu\n"
+         "  --kvmem-lrfu-lambda X --kvmem-lrfu-top-frac X\n"
+         "  --kvmem-sample-thinking / --no-kvmem-sample-thinking (sample attention feedback inside <think>; default on)\n"
+@@ -9109,6 +9110,15 @@ int main(int argc, char** argv) {
+         else if (a == "--kvmem-sample-thinking") o.memory.sample_thinking = true;
+         else if (a == "--kvmem-lrfu-lambda") o.memory.lrfu_lambda = std::strtod(val(), nullptr);
+         else if (a == "--kvmem-lrfu-top-frac") o.memory.lrfu_top_fraction = std::strtod(val(), nullptr);
++        else if (a == "--kvmem-query-peak-percent") {
++            const std::string pct = val();
++            if (pct.empty() || pct.size()>3 || pct.find_first_not_of("0123456789")!=std::string::npos ||
++                std::stoi(pct)>100) {
++                std::fprintf(stderr, "strata-poly: --kvmem-query-peak-percent requires an integer in [0,100]\n");
++                return 2;
++            }
++            o.memory.query_peak_percent = std::stoi(pct);
++        }
+         else if (a == "--kvmem-score-agg") {
+             const std::string aggregation = val();
+             if (aggregation != "mean" && aggregation != "max") {
+@@ -9874,6 +9884,9 @@ int main(int argc, char** argv) {
+             throw std::runtime_error("KVMem --batch-mtp: no compatible draft block or step snapshots");
+         if (o.memory.budget) {
+             const auto& m = engine.memory_options();
++            std::fprintf(stderr,"KVMEM_QUERY_AGGREGATION mode=%s peak_percent=%d\n",
++                         m.query_peak_percent==0 ? "native" : m.query_peak_percent==100 ? "peak" : "quota",
++                         m.query_peak_percent);
+             if (m.layerwise()) {
+                 const auto& limits = m.layer_limits;
+                 std::fprintf(stderr,"INFO backend=polystrata recall_strategy=layerwise current_layer_q=1 query_replay=0 "

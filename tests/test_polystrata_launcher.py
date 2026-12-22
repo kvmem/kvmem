@@ -40,6 +40,34 @@ class PolyStrataPlanTest(unittest.TestCase):
                  memory_mib='20464', vendor='amd')])
         self.inventory.start(); self.addCleanup(self.inventory.stop)
 
+    def test_query_peak_quota(self):
+        from launcher.recall import query_peak_percent
+        base = dict(Backend='polystrata', Model=self.model.name, Gpu='GPU-b3daa19c59249446')
+        self.assertEqual(query_peak_percent(base), 50)
+        self.assertEqual(query_peak_percent(dict(base, RecallStrategy='layerwise')), 0)
+        self.assertEqual(query_peak_percent(dict(base, RecallStrategy='layerwise', LayerwiseQueryScorer='qsa_indexer')), 50)
+        for options in (dict(QueryScorer='meanq-cosine'), dict(ScoreAggregation='max'), dict(Lrfu=True),
+                        dict(RecallStrategy='layerwise', LayerwiseQueryScorer='mean_k')):
+            self.assertEqual(query_peak_percent(dict(base, **options)), 0)
+            with self.assertRaises(ValueError):
+                query_peak_percent(dict(base, QueryPeakPercent=50, **options))
+        for invalid in (-1, 101, True, 25.5, '50'):
+            with self.assertRaises(ValueError):
+                query_peak_percent(dict(base, QueryPeakPercent=invalid))
+        with self.assertRaises(ValueError):
+            query_peak_percent(dict(Backend='ninfer', QueryPeakPercent=50))
+        for percent in (None, 0, 25, 50, 75, 100):
+            parameters = base.copy()
+            if percent is not None:
+                parameters['QueryPeakPercent'] = percent
+            plan = build_plan(dict(schema_version=1, parameters=parameters), self.root, platform='linux')
+            value = 50 if percent is None else percent
+            for source, flag in (('argv', '--query-peak-percent'), ('native_argv', '--kvmem-query-peak-percent')):
+                args = plan[source]
+                self.assertEqual(args.count(flag), 1)
+                self.assertEqual(args[args.index(flag)+1], str(value))
+            self.assertEqual(plan['resolved_scoring']['query_peak_percent'], value)
+
     def plan(self, **settings):
         parameters = dict(Backend='polystrata', Model=str(self.model), Gpu='GPU-b3daa19c59249446')
         parameters.update(settings)

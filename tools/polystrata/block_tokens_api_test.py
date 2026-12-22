@@ -83,6 +83,7 @@ def main():
             assert 'replay=1' in text,text
             forwarded=(a.out/'server.log').read_text(encoding='utf-8',errors='replace')
             assert f'KVMEM_BLOCKS block_tokens={a.block_tokens}' in forwarded,forwarded
+            assert 'KVMEM_QUERY_AGGREGATION mode=quota peak_percent=50' in forwarded,forwarded
             result.update(status='pass',cached_tokens=cached,question_native_spans=spans,startup_block_confirmed=True)
         except Exception as e:
             result.update(status='fail',error=str(e));raise

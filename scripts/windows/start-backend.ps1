@@ -91,6 +91,7 @@ param(
     [ValidateRange(0.0, 1.0)][double]$LrfuLambda = 0.5,
     [ValidateScript({ $_ -gt 0 -and $_ -le 1 })][double]$LrfuTopFraction = 0.9,
     [ValidateSet('mean', 'max')][string]$ScoreAggregation = 'mean',
+    [ValidateRange(0,100)][int]$QueryPeakPercent,
     [string]$DiskPath,
     [ValidateRange(0, 1048576)][int]$DiskMiB = 4096,
     [AllowEmptyCollection()][AllowEmptyString()][string[]]$WorkerArgs = @(),
@@ -165,6 +166,9 @@ if ($Backend -ne 'ninfer' -and $PSBoundParameters.ContainsKey('CheckpointExtraRe
 if ($Backend -eq 'ninfer' -and $CheckpointExtraRecomputeTokens -gt 0 -and
     $env:KVMEM_CHECKPOINT_MIN_GAP -and $env:KVMEM_CHECKPOINT_MIN_GAP.Trim() -notin @('', '0')) {
     throw 'CheckpointExtraRecomputeTokens requires KVMEM_CHECKPOINT_MIN_GAP=0'
+}
+if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('QueryPeakPercent')) {
+    throw 'QueryPeakPercent requires PolyStrata'
 }
 if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('BlockTokens')) {
     throw '-BlockTokens configures PolyStrata in this launcher'

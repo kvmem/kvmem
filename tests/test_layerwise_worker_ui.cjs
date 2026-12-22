@@ -122,6 +122,49 @@ async function main(){
     assert.equal(await page.inputValue(selector('DraftTokens')),'');
     assert.equal(await page.locator(selector('DraftTokens')).evaluate(e=>e.validity.valueMissing),true);
     checks.push('missing new-mode draft width remains explicit and required');
+    assert.equal(await page.locator(selector('QueryPeakPercent')).count(),0);
+    info.backends=['polystrata'];info.native_options={polystrata:[]};
+    info.backend_capabilities={polystrata:{}};
+    info.draft.parameters={Backend:'polystrata',Worker:'worker-a',Model:'model.gguf',Gpu:gpu,
+      RecallStrategy:'legacy',SpeculativeMode:'none',KvType:'q8_0',Context:8192,Budget:4096,
+      Reserve:2048,Prefill:1024,HostMiB:8192,MaxTokens:128,Concurrency:1,CacheMinTokens:0};
+    Object.assign(profile,{qsa_indexer:true,indexer_half_life:true,kv_formats:['q8_0'],model_architectures:['qwen4exp']});
+    await page.reload();
+    const quota=page.locator(selector('QueryPeakPercent')),aggregation=page.locator(selector('QueryAggregation'));
+    await quota.waitFor({state:'attached'});
+    assert.equal(await quota.inputValue(),'50');
+    assert.equal(await aggregation.inputValue(),'quota');
+    await fill('QueryPeakPercent','25');
+    assert.match(await page.textContent('[data-query-quota-summary]'),/75%.*25%/);
+    for(const [choice,value] of [['native','0'],['peak','100'],['quota','25']]){
+      await aggregation.selectOption(choice,{force:true});
+      assert.equal(await quota.inputValue(),value);
+      assert.equal(await quota.evaluate(e=>e.closest('label').hidden),choice!=='quota');
+    }
+    await fill('QueryPeakPercent','101');
+    assert.equal(await quota.evaluate(e=>e.validity.rangeOverflow),true);
+    await fill('QueryPeakPercent','25');
+    await page.selectOption(selector('ScoreAggregation'),'max',{force:true});
+    assert.equal(await quota.isDisabled(),true);
+    await page.selectOption(selector('ScoreAggregation'),'mean',{force:true});
+    assert.equal(await quota.isEnabled(),true);
+    assert.equal(await quota.inputValue(),'25');
+    await page.locator('[data-action=preview]').click({force:true});
+    for(let attempt=0;previews.length<2&&attempt<40;attempt++)await page.waitForTimeout(25);
+    assert.equal(previews.length,2);
+    assert.equal(previews[1].parameters.QueryPeakPercent,25);
+    assert.equal(previews[1].parameters.QueryAggregation,undefined);
+    await page.waitForFunction(()=>document.querySelector('[data-recall-quick=qsa]')?.disabled===false);
+    for(const [key,enabled] of [['mean',false],['qsa',true],['legacy',true]]){
+      await page.locator('[data-recall-quick='+key+']').evaluate(button=>button.click());
+      assert.equal(await quota.isEnabled(),enabled);
+      assert.equal(await quota.inputValue(),'25');
+    }
+    info.draft.parameters.QueryPeakPercent=75;
+    await page.reload();
+    await quota.waitFor({state:'attached'});
+    assert.equal(await quota.inputValue(),'75');
+    checks.push('PolyStrata Query quota defaults, custom split, endpoints, limits and restored draft');
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({status:'PASS',scope:'offline actual UI DOM; no model or GPU',browser:browser.version(),checks},null,2));
   } finally {if(releaseHeld)releaseHeld();await browser.close();}
