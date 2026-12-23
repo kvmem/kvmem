@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "0991931d50d61f658a2eed117c8411815fede60b",
+    "patched_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
     "patches": [
       {
         "id": "kvmem",
@@ -122,6 +122,14 @@
         ],
         "after_tree": "0991931d50d61f658a2eed117c8411815fede60b",
         "source": "Muse Glimmer 1.5 30B NoPE sparse attention for frozen KVQSA routers (disabled automatically under KVMem iSWA offload)."
+      },
+      {
+        "id": "glimmer-mmproj-alias",
+        "path": "backends/patches/llamacpp-glimmer-mmproj-alias.patch",
+        "sha256": "a045831dd7d36691457ea51045e37c4c0b116b71c1fb296dee4f2f2ad8ec781a",
+        "requires": [],
+        "after_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
+        "source": "Accept clip.vision.projector_type='muse-glimmer-1.5' emitted by Meta official and community Muse Glimmer 1.5 mmproj GGUFs."
       }
     ]
   },
