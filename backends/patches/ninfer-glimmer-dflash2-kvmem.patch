@@ -1,0 +1,262 @@
+diff --git a/src/runtime/engine/muse_glimmer_core.cpp b/src/runtime/engine/muse_glimmer_core.cpp
+index 28cb96c..1df2b5f 100644
+--- a/src/runtime/engine/muse_glimmer_core.cpp
++++ b/src/runtime/engine/muse_glimmer_core.cpp
+@@ -7,6 +7,7 @@
+ #include "models/expert_parallel.h"
+ #include "models/kv_storage_name.h"
+ #include "models/muse_glimmer/kv_format.h"
++#include "runtime/contract/dflash_conditioning.h"
+ #include "runtime/contract/lookup_draft.h"
+ #include "runtime/engine/cuda_graph_mode.h"
+ #include "runtime/engine/diagnostics.h"
+@@ -230,11 +231,19 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
+         executor.sink_tokens = options.kvmem.sink_tokens;
+         executor.recent_tokens = options.kvmem.recent_tokens;
+         executor.reserve_tokens = options.kvmem.reserve_tokens;
+-        if (options.tensor_parallel || dflash2 ||
+-            options.kv_cache != KvCacheStorage::BFloat16) {
+-            throw std::invalid_argument(
+-                "Muse Glimmer KVMem requires single-GPU F16 KV "
+-                "without DFlash2");
++        if (options.tensor_parallel || options.kv_cache != KvCacheStorage::BFloat16) {
++            throw std::invalid_argument("Muse Glimmer KVMem requires single-GPU F16 KV");
++        }
++        if (dflash2 && options.kvmem.recall_strategy != kvmem::RecallStrategy::Layerwise) {
++            const std::uint32_t draft_ring = model->dflash2_config()->sliding_window;
++            const std::uint32_t effective_recent = dflash2_kvmem_recent_tokens(
++                options.kvmem, options.speculative.backend, draft_ring, true);
++            if (effective_recent != options.kvmem.recent_tokens) {
++                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
++                                   "KVMEM_DFLASH_RECENT requested=%u effective=%u ring=%u",
++                                   options.kvmem.recent_tokens, effective_recent, draft_ring);
++            }
++            executor.recent_tokens = effective_recent;
+         }
+         executor.kvmem_host_bytes      = options.kvmem.host_bytes;
+         executor.kvmem_selected_tokens = options.kvmem.selected_tokens;
+diff --git a/src/models/muse_glimmer/kernels.cu b/src/models/muse_glimmer/kernels.cu
+index 2ea4831..0b5511f 100644
+--- a/src/models/muse_glimmer/kernels.cu
++++ b/src/models/muse_glimmer/kernels.cu
+@@ -429,7 +429,10 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
+     const int position = a.positions[b];
+     const int sequence = a.sequences[b];
+     const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
+-    const int n_all    = a.route ? a.route[0] : position + 1 - lo_all;
++    const int n_all    = a.route
++                             ? (a.route_gathered ? a.route[0] + (position - a.positions[0])
++                                                 : a.route[0])
++                             : position + 1 - lo_all;
+     const int active   = decode_active_splits(n_all, a.splits);
+     if (split >= active) { return; }
+     const int chunk = ((n_all + active - 1) / active + kTile - 1) / kTile * kTile;
+@@ -574,7 +577,11 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
+     const std::int64_t first = (std::int64_t(b) * a.query_heads + head) * a.splits;
+     const int position = a.positions[b];
+     const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
+-    const int active   = decode_active_splits(a.route ? a.route[0] : position + 1 - lo_all, a.splits);
++    const int n_all    = a.route
++                             ? (a.route_gathered ? a.route[0] + (position - a.positions[0])
++                                                 : a.route[0])
++                             : position + 1 - lo_all;
++    const int active   = decode_active_splits(n_all, a.splits);
+     __shared__ float weight[kCombineThreads];
+     __shared__ float max_s, inv_l;
+     const int s0   = threadIdx.x;
+diff --git a/src/models/muse_glimmer/executor.cpp b/src/models/muse_glimmer/executor.cpp
+index 39c15de..ceb65d8 100644
+--- a/src/models/muse_glimmer/executor.cpp
++++ b/src/models/muse_glimmer/executor.cpp
+@@ -378,6 +378,7 @@ struct Executor::Impl {
+     bool resident_dirty          = false;
+     uint32_t resident_tail_start = 0;
+     DeviceBuffer d_compact_slot, d_mat_pos;
++    std::vector<std::int32_t> verify_tokens_buf;
+ 
+     size_t route_words() const { return (mean_pages * 64 + generation_window) / 4 + 2; }
+ 
+@@ -470,7 +471,7 @@ struct Executor::Impl {
+     }
+ 
+     void ensure_decode_room(uint32_t position) {
+-        if (position % 64 || position / 64 < tail_page + generation_window / 64) return;
++        if (position / 64 < tail_page + generation_window / 64) return;
+         flush_resident_tail(position);
+         for (auto& v : active) {
+             for (auto page = tail_page; page < position / 64; ++page) v.pages.push_back(page);
+@@ -1009,7 +1010,7 @@ struct Executor::Impl {
+             throw std::invalid_argument(
+                 "This build has no KVQSA router; apply ninfer-glimmer-kvqsa.patch for QSA");
+         if (host_kv) {
+-            if (options.sequences != 1 || model.ranks() != 1 || verify_drafts || options.dflash2 ||
++            if (options.sequences != 1 || model.ranks() != 1 ||
+                 kv.sealed() || kv.quantized() || hidden != 6656 || head_dim != 128 ||
+                 config.full_attention.size() != 52 || options.kvmem_selected_tokens % 64 ||
+                 options.kvmem_selected_tokens < 128 || options.reserve_tokens < 64 ||
+@@ -1021,7 +1022,7 @@ struct Executor::Impl {
+                     throw std::invalid_argument("Unexpected Glimmer layer map");
+             mean_pages = std::min(options.kvmem_selected_tokens / 64, unsigned(global_slots / 64));
+             generation_window  = std::min(options.reserve_tokens, unsigned(global_slots));
+-            gather_slots = mean_pages * 64 + generation_window;
++            gather_slots = mean_pages * 64 + generation_window + int(verify_drafts);
+             gather_head_stride = std::int64_t(gather_slots) * head_dim;
+             selected_ids.resize(route_words()*(options.per_layer?13:1));
+             mean_ids = DeviceBuffer(selected_ids.size() * sizeof(int));
+@@ -1331,7 +1332,7 @@ struct Executor::Impl {
+                     p.res_v.fill(0);
+                     kv_bytes += 2 * res_bytes;
+                 }
+-                d_compact_slot = DeviceBuffer(sizeof(int));
++                d_compact_slot = DeviceBuffer(std::size_t(verify_drafts + 1) * sizeof(int));
+                 d_mat_pos      = DeviceBuffer(sizeof(int));
+                 d_compact_slot.fill(0);
+                 d_mat_pos.fill(0);
+@@ -2032,6 +2033,11 @@ struct Executor::Impl {
+              std::find(branches.begin(), branches.end(), 0U) != branches.end())) {
+             throw std::invalid_argument("muse_glimmer forward_branches: invalid branches");
+         }
++        if (mean_pages && !active.empty() && positions[sequence] > 0 && branches.empty() &&
++            logit_rows <= 1) {
++            for (int i = 0; i < t; ++i) { decode({&sequence, 1}, tokens.subspan(i, 1)); }
++            return;
++        }
+         std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
+                                                 .first      = positions[sequence],
+                                                 .t          = t,
+@@ -2953,8 +2959,40 @@ struct Executor::Impl {
+         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
+         stage(tokens, pos, seq);
+         const bool one = n == 1;
+-        run_graph((one || !kv.sealed() ? kVerifyKey : kSealedVerifyKey) + std::uint32_t(rows),
+-                  [&] { decode_body(rows, false, one); });
++        if (mean_pages) {
++            if (!one || active.empty()) {
++                throw std::logic_error("Glimmer verify without a committed prompt");
++            }
++            ensure_decode_room(pos[0]);
++            if (resident_dirty) {
++                materialize_resident(std::uint32_t(pos[0]));
++                resident_dirty = false;
++            }
++            const int base = int(tail_page) * 64;
++            const int keep = std::min(base, mean_pages * 64);
++            std::vector<int> compact_slots(rows);
++            for (int i = 0; i < rows; ++i) {
++                compact_slots[i] = keep + (pos[i] - base);
++            }
++            CUDA_CHECK(cudaMemcpyAsync(d_compact_slot.p, compact_slots.data(),
++                                       compact_slots.size() * sizeof(int),
++                                       cudaMemcpyHostToDevice, stream));
++            verify_tokens_buf.assign(tokens.begin(), tokens.end());
++            auto probe = kvmem::accepted_output_samples(output_state, tokens.data(), rows,
++                                                        open_id, close_id);
++            sampling   = !probe.rows.empty();
++            if (sampling) {
++                decode_body(rows, false, one);
++            } else {
++                run_graph((one || !kv.sealed() ? kVerifyKey : kSealedVerifyKey) +
++                              std::uint32_t(rows),
++                          [&] { decode_body(rows, false, one); });
++            }
++            sampling = false;
++        } else {
++            run_graph((one || !kv.sealed() ? kVerifyKey : kSealedVerifyKey) + std::uint32_t(rows),
++                      [&] { decode_body(rows, false, one); });
++        }
+         verify_widths = std::move(row_widths);
+     }
+ 
+@@ -2978,6 +3016,14 @@ struct Executor::Impl {
+             seal_rows(s, positions[s], positions[s] + kept[j]);
+             positions[s] += kept[j];
+         }
++        if (mean_pages && !verify_tokens_buf.empty()) {
++            const std::uint32_t accepted = std::min<std::uint32_t>(
++                kept[0], std::uint32_t(verify_tokens_buf.size()));
++            output_state = kvmem::accepted_output_samples(output_state, verify_tokens_buf.data(),
++                                                          accepted, open_id, close_id)
++                               .state;
++            verify_tokens_buf.clear();
++        }
+         verify_widths.clear();
+     }
+ 
+@@ -3030,6 +3076,7 @@ struct Executor::Impl {
+         forward(0, prompt, 1);
+         if (options.fast_prefill) {
+             positions[0] = 0;
++            reset_kvmem();
+             const std::vector<std::int32_t> wide(
+                 std::min<std::uint32_t>(options.prefill_chunk, kNarrowPassRows + 1), 2);
+             forward(0, wide, 1);
+@@ -3067,6 +3114,7 @@ struct Executor::Impl {
+             }
+         }
+         CUDA_CHECK(ninfer::wait_for_stream(stream));
++        reset_kvmem();
+         if (pages) {
+             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
+         }
+@@ -3673,11 +3721,43 @@ std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_dr
+ 
+ void Executor::verify(std::span<const std::uint32_t> sequences,
+                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
++    if (!lanes_.empty()) {
++        const int n = int(sequences.size());
++        if (n <= 0 || (widths.empty() && tokens.size() % sequences.size() != 0) ||
++            (!widths.empty() && widths.size() != sequences.size())) {
++            throw std::invalid_argument("muse_glimmer verify: invalid call");
++        }
++        std::vector<std::uint32_t> row_widths(widths.begin(), widths.end());
++        if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
++        const std::uint32_t zero = 0;
++        std::size_t offset       = 0;
++        for (int i = 0; i < n; ++i) {
++            const std::uint32_t w = row_widths[i];
++            if (offset + w > tokens.size()) {
++                throw std::invalid_argument("muse_glimmer verify: invalid width");
++            }
++            auto& l = lane(sequences[i]);
++            l.verify({&zero, 1}, tokens.subspan(offset, w), {&w, 1});
++            publish_row(l, std::uint32_t(offset), w);
++            offset += w;
++        }
++        return;
++    }
+     each_rank([&](Impl& impl) { impl.verify(sequences, tokens, widths); }, true);
+ }
+ 
+ void Executor::commit(std::span<const std::uint32_t> sequences,
+                       std::span<const std::uint32_t> kept) {
++    if (!lanes_.empty()) {
++        if (kept.size() != sequences.size()) {
++            throw std::invalid_argument("muse_glimmer commit: invalid call");
++        }
++        const std::uint32_t zero = 0;
++        for (std::size_t i = 0; i < sequences.size(); ++i) {
++            lane(sequences[i]).commit({&zero, 1}, kept.subspan(i, 1));
++        }
++        return;
++    }
+     each_rank([&](Impl& impl) { impl.commit(sequences, kept); }, false);
+ }
+ 
+@@ -3685,6 +3765,17 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
+                      std::span<const std::int32_t> anchors, std::uint32_t k,
+                      std::span<std::int32_t> drafts, std::span<float> confidence,
+                      std::span<const ops::SamplingConfig> samplers) {
++    if (!lanes_.empty()) {
++        const std::uint32_t zero = 0;
++        for (std::size_t i = 0; i < sequences.size(); ++i) {
++            const auto s_span =
++                samplers.empty() ? std::span<const ops::SamplingConfig>{} : samplers.subspan(i, 1);
++            lane(sequences[i])
++                .draft({&zero, 1}, anchors.subspan(i, 1), k, drafts.subspan(i * k, k),
++                       confidence.subspan(i * k, k), s_span);
++        }
++        return;
++    }
+     if (team_) {
+         const RankBinding bind(impl_->device, 0);
+         impl_->draft(sequences, anchors, k, drafts, confidence, samplers);
