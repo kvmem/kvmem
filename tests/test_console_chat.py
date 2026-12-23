@@ -154,4 +154,26 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(result['effective']['max_tokens'],48);self.assertFalse(result['effective']['enable_thinking']);self.assertTrue(result['effective']['preserve_thinking'])
         self.assertEqual(result['history_export_url'],'http://localhost:99/kvmem-history-export')
 
+    def test_llamacpp_reasoning_efforts_filtered_by_chat_template_caps(self):
+        state={'state':'ready','instance':'one','url':'http://localhost:99',
+               'active_config':{'parameters':{'Backend':'llamacpp','ReasoningEffort':'xhigh'}}}
+        props={'model_alias':'coder393','default_generation_settings':{'n_ctx':65536,'params':{}},
+               'chat_template_caps':{'supports_reasoning_effort':True,
+                                     'reasoning_effort_levels':['low','medium','high'],
+                                     'reasoning_effort_rejected':['minimal','xhigh','max']}}
+        result=context_payload(state,props)
+        self.assertEqual(result['capabilities']['efforts'],['low','medium','high'])
+        self.assertEqual(result['effective']['reasoning_effort'],'high')
+
+        props_none={'model_alias':'plain','default_generation_settings':{'n_ctx':8192,'params':{}},
+                    'chat_template_caps':{'supports_reasoning_effort':False,
+                                          'reasoning_effort_levels':[]}}
+        result_none=context_payload(state,props_none)
+        self.assertEqual(result_none['capabilities']['efforts'],[])
+        self.assertNotIn('reasoning_effort',result_none['effective'])
+
+        props_legacy={'model_alias':'legacy','default_generation_settings':{'n_ctx':8192,'params':{}}}
+        result_legacy=context_payload(state,props_legacy)
+        self.assertEqual(result_legacy['capabilities']['efforts'],['minimal','low','medium','high','xhigh','max'])
+
 if __name__=='__main__':unittest.main()

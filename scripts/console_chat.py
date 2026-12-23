@@ -137,10 +137,33 @@ def context_payload(state, props, settings=None, model_efforts=None):
             if eff_val not in (None, 'none', 'default') and eff_val not in poly_efforts:
                 default_lv = (model_efforts or {}).get('default') if isinstance(model_efforts, dict) else None
                 effective['reasoning_effort'] = default_lv if default_lv in poly_efforts else poly_efforts[0]
+    default_efforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+    llama_efforts = None
+    if backend == 'llamacpp':
+        template_caps = props.get('chat_template_caps') or {}
+        levels = template_caps.get('reasoning_effort_levels')
+        rejected = template_caps.get('reasoning_effort_rejected')
+        if isinstance(levels, list) and levels:
+            llama_efforts = [str(v) for v in levels]
+        elif template_caps.get('supports_reasoning_effort') is False:
+            llama_efforts = []
+        elif isinstance(rejected, list) and rejected:
+            rejected_set = {str(v) for v in rejected}
+            llama_efforts = [v for v in default_efforts if v not in rejected_set]
+        if llama_efforts is not None:
+            if not llama_efforts:
+                effective.pop('reasoning_effort', None)
+                sources.pop('reasoning_effort', None)
+            else:
+                eff_val = effective.get('reasoning_effort')
+                if eff_val not in (None, 'none', 'default') and eff_val not in llama_efforts:
+                    effective['reasoning_effort'] = (
+                        llama_efforts[-1] if eff_val in ('xhigh', 'max') else llama_efforts[0]
+                    )
     capabilities = {'thinking': True, 'budget': True,
                     'preserve': backend in ('ninfer','polystrata','llamacpp'),
                     'efforts': poly_efforts if backend == 'polystrata' else
-                               ['minimal','low','medium','high','xhigh','max'],
+                               (llama_efforts if llama_efforts is not None else default_efforts),
                     'vision': bool(props.get('modalities', {}).get('vision', native.get('vision', False))),
                     'tools': False}
     if backend == 'radiance' and settings:
