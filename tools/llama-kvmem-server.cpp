@@ -1459,8 +1459,13 @@ int main(int argc, char ** argv) {
         }
     }
     st.vocab = llama_model_get_vocab(st.model);
+    json chat_template_caps = json::object();
     try {
         st.tmpls = common_chat_templates_init(st.model, chat_template);
+        if (st.tmpls) {
+            chat_template_caps = json::parse(common_chat_templates_get_caps(st.tmpls.get()).dump());
+            kvmem_resolve_default_effort(chat_template_caps, st.template_kwargs);
+        }
     } catch (const std::exception & e) {
         fprintf(stderr, "invalid chat template: %s\n", e.what());
         return 1;
@@ -1769,12 +1774,6 @@ int main(int argc, char ** argv) {
         const llama_token eos_id = llama_vocab_eos(st.vocab);
         if (bos_id >= 0) bos_token_str = token_piece(st.vocab, bos_id);
         if (eos_id >= 0) eos_token_str = token_piece(st.vocab, eos_id);
-    }
-    json chat_template_caps = json::object();
-    if (st.tmpls) {
-        // v0.9.0 caps: common_json object, walk insertion order and convert for nlohmann
-        const common_json caps = common_chat_templates_get_caps(st.tmpls.get());
-        chat_template_caps = json::parse(caps.dump());
     }
     json props = {
         // upstream get_res_props fields
@@ -2093,7 +2092,14 @@ int main(int argc, char ** argv) {
             formatted = common_chat_templates_apply(preparation_templates.get(), inputs);
         } catch (const std::exception & e) {
             res.status = 400;
-            res.set_content(json{{"error", std::string("chat template: ") + e.what()}}.dump(), "application/json");
+            std::string message = std::string("chat template: ") + e.what();
+            const auto levels = chat_template_caps.find("reasoning_effort_levels");
+            const auto effort = cr.template_kwargs.find("reasoning_effort");
+            if (levels != chat_template_caps.end() && !levels->empty() && effort != cr.template_kwargs.end()
+                    && std::find(levels->begin(), levels->end(), json::parse(effort->second)) == levels->end()) {
+                message += ". Supported reasoning_effort values: " + levels->dump();
+            }
+            res.set_content(json{{"error", message}}.dump(), "application/json");
             return;
         }
         const std::string prompt = formatted.prompt.str();
