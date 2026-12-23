@@ -139,7 +139,7 @@
     "base_commit": "474a055cb43a3327ef132fbf3a3e3333b9585fa7",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Rebased KVMem NInfer integration stack (18 patches consolidated) onto iamwavecut/ninfer-all 2026-12-19.11 (474a055c); verify patch and prepared tree.",
-    "patched_tree": "7c1b1fb22ed93908a49eb3a5839fcc7e31f4edd4",
+    "patched_tree": "4130ad20a5a77aa297b2211f718eb3c321a1413d",
     "patches": [
       {
         "id": "kvmem-2026-12-19",
@@ -158,6 +158,16 @@
         ],
         "after_tree": "7c1b1fb22ed93908a49eb3a5839fcc7e31f4edd4",
         "source": "Muse Glimmer 1.5 30B legacy KVMem Host KV with Mean-K retrieval; no KVQSA router."
+      },
+      {
+        "id": "adaptive-recall",
+        "path": "backends/patches/ninfer-adaptive-recall.patch",
+        "sha256": "92b0f69571369daa76b0b642dcef63b75b08f880c45e2830f58daa7569cbe42c",
+        "requires": [
+          "glimmer-kvmem"
+        ],
+        "after_tree": "4130ad20a5a77aa297b2211f718eb3c321a1413d",
+        "source": "Opt-in adaptive recall with temporal retention for single-lane eager Legacy decoding."
       }
     ]
   },
