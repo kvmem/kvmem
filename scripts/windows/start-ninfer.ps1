@@ -75,12 +75,20 @@ param(
     [Parameter(ValueFromRemainingArguments=$true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$WorkerArgsTail = @()
 )
 $ErrorActionPreference = 'Stop'
-if ($RecallStrategy -eq 'layerwise') {
-    # A new strategy starts with ordinary text generation. Preserve every
-    # explicitly supplied draft/vision choice for the actual worker gate.
+. (Join-Path $PSScriptRoot 'native-process.ps1')
+if (!$Model) { $Model = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../model.ninfer')) }
+$glimmer = Get-KVMemGlimmerComponents $Model
+if ($glimmer) {
+    if (!$PSBoundParameters.ContainsKey('KvType')) { $KvType = 'bf16' }
+    if (!$PSBoundParameters.ContainsKey('VisionResidency')) { $VisionResidency = 'resident' }
+}
+if ($glimmer -or $RecallStrategy -eq 'layerwise') {
+    # Start with ordinary text generation, preserving explicit draft/vision choices.
     foreach ($entry in @{MtpDrafts=0;AdaptiveMtp=$false;NgramDrafts=0;Vision=$false}.GetEnumerator()) {
         if (!$PSBoundParameters.ContainsKey($entry.Key)) { Set-Variable -Name $entry.Key -Value $entry.Value }
     }
+}
+if ($RecallStrategy -eq 'layerwise') {
     $requestedMode = if ($SpeculativeMode) { $SpeculativeMode } elseif ($MtpDrafts -gt 0) { 'mtp' } else { 'none' }
     if ($requestedMode -ne 'none') {
         if (!$PSBoundParameters.ContainsKey('DraftTokens') -and !$PSBoundParameters.ContainsKey('MtpDrafts')) {
@@ -90,7 +98,6 @@ if ($RecallStrategy -eq 'layerwise') {
         if ($requestedWidth -lt 1) { throw 'Layerwise speculative draft width must be positive' }
     }
 }
-. (Join-Path $PSScriptRoot 'native-process.ps1')
 $resolvedArgs = Resolve-KVMemWorkerArgs $PSBoundParameters $WorkerArgsTail
 $forward = @{}
 foreach ($entry in $PSBoundParameters.GetEnumerator()) { $forward[$entry.Key] = $entry.Value }
@@ -116,5 +123,5 @@ if ($PSBoundParameters.ContainsKey('SpeculativeMode')) {
 }
 if ($PSBoundParameters.ContainsKey('DraftTokens') -and !$PSBoundParameters.ContainsKey('MtpDrafts')) { $null = $forward.Remove('MtpDrafts') }
 if ($PSBoundParameters.ContainsKey('DraftPolicy') -and !$PSBoundParameters.ContainsKey('AdaptiveMtp')) { $null = $forward.Remove('AdaptiveMtp') }
-if (!$forward.ContainsKey('Model')) { $forward['Model'] = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../model.ninfer')) }
+if (!$forward.ContainsKey('Model')) { $forward['Model'] = $Model }
 & (Join-Path $PSScriptRoot 'start-backend.ps1') @forward

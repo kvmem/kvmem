@@ -10,6 +10,23 @@ try {
         [IO.File]::WriteAllText((Join-Path $testDir $name), 'dry-run fixture')
     }
     $common = @{ Worker = (Join-Path $testDir 'worker.exe'); Gpu = 'GPU-test'; DryRun = $true; WarningAction = 'SilentlyContinue' }
+    $glimmerModel = Join-Path $testDir 'unnamed.ninfer'
+    $directory = [Text.Encoding]::UTF8.GetBytes('{"components":{"text":{"config":{"architectures":["MuseGlimmerForCausalLM"]}},"dflash2":{"config":{"architectures":["MuseGlimmerDFlash2"]}}}}')
+    [IO.File]::WriteAllBytes($glimmerModel, [byte[]](78,73,78,70,69,82,0,3) + [BitConverter]::GetBytes([uint64]$directory.Length) + [byte[]]::new(16) + $directory)
+    $shortcut = Join-Path $PSScriptRoot 'start-ninfer.ps1'
+    $plain = & $shortcut @common -Model $glimmerModel | ConvertFrom-Json
+    $draft = & $launcher @common -Backend ninfer -Model $glimmerModel -SpeculativeMode dflash2 | ConvertFrom-Json
+    foreach ($item in @($plain,$draft)) {
+        if ($item.argv[[array]::IndexOf($item.argv,'--kv-dtype')+1] -ne 'bf16' -or $item.argv -contains '--vision') {
+            throw 'Glimmer needs bf16 and no implicit CPU vision'
+        }
+    }
+    if ($plain.argv[[array]::IndexOf($plain.argv,'--spec')+1] -ne 'none' -or
+        $draft.argv[[array]::IndexOf($draft.argv,'--spec')+1] -ne 'dflash2') { throw 'Glimmer draft mode mismatch' }
+    foreach ($invalid in @(@{KvType='int8'},@{FastPrefill=$true},@{SpeculativeMode='mtp'},@{Vision=$true;VisionResidency='cpu'})) {
+        try { & $shortcut @common -Model $glimmerModel @invalid; throw 'Accepted incompatible settings' }
+        catch { if ($_.Exception.Message -notmatch 'Muse Glimmer') { throw } }
+    }
     $template = Join-Path $testDir 'chat template.jinja'
     [IO.File]::WriteAllText($template, 'test template')
     foreach ($backend in 'llamacpp', 'ninfer') {

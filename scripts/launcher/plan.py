@@ -287,6 +287,13 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     tokens = token_settings(backend, p, supplied=supplied)
     p.update(tokens['effective'])
     _speculative(p, supplied)
+    if backend == 'ninfer':
+        from model_health import glimmer_checks, glimmer_components
+        components = glimmer_components(p['Model'])
+        if components is not None:
+            for _, _, message, _, _ in glimmer_checks(p, p['SpeculativeMode'], components):
+                raise ValueError(message)
+            p['KvType'] = 'bf16'
     p['KvType'] = p.get('KvType') or ('int8' if backend == 'ninfer' else 'q8_0')
     argv = [p['Worker']]
 
