@@ -17,7 +17,7 @@ MAX_DIRECTORY = 16 * 1024 * 1024
 MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
-FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
+FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
           'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType', 'DraftVocabFile', 'BatchMtpCap',
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
@@ -376,6 +376,54 @@ def _align_up(value, alignment):
     return (value + alignment - 1) & ~(alignment - 1)
 
 
+GLIMMER_ARCHITECTURE = 'MuseGlimmerForCausalLM'
+
+
+def glimmer_components(path):
+    """Probe only the v3 directory. Unknown files keep the generic launch path."""
+    from model_health_ninfer.framing import HEADER, MAGIC
+    try:
+        with Path(path).open('rb') as stream:
+            magic, size, _ = HEADER.unpack(stream.read(HEADER.size))
+            if magic != MAGIC or not 0 < size <= MAX_DIRECTORY:
+                return None
+            raw = stream.read(size)
+        if len(raw) != size:
+            return None
+        components = json.loads(raw)['components']
+        if components['text']['config']['architectures'] == [GLIMMER_ARCHITECTURE]:
+            return components
+    except (OSError, struct.error, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def glimmer_checks(parameters, mode, components):
+    def matches(name, architecture):
+        component = components.get(name)
+        config = component.get('config') if isinstance(component, dict) else None
+        return isinstance(config, dict) and config.get('architectures') == [architecture]
+
+    if ',' in parameters.get('Gpu', '') or parameters.get('TensorParallel'):
+        yield ('glimmer_gpu', 'Muse Glimmer 的 KVMem 模式仅支持单卡',
+               'Muse Glimmer KVMem requires a single GPU', 'Gpu', None)
+    if parameters.get('KvType') not in (None, '', 'bf16') or parameters.get('FastPrefill'):
+        yield ('glimmer_kv', 'Muse Glimmer 需要 BF16 KV 并关闭快速预填充',
+               'Muse Glimmer requires bf16 KV with FastPrefill off', 'KvType / FastPrefill', None)
+    if mode not in ('none', 'dflash2'):
+        yield ('glimmer_spec', 'Muse Glimmer 仅支持内置 DFlash2 或关闭推测解码',
+               'Muse Glimmer supports embedded DFlash2 or no speculation', 'SpeculativeMode', 'disable_speculative')
+    elif mode == 'dflash2' and not matches('dflash2', 'MuseGlimmerDFlash2'):
+        yield ('no_draft', '模型缺少匹配的 Muse Glimmer DFlash2 组件',
+               'Muse Glimmer requires an embedded DFlash2 component', 'MuseGlimmerDFlash2', 'disable_speculative')
+    if parameters.get('Vision') and not matches('vision', 'MuseGlimmerVisionModel'):
+        yield ('no_vision', '模型缺少匹配的 Muse Glimmer 视觉组件',
+               'Muse Glimmer requires a compatible vision tower', 'MuseGlimmerVisionModel', 'disable_vision')
+    elif parameters.get('Vision') and parameters.get('VisionResidency') == 'cpu':
+        yield ('glimmer_vision', 'Muse Glimmer 图像编码器需使用 GPU 常驻或按需加载',
+               'Muse Glimmer vision requires resident or overlay placement', 'VisionResidency', 'disable_vision')
+
+
 def ninfer_pool_page_stride(layers, kv_heads, planes, page_tokens=NINFER_PAGE_TOKENS):
     if layers <= 0 or kv_heads <= 0 or not planes:
         return 0
@@ -510,7 +558,7 @@ def request_parameters(data):
     if p.get('Backend') not in {'llamacpp', 'ninfer', 'polystrata', 'radiance'}:
         raise ValueError('Unsupported inspection backend')
     for k, v in p.items():
-        if k in ('Vision', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
+        if k in ('Vision', 'FastPrefill', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
             valid = type(v) is bool
         elif k in ('MtpDrafts', 'DraftTokens', 'BatchMtpCap', 'Concurrency', 'RetainedSessions',
                    'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
@@ -1250,12 +1298,18 @@ class Inspection:
                 for role in ('tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'):
                     if role not in resources and not (role == 'chat_template.jinja' and self.p.get('ChatTemplateFile')):
                         self.check('missing_' + role, 'warning', '缺少文本资源', 'Text resource missing', role, 'config')
-                if self.p.get('Vision') and 'vision' not in components:
+                glimmer = self.report['model'].get('architecture_id') == GLIMMER_ARCHITECTURE
+                if not glimmer and self.p.get('Vision') and 'vision' not in components:
                     self.check('no_vision', 'error', '已启用图像，但模型没有视觉组件', 'Vision enabled but the model has no vision component', layer='config', fix='disable_vision')
                 mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
-                if mode in ('mtp','dflash2') and mode not in components:
+                if glimmer:
+                    self.report['model']['kv_types'] = ['bf16']
+                    for code, zh, en, detail, fix in glimmer_checks(self.p, mode, components):
+                        self.check(code, 'error', zh, en, detail, 'config', fix)
+                elif mode in ('mtp','dflash2') and mode not in components:
                     self.check('no_draft', 'error', '模型缺少所选推测解码组件', 'Selected speculative component missing', mode, 'config', 'disable_speculative')
-                capacity = estimate_ninfer_host_kv_capacity(components, self.p)
+                capacity = estimate_ninfer_host_kv_capacity(components,
+                    dict(self.p, KvType='bf16') if glimmer else self.p)
                 if capacity is not None:
                     self.report['model']['host_kv_capacity'] = capacity
                     tag = capacity['kv_type'] + (

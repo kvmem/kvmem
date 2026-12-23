@@ -44,6 +44,42 @@ static common_chat_params render(const common_chat_templates * tmpls, const nloh
     return common_chat_templates_apply(tmpls, inputs);
 }
 
+static void test_default_effort() {
+    using json = nlohmann::json;
+    const std::string source = R"JINJA({% set effort = reasoning_effort | default('medium') %}{% if effort not in ['low','medium','high','xhigh'] %}{{ raise_exception('unsupported effort') }}{% endif %}{{ effort }}:{{ messages[0]['content'] }})JINJA";
+    auto tmpls = common_chat_templates_init(nullptr, source);
+    const auto caps = json::parse(common_chat_templates_get_caps(tmpls.get()).dump());
+    CHECK(caps.at("reasoning_effort_levels") == json({"low","medium","high","xhigh"}));
+    bool thinking = true;
+    std::map<std::string, std::string> defaults;
+    std::string err;
+    CHECK(kvmem_chat_template_override({{"reasoning_effort","max"}}, thinking, defaults, err));
+    kvmem_resolve_default_effort(caps, defaults);
+    CHECK(defaults.at("reasoning_effort") == R"("xhigh")");
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user"; user.content = "Hello";
+    inputs.messages = {user};
+    inputs.chat_template_kwargs = defaults;
+    CHECK(common_chat_templates_apply(tmpls.get(), inputs).prompt.str().find("xhigh:Hello") != std::string::npos);
+    CHECK(kvmem_chat_template_override({{"reasoning_effort","low"}}, thinking, inputs.chat_template_kwargs, err));
+    CHECK(common_chat_templates_apply(tmpls.get(), inputs).prompt.str().find("low:Hello") != std::string::npos);
+    CHECK(defaults.at("reasoning_effort") == R"("xhigh")");
+    CHECK(kvmem_chat_template_override({{"reasoning_effort","max"}}, thinking, inputs.chat_template_kwargs, err));
+    CHECK(inputs.chat_template_kwargs.at("reasoning_effort") == R"("max")");
+    kvmem_resolve_default_effort(json::object(), defaults);
+    CHECK(defaults.at("reasoning_effort") == R"("xhigh")");
+    kvmem_resolve_default_effort({{"reasoning_effort_rejected", {"xhigh","max"}}}, defaults);
+    CHECK(defaults.at("reasoning_effort") == R"("high")");
+    defaults["reasoning_effort"] = R"("minimal")";
+    kvmem_resolve_default_effort(caps, defaults);
+    CHECK(defaults.at("reasoning_effort") == R"("low")");
+    kvmem_resolve_default_effort({{"supports_reasoning_effort", false}}, defaults);
+    CHECK(!defaults.count("reasoning_effort") && defaults.at("enable_thinking") == "true");
+    kvmem_resolve_default_effort(caps, defaults);
+    CHECK(!defaults.count("reasoning_effort"));
+}
+
 static void test_render() {
     const std::string source = R"JINJA({% if reasoning_effort is defined %}effort={{ reasoning_effort }};{% endif %}{% if flag is defined and flag is true %}typed-bool;{% endif %}{% if count is defined and count == 2 %}typed-number;{% endif %}{% for message in messages %}{{ '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %})JINJA";
     auto tmpls = common_chat_templates_init(nullptr, source);
@@ -55,6 +91,7 @@ static void test_render() {
 
 int main(int argc, char ** argv) {
     test_options();
+    test_default_effort();
     test_render();
     // Optional real GSQ model template extracted from its GGUF; no weights/GPU needed.
     if (argc > 1) {

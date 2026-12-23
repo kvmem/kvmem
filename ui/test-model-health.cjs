@@ -5,9 +5,10 @@ const {spawn,spawnSync}=require('node:child_process');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(__dirname,'..'),state=fs.mkdtempSync(path.join(os.tmpdir(),'kvmem-health-test-'));
 const python=process.env.PYTHON||'python',port=Number(process.env.CONSOLE_TEST_PORT||18437),base=`http://127.0.0.1:${port}`;
+const glimmer=path.join(state,'anonymous.ninfer');
 const model=path.join(state,'text.ninfer'),broken=path.join(state,'broken.ninfer'),worker=path.join(state,'worker.exe'),rad=path.join(state,'ordinary.rad');
 fs.writeFileSync(worker,'not executed');fs.writeFileSync(broken,'broken');
-const prepare=spawnSync(python,['-c',"import sys;from pathlib import Path;sys.path.insert(0,'tests');from test_model_health import ninfer;ninfer(Path(sys.argv[1]));sys.path.insert(0,'backends/radiance/tests');from draft_control_test import container;container(Path(sys.argv[2]),['dflash.fc.weight'],[('draft.architectures','DFlash2Model'),('draft.dflash_config.block_size','8'),('mtp_num_hidden_layers',1)])",model,rad],{cwd:root,encoding:'utf8',windowsHide:true});
+const prepare=spawnSync(python,['-c',"import sys;from pathlib import Path;sys.path.insert(0,'tests');from test_model_health import ninfer,glimmer;ninfer(Path(sys.argv[1]));glimmer(Path(sys.argv[3]));sys.path.insert(0,'backends/radiance/tests');from draft_control_test import container;container(Path(sys.argv[2]),['dflash.fc.weight'],[('draft.architectures','DFlash2Model'),('draft.dflash_config.block_size','8'),('mtp_num_hidden_layers',1)])",model,rad,glimmer],{cwd:root,encoding:'utf8',windowsHide:true});
 assert.equal(prepare.status,0,prepare.stderr);
 const ggufModels={
   qwen35moe:path.join(state,'moe.gguf'),
@@ -59,6 +60,17 @@ async function until(fn){for(let i=0;i<100;i++){try{if(await fn())return;}catch{
  await card.locator('[data-health-fix=disable_vision]').click();
  await until(async()=>await card.getAttribute('data-state')==='ready');
  assert.equal(await start.isEnabled(),true);
+ // A packed Muse architecture must narrow KV and disable the incompatible fast path.
+ await page.locator('[data-param=KvType]').evaluate(el=>{el.value='int8';el.dispatchEvent(new Event('change',{bubbles:true}));});
+ await page.locator('[data-param=FastPrefill]').evaluate(el=>{el.checked=true;el.dispatchEvent(new Event('change',{bubbles:true}));});
+ await page.locator('[data-param=Model]').fill(glimmer);
+ const formats=page.locator('[data-param=KvType] option');
+ await until(async()=>await formats.count()===1&&await card.getAttribute('data-state')==='ready');
+ assert.equal(await page.locator('[data-param=KvType]').inputValue(),'bf16');
+ assert.equal(await page.locator('[data-param=FastPrefill]').isDisabled(),true);
+ await page.locator('[data-param=Model]').fill(model);
+ await until(async()=>await formats.count()>1&&await card.getAttribute('data-state')==='ready');
+ assert.equal(await page.locator('[data-param=KvType] option[value=int8]').count(),1);
  await page.locator('[data-param=Model]').fill(broken);
  await until(async()=>await card.getAttribute('data-state')==='blocked');
  await page.waitForTimeout(2200); // Status polling must not re-enable a blocked launch.

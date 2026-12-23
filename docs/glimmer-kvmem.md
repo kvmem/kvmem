@@ -1,6 +1,12 @@
 # Muse Glimmer 1.5 30B 与 NInfer KVMem
 
-使用仓库锁定的 NInfer 源码及两层补丁（`ninfer-kvmem-2026-12-19.patch` + `ninfer-glimmer-kvmem.patch`）。先运行 `python3 scripts/prepare-backends.py --backend ninfer`，再按仓库 CUDA 构建流程重编译服务。
+使用仓库锁定的 NInfer 源码及三层补丁（`ninfer-kvmem-2026-12-19.patch`、`ninfer-glimmer-kvmem.patch` 和 `ninfer-glimmer-dflash2-kvmem.patch`）。先运行 `python3 scripts/prepare-backends.py --backend ninfer`，再按仓库 CUDA 构建流程重编译服务。
+
+## 控制台与启动脚本
+
+- **NInfer** 根据模型目录中的 `MuseGlimmerForCausalLM` 识别架构。启用 KVMem 时选择单卡、`bf16` KV，关闭快速预填充。图像输入需要模型自带视觉组件，选择 GPU 常驻或 overlay。
+- **NInfer 推测解码** 可关闭，也可在模型内置 `dflash2` 组件时将下方示例中的 `--spec none` 换为 `--spec dflash2 --draft-tokens 5`。不要额外指定 GGUF 草稿。
+- **llama.cpp** 使用配套的主模型和草稿 GGUF 时，在控制台选择 DFlash2 并填写草稿路径。要将草稿模型的 GPU 层数设为零，在原生选项中填入 `["--spec-draft-ngl","0"]`。主模型的 GPU 层数保持不变，能否装入显存仍取决于模型和缓存配置。
 
 ## 运行示例（推荐 32k/4k 与低资源 16k/2k）
 

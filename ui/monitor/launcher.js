@@ -166,7 +166,7 @@
     const backend=root.querySelector('[data-param=Backend]')?.value;
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
     if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath','DmtpDir','DmtpWeights','DraftScreen','Leviathan','BatchMtpCap','DraftVocabFile');
-    if(backend==='ninfer')keys.push('Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
+    if(backend==='ninfer')keys.push('Gpu','VisionResidency','FastPrefill','Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
       if(!el||el.disabled)continue;
@@ -565,7 +565,7 @@
           }
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
           const specChanged=adaptPolyModelDefaults(parameters,adaptKey,result);
-          if(parameters.Backend==='polystrata'&&!specChanged)syncDependencies();
+          if((parameters.Backend==='polystrata'&&!specChanged)||(parameters.Backend==='ninfer'&&kvChanged))syncDependencies();
           if(kvChanged||specChanged||effortChanged){
             scheduleSave();
             scheduleHealth(true);

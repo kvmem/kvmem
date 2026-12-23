@@ -228,6 +228,21 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Worker changed'):
                 probe_worker(self.worker, 'ninfer')
 
+    def test_llamacpp_draft_gpu_layers(self):
+        draft = dict(SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(self.models['llamacpp']))
+        flags = ('--spec-draft-ngl', '-ngld', '--n-gpu-layers-draft')
+        for flag in flags:
+            for value in ('0', '5'):
+                with self.subTest(flag=flag, value=value):
+                    plan = self.plan('llamacpp', **draft, WorkerArgs=['--n-gpu-layers', '47', flag, value])
+                    self.assertEqual(plan['argv'][-4:], ['--n-gpu-layers', '47', flag, value])
+            with self.assertRaises(ValueError):
+                self.plan('ninfer', WorkerArgs=[flag, '0'])
+        for args in (['-ngld'], ['-ngld', '-1'], ['-ngld', '1.5'], ['-ngld', '0;echo'],
+                     ['-ngld', '0', '--spec-draft-ngl', '1']):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.plan('llamacpp', **draft, WorkerArgs=args)
+
     def test_fixed_lora(self):
         adapter = self.directory / 'rank two.gguf'
         adapter.touch()

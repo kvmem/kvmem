@@ -2,8 +2,39 @@
 
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
 #include <map>
 #include <string>
+#include <vector>
+
+// Apply the console's effort fallback once, before copying defaults to other
+// lanes and /props. Per-request overrides still go through the actual template.
+inline void kvmem_resolve_default_effort(const nlohmann::json & caps,
+        std::map<std::string, std::string> & kwargs) {
+    using json = nlohmann::json;
+    const auto it = kwargs.find("reasoning_effort");
+    if (it == kwargs.end()) return;
+    const auto level = json::parse(it->second).get<std::string>();
+    auto allowed = caps.value("reasoning_effort_levels", std::vector<std::string>{});
+    if (allowed.empty()) {
+        if (!caps.value("supports_reasoning_effort", true)) {
+            kwargs.erase(it);
+            return;
+        }
+        const auto rejected = caps.value("reasoning_effort_rejected", std::vector<std::string>{});
+        if (rejected.empty()) return; // Older templates provide no level information.
+        for (const auto * candidate : {"minimal", "low", "medium", "high", "xhigh", "max"}) {
+            if (std::find(rejected.begin(), rejected.end(), candidate) == rejected.end()) {
+                allowed.emplace_back(candidate);
+            }
+        }
+    }
+    if (allowed.empty()) {
+        kwargs.erase(it);
+    } else if (std::find(allowed.begin(), allowed.end(), level) == allowed.end()) {
+        it->second = json(level == "xhigh" || level == "max" ? allowed.back() : allowed.front()).dump();
+    }
+}
 
 // Keep llama.cpp's JSON-serialized kwargs representation. Templates render and
 // validate model-specific effort levels; the server does not invent prompts.

@@ -1,3 +1,33 @@
+# Read only the bounded v3 directory. Leave unsupported formats and corrupt
+# files to the usual inspector/worker, and never infer the model from its name.
+function Get-KVMemGlimmerComponents([string]$Model) {
+    $reader = $null
+    try {
+        $path = (Resolve-Path -LiteralPath $Model -ErrorAction Stop).ProviderPath
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($path))
+        if ([BitConverter]::ToString($reader.ReadBytes(8)) -ne '4E-49-4E-46-45-52-00-03') { return }
+        $size = $reader.ReadUInt64()
+        if (!$size -or $size -gt 16MB -or $reader.BaseStream.Length -lt (32 + $size)) { return }
+        $reader.BaseStream.Position = 32
+        $raw = $reader.ReadBytes([int]$size)
+        if ($raw.Length -ne $size) { return }
+        $json = [Text.Encoding]::UTF8.GetString($raw)
+        if (!$json.Contains('MuseGlimmerForCausalLM')) { return }
+        $components = ($json | ConvertFrom-Json -ErrorAction Stop).components
+        if (Test-KVMemGlimmerComponent $components text MuseGlimmerForCausalLM) {
+            return $components
+        }
+    } catch { return }
+    finally { if ($reader) { $reader.Dispose() } }
+}
+
+function Test-KVMemGlimmerComponent($Components, [string]$Name, [string]$Architecture) {
+    try {
+        $names = $Components.$Name.config.architectures
+        return ($names -is [array] -and $names.Count -eq 1 -and $names[0] -ceq $Architecture)
+    } catch { return $false }
+}
+
 # Windows PowerShell 5.1 loses embedded quotes with native @args invocation.
 # Encode argv using the Windows CRT rules and launch without cmd.exe/a shell.
 function Resolve-KVMemWorkerArgs([System.Collections.IDictionary]$BoundParameters, [string[]]$Tail) {

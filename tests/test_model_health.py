@@ -54,6 +54,16 @@ def ninfer(path, *, parts=1, vision=None, mutate=None):
         path.with_name('part.ninfer').write_bytes(header + b'\0'*(4096-len(header)) + payload[512:])
 
 
+def glimmer(path, *, draft=True):
+    def configure(directory):
+        components = directory['components']
+        components['text']['config'].update(architectures=['MuseGlimmerForCausalLM'])
+        if draft:
+            components['dflash2'] = {'config': {'architectures': ['MuseGlimmerDFlash2']}, 'resources': {}}
+        components['vision'] = {'config': {'architectures': ['MuseGlimmerVisionModel']}, 'resources': {}}
+    ninfer(path, mutate=configure)
+
+
 class HealthTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -430,6 +440,53 @@ class HealthTests(unittest.TestCase):
         for values in (None, [], ['First', 'Second'], 'ExactNativeArchitecture'):
             ninfer(path, mutate=lambda d: d['components']['text']['config'].update(architectures=values))
             self.assertNotIn('architecture_id', self.inspect(path,'ninfer')['model'])
+
+    def test_glimmer_health_and_native_plan(self):
+        from launcher.plan import build_plan
+        path, worker = self.root/'generic.ninfer', self.root/'worker.exe'
+        worker.touch()
+        worker.chmod(0o755)
+        gpu = 'GPU-00000000-0000-0000-0000-000000000001'
+
+        def plan(**settings):
+            params = dict(Backend='ninfer', Model=str(path), Worker=str(worker), Gpu=gpu)
+            params.update(settings)
+            return build_plan({'schema_version': 1, 'parameters': params})
+
+        glimmer(path)
+        for mode in ('none', 'dflash2'):
+            result = self.inspect(path, 'ninfer', SpeculativeMode=mode)
+            self.assertTrue(result['can_start'], result)
+            self.assertEqual(result['model']['kv_types'], ['bf16'])
+            resolved = plan(SpeculativeMode=mode)
+            self.assertNotIn('KvType', resolved['requested_parameters'])
+            argv = resolved['argv']
+            self.assertEqual(argv[argv.index('--kv-dtype')+1], 'bf16')
+            self.assertEqual(argv[argv.index('--spec')+1], mode)
+            if mode == 'dflash2':
+                self.assertEqual(argv[argv.index('--draft-tokens')+1], '5')
+
+        for code, settings in [('glimmer_gpu', dict(Gpu=gpu+','+gpu[:-1]+'2')),
+                               ('glimmer_kv', dict(KvType='int8')),
+                               ('glimmer_kv', dict(FastPrefill=True)),
+                               ('glimmer_spec', dict(SpeculativeMode='mtp')),
+                               ('glimmer_vision', dict(Vision=True, VisionResidency='cpu'))]:
+            with self.subTest(settings=settings):
+                params = health.request_parameters({'schema_version': 1, 'parameters': dict(Backend='ninfer', **settings)})
+                result = health.Inspection(dict(Model=str(path), **params), self.root).run()
+                self.assertFalse(result['can_start'])
+                self.assertIn(code, [c['code'] for c in result['checks']])
+                with self.assertRaisesRegex(ValueError, 'Muse Glimmer'):
+                    plan(**settings)
+        glimmer(path, draft=False)
+        with self.assertRaisesRegex(ValueError, 'embedded DFlash2'):
+            plan(SpeculativeMode='dflash2')
+        self.assertFalse(self.inspect(path, 'ninfer', SpeculativeMode='dflash2')['can_start'])
+        ninfer(path, mutate=lambda d: d['components']['text']['config'].update(model_type='muse_glimmer'))
+        self.assertNotIn('kv_types', self.inspect(path, 'ninfer')['model'])
+        self.assertEqual(plan()['effective_parameters']['KvType'], 'int8')
+        path.write_bytes(struct.pack('<8sQ16s', b'NINFER\0\3', 2**62, b'x'*16))
+        self.assertIsNone(health.glimmer_components(path))
 
     def test_isolated_inspector_reads_ninfer(self):
         path = self.root/'isolated.ninfer'

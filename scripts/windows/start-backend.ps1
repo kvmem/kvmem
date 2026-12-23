@@ -309,6 +309,20 @@ if ($Backend -eq 'ninfer') {
         throw 'ninfer requires 1..8 distinct GPU UUIDs in -Gpu, in stage order'
     }
     $Gpu = $gpuIds -join ','
+    $glimmer = Get-KVMemGlimmerComponents $Model
+    if ($glimmer) {
+        if ($gpuIds.Count -ne 1 -or $TensorParallel) { throw 'Muse Glimmer KVMem requires a single GPU' }
+        if (!$KvType) { $KvType = 'bf16' }
+        if ($KvType -ne 'bf16' -or $FastPrefill) { throw 'Muse Glimmer requires -KvType bf16 with FastPrefill off' }
+        if ($SpeculativeMode -notin @('none','dflash2')) { throw 'Muse Glimmer supports -SpeculativeMode dflash2 or none' }
+        if ($SpeculativeMode -eq 'dflash2' -and !(Test-KVMemGlimmerComponent $glimmer dflash2 MuseGlimmerDFlash2)) {
+            throw 'Muse Glimmer requires an embedded DFlash2 component for dflash2'
+        }
+        if ($Vision -and !(Test-KVMemGlimmerComponent $glimmer vision MuseGlimmerVisionModel)) {
+            throw 'Muse Glimmer requires a compatible vision tower'
+        }
+        if ($Vision -and $VisionResidency -eq 'cpu') { throw 'Muse Glimmer vision requires resident or overlay placement' }
+    }
     if ($StageLayers.Count -and ($gpuIds.Count -lt 2 -or $StageLayers.Count -ne $gpuIds.Count -or
         @($StageLayers | Where-Object { $_ -eq 0 }).Count)) {
         throw 'StageLayers requires one positive layer count per GPU and at least two GPUs'
