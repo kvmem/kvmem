@@ -132,7 +132,9 @@ BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
-NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', '--reasoning-summary', MCP_OPTIONS['llamacpp']},
+DRAFT_GPU_LAYER_FLAGS = {'--spec-draft-ngl', '-ngld', '--n-gpu-layers-draft'}
+NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', '--reasoning-summary',
+                       MCP_OPTIONS['llamacpp'], *DRAFT_GPU_LAYER_FLAGS},
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
                         '--attn-requant', '--expert-swaps', '--ram-experts-mib', '--expert-profile',
@@ -365,6 +367,9 @@ def normalize(data, backends, *, path_root=None):
     index = 0
     while index < len(args):
         flag = args[index]
+        # The three llama.cpp spellings set the same native field.
+        if flag in DRAFT_GPU_LAYER_FLAGS and seen.intersection(DRAFT_GPU_LAYER_FLAGS):
+            raise ValueError(f'Duplicate draft GPU layer option: {flag}')
         if flag in seen:
             raise ValueError(f'Unsupported or duplicate native option: {flag}')
         seen.add(flag)
@@ -395,6 +400,8 @@ def normalize(data, backends, *, path_root=None):
             continue
         if flag not in NATIVE[p['Backend']] or index == len(args):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
+        if flag in DRAFT_GPU_LAYER_FLAGS and not re.fullmatch(r'[0-9]{1,6}', args[index]):
+            raise ValueError(f'{flag} requires a nonnegative draft GPU layer count')
         if flag == '--reasoning-summary':
             if args[index] not in ('on', 'off'):
                 raise ValueError('--reasoning-summary requires on or off')
