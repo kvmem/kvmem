@@ -1,0 +1,963 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 085f0c3ad..ef3b97439 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1572,6 +1572,13 @@ extern "C" {
+     // s16 F16 [K/16], pre F32 [K], post F32 [N]; the gathers pin I32 [K] and pout I32 [N] may be NULL
+     // desc: rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, nparts, parts... (kind 0: none, 1: blockwise Hadamard, 2: whole-slice Hadamard)
+ #define GGML_TRELLIS_MAX_PARTS 8
++// Trellis codebook IDs packed into bits 8..15 of desc[0] (bits 0..7 = rows_kind)
++#define GGML_TRELLIS_CB_NARIQ      0
++#define GGML_TRELLIS_CB_EXL3_MUL1  1
++#define GGML_TRELLIS_CB_EXL3_MCG   2
++#define GGML_TRELLIS_CB_EXL3_3INST 3
++#define GGML_TRELLIS_DESC_ROWS_KIND(d0) ((d0) & 0xFF)
++#define GGML_TRELLIS_DESC_CODEBOOK(d0)  (((d0) >> 8) & 0xFF)
+     GGML_API struct ggml_tensor * ggml_trellis_mul_mat(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * w,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index e772864a2..512ac8a18 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -468,7 +468,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+                 // trellis fork: src1 is x (F32) or ids (I32); an embedding's row side must be unrotated
+                 const bool rows = op->op == GGML_OP_TRELLIS_GET_ROWS;
+                 const int32_t * desc = (const int32_t *) op->op_params;
+-                const bool src1_ok = rows ? src1->type == GGML_TYPE_I32 && desc[0] == 0 :
++                const bool src1_ok = rows ? src1->type == GGML_TYPE_I32 && GGML_TRELLIS_DESC_ROWS_KIND(desc[0]) == 0 :
+                                             src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float);
+                 if (!ggml_is_trellis_type(src0->type) || !src1_ok || desc[6] < 0 || desc[6] > GGML_TRELLIS_MAX_PARTS ||
+                     !ggml_trellis_desc_supported(src0->ne[0], src0->ne[1], desc, 7 + desc[6])) {
+diff --git a/ggml/src/ggml-cpu/trellis.cpp b/ggml/src/ggml-cpu/trellis.cpp
+index 67a430ff6..18b25e9d5 100644
+--- a/ggml/src/ggml-cpu/trellis.cpp
++++ b/ggml/src/ggml-cpu/trellis.cpp
+@@ -4,15 +4,30 @@
+ #include <algorithm>
+ #include <cstring>
+ 
++static inline float ggml_trellis_decode_state_cpu(uint32_t state, int codebook) {
++    if (codebook == GGML_TRELLIS_CB_EXL3_MUL1) {
++        const uint32_t x = state * 0x83DCD12Du;
++        const int bsum = (int) ((x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu));
++        return (float) (1024 + bsum) * 0.00676727294921875f - 10.3828125f;
++    }
++    if (codebook == GGML_TRELLIS_CB_EXL3_MCG || codebook == GGML_TRELLIS_CB_EXL3_3INST) {
++        uint32_t x = (codebook == GGML_TRELLIS_CB_EXL3_MCG) ? (state * 0xCBAC1FEDu) : (state * 89226354u + 64248484u);
++        x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
++        return GGML_CPU_FP16_TO_FP32((ggml_fp16_t) (x & 0xFFFFu)) +
++               GGML_CPU_FP16_TO_FP32((ggml_fp16_t) ((x >> 16) & 0xFFFFu));
++    }
++    const uint32_t x = state * 0x83DCD12Du;
++    return (float) ((int) (((x >> 2) & 63) + ((x >> 10) & 63) + ((x >> 18) & 63) + ((x >> 26) & 63)) - 126);
++}
++
+ // trellis fork: rows of a coded embedding (ggml_trellis_get_rows); each value has its own 16-bit window, so a row decodes without its 16-row group
+-static inline int ggml_trellis_value(const uint32_t * tile, int k, int p) {
++static inline float ggml_trellis_value(const uint32_t * tile, int k, int p, int codebook) {
+     const int total = 256 * k;
+     const int start = ((p + 1) * k - 16 + total) % total;
+     const int w = start >> 5, o = start & 31;
+     const uint64_t pair = ((uint64_t) tile[w] << 32) | tile[(w + 1) % (8 * k)];
+     const uint32_t state = (uint32_t) (pair >> (48 - o)) & 0xFFFFu;
+-    const uint32_t x = state * 0x83DCD12Du;
+-    return (int) (((x >> 2) & 63) + ((x >> 10) & 63) + ((x >> 18) & 63) + ((x >> 26) & 63)) - 126;
++    return ggml_trellis_decode_state_cpu(state, codebook);
+ }
+ 
+ // per thread: the 2 L floats of an inverse whole-slice Hadamard
+@@ -37,7 +52,8 @@ void ggml_compute_forward_trellis_get_rows(const ggml_compute_params * params, g
+     const ggml_tensor * gather = dst->src[5];  // a band of a banded embedding (ggml_trellis_get_rows_band)
+     const int32_t * desc = (const int32_t *) dst->op_params;
+     const int32_t row0 = gather ? desc[GGML_TRELLIS_BAND_ROW0] : 0;
+-    GGML_ASSERT(desc[0] == 0 && "trellis_get_rows: the embedding's rows must be unrotated");
++    const int codebook = GGML_TRELLIS_DESC_CODEBOOK(desc[0]);
++    GGML_ASSERT(GGML_TRELLIS_DESC_ROWS_KIND(desc[0]) == 0 && "trellis_get_rows: the embedding's rows must be unrotated");
+ 
+     const int k = w->type - GGML_TYPE_TRL1 + 1;
+     const int K = (int) w->ne[0], N = (int) w->ne[1], kt = K / 16, nw = 8 * k;
+@@ -67,7 +83,7 @@ void ggml_compute_forward_trellis_get_rows(const ggml_compute_params * params, g
+             const float s = GGML_CPU_FP16_TO_FP32(sc[i]);
+             for (int c = 0; c < 16; ++c) {
+                 const int p = 8 * (4 * (r % 8) + (c % 8) / 2) + 4 * (r / 8) + 2 * (c / 8) + c % 2;
+-                out[16 * i + c] = (float) ggml_trellis_value(tile, k, p) * s;
++                out[16 * i + c] = ggml_trellis_value(tile, k, p, codebook) * s;
+             }
+         }
+         if (desc[3] == 1) {
+@@ -87,7 +103,6 @@ void ggml_compute_forward_trellis_get_rows(const ggml_compute_params * params, g
+ // trellis fork: the coded linear (ggml_trellis_mul_mat) in fp32, in four phases with a barrier after each.
+ // The phases: rotate the inputs (s16 folded in), multiply each decoded tile row of V with all columns, apply the output side and post, gather the outputs.
+ 
+-#if !defined(__AVX2__)
+ // the window of value q = 16 c + r of a tile (input c, output row r): the first word of its 16-bit window, and the shift of that word pair
+ struct ggml_trellis_windows {
+     uint8_t word[6][256];
+@@ -112,7 +127,6 @@ static const ggml_trellis_windows & ggml_trellis_window_table() {
+     }();
+     return tab;
+ }
+-#endif
+ 
+ #if defined(__AVX2__)
+ // SIMD decode: the 8 windows of a group (input c, outputs 8 h .. 8 h + 7) start k words apart at the same bit offset.
+@@ -169,7 +183,25 @@ static const ggml_trellis_groups & ggml_trellis_group_table() {
+ #endif
+ 
+ // V of one tile row (kt tiles of 8 k words) into wt: wt[16 j + r] = V[16 J + r][j], j = 16 i + c
+-static void ggml_trellis_decode_tile_row(const uint32_t * words, int k, int64_t kt, float * wt) {
++static void ggml_trellis_decode_tile_row(const uint32_t * words, int k, int64_t kt, int codebook, float * wt) {
++    if (codebook != GGML_TRELLIS_CB_NARIQ) {
++        const ggml_trellis_windows & tab = ggml_trellis_window_table();
++        const uint8_t * tw = tab.word[k - 1];
++        const uint8_t * ts = tab.shift[k - 1];
++        const int nw = 8 * k;
++        uint32_t buf[8 * 6 + 1];
++        for (int64_t i = 0; i < kt; ++i) {
++            memcpy(buf, words + i * nw, nw * sizeof(uint32_t));
++            buf[nw] = buf[0];
++            float * out = wt + i * 256;
++            for (int q = 0; q < 256; ++q) {
++                const uint64_t pair = ((uint64_t) buf[tw[q]] << 32) | buf[tw[q] + 1];
++                const uint32_t state = (uint32_t) (pair >> ts[q]) & 0xFFFFu;
++                out[q] = ggml_trellis_decode_state_cpu(state, codebook);
++            }
++        }
++        return;
++    }
+ #if defined(__AVX2__)
+     const ggml_trellis_groups & gt = ggml_trellis_group_table();
+     const int q = k - 1, nw = 8 * k;
+@@ -313,7 +345,7 @@ static int64_t ggml_trellis_scratch(const int32_t * d, int64_t K, int64_t N) {
+     if (d[3] == 2) {
+         s = std::max<int64_t>(s, 2 * K / d[5]);
+     }
+-    if (d[0] == 2) {
++    if (GGML_TRELLIS_DESC_ROWS_KIND(d[0]) == 2) {
+         s = std::max<int64_t>(s, 2 * N / d[2]);
+     }
+     return ggml_trellis_pad(s) + (int64_t) CACHE_LINE_SIZE_F32;
+@@ -338,7 +370,8 @@ void ggml_compute_forward_trellis(const ggml_compute_params * params, ggml_tenso
+     const ggml_tensor * pin  = dst->src[5];
+     const ggml_tensor * pout = dst->src[6];
+     const int32_t * d = (const int32_t *) dst->op_params;
+-    const int rows_kind = d[0], rows_block = d[1], rows_shards = d[2];
++    const int rows_kind = GGML_TRELLIS_DESC_ROWS_KIND(d[0]), codebook = GGML_TRELLIS_DESC_CODEBOOK(d[0]);
++    const int rows_block = d[1], rows_shards = d[2];
+     const int cols_kind = d[3], cols_block = d[4], cols_shards = d[5], nparts = d[6];
+     const int32_t * parts = nparts > 0 ? d + 7 : nullptr;
+ 
+@@ -395,7 +428,7 @@ void ggml_compute_forward_trellis(const ggml_compute_params * params, ggml_tenso
+     {
+         const int64_t J0 = NJ * ith / nth, J1 = NJ * (ith + 1) / nth;
+         for (int64_t J = J0; J < J1; ++J) {
+-            ggml_trellis_decode_tile_row(codes + J * kt * 8 * k, k, kt, sc);
++            ggml_trellis_decode_tile_row(codes + J * kt * 8 * k, k, kt, codebook, sc);
+             for (int64_t t0 = 0; t0 < T; t0 += GGML_TRELLIS_CT) {
+                 const int nc = (int) std::min<int64_t>(GGML_TRELLIS_CT, T - t0);
+                 const float * xs[GGML_TRELLIS_CT];
+diff --git a/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h b/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
+index 855aeb05d..f3c694fe0 100644
+--- a/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
++++ b/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
+@@ -30,6 +30,12 @@ extern "C" {
+ #define TQ_VERSION 1
+ #define TQ_INT8_MULT 0x83DCD12Du  // the INT8 grid's multiplier (exllamav3's MUL1 multiplier), digit shift 2
+ 
++// Trellis codebook variants (0 = NariQ INT8 grid, 1..3 = ExLlamaV3 codebooks)
++#define TQ_CB_NARIQ      0
++#define TQ_CB_EXL3_MUL1  1
++#define TQ_CB_EXL3_MCG   2
++#define TQ_CB_EXL3_3INST 3
++
+ #define TQ_E_ARG (-1)       // an argument outside what the function supports
+ #define TQ_E_ARCH (-2)      // the device lacks a feature the call needs (tq_gemv: tensor cores, sm_80+)
+ #define TQ_E_WORKSPACE (-3)  // the workspace is smaller than the function's *_workspace_bytes
+@@ -54,6 +60,7 @@ typedef struct {
+     int64_t tile_stride_n;      // in tiles
+     const void* block_scale;    // device fp16 [K/16]: s16 (null: ones, i.e. W^ = V)
+     uint32_t mult;              // the codebook multiplier: TQ_INT8_MULT
++    int codebook;               // TQ_CB_NARIQ (0) or TQ_CB_EXL3_* (1..3)
+ } tq_matrix;
+ 
+ tq_matrix tq_matrix_exl3(const void* codes, int bits, int K, int N, const void* block_scale);
+@@ -134,6 +141,9 @@ int tq_gemm(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride
+ // codes and block_scale (fp16 bits, or null) in host memory. The format's definition in loop form (slow).
+ int tq_decode_host(const void* codes, int bits, int K, int N, int64_t tile_stride_k, int64_t tile_stride_n,
+                    const void* block_scale, uint32_t mult, int what, int n0, int n_rows, float* out, int64_t ld);
++int tq_decode_host_cb(const void* codes, int bits, int K, int N, int64_t tile_stride_k, int64_t tile_stride_n,
++                      const void* block_scale, uint32_t mult, int codebook, int what, int n0, int n_rows, float* out,
++                      int64_t ld);
+ 
+ // ---- rotations (fp32, in place allowed: y == x with equal strides) ------------------------------------------------
+ 
+diff --git a/ggml/src/ggml-cuda/libtrellis/src/common.cuh b/ggml/src/ggml-cuda/libtrellis/src/common.cuh
+index bf2fd4ec6..744bb73d1 100644
+--- a/ggml/src/ggml-cuda/libtrellis/src/common.cuh
++++ b/ggml/src/ggml-cuda/libtrellis/src/common.cuh
+@@ -69,52 +69,97 @@ __device__ __forceinline__ void anchors(const uint32_t (&w)[2 * Plan<K>::ANCH],
+     for (int x = 0; x < Plan<K>::ANCH; ++x) r[x] = __funnelshift_rc(w[2 * x], w[2 * x + 1], plan.sh[x]);
+ }
+ 
++// ExLlamaV3 codebook constants
++constexpr uint32_t EXL3_MUL1_MULT    = 0x83DCD12Du;
++constexpr uint16_t EXL3_MUL1_KINV_H  = 0x1eeeu;            // 0.00676727294921875f
++constexpr uint16_t EXL3_MUL1_KBIAS_H = 0xc931u;            // -10.3828125f
++constexpr float    EXL3_MUL1_KINV_F  = 0.00676727294921875f;
++constexpr float    EXL3_MUL1_KBIAS_F = -10.3828125f;
++constexpr float    EXL3_MUL1_BIAS_F  = 1534.268310546875f; // -EXL3_MUL1_KBIAS_F / EXL3_MUL1_KINV_F
++constexpr uint32_t EXL3_MCG_MULT     = 0xCBAC1FEDu;
++constexpr uint32_t EXL3_3INST_MULT   = 89226354u;
++constexpr uint32_t EXL3_3INST_ADD    = 64248484u;
++
+ // The INT8 grid as an integer: x = state * mult; v = sum of the four 6-bit digits (x >> (8 i + 2)) & 63, minus 126.
+ // (x & 0xFCFCFCFC) holds each digit times 4 in its byte: dp4a sums them, >> 2 removes the 4.
+ __device__ __forceinline__ int v_int(uint32_t st, uint32_t mult) {
+     return static_cast<int>(__dp4a((st * mult) & 0xFCFCFCFCu, 0x01010101u, 0u) >> 2) - 126;
+ }
+ 
+-// The 8 integers of a lane's positions 8 lane + I (I = 0..7)
++__device__ __forceinline__ uint16_t exl3_lop3_h(uint32_t st, int cb) {
++    uint32_t x = (cb == TQ_CB_EXL3_MCG) ? (st * EXL3_MCG_MULT) : (st * EXL3_3INST_MULT + EXL3_3INST_ADD);
++    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x));
++    const __half2 h2 = *reinterpret_cast<const __half2*>(&x);
++    return __half_as_ushort(__hadd(__low2half(h2), __high2half(h2)));
++}
++
++__device__ __forceinline__ float v_float_cb(uint32_t st, uint32_t mult, int cb) {
++    if (cb == TQ_CB_NARIQ) return static_cast<float>(v_int(st, mult));
++    if (cb == TQ_CB_EXL3_MUL1) {
++        const uint32_t sum = __dp4a(st * EXL3_MUL1_MULT, 0x01010101u, 0x6400u);
++        return __half2float(__hfma(__ushort_as_half(static_cast<uint16_t>(sum)),
++                                   __ushort_as_half(EXL3_MUL1_KINV_H),
++                                   __ushort_as_half(EXL3_MUL1_KBIAS_H)));
++    }
++    return __half2float(__ushort_as_half(exl3_lop3_h(st, cb)));
++}
++
++// The 8 floats of a lane's positions 8 lane + I (I = 0..7)
+ template <int K>
+-__device__ __forceinline__ void decode_ints(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan, uint32_t mult,
+-                                            int (&v)[8]) {
++__device__ __forceinline__ void decode_floats_cb(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan,
++                                                 uint32_t mult, int cb, float (&v)[8]) {
+     uint32_t r[Plan<K>::ANCH];
+     anchors<K>(w, plan, r);
+-    v[0] = v_int(state<K, 0>(r), mult), v[1] = v_int(state<K, 1>(r), mult);
+-    v[2] = v_int(state<K, 2>(r), mult), v[3] = v_int(state<K, 3>(r), mult);
+-    v[4] = v_int(state<K, 4>(r), mult), v[5] = v_int(state<K, 5>(r), mult);
+-    v[6] = v_int(state<K, 6>(r), mult), v[7] = v_int(state<K, 7>(r), mult);
++    v[0] = v_float_cb(state<K, 0>(r), mult, cb), v[1] = v_float_cb(state<K, 1>(r), mult, cb);
++    v[2] = v_float_cb(state<K, 2>(r), mult, cb), v[3] = v_float_cb(state<K, 3>(r), mult, cb);
++    v[4] = v_float_cb(state<K, 4>(r), mult, cb), v[5] = v_float_cb(state<K, 5>(r), mult, cb);
++    v[6] = v_float_cb(state<K, 6>(r), mult, cb), v[7] = v_float_cb(state<K, 7>(r), mult, cb);
+ }
+ 
+-// fp16 bit pattern of 1024 + 4 s in the low half (s = the digit sum, <= 252, so 4 s <= 1008 stays in the mantissa):
+-// 4 v + 1528 with 1528 = 1024 + 4 x 126, exact in fp16
+-__device__ __forceinline__ uint32_t h_grid(uint32_t st, uint32_t mult) {
+-    return __dp4a((st * mult) & 0xFCFCFCFCu, 0x01010101u, 0x6400u);
++// fp16 bit pattern of 1024 + byte_sum in the low half:
++// - NariQ (mask = 0xFCFCFCFCu): 4 v + 1528, exact in fp16
++// - EXL3 mul1 (mask = 0xFFFFFFFFu): 1024 + sum(4 bytes), exact in fp16
++__device__ __forceinline__ uint32_t h_grid(uint32_t st, uint32_t mult, uint32_t mask = 0xFCFCFCFCu) {
++    return __dp4a((st * mult) & mask, 0x01010101u, 0x6400u);
+ }
+ 
+-// The offset decode: the A fragment of 4 v + 1528 (no subtraction; the GEMV removes 1528 x the activations' sums).
++// The offset decode: the A fragment of 4 v + 1528 (NariQ) or 1024 + byte_sum (EXL3 mul1).
+ template <int K>
+ __device__ __forceinline__ void decode_raw(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan, uint32_t mult,
+-                                           uint32_t (&a)[4]) {
++                                           uint32_t mask, uint32_t (&a)[4]) {
+     uint32_t r[Plan<K>::ANCH];
+     anchors<K>(w, plan, r);
+-    const uint32_t f0 = h_grid(state<K, 0>(r), mult), f1 = h_grid(state<K, 1>(r), mult);
+-    const uint32_t f2 = h_grid(state<K, 2>(r), mult), f3 = h_grid(state<K, 3>(r), mult);
+-    const uint32_t f4 = h_grid(state<K, 4>(r), mult), f5 = h_grid(state<K, 5>(r), mult);
+-    const uint32_t f6 = h_grid(state<K, 6>(r), mult), f7 = h_grid(state<K, 7>(r), mult);
++    const uint32_t f0 = h_grid(state<K, 0>(r), mult, mask), f1 = h_grid(state<K, 1>(r), mult, mask);
++    const uint32_t f2 = h_grid(state<K, 2>(r), mult, mask), f3 = h_grid(state<K, 3>(r), mult, mask);
++    const uint32_t f4 = h_grid(state<K, 4>(r), mult, mask), f5 = h_grid(state<K, 5>(r), mult, mask);
++    const uint32_t f6 = h_grid(state<K, 6>(r), mult, mask), f7 = h_grid(state<K, 7>(r), mult, mask);
+     a[0] = __byte_perm(f0, f1, 0x5410);  // output g, inputs 2q, 2q + 1
+     a[1] = __byte_perm(f4, f5, 0x5410);  // output g + 8
+     a[2] = __byte_perm(f2, f3, 0x5410);  // output g, inputs 2q + 8, 2q + 9
+     a[3] = __byte_perm(f6, f7, 0x5410);
+ }
+ 
++template <int K>
++__device__ __forceinline__ void decode_exl3_lop3(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan, int cb,
++                                                 uint32_t (&a)[4]) {
++    uint32_t r[Plan<K>::ANCH];
++    anchors<K>(w, plan, r);
++    const uint32_t f0 = exl3_lop3_h(state<K, 0>(r), cb), f1 = exl3_lop3_h(state<K, 1>(r), cb);
++    const uint32_t f2 = exl3_lop3_h(state<K, 2>(r), cb), f3 = exl3_lop3_h(state<K, 3>(r), cb);
++    const uint32_t f4 = exl3_lop3_h(state<K, 4>(r), cb), f5 = exl3_lop3_h(state<K, 5>(r), cb);
++    const uint32_t f6 = exl3_lop3_h(state<K, 6>(r), cb), f7 = exl3_lop3_h(state<K, 7>(r), cb);
++    a[0] = __byte_perm(f0, f1, 0x5410);
++    a[1] = __byte_perm(f4, f5, 0x5410);
++    a[2] = __byte_perm(f2, f3, 0x5410);
++    a[3] = __byte_perm(f6, f7, 0x5410);
++}
++
+ // The FMA decode: the same fragments as the offset decode with fewer ALU-pipe instructions.
+ // 2 bits: every window is one byte permute or shift of r, r << 2, r << 4 or r << 6.
+ // Other widths: the pairs packed by a multiply-add (the FMA pipe); the multiplier 2^16 comes from constant memory so that ptxas cannot turn it back into a shift.
+ static __constant__ uint32_t k_pack = 0x10000u;  // one copy per translation unit (no relocatable device code)
+ 
+-__device__ __forceinline__ void decode2_raw(const uint32_t (&w)[2], const Plan<2>& plan, uint32_t mult,
++__device__ __forceinline__ void decode2_raw(const uint32_t (&w)[2], const Plan<2>& plan, uint32_t mult, uint32_t mask,
+                                             uint32_t (&a)[4]) {
+     const uint32_t r = __funnelshift_rc(w[0], w[1], plan.sh[0]);
+     const uint32_t r2 = r << 2, r4 = r << 4, r6 = r << 6;
+@@ -125,7 +170,7 @@ __device__ __forceinline__ void decode2_raw(const uint32_t (&w)[2], const Plan<2
+     s[7] = r & 0xFFFFu;
+     uint32_t f[8];
+ #pragma unroll
+-    for (int i = 0; i < 8; ++i) f[i] = h_grid(s[i], mult);
++    for (int i = 0; i < 8; ++i) f[i] = h_grid(s[i], mult, mask);
+     a[0] = __byte_perm(f[0], f[1], 0x5410);
+     a[1] = __byte_perm(f[4], f[5], 0x5410);
+     a[2] = __byte_perm(f[2], f[3], 0x5410);
+@@ -133,45 +178,53 @@ __device__ __forceinline__ void decode2_raw(const uint32_t (&w)[2], const Plan<2
+ }
+ 
+ template <int K, int I>
+-__device__ __forceinline__ uint32_t masked(const uint32_t (&r)[Plan<K>::ANCH], uint32_t mult) {
+-    return (state<K, I>(r) * mult) & 0xFCFCFCFCu;
++__device__ __forceinline__ uint32_t masked(const uint32_t (&r)[Plan<K>::ANCH], uint32_t mult, uint32_t mask) {
++    return (state<K, I>(r) * mult) & mask;
+ }
+ 
+-// a half2 of 4 v + 1528 from two masked products (lo, hi): 4 s_hi 2^16 + 0x64006400 by a multiply-add, + 4 s_lo
++// a half2 of (1024 + byte_sum) from two (optionally masked) products (lo, hi):
++// max byte_sum is 1020 <= 1023, so no carry out of the low 10-bit mantissa into exponent or high half
+ __device__ __forceinline__ uint32_t pack_fma(uint32_t lo, uint32_t hi) {
+     return __dp4a(lo, 0x01010101u, __dp4a(hi, 0x01010101u, 0u) * k_pack + 0x64006400u);
+ }
+ 
+ template <int K>
+ __device__ __forceinline__ void decode_raw_fma(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan,
+-                                               uint32_t mult, uint32_t (&a)[4]) {
++                                               uint32_t mult, uint32_t mask, uint32_t (&a)[4]) {
+     uint32_t r[Plan<K>::ANCH];
+     anchors<K>(w, plan, r);
+-    a[0] = pack_fma(masked<K, 0>(r, mult), masked<K, 1>(r, mult));
+-    a[1] = pack_fma(masked<K, 4>(r, mult), masked<K, 5>(r, mult));
+-    a[2] = pack_fma(masked<K, 2>(r, mult), masked<K, 3>(r, mult));
+-    a[3] = pack_fma(masked<K, 6>(r, mult), masked<K, 7>(r, mult));
++    a[0] = pack_fma(masked<K, 0>(r, mult, mask), masked<K, 1>(r, mult, mask));
++    a[1] = pack_fma(masked<K, 4>(r, mult, mask), masked<K, 5>(r, mult, mask));
++    a[2] = pack_fma(masked<K, 2>(r, mult, mask), masked<K, 3>(r, mult, mask));
++    a[3] = pack_fma(masked<K, 6>(r, mult, mask), masked<K, 7>(r, mult, mask));
+ }
+ 
+ // D = 0: the offset decode; D = 1: the FMA decode (the same bits)
+ template <int K, int D>
+-__device__ __forceinline__ void decode_frag(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan, uint32_t mult,
+-                                            uint32_t (&a)[4]) {
+-    if constexpr (D == 0) decode_raw<K>(w, plan, mult, a);
+-    else if constexpr (K == 2) decode2_raw(w, plan, mult, a);
+-    else decode_raw_fma<K>(w, plan, mult, a);
++__device__ __forceinline__ void decode_frag_cb(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan,
++                                               uint32_t mult, uint32_t mask, int cb, uint32_t (&a)[4]) {
++    if (cb >= TQ_CB_EXL3_MCG) {
++        decode_exl3_lop3<K>(w, plan, cb, a);
++        return;
++    }
++    if constexpr (D == 0) decode_raw<K>(w, plan, mult, mask, a);
++    else if constexpr (K == 2) decode2_raw(w, plan, mult, mask, a);
++    else decode_raw_fma<K>(w, plan, mult, mask, a);
+ }
+ 
+-// The A fragment of 4 v itself (exact in fp16: 4 v + 1528 and 1528 are exact, |4 v| <= 504): decode_frag, then one half2 subtract per pair.
+-// The prefill GEMM uses it, so it needs no activation sums. D as decode_frag.
++// The A fragment of exact fp16 weights (4 v for NariQ; exact decoded fp16 for EXL3):
++// decode_frag_cb, then one half2 FMA per pair for NariQ (1.0 * h - 1528.0) or EXL3 mul1 (k_inv * h + k_bias).
+ template <int K, int D>
+-__device__ __forceinline__ void decode_exact(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan,
+-                                             uint32_t mult, uint32_t (&a)[4]) {
+-    decode_frag<K, D>(w, plan, mult, a);
+-    const __half2 off = __half2half2(__ushort_as_half(0x65F8u));  // 1528
++__device__ __forceinline__ void decode_exact_cb(const uint32_t (&w)[2 * Plan<K>::ANCH], const Plan<K>& plan,
++                                                uint32_t mult, uint32_t mask, int cb, uint16_t k_scale_h,
++                                                uint16_t k_bias_h, uint32_t (&a)[4]) {
++    decode_frag_cb<K, D>(w, plan, mult, mask, cb, a);
++    if (cb >= TQ_CB_EXL3_MCG) return;
++    const __half2 sc = __half2half2(__ushort_as_half(k_scale_h));
++    const __half2 bi = __half2half2(__ushort_as_half(k_bias_h));
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+-        __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&a[i]), off);
++        __half2 h = __hfma2(*reinterpret_cast<const __half2*>(&a[i]), sc, bi);
+         a[i] = *reinterpret_cast<uint32_t*>(&h);
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/libtrellis/src/decode.cu b/ggml/src/ggml-cuda/libtrellis/src/decode.cu
+index 077e4ca0e..d00242c91 100644
+--- a/ggml/src/ggml-cuda/libtrellis/src/decode.cu
++++ b/ggml/src/ggml-cuda/libtrellis/src/decode.cu
+@@ -26,8 +26,8 @@ constexpr int DSTRIDE = 132;  // floats per staged row (128 + 4)
+ // coalesced 16-byte stores.
+ template <int K, typename T>
+ __global__ void __launch_bounds__(32 * DW) decode_k(const uint32_t* __restrict__ codes, int kt, int64_t sk, int64_t sn,
+-                                                     const __half* __restrict__ s16, uint32_t mult, int what, int nt0,
+-                                                     T* __restrict__ out, int64_t ld, int in_dim, int vec) {
++                                                     const __half* __restrict__ s16, uint32_t mult, int cb, int what,
++                                                     int nt0, T* __restrict__ out, int64_t ld, int in_dim, int vec) {
+     constexpr int WORDS = 8 * K;
+     __shared__ float tile[16 * DSTRIDE];
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, q = lane & 3;
+@@ -41,13 +41,13 @@ __global__ void __launch_bounds__(32 * DW) decode_k(const uint32_t* __restrict__
+             w[2 * x] = __ldg(p + plan.lo[x]);
+             w[2 * x + 1] = __ldg(p + plan.hi[x]);
+         }
+-        int v[8];
+-        tq::decode_ints<K>(w, plan, mult, v);
++        float v[8];
++        tq::decode_floats_cb<K>(w, plan, mult, cb, v);
+         const float s = what == TQ_W && s16 != nullptr ? __half2float(s16[i]) : 1.f;
+ #pragma unroll
+         for (int e = 0; e < 8; ++e) {
+             const int r = g + 8 * ((e >> 2) & 1), c = 16 * warp + 2 * q + (e & 1) + 8 * ((e >> 1) & 1);
+-            tile[r * DSTRIDE + c] = static_cast<float>(v[e]) * s;  // exact: |v| <= 126, s an fp16 value
++            tile[r * DSTRIDE + c] = v[e] * s;
+         }
+     }
+     __syncthreads();
+@@ -84,16 +84,18 @@ cudaError_t launch_decode(const tq_matrix* m, int what, int n0, int n_rows, void
+     switch (ot) {
+         case TQ_F32:
+             decode_k<K, float><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16, m->mult,
+-                                                      what, n0 / 16, static_cast<float*>(out), ld, m->K, vec);
++                                                      m->codebook, what, n0 / 16, static_cast<float*>(out), ld, m->K,
++                                                      vec);
+             break;
+         case TQ_BF16:
+             decode_k<K, __nv_bfloat16><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16,
+-                                                              m->mult, what, n0 / 16,
++                                                              m->mult, m->codebook, what, n0 / 16,
+                                                               static_cast<__nv_bfloat16*>(out), ld, m->K, vec);
+             break;
+         default:
+             decode_k<K, __half><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16, m->mult,
+-                                                       what, n0 / 16, static_cast<__half*>(out), ld, m->K, vec);
++                                                       m->codebook, what, n0 / 16, static_cast<__half*>(out), ld, m->K,
++                                                       vec);
+     }
+     return cudaGetLastError();
+ }
+@@ -123,6 +125,10 @@ int check_matrix(const tq_matrix* m, int k_align, const char* fn) {
+                  fn, k_align, m->bits, m->K, m->N);
+         return fail(TQ_E_ARG, msg);
+     }
++    if (m->codebook < TQ_CB_NARIQ || m->codebook > TQ_CB_EXL3_3INST) {
++        snprintf(msg, sizeof(msg), "%s: unsupported codebook %d", fn, m->codebook);
++        return fail(TQ_E_ARG, msg);
++    }
+     if (reinterpret_cast<uintptr_t>(m->codes) % 16) {
+         snprintf(msg, sizeof(msg), "%s: codes must be 16-byte aligned", fn);
+         return fail(TQ_E_ARG, msg);
+diff --git a/ggml/src/ggml-cuda/libtrellis/src/gemm.cu b/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
+index 5d5f9aaf9..9f7b786f8 100644
+--- a/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
++++ b/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
+@@ -152,6 +152,11 @@ struct Pf {
+     int kb, splits;  // k-tiles per split (a multiple of 8), splits (1: no partials)
+     float* part;     // splits > 1: [splits][rows][N] fp32 sums, finished by reduce_k
+     uint32_t mult;
++    uint32_t mask;
++    int cb;
++    uint16_t k_scale_h;
++    uint16_t k_bias_h;
++    float out_scale;
+     const float* post;
+     int had;
+     void* out;
+@@ -177,7 +182,7 @@ __device__ __forceinline__ void row_scales(const Pf& a, int o0, int nv, float (&
+ #pragma unroll
+     for (int m = 0; m < 4; ++m) {
+         const int o = lane + 32 * m;
+-        scale[m] = (a.had ? 0.25f * H128 : 0.25f) * (a.post != nullptr && o < nv ? __ldg(a.post + o0 + o) : 1.f);
++        scale[m] = (a.had ? a.out_scale * H128 : a.out_scale) * (a.post != nullptr && o < nv ? __ldg(a.post + o0 + o) : 1.f);
+     }
+ }
+ 
+@@ -277,7 +282,7 @@ __global__ void __launch_bounds__(32 * W5, CPS) pf_k(const Pf a) {
+                 w[2 * x] = tw[d * WORDS + plan.lo[x]];
+                 w[2 * x + 1] = tw[d * WORDS + plan.hi[x]];
+             }
+-            tq::decode_exact<K, D>(w, plan, a.mult, af);
++            tq::decode_exact_cb<K, D>(w, plan, a.mult, a.mask, a.cb, a.k_scale_h, a.k_bias_h, af);
+         };
+ #pragma unroll 1
+         for (int c = 0, cur = 0, next = S - 1; c < nch; ++c) {
+@@ -469,7 +474,26 @@ int fused(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride,
+     a.codes = static_cast<const uint32_t*>(m->codes);
+     a.kt = K / 16, a.nt = m->N / 16, a.sk = m->tile_stride_k, a.sn = m->tile_stride_n;
+     a.xf = reinterpret_cast<const uint32_t*>(xf), a.xs = xs;
+-    a.rows = rows, a.groups = groups, a.mult = m->mult;
++    a.rows = rows, a.groups = groups, a.cb = m->codebook;
++    if (m->codebook == TQ_CB_EXL3_MUL1) {
++        a.mult = tq::EXL3_MUL1_MULT;
++        a.mask = 0xFFFFFFFFu;
++        a.k_scale_h = tq::EXL3_MUL1_KINV_H;
++        a.k_bias_h = tq::EXL3_MUL1_KBIAS_H;
++        a.out_scale = 1.f;
++    } else if (m->codebook >= TQ_CB_EXL3_MCG) {
++        a.mult = m->mult;
++        a.mask = 0xFFFFFFFFu;
++        a.k_scale_h = 0x3C00u;
++        a.k_bias_h = 0u;
++        a.out_scale = 1.f;
++    } else {
++        a.mult = m->mult;
++        a.mask = 0xFCFCFCFCu;
++        a.k_scale_h = 0x3C00u;  // 1.0h
++        a.k_bias_h = 0xE5F8u;   // -1528.0h
++        a.out_scale = 0.25f;
++    }
+     a.kb = l.kb, a.splits = l.splits, a.part = reinterpret_cast<float*>(w + l.part);
+     a.post = post, a.had = (flags & TQ_HAD128_OUT) ? 1 : 0;
+     a.out = out, a.out_type = out_type, a.out_stride = out_stride;
+diff --git a/ggml/src/ggml-cuda/libtrellis/src/gemv.cu b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
+index 5ee016304..e5f6d6019 100644
+--- a/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
++++ b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
+@@ -66,8 +66,32 @@ struct Args {
+     const float* post;
+     int had;
+     uint32_t mult;
++    uint32_t mask;
++    int cb;
++    float bias;
++    float out_scale;
+ };
+ 
++static inline void fill_cb_args(Args& a, const tq_matrix* m) {
++    a.cb = m->codebook;
++    if (m->codebook == TQ_CB_EXL3_MUL1) {
++        a.mult = tq::EXL3_MUL1_MULT;
++        a.mask = 0xFFFFFFFFu;
++        a.bias = -tq::EXL3_MUL1_BIAS_F;
++        a.out_scale = tq::EXL3_MUL1_KINV_F;
++    } else if (m->codebook >= TQ_CB_EXL3_MCG) {
++        a.mult = m->mult;
++        a.mask = 0xFFFFFFFFu;
++        a.bias = 0.f;
++        a.out_scale = 1.f;
++    } else {
++        a.mult = m->mult;
++        a.mask = 0xFCFCFCFCu;
++        a.bias = -1528.f;
++        a.out_scale = 0.25f;
++    }
++}
++
+ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                  "{%0,%1,%2,%3};"
+@@ -95,7 +119,7 @@ __device__ __forceinline__ void finish(const Args& a, const float* red, int o0,
+ #pragma unroll
+     for (int m = 0; m < 4; ++m) {
+         const int o = lane + 32 * m;
+-        scale[m] = (a.had ? 0.25f * H128 : 0.25f) * (a.post != nullptr && o < nv ? __ldg(a.post + o0 + o) : 1.f);
++        scale[m] = (a.had ? a.out_scale * H128 : a.out_scale) * (a.post != nullptr && o < nv ? __ldg(a.post + o0 + o) : 1.f);
+     }
+     for (int t = warp; t < a.rows; t += W4) {
+         float v[4];
+@@ -201,7 +225,7 @@ __device__ __forceinline__ void gemv_body(const Args& a, int cb, int split) {
+                     w[2 * x] = tw[d * WORDS + plan.lo[x]];
+                     w[2 * x + 1] = tw[d * WORDS + plan.hi[x]];
+                 }
+-                tq::decode_frag<K, D>(w, plan, a.mult, af);
++                tq::decode_frag_cb<K, D>(w, plan, a.mult, a.mask, a.cb, af);
+ #pragma unroll
+                 for (int r = 0; r < RM; ++r)
+                     if (r == 0 || r < R) {
+@@ -209,17 +233,17 @@ __device__ __forceinline__ void gemv_body(const Args& a, int cb, int split) {
+                         mma16816(g[r], af, bb.x, bb.y);
+                     }
+             }
+-            // the chunk's scales 2^-e ([group][8]) then its sums ([group][8]): acc += (g - 1528 sum) 2^-e
++            // the chunk's scales 2^-e ([group][8]) then its sums ([group][8]): acc += (g + bias * sum) 2^-e
+             const float* sc = reinterpret_cast<const float*>(st + CODE_W + RM * ACT_W);
+ #pragma unroll
+             for (int r = 0; r < RM; ++r)
+                 if (r == 0 || r < R) {
+                     const float2 s2 = *reinterpret_cast<const float2*>(sc + 8 * r + 2 * q);
+                     const float2 x2 = *reinterpret_cast<const float2*>(sc + 8 * R + 8 * r + 2 * q);
+-                    acc[r][0] = fmaf(fmaf(-1528.f, x2.x, g[r][0]), s2.x, acc[r][0]);
+-                    acc[r][1] = fmaf(fmaf(-1528.f, x2.y, g[r][1]), s2.y, acc[r][1]);
+-                    acc[r][2] = fmaf(fmaf(-1528.f, x2.x, g[r][2]), s2.x, acc[r][2]);
+-                    acc[r][3] = fmaf(fmaf(-1528.f, x2.y, g[r][3]), s2.y, acc[r][3]);
++                    acc[r][0] = fmaf(fmaf(a.bias, x2.x, g[r][0]), s2.x, acc[r][0]);
++                    acc[r][1] = fmaf(fmaf(a.bias, x2.y, g[r][1]), s2.y, acc[r][1]);
++                    acc[r][2] = fmaf(fmaf(a.bias, x2.x, g[r][2]), s2.x, acc[r][2]);
++                    acc[r][3] = fmaf(fmaf(a.bias, x2.y, g[r][3]), s2.y, acc[r][3]);
+                 }
+         }
+     }
+@@ -573,7 +597,8 @@ int gemv_prepared(const tq_matrix* m, int rows, char* w, const Layout& l, void*
+     a.ws = reinterpret_cast<float*>(w + l.part);
+     a.counters = reinterpret_cast<int*>(w + l.counters);
+     a.out = out, a.out_type = out_type, a.out_stride = out_stride;
+-    a.post = post, a.had = (flags & TQ_HAD128_OUT) ? 1 : 0, a.mult = m->mult;
++    a.post = post, a.had = (flags & TQ_HAD128_OUT) ? 1 : 0;
++    fill_cb_args(a, m);
+     cudaError_t e;
+     switch (m->bits) {
+         case 1: e = launch_k<1>(a, cbs, s); break;
+@@ -754,7 +779,8 @@ int tq_gemv_group(int n, const tq_matrix* ms, const void* x, tq_dtype x_type, in
+         ai.counters = reinterpret_cast<int*>(w) + cum;
+         ai.out = outs[i], ai.out_type = out_type, ai.out_stride = out_strides != nullptr ? out_strides[i] : m->N;
+         ai.post = post != nullptr ? post[i] : nullptr;
+-        ai.had = flags != nullptr && (flags[i] & TQ_HAD128_OUT) ? 1 : 0, ai.mult = m->mult;
++        ai.had = flags != nullptr && (flags[i] & TQ_HAD128_OUT) ? 1 : 0;
++        fill_cb_args(ai, m);
+         gcb[i] = (nt + W4 - 1) / W4;
+         cum += gcb[i];
+     }
+diff --git a/ggml/src/ggml-cuda/libtrellis/src/host.cpp b/ggml/src/ggml-cuda/libtrellis/src/host.cpp
+index c40dbb694..58ad21ccf 100644
+--- a/ggml/src/ggml-cuda/libtrellis/src/host.cpp
++++ b/ggml/src/ggml-cuda/libtrellis/src/host.cpp
+@@ -37,13 +37,32 @@ inline float half_to_float(uint16_t h) {
+     return f;
+ }
+ 
++inline float decode_state_host(uint32_t state, uint32_t mult, int codebook) {
++    if (codebook == TQ_CB_EXL3_MUL1) {
++        const uint32_t x = state * 0x83DCD12Du;
++        const int bsum = (int)((x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu));
++        const float h = static_cast<float>(1024 + bsum);
++        return h * 0.00676727294921875f - 10.3828125f;
++    }
++    if (codebook == TQ_CB_EXL3_MCG || codebook == TQ_CB_EXL3_3INST) {
++        uint32_t x = (codebook == TQ_CB_EXL3_MCG) ? (state * 0xCBAC1FEDu) : (state * 89226354u + 64248484u);
++        x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
++        return half_to_float(static_cast<uint16_t>(x & 0xFFFFu)) +
++               half_to_float(static_cast<uint16_t>((x >> 16) & 0xFFFFu));
++    }
++    const uint32_t x = state * mult;
++    const int v = (int)(((x >> 2) & 63) + ((x >> 10) & 63) + ((x >> 18) & 63) + ((x >> 26) & 63)) - 126;
++    return static_cast<float>(v);
++}
++
+ }  // namespace
+ 
+-extern "C" int tq_decode_host(const void* codes, int bits, int K, int N, int64_t tile_stride_k, int64_t tile_stride_n,
+-                              const void* block_scale, uint32_t mult, int what, int n0, int n_rows, float* out,
+-                              int64_t ld) {
++extern "C" int tq_decode_host_cb(const void* codes, int bits, int K, int N, int64_t tile_stride_k, int64_t tile_stride_n,
++                                 const void* block_scale, uint32_t mult, int codebook, int what, int n0, int n_rows,
++                                 float* out, int64_t ld) {
+     if (codes == nullptr || out == nullptr || bits < 1 || bits > 6 || K <= 0 || N <= 0 || K % 16 || N % 16 ||
+-        n0 < 0 || n_rows <= 0 || n0 % 16 || n_rows % 16 || n0 + n_rows > N || ld < K || (what != TQ_W && what != TQ_V))
++        n0 < 0 || n_rows <= 0 || n0 % 16 || n_rows % 16 || n0 + n_rows > N || ld < K || (what != TQ_W && what != TQ_V) ||
++        codebook < TQ_CB_NARIQ || codebook > TQ_CB_EXL3_3INST)
+         return TQ_E_ARG;
+     const uint32_t* words = static_cast<const uint32_t*>(codes);
+     const uint16_t* scales = static_cast<const uint16_t*>(block_scale);
+@@ -61,13 +80,19 @@ extern "C" int tq_decode_host(const void* codes, int bits, int K, int N, int64_t
+                     const int q = (start + b) % total;
+                     state = (state << 1) | ((t[q >> 5] >> (31 - (q & 31))) & 1u);
+                 }
+-                const uint32_t x = state * mult;
+-                const int v = (int)(((x >> 2) & 63) + ((x >> 10) & 63) + ((x >> 18) & 63) + ((x >> 26) & 63)) - 126;
++                const float v = decode_state_host(state, mult, codebook);
+                 int r, c;
+                 position(p, r, c);
+-                out[(int64_t)(16 * j + r - n0) * ld + 16 * i + c] = (float)v * s;  // exact
++                out[(int64_t)(16 * j + r - n0) * ld + 16 * i + c] = v * s;
+             }
+         }
+     }
+     return 0;
+ }
++
++extern "C" int tq_decode_host(const void* codes, int bits, int K, int N, int64_t tile_stride_k, int64_t tile_stride_n,
++                              const void* block_scale, uint32_t mult, int what, int n0, int n_rows, float* out,
++                              int64_t ld) {
++    return tq_decode_host_cb(codes, bits, K, N, tile_stride_k, tile_stride_n, block_scale, mult, TQ_CB_NARIQ, what, n0,
++                             n_rows, out, ld);
++}
+diff --git a/ggml/src/ggml-cuda/libtrellis/src/runtime.cu b/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
+index b79a79fac..52f25c6c7 100644
+--- a/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
++++ b/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
+@@ -68,6 +68,7 @@ tq_matrix tq_matrix_exl3(const void* codes, int bits, int K, int N, const void*
+     m.codes = codes, m.bits = bits, m.K = K, m.N = N;
+     m.tile_stride_k = N / 16, m.tile_stride_n = 1;
+     m.block_scale = block_scale, m.mult = TQ_INT8_MULT;
++    m.codebook = TQ_CB_NARIQ;
+     return m;
+ }
+ 
+@@ -76,6 +77,7 @@ tq_matrix tq_matrix_rows(const void* codes, int bits, int K, int N, const void*
+     m.codes = codes, m.bits = bits, m.K = K, m.N = N;
+     m.tile_stride_k = 1, m.tile_stride_n = K / 16;
+     m.block_scale = block_scale, m.mult = TQ_INT8_MULT;
++    m.codebook = TQ_CB_NARIQ;
+     return m;
+ }
+ }
+diff --git a/ggml/src/ggml-cuda/trellis.cu b/ggml/src/ggml-cuda/trellis.cu
+index 82dbce26e..0fa05d30a 100644
+--- a/ggml/src/ggml-cuda/trellis.cu
++++ b/ggml/src/ggml-cuda/trellis.cu
+@@ -68,7 +68,7 @@ static char * trellis_align256(char * p) {
+ // the op's side description (op_params, the desc of ggml_trellis_mul_mat) and shapes
+ struct trellis_op {
+     const ggml_tensor * w, * x, * s16, * pre, * post, * pin, * pout;
+-    int rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, nparts;
++    int rows_kind, codebook, rows_block, rows_shards, cols_kind, cols_block, cols_shards, nparts;
+     const int32_t * parts;
+     int K, N, bits;
+     int64_t T;
+@@ -82,7 +82,8 @@ struct trellis_op {
+         pin  = dst->src[5];
+         pout = dst->src[6];
+         const int32_t * d = (const int32_t *) dst->op_params;
+-        rows_kind   = d[0];
++        rows_kind   = GGML_TRELLIS_DESC_ROWS_KIND(d[0]);
++        codebook    = GGML_TRELLIS_DESC_CODEBOOK(d[0]);
+         rows_block  = d[1];
+         rows_shards = d[2];
+         cols_kind   = d[3];
+@@ -95,7 +96,11 @@ struct trellis_op {
+         T = x->ne[1] * x->ne[2] * x->ne[3];
+         bits = (int) w->type - (int) GGML_TYPE_TRL1 + 1;
+     }
+-    tq_matrix matrix() const { return tq_matrix_rows(w->data, bits, K, N, s16->data); }
++    tq_matrix matrix() const {
++        tq_matrix m = tq_matrix_rows(w->data, bits, K, N, s16->data);
++        m.codebook = codebook;
++        return m;
++    }
+     bool in_fused() const { return cols_kind == 1 && cols_block == 128; }   // TQ_HAD128_IN
+     bool out_fused() const { return rows_kind == 1 && rows_block == 128; }  // TQ_HAD128_OUT
+     // the GEMV's post: the side's when it fuses (128-point) or there is none; else applied by the output side
+diff --git a/ggml/src/ggml-trellis.cpp b/ggml/src/ggml-trellis.cpp
+index f75756edc..36b60bd1b 100644
+--- a/ggml/src/ggml-trellis.cpp
++++ b/ggml/src/ggml-trellis.cpp
+@@ -223,6 +223,11 @@ bool ggml_trellis_desc_supported(int64_t K, int64_t N, const int32_t * desc, int
+         K % 16 || N % 16) {
+         return false;
+     }
++    const int rows_kind = GGML_TRELLIS_DESC_ROWS_KIND(desc[0]);
++    const int codebook  = GGML_TRELLIS_DESC_CODEBOOK(desc[0]);
++    if ((desc[0] & ~0xFFFF) != 0 || codebook > GGML_TRELLIS_CB_EXL3_3INST) {
++        return false;
++    }
+     auto side_ok = [](int64_t n, int kind, int block, int shards, const int32_t * parts, int nparts) {
+         switch (kind) {
+             case 0:
+@@ -240,12 +245,27 @@ bool ggml_trellis_desc_supported(int64_t K, int64_t N, const int32_t * desc, int
+         }
+     };
+     // the output rows' side carries the fused parts; an input-side whole-slice Hadamard takes one part [K]
+-    return side_ok(N, desc[0], desc[1], desc[2], desc + 7, desc[6]) &&
++    return side_ok(N, rows_kind, desc[1], desc[2], desc + 7, desc[6]) &&
+            side_ok(K, desc[3], desc[4], desc[5], nullptr, 0);
+ }
+ 
+-void ggml_trellis_decode_rows(enum ggml_type type, const void * data, int64_t K, int64_t n0, int64_t n_rows,
+-                              const ggml_fp16_t * s16, float * out) {
++static inline float trl_decode_state(uint32_t state, int codebook) {
++    if (codebook == GGML_TRELLIS_CB_EXL3_MUL1) {
++        const uint32_t x = state * 0x83DCD12Du;
++        const int bsum = (int) ((x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu));
++        return (float) (1024 + bsum) * 0.00676727294921875f - 10.3828125f;
++    }
++    if (codebook == GGML_TRELLIS_CB_EXL3_MCG || codebook == GGML_TRELLIS_CB_EXL3_3INST) {
++        uint32_t x = (codebook == GGML_TRELLIS_CB_EXL3_MCG) ? (state * 0xCBAC1FEDu) : (state * 89226354u + 64248484u);
++        x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
++        return ggml_fp16_to_fp32((ggml_fp16_t) (x & 0xFFFFu)) + ggml_fp16_to_fp32((ggml_fp16_t) ((x >> 16) & 0xFFFFu));
++    }
++    const uint32_t x = state * 0x83DCD12Du;  // NariQ INT8 grid
++    return (float) ((int) (((x >> 2) & 63) + ((x >> 10) & 63) + ((x >> 18) & 63) + ((x >> 26) & 63)) - 126);
++}
++
++static void ggml_trellis_decode_rows_cb(enum ggml_type type, const void * data, int64_t K, int64_t n0, int64_t n_rows,
++                                        const ggml_fp16_t * s16, int codebook, float * out) {
+     GGML_ASSERT(ggml_is_trellis_type(type));
+     GGML_ASSERT(K % 16 == 0 && n0 % 16 == 0 && n_rows % 16 == 0);
+     const int k = (int) type - (int) GGML_TYPE_TRL1 + 1;
+@@ -262,18 +282,22 @@ void ggml_trellis_decode_rows(enum ggml_type type, const void * data, int64_t K,
+                 const int w = start >> 5, o = start & 31;
+                 const uint64_t pair = ((uint64_t) t[w] << 32) | t[(w + 1) % nw];
+                 const uint32_t state = (uint32_t) (pair >> (48 - o)) & 0xFFFFu;
+-                const uint32_t x = state * 0x83DCD12Du;  // the INT8 grid
+-                const int v = (int) (((x >> 2) & 63) + ((x >> 10) & 63) + ((x >> 18) & 63) + ((x >> 26) & 63)) - 126;
++                const float v = trl_decode_state(state, codebook);
+                 // ring position p = 8 a + j -> (row, column) within the tile (exllamav3's tensor-core order)
+                 const int a = p >> 3, jj = p & 7;
+                 const int row = (a >> 2) + 8 * ((jj >> 2) & 1);
+                 const int col = 2 * (a & 3) + (jj & 1) + 8 * ((jj >> 1) & 1);
+-                out[(16 * J + row - n0) * K + 16 * i + col] = (float) v * s;
++                out[(16 * J + row - n0) * K + 16 * i + col] = v * s;
+             }
+         }
+     }
+ }
+ 
++void ggml_trellis_decode_rows(enum ggml_type type, const void * data, int64_t K, int64_t n0, int64_t n_rows,
++                              const ggml_fp16_t * s16, float * out) {
++    ggml_trellis_decode_rows_cb(type, data, K, n0, n_rows, s16, GGML_TRELLIS_CB_NARIQ, out);
++}
++
+ bool ggml_trellis_dequantize(enum ggml_type type, const void * data, int64_t K, int64_t N, const ggml_fp16_t * s16,
+                              const float * pre, const float * post, const int32_t * pin, const int32_t * pout,
+                              const int32_t * desc, int n_desc, float * out) {
+@@ -281,6 +305,8 @@ bool ggml_trellis_dequantize(enum ggml_type type, const void * data, int64_t K,
+         post == nullptr) {
+         return false;
+     }
++    const int rows_kind = GGML_TRELLIS_DESC_ROWS_KIND(desc[0]);
++    const int codebook  = GGML_TRELLIS_DESC_CODEBOOK(desc[0]);
+     // the gathers come from file data: reject them instead of aborting
+     if (pin != nullptr && !std::all_of(pin, pin + K, [K](int32_t j) { return j >= 0 && j < K; })) {
+         return false;
+@@ -289,7 +315,7 @@ bool ggml_trellis_dequantize(enum ggml_type type, const void * data, int64_t K,
+         return false;
+     }
+     // W = P_out diag(post) T_rows^T W^ T_cols diag(pre) P_in (y = W x for the op, nariq/FORMAT.md)
+-    ggml_trellis_decode_rows(type, data, K, 0, N, s16, out);
++    ggml_trellis_decode_rows_cb(type, data, K, 0, N, s16, codebook, out);
+     const int64_t nmax = K > N ? K : N;
+     std::vector<float> tmp(2 * nmax), row(K);
+     for (int64_t n = 0; n < N; ++n) {  // each row w -> (w T_cols) diag(pre) P_in: w T = (T^T w^T)^T
+@@ -318,7 +344,7 @@ bool ggml_trellis_dequantize(enum ggml_type type, const void * data, int64_t K,
+         }
+         for (int c = 0; c < 16; ++c) {
+             float * col = cols.data() + c * N;
+-            if (!trl_side(col, N, desc[0], desc[1], desc[2], desc[6] > 0 ? desc + 7 : nullptr, desc[6], true,
++            if (!trl_side(col, N, rows_kind, desc[1], desc[2], desc[6] > 0 ? desc + 7 : nullptr, desc[6], true,
+                           tmp.data())) {
+                 return false;
+             }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index eaec61d01..34628ae72 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4068,7 +4068,7 @@ struct ggml_tensor * ggml_trellis_get_rows(
+     GGML_ASSERT(s16->type == GGML_TYPE_F16 && s16->ne[0] == w->ne[0] / 16);
+     GGML_ASSERT(pre->type == GGML_TYPE_F32 && pre->ne[0] == w->ne[0]);
+     GGML_ASSERT(post->type == GGML_TYPE_F32 && post->ne[0] == w->ne[1]);
+-    GGML_ASSERT(ggml_trellis_desc_supported(w->ne[0], w->ne[1], desc, n_desc) && desc[0] == 0); // rows unrotated
++    GGML_ASSERT(ggml_trellis_desc_supported(w->ne[0], w->ne[1], desc, n_desc) && GGML_TRELLIS_DESC_ROWS_KIND(desc[0]) == 0); // rows unrotated
+ 
+     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], ids->ne[0]);
+     ggml_set_op_params(result, desc, n_desc * sizeof(int32_t));
+@@ -4102,7 +4102,7 @@ struct ggml_tensor * ggml_trellis_get_rows_band(
+     GGML_ASSERT(s16->type == GGML_TYPE_F16 && s16->ne[0] == w->ne[0] / 16);
+     GGML_ASSERT(pre->type == GGML_TYPE_F32 && pre->ne[0] == w->ne[0]);
+     GGML_ASSERT(post->type == GGML_TYPE_F32 && post->ne[0] == w->ne[1]);
+-    GGML_ASSERT(ggml_trellis_desc_supported(w->ne[0], w->ne[1], desc, n_desc) && desc[0] == 0); // rows unrotated
++    GGML_ASSERT(ggml_trellis_desc_supported(w->ne[0], w->ne[1], desc, n_desc) && GGML_TRELLIS_DESC_ROWS_KIND(desc[0]) == 0); // rows unrotated
+ 
+     struct ggml_tensor * result;
+     if (prev) {
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 26d1d5a4c..33aef48a6 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -7046,6 +7046,12 @@ class GGMLQuantizationType(IntEnum):
+ 
+     Q2_0    = 42
+     F8_E4M3 = 43
++    TRL1    = 44
++    TRL2    = 45
++    TRL3    = 46
++    TRL4    = 47
++    TRL5    = 48
++    TRL6    = 49
+ 
+ 
+ class ExpertGatingFuncType(IntEnum):
+@@ -7294,6 +7300,12 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
+ 
+     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
+     GGMLQuantizationType.F8_E4M3: (1, 1),
++    GGMLQuantizationType.TRL1:    (16, 2),
++    GGMLQuantizationType.TRL2:    (16, 4),
++    GGMLQuantizationType.TRL3:    (16, 6),
++    GGMLQuantizationType.TRL4:    (16, 8),
++    GGMLQuantizationType.TRL5:    (16, 10),
++    GGMLQuantizationType.TRL6:    (16, 12),
+ }
+ 
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index dfc2b89c1..bb7ff2496 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1813,6 +1813,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+         if (gf) {
+             ggml_build_forward_expand(gf, res);
+         }
++        // EXL3 lm_head may be padded on N to a multiple of 128 for Hadamard; slice back to n_vocab
++        if (w == model.output && w->ne[1] > (int64_t) model.vocab.n_tokens()) {
++            const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
++            res = ggml_view_4d(ctx0, res, n_vocab, res->ne[1], res->ne[2], res->ne[3],
++                               res->nb[1], res->nb[2], res->nb[3], 0);
++            res = ggml_cont(ctx0, res);
++        }
+         if (w_s) {
+             res = ggml_mul(ctx0, res, w_s);
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 719dd0de1..23ed17372 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2597,9 +2597,22 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+                     "(this tensor is used by %s)", tn.str().c_str(), ggml_op_name(op)));
+         }
+     }
+-    ggml_tensor * t = ml.create_tensor(
+-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+-        tn, ne, flags);
++    ggml_tensor * t = nullptr;
++    if (meta != nullptr && ggml_is_trellis_type(meta->type) && tn.tensor == LLM_TENSOR_OUTPUT && ne.size() == 2) {
++        auto it = ne.begin();
++        const int64_t exp_k = *it++;
++        const int64_t exp_n = *it;
++        if (meta->ne[0] == exp_k && meta->ne[1] > exp_n && meta->ne[1] % 16 == 0) {
++            t = ml.create_tensor(
++                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
++                tn, {meta->ne[0], meta->ne[1]}, flags);
++        }
++    }
++    if (t == nullptr) {
++        t = ml.create_tensor(
++            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
++            tn, ne, flags);
++    }
+     if (t != nullptr && ggml_is_trellis_type(t->type)) {
+         create_trellis_sides(ml, tn, t);
+     }
+@@ -2644,8 +2657,19 @@ void llama_model_base::create_trellis_sides(llama_model_loader & ml, const LLM_T
+     check_trellis_type(tw.pin,  GGML_TYPE_I32);
+     check_trellis_type(tw.pout, GGML_TYPE_I32);
+     const std::string name = tn.str();
+-    const std::string key = "trellis.desc." + name.substr(0, name.size() - 7);
++    const std::string base_key = name.substr(0, name.size() - 7);
++    const std::string key = "trellis.desc." + base_key;
+     ml.get_arr(key, tw.desc, true);
++    uint32_t cb = GGML_TRELLIS_CB_NARIQ;
++    if (!ml.get_key("trellis.codebook." + base_key, cb, false)) {
++        ml.get_key("trellis.codebook", cb, false);
++    }
++    if (cb > GGML_TRELLIS_CB_EXL3_3INST) {
++        throw std::runtime_error(format("trellis: unsupported codebook %u for %s", cb, name.c_str()));
++    }
++    if (!tw.desc.empty()) {
++        tw.desc[0] = (tw.desc[0] & 0xFF) | ((int32_t) cb << 8);
++    }
+     if (!ggml_trellis_desc_supported(K, N, tw.desc.data(), (int) tw.desc.size())) {
+         throw std::runtime_error(format("trellis: %s is not a valid side description", key.c_str()));
+     }
