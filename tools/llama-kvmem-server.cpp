@@ -2044,6 +2044,19 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"error", err}}.dump(), "application/json");
             return;
         }
+        // Grammar generation follows property order. Recover the caller's order
+        // from the original request, before media handling and map conversion.
+        if (!cr.json_schema.empty()) {
+            using ordered = nlohmann::ordered_json;
+            const auto raw = ordered::parse(body_text, nullptr, false);
+            for (const auto & path : {"/response_format/json_schema/schema", "/response_format/schema", "/json_schema"}) {
+                const ordered::json_pointer ptr(path);
+                if (raw.contains(ptr) && json(raw.at(ptr)).dump() == cr.json_schema) {
+                    cr.json_schema = raw.at(ptr).dump();
+                    break;
+                }
+            }
+        }
         if (body.contains("cache_reset") && !body["cache_reset"].is_boolean()) {
             res.status = 400;
             res.set_content("{\"error\":\"cache_reset must be a boolean\"}", "application/json");
