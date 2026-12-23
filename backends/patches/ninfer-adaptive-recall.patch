@@ -1,0 +1,363 @@
+diff --git a/src/models/qwen3_5/execution/attention.cpp b/src/models/qwen3_5/execution/attention.cpp
+index 4662b14f4e8dd1db2aa4cc61fff57424bddd2beb..c89f462b5de5a38e6244cc6d884d951da666b15c 100644
+--- a/src/models/qwen3_5/execution/attention.cpp
++++ b/src/models/qwen3_5/execution/attention.cpp
+@@ -1,4 +1,5 @@
+ #include "models/qwen3_5/execution/attention.h"
++#include "models/qwen3_5/execution/recent_queries.h"
+ #include "models/qwen3_5/execution/rotation.h"
+ #include "core/device.h"
+ 
+@@ -131,6 +132,8 @@ void text_qk_norm(const AttentionConfig& attention, float rms_norm_eps,
+     if (statistics != nullptr) {
+         const auto tokens = query.ne[2];
+         const auto block = static_cast<std::int32_t>(statistics->block_tokens);
++        if (block == 1 && statistics->recent)
++            statistics->recent->stage(layer, normalized_query, stream);
+         const auto chunk_tokens = statistics->chunk_tokens != 0 ? statistics->chunk_tokens : tokens;
+         const auto buckets = (chunk_tokens + 2 * block - 2) / block;
+         // Decode columns are independent candidates, potentially belonging to
+diff --git a/src/models/qwen3_5/execution/memory_statistics.h b/src/models/qwen3_5/execution/memory_statistics.h
+index 2259a3d7a4c9e51a3921f589086617407d2aed87..da3e82859d74ff062d94820ea126fab60a4ab8a2 100644
+--- a/src/models/qwen3_5/execution/memory_statistics.h
++++ b/src/models/qwen3_5/execution/memory_statistics.h
+@@ -5,6 +5,7 @@
+ #include <vector>
+ 
+ namespace ninfer::models::qwen3_5::execution {
++struct RecentQueries;
+ // Stable Program-owned buffers, borrowed by eager execution and graph capture.
+ // Each shard holds a stage's layers or a TP rank's heads of all layers.
+ // Host stores use global layer and head order, independent of device partition.
+@@ -32,6 +33,7 @@ struct MemoryStatisticsShard {
+     // Consecutive TP prefill pieces share one whole-chunk statistics record.
+     std::int32_t input_offset = 0;
+     std::int32_t chunk_tokens = 0;
++    RecentQueries* recent = nullptr; // borrowed only by the single eager decode shard
+ };
+ 
+ // One contiguous shard's columns scattered into the complete host head order.
+diff --git a/src/models/qwen3_5/execution/recent_queries.h b/src/models/qwen3_5/execution/recent_queries.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..430090cabba4db9465c4ec60211a4f8ebe006968
+--- /dev/null
++++ b/src/models/qwen3_5/execution/recent_queries.h
+@@ -0,0 +1,94 @@
++#pragma once
++
++#include "core/device.h"
++#include "core/tensor.h"
++#include "kvmem/mean_key_retrieval.hpp"
++
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <vector>
++
++namespace ninfer::models::qwen3_5::execution {
++
++// Eager single-lane decode only. The arena reserves an extra column so a
++// candidate cannot overwrite a committed row before acceptance.
++struct RecentQueries {
++    static constexpr std::uint32_t layers = 16, heads = 24, kv_heads = 4, dim = 256;
++    static constexpr std::uint32_t width = heads * dim, window = 32, columns = window + 1;
++    Tensor ring;
++    bool enabled = false;
++    std::uint32_t next = 0, live = 0, frontier = 0, staged = 0;
++    std::array<std::uint32_t, layers> counts{};
++    std::vector<float> sums;
++
++    void reset(bool active) {
++        enabled = active;
++        next = live = frontier = staged = 0;
++        sums.clear();
++    }
++
++    std::uint16_t* column(std::uint32_t layer, std::uint32_t index) const {
++        return static_cast<std::uint16_t*>(ring.data) + (layer * columns + index) * width;
++    }
++
++    void stage(std::int32_t layer, const Tensor& q, cudaStream_t stream) {
++        if (!enabled) return;
++        if (std::uint32_t(layer) >= layers || (staged & (1u << layer)) ||
++            !q.is_contiguous() || q.dtype != DType::BF16 || q.ne[0] != dim ||
++            q.ne[1] != heads || q.ne[2] != 1 || q.ne[3] != 1) {
++            reset(false);
++            return;
++        }
++        CUDA_CHECK(cudaMemcpyAsync(column(layer, next), q.data, width * sizeof(std::uint16_t),
++                                   cudaMemcpyDeviceToDevice, stream));
++        staged |= 1u << layer;
++    }
++
++    void commit(std::uint32_t begin, std::uint32_t end, std::uint32_t first_column) {
++        if (!enabled) return;
++        if (first_column || end - begin != 1 || staged != (1u << layers) - 1) {
++            reset(false);
++            return;
++        }
++        // Control appends use prefill. Never bridge a gap with stale queries.
++        if (frontier != begin) live = 0;
++        next = (next + 1) % columns;
++        live = std::min(window, live + 1);
++        frontier = end;
++        staged = 0;
++        sums.clear();
++    }
++
++    bool ready(std::uint32_t end) const {
++        return enabled && !staged && live && end == frontier;
++    }
++
++    // Called only at probes and selections. A probe and its resulting
++    // selection share the same readback until the next accepted token.
++    kvmem::MeanKeyQueryView view(cudaStream_t stream) {
++        if (sums.empty()) {
++            const auto start = (next + columns - live) % columns;
++            const auto first = std::min(live, columns - start);
++            std::vector<std::uint16_t> rows(layers * live * width);
++            constexpr auto bytes = width * sizeof(std::uint16_t);
++            auto copy = [&](std::uint32_t src, std::uint32_t dst, std::uint32_t n) {
++                CUDA_CHECK(cudaMemcpy2DAsync(rows.data() + dst * width, live * bytes,
++                    column(0, src), columns * bytes, n * bytes, layers, cudaMemcpyDeviceToHost, stream));
++            };
++            copy(start, 0, first);
++            if (first < live) copy(0, first, live - first);
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++            sums.assign(layers * width, 0.f);
++            for (std::uint32_t l = 0; l < layers; ++l)
++                for (std::uint32_t t = 0; t < live; ++t)
++                    for (std::uint32_t i = 0; i < width; ++i)
++                        sums[l * width + i] += std::bit_cast<float>(
++                            std::uint32_t(rows[(l * live + t) * width + i]) << 16);
++            counts.fill(live);
++        }
++        return {sums.data(), counts.data(), layers, dim, heads, kv_heads, kvmem::GqaScoreAggregation::Mean};
++    }
++};
++
++} // namespace ninfer::models::qwen3_5::execution
+diff --git a/src/models/qwen3_5/program/planning/memory_statistics_layout.h b/src/models/qwen3_5/program/planning/memory_statistics_layout.h
+index 77b240708271b09d2621deb41534037c7a1f9730..314fb4c3791f3060a55bd4ae9de12a4b57a0fb5d 100644
+--- a/src/models/qwen3_5/program/planning/memory_statistics_layout.h
++++ b/src/models/qwen3_5/program/planning/memory_statistics_layout.h
+@@ -18,6 +18,7 @@ struct MemoryStatisticsLayout {
+     std::uint32_t query_offset = 0;
+     std::uint32_t layers = 0;
+     TensorRegion key_sums, candidate_keys, candidate_origin, prefill_origin, query_values;
++    TensorRegion recent_queries;
+     TensorRegion attention_queries, attention_tokens, attention_rows, attention_positions;
+     TensorRegion attention_scratch, attention_norms, attention_output, ranges;
+     TensorRegion graph_queries, graph_positions, graph_tables, graph_epochs, graph_ingress_epoch;
+diff --git a/src/models/qwen3_5/program/planning/startup.cpp b/src/models/qwen3_5/program/planning/startup.cpp
+index c3457ea779af4b3c235e1f192fc0b9aee7b4e5de..6192d3a5f2ffd962a1a1e44f28c28fc61da445c9 100644
+--- a/src/models/qwen3_5/program/planning/startup.cpp
++++ b/src/models/qwen3_5/program/planning/startup.cpp
+@@ -1,4 +1,6 @@
+ #include "models/qwen3_5/execution/attention.h"
++#include "models/qwen3_5/execution/recent_queries.h"
++#include <string_view>
+ #include "models/qwen3_5/execution/dspine_head.h"
+ #include "models/qwen3_5/execution/rotation.h"
+ #include "models/qwen3_5/execution/ffn.h"
+@@ -510,6 +512,20 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
+                     std::initializer_list<std::int32_t> shape, const char* label) {
+                     return add_tensor(builders[rank], dtype, shape, label);
+                 }, page_lse_rows);
++            // Account for the ring in the persistent device arena, before admission.
++            using Q = execution::RecentQueries;
++            const auto* opt = std::getenv("NINFER_KVMEM_ADAPTIVE_RECALL");
++            if (opt && std::string_view(opt) == "1" && ranks == 1 && plan.max_concurrency == 1 &&
++                !plan.use_cuda_graph && plan.speculative_backend == SpeculativeBackend::None &&
++                plan.kvmem.recall_strategy == kvmem::RecallStrategy::Legacy &&
++                plan.kvmem.disk_bytes && statistics_plan.mean_block_tokens == 64 &&
++                plan.kvmem.recent_blocks() && plan.kvmem.selected_tokens / 64 >
++                    plan.kvmem.sink_blocks() + plan.kvmem.recent_blocks() &&
++                stats.layers == Q::layers && attention.head_dim == Q::dim &&
++                attention.num_attention_heads == Q::heads && attention.num_key_value_heads == Q::kv_heads) {
++                stats.recent_queries = add_tensor(builders[rank], DType::BF16,
++                    {Q::width, Q::columns, Q::layers}, "adaptive recall queries");
++            }
+         }
+         // Prefill sets the origin on rank 0; the stage control block carries it onward.
+         plan_memory_statistics_rank0(out.memory_statistics.front(), out.memory_query_workspace,
+diff --git a/src/models/qwen3_5/program/prefill.cpp b/src/models/qwen3_5/program/prefill.cpp
+index f7e329c70f861b949eddd024ae1172568329a6a7..8a32c818a5344c41729bab12328c175041c19e97 100644
+--- a/src/models/qwen3_5/program/prefill.cpp
++++ b/src/models/qwen3_5/program/prefill.cpp
+@@ -853,6 +853,14 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
+             sequence.window.feedback.finish_output();
+             sequence.window.graph.include_feedback(sequence.window.feedback.snapshot().bytes());
+             sequence.window.output_begin=staged.prompt_tokens;
++            if (decode_recall) {
++                auto& recall = *decode_recall;
++                recall.recent.reset(sequence.window.media_pages.empty());
++                recall.drift = {};
++                recall.retained.clear();
++                recall.reasoning = staged.prompt.starts_in_reasoning;
++                recall.closed_at = 0;
++            }
+             std::vector<kvmem::GraphMessageSpan> graph_messages;
+             for(const auto& span:staged.prompt.memory_messages)
+                 graph_messages.push_back({span.begin,span.begin+span.count,true});
+diff --git a/src/models/qwen3_5/program/program_impl.cpp b/src/models/qwen3_5/program/program_impl.cpp
+index 5ace2619a6c3d7b4e50936777e7f937903903e6d..1b9e6b6f2caebb5785d29b3f3ba98562880d1460 100644
+--- a/src/models/qwen3_5/program/program_impl.cpp
++++ b/src/models/qwen3_5/program/program_impl.cpp
+@@ -1030,6 +1030,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
+             stats.attention_output=layout.attention_output.bind(backings[rank]);
+             stats.ranges = layout.ranges.bind(backings[rank]);
+             candidates.key_sums = layout.candidate_keys.bind(backings[rank]);
++            if (layout.recent_queries.region.bytes) {
++                auto& recall = decode_recall.emplace();
++                recall.recent.ring = layout.recent_queries.bind(backings[rank]);
++                candidates.recent = &recall.recent;
++                std::fprintf(stderr, "KVMem Legacy adaptive recall with temporal retention enabled\n");
++            }
+             candidates.query_values = stats.query_values;
+             candidates.attention_queries = stats.attention_queries;
+             candidates.attention_tokens = stats.attention_tokens;
+diff --git a/src/models/qwen3_5/program/program_impl.h b/src/models/qwen3_5/program/program_impl.h
+index 75393b672541c342de24e0cfb0ec791802f7c9af..1d183fb070a2a5d4ebcc3b72cd3cb0fe1bff67be 100644
+--- a/src/models/qwen3_5/program/program_impl.h
++++ b/src/models/qwen3_5/program/program_impl.h
+@@ -4,6 +4,8 @@
+ #pragma once
+ #include "models/qwen3_5/program/storage/kvmem_snapshot.h"
+ #include "kvmem/query_policy.hpp"
++#include "kvmem/adaptive_recall.hpp"
++#include "models/qwen3_5/execution/recent_queries.h"
+ #include "runtime/contract/grammar_masks.h"
+ #include "runtime/contract/lookup_draft.h"
+ #include "runtime/contract/mtp_adaptive.h"
+@@ -1103,6 +1105,7 @@ public:
+     [[nodiscard]] bool vision_pending(SequenceHandle sequence) const noexcept;
+     [[nodiscard]] bool memory_pending(SequenceHandle sequence) const noexcept;
+     [[nodiscard]] bool prepare_decode_memory(SequenceHandle sequence);
++    void refresh_decode_recall(SequenceState& sequence, bool control);
+     [[nodiscard]] std::uint32_t memory_control_chunk() const noexcept;
+     [[nodiscard]] std::uint32_t memory_control_chunk(SequenceHandle) const noexcept;
+     [[nodiscard]] bool prepare_control_memory(SequenceHandle sequence, std::uint32_t tokens);
+@@ -1398,6 +1401,15 @@ public:
+     Tensor prefill_hidden;
+     std::optional<execution::MemoryStatistics> memory_statistics;
+     std::optional<execution::MemoryStatistics> memory_candidate_statistics;
++    // Only present for the supported single-lane Legacy plan. Never persisted in prefix snapshots.
++    struct DecodeRecall {
++        execution::RecentQueries recent;
++        kvmem::QueryDrift drift;
++        std::vector<std::uint32_t> retained;
++        bool reasoning = false;
++        std::uint32_t closed_at = 0;
++    };
++    std::optional<DecodeRecall> decode_recall;
+     std::unique_ptr<PinnedHostBuffer> memory_candidate_host;
+     std::unique_ptr<PinnedHostBuffer> memory_statistics_host;
+     std::shared_ptr<KvmemCheckpointBufferPool> memory_checkpoint_pool =
+diff --git a/src/models/qwen3_5/program/storage/kvmem_window.cpp b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+index 468f17b3ec2660d99322d27067c35e932fff0f4c..b634b7f99681af19aa6d35fd9acf0c6d6641166d 100644
+--- a/src/models/qwen3_5/program/storage/kvmem_window.cpp
++++ b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+@@ -2184,6 +2184,8 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
+             }
+         }
+         pending->publish();
++        if (decode_recall && reason == kvmem::SelectionReason::DecodePressure)
++            decode_recall->drift.published(begin);
+         pending.reset();
+         force_selection = false;
+     }
+@@ -2260,6 +2262,19 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
+                 for (std::size_t i = 0; i < ids.size(); ++i) std::fprintf(stderr, "%s%u", i ? "," : "", ids[i]);
+                 std::fprintf(stderr, "\n");
+             }
++        } else if (reason == kvmem::SelectionReason::DecodePressure && decode_recall &&
++                   decode_recall->recent.ready(begin) && state.statistics && state.selector &&
++                   state.statistics_frontier == begin && state.selector->total_tokens() == begin) {
++            DeviceBinding binding(device.rank(0).device);
++            auto& recall = *decode_recall;
++            const auto query = recall.recent.view(device.stream_for_rank(0));
++            const std::vector<std::uint32_t> required(mandatory.begin(), mandatory.end());
++            const auto ids = kvmem::adaptive_recall_selection(*state.statistics, begin, query,
++                                                             required, recall.retained, keep);
++            selected.assign(ids.begin(), ids.end());
++            if (kvmem_options.verify_transfers)
++                std::fprintf(stderr, "KVMEM_ADAPTIVE_RECALL logical=%u candidates=%u retained=%zu selected=%zu\n",
++                             begin, count, recall.retained.size(), ids.size());
+         } else {
+             std::vector<std::uint32_t> candidates;
+             std::vector<std::uint64_t> starts;
+@@ -2288,6 +2303,8 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
+         session.prepare(backend->stamp(), selected, mandatory, budget);
+         while (session.advance() != kvmem::MemoryPhase::Ready) {}
+         session.publish();
++        if (decode_recall && reason == kvmem::SelectionReason::DecodePressure)
++            decode_recall->drift.published(begin);
+     }
+     // Any host allocation/promotion that might spill belongs to the I/O job.
+     // Checkpoint capture after this chunk only writes already-resident buffers.
+@@ -2327,9 +2344,44 @@ bool ProgramImpl::memory_pending(SequenceHandle handle) const noexcept {
+         memory_io->pending_jobs() != 0;
+ }
+ 
++// Runs before acquiring append credit. A natural closing token is still pending;
++// a budget closure is observed before any injected control rows enter the KV.
++void ProgramImpl::refresh_decode_recall(SequenceState& sequence, bool control) {
++    auto& recall = *decode_recall;
++    const auto end = sequence.text_kv_valid;
++    const auto& w = sequence.window;
++    if (!recall.recent.ready(end) || !sequence.kv || !w.output_begin || end <= w.output_begin ||
++        end != sequence.execution_frontier || sequence.ledger.size() != std::size_t(end) + 1 ||
++        w.pending_window || w.pending_append || w.layerwise_request || !w.media_pages.empty() ||
++        !w.statistics || w.statistics_frontier != end || !w.selector || w.selector->total_tokens() != end)
++        return;
++
++    const auto budget = kvmem_options.selected_tokens / page_tokens;
++    const bool close = recall.reasoning && !recall.closed_at &&
++        (control || (w.think_close >= 0 && sequence.ledger.back() == w.think_close));
++    if (close) {
++        recall.closed_at = end;
++        recall.drift.discontinuity();
++        recall.retained = kvmem::temporal_retention_pages(sequence.ledger.data() + w.output_begin,
++            end - w.output_begin, w.output_begin, page_tokens, kvmem_options.sink_blocks(),
++            kvmem_options.recent_blocks(), budget);
++    } else {
++        constexpr auto stride = kvmem::QueryDrift::stride;
++        if (control || end % stride || recall.recent.live != execution::RecentQueries::window ||
++            (recall.closed_at && end - recall.closed_at < stride)) return;
++        DeviceBinding binding(device.rank(0).device);
++        if (!recall.drift.observe(end, compact_position(sequence, end), kvmem_window_tokens,
++                                  recall.recent.view(device.stream_for_rank(0)))) return;
++    }
++    if (kv_pages_for_tokens(end) <= budget && !w.removed_tokens) return;
++    if (!prepare_window(sequence, end, end, true, false, kvmem::SelectionReason::DecodePressure))
++        throw std::logic_error("KVMem synchronous decode recall did not publish");
++}
++
+ bool ProgramImpl::prepare_decode_memory(SequenceHandle handle) {
+     if (valid_sequence(handle)) {
+         auto& sequence=active_sequence(ContractAccess::lane(handle).value);
++        if (decode_recall) refresh_decode_recall(sequence, false);
+         if (auto* owner=sequence.window.layerwise_request.get()) {
+             const auto rows=owner->admit_output(std::min(64U,widest_verify_window()+1U));
+             if (!rows) return false;
+@@ -2363,6 +2415,7 @@ std::uint32_t ProgramImpl::memory_control_chunk(SequenceHandle handle) const noe
+ bool ProgramImpl::prepare_control_memory(SequenceHandle handle, std::uint32_t tokens) {
+     if (valid_sequence(handle)) {
+         auto& sequence=active_sequence(ContractAccess::lane(handle).value);
++        if (decode_recall) refresh_decode_recall(sequence, true);
+         if (auto* owner=sequence.window.layerwise_request.get()) {
+             const auto admitted=owner->admit_output(tokens);
+             if (!admitted && owner->pressure_pending()) return false;
+diff --git a/src/models/qwen3_5/program/storage/memory_statistics.cpp b/src/models/qwen3_5/program/storage/memory_statistics.cpp
+index f2ecf01f8ffe1134678e62a29ad69477c6e8cc8b..383db842ae0f2d106f10cf8f9db9589cf6111eac 100644
+--- a/src/models/qwen3_5/program/storage/memory_statistics.cpp
++++ b/src/models/qwen3_5/program/storage/memory_statistics.cpp
+@@ -292,6 +292,7 @@ void ProgramImpl::commit_memory_candidates(SequenceState& sequence, std::uint32_
+     }
+     state.selector->register_append(end - begin);
+     observe_memory_attention(sequence,begin,end,first_column,row_width,false);
++    if (decode_recall) decode_recall->recent.commit(begin, end, first_column);
+     state.statistics_frontier = end;
+ #ifdef NINFER_KVMEM_QUERY_TEST_HOOKS
+     std::fprintf(stderr,"KVMEM_QUERY_TEST phase=decode lane=%u begin=%u end=%u\n",sequence.lane,begin,end);

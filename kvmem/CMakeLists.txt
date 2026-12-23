@@ -3,6 +3,7 @@ add_library(kvmem
     src/host/kvmem_runtime.cpp
     src/host/raw_kv_store.cpp
     src/host/mean_key_retrieval.cpp
+    src/host/adaptive_recall.cpp
     src/host/graph_recall.cpp
     src/host/layerwise_scoring.cpp
     src/host/layerwise_query.cpp
@@ -132,6 +133,7 @@ foreach(name kvmem_repository kvmem_repository_gc kvmem_gc)
 endforeach()
 
 kvmem_add_test(mean_key_retrieval_test)
+kvmem_add_test(adaptive_recall_test)
 kvmem_add_test(graph_recall_test)
 kvmem_add_test(layerwise_scoring_test)
 kvmem_add_test(layerwise_query_test)
