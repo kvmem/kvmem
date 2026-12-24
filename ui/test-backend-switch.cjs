@@ -95,7 +95,7 @@ module.exports=async({browser,base,info})=>{
   assert.equal(previews.length,1);assert.equal(previews[0].Gpu,gpus[0].uuid);
   assert.equal(previews[0].KvTypeK,'q8_0');assert.equal(previews[0].KvTypeV,'q4_0');assert.equal(Object.hasOwn(previews[0],'KvType'),false);
   assert.equal(Object.hasOwn(previews[0],'StageLayers'),false);
-  for(const [key,value] of Object.entries({DraftTokens:3,Vision:true,ThinkingBudget:16384,ReasoningEffort:'xhigh',PreserveThinking:true,MaxTokens:0}))assert.equal(previews[0][key],value,key+' reaches llama');
+  for(const [key,value] of Object.entries({DraftTokens:3,Vision:true,ThinkingBudget:16384,ReasoningEffort:'medium',PreserveThinking:true,MaxTokens:0}))assert.equal(previews[0][key],value,key+' reaches llama');
   await closeCheck();
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'backend-switch-llama.png'),fullPage:true});
   await field('Backend').selectOption('ninfer');

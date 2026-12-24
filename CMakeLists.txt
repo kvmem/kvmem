@@ -522,7 +522,7 @@ if (KVMEM_BUILD_SERVER_TESTS)
     endif()
 
     add_executable(kvmem-reasoning-budget-test tests/reasoning-budget-test.cpp)
-    target_include_directories(kvmem-reasoning-budget-test PRIVATE tools)
+    target_include_directories(kvmem-reasoning-budget-test PRIVATE tools kvmem/include)
     target_link_libraries(kvmem-reasoning-budget-test PRIVATE llama-common)
     add_test(NAME kvmem-reasoning-budget-test COMMAND kvmem-reasoning-budget-test)
 

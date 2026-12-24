@@ -136,4 +136,5 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         common_params_sampling sparams,
         kvmem_spec_on_token on_token,
         const std::function<bool()> & abort = {},
-        llama_pos position_offset = 0);
+        llama_pos position_offset = 0,
+        bool reasoning_loop_guard = true);

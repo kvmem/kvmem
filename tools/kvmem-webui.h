@@ -65,8 +65,9 @@ inline bool kvmem_resolve_output_limit(int context, size_t prompt, int & value, 
     return true;
 }
 
-inline nlohmann::json kvmem_ui_sampling(bool thinking, const nlohmann::json & overrides) {
-    auto sp = kvmem_chat_sampling_defaults(thinking);
+inline nlohmann::json kvmem_ui_sampling(bool thinking, const nlohmann::json & overrides,
+                                        const kvmem_model_sampling_defaults & model_defaults = {}) {
+    auto sp = kvmem_chat_sampling_defaults(thinking, model_defaults);
     std::string error;
     if (!kvmem_chat_sampling_override(overrides, sp, error)) throw std::runtime_error(error);
     return {{"temperature", sp.temp}, {"top_p", sp.top_p}, {"top_k", sp.top_k}, {"min_p", sp.min_p},

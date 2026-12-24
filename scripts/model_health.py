@@ -24,10 +24,10 @@ FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Visio
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
 ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-_EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
+_EFFORT_MAP_RE = re.compile(r'\b[a-zA-Z0-9_]*effort_map\s*=\s*\{([^}]{1,1000})\}')
 _EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
 _EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
-_EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\']\s*\)')
+_EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\'](?:\s*,\s*(?:true|false))?\s*\)')
 _NEXTN_EH_PROJ_RE = re.compile(r'^blk\.(\d+)\.nextn\.eh_proj\.weight$')
 
 
@@ -283,7 +283,10 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
             raw_pairs = dict(_EFFORT_PAIR_RE.findall(m.group(1)))
             efforts = [name for name in ACTIVE_EFFORTS if name in raw_pairs]
             if efforts:
-                coeffs = {name: round(float(raw_pairs[name]), 4) for name in efforts}
+                coeffs = {
+                    name: (int(raw_pairs[name]) if '.' not in raw_pairs[name] else round(float(raw_pairs[name]), 4))
+                    for name in efforts
+                }
                 if backend == 'polystrata' and arch in ('inkling2_loop', 'inkling2') and 'medium' in coeffs:
                     # PolyStrata's Inkling frontend maps "medium" to 0.4 instead of template's 0.7.
                     coeffs['medium'] = 0.4

@@ -1164,6 +1164,31 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertEqual(override_report['model']['reasoning_efforts'], ['low', 'medium'])
         self.assertEqual(override_report['model']['reasoning_effort_source'], 'template')
 
+        # Generic *_effort_map extraction (e.g. reasoning_effort_map)
+        map_tpl = (
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}\n"
+            "{%- set _effort = reasoning_effort | default('xhigh', true) -%}\n"
+            "Reasoning strength: {{ reasoning_effort_map.get(_effort, 512) }}.\n"
+        )
+        map_model = self.root / 'muse_like.gguf'
+        gguf(map_model, meta={'general.architecture': 'qwen3moe', 'tokenizer.chat_template': map_tpl})
+        map_report = self.inspect(map_model, 'llamacpp')
+        self.assertEqual(map_report['model']['reasoning_efforts'], ['low', 'medium', 'high', 'xhigh'])
+        self.assertEqual(map_report['model']['reasoning_effort_source'], 'template')
+        self.assertEqual(map_report['model']['default_reasoning_effort'], 'medium')
+        self.assertEqual(map_report['model']['reasoning_effort_coeffs'], {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512})
+
+        # Conditional template with default('high', true)
+        cond_tpl = (
+            "{%- set e = reasoning_effort | default('high', true) -%}"
+            "{%- if reasoning_effort == 'low' %}L{% elif reasoning_effort == 'high' %}H{% endif %}"
+        )
+        cond_model = self.root / 'cond_default_bool.gguf'
+        gguf(cond_model, meta={'general.architecture': 'qwen3', 'tokenizer.chat_template': cond_tpl})
+        cond_report = self.inspect(cond_model, 'llamacpp')
+        self.assertEqual(cond_report['model']['reasoning_efforts'], ['low', 'high'])
+        self.assertEqual(cond_report['model']['default_reasoning_effort'], 'high')
+
     def test_qwen4exp_shards_types_efforts_and_draft_guard(self):
         def s(text):
             raw = text.encode('utf-8')
