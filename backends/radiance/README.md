@@ -20,6 +20,8 @@ python backends/radiance/tools/prepare_native.py --destination build/radiance-na
 python backends/radiance/tools/build.py --platform windows --source build/radiance-native --build build/radiance-win-gfx1201 --rocm "$env:ROCM_PATH" --gpu-target gfx1201 --ffmpeg OFF --target radiance-kvmem-server --target qwen35_w8a8 --target libr4d --target libavx --target libref
 ```
 
+If Git cannot fetch the pinned commit, `prepare_native.py` downloads the same revision's Codeberg archive and checks its SHA-256 against `upstream.json` before applying the patch series. Archive builds use the source manifest for verification and have no `.git` directory.
+
 The worker is in `build/radiance-win-gfx1201/bin` and its plugins are in
 `build/radiance-win-gfx1201/radiance_home`. Keep the SDK runtime DLLs
 beside the executable. If the CPU plugins link the Visual Studio LLVM
