@@ -9,6 +9,8 @@
 #include "kvmem/cache_owner.hpp"
 #include "kvmem/generated_history.hpp"
 #include "kvmem/token_options.hpp"
+#include "kvmem/thinking_budget.hpp"
+#include "kvmem/reasoning_loop.hpp"
 #include "kvmem-spec.h"
 #include "kvmem-chat-sampling.h"
 #include "kvmem-chat-template.h"
@@ -196,6 +198,8 @@ static void print_usage(const char * argv0) {
             "  --reasoning-budget N       thinking token budget: -1 unlimited, 0 end immediately,\n"
             "                            N>0 force </think> after N think tokens (default -1)\n"
             "  --reasoning-budget-message MSG  injected before forced </think> (default none)\n"
+            "  --thinking-answer-reserve N  min tokens reserved for answer inside max_tokens (default 512; 0 disables)\n"
+            "  --no-reasoning-loop-guard  disable thinking repetition/prompt-copy loop breaker\n"
             "  --webui                    serve bundled chat UI (default on)\n",
             argv0);
 }
@@ -231,11 +235,14 @@ struct ServerState : LlamaEngineState {
     kvmem_server_log log;
     int n_predict_default = -1;
     json sampling_overrides = json::object();
+    kvmem_model_sampling_defaults model_sampling_defaults;
     std::string model_name = "kvmem";
     bool enable_thinking_default = false;
     std::map<std::string, std::string> template_kwargs;
     int reasoning_budget_default = -1;
     std::string reasoning_budget_message;
+    int thinking_answer_reserve_default = kvmem::kDefaultThinkingAnswerReserve;
+    bool reasoning_loop_guard_default = true;
 };
 
 struct StreamIo;
@@ -314,6 +321,8 @@ struct ChatRequest {
     std::map<std::string, std::string> template_kwargs;
     int reasoning_budget_tokens = -1;
     std::string reasoning_budget_message;
+    int answer_reserve_tokens = kvmem::kDefaultThinkingAnswerReserve;
+    bool reasoning_loop_guard = true;
 };
 
 static common_json nlohmann_to_common(const json & j) {
@@ -340,7 +349,8 @@ static const char * grammar_type_cstr(common_grammar_type t) {
 static common_params_sampling make_chat_sampling(
         const llama_vocab * vocab,
         const common_chat_params & chat,
-        const ChatRequest & cr) {
+        const ChatRequest & cr,
+        const json & chat_template_caps) {
     common_params_sampling sp = cr.sampling;
     kvmem_chat_sampling_normalize(sp);
     std::string g = chat.grammar.empty() ? cr.grammar : chat.grammar;
@@ -395,12 +405,36 @@ static common_params_sampling make_chat_sampling(
             }
         }
         if (!sp.reasoning_budget_end.empty()) {
-            llama_tokens forced = sp.reasoning_budget_end.front();
+            llama_tokens forced = !chat.thinking_close_sequence.empty()
+                ? common_tokenize(vocab, chat.thinking_close_sequence, false, true)
+                : sp.reasoning_budget_end.front();
+            if (forced.empty()) {
+                forced = sp.reasoning_budget_end.front();
+            }
             if (!cr.reasoning_budget_message.empty()) {
                 auto msg = common_tokenize(vocab, cr.reasoning_budget_message, false, true);
                 forced.insert(forced.begin(), msg.begin(), msg.end());
             }
             sp.reasoning_budget_forced = std::move(forced);
+        }
+    }
+    const bool has_budget_markers = !sp.reasoning_budget_start.empty() &&
+                                    !sp.reasoning_budget_end.empty() &&
+                                    !sp.reasoning_budget_forced.empty();
+    if (has_budget_markers) {
+        if (!cr.enable_thinking && !chat_template_caps.value("supports_enable_thinking", false)) {
+            // Belt-and-suspenders: if the model re-opens a thinking block when thinking is
+            // disabled on a template without a native switch, close it immediately.
+            sp.reasoning_budget_tokens = 0;
+        } else if (cr.enable_thinking) {
+            sp.reasoning_budget_tokens = kvmem::resolve_effective_thinking_budget(
+                cr.reasoning_budget_tokens,
+                cr.max_tokens,
+                static_cast<int>(sp.reasoning_budget_forced.size()),
+                cr.answer_reserve_tokens);
+            if (cr.reasoning_loop_guard) {
+                sp.reasoning_control = true;
+            }
         }
     }
     return sp;
@@ -869,6 +903,25 @@ static bool parse_chat_request(const json & body, ChatRequest & out, std::string
                 out.force_substr = k["pin"][0].get<std::string>();
             }
         }
+        if (k.contains("answer_reserve_tokens") && !k["answer_reserve_tokens"].is_null()) {
+            if (!k["answer_reserve_tokens"].is_number_integer()) {
+                err = "kvmem.answer_reserve_tokens must be a non-negative integer";
+                return false;
+            }
+            const double val = k["answer_reserve_tokens"].get<double>();
+            if (val < 0 || val > std::numeric_limits<int32_t>::max()) {
+                err = "kvmem.answer_reserve_tokens must be between 0 and 2147483647";
+                return false;
+            }
+            out.answer_reserve_tokens = static_cast<int>(val);
+        }
+        if (k.contains("reasoning_loop_guard") && !k["reasoning_loop_guard"].is_null()) {
+            if (!k["reasoning_loop_guard"].is_boolean()) {
+                err = "kvmem.reasoning_loop_guard must be a boolean";
+                return false;
+            }
+            out.reasoning_loop_guard = k["reasoning_loop_guard"].get<bool>();
+        }
     }
     try {
         kvmem::CacheOwnerHints hints;
@@ -1202,6 +1255,10 @@ int main(int argc, char ** argv) {
             st.reasoning_budget_default = budget;
         } else if (eq(arg, "--reasoning-budget-message")) {
             st.reasoning_budget_message = need(arg);
+        } else if (eq(arg, "--thinking-answer-reserve")) {
+            st.thinking_answer_reserve_default = kvmem_cli_int(arg, need(arg), 0);
+        } else if (eq(arg, "--no-reasoning-loop-guard")) {
+            st.reasoning_loop_guard_default = false;
         } else {
             fprintf(stderr, "unknown flag: %s\n", arg);
             print_usage(argv[0]);
@@ -1459,6 +1516,12 @@ int main(int argc, char ** argv) {
         }
     }
     st.vocab = llama_model_get_vocab(st.model);
+    st.model_sampling_defaults = kvmem_load_model_sampling_defaults(st.model);
+    if (st.model_sampling_defaults.has_metadata) {
+        const auto & ms = st.model_sampling_defaults.params;
+        LOG_INF("srv    GGUF sampling defaults: temp=%.4g top_p=%.4g top_k=%d min_p=%.4g repeat=%.4g present=%.4g freq=%.4g\n",
+                ms.temp, ms.top_p, ms.top_k, ms.min_p, ms.penalty_repeat, ms.penalty_present, ms.penalty_freq);
+    }
     json chat_template_caps = json::object();
     try {
         st.tmpls = common_chat_templates_init(st.model, chat_template);
@@ -1564,6 +1627,7 @@ int main(int argc, char ** argv) {
         next->n_batch = st.n_batch;
         next->n_predict_default = st.n_predict_default;
         next->sampling_overrides = st.sampling_overrides;
+        next->model_sampling_defaults = st.model_sampling_defaults;
         next->query_last_fallback = st.query_last_fallback;
         next->query_max_tokens = st.query_max_tokens;
         next->query_replay_max_tokens = st.query_replay_max_tokens;
@@ -1581,6 +1645,8 @@ int main(int argc, char ** argv) {
         next->template_kwargs = st.template_kwargs;
         next->reasoning_budget_default = st.reasoning_budget_default;
         next->reasoning_budget_message = st.reasoning_budget_message;
+        next->thinking_answer_reserve_default = st.thinking_answer_reserve_default;
+        next->reasoning_loop_guard_default = st.reasoning_loop_guard_default;
         next->tmpls = common_chat_templates_init(st.model, chat_template);
         if (!initialize_lane(*next)) return 1;
         lanes.push_back(next.get());
@@ -1761,8 +1827,8 @@ int main(int argc, char ** argv) {
     if (!config_sources.contains("--ubatch-size")) startup["sources"]["--ubatch-size"] = "inherited:--batch-size";
     json kwargs = json::object();
     for (const auto & item : st.template_kwargs) kwargs[item.first] = json::parse(item.second);
-    const auto thinking_params = kvmem_ui_sampling(true, st.sampling_overrides);
-    const auto plain_params = kvmem_ui_sampling(false, st.sampling_overrides);
+    const auto thinking_params = kvmem_ui_sampling(true, st.sampling_overrides, st.model_sampling_defaults);
+    const auto plain_params = kvmem_ui_sampling(false, st.sampling_overrides, st.model_sampling_defaults);
     auto default_params = st.enable_thinking_default ? thinking_params : plain_params;
     default_params["n_predict"] = startup["default_max_tokens"];
     default_params["max_tokens"] = default_params["n_predict"];
@@ -2036,6 +2102,8 @@ int main(int argc, char ** argv) {
         cr.template_kwargs = st.template_kwargs;
         cr.reasoning_budget_tokens = st.reasoning_budget_default;
         cr.reasoning_budget_message = st.reasoning_budget_message;
+        cr.answer_reserve_tokens = st.thinking_answer_reserve_default;
+        cr.reasoning_loop_guard = st.reasoning_loop_guard_default;
         std::string err;
         if (!parse_chat_request(body, cr, err) ||
             !kvmem_output_limit(body, generation_limit, cr.max_tokens, err)) {
@@ -2043,13 +2111,14 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"error", err}}.dump(), "application/json");
             return;
         }
+        kvmem_resolve_thinking_effort(chat_template_caps, cr.enable_thinking, cr.template_kwargs);
         if (body.contains("cache_reset") && !body["cache_reset"].is_boolean()) {
             res.status = 400;
             res.set_content("{\"error\":\"cache_reset must be a boolean\"}", "application/json");
             return;
         }
 
-        cr.sampling = kvmem_chat_sampling_defaults(cr.enable_thinking);
+        cr.sampling = kvmem_chat_sampling_defaults(cr.enable_thinking, st.model_sampling_defaults);
         if (!kvmem_chat_sampling_override(st.sampling_overrides, cr.sampling, err) ||
             !kvmem_chat_sampling_override(body, cr.sampling, err)) {
             res.status = 400;
@@ -2250,7 +2319,7 @@ int main(int argc, char ** argv) {
         // mapping, because both of their failures answer 400. They read cr,
         // formatted, st.model and st.spec only, none of which the mapping
         // below touches.
-        common_params_sampling sparams = make_chat_sampling(st.vocab, formatted, cr);
+        common_params_sampling sparams = make_chat_sampling(st.vocab, formatted, cr, chat_template_caps);
         if (!kvmem_chat_reasoning_budget_supported(sparams, cr.enable_thinking, err)) {
             res.status = 400;
             res.set_content(json{{"error", err}}.dump(), "application/json");
@@ -2624,12 +2693,13 @@ int main(int argc, char ** argv) {
             const bool include_usage = stream_options.value("include_usage", false);
             const int max_tokens = cr.max_tokens;
             const bool spec_stream = use_spec;
+            const bool reasoning_loop_guard = cr.enable_thinking && cr.reasoning_loop_guard;
             res.set_header("Cache-Control", "no-cache");
             res.set_header("X-Accel-Buffering", "no");
             auto monitor_error = std::make_shared<std::atomic<bool>>(false);
             res.set_chunked_content_provider("text/event-stream",
                 [slot, &st, &req, toks, cid, request_id, created, max_tokens, sparams, formatted, stops, publish_history,
-                 spec_stream, ctx, vocab, make_emit_gen_wall, report_prefill, timings, request_metrics, set_spec_metrics,
+                 spec_stream, reasoning_loop_guard, ctx, vocab, make_emit_gen_wall, report_prefill, timings, request_metrics, set_spec_metrics,
                  timings_per_token, include_usage, is_responses, reasoning_summary = options.reasoning_summary,
                  monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
                     kvmem_execution_scope execution(st.execution.get());
@@ -2754,7 +2824,8 @@ int main(int argc, char ** argv) {
                                 }
                             },
                             [&]() { return !stream_heartbeat(&io); },
-                            st.active_prompt->model_pos(toks.size()) - (llama_pos) toks.size());
+                            st.active_prompt->model_pos(toks.size()) - (llama_pos) toks.size(),
+                            reasoning_loop_guard);
                         set_spec_metrics(gst);
                         aborted = io.aborted || gst.failed;
                         st.mm_live_row = gst.n_past;
@@ -2783,6 +2854,11 @@ int main(int argc, char ** argv) {
                         }
                         bool stopped = false;
                         bool hit_stop = false;
+                        const bool loop_guard_active = reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
+                        kvmem::ReasoningLoopDetector loop_detector;
+                        if (loop_guard_active) {
+                            loop_detector.index_prompt(toks.data(), toks.size());
+                        }
                         while ((int) gen.size() < max_tokens && !stopped) {
                             if (!stream_heartbeat(&io)) {
                                 aborted = true;
@@ -2794,6 +2870,17 @@ int main(int argc, char ** argv) {
                             if (llama_vocab_is_eog(vocab, id)) {
                                 stopped = true;
                                 break;
+                            }
+                            if (loop_guard_active) {
+                                if (common_sampler_reasoning_budget_is_counting(smpl)) {
+                                    if (loop_detector.push(id)) {
+                                        kvmem_diag("KVMEM_TRACE reasoning_loop_break reason=%s thinking_tokens=%zu\n",
+                                                   loop_detector.reason(), loop_detector.thinking_tokens());
+                                        common_sampler_reasoning_budget_force(smpl);
+                                    }
+                                } else if (loop_detector.thinking_tokens() > 0) {
+                                    loop_detector.reset_thinking();
+                                }
                             }
                             std::string piece = token_piece(vocab, id);
                             if (llama_driver_decode_generated(st, id, (int) toks.size() + (int) gen.size()) != 0) {
@@ -3005,7 +3092,8 @@ int main(int argc, char ** argv) {
                         content += piece;
                         emit_gen_wall((int) gen.size(), false);
                     }, [&]() { return !stream_heartbeat(&io); },
-                    st.active_prompt->model_pos(toks.size()) - (llama_pos) toks.size());
+                    st.active_prompt->model_pos(toks.size()) - (llama_pos) toks.size(),
+                    cr.enable_thinking && cr.reasoning_loop_guard);
             set_spec_metrics(gst);
             if (gst.failed) {
                 res.status = 500;
@@ -3057,6 +3145,11 @@ int main(int argc, char ** argv) {
         std::string content;
         std::vector<llama_token> gen;
         bool stopped = false;
+        const bool loop_guard_active = cr.enable_thinking && cr.reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
+        kvmem::ReasoningLoopDetector loop_detector;
+        if (loop_guard_active) {
+            loop_detector.index_prompt(toks.data(), toks.size());
+        }
         while ((int) gen.size() < cr.max_tokens && !stopped) {
             if (!stream_heartbeat(&io)) {
                 common_sampler_free(smpl);
@@ -3073,6 +3166,17 @@ int main(int argc, char ** argv) {
             }
             if (stopped) {
                 break;
+            }
+            if (loop_guard_active) {
+                if (common_sampler_reasoning_budget_is_counting(smpl)) {
+                    if (loop_detector.push(id)) {
+                        kvmem_diag("KVMEM_TRACE reasoning_loop_break reason=%s thinking_tokens=%zu\n",
+                                   loop_detector.reason(), loop_detector.thinking_tokens());
+                        common_sampler_reasoning_budget_force(smpl);
+                    }
+                } else if (loop_detector.thinking_tokens() > 0) {
+                    loop_detector.reset_thinking();
+                }
             }
             content += piece;
             gen.push_back(id);

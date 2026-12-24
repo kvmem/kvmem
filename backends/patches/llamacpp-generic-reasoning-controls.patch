@@ -1,0 +1,429 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 534a05d..ca381a2 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -1563,6 +1563,17 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         params.extra_context[el.first] = json::parse(el.second);
+     }
+ 
++    // Templates that do not honor enable_thinking would fall back to their default
++    // reasoning_effort (often high/xhigh) when reasoning_effort is omitted. Supply
++    // the template's native disable effort if one exists, else its lowest effort.
++    if (!params.enable_thinking && !caps.supports_enable_thinking && !params.extra_context.contains("reasoning_effort")) {
++        if (!caps.reasoning_effort_disable.empty()) {
++            params.extra_context["reasoning_effort"] = caps.reasoning_effort_disable;
++        } else if (!caps.reasoning_effort_levels.empty()) {
++            params.extra_context["reasoning_effort"] = caps.reasoning_effort_levels.front();
++        }
++    }
++
+     if (!inputs.json_schema.empty()) {
+         params.json_schema = json::parse(inputs.json_schema);
+     }
+@@ -1595,7 +1606,32 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         return data;
+     }
+ 
++    auto finalize_thinking_off = [&](common_chat_params & data) {
++        if (params.enable_thinking ||
++            caps.supports_enable_thinking ||
++            !caps.reasoning_effort_disable.empty() ||
++            !params.add_generation_prompt ||
++            params.continue_final_message != COMMON_CHAT_CONTINUATION_NONE ||
++            !data.supports_thinking ||
++            data.thinking_start_tag.empty() ||
++            data.thinking_end_tags.empty()) {
++            return;
++        }
++        const std::string & end_tag = data.thinking_end_tags.front();
++        if (data.generation_prompt.find(end_tag) != std::string::npos) {
++            return;
++        }
++        const std::string & close_seq =
++            !data.thinking_close_sequence.empty() ? data.thinking_close_sequence : end_tag;
++        const std::string suffix = string_ends_with(data.generation_prompt, data.thinking_start_tag)
++            ? close_seq
++            : data.thinking_start_tag + close_seq;
++        data.prompt.append(suffix);
++        data.generation_prompt += suffix;
++    };
++
+     if (auto result = common_chat_try_specialized_template(tmpl, params)) {
++        finalize_thinking_off(*result);
+         return *result;
+     }
+ 
+@@ -1630,6 +1666,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+             common_chat_inkling2_split_media(auto_params.prompt);
+         }
+         const auto & arena = auto_params.parser;
++        finalize_thinking_off(auto_params);
+         LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
+         return auto_params;
+     } catch (const std::exception & e) {
+@@ -1980,5 +2017,6 @@ common_json common_chat_templates_get_caps(const common_chat_templates * chat_te
+     common_json result = caps.to_map();
+     result["reasoning_effort_levels"] = caps.reasoning_effort_levels;
+     result["reasoning_effort_rejected"] = caps.reasoning_effort_rejected;
++    result["reasoning_effort_disable"] = caps.reasoning_effort_disable;
+     return result;
+ }
+diff --git a/common/chat.h b/common/chat.h
+index d66afae..023def0 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -308,8 +308,9 @@ struct common_chat_params {
+     bool                                grammar_lazy         = false;
+     std::string                         generation_prompt;
+     bool                                supports_thinking    = false;
+-    std::string                         thinking_start_tag;  // e.g., "<think>"
+-    std::vector<std::string>            thinking_end_tags;   // e.g., "</think>"
++    std::string                         thinking_start_tag;      // e.g., "<think>"
++    std::vector<std::string>            thinking_end_tags;       // e.g., "</think>"
++    std::string                         thinking_close_sequence; // optional full close+transition sequence; empty => thinking_end_tags[0]
+     std::vector<common_grammar_trigger> grammar_triggers;
+     std::vector<std::string>            preserved_tokens;
+     std::vector<std::string>            additional_stops;
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index cf14c71..b8d9d4b 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -114,6 +114,7 @@ std::map<std::string, bool> caps::to_map() const {
+         {"supports_parallel_tool_calls", supports_parallel_tool_calls},
+         {"supports_system_role", supports_system_role},
+         {"supports_preserve_reasoning", supports_preserve_reasoning},
++        {"supports_enable_thinking", supports_enable_thinking},
+         {"supports_reasoning_effort", supports_reasoning_effort},
+         {"supports_object_arguments", supports_object_arguments},
+     };
+@@ -650,6 +651,105 @@ caps caps_get(jinja::program & prog) {
+         if (!result.reasoning_effort_levels.empty()) {
+             result.reasoning_effort_rejected = rejected;
+         }
++
++        // probe native disable effort vocabulary ("none", "off", "no_think")
++        const auto render_off = [&](const std::string & effort) {
++            std::optional<std::string> rendered;
++            caps_try_execute(
++                prog,
++                [&]() {
++                    return json::array({
++                        {
++                            {"role", "user"},
++                            {"content", "User message"}
++                        },
++                    });
++                },
++                [&](context & ctx) {
++                    ctx.set_val("enable_thinking", mk_val<value_bool>(false));
++                    caps_apply_reasoning_effort(ctx, effort);
++                },
++                nullptr,
++                [&](context &, bool success, value &, value &, const std::string & output) {
++                    if (success) {
++                        rendered = output;
++                    }
++                }
++            );
++            return rendered;
++        };
++        const std::string sentinel = "reasoning_effort_unknown_sentinel";
++        const std::string sentinel_upper = "REASONING_EFFORT_UNKNOWN_SENTINEL";
++        const auto unknown_off = render_off(sentinel);
++        auto replace_all = [](std::string text, const std::string & from, const std::string & to) {
++            size_t pos = 0;
++            while ((pos = text.find(from, pos)) != std::string::npos) {
++                text.replace(pos, from.size(), to);
++                pos += to.size();
++            }
++            return text;
++        };
++        for (const char * disable_cand : {"none", "off", "no_think"}) {
++            const auto rendered = render_off(disable_cand);
++            if (!rendered) {
++                continue;
++            }
++            if (rendered == unknown_off) {
++                continue;
++            }
++            if (unknown_off) {
++                std::string cand_str(disable_cand);
++                std::string cand_upper = cand_str;
++                for (char & c : cand_upper) {
++                    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
++                }
++                const bool echoed_raw = unknown_off->find(sentinel) != std::string::npos &&
++                    replace_all(*unknown_off, sentinel, cand_str) == *rendered;
++                const bool echoed_upper = unknown_off->find(sentinel_upper) != std::string::npos &&
++                    replace_all(*unknown_off, sentinel_upper, cand_upper) == *rendered;
++                if (echoed_raw || echoed_upper) {
++                    continue;
++                }
++            }
++            if (std::find(renders.begin(), renders.end(), *rendered) != renders.end()) {
++                continue;
++            }
++            result.reasoning_effort_disable = disable_cand;
++            break;
++        }
++    }
++
++    JJ_DEBUG("%s\n", ">>> Running capability check: enable thinking switch");
++    {
++        auto render_thinking = [&](bool enable) {
++            std::optional<std::string> rendered;
++            caps_try_execute(
++                prog,
++                [&]() {
++                    return json::array({
++                        {
++                            {"role", "user"},
++                            {"content", "User message"}
++                        },
++                    });
++                },
++                [&](context & ctx) {
++                    ctx.set_val("enable_thinking", mk_val<value_bool>(enable));
++                },
++                nullptr,
++                [&](context &, bool success, value &, value &, const std::string & output) {
++                    if (success) {
++                        rendered = output;
++                    }
++                }
++            );
++            return rendered;
++        };
++        const auto on  = render_thinking(true);
++        const auto off = render_thinking(false);
++        if (on.has_value() && off.has_value() && *on != *off) {
++            result.supports_enable_thinking = true;
++        }
+     }
+ 
+     JJ_DEBUG("%s\n", result.to_string().c_str());
+diff --git a/common/jinja/caps.h b/common/jinja/caps.h
+index f231309..d51d37a 100644
+--- a/common/jinja/caps.h
++++ b/common/jinja/caps.h
+@@ -17,6 +17,9 @@ struct caps {
+     // supports preserve reasoning trace in the full history, not just the last assistant message
+     bool supports_preserve_reasoning = false;
+ 
++    // supports toggling thinking via enable_thinking=true/false
++    bool supports_enable_thinking = false;
++
+     // supports reasoning effort levels
+     bool supports_reasoning_effort = false;
+ 
+@@ -26,6 +29,9 @@ struct caps {
+     // reasoning effort levels the template raises on
+     std::vector<std::string> reasoning_effort_rejected;
+ 
++    // native reasoning_effort keyword that disables thinking (e.g. "none", "off", "no_think"), if any
++    std::string reasoning_effort_disable;
++
+     // one of the 2 content capabilities must be true
+     bool supports_string_content = true;
+     bool supports_typed_content = false;
+diff --git a/common/parsers/gpt-oss.cpp b/common/parsers/gpt-oss.cpp
+index 4cbf929..f35bed3 100644
+--- a/common/parsers/gpt-oss.cpp
++++ b/common/parsers/gpt-oss.cpp
+@@ -64,6 +64,9 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    data.thinking_close_sequence = (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
++        ? "<|end|><|start|>assistant"
++        : "<|end|><|start|>assistant<|channel|>final<|message|>";
+ 
+     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         auto start           = p.rule("start", p.literal("<|start|>assistant"));
+diff --git a/common/parsers/harmony-xml.cpp b/common/parsers/harmony-xml.cpp
+index bf05fac..0637eb0 100644
+--- a/common/parsers/harmony-xml.cpp
++++ b/common/parsers/harmony-xml.cpp
+@@ -45,6 +45,9 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    data.thinking_close_sequence = (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
++        ? "<|end|><|start|>assistant"
++        : "<|end|><|start|>assistant<|channel|>final<|message|>";
+ 
+     static const std::string PARAM_OPEN  = "<rfl:parameter name=\"";
+     static const std::string PARAM_CLOSE = "\n</rfl:parameter>";
+diff --git a/common/parsers/llm-jp-harmony.cpp b/common/parsers/llm-jp-harmony.cpp
+index 93154a8..ba35a8f 100644
+--- a/common/parsers/llm-jp-harmony.cpp
++++ b/common/parsers/llm-jp-harmony.cpp
+@@ -67,6 +67,9 @@ common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_temp
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    data.thinking_close_sequence = (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
++        ? "<|end|><|start|>assistant"
++        : "<|end|><|start|>assistant<|channel|>final<|message|>";
+ 
+     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         // tokenizer space after special tokens; not p.space() since GBNF `space` allows one space only
+diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse-glimmer.cpp
+index 78ff507..222e6b4 100644
+--- a/common/parsers/muse-glimmer.cpp
++++ b/common/parsers/muse-glimmer.cpp
+@@ -13,8 +13,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+     data.generation_prompt = "<|start|>assistant";
+-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+-    data.supports_thinking = true;
++    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
++    data.supports_thinking  = true;
++    data.thinking_start_tag = " to=self<|message|>";
++    data.thinking_end_tags  = { "<|eom|>" };
+ 
+     data.preserved_tokens = {
+         "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+@@ -47,6 +49,9 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     // Constrained grammar whenever tools are offered or a response format is requested.
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    data.thinking_close_sequence = (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
++        ? "<|eom|><|start|>assistant"
++        : "<|eom|><|start|>assistant to=user<|message|>";
+ 
+     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         auto start = p.rule("start", p.literal("<|start|>assistant"));
+diff --git a/common/parsers/muse-spark.cpp b/common/parsers/muse-spark.cpp
+index 945ee2a..f880695 100644
+--- a/common/parsers/muse-spark.cpp
++++ b/common/parsers/muse-spark.cpp
+@@ -16,8 +16,10 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+     data.generation_prompt = "<|start|>assistant";
+-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+-    data.supports_thinking = true;
++    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
++    data.supports_thinking  = true;
++    data.thinking_start_tag = " to=self<|message|>";
++    data.thinking_end_tags  = { "<|eom|>" };
+ 
+     data.preserved_tokens = {
+         "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+@@ -50,6 +52,9 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     // Constrained grammar whenever tools are offered or a response format is requested.
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    data.thinking_close_sequence = (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
++        ? "<|eom|><|start|>assistant"
++        : "<|eom|><|start|>assistant to=user<|message|>";
+ 
+     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         auto start = p.rule("start", p.literal("<|start|>assistant"));
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index a6a5ce4..329e739 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -133,31 +133,37 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+         }
+         case REASONING_BUDGET_FORCING:
+         {
++            const bool matched_forced = ctx->force_pos < ctx->forced_tokens.size() &&
++                                        token == ctx->forced_tokens[ctx->force_pos];
+             // track the end sequence within forced_tokens so it is also reported on DONE
+             const int32_t match = ctx->end_matcher.advance(token);
++            if (match >= 0) {
++                ctx->end_match = match;
++            }
+             ctx->force_pos++;
+-            // an end tag that is already in the prompt (e.g. "<think></think>") also ends forcing
+-            if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
++            // Finish the full forced transition sequence (which may emit tokens after end_tag,
++            // e.g. "<|eom|><|start|>assistant to=user<|message|>"). Only an unforced natural
++            // end tag short-circuits forcing.
++            if (ctx->force_pos >= ctx->forced_tokens.size() || (!matched_forced && match >= 0)) {
+                 ctx->state = REASONING_BUDGET_DONE;
+-                ctx->end_match = match;
++                ctx->start_matcher.reset();
+                 COM_TRC("%s", "forced sequence complete, done\n");
+             }
+             break;
+         }
+         case REASONING_BUDGET_DONE:
+-            // Re-arm on a new start tag: some models emit multiple <think> blocks
+-            // per response, and each should get a fresh budget window.
++            // Re-arm on a new start tag while preserving the request-wide remaining budget
++            // so repeated thinking blocks cannot bypass the total budget.
+             if (ctx->start_matcher.advance(token) >= 0) {
+                 ctx->state = REASONING_BUDGET_COUNTING;
+-                ctx->remaining = ctx->budget;
+                 ctx->end_matcher.reset();
+                 ctx->end_match = -1;
+-                COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
++                COM_TRC("re-activated on new start tag, remaining=%d tokens\n", ctx->remaining);
+ 
+                 if (ctx->remaining <= 0) {
+                     ctx->state = REASONING_BUDGET_FORCING;
+                     ctx->force_pos = 0;
+-                    COM_TRC("%s", "budget=0, forcing immediately\n");
++                    COM_TRC("%s", "budget exhausted on re-arm, forcing immediately\n");
+                 }
+             }
+             break;
+@@ -318,6 +324,7 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+     }
+ 
+     ctx->state = REASONING_BUDGET_FORCING;
++    ctx->remaining = 0;
+     ctx->force_pos = 0;
+     ctx->end_matcher.reset();
+     COM_TRC("%s", "forced into forcing state (manual transition)\n");
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 13888d6..63c9792 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -861,6 +861,14 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++bool common_sampler_reasoning_budget_is_counting(const struct common_sampler * gsmpl) {
++    if (!gsmpl || !gsmpl->rbudget) {
++        return false;
++    }
++
++    return common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_COUNTING;
++}
++
+ // helpers
+ 
+ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..acd43f1 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -96,6 +96,9 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++// true while the reasoning budget sampler is actively counting inside a thinking block.
++bool common_sampler_reasoning_budget_is_counting(const struct common_sampler * gsmpl);
++
+ // helpers
+ 
+ // access the internal list of current candidate tokens
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d62cbce..b6fa2a7 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1253,7 +1253,8 @@ public:
+                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
+                         const llama_pos p          = batch_in.tokens[row].pos[0];
+                         const llama_pos pos_arr[4] = { p, p, p, 0 };
+-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
++                        const int32_t   idx        = batch_inject.add_embd_row(row, pos_arr, seq_id, false);
++                        batch_inject.tokens[idx].logical_pos = batch_in.tokens[row].logical_pos;
+                     }
+ 
+                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());

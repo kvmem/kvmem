@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "a94398e1d2292b8971be98f01b79b9178a57f24a",
+    "patched_tree": "2ba8c65f8fb283a083402bbec6d5b9d3ba069799",
     "patches": [
       {
         "id": "kvmem",
@@ -150,6 +150,16 @@
         ],
         "after_tree": "a94398e1d2292b8971be98f01b79b9178a57f24a",
         "source": "Add EXL3 half-integer bitrates (TRL1_5/2_5/3_5) and high-bit TRL7/TRL8 across ggml, libtrellis CUDA/CPU/host, and allow DFlash2/EAGLE3 drafts to share trellis-coded target output/embedding weights."
+      },
+      {
+        "id": "generic-reasoning-controls",
+        "path": "backends/patches/llamacpp-generic-reasoning-controls.patch",
+        "sha256": "32e9ac35621fbcce63835991dc0d1a4daaec0826090d7ef2ab80fb077ffa48a6",
+        "requires": [
+          "exl3-v2"
+        ],
+        "after_tree": "2ba8c65f8fb283a083402bbec6d5b9d3ba069799",
+        "source": "Generic capability-driven thinking-off handling, multi-token reasoning-budget close transitions, Muse thinking markers, and DFlash2 logical_pos propagation."
       }
     ]
   },
