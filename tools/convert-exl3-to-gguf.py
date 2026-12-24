@@ -418,8 +418,9 @@ def load_tokenizer_from_hf(model_dir: str, tc: dict, writer: SimpleGGUFWriter):
         if eot_str in added_by_content:
             writer.add_uint32("tokenizer.ggml.eot_token_id", added_by_content[eot_str])
             break
-    if "<|eom|>" in added_by_content:
-        writer.add_uint32("tokenizer.ggml.eom_token_id", added_by_content["<|eom|>"])
+    # Note: do NOT emit tokenizer.ggml.eom_token_id for <|eom|>, because llama.cpp marks
+    # eom_token_id as EOG (End-of-Generation), which prematurely terminates Muse Glimmer 1.5
+    # right after its thinking block (<|eom|> transitions from thought to content/tool_calls).
     writer.add_bool("tokenizer.ggml.add_bos_token", bool(tcfg.get("add_bos_token", True)))
     writer.add_bool("tokenizer.ggml.add_sep_token", False)
 
