@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
+    "patched_tree": "9b0ba0ada3d7eb42cfbe630ad7d9ebce750d1ce9",
     "patches": [
       {
         "id": "kvmem",
@@ -130,6 +130,16 @@
         "requires": [],
         "after_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
         "source": "Accept clip.vision.projector_type='muse-glimmer-1.5' emitted by Meta official and community Muse Glimmer 1.5 mmproj GGUFs."
+      },
+      {
+        "id": "exl3",
+        "path": "backends/patches/llamacpp-exl3.patch",
+        "sha256": "7a0c91f3baa91019d120378cc8adc1a409bfca817588f6bb2c5f84666ad918a4",
+        "requires": [
+          "nariq"
+        ],
+        "after_tree": "9b0ba0ada3d7eb42cfbe630ad7d9ebce750d1ce9",
+        "source": "Add ExLlamaV3 (EXL3) trellis codebooks (mul1, mcg, 3inst), trellis.version=2, AVX2/AVX-512 MUL1 SIMD, and padded lm_head support across libtrellis CPU/CUDA kernels and GGUF loader."
       }
     ]
   },
