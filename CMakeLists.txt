@@ -100,6 +100,8 @@ target_include_directories(kvmem-spill-lifecycle-worker PRIVATE tools)
 target_link_libraries(kvmem-spill-lifecycle-worker PRIVATE kvmem)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if (Python3_Interpreter_FOUND)
+    add_test(NAME kvmem-exl3-tokenizer-test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_exl3_tokenizer.py)
     add_test(NAME kvmem-content-cache-http-evidence-test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/content-cache-regression.py --self-test)
     set_tests_properties(kvmem-content-cache-http-evidence-test PROPERTIES TIMEOUT 30)
