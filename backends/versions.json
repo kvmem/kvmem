@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
+    "patched_tree": "2ffd0c7264865d7b587c2cdad18ea79ba8cca88c",
     "patches": [
       {
         "id": "kvmem",
@@ -130,6 +130,16 @@
         "requires": [],
         "after_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
         "source": "Accept clip.vision.projector_type='muse-glimmer-1.5' emitted by Meta official and community Muse Glimmer 1.5 mmproj GGUFs."
+      },
+      {
+        "id": "glimmer-qsa-hip",
+        "path": "backends/patches/llamacpp-glimmer-qsa-hip.patch",
+        "sha256": "e33fd95c64d37bcb50cf535565e2f80391a10579b6a0fe541b1f8da02deb58bc",
+        "requires": [
+          "glimmer-kvqsa"
+        ],
+        "after_tree": "2ffd0c7264865d7b587c2cdad18ea79ba8cca88c",
+        "source": "Use ggml shuffle and dp4a helpers in the Muse Glimmer KVQSA kernels for HIP builds."
       }
     ]
   },
