@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "9b0ba0ada3d7eb42cfbe630ad7d9ebce750d1ce9",
+    "patched_tree": "a94398e1d2292b8971be98f01b79b9178a57f24a",
     "patches": [
       {
         "id": "kvmem",
@@ -140,6 +140,16 @@
         ],
         "after_tree": "9b0ba0ada3d7eb42cfbe630ad7d9ebce750d1ce9",
         "source": "Add ExLlamaV3 (EXL3) trellis codebooks (mul1, mcg, 3inst), trellis.version=2, AVX2/AVX-512 MUL1 SIMD, and padded lm_head support across libtrellis CPU/CUDA kernels and GGUF loader."
+      },
+      {
+        "id": "exl3-v2",
+        "path": "backends/patches/llamacpp-exl3-v2.patch",
+        "sha256": "65fbe3b30add48b1204ed8e3459f60a2c10745ff6df270d495b93918ce884821",
+        "requires": [
+          "exl3"
+        ],
+        "after_tree": "a94398e1d2292b8971be98f01b79b9178a57f24a",
+        "source": "Add EXL3 half-integer bitrates (TRL1_5/2_5/3_5) and high-bit TRL7/TRL8 across ggml, libtrellis CUDA/CPU/host, and allow DFlash2/EAGLE3 drafts to share trellis-coded target output/embedding weights."
       }
     ]
   },
