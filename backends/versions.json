@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "2ba8c65f8fb283a083402bbec6d5b9d3ba069799",
+    "patched_tree": "e9575dffaf1e36a4c51e561a0eb354625e939ddc",
     "patches": [
       {
         "id": "kvmem",
@@ -160,6 +160,16 @@
         ],
         "after_tree": "2ba8c65f8fb283a083402bbec6d5b9d3ba069799",
         "source": "Generic capability-driven thinking-off handling, multi-token reasoning-budget close transitions, Muse thinking markers, and DFlash2 logical_pos propagation."
+      },
+      {
+        "id": "glimmer-qsa-hip",
+        "path": "backends/patches/llamacpp-glimmer-qsa-hip.patch",
+        "sha256": "e33fd95c64d37bcb50cf535565e2f80391a10579b6a0fe541b1f8da02deb58bc",
+        "requires": [
+          "glimmer-kvqsa"
+        ],
+        "after_tree": "e9575dffaf1e36a4c51e561a0eb354625e939ddc",
+        "source": "Use ggml shuffle and dp4a helpers in the Muse Glimmer KVQSA kernels for HIP builds."
       }
     ]
   },

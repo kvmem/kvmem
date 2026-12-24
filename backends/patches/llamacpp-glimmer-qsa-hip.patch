@@ -1,0 +1,116 @@
+diff --git a/ggml/src/ggml-cuda/qsa-attn-kernels.cuh b/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
+index 57974dac8909f5fae3ae0c0398d191ec9a40db80..82d5ad7e729f5642f4944a5389fe646e240abd07 100644
+--- a/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
++++ b/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
+@@ -262,7 +262,7 @@ static __global__ void qsa_attn_kernel(
+         float bmax = s;
+ #pragma unroll
+         for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
+-            bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFF, bmax, off));
++            bmax = fmaxf(bmax, ggml_cuda_shfl_xor(bmax, off, WARP_SIZE));
+         }
+         const float m_new = fmaxf(m_run, bmax);
+         const float alpha = m_new == -INFINITY ? 1.0f : expf(m_run - m_new);
+@@ -270,7 +270,7 @@ static __global__ void qsa_attn_kernel(
+         float psum = p;
+ #pragma unroll
+         for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
+-            psum += __shfl_xor_sync(0xFFFFFFFF, psum, off);
++            psum += ggml_cuda_shfl_xor(psum, off, WARP_SIZE);
+         }
+         l_run = l_run*alpha + psum;
+         m_run = m_new;
+@@ -278,7 +278,7 @@ static __global__ void qsa_attn_kernel(
+         // acc = acc*alpha + sum_c p(h, c) * v_c
+ #pragma unroll
+         for (int h = 0; h < HPW; ++h) {
+-            const float al = __shfl_sync(0xFFFFFFFF, alpha, h*QSA_ATTN_R);
++            const float al = ggml_cuda_shfl(alpha, h*QSA_ATTN_R, WARP_SIZE);
+ #pragma unroll
+             for (int d = 0; d < dpl; ++d) {
+                 acc[h][d] *= al;
+@@ -290,7 +290,7 @@ static __global__ void qsa_attn_kernel(
+             qsa_dequant(vr, c, vx);
+ #pragma unroll
+             for (int h = 0; h < HPW; ++h) {
+-                const float pc = __shfl_sync(0xFFFFFFFF, p, h*QSA_ATTN_R + c);
++                const float pc = ggml_cuda_shfl(p, h*QSA_ATTN_R + c, WARP_SIZE);
+ #pragma unroll
+                 for (int d = 0; d < dpl; ++d) {
+                     acc[h][d] += pc * vx[d];
+@@ -303,8 +303,8 @@ static __global__ void qsa_attn_kernel(
+     float mh[HPW], lh[HPW];
+ #pragma unroll
+     for (int h = 0; h < HPW; ++h) {
+-        mh[h] = __shfl_sync(0xFFFFFFFF, m_run, h*QSA_ATTN_R);
+-        lh[h] = __shfl_sync(0xFFFFFFFF, l_run, h*QSA_ATTN_R);
++        mh[h] = ggml_cuda_shfl(m_run, h*QSA_ATTN_R, WARP_SIZE);
++        lh[h] = ggml_cuda_shfl(l_run, h*QSA_ATTN_R, WARP_SIZE);
+     }
+ 
+     if (n_split == 1) {
+@@ -419,7 +419,7 @@ static __global__ void qsa_attn_kernel_dp4a(
+         }
+ #pragma unroll
+         for (int off = 1; off < 4; off <<= 1) {
+-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off));
++            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, off, WARP_SIZE));
+         }
+         dq[h] = amax / 127.0f;
+ #pragma unroll
+@@ -481,7 +481,7 @@ static __global__ void qsa_attn_kernel_dp4a(
+         for (int c = 0; c < QSA_ATTN_R; ++c) {
+ #pragma unroll
+             for (int h = 0; h < HPW; ++h) {
+-                const int dot = __dp4a((int) kr.q[c][0], (int) qq[h][0], __dp4a((int) kr.q[c][1], (int) qq[h][1], 0));
++                const int dot = ggml_cuda_dp4a((int) kr.q[c][0], (int) qq[h][0], ggml_cuda_dp4a((int) kr.q[c][1], (int) qq[h][1], 0));
+                 part[h][c] = (float) dot * (kr.d[c] * dq[h]);
+             }
+         }
+@@ -509,7 +509,7 @@ static __global__ void qsa_attn_kernel_dp4a(
+         float bmax = s;
+ #pragma unroll
+         for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
+-            bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFF, bmax, off));
++            bmax = fmaxf(bmax, ggml_cuda_shfl_xor(bmax, off, WARP_SIZE));
+         }
+         const float m_new = fmaxf(m_run, bmax);
+         const float alpha = m_new == -INFINITY ? 1.0f : expf(m_run - m_new);
+@@ -517,7 +517,7 @@ static __global__ void qsa_attn_kernel_dp4a(
+         float psum = p;
+ #pragma unroll
+         for (int off = 1; off < QSA_ATTN_R; off <<= 1) {
+-            psum += __shfl_xor_sync(0xFFFFFFFF, psum, off);
++            psum += ggml_cuda_shfl_xor(psum, off, WARP_SIZE);
+         }
+         l_run = l_run*alpha + psum;
+         m_run = m_new;
+@@ -525,7 +525,7 @@ static __global__ void qsa_attn_kernel_dp4a(
+         // acc = acc*alpha + sum_c p(h, c) * v_c
+ #pragma unroll
+         for (int h = 0; h < HPW; ++h) {
+-            const float al = __shfl_sync(0xFFFFFFFF, alpha, h*QSA_ATTN_R);
++            const float al = ggml_cuda_shfl(alpha, h*QSA_ATTN_R, WARP_SIZE);
+ #pragma unroll
+             for (int d = 0; d < qsa_dpl; ++d) {
+                 acc[h][d] *= al;
+@@ -537,7 +537,7 @@ static __global__ void qsa_attn_kernel_dp4a(
+             qsa_dequant(vr, c, vx);
+ #pragma unroll
+             for (int h = 0; h < HPW; ++h) {
+-                const float pc = __shfl_sync(0xFFFFFFFF, p, h*QSA_ATTN_R + c);
++                const float pc = ggml_cuda_shfl(p, h*QSA_ATTN_R + c, WARP_SIZE);
+ #pragma unroll
+                 for (int d = 0; d < qsa_dpl; ++d) {
+                     acc[h][d] += pc * vx[d];
+@@ -550,8 +550,8 @@ static __global__ void qsa_attn_kernel_dp4a(
+     float mh[HPW], lh[HPW];
+ #pragma unroll
+     for (int h = 0; h < HPW; ++h) {
+-        mh[h] = __shfl_sync(0xFFFFFFFF, m_run, h*QSA_ATTN_R);
+-        lh[h] = __shfl_sync(0xFFFFFFFF, l_run, h*QSA_ATTN_R);
++        mh[h] = ggml_cuda_shfl(m_run, h*QSA_ATTN_R, WARP_SIZE);
++        lh[h] = ggml_cuda_shfl(l_run, h*QSA_ATTN_R, WARP_SIZE);
+     }
+ 
+     if (n_split == 1) {
