@@ -76,11 +76,18 @@ SCALAR_FMTS = {
 SCALAR_SIZES = {k: struct.calcsize(v) for k, v in SCALAR_FMTS.items()}
 
 
-def f16_bytes_to_f32_bytes(raw: bytes) -> bytes:
+def f16_bytes_to_f32_bytes(raw: bytes, add_bias: float = 0.0, scale: float = 1.0) -> bytes:
     if np is not None:
-        return np.frombuffer(raw, dtype="<f2").astype("<f4").tobytes()
+        arr = np.frombuffer(raw, dtype="<f2").astype("<f4")
+        if scale != 1.0:
+            arr = arr * np.float32(scale)
+        if add_bias != 0.0:
+            arr = arr + np.float32(add_bias)
+        return arr.astype("<f4").tobytes()
     n = len(raw) // 2
     vals = struct.unpack(f"<{n}e", raw)
+    if scale != 1.0 or add_bias != 0.0:
+        vals = [v * scale + add_bias for v in vals]
     return struct.pack(f"<{n}f", *vals)
 
 
@@ -105,20 +112,33 @@ def bf16_bytes_to_f32_bytes(raw: bytes, add_bias: float = 0.0) -> bytes:
     return bytes(out)
 
 
-def unpack_exl3_bitfield_to_f32_bytes(raw: bytes) -> bytes:
-    """Unpack legacy EXL3 int16 bitfield su/sv -> float32 {-1.0, +1.0}."""
+def f32_bytes_add_bias(raw: bytes, add_bias: float) -> bytes:
+    if add_bias == 0.0:
+        return raw
+    if np is not None:
+        return (np.frombuffer(raw, dtype="<f4") + np.float32(add_bias)).astype("<f4").tobytes()
+    n = len(raw) // 4
+    vals = [v + add_bias for v in struct.unpack(f"<{n}f", raw)]
+    return struct.pack(f"<{n}f", *vals)
+
+
+def unpack_exl3_bitfield_to_f32_bytes(raw: bytes, scale: float = 1.0) -> bytes:
+    """Unpack legacy EXL3 int16 bitfield su/sv -> float32 {-scale, +scale}."""
     if np is not None:
         bf = np.frombuffer(raw, dtype="<u2").astype(np.uint32)[:, None]
         masks = (1 << np.arange(16, dtype=np.uint32))[None, :]
         bits = ((bf & masks) > 0).reshape(-1)
-        return (1.0 - bits.astype(np.float32) * 2.0).astype("<f4").tobytes()
+        arr = 1.0 - bits.astype(np.float32) * 2.0
+        if scale != 1.0:
+            arr = arr * np.float32(scale)
+        return arr.astype("<f4").tobytes()
     n = len(raw) // 2
     words = struct.unpack(f"<{n}H", raw)
     out = bytearray(n * 16 * 4)
     pos = 0
     for w in words:
         for b in range(16):
-            struct.pack_into("<f", out, pos, -1.0 if (w & (1 << b)) else 1.0)
+            struct.pack_into("<f", out, pos, -scale if (w & (1 << b)) else scale)
             pos += 4
     return bytes(out)
 
@@ -353,7 +373,8 @@ def load_tokenizer_from_hf(model_dir: str, tc: dict, writer: SimpleGGUFWriter):
     merges_raw = tj["model"].get("merges", [])
     merges = [" ".join(m) if isinstance(m, list) else m for m in merges_raw]
 
-    pre_tok = "inkling2" if tc.get("model_type") == "muse_glimmer_text" else ("qwen2" if tc.get("model_type") in ("qwen2", "qwen3") else "default")
+    # Muse Glimmer uses llama4 pre-tokenizer (NOT inkling2, which clears BOS to NULL in llama-vocab.cpp)
+    pre_tok = "llama4" if tc.get("model_type") == "muse_glimmer_text" else ("qwen2" if tc.get("model_type") in ("qwen2", "qwen3") else "default")
     writer.add_string("tokenizer.ggml.model", "gpt2")
     writer.add_string("tokenizer.ggml.pre", pre_tok)
     writer.add_array("tokenizer.ggml.tokens", GGUF_TYPE_STRING, tokens)
@@ -370,6 +391,13 @@ def load_tokenizer_from_hf(model_dir: str, tc: dict, writer: SimpleGGUFWriter):
         writer.add_uint32("tokenizer.ggml.eos_token_id", eos)
     if tc.get("pad_token_id") is not None:
         writer.add_uint32("tokenizer.ggml.padding_token_id", tc["pad_token_id"])
+    added_by_content = {a["content"]: idx for idx, a in added.items() if idx < vocab_size}
+    for eot_str in ("<|eot|>", "<|eot_id|>", "<|im_end|>"):
+        if eot_str in added_by_content:
+            writer.add_uint32("tokenizer.ggml.eot_token_id", added_by_content[eot_str])
+            break
+    if "<|eom|>" in added_by_content:
+        writer.add_uint32("tokenizer.ggml.eom_token_id", added_by_content["<|eom|>"])
     writer.add_bool("tokenizer.ggml.add_bos_token", bool(tcfg.get("add_bos_token", True)))
     writer.add_bool("tokenizer.ggml.add_sep_token", False)
 
@@ -425,6 +453,8 @@ def map_hf_plain_tensor(arch: str, hf_name: str, key_prefix: str):
     """Map non-EXL3 HF tensor -> (gguf_name, target_ggml_type, add_bias)."""
     if hf_name == f"{key_prefix}.embed_tokens.weight":
         return ("token_embd.weight", GGML_TYPE_BF16, 0.0)
+    if hf_name == "lm_head.weight":
+        return ("output.weight", GGML_TYPE_BF16, 0.0)
     if hf_name == f"{key_prefix}.norm.weight":
         return ("output_norm.weight", GGML_TYPE_F32, 0.0)
     lp = f"{key_prefix}.layers."
@@ -517,9 +547,13 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
     bits_counts = Counter()
 
     for pref in trellis_prefixes:
+        if any(pref.startswith(vp) for vp in ("vision_tower.", "visual.", "model.vision_tower.", "model.visual.", "multi_modal_projector.", "mm_projector.")):
+            continue
         gguf_base = map_hf_linear_name(arch, pref, key_prefix)
         if gguf_base is None:
-            continue
+            raise ValueError(
+                f"Unsupported EXL3 trellis tensor '{pref}.trellis' (e.g. trellis-coded embeddings -eb are not yet supported)"
+            )
         tmeta = st.meta(f"{pref}.trellis")
         shape = tmeta["shape"]
         assert len(shape) == 3, f"unexpected trellis shape for {pref}: {shape}"
@@ -539,7 +573,8 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
 
     assert exl3_entries, "No EXL3 trellis tensors found!"
     global_cb = cb_counts.most_common(1)[0][0]
-    writer.add_uint32("trellis.version", 1)
+    # Write trellis.version = 2 for EXL3 codebooks so pre-EXL3 NariQ binaries reject instead of silently mis-decoding
+    writer.add_uint32("trellis.version", 2 if any(cb != CB_NARIQ for cb in cb_counts) else 1)
     writer.add_uint32("trellis.codebook", global_cb)
     print(f"Found {len(exl3_entries)} EXL3 linears, global_codebook={global_cb}, bits_dist={dict(sorted(bits_counts.items()))}", flush=True)
 
@@ -572,15 +607,26 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
             ones = struct.pack("<H", 0x3C00) * _kt
             return lambda: ones
 
-        def make_side_prod(p=pref, key_h="suh", key_bf="su"):
+        def make_side_prod(p=pref, key_h="suh", key_bf="su", apply_legacy_scale=False):
+            legacy_scale = 1.0
+            if apply_legacy_scale and st.has(f"{p}.scale"):
+                sm = st.meta(f"{p}.scale")
+                sraw = st.read_bytes(f"{p}.scale")
+                if sm["dtype"] == "F32":
+                    legacy_scale = struct.unpack("<f", sraw[:4])[0]
+                elif sm["dtype"] == "F16":
+                    legacy_scale = struct.unpack("<e", sraw[:2])[0]
+                elif sm["dtype"] == "BF16":
+                    u16 = struct.unpack("<H", sraw[:2])[0]
+                    legacy_scale = struct.unpack("<f", struct.pack("<I", u16 << 16))[0]
             if st.has(f"{p}.{key_h}"):
-                return lambda: f16_bytes_to_f32_bytes(st.read_bytes(f"{p}.{key_h}"))
-            return lambda: unpack_exl3_bitfield_to_f32_bytes(st.read_bytes(f"{p}.{key_bf}"))
+                return lambda ls=legacy_scale: f16_bytes_to_f32_bytes(st.read_bytes(f"{p}.{key_h}"), scale=ls)
+            return lambda ls=legacy_scale: unpack_exl3_bitfield_to_f32_bytes(st.read_bytes(f"{p}.{key_bf}"), scale=ls)
 
         writer.add_tensor(f"{gguf_base}.weight", [K, N], ggml_t, w_nbytes, make_w_prod())
         writer.add_tensor(f"{gguf_base}.trellis_s16", [kt], GGML_TYPE_F16, kt * 2, make_s16_prod())
-        writer.add_tensor(f"{gguf_base}.trellis_pre", [K], GGML_TYPE_F32, K * 4, make_side_prod(pref, "suh", "su"))
-        writer.add_tensor(f"{gguf_base}.trellis_post", [N], GGML_TYPE_F32, N * 4, make_side_prod(pref, "svh", "sv"))
+        writer.add_tensor(f"{gguf_base}.trellis_pre", [K], GGML_TYPE_F32, K * 4, make_side_prod(pref, "suh", "su", True))
+        writer.add_tensor(f"{gguf_base}.trellis_post", [N], GGML_TYPE_F32, N * 4, make_side_prod(pref, "svh", "sv", False))
 
         need_pout = False
         if gguf_base.endswith(".attn_q") or gguf_base.endswith(".attn_k"):
@@ -618,23 +664,29 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
             writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_BF16, numel * 2, (lambda n=hf_name: st.read_bytes(n)))
         elif target_type == GGML_TYPE_BF16 and dtype_hf == "F16" and add_bias == 0.0:
             writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F16, numel * 2, (lambda n=hf_name: st.read_bytes(n)))
+        elif target_type == GGML_TYPE_BF16 and dtype_hf == "F32" and add_bias == 0.0:
+            writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4, (lambda n=hf_name: st.read_bytes(n)))
         elif target_type == GGML_TYPE_F32:
             if dtype_hf == "BF16":
                 writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4,
                                   (lambda n=hf_name, b=add_bias: bf16_bytes_to_f32_bytes(st.read_bytes(n), b)))
             elif dtype_hf == "F16":
                 writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4,
-                                  (lambda n=hf_name, b=add_bias: f16_bytes_to_f32_bytes(st.read_bytes(n)) if b == 0.0
-                                   else (np.frombuffer(st.read_bytes(n), dtype="<f2").astype("<f4") + np.float32(b)).tobytes()))
+                                  (lambda n=hf_name, b=add_bias: f16_bytes_to_f32_bytes(st.read_bytes(n), add_bias=b)))
             elif dtype_hf == "F32":
                 writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4,
-                                  (lambda n=hf_name, b=add_bias: st.read_bytes(n) if b == 0.0
-                                   else (np.frombuffer(st.read_bytes(n), dtype="<f4") + np.float32(b)).tobytes()))
+                                  (lambda n=hf_name, b=add_bias: f32_bytes_add_bias(st.read_bytes(n), b)))
             else:
                 raise ValueError(f"Unsupported plain dtype {dtype_hf} for {hf_name}")
         else:
             raise ValueError(f"Unsupported conversion {dtype_hf} -> {target_type} for {hf_name}")
         plain_count += 1
+
+    # Sanity check: ensure required embedding and output tensors are present
+    written_names = {t[0] for t in writer.tensors}
+    assert "token_embd.weight" in written_names, "Missing required tensor 'token_embd.weight' in converted GGUF"
+    if not tc.get("tie_word_embeddings", False):
+        assert "output.weight" in written_names, "Missing required tensor 'output.weight' in converted GGUF"
 
     # 6. Synthesize Muse Glimmer QK-norm weights (absorb qk_scale_factor)
     if arch == "muse-glimmer":
