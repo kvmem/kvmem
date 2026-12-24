@@ -1,0 +1,85 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 25d1b7ee8365cb43e5b2eb90e1becc52b9e78d63..8bf68add968c49c574eceb1ff85972e1e065bffe 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1296,10 +1296,15 @@ void KvmemMemory::commit_tool_packs(const float* keys, size_t stride, const floa
+ 
+ void KvmemMemory::before(int n) {
+     require(stamp_.valid && !transaction_, "KVMem session is invalid or busy");
+-    require(n > 0 && engine_.pos_ == int64_t(stamp_.frontier) &&
+-            (uint32_t(n) <= options_.reserve ||
+-             (resident_.size() == versions_.size() && visible_ + uint64_t(n) <= uint64_t(capacity()) &&
+-              (!layers_ || (!output_phase_ && !layers_->query)))),
++    require(n > 0, "KVMem append must contain at least one token");
++    if (engine_.pos_ != int64_t(stamp_.frontier)) {
++        throw kvmem::MemoryError(kvmem::MemoryErrorCode::InvalidPlan,
++            "KVMem append position mismatch: engine=" + std::to_string(engine_.pos_) +
++            " frontier=" + std::to_string(stamp_.frontier));
++    }
++    require(uint32_t(n) <= options_.reserve ||
++            (resident_.size() == versions_.size() && visible_ + uint64_t(n) <= uint64_t(capacity()) &&
++             (!layers_ || (!output_phase_ && !layers_->query))),
+             "KVMem append must fit R or unused capacity of a full resident prefix");
+     const uint64_t end = stamp_.frontier + uint64_t(n);
+     require(end <= descriptor_.capabilities.max_position, "KVMem logical context is full");
+diff --git a/engine/tools/poly_elastic_test.cpp b/engine/tools/poly_elastic_test.cpp
+index c58169334922ab0c4d5a1e6682b578d272e041c7..11b4611de93a9c7e33b0b7db0fc82540e40565ba 100644
+--- a/engine/tools/poly_elastic_test.cpp
++++ b/engine/tools/poly_elastic_test.cpp
+@@ -28,6 +28,36 @@ struct KvmemTestAccess {
+     }
+ };
+ struct ElasticTestAccess {
++    // #533: on a fully resident model the one-row full graph used to return
++    // before KVMem committed the last prompt token. Check every decode step.
++    static void resident_append(Engine& e) {
++        check(e.all_cached() && e.opt_.graphs && e.full_graph_enabled(),
++              "resident append needs a small fully cached model and STRATA_POLY_FULL_GRAPH=1");
++        const int32_t token = 1000;
++        std::vector<int32_t> prompt(23, token);
++        e.eval(prompt.data(), 23, false);
++        for (int i = 0; i < 6; ++i) {
++            e.eval(&token, 1, true);
++            check(e.pos() == 24 + i && e.memory().stamp().frontier == uint64_t(e.pos()),
++                  "one-token decode did not advance the managed frontier");
++        }
++        auto reject = [&](int n, const char* reason) {
++            try {
++                e.memory().before(n);
++            } catch (const kvmem::MemoryError& ex) {
++                check(std::string(ex.what()).find(reason) != std::string::npos, ex.what());
++                return;
++            }
++            throw std::runtime_error("invalid append was accepted");
++        };
++        reject(0, "at least one token");
++        reject(e.memory().capacity() + 1, "must fit R");
++        ++e.pos_;
++        reject(1, "position mismatch: engine=30 frontier=29");
++        --e.pos_;
++        std::cout << "PASS resident one-token append and diagnostics\n";
++    }
++
+     static void headroom_test(Engine& e) {
+         const int32_t token=1000;std::vector<int32_t> prompt(128,token);
+         e.eval(prompt.data(),128,false);
+@@ -156,7 +186,7 @@ struct ElasticTestAccess {
+ 
+ int main(int argc, char** argv) {
+     try {
+-        check(argc>=2,"usage: poly_elastic_test MODEL [--no-graphs]");
++        check(argc>=2,"usage: poly_elastic_test MODEL [--no-graphs|--resident-append]");
+         Options o;
+         o.model=argv[1];o.max_context=4096;o.prompt_batch=128;o.window=1;o.draft=false;
+         o.elastic_experts=true;o.vram_reserve_mib=256;o.expert_swaps=0;
+@@ -172,7 +202,10 @@ int main(int argc, char** argv) {
+         if(audit||reclaim||headroom){o.max_context=262144;o.prompt_batch=512;o.memory.budget=32768;o.memory.reserve=2048;}
+         o.elastic_experts_headroom=headroom;
+         for(int i=2;i+1<argc;++i)if(std::string(argv[i])=="--block-tokens")o.memory.block_tokens=std::stoul(argv[++i]);
++        const bool resident = argc > 2 && std::string(argv[2]) == "--resident-append";
++        if (resident) o.elastic_experts = false;
+         auto e=Engine::open(o);
++        if (resident) { ElasticTestAccess::resident_append(*e); return 0; }
+         ElasticTestAccess::verify(*e);
+         if(audit){ElasticTestAccess::audit(*e);return 0;}
+         if(reclaim){ElasticTestAccess::reclaim_test(*e);return 0;}

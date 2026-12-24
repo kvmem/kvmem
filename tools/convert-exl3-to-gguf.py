@@ -330,13 +330,15 @@ class SimpleGGUFWriter:
                     print(f"  wrote {idx + 1}/{len(self.tensors)} tensors ({f.tell() / 1e9:.2f} GB)", flush=True)
 
 
-def copy_tokenizer_kvs_from_ref_gguf(ref_path: str, writer: SimpleGGUFWriter):
-    """Copy exact tokenizer.* KV entries from a reference GGUF."""
+def copy_tokenizer_kvs_from_ref_gguf(ref_path: str, writer: SimpleGGUFWriter, *, arch: str):
+    """Copy tokenizer metadata, excluding Muse's thought separator from stop tokens."""
+    muse_separators = set()
+
     def read_str(f):
         n = struct.unpack("<Q", f.read(8))[0]
         return f.read(n).decode("utf-8", errors="replace")
 
-    def read_raw_val(f, t):
+    def read_raw_val(f, t, key):
         if t == GGUF_TYPE_STRING:
             raw_len = f.read(8)
             n = struct.unpack("<Q", raw_len)[0]
@@ -346,27 +348,40 @@ def copy_tokenizer_kvs_from_ref_gguf(ref_path: str, writer: SimpleGGUFWriter):
             et, ln = struct.unpack("<IQ", hdr)
             chunks = [hdr]
             if et == GGUF_TYPE_STRING:
-                for _ in range(ln):
+                scan_tokens = arch == "muse-glimmer" and key == "tokenizer.ggml.tokens"
+                for idx in range(ln):
                     rl = f.read(8)
                     n = struct.unpack("<Q", rl)[0]
-                    chunks.append(rl)
-                    chunks.append(f.read(n))
+                    value = f.read(n)
+                    if scan_tokens and value == b"<|eom|>":
+                        muse_separators.add(idx)
+                    chunks.extend((rl, value))
             else:
                 chunks.append(f.read(SCALAR_SIZES[et] * ln))
             return b"".join(chunks)
         return f.read(SCALAR_SIZES[t])
 
-    copied = 0
+    entries = []
     with open(ref_path, "rb") as f:
         magic, ver, n_tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
         assert magic == GGUF_MAGIC
         for _ in range(n_kv):
             k = read_str(f)
             vt = struct.unpack("<I", f.read(4))[0]
-            raw = read_raw_val(f, vt)
+            raw = read_raw_val(f, vt, k)
             if k.startswith("tokenizer."):
-                writer.add_kv_raw(k, vt, raw)
-                copied += 1
+                entries.append((k, vt, raw))
+
+    # GGUF metadata is unordered. An old reference may declare its EOM before
+    # the vocabulary, and a different tokenizer may use a genuine EOM token.
+    copied = 0
+    for key, vt, raw in entries:
+        if (key == "tokenizer.ggml.eom_token_id" and vt in (GGUF_TYPE_UINT32, GGUF_TYPE_INT32)
+                and struct.unpack("<I", raw)[0] in muse_separators):
+            print("Omitting Muse Glimmer <|eom|> as a generation stop token", file=sys.stderr)
+            continue
+        writer.add_kv_raw(key, vt, raw)
+        copied += 1
     print(f"Copied {copied} tokenizer.* KV entries from {ref_path}", flush=True)
 
 
@@ -376,8 +391,12 @@ def load_tokenizer_from_hf(model_dir: str, tc: dict, writer: SimpleGGUFWriter):
     tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
     tmpl_path = os.path.join(model_dir, "chat_template.jinja")
 
-    tj = json.load(open(tok_json_path, "r", encoding="utf-8"))
-    tcfg = json.load(open(tok_cfg_path, "r", encoding="utf-8")) if os.path.exists(tok_cfg_path) else {}
+    with open(tok_json_path, encoding="utf-8") as f:
+        tj = json.load(f)
+    tcfg = {}
+    if os.path.exists(tok_cfg_path):
+        with open(tok_cfg_path, encoding="utf-8") as f:
+            tcfg = json.load(f)
 
     vocab = tj["model"]["vocab"]
     added = {a["id"]: a for a in tj.get("added_tokens", [])}
@@ -426,7 +445,8 @@ def load_tokenizer_from_hf(model_dir: str, tc: dict, writer: SimpleGGUFWriter):
 
     chat_template = None
     if os.path.exists(tmpl_path):
-        chat_template = open(tmpl_path, "r", encoding="utf-8").read()
+        with open(tmpl_path, encoding="utf-8") as f:
+            chat_template = f.read()
     elif isinstance(tcfg.get("chat_template"), str):
         chat_template = tcfg["chat_template"]
     if chat_template:
@@ -582,7 +602,8 @@ def dequant_exl3_ngram_embed_to_bf16(st: SafetensorsIndex, pref: str, hidden_siz
 
 
 def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: str | None = None):
-    cfg = json.load(open(os.path.join(model_dir, "config.json"), "r", encoding="utf-8"))
+    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
     arch, tc, key_prefix = detect_arch_and_map(cfg)
     print(f"Detected arch={arch}, key_prefix={key_prefix}, layers={tc['num_hidden_layers']}", flush=True)
 
@@ -628,7 +649,7 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
 
     # 2. Tokenizer metadata
     if ref_gguf:
-        copy_tokenizer_kvs_from_ref_gguf(ref_gguf, writer)
+        copy_tokenizer_kvs_from_ref_gguf(ref_gguf, writer, arch=arch)
     else:
         load_tokenizer_from_hf(model_dir, tc, writer)
 
@@ -821,7 +842,8 @@ def main():
     ap = argparse.ArgumentParser(description="Convert ExLlamaV3 safetensors to llama.cpp GGUF (GGML_TYPE_TRL1..6)")
     ap.add_argument("model_dir", help="Path to EXL3 HuggingFace checkpoint directory")
     ap.add_argument("-o", "--output", required=True, help="Output .gguf file path")
-    ap.add_argument("--ref-gguf", default=None, help="Optional reference GGUF to copy exact tokenizer.* KVs from")
+    ap.add_argument("--ref-gguf", default=None,
+                    help="Copy tokenizer metadata from this GGUF, excluding the Muse thought separator as a stop token")
     ap.add_argument("--name", default=None, help="Optional general.name metadata override")
     args = ap.parse_args()
     convert(args.model_dir, args.output, ref_gguf=args.ref_gguf, name=args.name)
