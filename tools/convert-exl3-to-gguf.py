@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-Zero-recompute ExLlamaV3 (EXL3) safetensors -> GGUF (GGML_TYPE_TRL1..6) converter
+Zero-recompute ExLlamaV3 (EXL3) safetensors -> GGUF (GGML_TYPE_TRL1..8, incl. 1.5/2.5/3.5) converter
 for kvmem's llama.cpp backend.
 
-No re-quantization is performed: EXL3 trellis tiles (K/16, N/16, 16*k) int16 are
-tile-transposed directly into output-tile-major (N/16, K/16, 16*k) int16 tiles
+No re-quantization is performed for linear layers: EXL3 trellis tiles (K/16, N/16, 8*hb) int16 are
+tile-transposed directly into output-tile-major (N/16, K/16, 8*hb) int16 tiles
 with fused 128-point Hadamard descriptors and EXL3 codebook metadata.
 
 Supports:
   - MuseGlimmerForConditionalGeneration (muse-glimmer)
   - LlamaForCausalLM / Qwen2ForCausalLM / Qwen3ForCausalLM (llama / qwen2 / qwen3)
+  - Bitrates: 1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8 bpw (TRL1..TRL8 + TRL1_5/2_5/3_5)
   - Codebooks: mul1 (1), mcg (2), 3inst (3)
+  - Quantized token embeddings (-eb / ngram_codec) decoded to BF16 token_embd.weight
   - Zero external dependencies (uses numpy when available for faster tile transpose).
 """
 
@@ -53,6 +55,26 @@ GGML_TYPE_F16 = 1
 GGML_TYPE_I32 = 26
 GGML_TYPE_BF16 = 30
 GGML_TYPE_TRL1 = 44  # TRL1..TRL6 = 44..49
+GGML_TYPE_TRL1_5 = 150
+GGML_TYPE_TRL2_5 = 151
+GGML_TYPE_TRL3_5 = 152
+GGML_TYPE_TRL7 = 153
+GGML_TYPE_TRL8 = 154
+
+# half-bits (2 * bpw) -> GGML_TYPE_TRL*
+HB_TO_GGML_TYPE = {
+    2: 44,   # 1.0 bpw (TRL1)
+    3: 150,  # 1.5 bpw (TRL1_5)
+    4: 45,   # 2.0 bpw (TRL2)
+    5: 151,  # 2.5 bpw (TRL2_5)
+    6: 46,   # 3.0 bpw (TRL3)
+    7: 152,  # 3.5 bpw (TRL3_5)
+    8: 47,   # 4.0 bpw (TRL4)
+    10: 48,  # 5.0 bpw (TRL5)
+    12: 49,  # 6.0 bpw (TRL6)
+    14: 153, # 7.0 bpw (TRL7)
+    16: 154, # 8.0 bpw (TRL8)
+}
 
 # Trellis codebook IDs (must match ggml.h / libtrellis.h)
 CB_NARIQ = 0
@@ -487,6 +509,77 @@ def map_hf_plain_tensor(arch: str, hf_name: str, key_prefix: str):
     return norm_map.get(sub)
 
 
+def dequant_exl3_ngram_embed_to_bf16(st: SafetensorsIndex, pref: str, hidden_size: int) -> bytes:
+    """Dequantize ExLlamaV3 -eb ngram_codec token embeddings (<pref>.trellis + <pref>.signs) to BF16 bytes."""
+    if np is None:
+        raise RuntimeError("numpy is required to dequantize EXL3 -eb quantized embeddings")
+    tmeta = st.meta(f"{pref}.trellis")
+    smeta = st.meta(f"{pref}.signs")
+    vocab_size, total_words = tmeta["shape"]
+    groups = (hidden_size + 255) // 256
+    assert total_words % groups == 0, f"unexpected embed trellis shape {tmeta['shape']} for hidden_size={hidden_size}"
+    wpg = total_words // groups
+    assert ((wpg - 1) * 16) % 256 == 0, f"unexpected words_per_group={wpg} for {pref}.trellis"
+    K = (wpg - 1) * 16 // 256
+
+    # Build 65536-entry mul1 fp16 codebook (exact match to exl3_lib/ngram_codec.py)
+    s_idx = np.arange(65536, dtype=np.uint64)
+    prod = (s_idx * np.uint64(0x83DCD12D)) & np.uint64(0xFFFFFFFF)
+    bsum = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)
+    cb_f16 = ((1024.0 + bsum.astype(np.float32)) * np.float32(0.00676727294921875) + np.float32(-10.3828125)).astype(np.float16).astype(np.float32)
+
+    # Load signs: shape (groups, 256)
+    sraw = st.read_bytes(f"{pref}.signs")
+    sdtype = smeta["dtype"]
+    if sdtype == "F16":
+        signs = np.frombuffer(sraw, dtype="<f2").astype(np.float32)
+    elif sdtype == "BF16":
+        u16 = np.frombuffer(sraw, dtype="<u2").astype(np.uint32)
+        signs = (u16 << 16).view("<f4")
+    elif sdtype == "F32":
+        signs = np.frombuffer(sraw, dtype="<f4")
+    else:
+        raise ValueError(f"Unsupported embed signs dtype {sdtype} for {pref}.signs")
+    signs = signs.reshape(groups, 256)
+
+    raw = np.frombuffer(st.read_bytes(f"{pref}.trellis"), dtype="<u2").reshape(vocab_size, groups, wpg)
+    bit = np.arange(256, dtype=np.int64) * K
+    w_idx = bit >> 4
+    w_next = (w_idx + 1) % (wpg - 1)
+    b_shift = (bit & 15).astype(np.uint32)
+    sym_mask = np.uint32((1 << K) - 1)
+    n_steps = (15 + K) // K
+    inv_sqrt_256 = np.float32(1.0 / 16.0)
+
+    out_bf16 = np.empty((vocab_size, hidden_size), dtype="<u2")
+    chunk = 2048
+    for r0 in range(0, vocab_size, chunk):
+        r1 = min(r0 + chunk, vocab_size)
+        blk = raw[r0:r1].reshape(-1, wpg)  # (U*groups, wpg)
+        scales = blk[:, 0].view("<f2").astype(np.float32)
+        stream = blk[:, 1:].astype(np.uint32)
+        window = stream[:, w_idx] | (stream[:, w_next] << 16)
+        symbols = (window >> b_shift) & sym_mask
+        states = np.zeros_like(symbols)
+        for j in range(n_steps):
+            states |= np.roll(symbols, j, axis=1) << (j * K)
+        states &= 0xFFFF
+        x = cb_f16[states] * scales[:, None]  # (U*groups, 256)
+        # 256-point orthonormal Walsh-Hadamard transform
+        h = 1
+        while h < 256:
+            xv = x.reshape(-1, 256 // (2 * h), 2, h)
+            a = xv[:, :, 0, :]
+            b = xv[:, :, 1, :]
+            x = np.stack((a + b, a - b), axis=2).reshape(-1, 256)
+            h *= 2
+        x = (x * inv_sqrt_256).reshape(r1 - r0, groups, 256) * signs[None, :, :]
+        x = x.reshape(r1 - r0, groups * 256)[:, :hidden_size]
+        u32 = np.ascontiguousarray(x, dtype="<f4").view("<u4")
+        out_bf16[r0:r1] = ((u32 + np.uint32(0x7FFF) + ((u32 >> 16) & np.uint32(1))) >> 16).astype("<u2")
+    return out_bf16.tobytes()
+
+
 def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: str | None = None):
     cfg = json.load(open(os.path.join(model_dir, "config.json"), "r", encoding="utf-8"))
     arch, tc, key_prefix = detect_arch_and_map(cfg)
@@ -543,33 +636,41 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
         k[: -len(".trellis")] for k in st.tensor_to_file if k.endswith(".trellis")
     )
     exl3_entries = []
+    ngram_embed_pref = None
     cb_counts = Counter()
     bits_counts = Counter()
 
     for pref in trellis_prefixes:
-        if any(pref.startswith(vp) for vp in ("vision_tower.", "visual.", "model.vision_tower.", "model.visual.", "multi_modal_projector.", "mm_projector.")):
+        if any(pref.startswith(vp) for vp in (
+            "vision_", "visual.", "model.vision_", "model.visual.",
+            "multi_modal_projector.", "mm_projector.", "model.multi_modal_projector.",
+        )):
+            continue
+        if pref == f"{key_prefix}.embed_tokens" and st.has(f"{pref}.signs"):
+            ngram_embed_pref = pref
             continue
         gguf_base = map_hf_linear_name(arch, pref, key_prefix)
         if gguf_base is None:
-            raise ValueError(
-                f"Unsupported EXL3 trellis tensor '{pref}.trellis' (e.g. trellis-coded embeddings -eb are not yet supported)"
-            )
+            raise ValueError(f"Unsupported EXL3 trellis tensor '{pref}.trellis'")
         tmeta = st.meta(f"{pref}.trellis")
         shape = tmeta["shape"]
         assert len(shape) == 3, f"unexpected trellis shape for {pref}: {shape}"
         kt, nt, packed_w = shape
-        assert packed_w % 16 == 0, f"half-integer EXL3 bitrate ({packed_w}/16) not yet supported: {pref}"
-        bits = packed_w // 16
-        assert 1 <= bits <= 6, f"unsupported trellis width {bits} for {pref}"
+        assert packed_w % 8 == 0, f"unsupported EXL3 packed width {packed_w} for {pref}"
+        hb = packed_w // 8
+        assert hb in HB_TO_GGML_TYPE, f"unsupported EXL3 bitrate {hb / 2:.1f} bpw for {pref}"
         if st.has(f"{pref}.mul1"):
             cb = CB_EXL3_MUL1
         elif st.has(f"{pref}.mcg"):
             cb = CB_EXL3_MCG
         else:
             cb = CB_EXL3_3INST
+        if (hb & 1) and cb != CB_EXL3_MUL1:
+            raise ValueError(f"Half-integer bitrate {hb / 2:.1f} bpw requires mul1 codebook, got cb={cb} for {pref}")
         cb_counts[cb] += 1
-        bits_counts[bits] += 1
-        exl3_entries.append((pref, gguf_base, kt, nt, bits, cb))
+        bits_label = f"{hb // 2}" if (hb & 1) == 0 else f"{hb / 2:.1f}"
+        bits_counts[bits_label] += 1
+        exl3_entries.append((pref, gguf_base, kt, nt, hb, cb))
 
     assert exl3_entries, "No EXL3 trellis tensors found!"
     global_cb = cb_counts.most_common(1)[0][0]
@@ -579,7 +680,7 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
     print(f"Found {len(exl3_entries)} EXL3 linears, global_codebook={global_cb}, bits_dist={dict(sorted(bits_counts.items()))}", flush=True)
 
     # Add trellis.desc.<base> (and per-tensor codebook override only if different)
-    for pref, gguf_base, kt, nt, bits, cb in exl3_entries:
+    for pref, gguf_base, kt, nt, hb, cb in exl3_entries:
         K, N = kt * 16, nt * 16
         assert K % 128 == 0 and N % 128 == 0, f"EXL3 Hadamard-128 requires K,N % 128 == 0, got {K}x{N} for {pref}"
         # desc: rows_kind=1, rows_block=128, rows_shards=1, cols_kind=1, cols_block=128, cols_shards=1, nparts=0
@@ -594,11 +695,11 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
     pout_k_bytes = make_neox_to_norm_pout_bytes(n_head_kv, head_dim)
     pout_count = 0
 
-    for pref, gguf_base, kt, nt, bits, cb in exl3_entries:
+    for pref, gguf_base, kt, nt, hb, cb in exl3_entries:
         K, N = kt * 16, nt * 16
-        tile_bytes = 32 * bits
+        tile_bytes = 16 * hb
         w_nbytes = kt * nt * tile_bytes
-        ggml_t = GGML_TYPE_TRL1 + (bits - 1)
+        ggml_t = HB_TO_GGML_TYPE[hb]
 
         def make_w_prod(p=pref, _kt=kt, _nt=nt, _tb=tile_bytes):
             return lambda: transpose_trellis_tiles(st.read_bytes(f"{p}.trellis"), _kt, _nt, _tb)
@@ -645,8 +746,19 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
 
     # 5. Register plain (non-EXL3) tensors
     plain_count = 0
+    if ngram_embed_pref is not None:
+        vocab_rows = st.meta(f"{ngram_embed_pref}.trellis")["shape"][0]
+        print(f"Decoding EXL3 -eb ngram_codec embedding '{ngram_embed_pref}' ({vocab_rows}x{n_embd}) -> BF16 token_embd.weight", flush=True)
+        writer.add_tensor(
+            "token_embd.weight",
+            [n_embd, vocab_rows],
+            GGML_TYPE_BF16,
+            vocab_rows * n_embd * 2,
+            lambda p=ngram_embed_pref, h=n_embd: dequant_exl3_ngram_embed_to_bf16(st, p, h),
+        )
+        plain_count += 1
     for hf_name in sorted(st.tensor_to_file.keys()):
-        if hf_name.endswith((".trellis", ".suh", ".svh", ".su", ".sv", ".mul1", ".mcg")):
+        if hf_name.endswith((".trellis", ".signs", ".suh", ".svh", ".su", ".sv", ".mul1", ".mcg")):
             continue
         mapped = map_hf_plain_tensor(arch, hf_name, key_prefix)
         if mapped is None:
