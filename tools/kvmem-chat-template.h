@@ -36,6 +36,35 @@ inline void kvmem_resolve_default_effort(const nlohmann::json & caps,
     }
 }
 
+// Resolve template kwargs for a request's thinking switch using template capabilities.
+// Templates that ignore enable_thinking and have no native disable effort level
+// receive their lowest supported effort when thinking is disabled so omitting
+// reasoning_effort never falls back to the template's default (often high/xhigh).
+inline void kvmem_resolve_thinking_effort(const nlohmann::json & caps,
+        bool thinking, std::map<std::string, std::string> & kwargs) {
+    using json = nlohmann::json;
+    if (thinking) return;
+    if (caps.value("supports_enable_thinking", false)) return;
+    const std::string disable = caps.value("reasoning_effort_disable", std::string{});
+    if (!disable.empty()) {
+        kwargs["reasoning_effort"] = json(disable).dump();
+        return;
+    }
+    auto allowed = caps.value("reasoning_effort_levels", std::vector<std::string>{});
+    if (allowed.empty()) {
+        if (!caps.value("supports_reasoning_effort", false)) return;
+        const auto rejected = caps.value("reasoning_effort_rejected", std::vector<std::string>{});
+        for (const auto * candidate : {"minimal", "low", "medium", "high", "xhigh", "max"}) {
+            if (std::find(rejected.begin(), rejected.end(), candidate) == rejected.end()) {
+                allowed.emplace_back(candidate);
+            }
+        }
+    }
+    if (!allowed.empty()) {
+        kwargs["reasoning_effort"] = json(allowed.front()).dump();
+    }
+}
+
 // Keep llama.cpp's JSON-serialized kwargs representation. Templates render and
 // validate model-specific effort levels; the server does not invent prompts.
 inline bool kvmem_chat_template_override(const nlohmann::json & body, bool & thinking,
@@ -79,6 +108,10 @@ inline bool kvmem_chat_template_override(const nlohmann::json & body, bool & thi
         } else {
             merged["reasoning_effort"] = effort->dump();
         }
+    } else if (!enabled) {
+        // Explicit enable_thinking=false without an explicit effort should not keep
+        // a stale startup default effort (e.g. xhigh) in the rendered prompt.
+        merged.erase("reasoning_effort");
     }
     // Avoid a stale default kwarg overriding a request's explicit switch during rendering.
     merged["enable_thinking"] = json(enabled).dump();

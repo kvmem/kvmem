@@ -1,5 +1,6 @@
 #include "llama-kvmem-diag.h"
 #include "kvmem-spec.h"
+#include "kvmem/reasoning_loop.hpp"
 #include "../backends/llamacpp/src/llama-ext.h"
 #include "llama-kvmem-hooks.h"
 
@@ -91,6 +92,9 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     p.speculative.draft.n_max = opts.n_max;
     p.speculative.draft.n_min = opts.n_min;
     p.speculative.draft.p_min = opts.p_min;
+    // Enable probabilistic drafting for DFlash2 so temp > 0 requests use exact rejection sampling
+    // (greedy temp == 0 still omits result_q and stays deterministic argmax).
+    p.speculative.draft.probabilistic = dflash2;
     p.speculative.draft.n_gpu_layers = opts.draft_gpu_layers >= 0 ? opts.draft_gpu_layers : opts.n_gpu_layers;
     if (!opts.draft_model.empty()) {
         p.speculative.draft.mparams.path = opts.draft_model;
@@ -301,7 +305,8 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         common_params_sampling sparams,
         kvmem_spec_on_token on_token,
         const std::function<bool()> & abort,
-        llama_pos position_offset) {
+        llama_pos position_offset,
+        bool reasoning_loop_guard) {
     kvmem_spec_gen_stats st;
     st.algorithm = sess.config.algorithm;
     struct report {
@@ -347,6 +352,13 @@ kvmem_spec_gen_stats kvmem_spec_generate(
     int n_past = (int) prompt.size() - 1;
     common_batch batch_tgt(ctx_tgt);
     llama_tokens draft;
+    std::vector<std::vector<llama_token_data>> draft_q;
+    const bool use_spec_rejection = sparams.temp > 0.0f && sess.spec_params.speculative.draft.probabilistic;
+    const bool loop_guard_active = reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
+    kvmem::ReasoningLoopDetector loop_detector;
+    if (loop_guard_active) {
+        loop_detector.index_prompt(prompt.data(), prompt.size());
+    }
     std::vector<uint8_t> driver_ckpt;
     common_prompt_checkpoint ckpt;
     bool has_eos = false;
@@ -382,6 +394,7 @@ kvmem_spec_gen_stats kvmem_spec_generate(
             n_draft_max = std::max(n_draft_max, 0);
 
             auto & draft_params = common_speculative_get_draft_params(spec, seq_id);
+            draft_q.clear();
             draft_params = {};
             draft_params.drafting = true;
             draft_params.n_max = n_draft_max;
@@ -389,6 +402,9 @@ kvmem_spec_gen_stats kvmem_spec_generate(
             draft_params.id_last = id_last;
             draft_params.prompt = &prompt_tgt;
             draft_params.result = &draft;
+            draft_params.result_q = use_spec_rejection ? &draft_q : nullptr;
+            draft_params.temp = sparams.temp;
+            draft_params.seed = sparams.seed;
             draft_params.n_past_logical = n_past;
             common_speculative_draft(spec);
             st.draft_tokens += draft.size();
@@ -450,7 +466,16 @@ kvmem_spec_gen_stats kvmem_spec_generate(
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
 
-        auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        std::vector<llama_token> ids;
+        if (!replaying && use_spec_rejection && !draft_q.empty() && draft_q.size() == draft.size()) {
+            std::vector<int> idxs(draft.size() + 1);
+            for (size_t i = 0; i < idxs.size(); ++i) {
+                idxs[i] = (int) i;
+            }
+            ids = common_sampler_sample_and_accept_n_rejection(smpl.get(), ctx_tgt, idxs, draft, draft_q);
+        } else {
+            ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        }
         verify_us += ggml_time_us() - verify_start;
         ++verify_calls;
         ++st.generation_rounds;
@@ -470,6 +495,7 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         if (restore) {
             ++st.n_restore;
             replaying = true;
+            draft_q.clear();
             llama_kvmem_decode_mean_discard();
             draft = std::move(ids);
             ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -554,8 +580,24 @@ kvmem_spec_gen_stats kvmem_spec_generate(
                 break;
             }
         }
+        if (loop_guard_active && !has_eos) {
+            if (common_sampler_reasoning_budget_is_counting(smpl.get())) {
+                for (llama_token tok : ids) {
+                    if (llama_vocab_is_eog(vocab, tok)) break;
+                    if (loop_detector.push(tok)) {
+                        kvmem_diag("KVMEM_TRACE reasoning_loop_break reason=%s thinking_tokens=%zu\n",
+                                   loop_detector.reason(), loop_detector.thinking_tokens());
+                        common_sampler_reasoning_budget_force(smpl.get());
+                        break;
+                    }
+                }
+            } else if (loop_detector.thinking_tokens() > 0) {
+                loop_detector.reset_thinking();
+            }
+        }
 
         draft.clear();
+        draft_q.clear();
         if (!sess.use_gdn_replay) {
             llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
             if (mem_tgt) {

@@ -4,6 +4,7 @@
 #include "nlohmann/json.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -45,7 +46,8 @@ inline bool kvmem_chat_reasoning_budget_supported(
     return true;
 }
 
-// Qwen3.8-27B model card, Best Practices (2026-09-13).
+// Fallback sampling defaults (Qwen3.8-27B model card, Best Practices 2026-09-13)
+// used when a GGUF model declares no general.sampling.* metadata.
 inline common_params_sampling kvmem_chat_sampling_defaults(bool thinking) {
     common_params_sampling sp;
     sp.temp = thinking ? 1.0f : 0.7f;
@@ -56,6 +58,78 @@ inline common_params_sampling kvmem_chat_sampling_defaults(bool thinking) {
     sp.penalty_repeat = 1.0f;
     sp.penalty_freq = 0.0f;
     return sp;
+}
+
+struct kvmem_model_sampling_defaults {
+    bool has_metadata = false;
+    common_params_sampling params;
+};
+
+// Read model-declared general.sampling.* GGUF metadata so models like Muse Glimmer
+// or Gemma 4 use their own sampling recommendations instead of a hardcoded single-model table.
+inline kvmem_model_sampling_defaults kvmem_load_model_sampling_defaults(const llama_model * model) {
+    kvmem_model_sampling_defaults out;
+    if (!model) {
+        return out;
+    }
+    common_params_sampling sp;
+    sp.temp = 1.0f;
+    sp.top_p = 0.95f;
+    sp.top_k = 40;
+    sp.min_p = 0.0f;
+    sp.penalty_present = 0.0f;
+    sp.penalty_repeat = 1.0f;
+    sp.penalty_freq = 0.0f;
+
+    auto read_f32 = [&](const char * key, float & target, float lo, float hi) -> bool {
+        char buf[64] = {};
+        if (llama_model_meta_val_str(model, key, buf, sizeof(buf)) < 0) {
+            return false;
+        }
+        char * end = nullptr;
+        const float v = std::strtof(buf, &end);
+        if (!end || end == buf || !std::isfinite(v) || v < lo || v > hi) {
+            return false;
+        }
+        target = v;
+        return true;
+    };
+    auto read_i32 = [&](const char * key, int32_t & target) -> bool {
+        char buf[64] = {};
+        if (llama_model_meta_val_str(model, key, buf, sizeof(buf)) < 0) {
+            return false;
+        }
+        char * end = nullptr;
+        const long long v = std::strtoll(buf, &end, 10);
+        if (!end || end == buf || v < 0 || v > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+        target = static_cast<int32_t>(v);
+        return true;
+    };
+
+    bool any = false;
+    any |= read_f32("general.sampling.temp", sp.temp, 0.0f, 2.0f);
+    any |= read_f32("general.sampling.top_p", sp.top_p, 0.0f, 1.0f);
+    any |= read_i32("general.sampling.top_k", sp.top_k);
+    any |= read_f32("general.sampling.min_p", sp.min_p, 0.0f, 1.0f);
+    any |= read_f32("general.sampling.penalty_repeat", sp.penalty_repeat,
+                    std::numeric_limits<float>::min(), std::numeric_limits<float>::max());
+    any |= read_f32("general.sampling.penalty_present", sp.penalty_present, -2.0f, 2.0f);
+    any |= read_f32("general.sampling.penalty_freq", sp.penalty_freq, -2.0f, 2.0f);
+    if (any) {
+        out.has_metadata = true;
+        out.params = sp;
+    }
+    return out;
+}
+
+inline common_params_sampling kvmem_chat_sampling_defaults(
+        bool thinking, const kvmem_model_sampling_defaults & model_defaults) {
+    if (model_defaults.has_metadata) {
+        return model_defaults.params;
+    }
+    return kvmem_chat_sampling_defaults(thinking);
 }
 
 // Shared validation for HTTP requests and process defaults. Null means inherit.
