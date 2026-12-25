@@ -157,7 +157,8 @@ class ConsoleTests(unittest.TestCase):
         value = normalize(Backend='llamacpp', DraftModel=str(draft))
         self.assertEqual(value['parameters']['DraftModel'], str(draft))
         self.assertEqual(normalize(Backend='llamacpp', DraftModel=str(draft), Concurrency=8)['parameters']['Concurrency'], 8)
-        for invalid in ({'DraftModel': ''}, {'DraftTokens': 6}, {'NgramDrafts': 8}, {'Concurrency': 9}):
+        self.assertEqual(normalize(Backend='llamacpp', DraftModel=str(draft), DraftTokens=15)['parameters']['DraftTokens'], 15)
+        for invalid in ({'DraftModel': ''}, {'DraftTokens': 16}, {'NgramDrafts': 8}, {'Concurrency': 9}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 normalize(Backend='llamacpp', **{'DraftModel': str(draft), **invalid})
 
@@ -1732,6 +1733,179 @@ class ConsoleTests(unittest.TestCase):
             console.main()
         inventory.assert_not_called()
         browser.assert_not_called()
+
+    def test_dual_backend_llamacpp_polystrata_without_ninfer_and_hip_resets(self):
+        root = Path(self.tmp.name)
+        for layout in ('polystrata', 'runtime'):
+            with self.subTest(layout=layout):
+                pkg = root / f'dual-amd-{layout}'
+                llama_worker = pkg / f'workers/llamacpp/llama-kvmem-server{EXE}'
+                poly_worker = pkg / f'workers/polystrata/strata-poly{EXE}'
+                llama_worker.parent.mkdir(parents=True); llama_worker.touch()
+                poly_worker.parent.mkdir(parents=True); poly_worker.touch()
+                rocm_base = pkg / ('workers/polystrata/rocm' if layout == 'polystrata' else 'runtime/rocm')
+                if os.name == 'nt':
+                    (rocm_base / 'bin').mkdir(parents=True)
+                    (rocm_base / 'bin/amdhip64_7.dll').touch()
+                else:
+                    (rocm_base / 'lib').mkdir(parents=True)
+                    (rocm_base / 'lib/libamdhip64.so').touch()
+                (pkg / 'BUILD-INFO.json').write_text(json.dumps({
+                    'schema_version': 1, 'version': '0.21.0', 'backend': 'multi',
+                    'gpu_backend': 'hip', 'supported_backends': ['llamacpp', 'polystrata'],
+                }), encoding='utf-8')
+                (pkg / 'console-build.json').write_text(json.dumps({
+                    'schema_version': 1, 'version': '0.21.0', 'launch_contract_version': 3,
+                    'supported_backends': ['llamacpp', 'polystrata'],
+                }), encoding='utf-8')
+                (pkg / 'scripts/windows').mkdir(parents=True)
+                shutil.copyfile(console.ROOT / 'scripts/windows/start-backend.ps1',
+                                pkg / 'scripts/windows/start-backend.ps1')
+                shutil.copyfile(console.ROOT / 'scripts/launcher-capabilities.json',
+                                pkg / 'scripts/launcher-capabilities.json')
+                shutil.copyfile(console.ROOT / 'scripts/speculative-capabilities.json',
+                                pkg / 'scripts/speculative-capabilities.json')
+                state = root / f'state-dual-{layout}'; state.mkdir()
+                with patch.object(console, 'ROOT', pkg):
+                    ctrl = console.Controller(pkg, state, 18196, prefer_bundled_worker=True)
+                    self.assertEqual(ctrl.backends, ['llamacpp', 'polystrata'])
+                    draft = ctrl.draft()['parameters']
+                    self.assertEqual(draft['Backend'], 'llamacpp')
+                    self.assertNotIn('ninfer', ctrl.backends)
+                    workers = ctrl.worker_defaults()
+                    self.assertTrue(workers['llamacpp']['available'])
+                    self.assertEqual(workers['llamacpp']['path'], str(llama_worker))
+                    self.assertTrue(workers['polystrata']['available'])
+                    self.assertEqual(workers['polystrata']['path'], str(poly_worker))
+                    resets = ctrl.bundled_runtime_resets()
+                    self.assertIn('RocmPath', resets['llamacpp'])
+                    self.assertIn('RocmPath', resets['polystrata'])
+                    fake_cap = dict(schema_version=1, backend='llamacpp', path=str(llama_worker),
+                                    executable_sha256='a' * 64, query_scoring_revision=2,
+                                    independent_graph_lrfu=True, signed_lrfu_hits=True)
+                    with patch.object(ctrl, 'worker_capabilities', return_value=fake_cap):
+                        selected = ctrl.selected_worker_capabilities({
+                            'schema_version': 1,
+                            'parameters': {'Backend': 'llamacpp', 'RecallStrategy': 'legacy'},
+                        })
+                    self.assertEqual(selected['worker']['gpu_backend'], 'hip')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell launcher test')
+    def test_llamacpp_hip_shared_rocm_dry_run_and_vendor_guards(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        ps = str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe')
+        model = root / 'exl3-model.gguf'; model.touch()
+        for layout in ('polystrata', 'runtime'):
+            with self.subTest(layout=layout):
+                pkg = root / f'llama-hip-{layout}'
+                worker = pkg / 'workers/llamacpp/llama-kvmem-server.exe'
+                worker.parent.mkdir(parents=True); worker.touch()
+                rocm_dir = pkg / ('workers/polystrata/rocm' if layout == 'polystrata' else 'runtime/rocm')
+                (rocm_dir / 'bin').mkdir(parents=True)
+                (rocm_dir / 'bin/amdhip64_7.dll').touch()
+                # HIP llamacpp worker rejects NVIDIA UUID.
+                bad = subprocess.run([
+                    ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+                    '-Backend', 'llamacpp', '-DryRun', '-Worker', str(worker),
+                    '-Model', str(model), '-Gpu', 'GPU-12345678',
+                ], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn('AMD HIP build', (bad.stdout or '') + (bad.stderr or ''))
+                # HIP ordinal succeeds with --device ROCm0 and shared ROCm PATH.
+                ok = subprocess.run([
+                    ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+                    '-Backend', 'llamacpp', '-DryRun', '-Worker', str(worker),
+                    '-Model', str(model), '-Gpu', '0',
+                ], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+                plan = json.loads(ok.stdout[ok.stdout.find('{'):])
+                self.assertEqual(plan['gpu_backend'], 'hip')
+                self.assertEqual(plan['argv'][plan['argv'].index('--device') + 1], 'ROCm0')
+                self.assertEqual(plan['environment']['HIP_VISIBLE_DEVICES'], '0')
+                self.assertNotIn('CUDA_VISIBLE_DEVICES', plan['environment'])
+                self.assertEqual(plan['environment']['ROCM_PATH'], str(rocm_dir.resolve()))
+                self.assertEqual(plan['environment']['HIP_PATH'], str(rocm_dir.resolve()))
+                self.assertTrue(plan['environment']['PATH'].startswith(str((rocm_dir / 'bin').resolve())))
+        # NVIDIA unified package (cublas64_*.dll deduplicated into runtime/cuda, empty workers/llamacpp/)
+        # must be recognized as CUDA and reject AMD HIP UUID and bare ordinal -Gpu 0.
+        nv_pkg = root / 'nv-unified-llama'
+        nv_worker = nv_pkg / 'workers/llamacpp/llama-kvmem-server.exe'
+        nv_worker.parent.mkdir(parents=True); nv_worker.touch()
+        (nv_pkg / 'runtime/cuda').mkdir(parents=True)
+        (nv_pkg / 'runtime/cuda/cublas64_12.dll').touch()
+        for bad_gpu in ('0', 'GPU-0123456789abcdef0123456789abcdef'):
+            with self.subTest(bad_gpu=bad_gpu):
+                rej = subprocess.run([
+                    ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+                    '-Backend', 'llamacpp', '-DryRun', '-Worker', str(nv_worker),
+                    '-Model', str(model), '-Gpu', bad_gpu,
+                ], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertNotEqual(rej.returncode, 0)
+                self.assertIn('NVIDIA CUDA build', (rej.stdout or '') + (rej.stderr or ''))
+        nv_ok = subprocess.run([
+            ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+            '-Backend', 'llamacpp', '-DryRun', '-Worker', str(nv_worker),
+            '-Model', str(model), '-Gpu', 'GPU-00000000-0000-0000-0000-000000000001',
+        ], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45,
+           creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(nv_ok.returncode, 0, (nv_ok.stdout or '') + (nv_ok.stderr or ''))
+        nv_plan = json.loads(nv_ok.stdout[nv_ok.stdout.find('{'):])
+        self.assertEqual(nv_plan['gpu_backend'], 'cuda')
+        self.assertNotIn('--device', nv_plan['argv'])
+        self.assertEqual(nv_plan['environment']['CUDA_VISIBLE_DEVICES'], 'GPU-00000000-0000-0000-0000-000000000001')
+
+    def test_llamacpp_hip_monitor_enriches_props_and_snapshot(self):
+        class StubResp:
+            def __init__(self, payload):
+                self.status = 200
+                self._data = json.dumps(payload).encode('utf-8')
+            def read(self, _limit=-1): return self._data
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        monitor_dev = [{'rank': 0, 'hip_ordinal': 0, 'uuid': 'GPU-0123456789abcdef0123456789abcdef', 'name': 'AMD Radeon RX 9070 XT'}]
+        hw_snap = {'gpus': [{'uuid': 'GPU-0123456789abcdef0123456789abcdef', 'name': 'AMD Radeon RX 9070 XT', 'utilization_pct': 42}],
+                   'gpu_status': 'ok', 'gpu_sampled_at_ms': 123456}
+        state = {
+            'state': 'ready', 'url': 'http://127.0.0.1:18299', 'instance': 7,
+            'active_config': {'parameters': {'Backend': 'llamacpp'}},
+            'monitor_devices': monitor_dev,
+        }
+        server = console.Server(('127.0.0.1', 0), console.Handler)
+        ctrl = MagicMock()
+        ctrl.status.return_value = state
+        ctrl.monitor_authorization.return_value = None
+        server.control = ctrl
+        server.hardware = MagicMock()
+        server.hardware.snapshot.return_value = hw_snap
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            origin = f'http://127.0.0.1:{server.server_port}'
+            def fake_urlopen(req, timeout=5):
+                if req.full_url.endswith('/props'):
+                    return StubResp({'execution': {'mode': 'single', 'monitor_devices': [{'rank': 0, 'backend': 'ROCm'}]}})
+                return StubResp({'hardware': {'gpus': []}})
+            with patch.object(console.urllib.request, 'urlopen', side_effect=fake_urlopen):
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(origin + '/props', timeout=5) as r:
+                    props = json.loads(r.read())
+                self.assertEqual(props['execution']['monitor_devices'][0]['uuid'], monitor_dev[0]['uuid'])
+                self.assertEqual(props['execution']['monitor_devices'][0]['hip_ordinal'], 0)
+                self.assertEqual(props['execution']['monitor_devices'][0]['backend'], 'ROCm')
+                with opener.open(origin + '/api/monitor/snapshot', timeout=5) as r:
+                    snap = json.loads(r.read())
+                self.assertEqual(snap['hardware']['gpus'], hw_snap['gpus'])
+                self.assertEqual(snap['hardware']['gpu_status'], 'ok')
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
 
 
 class ConsoleAssetTests(unittest.TestCase):

@@ -1079,11 +1079,31 @@ class Inspection:
         worker = self.path(worker_raw)
         gpu = self.p.get('Gpu', '')
         worker_dir = worker.parent if worker_raw else None
+        pkg_root = (
+            worker_dir.parent.parent
+            if worker_dir is not None and worker_dir.name.lower() == 'polystrata' and worker_dir.parent.name.lower() == 'workers'
+            else None
+        )
+        cuda_dirs = [worker_dir] if worker_dir is not None else []
+        for candidate_root in (pkg_root, self.base if worker_dir is not None else None):
+            if candidate_root is not None:
+                cuda_dirs.append(candidate_root / 'runtime' / 'cuda')
+        worker_has_cuda = any(d.is_dir() and any(d.glob('cublas64_*.dll')) for d in cuda_dirs)
+        shared_rocm_hit = False
+        if not worker_has_cuda:
+            for candidate_root in (pkg_root, self.base if worker_dir is not None else None):
+                if candidate_root is not None and (
+                    (candidate_root / 'runtime' / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                    or (candidate_root / 'runtime' / 'rocm' / 'lib' / 'libamdhip64.so').is_file()
+                ):
+                    shared_rocm_hit = True
+                    break
         worker_is_hip = (
             (worker_dir is not None and (
                 (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
                 or (worker_dir / 'amdhip64_7.dll').is_file()
                 or (worker_dir / 'rocm' / 'lib' / 'libamdhip64.so').is_file()))
+            or shared_rocm_hit
             or bool(self.p.get('RocmPath'))
             or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
         )

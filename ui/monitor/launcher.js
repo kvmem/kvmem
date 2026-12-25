@@ -166,6 +166,7 @@
     const backend=root.querySelector('[data-param=Backend]')?.value;
     const keys=['Backend','Model','Worker','Vision','Mmproj','VisionWorker','Tokenizer','ChatTemplateFile','SpeculativeMode','MtpDrafts','DraftTokens','DraftModel','KvType','RecallStrategy'];
     if(backend==='polystrata')keys.push('Concurrency','RetainedSessions','VisionResidency','Gpu','RocmPath','DmtpDir','DmtpWeights','DraftScreen','Leviathan','BatchMtpCap','DraftVocabFile');
+    if(backend==='llamacpp')keys.push('Gpu','RocmPath');
     if(backend==='ninfer')keys.push('Gpu','VisionResidency','FastPrefill','Context','HostMiB','DiskEnabled','DiskMiB','Budget','Reserve','Concurrency');
     for(const key of keys){
       const el=root.querySelector(`[data-param=${key}]`);
@@ -228,7 +229,7 @@
     return false;
   }
   function workerSelection(){const backend=root.querySelector('[data-param=Backend]')?.value;
-    const rocm=backend==='polystrata'?root.querySelector('[data-param=RocmPath]')?.value||'':'';
+    const rocm=['polystrata','llamacpp'].includes(backend)?root.querySelector('[data-param=RocmPath]')?.value||'':'';
     return {Backend:backend,
       Worker:root.querySelector('[data-param=Worker]')?.value||'',
       ...(rocm?{RocmPath:rocm}:{}),
@@ -2826,6 +2827,10 @@
         if(key==='PolystrataSource')input.closest('label').classList.add('l-wide');
       }
       help(environment.box.querySelector('summary > span'),'PolyStrata',tr('这些路径由控制台自动解析，仅在使用自建环境或排查安装问题时覆盖。留空恢复自动配置。','The console resolves these paths automatically. Override only for a custom installation or troubleshooting; leave empty to restore automatic configuration.'));
+    }
+    if(l){
+      const rocm=field(ng,p,'RocmPath','ROCm 运行库目录','ROCm runtime directory');
+      rocm.placeholder=tr('自动检测（仅 AMD HIP）','Auto-detect (AMD HIP only)');
     }
     for(const input of ng.querySelectorAll('input')){
       input.closest('label').classList.remove('l-row');

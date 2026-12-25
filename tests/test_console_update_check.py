@@ -118,6 +118,14 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertTrue(update_check.is_newer_version('0.20.poly1', '0.20.poly2'))
         self.assertTrue(update_check.is_newer_version('0.20.poly2', '0.20.poly10'))
 
+        for older in ('0.20.poly2', '0.20.poly1', '0.20.0', '0.19.poly2', '0.19.rad1', '0.19.1', '0.19.0-rc1', '0.21.0-rc1'):
+            with self.subTest(older=older):
+                self.assertTrue(update_check.is_newer_version(older, '0.21.0'))
+                self.assertFalse(update_check.is_newer_version('0.21.0', older))
+        self.assertFalse(update_check.is_newer_version('0.21.0', '0.21.0'))
+        self.assertTrue(update_check.is_newer_version('0.21.0', '0.21.1'))
+        self.assertTrue(update_check.is_newer_version('0.21.0', '0.21.poly1'))
+
         self.assertFalse(update_check.is_newer_version('0.19.1', '0.19.1'))
         self.assertFalse(update_check.is_newer_version('0.19.1', '0.19.0'))
         self.assertFalse(update_check.is_newer_version('0.20.0', '0.20.0-rc1'))
@@ -210,6 +218,120 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertEqual(update_check.detect_channel(rad), 'windows-x64-amd-radiance')
         self.assertEqual(update_check.detect_channel(rad_dll), 'windows-x64-amd-radiance')
         self.assertEqual(update_check.detect_channel(src), 'windows-x64-source')
+
+    def test_v021_dual_backend_channel_detection_and_isolation(self):
+        self.assertIn('windows-x64-amd-unified', update_check.ALLOWED_CHANNELS)
+        self.assertIn('windows-x64-nvidia-unified', update_check.ALLOWED_CHANNELS)
+
+        amd_unified_meta = self.make_package(
+            '0.21.0',
+            build_info={'backend': 'multi', 'gpu_backend': 'hip', 'supported_backends': ['llamacpp', 'polystrata']},
+        )
+        amd_unified_console = self.make_package(
+            '0.21.0',
+            console_build={'supported_backends': ['llamacpp', 'polystrata']},
+            extra_files=('runtime/rocm/bin/amdhip64_7.dll',),
+        )
+        amd_unified_exes = self.make_package(
+            '0.21.0',
+            extra_files=(
+                'workers/polystrata/rocm/bin/amdhip64_7.dll',
+                'workers/polystrata/strata-poly.exe',
+                'workers/llamacpp/llama-kvmem-server.exe',
+            ),
+        )
+        amd_llama_only = self.make_package(
+            '0.21.0',
+            build_info={'backend': 'llamacpp', 'gpu_backend': 'hip'},
+            extra_files=('workers/llamacpp/amdhip64_7.dll', 'workers/llamacpp/llama-kvmem-server.exe'),
+        )
+        amd_llama_pkg_ps1 = self.make_package(
+            '0.21.0',
+            build_info={'component': 'Runtime', 'build_options': {'GGML_HIP': 'ON'}},
+            extra_files=('bin/llama-kvmem-server.exe',),
+        )
+        amd_poly_only = self.make_package(
+            '0.20.poly2',
+            build_info={'backend': 'polystrata', 'gpu_backend': 'hip', 'hip_archs': ['gfx1200', 'gfx1201']},
+            extra_files=('workers/polystrata/strata-poly.exe',),
+        )
+        amd_rad_only = self.make_package(
+            '0.19.rad1',
+            extra_files=('bin/amdhip64_7.dll', 'bin/radiance-kvmem-server.exe'),
+        )
+        nv_unified_meta = self.make_package(
+            '0.21.0',
+            build_info={'backend': 'multi', 'gpu_backend': 'cuda', 'supported_backends': ['llamacpp', 'polystrata']},
+        )
+        nv_unified_console = self.make_package(
+            '0.21.0',
+            console_build={'supported_backends': ['llamacpp', 'polystrata']},
+        )
+        nv_unified_exes = self.make_package(
+            '0.21.0',
+            build_info={'version': '0.21.0'},
+            extra_files=('workers/llamacpp/llama-kvmem-server.exe', 'workers/polystrata/strata-poly.exe'),
+        )
+        nv_unified_all_console = self.make_package(
+            '0.21.0',
+            console_build={'supported_backends': ['llamacpp', 'ninfer', 'polystrata', 'radiance']},
+        )
+        nv_llama_pkg_ps1 = self.make_package(
+            '0.21.0',
+            build_info={'component': 'Runtime', 'build_options': {'GGML_CUDA': 'ON'}},
+            extra_files=('bin/llama-kvmem-server.exe',),
+        )
+        win_src = self.make_package('0.21.0')
+
+        with patch.object(update_check, 'current_platform', return_value='windows'):
+            self.assertEqual(update_check.detect_channel(amd_unified_meta), 'windows-x64-amd-unified')
+            self.assertEqual(update_check.detect_channel(amd_unified_console), 'windows-x64-amd-unified')
+            self.assertEqual(update_check.detect_channel(amd_unified_exes), 'windows-x64-amd-unified')
+            self.assertEqual(update_check.detect_channel(amd_llama_only), 'windows-x64-amd-llamacpp')
+            self.assertEqual(update_check.detect_channel(amd_llama_pkg_ps1), 'windows-x64-amd-llamacpp')
+            self.assertEqual(update_check.detect_channel(amd_poly_only), 'windows-x64-amd-polystrata')
+            self.assertEqual(update_check.detect_channel(amd_rad_only), 'windows-x64-amd-radiance')
+            self.assertEqual(update_check.detect_channel(nv_unified_meta), 'windows-x64-nvidia-unified')
+            self.assertEqual(update_check.detect_channel(nv_unified_console), 'windows-x64-nvidia-unified')
+            self.assertEqual(update_check.detect_channel(nv_unified_exes), 'windows-x64-nvidia-unified')
+            self.assertEqual(update_check.detect_channel(nv_unified_all_console), 'windows-x64-nvidia-unified')
+            self.assertEqual(update_check.detect_channel(nv_llama_pkg_ps1), 'windows-x64-nvidia-llamacpp')
+            self.assertEqual(update_check.detect_channel(win_src), 'windows-x64-source')
+
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(update_check, 'current_platform', return_value='windows'):
+            root = update_check._updates_root()
+            update_check._atomic_write_json(root / 'last_check.json', {
+                'schema_version': 1,
+                'checked_at': '2026-12-25T10:00:00Z',
+                'mode': 'manual',
+                'ok': True,
+                'error': None,
+                'request': {
+                    'method': 'GET',
+                    'url': 'https://updates.kvmem.ai/v1/kvmem/latest?v=0.20.poly2&channel=windows-x64-amd-unified',
+                    'params': {'v': '0.20.poly2', 'channel': 'windows-x64-amd-unified'},
+                },
+                'result': {
+                    'latest_version': '0.21.1',
+                    'update_available': True,
+                    'release_url': 'https://github.com/kvmem/kvmem/releases/tag/v0.21.1',
+                },
+            })
+            amd_uni_status = update_check.UpdateChecker.status(amd_unified_meta)
+            self.assertEqual(amd_uni_status['channel'], 'windows-x64-amd-unified')
+            self.assertTrue(amd_uni_status['update_available'])
+            self.assertEqual(amd_uni_status['latest_version'], '0.21.1')
+
+            # Single-backend AMD PolyStrata and NVIDIA unified must not inherit AMD unified cache.
+            for other_pkg, expected_ch in (
+                (amd_poly_only, 'windows-x64-amd-polystrata'),
+                (nv_unified_meta, 'windows-x64-nvidia-unified'),
+            ):
+                other_status = update_check.UpdateChecker.status(other_pkg)
+                self.assertEqual(other_status['channel'], expected_ch)
+                self.assertFalse(other_status['update_available'])
+                self.assertIsNone(other_status['latest_version'])
 
     def test_daily_throttle_across_folders_id_free_request_and_manual_bypass(self):
         pkg_a = self.make_package('0.19.0', build_info={'backend': 'multi', 'supported_backends': ['ninfer', 'polystrata']})

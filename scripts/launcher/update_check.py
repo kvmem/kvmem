@@ -41,6 +41,7 @@ ALLOWED_CHANNELS = frozenset({
     'windows-x64-nvidia-ninfer',
     'windows-x64-nvidia-polystrata',
     'windows-x64-nvidia-llamacpp',
+    'windows-x64-amd-unified',
     'windows-x64-amd-radiance',
     'windows-x64-amd-polystrata',
     'windows-x64-amd-llamacpp',
@@ -199,25 +200,51 @@ def detect_channel(package_root):
     backend_set = set(backends)
 
     gpu_backend = str(build_info.get('gpu_backend') or '').lower()
+    build_options = build_info.get('build_options') if isinstance(build_info.get('build_options'), dict) else {}
+    has_rad = any((root / p).is_file() for p in (
+        'radiance-kvmem-server.exe', 'bin/radiance-kvmem-server.exe',
+        'workers/radiance/radiance-kvmem-server.exe',
+    ))
+    has_ninfer = any((root / p).is_file() for p in (
+        'ninfer-kvmem-server.exe', 'ninfer-serve.exe',
+        'bin/ninfer-kvmem-server.exe', 'workers/ninfer/ninfer-kvmem-server.exe',
+    ))
+    has_poly = any((root / p).is_file() for p in (
+        'workers/polystrata/strata-poly.exe', 'bin/strata-poly.exe',
+    ))
+    has_llama = any((root / p).is_file() for p in (
+        'llama-kvmem-server.exe', 'bin/llama-kvmem-server.exe',
+        'workers/llamacpp/llama-kvmem-server.exe',
+    ))
+
     is_amd = (
         'amd' in target
         or 'rocm' in target
         or 'gfx' in target
         or gpu_backend == 'hip'
-        or 'radiance' in backend_set
+        or str(build_options.get('GGML_HIP') or '').upper() == 'ON'
+        or bool(build_info.get('hip_archs'))
+        or bool(build_info.get('rocm_version'))
+        or backend_set == {'radiance'}
         or backend == 'radiance'
+        or has_rad
         or (root / 'bin' / 'amdhip64_7.dll').is_file()
+        or (root / 'runtime' / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
         or (root / 'workers' / 'polystrata' / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
         or (root / 'workers' / 'polystrata' / 'amdhip64_7.dll').is_file()
+        or (root / 'workers' / 'llamacpp' / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+        or (root / 'workers' / 'llamacpp' / 'amdhip64_7.dll').is_file()
     )
     if is_amd:
-        if 'radiance' in backend_set or backend == 'radiance' or (root / 'bin' / 'radiance-kvmem-server.exe').is_file():
+        if backend == 'radiance' or backend_set == {'radiance'} or (has_rad and not (has_poly or has_llama)):
             return 'windows-x64-amd-radiance'
-        if backend == 'polystrata' or backend_set == {'polystrata'} or (root / 'workers' / 'polystrata' / 'strata-poly.exe').is_file():
+        if backend == 'multi' or len(backend_set) >= 2 or (has_llama and has_poly):
+            return 'windows-x64-amd-unified'
+        if backend == 'polystrata' or backend_set == {'polystrata'} or has_poly:
             return 'windows-x64-amd-polystrata'
         return 'windows-x64-amd-llamacpp'
 
-    if backend == 'multi' or ({'ninfer', 'polystrata'} <= backend_set):
+    if backend == 'multi' or len(backend_set) >= 2:
         return 'windows-x64-nvidia-unified'
     if backend == 'ninfer' or backend_set == {'ninfer'}:
         return 'windows-x64-nvidia-ninfer'
@@ -227,17 +254,7 @@ def detect_channel(package_root):
         return 'windows-x64-nvidia-llamacpp'
 
     if has_release_meta:
-        has_ninfer = any((root / p).is_file() for p in (
-            'ninfer-kvmem-server.exe', 'ninfer-serve.exe',
-            'bin/ninfer-kvmem-server.exe', 'workers/ninfer/ninfer-kvmem-server.exe',
-        ))
-        has_poly = any((root / p).is_file() for p in (
-            'workers/polystrata/strata-poly.exe', 'bin/strata-poly.exe',
-        ))
-        has_llama = any((root / p).is_file() for p in (
-            'llama-kvmem-server.exe', 'bin/llama-kvmem-server.exe', 'workers/llamacpp/llama-kvmem-server.exe',
-        ))
-        if has_ninfer and has_poly:
+        if sum(bool(present) for present in (has_ninfer, has_poly, has_llama)) >= 2:
             return 'windows-x64-nvidia-unified'
         if has_ninfer:
             return 'windows-x64-nvidia-ninfer'

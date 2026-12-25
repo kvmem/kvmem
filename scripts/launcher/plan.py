@@ -3,6 +3,7 @@ import copy
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 
 from .config import DEFAULTS, SPECULATIVE_PROFILES, ROOT, normalize
 from .keep_bands import apply_worker_keep_compat, resolve_keep_bands
@@ -446,8 +447,104 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     argv += scoring_args(supplied)
     if backend == 'llamacpp' and strategy(p) == 'layerwise' and p['SpeculativeMode'] == 'mtp':
         pair('--kvmem-mtp-state', 'replay')
+    llama_gpu_backend = None
+    llama_monitor_devices = []
+    llama_rocm_root = None
+    if backend == 'llamacpp':
+        rocm_subdir, rocm_lib = ('bin', 'amdhip64_7.dll') if platform == 'windows' else ('lib', 'libamdhip64.so')
+        hip_plugin = 'ggml-hip.dll' if platform == 'windows' else 'libggml-hip.so'
+        cuda_plugin = 'ggml-cuda.dll' if platform == 'windows' else 'libggml-cuda.so'
+        worker_dir = Path(p['Worker']).resolve().parent
+        rocm_candidates = [worker_dir / 'rocm']
+        cuda_dirs = [worker_dir]
+        if worker_dir.name.lower() == 'llamacpp' and worker_dir.parent.name.lower() == 'workers':
+            pkg = worker_dir.parent.parent
+            rocm_candidates.extend((pkg / 'runtime' / 'rocm', pkg / 'workers' / 'polystrata' / 'rocm'))
+            cuda_dirs.append(pkg / 'runtime' / 'cuda')
+        try:
+            if worker_dir.is_relative_to(root):
+                rocm_candidates.extend((root / 'runtime' / 'rocm', root / 'workers' / 'polystrata' / 'rocm'))
+                cuda_dirs.append(root / 'runtime' / 'cuda')
+        except ValueError:
+            pass
+        worker_has_hip = (
+            (worker_dir / 'rocm' / rocm_subdir / rocm_lib).is_file()
+            or (worker_dir / rocm_lib).is_file()
+            or (worker_dir / hip_plugin).is_file()
+        )
+        worker_has_cuda = (
+            (any(any(d.glob('cublas64_*.dll')) for d in cuda_dirs if d.is_dir()) if platform == 'windows' else False)
+            or (worker_dir / cuda_plugin).is_file()
+        )
+        pkg_rocm = next((c.resolve() for c in rocm_candidates if (c / rocm_subdir / rocm_lib).is_file()), None)
+        worker_is_hip = worker_has_hip or (pkg_rocm is not None and not worker_has_cuda)
+        worker_is_cuda = worker_has_cuda and not worker_is_hip
+        single_gpu = gpu_ids[0] if len(gpu_ids) == 1 else ''
+        gpu_is_hip_uuid = bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}' if platform == 'windows' else r'GPU-[0-9a-fA-F]{16}', single_gpu))
+        gpu_is_ordinal = bool(re.fullmatch(r'[0-9]{1,10}', single_gpu))
+        if worker_is_hip and not (gpu_is_hip_uuid or gpu_is_ordinal):
+            raise ValueError('This llama.cpp worker is an AMD HIP build; select an AMD GPU.')
+        if worker_is_cuda and (gpu_is_hip_uuid or gpu_is_ordinal or bool(p.get('RocmPath'))):
+            raise ValueError('This llama.cpp worker is an NVIDIA CUDA build; select an NVIDIA GPU.')
+        use_hip = worker_is_hip or bool(p.get('RocmPath')) or gpu_is_hip_uuid or gpu_is_ordinal
+        if use_hip:
+            if len(gpu_ids) != 1:
+                raise ValueError('llama.cpp AMD HIP currently supports a single GPU.')
+            llama_gpu_backend = 'hip'
+            if p.get('RocmPath'):
+                explicit_rocm = Path(p['RocmPath']).resolve()
+                if not (explicit_rocm / rocm_subdir / rocm_lib).is_file():
+                    raise ValueError(f'Missing ROCm runtime: {explicit_rocm / rocm_subdir / rocm_lib}')
+                llama_rocm_root = explicit_rocm
+            elif pkg_rocm is not None:
+                llama_rocm_root = pkg_rocm
+            else:
+                for env_key in ('ROCM_PATH', 'HIP_PATH'):
+                    env_val = os.environ.get(env_key)
+                    if env_val and (Path(env_val) / rocm_subdir / rocm_lib).is_file():
+                        llama_rocm_root = Path(env_val).resolve()
+                        break
+            if gpu_is_ordinal:
+                hip_ord = single_gpu
+            elif platform == 'linux' and gpu_is_hip_uuid:
+                from .polystrata import hip_ordinal
+                hip_ord = str(hip_ordinal(single_gpu))
+            elif platform == 'windows' and gpu_is_hip_uuid:
+                from console_hardware import windows_hip_inventory
+                hip_dll = (llama_rocm_root / 'bin' / 'amdhip64_7.dll') if llama_rocm_root else (
+                    (worker_dir / 'amdhip64_7.dll') if (worker_dir / 'amdhip64_7.dll').is_file() else None
+                )
+                if hip_dll is None:
+                    raise ValueError('Windows HIP runtime (amdhip64_7.dll) not found; configure RocmPath or use an AMD KVMem package.')
+                devices = windows_hip_inventory(str(llama_rocm_root) if llama_rocm_root else str(hip_dll.parent))
+                matches = [d for d in devices if str(d.get('uuid', '')).lower() == single_gpu.lower()]
+                if len(matches) != 1:
+                    raise ValueError(f'Windows HIP device {single_gpu} is missing or ambiguous; refresh GPU selection')
+                matched = matches[0]
+                hip_ord = str(matched['ordinal'])
+                record = dict(rank=0, hip_ordinal=int(matched['ordinal']), uuid=str(matched['uuid']), name=str(matched.get('name', '')))
+                if matched.get('pci_bus_id'):
+                    record['pci_bus_id'] = str(matched['pci_bus_id'])
+                llama_monitor_devices = [record]
+            else:
+                raise ValueError('llama.cpp HIP requires an AMD GPU UUID or non-negative device ordinal')
+            if not any(a in ('--device', '-dev') or a.startswith(('--device=', '-dev=')) for a in p.get('WorkerArgs', [])):
+                pair('--device', 'ROCm0')
+            environment = {'HIP_VISIBLE_DEVICES': hip_ord}
+            if platform == 'linux':
+                environment['ROCR_VISIBLE_DEVICES'] = hip_ord
+            if llama_rocm_root is not None:
+                environment['ROCM_PATH'] = str(llama_rocm_root)
+                environment['HIP_PATH'] = str(llama_rocm_root)
+                if platform == 'windows':
+                    current_path = os.environ.get('PATH', '')
+                    environment['PATH'] = str(llama_rocm_root / 'bin') + (';' + current_path if current_path else '')
+        else:
+            llama_gpu_backend = 'cuda'
+            environment = {'CUDA_VISIBLE_DEVICES': p['Gpu'], 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
+    else:
+        environment = {'CUDA_VISIBLE_DEVICES': p['Gpu'], 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
     argv += p.get('WorkerArgs', [])
-    environment = {'CUDA_VISIBLE_DEVICES': p['Gpu'], 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
     if backend == 'ninfer':
         # Explicit zero keeps an inherited environment from enabling an unsaved policy.
         environment['KVMEM_CHECKPOINT_EXTRA_RECOMPUTE_TOKENS'] = str(p['CheckpointExtraRecomputeTokens'])
@@ -455,6 +552,8 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             raise ValueError('CheckpointExtraRecomputeTokens requires KVMEM_CHECKPOINT_MIN_GAP=0')
     if platform == 'linux':
         libraries = [Path(p['Worker']).parent, root / 'lib']
+        if llama_rocm_root is not None and (llama_rocm_root / 'lib').is_dir():
+            libraries.insert(0, llama_rocm_root / 'lib')
         environment['LD_LIBRARY_PATH'] = ':'.join(dict.fromkeys(str(x) for x in libraries if x.is_dir()))
     safe_supplied, safe_effective = copy.deepcopy(supplied), copy.deepcopy(p)
     for safe in (safe_supplied, safe_effective):
@@ -466,6 +565,10 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
                 resolved_scoring=scoring_settings(argv),
                 warnings='\n'.join(f"KVMEM_CONFIG {x['parameter']}: {x['requested']} -> {x['effective']} ({x['reason']})"
                                    for x in tokens['adjustments']))
+    if llama_gpu_backend is not None:
+        plan['gpu_backend'] = llama_gpu_backend
+    if llama_monitor_devices:
+        plan['monitor_devices'] = llama_monitor_devices
     if worker_capabilities is not None:
         apply_worker_keep_compat(plan, worker_capabilities)
     return plan
