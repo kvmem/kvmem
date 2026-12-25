@@ -935,7 +935,8 @@
       : first(k.retained_sessions_limit,caps.retained_sessions_limit);
     row('cache','RetainedSessions',['额外保留空闲会话','Idle sessions to retain'],retained,
       backend==='polystrata'&&number(config.RetainedSessions)?Math.max(0,config.RetainedSessions-1):config.RetainedSessions,{optional:true});
-    row('cache','RecallStrategy',['召回策略','Recall strategy'],scoring.strategy,config.RecallStrategy||'legacy');
+    row('cache','RecallStrategy',['召回策略','Recall strategy'],scoring.strategy,config.RecallStrategy||'legacy',
+      {format:v=>v==='layerwise'?tr('分层召回（实验）','Layerwise (Experimental)'):v});
     if(backend==='polystrata'){
       const planned=running?consoleRuntime.planned_scoring?.query_peak_percent:undefined;
       row('cache','QueryPeakPercent',['Query 行聚合','Query row aggregation'],scoring.query_peak_percent,

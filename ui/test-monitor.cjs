@@ -625,6 +625,7 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     await runtime({...layerwise,state:'ready',effective_scoring:{...layerwise.planned_scoring,
       strategy:'layerwise',indexer_half_life:0,pin_read_steps:20}});
     assert.equal(await setting('LayerwiseQueryScorer').getAttribute('data-source'),'service');
+    assert.equal(await value('RecallStrategy'),'分层召回（实验）');
     assert.equal(await value('LayerwiseQueryScorer'),'qsa_indexer');
     assert.equal(await value('LayerwiseIndexerHalfLife'),'0');
     assert.equal(await setting('LayerwiseIndexerHalfLife').getAttribute('data-differs'),'true');
