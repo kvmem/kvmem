@@ -104,6 +104,8 @@ HOST_CORE_EXACT_PATHS = {
     'tests/spill-lifecycle-worker.cpp',
     'tests/test_spill_lifecycle.py',
     'tests/content-cache-regression.py',
+    'tools/convert-exl3-to-gguf.py',
+    'tests/test_exl3_tokenizer.py',
 }
 
 HOST_SERVER_TEST_PATHS = {
