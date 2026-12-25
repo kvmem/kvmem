@@ -49,7 +49,13 @@ module.exports=async({browser,base,info})=>{
   const health=state=>page.waitForFunction(expected=>document.querySelector('[data-model-health]')?.dataset.state===expected,state);
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='f16'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
   assert.equal(inspections.at(-1).KvType,'f16');
+  const notice=page.locator('[data-kv-change]');
+  assert.equal(await notice.isVisible(),true);
+  assert.match(await notice.textContent(),/gemma4.*q8_0.*f16.*int8k/);
+  const helpId=await f('KvType').getAttribute('aria-describedby');
+  assert.match(await page.locator('#'+helpId).textContent(),/q4_0.*Inkling 2 Mini.*Windows CUDA/);
   await f('KvType').selectOption('int8k');
+  assert.equal(await notice.isVisible(),false);
   await health('ready');assert.equal(inspections.at(-1).KvType,'int8k');
   await f('Model').fill('C:/fixture/qwen.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=KvType]')?.value==='q8_0'&&document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');

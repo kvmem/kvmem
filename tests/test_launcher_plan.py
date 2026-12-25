@@ -42,6 +42,17 @@ class PlanTest(unittest.TestCase):
     def plan(self, backend='ninfer', **values):
         return build_plan(self.config(backend, **values))
 
+    def test_kv_rejections_name_the_backend_format_and_choices(self):
+        with self.assertRaisesRegex(ValueError, 'NInfer.*q4_0.*int8.*k8v4'):
+            self.plan('ninfer', KvType='q4_0')
+        with self.assertRaisesRegex(ValueError, 'llama.cpp.*K=k8v4.*q8_0.*q4_0'):
+            self.plan('llamacpp', KvType='k8v4')
+        with self.assertRaisesRegex(ValueError, 'llama.cpp.*K=f16, V=q4_0.*q8_0'):
+            self.plan('llamacpp', KvTypeK='f16', KvTypeV='q4_0')
+        self.models['polystrata'] = self.models['llamacpp']
+        with self.assertRaisesRegex(ValueError, 'PolyStrata.*k8v4.*Qwen4.*q8_0'):
+            normalize(self.config('polystrata', KvType='k8v4'), ['polystrata'])
+
     def test_polystrata_dflash2_assets_and_policy(self):
         self.models['polystrata'] = self.models['llamacpp']
         draft = self.directory / 'draft file.safetensors'

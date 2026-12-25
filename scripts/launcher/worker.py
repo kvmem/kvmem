@@ -386,7 +386,10 @@ def require_launch_features(capabilities, parameters):
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q4_0':
         if (parameters.get('ModelArchitecture', 'inkling2_loop') not in ('inkling2_loop', 'inkling2')
                 or parameters.get('Concurrency', 1) != 1 or not supports_inkling_q4(capabilities)):
-            raise ValueError('Q4_0 KV requires Inkling 2 Mini, a Windows CUDA worker with Q4_0 support and concurrency 1')
+            raise ValueError('PolyStrata Q4_0 KV requires Inkling 2 Mini, a Windows CUDA SM80+ worker '
+                             'with Q4_0 support, Flash Attention and concurrency 1. '
+                             f"Selected model={parameters.get('ModelArchitecture', 'unknown')}, "
+                             f"concurrency={parameters.get('Concurrency', 1)}.")
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'nvfp4':
         if batch_mtp:
             formats = capabilities.get('qwen4_batch_mtp_kv_formats')

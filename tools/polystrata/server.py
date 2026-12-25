@@ -309,7 +309,8 @@ def main():
         args.recall_strategy = 'layerwise' if seal else 'legacy'
     if seal:
         if args.recall_strategy != 'layerwise':
-            parser.error('SealKV requires --recall-strategy layerwise')
+            parser.error(f'SealKV requires --recall-strategy layerwise for {args.kv_type}. '
+                         'For Qwen4 Legacy use --kv-type q8_0 or f16.')
         args.layerwise_query_scorer = args.layerwise_query_scorer or 'qsa_indexer'
         args.layerwise_prefill_scorer = args.layerwise_prefill_scorer or 'indexer_raw'
         if (args.backend != 'cuda' or args.dmtp_dir or args.batch_mtp or args.draft_vocab_file
@@ -730,7 +731,10 @@ def main():
         parser.error("NVFP4 KV requires a Qwen4 (qwen4exp) model on CUDA SM80+")
     if args.kv_type == "q4_0":
         if args.backend != "cuda" or model_arch not in ("inkling2_loop", "inkling2") or args.concurrency != 1:
-            parser.error("Q4_0 KV requires Inkling 2 Mini on Windows CUDA SM80+ with concurrency 1")
+            hint = " For Qwen4 use --kv-type q8_0 or f16." if model_arch == "qwen4exp" else ""
+            parser.error("PolyStrata Q4_0 KV requires Inkling 2 Mini on Windows CUDA SM80+ with concurrency 1 "
+                         f"and Flash Attention. Selected model={model_arch}, backend={args.backend}, "
+                         f"concurrency={args.concurrency}." + hint)
         if os.environ.get("STRATA_INK_FLASH") == "0":
             parser.error("Inkling Q4_0 KV requires Flash Attention (unset STRATA_INK_FLASH=0)")
     if args.batch_mtp:

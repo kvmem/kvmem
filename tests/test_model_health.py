@@ -260,6 +260,30 @@ class HealthTests(unittest.TestCase):
             self.assertEqual('inkling_q8_worker' in {check['code'] for check in result['checks']}, not supported)
             self.assertEqual('q8_0' in result['model']['kv_types'], supported)
 
+    def test_qwen4_q4_explains_architecture_and_worker_choices(self):
+        model = self.root / 'qwen4.gguf'
+        gguf(model, meta={'general.architecture': 'qwen4exp'})
+        report = self.inspect(model, 'polystrata', KvType='q4_0')
+        self.assertFalse(report['can_start'])
+        check = next(c for c in report['checks'] if c['code'] == 'poly_kv')
+        for language in ('zh', 'en'):
+            self.assertIn('Inkling 2 Mini', check[language])
+            self.assertIn('Windows CUDA', check[language])
+        self.assertIn('qwen4exp', check['detail'])
+        self.assertIn('KV=q4_0', check['detail'])
+        console, controller = self.polystrata_console()
+        worker = self.root / 'strata-poly.exe'
+        worker.write_bytes(b'fixture')
+        caps = {'model_architectures': ['qwen4exp'], 'model_kv_formats': {'qwen4exp': ['f16', 'q8_0']}}
+        with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(report))), patch.object(controller, 'worker_capabilities', return_value=caps):
+            result = controller.inspect_model({'schema_version': 1, 'parameters': {
+                'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker), 'KvType': 'q4_0'}})
+        detail = next(c['detail'] for c in result['checks'] if c['code'] == 'poly_kv')
+        self.assertIn('f16, q8_0', detail)
+        self.assertNotIn('nvfp4', detail)
+        self.assertNotIn('sk4v4', detail)
+
     def test_inkling_q4_worker_and_concurrency(self):
         console, controller = self.polystrata_console()
         worker = self.root / 'worker.exe'
@@ -1213,6 +1237,9 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertFalse(kv_blocked['can_start'])
         self.assertIn('poly_worker_kv', {c['code'] for c in kv_blocked['checks'] if c['status'] == 'error'})
         self.assertEqual(kv_blocked['model']['kv_types'], ['f16'])
+        reason = next(c for c in kv_blocked['checks'] if c['code'] == 'poly_worker_kv')
+        self.assertIn('KV=int8k', reason['detail'])
+        self.assertIn('f16', reason['detail'])
 
     def test_polystrata_extracts_template_and_arch_reasoning_efforts(self):
         ink_tpl = '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}{{ reasoning_effort }}'
