@@ -330,10 +330,13 @@ if ($Backend -eq 'llamacpp') {
         )
         $cudaDirs += (Join-Path $root 'runtime/cuda')
     }
-    $workerDirHasHip = (Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or
+    $peBackend = Get-KVMemPeGpuBackend $Worker
+    $workerDirHasHip = ($peBackend -eq 'hip') -or
+        (Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or
         (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf) -or
         (Test-Path -LiteralPath (Join-Path $workerDir 'ggml-hip.dll') -PathType Leaf)
-    $workerDirHasCuda = (@($cudaDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
+    $workerDirHasCuda = ($peBackend -eq 'cuda') -or
+        (@($cudaDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
             Get-ChildItem -LiteralPath $_ -Filter 'cublas64_*.dll' -File -ErrorAction SilentlyContinue
         }).Count -gt 0) -or
         (Test-Path -LiteralPath (Join-Path $workerDir 'ggml-cuda.dll') -PathType Leaf)
@@ -596,7 +599,7 @@ $nativeArgs += @(Get-KVMemQueryScoringArgs $scoringParameters)
 if($RecallStrategy -eq 'layerwise' -and @($WorkerArgs | Where-Object {$_ -match '^--(kvmem-mtp-state|spec[^=]*|draft[^=]*|mtp[^=]*|adaptive-mtp|ngram[^=]*)(=|$)'}).Count) {throw 'Use named layerwise speculative settings; WorkerArgs cannot override the qualified draft owner'}
 $workerArgsInsertAt = $nativeArgs.Count
 $nativeArgs += $WorkerArgs
-$effective=@{};foreach($entry in $PSBoundParameters.GetEnumerator()) {if($entry.Key -ne 'ApiKey'){$effective[$entry.Key]=$entry.Value}}
+$effective=@{};foreach($entry in $PSBoundParameters.GetEnumerator()) {if($entry.Key -ne 'ApiKey'){$val=$entry.Value;$effective[$entry.Key]=if($val -is [System.Management.Automation.SwitchParameter]){[bool]$val.IsPresent}else{$val}}}
 foreach($name in @('Backend','Model','Worker','Gpu','Concurrency','KvType','Budget','Reserve','HostMiB','RetainedSessions','MaxTokens','Context','Prefill','Vision','VisionResidency','NgramDrafts','TensorParallel')) {$effective[$name]=Get-Variable -Name $name -ValueOnly}
 foreach ($name in @('SinkTokens','RecentTokens')) {
     $effective[$name] = [int]$tokenPlan.effective[$name]

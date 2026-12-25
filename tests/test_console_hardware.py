@@ -187,6 +187,29 @@ class LinuxGpuSamplerTests(unittest.TestCase):
             self.assertEqual(sampler.snapshot()['gpus'], [])
             self.assertEqual(sampler.snapshot()['gpu_status'], 'unavailable')
 
+    def test_windows_hip_inventory_accepts_sdk_root_flat_dir_and_direct_dll(self):
+        import console_hardware
+        from unittest.mock import patch
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / 'rocm'
+            (sdk / 'bin').mkdir(parents=True)
+            sdk_dll = sdk / 'bin/amdhip64_7.dll'; sdk_dll.write_bytes(b'dll')
+            flat = root / 'flat'
+            flat.mkdir()
+            flat_dll = flat / 'amdhip64_7.dll'; flat_dll.write_bytes(b'dll')
+            seen = []
+            def fake_run(cmd, **kwargs):
+                seen.append(Path(cmd[-1]).resolve())
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'[{"ordinal":0,"uuid":"GPU-' + b'a' * 32 + b'"}]')
+            with patch.object(console_hardware.subprocess, 'run', side_effect=fake_run), \
+                 patch.object(console_hardware.subprocess, 'CREATE_NO_WINDOW', 0, create=True):
+                self.assertEqual(len(console_hardware.windows_hip_inventory(str(sdk))), 1)
+                self.assertEqual(len(console_hardware.windows_hip_inventory(str(flat))), 1)
+                self.assertEqual(len(console_hardware.windows_hip_inventory(str(flat_dll))), 1)
+            self.assertEqual(seen, [sdk_dll.resolve(), flat_dll.resolve(), flat_dll.resolve()])
+
 
 if __name__ == '__main__':
     unittest.main()

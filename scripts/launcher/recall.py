@@ -117,6 +117,14 @@ def strategy(parameters):
     return parameters.get('RecallStrategy', 'legacy')
 
 
+def _unwrap_switch_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, dict) and set(value) == {'IsPresent'} and isinstance(value['IsPresent'], bool):
+        return value['IsPresent']
+    return bool(value)
+
+
 def query_peak_percent(parameters):
     """Resolve the PolyStrata row aggregation independently of the GQA head reduction."""
     if parameters.get('Backend') != 'polystrata':
@@ -128,7 +136,7 @@ def query_peak_percent(parameters):
     else:
         supported = (parameters.get('QueryScorer', 'page-softmax') == 'page-softmax'
                      and parameters.get('ScoreAggregation', 'mean') == 'mean'
-                     and not parameters.get('Lrfu', False))
+                     and not _unwrap_switch_bool(parameters.get('Lrfu', False), False))
     percent = parameters.get('QueryPeakPercent', 50 if supported else 0)
     if type(percent) is not int or not 0 <= percent <= 100:
         raise ValueError('QueryPeakPercent must be an integer in [0,100]')
@@ -151,7 +159,8 @@ def validate_recall(parameters):
                 or parameters.get('LayerwisePrefillScorer') != 'indexer_raw'):
             raise ValueError('SealKV requires Layerwise, 64-token blocks, qsa_indexer and indexer_raw')
         if (parameters.get('Concurrency', 1) != 1 or speculative_mode(parameters) != 'none'
-                or any(parameters.get(k) for k in ('Vision', 'DiskMiB', 'DiskPath', 'LayerwiseActivationDiskMiB',
+                or _unwrap_switch_bool(parameters.get('Vision', False), False)
+                or any(parameters.get(k) for k in ('DiskMiB', 'DiskPath', 'LayerwiseActivationDiskMiB',
                                                    'DmtpDir', 'DraftModel', 'DraftTokens', 'MtpDrafts', 'RocmPath'))):
             raise ValueError('SealKV requires one CUDA text stream, RAM history and no drafts')
     if selected not in ('legacy', 'layerwise'):
@@ -177,7 +186,10 @@ def validate_recall(parameters):
         if selected != 'layerwise' or type(target) is not int or not 1 <= target <= 2147483647:
             raise ValueError('LayerwiseCheckpointTarget requires layerwise recall and a positive integer')
     if 'LayerwiseSampleThinking' in parameters:
-        if selected != 'layerwise' or type(parameters['LayerwiseSampleThinking']) is not bool:
+        sample_thinking = parameters['LayerwiseSampleThinking']
+        if isinstance(sample_thinking, dict) and set(sample_thinking) == {'IsPresent'} and isinstance(sample_thinking['IsPresent'], bool):
+            sample_thinking = sample_thinking['IsPresent']
+        if selected != 'layerwise' or type(sample_thinking) is not bool:
             raise ValueError('LayerwiseSampleThinking requires layerwise recall and a boolean value')
     history = parameters.get('LayerwiseMtpHistory')
     if speculative_mode(parameters) == 'guess' and (selected != 'layerwise' or parameters.get('Backend') != 'polystrata'):

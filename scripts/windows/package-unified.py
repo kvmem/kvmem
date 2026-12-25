@@ -146,11 +146,15 @@ class Package:
         with self.zip.open(self.files[name]) as src, target.open('xb') as dst:
             shutil.copyfileobj(src, dst, 8 << 20)
 
-    def ui_manifest(self):
+    def ui_manifest_path(self):
         for candidate in ('ui/dist/ui-build.json', 'workers/share/kvmem/ui/ui-build.json', 'share/kvmem/ui/ui-build.json'):
             if candidate in self.files:
-                return json.loads(self.read(candidate).decode('utf-8-sig'))
+                return candidate
         return None
+
+    def ui_manifest(self):
+        path = self.ui_manifest_path()
+        return json.loads(self.read(path).decode('utf-8-sig')) if path else None
 
     def detect_backend(self):
         supported = self.console.get('supported_backends')
@@ -467,16 +471,18 @@ def prepare(args):
             for name in primary.files:
                 if name.startswith(primary_rocm_sub_prefix):
                     sub_key = name[len(primary_rocm_sub_prefix):].casefold()
-                    if sub_key in poly_rocm_rel and primary.sums[name] != poly.sums[poly_rocm_rel[sub_key]]:
-                        raise ValueError('ROCm runtime mismatch; cannot share ' + name)
-                    primary_rocm_skip_ci.add(name.casefold())
+                    if sub_key in poly_rocm_rel:
+                        if primary.sums[name] != poly.sums[poly_rocm_rel[sub_key]]:
+                            raise ValueError('ROCm runtime mismatch; cannot share ' + name)
+                        primary_rocm_skip_ci.add(name.casefold())
                 elif name.startswith(primary_prefix):
                     rel = name[len(primary_prefix):]
                     if rel.lower().startswith(('rocblas/', 'hipblaslt/', '.kpack/')):
                         sub_key = ('bin/' + rel if not rel.lower().startswith('.kpack/') else rel).casefold()
-                        if sub_key in poly_rocm_rel and primary.sums[name] != poly.sums[poly_rocm_rel[sub_key]]:
-                            raise ValueError('ROCm runtime mismatch; cannot share ' + name)
-                        primary_rocm_skip_ci.add(name.casefold())
+                        if sub_key in poly_rocm_rel:
+                            if primary.sums[name] != poly.sums[poly_rocm_rel[sub_key]]:
+                                raise ValueError('ROCm runtime mismatch; cannot share ' + name)
+                            primary_rocm_skip_ci.add(name.casefold())
                     elif '/' not in rel and rel.lower().endswith('.dll'):
                         low = rel.casefold()
                         primary_top_dlls_ci[low] = name
@@ -554,8 +560,10 @@ def prepare(args):
             shutil.copyfile(source / name, dst)
         # Keep the monitor embedded in Chat in sync with the console monitor when present.
         if (out / 'ui/dist/monitor').is_dir():
-            for name in ('launcher.js', 'monitor.js', 'i18n.js'):
-                shutil.copyfile(out / 'ui/monitor' / name, out / 'ui/dist/monitor' / name)
+            for name in ('launcher.js', 'launcher.css', 'monitor.js', 'i18n.js'):
+                src_asset = out / 'ui/monitor' / name
+                if src_asset.is_file():
+                    shutil.copyfile(src_asset, out / 'ui/dist/monitor' / name)
         if primary_backend == 'ninfer':
             launcher_text = (out / 'ui/monitor/launcher.js').read_text(encoding='utf-8-sig')
             preset = re.search(r'const ninferDefaultPreset=\{([^}]+)\}', launcher_text)
@@ -631,6 +639,7 @@ def prepare(args):
                 controllers.add(name)
         if primary_backend == 'ninfer' and (out / 'scripts/windows/start-ninfer.ps1').is_file():
             controllers.add('scripts/windows/start-ninfer.ps1')
+        chat_manifest_rel = poly.ui_manifest_path()
         console = dict(
             schema_version=1,
             version=args.version,
@@ -638,7 +647,7 @@ def prepare(args):
             components={k: v['version'] for k, v in components.items()},
             launch_contract_version=poly.console.get('launch_contract_version', 3),
             console_chat_protocol=poly.console.get('console_chat_protocol', poly_ui.get('console_chat_protocol', 1)),
-            chat_manifest_sha256=sha(out / 'ui/dist/ui-build.json'),
+            chat_manifest_sha256=sha(out / chat_manifest_rel),
             offline_console=True,
             models_included=False,
             python_version=python_version,

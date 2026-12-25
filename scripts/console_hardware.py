@@ -43,7 +43,15 @@ def windows_hip_inventory(root=None):
     root = root or os.environ.get('ROCM_PATH') or os.environ.get('HIP_PATH')
     if not root:
         return []
-    library = Path(root).resolve() / 'bin/amdhip64_7.dll'
+    candidate = Path(root).resolve()
+    if candidate.is_file() and candidate.name.lower() == 'amdhip64_7.dll':
+        library = candidate
+    else:
+        library = candidate / 'bin/amdhip64_7.dll'
+        if not library.is_file():
+            flat = candidate / 'amdhip64_7.dll'
+            if flat.is_file():
+                library = flat
     if not library.is_file():
         return []
     env = dict(os.environ)

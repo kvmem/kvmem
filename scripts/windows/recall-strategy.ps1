@@ -83,7 +83,7 @@ function Invoke-KVMemRecallWorkerCheck([string]$Worker,$Parameters,[string]$Root
         elseif(Get-Command python -ErrorAction SilentlyContinue) {$python=(Get-Command python).Source}
         else {$python=(Get-Command py -ErrorAction Stop).Source;$pythonArgs=@('-3')}
     }
-    $safe=@{};foreach($key in $Parameters.Keys) {if($key -ne 'ApiKey'){$safe[$key]=$Parameters[$key]}}
+    $safe=@{};foreach($key in $Parameters.Keys) {if($key -ne 'ApiKey'){$val=$Parameters[$key];$safe[$key]=if($val -is [System.Management.Automation.SwitchParameter]){[bool]$val.IsPresent}else{$val}}}
     $info=New-KVMemProcessInfo $python ($pythonArgs+@('-B',(Join-Path $Root 'scripts/check-recall-worker.py'),'--worker',$Worker,'--backend',[string]$safe.Backend))
     $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
     $check=[Diagnostics.Process]::Start($info)

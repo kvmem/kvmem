@@ -65,7 +65,7 @@ from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_kee
 from launcher.recall import PIN_FLAGS, pin_config, pin_settings
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
-from launcher.worker import (require_launch_features, strategy_profile,
+from launcher.worker import (pe_gpu_backend, require_launch_features, strategy_profile,
     supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_qwen4_sealkv, supports_vision_overlay)
 
 
@@ -192,6 +192,10 @@ class Controller:
             package=json.loads(build_info.read_text(encoding='utf-8-sig'))
             if package.get('backend') in NATIVE:
                 self.backends=[name for name in self.backends if name==package['backend']]
+            elif package.get('backend') == 'multi':
+                supported = package.get('supported_backends')
+                if isinstance(supported, list) and supported and all(name in NATIVE for name in supported):
+                    self.backends = [name for name in self.backends if name in supported]
         console_build=self.backend_root/'console-build.json'
         if console_build.is_file():
             allowed=json.loads(console_build.read_text(encoding='utf-8-sig')).get('supported_backends')
@@ -269,10 +273,18 @@ class Controller:
         rocm = str(parameters.get('RocmPath') or '').strip()
         return {'ROCM_PATH': rocm, 'HIP_PATH': rocm} if rocm else None
 
-    def _worker_is_hip(self, backend, worker_path, parameters):
+    def _worker_is_hip(self, backend, worker_path, parameters, capabilities=None, *, platform=None):
         if str(parameters.get('RocmPath') or '').strip():
             return True
-        worker_dir = Path(worker_path).parent
+        if isinstance(capabilities, dict):
+            declared_gpu = str(capabilities.get('gpu_backend') or '').strip().lower()
+            if declared_gpu == 'hip':
+                return True
+            if declared_gpu == 'cuda':
+                return False
+        plat = platform or ('windows' if os.name == 'nt' else 'linux')
+        worker_file = Path(worker_path)
+        worker_dir = worker_file.parent
         pkg_roots = []
         if worker_dir.name.lower() == backend and worker_dir.parent.name.lower() == 'workers':
             pkg_roots.append(worker_dir.parent.parent)
@@ -281,13 +293,16 @@ class Controller:
                 pkg_roots.append(self.backend_root)
         except (OSError, ValueError):
             pass
-        if os.name == 'nt':
-            if ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file()
+        if plat == 'windows':
+            pe_backend = pe_gpu_backend(worker_file) if os.name == 'nt' else None
+            if (pe_backend == 'hip'
+                    or (worker_dir / 'rocm/bin/amdhip64_7.dll').is_file()
                     or (worker_dir / 'amdhip64_7.dll').is_file()
                     or (backend == 'llamacpp' and (worker_dir / 'ggml-hip.dll').is_file())):
                 return True
             worker_has_cuda = (
-                any(worker_dir.glob('cublas64_*.dll'))
+                pe_backend == 'cuda'
+                or any(worker_dir.glob('cublas64_*.dll'))
                 or any((pkg / 'runtime/cuda').is_dir() and any((pkg / 'runtime/cuda').glob('cublas64_*.dll')) for pkg in pkg_roots)
                 or (backend == 'llamacpp' and (worker_dir / 'ggml-cuda.dll').is_file())
             )
@@ -330,7 +345,7 @@ class Controller:
             identity['vision_overlay'] = supports_vision_overlay(value)
             identity['host_embedding'] = value.get('host_embedding') is True
         elif backend in ('polystrata', 'llamacpp'):
-            is_hip = self._worker_is_hip(backend, value['path'], parameters)
+            is_hip = self._worker_is_hip(backend, value['path'], parameters, value)
             identity['gpu_backend'] = 'hip' if is_hip else 'cuda'
             if backend == 'polystrata':
                 identity['vision_overlay'] = not is_hip
@@ -459,9 +474,9 @@ class Controller:
             worker = workers.get('llamacpp')
             if worker and worker['available']:
                 worker_dir = Path(worker['path']).parent
-                worker_cuda = os.name == 'nt' and (
+                worker_cuda = (
                     any(worker_dir.glob('cublas64_*.dll')) or (worker_dir / 'ggml-cuda.dll').is_file()
-                )
+                ) if os.name == 'nt' else (worker_dir / 'libggml-cuda.so').is_file()
                 bundled_rocm = (
                     (worker_dir / 'rocm/bin/amdhip64_7.dll').is_file()
                     or (worker_dir / 'amdhip64_7.dll').is_file()
@@ -471,8 +486,7 @@ class Controller:
                     (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
                     or (worker_dir / 'libamdhip64.so').is_file()
                     or (worker_dir / 'libggml-hip.so').is_file()
-                    or shared_rocm
-                    or poly_rocm
+                    or (not worker_cuda and (shared_rocm or poly_rocm))
                 )
                 bundled_cuda = os.name == 'nt' and not bundled_rocm and (worker_cuda or shared_cuda)
                 if bundled_rocm or bundled_cuda:
@@ -615,6 +629,11 @@ class Controller:
             # PowerShell warnings may precede the JSON result.
             start = run.stdout.find('{')
             result = json.loads(run.stdout[start:])
+            eff_params = result.get('effective_parameters')
+            if isinstance(eff_params, dict):
+                for key, val in list(eff_params.items()):
+                    if isinstance(val, dict) and set(val) == {'IsPresent'} and isinstance(val['IsPresent'], bool):
+                        eff_params[key] = val['IsPresent']
             argv = result.get('argv')
             if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or '\x00' in x for x in argv):
                 raise ValueError('Launcher returned invalid argv')
@@ -2117,41 +2136,67 @@ class Handler(BaseHTTPRequestHandler):
                         body = response.read(4 * 1024 * 1024 + 1)
                         if len(body) > 4 * 1024 * 1024:
                             raise ValueError('Monitor response too large')
-                        if path=='/props' and state.get('active_config',{}).get('parameters',{}).get('Backend')=='radiance':
+                        active_backend = state.get('active_config', {}).get('parameters', {}).get('Backend')
+                        worker_gpu_backend = (state.get('worker') or {}).get('gpu_backend')
+                        active_is_hip = (
+                            worker_gpu_backend == 'hip'
+                            or (worker_gpu_backend != 'cuda' and bool(state.get('monitor_devices')))
+                        )
+                        if path=='/props' and active_backend=='radiance':
                             info=self.control.chat.get_json(state,'/server_info')
                             snapshot=self.control.chat.get_json(state,'/api/monitor/snapshot')
                             if state.get('instance')!=self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body=enrich_props(json.loads(body),info,snapshot,state.get('radiance_template_effort'),state.get('monitor_devices'))
-                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'radiance':
+                        elif path == '/api/monitor/snapshot' and active_backend == 'radiance':
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body = enrich_hardware(json.loads(body), self.server.hardware.snapshot())
-                        elif path == '/props' and state.get('active_config',{}).get('parameters',{}).get('Backend') in ('polystrata', 'llamacpp') and state.get('monitor_devices'):
+                        elif path == '/props' and active_backend in ('polystrata', 'llamacpp') and (active_is_hip or bool(state.get('monitor_devices'))):
                             props = json.loads(body)
                             execution = props.get('execution') or {}
                             existing = execution.get('monitor_devices')
-                            if not isinstance(existing, list) or not existing:
-                                props['execution'] = {**execution, 'mode': execution.get('mode') or 'single', 'monitor_devices': copy.deepcopy(state['monitor_devices'])}
-                            elif not any(isinstance(item, dict) and (item.get('uuid') or item.get('hip_ordinal') is not None) for item in existing):
-                                merged = []
-                                for idx, fallback in enumerate(state['monitor_devices']):
-                                    base_dev = existing[idx] if idx < len(existing) and isinstance(existing[idx], dict) else {}
-                                    merged.append({**base_dev, **copy.deepcopy(fallback)})
-                                props['execution'] = {**execution, 'monitor_devices': merged}
+                            devices = copy.deepcopy(state.get('monitor_devices') or [])
+                            if not devices and active_is_hip:
+                                gpu_param = str((state.get('active_config') or {}).get('parameters', {}).get('Gpu') or '').strip()
+                                if re.fullmatch(r'[0-9]{1,10}', gpu_param):
+                                    ord_num = int(gpu_param)
+                                    amd_gpus = [g for g in (self.server.hardware.snapshot().get('gpus') or [])
+                                                if isinstance(g, dict) and str(g.get('vendor', '')).lower() == 'amd']
+                                    matched = next((g for g in amd_gpus if g.get('hip_ordinal') == ord_num), None)
+                                    if matched is None and ord_num < len(amd_gpus):
+                                        matched = amd_gpus[ord_num]
+                                    rec = {'rank': 0, 'hip_ordinal': ord_num}
+                                    if matched:
+                                        for key in ('uuid', 'name', 'pci_bus_id', 'total_bytes'):
+                                            if matched.get(key) is not None:
+                                                rec[key] = matched[key]
+                                    devices = [rec]
+                            if devices:
+                                if not isinstance(existing, list) or not existing:
+                                    props['execution'] = {**execution, 'mode': execution.get('mode') or 'single', 'monitor_devices': devices}
+                                elif not any(isinstance(item, dict) and (item.get('uuid') or item.get('pci_bus_id') or item.get('hip_ordinal') is not None) for item in existing):
+                                    merged = []
+                                    for idx, fallback in enumerate(devices):
+                                        base_dev = existing[idx] if idx < len(existing) and isinstance(existing[idx], dict) else {}
+                                        merged.append({**base_dev, **copy.deepcopy(fallback)})
+                                    props['execution'] = {**execution, 'monitor_devices': merged}
                             body = props
-                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') in ('polystrata', 'llamacpp') and state.get('monitor_devices'):
+                        elif path == '/api/monitor/snapshot' and active_backend in ('polystrata', 'llamacpp') and (active_is_hip or bool(state.get('monitor_devices'))):
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             snap = json.loads(body)
                             hw = snap.get('hardware')
                             if not isinstance(hw, dict): hw = {}
-                            if not hw.get('gpus'):
+                            gpus = hw.get('gpus') if isinstance(hw.get('gpus'), list) else []
+                            has_amd = any(str(g.get('vendor', '')).lower() == 'amd' for g in gpus if isinstance(g, dict))
+                            if not gpus or (active_is_hip and not has_amd):
                                 console_hw = self.server.hardware.snapshot()
-                                for key in ('gpus', 'gpu_status', 'gpu_sampled_at_ms'):
-                                    if key in console_hw:
-                                        hw[key] = copy.deepcopy(console_hw[key])
-                                snap['hardware'] = hw
+                                if not gpus or console_hw.get('gpus'):
+                                    for key in ('gpus', 'gpu_status', 'gpu_sampled_at_ms'):
+                                        if key in console_hw:
+                                            hw[key] = copy.deepcopy(console_hw[key])
+                                    snap['hardware'] = hw
                             body = snap
                         self.reply(response.status, body)
                 except urllib.error.HTTPError as error:
@@ -2372,13 +2417,23 @@ def main():
     if os.name == 'nt' and cuda_runtime.is_dir():
         os.environ['PATH'] = str(cuda_runtime) + os.pathsep + os.environ.get('PATH', '')
     if os.name == 'nt':
+        rocm_found = False
         for rel in ('runtime/rocm', 'workers/polystrata/rocm', 'workers/llamacpp/rocm'):
             rocm_runtime = args.backend_root.resolve() / rel
             if (rocm_runtime / 'bin/amdhip64_7.dll').is_file():
                 os.environ['PATH'] = str(rocm_runtime / 'bin') + os.pathsep + os.environ.get('PATH', '')
                 os.environ.setdefault('ROCM_PATH', str(rocm_runtime))
                 os.environ.setdefault('HIP_PATH', str(rocm_runtime))
+                rocm_found = True
                 break
+        if not rocm_found:
+            for rel in ('workers/polystrata', 'workers/llamacpp'):
+                flat_dir = args.backend_root.resolve() / rel
+                if (flat_dir / 'amdhip64_7.dll').is_file():
+                    os.environ['PATH'] = str(flat_dir) + os.pathsep + os.environ.get('PATH', '')
+                    os.environ.setdefault('ROCM_PATH', str(flat_dir))
+                    os.environ.setdefault('HIP_PATH', str(flat_dir))
+                    break
     control = Controller(args.backend_root, args.state_dir, args.port, args.prefer_bundled_worker)
     if args.profiles_root:
         control.profiles_root = args.profiles_root.resolve()

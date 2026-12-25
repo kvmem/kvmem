@@ -68,10 +68,11 @@ if($workerUnderRoot) {
     $cudaDirs += (Join-Path $Root 'runtime/cuda')
 }
 $sharedRocmDir=$sharedRocmCandidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'bin/amdhip64_7.dll') -PathType Leaf } | Select-Object -First 1
-$workerHasCuda=@($cudaDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
+$peBackend=Get-KVMemPeGpuBackend $worker
+$workerHasCuda=($peBackend -eq 'cuda') -or (@($cudaDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
     Get-ChildItem -LiteralPath $_ -Filter 'cublas64_*.dll' -File -ErrorAction SilentlyContinue
-}).Count -gt 0
-$workerIsHip=(Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf) -or ([bool]$sharedRocmDir -and !$workerHasCuda)
+}).Count -gt 0)
+$workerIsHip=($peBackend -eq 'hip') -or (Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf) -or ([bool]$sharedRocmDir -and !$workerHasCuda)
 $workerIsCuda=$workerHasCuda -and !$workerIsHip
 $rocmPath=Setting 'RocmPath' ''
 $gpu=Setting 'Gpu' $(if($workerIsHip -or $rocmPath){''}else{$env:CUDA_VISIBLE_DEVICES})
@@ -249,7 +250,7 @@ if(Setting 'Vision' $false) {
     if($visionResidency -eq 'overlay') { $arguments+='--vision-elastic' }
 }
 if($WorkerArgs.Count) { $arguments+=@('--')+$WorkerArgs }
-$effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$effective[$key]=$Parameters[$key]}}
+$effective=@{};foreach($key in $Parameters.Keys){if($key -ne 'ApiKey'){$val=$Parameters[$key];$effective[$key]=if($val -is [System.Management.Automation.SwitchParameter]){[bool]$val.IsPresent}else{$val}}}
 $effective.Backend='polystrata';$effective.Model=$model;$effective.Worker=$worker;$effective.Gpu=$gpu
 $effective.SpeculativeMode=$mode;$effective.DraftTokens=$count;$effective.DraftPolicy=if($count -and ($mode -eq 'dflash2' -or !($draft -and (Setting 'Concurrency' 1) -gt 1))){'adaptive'}else{'fixed'}
 $effective.KvType=$kv;$effective.Concurrency=[int](Setting 'Concurrency' 1);$effective.BlockTokens=[int](Setting 'BlockTokens' 32)

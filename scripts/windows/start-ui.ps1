@@ -36,6 +36,16 @@ if (Test-Path -LiteralPath (Join-Path $root 'bin/amdhip64_7.dll') -PathType Leaf
     $env:ROCM_PATH = $llamaRocm
     $env:HIP_PATH = $llamaRocm
     $env:PATH = (Join-Path $llamaRocm 'bin') + [IO.Path]::PathSeparator + $env:PATH
+} elseif (Test-Path -LiteralPath (Join-Path $root 'workers/polystrata/amdhip64_7.dll') -PathType Leaf) {
+    $polyFlat = Join-Path $root 'workers/polystrata'
+    $env:ROCM_PATH = $polyFlat
+    $env:HIP_PATH = $polyFlat
+    $env:PATH = $polyFlat + [IO.Path]::PathSeparator + $env:PATH
+} elseif (Test-Path -LiteralPath (Join-Path $root 'workers/llamacpp/amdhip64_7.dll') -PathType Leaf) {
+    $llamaFlat = Join-Path $root 'workers/llamacpp'
+    $env:ROCM_PATH = $llamaFlat
+    $env:HIP_PATH = $llamaFlat
+    $env:PATH = $llamaFlat + [IO.Path]::PathSeparator + $env:PATH
 }
 try {
     foreach ($relative in 'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_state.py', 'scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py',

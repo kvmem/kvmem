@@ -81,6 +81,21 @@ class BackendLaunch(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.invoke(args + ["--query-peak-percent", "25"])
 
+        # Live launch omits --kvmem-query-peak-percent with warning on older workers lacking it in --help,
+        # rejects explicit non-default custom percentages on older workers, and preserves it on modern workers.
+        hip_base = ["--backend", "hip", "--gpu", "0", "--draft-method", "none", "--kv-type", "q8_0"]
+        with mock.patch.object(self.launcher, "_worker_supports_query_peak_percent", return_value=False):
+            old_default = self.invoke(hip_base + ["--query-peak-percent", "50"], dry=False)["args"]
+            self.assertNotIn(flag, old_default)
+            self.assertIn("--kvmem-query-peak-percent", self.last_stderr)
+            old_zero = self.invoke(hip_base + ["--query-peak-percent", "0"], dry=False)["args"]
+            self.assertNotIn(flag, old_zero)
+            with self.assertRaises(SystemExit):
+                self.invoke(hip_base + ["--query-peak-percent", "25"], dry=False)
+        with mock.patch.object(self.launcher, "_worker_supports_query_peak_percent", return_value=True):
+            modern = self.invoke(hip_base + ["--query-peak-percent", "25"], dry=False)["args"]
+            self.assertEqual(modern[modern.index(flag) + 1], "25")
+
     def test_legacy_tool_replay_override(self):
         base = ["--backend", "hip", "--gpu", "0"]
         flag = "--kvmem-legacy-tool-replay"

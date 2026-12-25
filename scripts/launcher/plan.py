@@ -467,13 +467,17 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
                 cuda_dirs.append(root / 'runtime' / 'cuda')
         except ValueError:
             pass
+        from .worker import pe_gpu_backend
+        pe_backend = pe_gpu_backend(p['Worker']) if platform == 'windows' else None
         worker_has_hip = (
-            (worker_dir / 'rocm' / rocm_subdir / rocm_lib).is_file()
+            pe_backend == 'hip'
+            or (worker_dir / 'rocm' / rocm_subdir / rocm_lib).is_file()
             or (worker_dir / rocm_lib).is_file()
             or (worker_dir / hip_plugin).is_file()
         )
         worker_has_cuda = (
-            (any(any(d.glob('cublas64_*.dll')) for d in cuda_dirs if d.is_dir()) if platform == 'windows' else False)
+            pe_backend == 'cuda'
+            or (any(any(d.glob('cublas64_*.dll')) for d in cuda_dirs if d.is_dir()) if platform == 'windows' else False)
             or (worker_dir / cuda_plugin).is_file()
         )
         pkg_rocm = next((c.resolve() for c in rocm_candidates if (c / rocm_subdir / rocm_lib).is_file()), None)
@@ -516,7 +520,7 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
                 )
                 if hip_dll is None:
                     raise ValueError('Windows HIP runtime (amdhip64_7.dll) not found; configure RocmPath or use an AMD KVMem package.')
-                devices = windows_hip_inventory(str(llama_rocm_root) if llama_rocm_root else str(hip_dll.parent))
+                devices = windows_hip_inventory(str(llama_rocm_root) if llama_rocm_root else str(hip_dll))
                 matches = [d for d in devices if str(d.get('uuid', '')).lower() == single_gpu.lower()]
                 if len(matches) != 1:
                     raise ValueError(f'Windows HIP device {single_gpu} is missing or ambiguous; refresh GPU selection')

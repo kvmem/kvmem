@@ -117,7 +117,7 @@ if ($UiDir) {
     $serverArgs += @('--ui-dir', (Resolve-Path -LiteralPath $UiDir).Path)
 }
 if ($NoUi) { $serverArgs += '--no-ui' }
-$effective=@{};foreach($key in $PSBoundParameters.Keys){if($key -notin @('ApiKey','ApiKeyFile')){$effective[$key]=$PSBoundParameters[$key]}}
+$effective=@{};foreach($key in $PSBoundParameters.Keys){if($key -notin @('ApiKey','ApiKeyFile')){$val=$PSBoundParameters[$key];$effective[$key]=if($val -is [System.Management.Automation.SwitchParameter]){[bool]$val.IsPresent}else{$val}}}
 $effective.Backend='llamacpp';$effective.Worker=$binary;$effective.Model=$Model;$effective.Gpu=$Gpu
 $effective.Budget=$budget;$effective.Reserve=$reserve;$effective.BlockTokens=$BlockTokens;$effective.Concurrency=1
 $effective.SinkTokens=[int]$keepBands.sink_tokens;$effective.RecentTokens=[int]$keepBands.recent_tokens

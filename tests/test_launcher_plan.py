@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -664,6 +665,72 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(new['argv'], old['argv'])
                 self.assertEqual(new['token_settings'], old['token_settings'])
                 self.assertEqual(new['environment'], old['environment'])
+
+    def test_llamacpp_flat_hip_dll_probe_runtime_cuda_and_poly_overlay_guard(self):
+        from launcher import worker as worker_mod
+        amd_win_uuid = 'GPU-0123456789abcdef0123456789abcdef'
+        nv_uuid = GPU
+
+        # 1. Flat worker_dir/amdhip64_7.dll passes DLL path directly to windows_hip_inventory
+        flat_dir = self.directory / 'flat-hip'
+        flat_dir.mkdir()
+        flat_worker = flat_dir / 'llama-kvmem-server.exe'; flat_worker.touch()
+        flat_dll = flat_dir / 'amdhip64_7.dll'; flat_dll.touch()
+        model = self.models['llamacpp']
+        fake_devs = [{'uuid': amd_win_uuid, 'ordinal': 1, 'name': 'AMD Radeon RX 9070 XT', 'pci_bus_id': '0000:24:00.0'}]
+        seen_roots = []
+        def fake_inv(root=None):
+            seen_roots.append(root)
+            return fake_devs
+        with patch('console_hardware.windows_hip_inventory', side_effect=fake_inv):
+            plan = build_plan({'schema_version': 1, 'parameters': {
+                'Backend': 'llamacpp', 'Model': str(model), 'Worker': str(flat_worker), 'Gpu': amd_win_uuid,
+            }}, root=ROOT, platform='windows')
+        self.assertEqual(Path(seen_roots[0]).resolve(), flat_dll.resolve())
+        self.assertEqual(plan['gpu_backend'], 'hip')
+        self.assertEqual(plan['argv'][plan['argv'].index('--device') + 1], 'ROCm0')
+        self.assertEqual(plan['environment']['HIP_VISIBLE_DEVICES'], '1')
+        self.assertNotIn('CUDA_VISIBLE_DEVICES', plan['environment'])
+        self.assertEqual(plan['monitor_devices'][0]['hip_ordinal'], 1)
+        self.assertEqual(plan['monitor_devices'][0]['pci_bus_id'], '0000:24:00.0')
+
+        # 2. probe_worker prepends pkg/runtime/cuda on Windows PATH for unified CUDA packages
+        cuda_pkg = self.directory / 'pkg-cuda'
+        (cuda_pkg / 'scripts').mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/launcher-capabilities.json', cuda_pkg / 'scripts/launcher-capabilities.json')
+        w_cuda = cuda_pkg / 'workers/llamacpp/llama-kvmem-server.exe'
+        w_cuda.parent.mkdir(parents=True); w_cuda.touch()
+        (cuda_pkg / 'runtime/cuda').mkdir(parents=True)
+        (cuda_pkg / 'runtime/cuda/cublas64_12.dll').touch()
+        if os.name == 'nt':
+            seen_env = {}
+            def fake_probe_run(cmd, **kwargs):
+                seen_env.update(kwargs['env'])
+                payload = {'schema_version': 1, 'backend': 'llamacpp', 'query_scoring_revision': 2,
+                           'independent_graph_lrfu': True, 'signed_lrfu_hits': True}
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+            with patch.object(worker_mod.subprocess, 'run', side_effect=fake_probe_run):
+                worker_mod.probe_worker(w_cuda, 'llamacpp')
+            self.assertIn(str((cuda_pkg / 'runtime/cuda').resolve()), seen_env['PATH'])
+
+        # 3. PolyStrata overlay guard in config.normalize() recognizes shared runtime/rocm vs runtime/cuda
+        poly_hip_pkg = self.directory / 'pkg-poly-hip'
+        pw_hip = poly_hip_pkg / 'workers/polystrata/strata-poly.exe'
+        pw_hip.parent.mkdir(parents=True); pw_hip.touch()
+        (poly_hip_pkg / 'runtime/rocm/bin').mkdir(parents=True)
+        (poly_hip_pkg / 'runtime/rocm/bin/amdhip64_7.dll').touch()
+        with self.assertRaisesRegex(ValueError, 'AMD HIP'):
+            normalize({'schema_version': 1, 'parameters': {
+                'Backend': 'polystrata', 'Worker': str(pw_hip), 'Gpu': nv_uuid,
+                'Vision': True, 'VisionResidency': 'overlay',
+            }}, ('polystrata',), path_root=poly_hip_pkg)
+        pw_cuda = cuda_pkg / 'workers/polystrata/strata-poly.exe'
+        pw_cuda.parent.mkdir(parents=True); pw_cuda.touch()
+        ok = normalize({'schema_version': 1, 'parameters': {
+            'Backend': 'polystrata', 'Worker': str(pw_cuda), 'Gpu': nv_uuid,
+            'Vision': True, 'VisionResidency': 'overlay',
+        }}, ('polystrata',), path_root=cuda_pkg)
+        self.assertEqual(ok['parameters']['VisionResidency'], 'overlay')
 
 
 if __name__ == '__main__':

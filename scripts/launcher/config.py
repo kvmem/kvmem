@@ -226,8 +226,35 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
             poly_worker = p.get('Worker', '')
             if poly_worker:
-                wdir = Path(poly_worker).parent
-                if (wdir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file() or (wdir / 'amdhip64_7.dll').is_file():
+                wpath = Path(poly_worker)
+                wdir = wpath.parent
+                from .worker import pe_gpu_backend
+                pe_backend = pe_gpu_backend(wpath)
+                if (pe_backend == 'hip'
+                        or (wdir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                        or (wdir / 'amdhip64_7.dll').is_file()
+                        or (wdir / 'rocm' / 'lib' / 'libamdhip64.so').is_file()):
+                    raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
+                pkg_roots = []
+                if wdir.name.lower() == 'polystrata' and wdir.parent.name.lower() == 'workers':
+                    pkg_roots.append(wdir.parent.parent)
+                if path_root is not None:
+                    try:
+                        if wdir.resolve().is_relative_to(Path(path_root).resolve()):
+                            pkg_roots.append(Path(path_root))
+                    except (OSError, ValueError):
+                        pass
+                has_cuda = (
+                    pe_backend == 'cuda'
+                    or any(wdir.glob('cublas64_*.dll'))
+                    or any((pkg / 'runtime' / 'cuda').is_dir() and any((pkg / 'runtime' / 'cuda').glob('cublas64_*.dll'))
+                           for pkg in pkg_roots)
+                )
+                if not has_cuda and any(
+                    (pkg / 'runtime' / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                    or (pkg / 'runtime' / 'rocm' / 'lib' / 'libamdhip64.so').is_file()
+                    for pkg in pkg_roots
+                ):
                     raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
     if 'CheckpointExtraRecomputeTokens' in p and p['Backend'] != 'ninfer':
         raise ValueError('CheckpointExtraRecomputeTokens configures NInfer only')
