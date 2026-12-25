@@ -104,7 +104,7 @@
           .replace(/\.gguf$/i, "")
       : "";
   const backendLabel = (name: string) =>
-    ({ llamacpp: "llama.cpp", ninfer: "NInfer", polystrata: "PolyStrata" })[
+    ({ llamacpp: "llama.cpp", ninfer: "NInfer", polystrata: "PolyStrata", radiance: "Radiance" })[
       name
     ] ||
     name ||
@@ -383,13 +383,24 @@
     overrides = { ...overrides, [key]: v };
     if (key === "enable_thinking") {
       const n = { ...overrides };
-      if (ctx.backend === "polystrata")
-        n.reasoning_effort = v
-          ? ctx.effective.reasoning_effort === "none"
-            ? "xhigh"
-            : ctx.effective.reasoning_effort || "xhigh"
-          : "none";
-      else if (!v || (ctx.backend === "radiance" && ["none", "minimal"].includes(n.reasoning_effort))) delete n.reasoning_effort;
+      if (ctx.backend === "polystrata") {
+        const efforts = Array.isArray(ctx.capabilities?.efforts) ? ctx.capabilities.efforts : [];
+        if (!v) {
+          if (efforts.length) n.reasoning_effort = "none";
+          else delete n.reasoning_effort;
+        } else if (efforts.length) {
+          const fallback = efforts.includes("xhigh") ? "xhigh" : efforts[efforts.length - 1];
+          const effective = ctx.effective?.reasoning_effort;
+          n.reasoning_effort =
+            effective && effective !== "none" && efforts.includes(effective)
+              ? effective
+              : fallback;
+        } else {
+          delete n.reasoning_effort;
+        }
+      } else if (!v || (ctx.backend === "radiance" && ["none", "minimal"].includes(n.reasoning_effort))) {
+        delete n.reasoning_effort;
+      }
       overrides = n;
     }
     void saveSettings();

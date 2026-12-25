@@ -1564,6 +1564,40 @@ class Controller:
                                     'en': 'This PolyStrata worker does not support Qwen4 DMTP. Update to poly.13+ or switch to MTP.',
                                     'fix': 'disable_speculative',
                                 })
+                    if parameters.get('RecallStrategy') == 'layerwise':
+                        is_hip = (
+                            self._worker_is_hip('polystrata', parameters['Worker'], parameters, worker)
+                            or worker.get('gpu_backend') == 'hip'
+                            or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{16}|GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', str(parameters.get('Gpu') or '').strip()))
+                        )
+                        lw_profile = strategy_profile(worker, 'layerwise')
+                        if is_hip:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'layerwise_cuda_only', 'layer': 'worker', 'status': 'error',
+                                'zh': '分层召回（Layerwise）仅支持 NVIDIA CUDA 单卡，当前 AMD HIP 后端暂不支持',
+                                'en': 'Layerwise recall requires a single NVIDIA CUDA GPU and is not supported on AMD HIP',
+                                'detail': 'gpu_backend=hip', 'fix': 'use_legacy_recall',
+                            })
+                        elif not lw_profile or lw_profile.get('available') is not True:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'layerwise_worker_unsupported', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持分层召回（Layerwise），请切换为经典召回（Legacy）或更新后端程序',
+                                'en': 'This worker does not support Layerwise recall; switch to Classic (Legacy) recall or update the worker',
+                                'detail': 'backend=polystrata', 'fix': 'use_legacy_recall',
+                            })
+                        else:
+                            lw_arches = lw_profile.get('model_architectures')
+                            if isinstance(lw_arches, list) and lw_arches and cap_arch not in lw_arches:
+                                report.update(status='blocked', can_start=False)
+                                report['checks'].append({
+                                    'code': 'layerwise_model_arch_unsupported', 'layer': 'worker', 'status': 'error',
+                                    'zh': f'分层召回（Layerwise）仅支持 {", ".join(map(str, lw_arches))} 模型，不支持当前架构 {arch}；请切换为经典召回（Legacy）',
+                                    'en': f'Layerwise recall supports only {", ".join(map(str, lw_arches))} models, not {arch}; switch to Classic (Legacy) recall',
+                                    'detail': f'actual={arch}, supported={", ".join(map(str, lw_arches))}',
+                                    'fix': 'use_legacy_recall',
+                                })
                     worker_errors = [c for c in report['checks'] if c.get('layer') == 'worker' and c.get('status') == 'error']
                     if not worker_errors:
                         summary = [arch]
@@ -1597,8 +1631,22 @@ class Controller:
                             report['checks'].insert(compat_idx, cap_check)
                         else:
                             report['checks'].append(cap_check)
-            elif parameters.get('Backend') == 'llamacpp' and parameters.get('Worker') and any(
-                    c.get('code') == 'llama_qwen4_unsupported' for c in report.get('checks', [])):
+                elif parameters.get('RecallStrategy') == 'layerwise':
+                    is_hip = (
+                        self._worker_is_hip('polystrata', parameters['Worker'], parameters)
+                        or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{16}|GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', str(parameters.get('Gpu') or '').strip()))
+                    )
+                    if is_hip:
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'layerwise_cuda_only', 'layer': 'worker', 'status': 'error',
+                            'zh': '分层召回（Layerwise）仅支持 NVIDIA CUDA 单卡，当前 AMD HIP 后端暂不支持',
+                            'en': 'Layerwise recall requires a single NVIDIA CUDA GPU and is not supported on AMD HIP',
+                            'detail': 'gpu_backend=hip', 'fix': 'use_legacy_recall',
+                        })
+            elif parameters.get('Backend') == 'llamacpp' and parameters.get('Worker') and (
+                    parameters.get('RecallStrategy') == 'layerwise'
+                    or any(c.get('code') == 'llama_qwen4_unsupported' for c in report.get('checks', []))):
                 try:
                     probe_env = self._polystrata_probe_env(parameters)
                     worker = (self.worker_capabilities(parameters['Worker'], 'llamacpp', probe_env)
@@ -1619,6 +1667,16 @@ class Controller:
                                 report.update(status='warning', can_start=True)
                             else:
                                 report.update(status='ready', can_start=True)
+                    if parameters.get('RecallStrategy') == 'layerwise':
+                        lw_profile = strategy_profile(worker, 'layerwise')
+                        if not lw_profile or lw_profile.get('available') is not True:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'layerwise_worker_unsupported', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前 llama.cpp 后端不支持分层召回（Layerwise），请切换为经典召回（Legacy）',
+                                'en': 'This llama.cpp worker does not support Layerwise recall; switch to Classic (Legacy) recall',
+                                'detail': 'backend=llamacpp', 'fix': 'use_legacy_recall',
+                            })
             return report
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return unchecked('Inspector unavailable or timed out; retry or attempt launch')

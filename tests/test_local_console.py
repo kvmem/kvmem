@@ -2116,6 +2116,94 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(ctrl.backends, ['llamacpp', 'polystrata'])
         self.assertEqual(ctrl.draft()['parameters']['Backend'], 'llamacpp')
 
+    def test_inspect_model_layerwise_guardrails_and_hip_uuids(self):
+        from test_model_health import gguf
+        root = Path(self.tmp.name)
+        qwen4 = root / 'qwen4.gguf'
+        gguf(qwen4, meta={'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 41, 'qwen4exp.embedding_length': 2048})
+        gemma4 = root / 'gemma4.gguf'
+        gguf(gemma4, meta={'general.architecture': 'gemma4', 'gemma4.block_count': 1, 'gemma4.embedding_length': 2048})
+        worker = root / 'strata-poly'
+        worker.write_bytes(b'worker')
+        llama_worker = root / 'llama-kvmem-server'
+        llama_worker.write_bytes(b'worker')
+        poly_lw_caps = {
+            'recall_strategy_revision': 1,
+            'model_architectures': ['qwen4exp', 'gemma4'],
+            'model_kv_formats': {'qwen4exp': ['f16', 'q8_0'], 'gemma4': ['f16', 'int8']},
+            'recall_strategies': {'layerwise': {
+                'available': True, 'current_layer_q': True, 'query_replay': False,
+                'position_policy': 'original', 'model_architectures': ['qwen4exp'],
+            }},
+        }
+        # 1. Compatible CUDA PolyStrata + Qwen4 passes.
+        req_ok = {'schema_version': 1, 'parameters': {
+            'Backend': 'polystrata', 'Worker': str(worker), 'Model': str(qwen4),
+            'RecallStrategy': 'layerwise', 'Gpu': 'GPU-00000000-0000-0000-0000-000000000001',
+        }}
+        with patch.object(self.controller, 'worker_capabilities', return_value=poly_lw_caps):
+            rep_ok = self.controller.inspect_model(req_ok)
+        self.assertTrue(rep_ok['can_start'])
+        self.assertEqual(rep_ok['status'], 'ready')
+        # 2. Non-Qwen4 model under Layerwise fails with layerwise_model_arch_unsupported + use_legacy_recall.
+        req_arch = {'schema_version': 1, 'parameters': {
+            'Backend': 'polystrata', 'Worker': str(worker), 'Model': str(gemma4),
+            'RecallStrategy': 'layerwise', 'Gpu': 'GPU-00000000-0000-0000-0000-000000000001',
+        }}
+        with patch.object(self.controller, 'worker_capabilities', return_value=poly_lw_caps):
+            rep_arch = self.controller.inspect_model(req_arch)
+        err_arch = {c['code']: c for c in rep_arch['checks'] if c.get('status') == 'error'}
+        self.assertFalse(rep_arch['can_start'])
+        self.assertIn('layerwise_model_arch_unsupported', err_arch)
+        self.assertEqual(err_arch['layerwise_model_arch_unsupported'].get('fix'), 'use_legacy_recall')
+        # 3. PolyStrata worker without layerwise support fails with layerwise_worker_unsupported.
+        with patch.object(self.controller, 'worker_capabilities', return_value={'model_architectures': ['qwen4exp']}):
+            rep_unsup = self.controller.inspect_model(req_ok)
+        err_unsup = {c['code']: c for c in rep_unsup['checks'] if c.get('status') == 'error'}
+        self.assertFalse(rep_unsup['can_start'])
+        self.assertIn('layerwise_worker_unsupported', err_unsup)
+        self.assertEqual(err_unsup['layerwise_worker_unsupported'].get('fix'), 'use_legacy_recall')
+        # 4. Both Linux 16-hex and Windows 32-hex HIP UUIDs block Layerwise (probed and unprobed).
+        for hip_uuid in ('GPU-0123456789abcdef', 'GPU-30303030303033363030303030303030'):
+            req_hip = {'schema_version': 1, 'parameters': {
+                'Backend': 'polystrata', 'Worker': str(worker), 'Model': str(qwen4),
+                'RecallStrategy': 'layerwise', 'Gpu': hip_uuid,
+            }}
+            with patch.object(self.controller, 'worker_capabilities', return_value=poly_lw_caps):
+                rep_probed = self.controller.inspect_model(req_hip)
+            err_probed = {c['code']: c for c in rep_probed['checks'] if c.get('status') == 'error'}
+            self.assertFalse(rep_probed['can_start'])
+            self.assertIn('layerwise_cuda_only', err_probed)
+            self.assertEqual(err_probed['layerwise_cuda_only'].get('fix'), 'use_legacy_recall')
+            with patch.object(self.controller, 'worker_capabilities', side_effect=OSError('no probe')):
+                rep_unprobed = self.controller.inspect_model(req_hip)
+            err_unprobed = {c['code']: c for c in rep_unprobed['checks'] if c.get('status') == 'error'}
+            self.assertFalse(rep_unprobed['can_start'])
+            self.assertIn('layerwise_cuda_only', err_unprobed)
+            self.assertEqual(err_unprobed['layerwise_cuda_only'].get('fix'), 'use_legacy_recall')
+        # 5. llama.cpp worker lacking layerwise fails with layerwise_worker_unsupported + use_legacy_recall.
+        req_llama = {'schema_version': 1, 'parameters': {
+            'Backend': 'llamacpp', 'Worker': str(llama_worker), 'Model': str(qwen4),
+            'RecallStrategy': 'layerwise',
+        }}
+        with patch.object(self.controller, 'worker_capabilities', return_value={'executable_sha256': 'a' * 64}):
+            rep_llama = self.controller.inspect_model(req_llama)
+        err_llama = {c['code']: c for c in rep_llama['checks'] if c.get('status') == 'error'}
+        self.assertFalse(rep_llama['can_start'])
+        self.assertIn('layerwise_worker_unsupported', err_llama)
+        self.assertEqual(err_llama['layerwise_worker_unsupported'].get('fix'), 'use_legacy_recall')
+        # 6. llama.cpp probing Qwen4 under legacy recall relaxes llama_qwen4_unsupported without emitting layerwise_worker_unsupported.
+        req_llama_legacy = {'schema_version': 1, 'parameters': {
+            'Backend': 'llamacpp', 'Worker': str(llama_worker), 'Model': str(qwen4),
+            'RecallStrategy': 'legacy',
+        }}
+        with patch.object(self.controller, 'worker_capabilities', return_value={'model_architectures': ['qwen4exp']}):
+            rep_llama_legacy = self.controller.inspect_model(req_llama_legacy)
+        err_llama_legacy = {c['code']: c for c in rep_llama_legacy['checks'] if c.get('status') == 'error'}
+        self.assertTrue(rep_llama_legacy['can_start'])
+        self.assertNotIn('layerwise_worker_unsupported', err_llama_legacy)
+        self.assertNotIn('llama_qwen4_unsupported', err_llama_legacy)
+
 
 class ConsoleAssetTests(unittest.TestCase):
     def setUp(self):
