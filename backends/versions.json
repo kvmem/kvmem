@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "fe2ab11264ce4150e2bc69dfb700dd2b89cf85ed",
+    "patched_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
     "patches": [
       {
         "id": "kvmem",
@@ -181,6 +181,16 @@
         ],
         "after_tree": "fe2ab11264ce4150e2bc69dfb700dd2b89cf85ed",
         "source": "Add native HIP/ROCm EXL3 + NariQ trellis kernels (ggml-trellis-hip) and kvmem-exl3-hip-parity-test for AMD RDNA3 (gfx1101) and RDNA4 (gfx1201) across all 11 half-bitrates and 4 codebooks, routing rows 1..4 to Wave32 v_dot2 and rows >= 5 to WMMA tq_gemm (TT=16/32/64) with 4*sms split-K occupancy, safe on multi-arch builds."
+      },
+      {
+        "id": "rocm-dflash2-perf",
+        "path": "backends/patches/llamacpp-rocm-dflash2-perf.patch",
+        "sha256": "20355f3276951d12c189bd7d0c328f6efe8122bc2969a5a80a70e706cf1027d1",
+        "requires": [
+          "exl3-hip"
+        ],
+        "after_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
+        "source": "Eliminate RDNA4 hipBLASLt cold-start stalls (default ROCBLAS_USE_HIPBLASLT=0 on RDNA4 when unset + cublasSgemmStridedBatched for batched F32 on HIP), give DFlash decode-width KV injection a dedicated scheduler/graph slot to eliminate alternating draft/inject rebuild thrashing, and use GPU-side event wait on CUDA/ROCm decode-width DFlash injection."
       }
     ]
   },
