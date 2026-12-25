@@ -214,6 +214,62 @@ let browser;
   } finally {
     await context.close();
   }
+
+  // 9. Multi-backend package (e.g. dual-backend llamacpp + polystrata) hides uninstalled backends,
+  //    falls back from a stale ninfer draft, and preserves stored ninfer drafts/templates in localStorage.
+  {
+    const dualCtx = await browser.newContext({viewport: {width: 1440, height: 1000}});
+    const dualPage = await dualCtx.newPage(), dualErrors = [];
+    dualPage.on('pageerror', e => dualErrors.push(e.message));
+    const staleNinferDraft = {version: 2, parameters: {Backend: 'ninfer', Model: 'C:/models/stale.ninfer', Context: 65536}, raw: {}};
+    const staleNinferTpl = {id: 'ninfer-tpl-1', name: 'Saved NInfer', draft: staleNinferDraft};
+    await dualPage.addInitScript(({draft, tpl}) => {
+      localStorage.setItem('kvmem-launch-draft-v2', JSON.stringify(draft));
+      localStorage.setItem('kvmem-launch-backends-v1', JSON.stringify({ninfer: draft}));
+      localStorage.setItem('kvmem-launch-templates-v1', JSON.stringify([tpl]));
+    }, {draft: staleNinferDraft, tpl: staleNinferTpl});
+    await dualPage.route('**/api/launcher/info', r => r.fulfill({json: {
+      token: 'offline', backends: ['llamacpp', 'polystrata'], backend_capabilities: capabilities,
+      speculative_capabilities: profiles, workers: {},
+      native_options: {llamacpp: [], polystrata: []},
+      backend_root: 'C:/fixture', platform: 'windows', native_picker: false,
+      script_export_version: 0, query_scoring_version: 2, recall_strategy_version: 1,
+      kv_cache_version: 1, model_inspection_version: 1, worker_capabilities_version: 1,
+      budget_adjustment: false, gpus: [cudaGpu],
+      draft: {schema_version: 1, parameters: {...baseParams, Backend: 'llamacpp', Model: ''}}, status: {state: 'stopped'},
+    }}));
+    await dualPage.route('**/api/launcher/status', r => r.fulfill({json: {state: 'stopped'}}));
+    await dualPage.route('**/api/launcher/worker-capabilities', r => {
+      const p = r.request().postDataJSON().parameters;
+      return r.fulfill({json: {schema_version: 1, backend: p.Backend, strategy: p.RecallStrategy, requested_worker: p.Worker, worker: {path: p.Worker, executable_sha256: 'c'.repeat(64)}, profile: null}});
+    });
+    try {
+      await dualPage.goto(base + '/monitor/?lang=zh-CN#config');
+      await dualPage.locator('[data-param=Backend]').waitFor();
+      assert.equal(await dualPage.locator('[data-param=Backend]').inputValue(), 'llamacpp', 'stale ninfer draft falls back to installed llamacpp');
+      const optValues = await dualPage.locator('[data-param=Backend] option').evaluateAll(items => items.map(o => o.value));
+      const optTexts = await dualPage.locator('[data-param=Backend] option').allTextContents();
+      assert.deepEqual(optValues, ['llamacpp', 'polystrata'], 'only installed backends are shown');
+      assert.ok(optTexts.every(text => !text.includes('未安装') && !text.includes('not installed')), 'no uninstalled backend labels shown');
+      // Edit draft and verify stale ninfer per-backend draft and personal template remain preserved in localStorage.
+      await dualPage.locator('[data-param=Context]').fill('131072');
+      await dualPage.waitForFunction(() => JSON.parse(localStorage.getItem('kvmem-launch-draft-v2') || '{}').parameters?.Context === 131072);
+      assert.deepEqual(
+        await dualPage.evaluate(() => JSON.parse(localStorage.getItem('kvmem-launch-backends-v1') || '{}').ninfer),
+        staleNinferDraft,
+        'stored ninfer per-backend draft stays preserved in localStorage'
+      );
+      assert.deepEqual(
+        await dualPage.evaluate(() => JSON.parse(localStorage.getItem('kvmem-launch-templates-v1') || '[]')),
+        [staleNinferTpl],
+        'stored ninfer personal template stays preserved in localStorage'
+      );
+      assert.deepEqual(dualErrors, []);
+      console.log('PASS: Dual-backend release shows only installed backends and preserves uninstalled localStorage drafts/templates');
+    } finally {
+      await dualCtx.close();
+    }
+  }
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
