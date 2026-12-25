@@ -34,10 +34,15 @@ module.exports=async({browser,base,info,stage})=>{
     for(const backend of ['ninfer','llamacpp']){
       await f('Backend').selectOption(backend);await page.locator('.l-native > summary').click();
       assert.equal(await page.locator('[data-param=PolystrataSource]').count(),0);
-      assert.equal(await page.locator('.l-native [data-param]').count(),1,'only the executable override remains here');
       if(backend==='ninfer'){
+        assert.equal(await page.locator('.l-native [data-param]').count(),1,'only the executable override remains here');
+        assert.equal(await page.locator('.l-native [data-param=RocmPath]').count(),0);
         assert.equal(await page.locator('#launch-panel-1 [data-param=NgramDrafts]').count(),1);
         assert.equal(await page.locator('#launch-panel-1 [data-param=DeviceProfile]').count(),1);
+      }else{
+        assert.equal(await page.locator('.l-native [data-param]').count(),2,'executable and optional ROCm override remain here');
+        assert.equal(await page.locator('.l-native [data-param=Worker]').count(),1);
+        assert.equal(await page.locator('.l-native [data-param=RocmPath]').count(),1);
       }
       await shot(backend+'-advanced');
     }
