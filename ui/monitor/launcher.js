@@ -19,6 +19,7 @@
   const configurationLocked=()=>configLocked||startPending||configUncertain;
   function applyConfigurationLock(){
     const locked=configurationLocked();root.toggleAttribute('data-running-config',locked);
+    if(locked)closeRecent();
     root.querySelectorAll('form input,form select,form textarea,form button:not(.l-help):not([role=tab]),.l-presets button:not(.l-help),.l-draft-actions button').forEach(el=>{
       if(locked){if(!lockedControls.has(el))lockedControls.set(el,el.disabled);el.dataset.launchLocked=String(!lockedControls.get(el));if(!el.disabled)el.disabled=true;}
       else if(lockedControls.has(el)){el.disabled=lockedControls.get(el);lockedControls.delete(el);delete el.dataset.launchLocked;}
@@ -63,7 +64,7 @@
   const perBackend = {};
   // Credentials are kept in memory only, separate from drafts and templates.
   const launchKeys = {};
-  let pickingModel = false;
+  let pickingModel = false, activeRefreshRecent = null;
   function recentModels(backend) {
     try {
       const items = JSON.parse(localStorage.getItem('kvmem-recent-models-'+backend) || '[]');
@@ -72,6 +73,13 @@
   }
   function rememberModel(backend, path) {
     try { localStorage.setItem('kvmem-recent-models-'+backend, JSON.stringify([path,...recentModels(backend).filter(x=>x!==path)].slice(0,8))); } catch {}
+  }
+  function forgetRecentModel(backend, path) {
+    try {
+      const next = recentModels(backend).filter(x => x !== path);
+      if (next.length) localStorage.setItem('kvmem-recent-models-'+backend, JSON.stringify(next));
+      else localStorage.removeItem('kvmem-recent-models-'+backend);
+    } catch {}
   }
   function recentModelLabel(path, items) {
     const parts = path.split(/[\\/]/).filter(Boolean), name = parts.at(-1) || path;
@@ -866,6 +874,15 @@
     }
   }
   let openHelp=null,helpOpenTimer=null,helpCloseTimer=null,helpId=0;
+  let openRecent=null;
+  function closeRecent(restoreFocus=false){
+    if(!openRecent)return;
+    const current=openRecent;openRecent=null;
+    current.menu.hidden=true;
+    current.trigger.setAttribute('aria-expanded','false');
+    current.wrap.classList.remove('is-open');
+    if(restoreFocus&&current.trigger.isConnected&&!current.trigger.disabled&&!current.wrap.hidden)current.trigger.focus();
+  }
   function closeHelp(){
     clearTimeout(helpOpenTimer);clearTimeout(helpCloseTimer);
     if(!openHelp)return;
@@ -900,11 +917,19 @@
     button.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();if(openHelp===item&&item.pinned)closeHelp();else{showHelp(item);item.pinned=true;}});
     return button;
   }
-  document.addEventListener('pointerdown',event=>{if(openHelp&&!openHelp.button.contains(event.target)&&!openHelp.tip.contains(event.target))closeHelp();},true);
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&openHelp){closeHelp();event.preventDefault();event.stopPropagation();}},true);
+  document.addEventListener('pointerdown',event=>{
+    if(openHelp&&!openHelp.button.contains(event.target)&&!openHelp.tip.contains(event.target))closeHelp();
+    if(openRecent&&!openRecent.wrap.contains(event.target))closeRecent();
+  },true);
+  document.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){
+      if(openHelp){closeHelp();event.preventDefault();event.stopPropagation();}
+      else if(openRecent){closeRecent(true);event.preventDefault();event.stopPropagation();}
+    }
+  },true);
   window.addEventListener('scroll',event=>{if(openHelp&&event.target!==openHelp.tip)closeHelp();},true);
   window.addEventListener('resize',closeHelp);
-  document.addEventListener('change',event=>{if(event.target.matches('[data-density-select]'))closeHelp();});
+  document.addEventListener('change',event=>{if(event.target.matches('[data-density-select]')){closeHelp();closeRecent();}});
   function captureDraft(){
     const parameters={};
     root.querySelectorAll('[data-param]').forEach(el=>{
@@ -1003,7 +1028,7 @@
   }
   function writeTemplates(values){if(values.length>100)throw Error(tr('最多保存 100 个模板','Up to 100 templates can be saved'));localStorage.setItem(TEMPLATE_KEY,JSON.stringify(values));}
   function dialog(title,kind){
-    closeHelp();
+    closeHelp();closeRecent();
     const el=make('dialog',{class:'l-dialog','data-dialog':kind,'aria-label':title});
     const head=make('div',{class:'l-heading'}),close=make('button',{type:'button',class:'s-button','data-dialog-close':''},tr('关闭','Close'));
     head.append(make('h2',{class:'s-title'},title),close);el.append(head);root.append(el);
@@ -2009,6 +2034,18 @@
     if(!hasPickerButton())browse.hidden=true;
   }
 
+  function svgIcon(width,height,viewBox,paths,extra={}){
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    for(const [k,v] of [['width',String(width)],['height',String(height)],['viewBox',viewBox],['fill','none'],['aria-hidden','true'],['focusable','false'],...Object.entries(extra)])svg.setAttribute(k,v);
+    for(const d of paths){
+      const p=document.createElementNS(ns,'path');
+      p.setAttribute('d',d);p.setAttribute('stroke','currentColor');p.setAttribute('stroke-width','1.4');p.setAttribute('stroke-linecap','round');p.setAttribute('stroke-linejoin','round');
+      svg.append(p);
+    }
+    return svg;
+  }
+
   function modelPicker(parent, p) {
     const box = make('div', {class:'l-field l-model-picker'});
     const label = make('label', {for:'launch-model'}, tr('模型文件','Model file'));
@@ -2023,15 +2060,107 @@
     browse.disabled = pickingModel;
     if(!hasPickerButton()){browse.hidden=true;input.placeholder=tr('输入此 Linux 主机上的模型完整路径','Enter the full model path on this Linux host');}
     row.append(input, browse);box.append(label, row);
-    const recent = make('select', {'aria-label':tr('最近选择的模型','Recently selected models'),'data-recent-model':''});
-    function refreshRecent() {
+    const recent = make('div', {class:'l-recent-models', 'data-recent-model':''});
+    const recentTrigger = make('button', {type:'button', class:'l-recent-trigger', 'data-recent-toggle':'', 'aria-haspopup':'listbox', 'aria-expanded':'false'});
+    const recentTriggerLabel = make('span', {class:'l-recent-trigger-label', 'data-recent-label':''});
+    const recentChevron = svgIcon(12,12,'0 0 12 12',['M3 4.5L6 7.5L9 4.5'],{class:'l-recent-chevron'});
+    recentTrigger.append(recentTriggerLabel, recentChevron);
+    const recentMenu = make('div', {class:'l-recent-menu', 'data-recent-list':'', role:'listbox', 'aria-label':tr('最近选择的模型','Recently selected models'), hidden:''});
+    recent.append(recentTrigger, recentMenu);
+    function refreshRecent(keepOpen=false) {
       const items = recentModels(p.Backend);
-      recent.replaceChildren(make('option',{value:''},tr(`最近选择（${items.length}）`,`Recent models (${items.length})`)));
-      for (const path of items) recent.append(make('option',{value:path,title:path},recentModelLabel(path,items)));
+      recentTriggerLabel.textContent = tr(`最近选择（${items.length}）`,`Recent models (${items.length})`);
+      recentMenu.setAttribute('aria-label', tr('最近选择的模型','Recently selected models'));
       recent.hidden = !items.length;
+      recentMenu.replaceChildren();
+      if (!items.length) {
+        if (openRecent?.wrap === recent) closeRecent();
+        return;
+      }
+      for (const path of items) {
+        const itemLabel = recentModelLabel(path, items);
+        const isCurrent = input.value === path;
+        const itemRow = make('div', {class:'l-recent-item', 'data-recent-item':''});
+        const pick = make('button', {
+          type:'button',
+          class:'l-recent-pick'+(isCurrent?' is-current':''),
+          'data-recent-pick':'',
+          'data-value':path,
+          role:'option',
+          'aria-selected':String(isCurrent),
+          title:path
+        }, itemLabel);
+        pick.onclick = () => {
+          if (configurationLocked()) return;
+          closeRecent();
+          if (input.value !== path) {
+            input.value = path;
+            input.title = path;
+            input.dispatchEvent(new Event('input', {bubbles:true}));
+          }
+          input.focus();
+        };
+        const del = make('button', {
+          type:'button',
+          class:'l-recent-delete',
+          'data-recent-delete':'',
+          'data-value':path,
+          title:tr('从最近选择中移除','Remove from recent models'),
+          'aria-label':tr(`从最近选择中移除：${itemLabel}`,`Remove from recent models: ${itemLabel}`)
+        });
+        del.append(svgIcon(14,14,'0 0 16 16',['M2.5 4.25h11','M6 2.5h4','M4.25 4.25l.6 8.5a1 1 0 0 0 1 .95h4.3a1 1 0 0 0 1-.95l.6-8.5','M6.75 6.75v4.5','M9.25 6.75v4.5']));
+        del.onclick = event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (configurationLocked()) return;
+          const idx = items.indexOf(path);
+          forgetRecentModel(p.Backend, path);
+          refreshRecent(true);
+          const remaining = recentMenu.querySelectorAll('[data-recent-delete]');
+          if (!remaining.length) {
+            closeRecent();
+            input.focus();
+          } else {
+            remaining[Math.min(idx, remaining.length - 1)].focus();
+          }
+          message(tr('已从最近选择中移除（未删除本地文件）。','Removed from recent models (local file unchanged).'));
+        };
+        itemRow.append(pick, del);
+        recentMenu.append(itemRow);
+      }
+      if (!keepOpen && openRecent?.wrap === recent) closeRecent();
     }
+    function openRecentMenu(focusFirst=false) {
+      if (configurationLocked() || recentTrigger.disabled) return;
+      closeHelp();
+      closeRecent();
+      refreshRecent(true);
+      if (recent.hidden) return;
+      recentMenu.hidden = false;
+      recentTrigger.setAttribute('aria-expanded', 'true');
+      recent.classList.add('is-open');
+      openRecent = {wrap:recent, trigger:recentTrigger, menu:recentMenu};
+      if (focusFirst) recentMenu.querySelector('[data-recent-pick]')?.focus();
+    }
+    recentTrigger.onclick = () => {
+      if (openRecent?.wrap === recent) closeRecent();
+      else openRecentMenu();
+    };
+    recentTrigger.onkeydown = event => {
+      if (event.key === 'ArrowDown') { event.preventDefault(); openRecentMenu(true); }
+    };
+    recentMenu.onkeydown = event => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      const picks = [...recentMenu.querySelectorAll('[data-recent-pick]')];
+      if (!picks.length) return;
+      const curRow = event.target.closest('[data-recent-item]');
+      const idx = curRow ? [...recentMenu.children].indexOf(curRow) : -1;
+      const next = event.key === 'ArrowDown' ? (idx + 1) % picks.length : (idx - 1 + picks.length) % picks.length;
+      event.preventDefault();
+      picks[next].focus();
+    };
     refreshRecent();
-    recent.onchange = () => { if(recent.value){input.value=recent.value;input.dispatchEvent(new Event('input',{bubbles:true}));recent.value='';} };
+    activeRefreshRecent=()=>input.isConnected&&refreshRecent();
     box.append(recent);
     const scan = make('button',{type:'button',class:'s-button l-scan-trigger','data-scan-models':''},tr('查找模型…','Find models…'));
     const modelTools=make('div',{class:'l-model-tools'});
@@ -2168,7 +2297,11 @@
               input.dispatchEvent(new Event('input',{bubbles:true}));
               refreshRecent();
               message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));
-            }else message(tr('已加入该引擎的最近选择列表。','Added to the recent models for that backend.'));
+            }else{
+              activeRefreshRecent?.();
+              if(configurationLocked())applyConfigurationLock();
+              message(tr('已加入该引擎的最近选择列表。','Added to the recent models for that backend.'));
+            }
           },
         });
         if(!chosen)message(tr('已取消，原模型保持不变。','Cancelled; the original model is unchanged.'));
@@ -2512,9 +2645,10 @@
     if(poly&&p.BlockTokens===undefined)p.BlockTokens=32;
     if(poly&&p.VramReserveMiB===undefined)p.VramReserveMiB=256;
     if(rad&&p.VramReserveMiB===undefined)p.VramReserveMiB=1024;
-    closeHelp();root.replaceChildren();
+    closeHelp();closeRecent();root.replaceChildren();
     lastModelPath=(p.Model||'').trim();
     activePolyDraftPaths=null;
+    activeRefreshRecent=null;
     refreshGpuValidation=()=>{};
     const heading=make('div',{class:'l-heading l-page-heading'}),intro=make('div',{class:'l-intro'}),savedState=make('button',{type:'button',class:'l-save-state l-muted','data-draft-state':'','aria-live':'polite'});savedState.onclick=saveEditing;intro.append(make('h1',{},tr('启动配置','Launch configuration')),savedState);heading.append(intro);root.append(heading);
     const layout=make('div',{class:'l-layout'}),main=make('div',{class:'l-main'}),side=make('aside',{class:'l-side'});layout.append(main,side);root.append(layout);
