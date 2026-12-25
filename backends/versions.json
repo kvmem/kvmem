@@ -247,8 +247,8 @@
     "upstream": "v0.2.20-poly.16",
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 43-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics.",
-    "patched_tree": "21e95bdb89bc402a09f302f9040c7caf6741f4bc",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 44-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics.",
+    "patched_tree": "59e9e89c68191a25374592f829692d8671b2adcf",
     "patches": [
       {
         "id": "kvmem-core",
@@ -706,6 +706,16 @@
         ],
         "after_tree": "21e95bdb89bc402a09f302f9040c7caf6741f4bc",
         "source": "Separate an out-of-sync append from capacity errors and check managed one-token decode with all experts resident."
+      },
+      {
+        "id": "query-tail",
+        "path": "backends/patches/polystrata-poly16-query-tail.patch",
+        "sha256": "f523fd77deffe3778c076c9708038b8c25ee7cc5ef7c996c775026b13d0589f9",
+        "requires": [
+          "qsa-indexer"
+        ],
+        "after_tree": "59e9e89c68191a25374592f829692d8671b2adcf",
+        "source": "Keep first-turn retrieval targets across trailing format instructions, lists and fenced schemas within the admitted Query tile."
       }
     ]
   }

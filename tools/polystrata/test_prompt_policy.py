@@ -277,6 +277,58 @@ class SingleTurnQuery(unittest.TestCase):
                 ids = self.prepare(text, prefix=[{"role": "system", "content": "Be concise."}])
                 self.assertEqual(self.query(ids), task)
 
+    def test_format_suffix_does_not_hide_the_request(self):
+        self.engine.info["max_evaluation_tokens"] = 256
+        for task in (
+            "Question: Which route for A17?\n\nReturn only the code.",
+            "Which route for A17?\n\nPlease respond with JSON.\n\nNo explanation.",
+            "问题：A17 走哪条路线？\r\n \r\n请只输出编号。\r\n\r\n无需说明。",
+            "请找出 A17 的编号。\n\n回答格式：每行一个。",
+            "Q: When was it sold?\n\nA:",
+            "【任务】查找 A17。\n\n请只返回编号。",
+            "**Query:** Which code?\n\nAnswer format: JSON",
+            "## Question\n\nWho owns A17?\n\nOutput format: plain text",
+            "Question: For A17,\nwhich route?\n\nNo markdown.",
+            "What was the code assigned\nto the package?\n\nUse at most ten words.",
+            "Question: Locate these two codes\nA17, B24\n\nThe response must be JSON.",
+        ):
+            with self.subTest(task=task):
+                text = "x" * 900 + "\n" + task
+                ids = self.prepare(text)
+                self.assertEqual(self.query(ids), task)
+                forced = self.prepare(text, kvmem_query={
+                    "message": 0, "start": text.rindex("\n") + 1, "end": len(text)})
+                self.assertEqual(self.query(forced), text.splitlines()[-1])
+                self.assertEqual(ids, forced)
+
+    def test_enumeration_and_fenced_schema(self):
+        self.engine.info["max_evaluation_tokens"] = 256
+        for task in (
+            "## Task\n\nList codes in order:\n\n1. A17\n2. B13\n\nAnswer in two lines.",
+            "Task: find the codes\n- A17\n- B13\n\nReturn only the codes.",
+            "1. Who owns A17?\n2. Where is B13?\n\nNo explanations.",
+            "Find A17.\n\nOutput schema:\n```yaml\nQuestion: example?\n```",
+            "Question: Which code?\n\nAnswer format: JSON\n~~~json\n{}\n~~~\n\nNo prose.",
+        ):
+            with self.subTest(task=task):
+                self.assertEqual(self.query(self.prepare("x" * 900 + "\n" + task)), task)
+
+    def test_do_not_cross_another_task_or_unrelated_history(self):
+        prefix = "x" * 900 + "\nQuestion: archived?\n\n"
+        for tail, expected in [
+            ("Who signed it?", "Who signed it?"),
+            ("Question: New?", "Question: New?"),
+            ("Other material.\n\nReturn only the ID.", "Return only the ID."),
+            ("Return only the ID for A17.", "Return only the ID for A17."),
+            ("Output format: CSV\nQuestion: New?", "Question: New?"),
+            ("Answer: old.\n\nNo prose.", "No prose."),
+            ("```\nQuestion: fake?\n```\n\nNo prose.", "No prose."),
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(self.query(self.prepare(prefix + tail)), expected)
+        self.assertEqual(self.query(self.prepare("Question: " + "x" * 900 + "\n\nReturn only the ID.")),
+                         "Return only the ID.")
+
     def test_aligned_fallback_accounts_for_the_template_and_rolling_page(self):
         ids = self.prepare("x" * 900)
         begin, end = ids.kvmem_query

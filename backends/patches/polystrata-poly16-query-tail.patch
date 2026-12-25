@@ -1,0 +1,120 @@
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index 1877042e..5dd56b79 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -344,23 +344,106 @@ def _bounds(service, original, first, last, ids, tokenize=None):
+ 
+ # The frontend knows text and the worker knows which aligned interval it can
+ # project atomically. Keep the full prompt and change only implicit Query metadata.
+-_TASK_LABEL = re.compile(r"^[ \t]*(?:question|task|instructions?|问题|任务|指令)[ \t]*[:：]", re.I | re.M)
++_TASK_LABEL = re.compile(
++    r"^(?:#{1,6}[ \t]+)?(?:\*\*)?(?:【(?:问题|提问|任务|指令)】|q[ \t]*[:：]"
++    r"|(?:question|query|task|instructions?|问题|提问|任务|指令)(?:\*\*)?[ \t]*(?:[:：]|$))", re.I,
++)
+ _PARAGRAPH = re.compile(r"\n[ \t\r]*\n[ \t]*")
++_FORMAT_LINE = re.compile(
++    r"^(?:#{1,6}[ \t]+)?(?:\*\*)?(?:"
++    r"(?:please[ \t]+)?(?:answer|reply|respond|return|output|print)[ \t]+(?:only|just|in|with)\b"
++    r"|(?:response|output|answer)[ \t]+(?:format|schema)(?:\*\*)?[ \t]*(?:[:：]|$)"
++    r"|(?:please[ \t]+)?use[ \t]+(?:at most|fewer than|no more than|under)\b"
++    r"|(?:(?:your|the)[ \t]+)?(?:response|output|answer|result)[ \t]+(?:must|should)[ \t]+be\b"
++    r"|(?:no[ \t]+(?:extra[ \t]+)?(?:prose|explanations?|markdown)|one[ \t]+per[ \t]+line)\b"
++    r"|(?:请)?(?:仅|只)(?:需要?)?(?:输出|回答|返回|给出)|(?:输出|回答|返回)格式(?:\*\*)?[ \t]*[:：]"
++    r"|(?:a|answer|答案|回答)[ \t]*[:：]$"
++    r"|(?:请)?(?:不要|无需)(?:解释|说明|添加)|每行一个)", re.I,
++)
++_REQUEST_LINE = re.compile(
++    r"^(?:(?:please[ \t]+)?(?:find|list|look up|give me|retrieve|identify|extract|compare)\b"
++    r"|(?:请)?(?:查找|列出|找出|查询|告诉我|给出|提取|比较))", re.I,
++)
++_ITEM = re.compile(r"^(?:[-*+][ \t]+|\d+[.)、][ \t]*)\S")
++_ANSWER = re.compile(r"^(?:a|answer|assistant|答案|回答|助手)[ \t]*[:：]", re.I)
++_TARGET = re.compile(r"\b(?:for|of|about|from)\b|关于|对应的", re.I)
++_QUESTION_OPEN = re.compile(r"^(?:what|which|who|whose|when|why|where|how|can|could|did|does|is|are)\b", re.I)
+ 
+ 
+ def _task_start(text):
+-    """Last labelled task, standalone question or paragraph in the admitted tail."""
++    """Locate the last request inside the already admitted projection."""
+     text = text.rstrip()
+     paragraph = 0
+     for match in _PARAGRAPH.finditer(text):
+         paragraph = match.end()
+-    label = None
+-    for match in _TASK_LABEL.finditer(text, paragraph):
+-        label = match.start()
+-    if label is not None:
+-        return label
+-    if text.endswith(("?", "？")):
+-        return text.rfind("\n") + 1
++
++    # Retain offsets in the original string, including CRLF. Treat fenced
++    # output examples as opaque so labels inside them cannot become tasks.
++    lines = []
++    fence = None
++    for match in re.finditer(r"[^\n]+", text):
++        line = match.group().strip()
++        if not line:
++            continue
++        if fence:
++            if line.startswith(fence):
++                fence = None
++            continue
++        if line.startswith(("```", "~~~")):
++            fence = line[:3]
++            lines.append((match.start(), None))
++        else:
++            lines.append((match.start(), line))
++
++    # Only cross a formatting suffix or an enumerated list if it leads to
++    # a concrete request. Never scan past an unrelated paragraph or example.
++    i = len(lines) - 1
++    while i >= 0:
++        pos, line = lines[i]
++        if line is None:
++            if i == 0 or not lines[i - 1][1] or not _FORMAT_LINE.match(lines[i - 1][1]):
++                break
++        elif _TASK_LABEL.match(line):
++            return pos
++        elif _ITEM.match(line):
++            first = i
++            while first and lines[first - 1][1] and _ITEM.match(lines[first - 1][1]):
++                first -= 1
++            if first and lines[first - 1][1] and (
++                _TASK_LABEL.match(lines[first - 1][1]) or _REQUEST_LINE.match(lines[first - 1][1])
++            ):
++                i = first - 1
++                continue
++            if line.endswith(("?", "？")):
++                return lines[first][0]
++            break
++        elif line.endswith(("?", "？")) or _REQUEST_LINE.match(line):
++            # A separate heading may introduce an unlabelled request.
++            if i and lines[i - 1][1] and _TASK_LABEL.fullmatch(lines[i - 1][1]):
++                return lines[i - 1][0]
++            # Retain an unfinished question opener across a hard line wrap.
++            if i and lines[i - 1][1]:
++                prev, opener = lines[i - 1]
++                if ((_TASK_LABEL.match(opener) or _QUESTION_OPEN.match(opener))
++                        and not opener.endswith(("?", "？", ".", "。", "!", "！"))
++                        and not _PARAGRAPH.search(text, prev, pos)):
++                    return prev
++            return pos
++        elif not _FORMAT_LINE.match(line) or _TARGET.search(line):
++            break
++        i -= 1
++
++    # Preserve a labelled multi-line task within its own paragraph. If the
++    # suffix is ambiguous, keep the existing last-paragraph fallback.
++    while i >= 0:
++        pos, line = lines[i]
++        if line is None or _ANSWER.match(line):
++            break
++        if _TASK_LABEL.match(line):
++            return pos
++        if i == 0 or _PARAGRAPH.search(text, lines[i - 1][0], pos):
++            break
++        i -= 1
+     return paragraph
+ 
+ 
