@@ -33,6 +33,11 @@ _NEXTN_EH_PROJ_RE = re.compile(r'^blk\.(\d+)\.nextn\.eh_proj\.weight$')
 _BLK_INDEX_RE = re.compile(r'^blk\.(\d+)\.')
 
 
+def poly_kv_detail(arch, selected, formats):
+    choices = ', '.join(map(str, formats)) or '无 / none'
+    return f'PolyStrata · {arch} · KV={selected} · 可选格式 / Available formats — {choices}'
+
+
 def classify_gguf_companion(meta, names):
     """Return 'mmproj', 'draft', or 'mtp_draft' if GGUF is a companion asset rather than a main model, else None."""
     arch = str((meta or {}).get('general.architecture') or '').strip().lower()
@@ -483,7 +488,8 @@ def glimmer_checks(parameters, mode, components):
                'Muse Glimmer KVMem requires a single GPU', 'Gpu', None)
     if parameters.get('KvType') not in (None, '', 'bf16') or parameters.get('FastPrefill'):
         yield ('glimmer_kv', 'Muse Glimmer 需要 BF16 KV 并关闭快速预填充',
-               'Muse Glimmer requires bf16 KV with FastPrefill off', 'KvType / FastPrefill', None)
+               'Muse Glimmer requires bf16 KV with FastPrefill off',
+               f"NInfer · KvType={parameters.get('KvType') or 'default'} · FastPrefill={bool(parameters.get('FastPrefill'))}", None)
     if mode not in ('none', 'dflash2'):
         yield ('glimmer_spec', 'Muse Glimmer 仅支持内置 DFlash2 或关闭推测解码',
                'Muse Glimmer supports embedded DFlash2 or no speculation', 'SpeculativeMode', 'disable_speculative')
@@ -1004,7 +1010,13 @@ class Inspection:
             self.report['model']['kv_types'] = list(allowed)
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
-                self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
+                zh = '当前模型或并发设置不支持所选 KV 格式。请选择下列格式。'
+                en = 'The model or concurrency setting does not support this KV format. Choose a listed format.'
+                if kv == 'q4_0':
+                    zh = 'PolyStrata 的 q4_0 缓存仅支持 Inkling 2 Mini，需 Windows CUDA SM80+、单路并发并开启 Flash Attention。模型权重量化可保持不变。'
+                    en = ('PolyStrata q4_0 KV requires Inkling 2 Mini on Windows CUDA SM80+, '
+                          'concurrency 1 and Flash Attention. The model weights can stay quantized.')
+                self.check('poly_kv', 'error', zh, en, poly_kv_detail(arch, kv, allowed), 'config')
             if self.p.get('SpeculativeMode') == 'dflash2':
                 try:
                     draft = self.path(self.p['DraftModel']) if self.p.get('DraftModel') else None

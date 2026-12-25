@@ -638,12 +638,45 @@ scoring and tool continuation policy unchanged.
 
 For a first text request longer than B + R with one user message and
 optional system or developer messages, the frontend can infer a trailing
-task. It looks for a task label, a final question line or the last
-paragraph within the suffix that fits the aligned evaluation and page
-budget. It keeps the full prompt and falls back to the admissible tail
-when no boundary is found. If no tail fits, the original Query remains
+task. Inside the suffix that fits the aligned evaluation and page budget,
+it looks for a heading, a question or a request. It can walk back over
+short answer-format directives, fenced schemas and numbered lists. Only
+the start changes. The format instructions still belong to the Query.
+Adjacent unlabelled questions, requests and numbered tasks can span
+paragraphs. A separate labelled exchange, answer, quoted example or
+unrelated paragraph stops the search. For example, both questions in
+`Where is A17?\n\nWhere is B23?\n\nReturn only the codes.` contribute
+to retrieval. The fallback is the final paragraph or the whole admissible suffix.
+The full prompt stays intact. If no tail fits, the original Query remains
 in effect. An explicit `kvmem_query` always takes precedence. A reasoning
 continuation that outgrows the inferred projection drops that inference.
+
+When the caller knows where the task starts, use a character range in the
+original final user string. Set `message` to the zero-based message index,
+`start` to the first Unicode character and `end` to the exclusive end.
+Budget for page alignment, the template trailer and the reserve.
+
+For ambiguous first-turn text, [query_selector.py](../tools/polystrata/query_selector.py)
+provides an optional client experiment. Import it with `tools/polystrata`
+and the patched `backends/polystrata/terminal` on the Python path. Pass
+the tokenizer and the token IDs for the user text alone, including its
+original line breaks. Set the window to fit the available projection.
+
+```python
+from query_selector import assist_tokens
+
+request = assist_tokens(request, tokenizer, user_ids, complete, window=256)
+```
+
+The caller supplies `complete(messages)`, a local, stateless short model
+call that returns the content string. Set a timeout, disable thinking and
+limit generation to eight tokens. Use a separate conversation. Never
+call the server from its own request handler. The classifier sees a
+numbered suffix and may select only an existing nonempty line. Invalid
+output, timeout or a mismatched suffix leaves the original request intact.
+Valid numbers can still refer to the wrong line. A shared worker can lose
+prefix reuse, so run this only on eligible over-budget first turns. The
+server makes no extra model call on its own.
 
 For recall measurements, send the archive first and ask the question
 in a separate user turn in the same conversation. Check actual prefix

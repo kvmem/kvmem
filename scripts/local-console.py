@@ -33,7 +33,7 @@ from console_chat import ChatBridge, MAX_BODY
 from console_hardware import SystemHardwareSampler
 from console_radiance import enrich_props, enrich_status, enrich_hardware
 from console_memory import diagnose as diagnose_memory, validate_budget_plan
-from model_health import request_parameters, unchecked
+from model_health import poly_kv_detail, request_parameters, unchecked
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTO_BUDGET_SUPPORTED = os.name == 'nt'
@@ -1506,7 +1506,8 @@ class Controller:
                             report.update(status='blocked', can_start=False)
                             report['checks'].append({
                                 'code': 'inkling_q4_worker', 'layer': 'worker', 'status': 'error',
-                                'zh': '当前后端程序不支持 Inkling Q4_0 KV', 'en': 'Worker does not support Inkling Q4_0 KV',
+                                'zh': '当前后端程序不支持 Inkling Q4_0 KV。请选用支持该格式的 Windows CUDA 版本或更换缓存格式。',
+                                'en': 'Worker does not support Inkling Q4_0 KV. Choose a compatible Windows CUDA build or another KV format.',
                             })
                     if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
                         model['kv_types'].remove('q8_0')
@@ -1541,7 +1542,7 @@ class Controller:
                                     'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
                                     'zh': '当前后端程序不支持此模型所选 KV 格式',
                                     'en': 'This worker does not support the selected KV format for this model',
-                                    'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
+                                    'detail': poly_kv_detail(arch, selected_kv, declared_kv),
                                 })
                         if arch == 'qwen4exp' and worker.get('qwen4_dflash2') is not True:
                             report['features']['dflash2'] = 'unsupported'
@@ -1598,6 +1599,11 @@ class Controller:
                                     'detail': f'actual={arch}, supported={", ".join(map(str, lw_arches))}',
                                     'fix': 'use_legacy_recall',
                                 })
+                    # Show only choices left after architecture, concurrency and worker filtering.
+                    if isinstance(model.get('kv_types'), list):
+                        for check in report['checks']:
+                            if check.get('code') in ('poly_kv', 'poly_worker_kv', 'inkling_q4_worker'):
+                                check['detail'] = poly_kv_detail(arch, parameters.get('KvType', 'f16'), model['kv_types'])
                     worker_errors = [c for c in report['checks'] if c.get('layer') == 'worker' and c.get('status') == 'error']
                     if not worker_errors:
                         summary = [arch]

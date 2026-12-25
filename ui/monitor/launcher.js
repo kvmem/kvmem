@@ -394,11 +394,19 @@
     if(!select)return null;
     const previous=select.value;
     const checked=modelKv?.key===modelKey;
+    const notice=root.querySelector('[data-kv-change]');
+    if(notice&&!checked)notice.hidden=true;
     const detected=checked?modelKv.types:null;
     const types=Array.isArray(detected)&&detected.length?detected:kvTypes(backend,checked?null:previous);
     if([...select.options].map(option=>option.value).join(',')===types.join(','))return null;
     select.replaceChildren(...types.map(value=>make('option',{value},kvLabel(value))));
     select.value=preferredKvType(backend,checked?(modelKv.arch||''):'',types,previous);
+    if(notice&&checked&&previous&&previous!==select.value&&Array.isArray(detected)&&detected.length){
+      notice.textContent=tr(
+        `当前 ${modelKv.arch} 配置不支持 ${previous}，已切换到 ${select.value}。可选格式为 ${types.join('、')}。`,
+        `The current ${modelKv.arch} configuration does not support ${previous}. Switched to ${select.value}. Available formats include ${types.join(', ')}.`);
+      notice.hidden=false;
+    }
     return select.value!==previous?select.value:null;
   }
   function defaultBackendEfforts(backend){
@@ -1534,7 +1542,10 @@
               errors.push(tr('请选择自动调整草稿长度，填写的 token 数是上限。','Select Adaptive. The token count is a ceiling.'));
           }
         }
-        if(!(profile?.kv_formats||['f16','q8_0']).includes(format))errors.push(tr('此 worker 的分层召回不支持当前 KV 格式。','This worker does not support the selected Layerwise KV format.'));
+        const formats=profile?.kv_formats||['f16','q8_0'];
+        if(!formats.includes(format))errors.push(tr(
+          `当前后端的分层召回不支持 ${format}。${formats.length?'请选择 '+formats.join('、')+'。':'请切换到经典召回。'}`,
+          `This worker does not support ${format} for Layerwise recall. ${formats.length?'Choose from '+formats.join(', ')+'.':'Switch to Legacy recall.'}`));
         if(Number(get('Reserve')?.value)<3*Number(get('BlockTokens')?.value||32))errors.push(tr('生成预留至少需要三页。','Reserve at least three pages.'));
       }
     }
@@ -2789,7 +2800,19 @@
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
     }else{
       const kv=kvTypes(b,p.KvType);
-      const format=field(panels[0],{...p,KvType:p.KvType||kv[0]},'KvType','KV 格式','KV format','text',kv.map(v=>[v,kvLabel(v)]));
+      const kvHelp=poly?[
+        '模型权重和 KV 缓存可采用不同精度。Qwen4 可用 q8_0 或 f16。nvfp4 和分层召回的 SealKV 需 CUDA SM80+。q4_0 仅限 Inkling 2 Mini，需 Windows CUDA SM80+、单路并发和 Flash Attention。',
+        'KV precision is independent of weight quantization. Qwen4 accepts q8_0 or f16. NVFP4 and Layerwise SealKV require CUDA SM80+. Only Inkling 2 Mini accepts q4_0 on Windows CUDA SM80+ with one stream and Flash Attention.'
+      ]:n?[
+        'NInfer 的 k8v4 与 llama.cpp 的独立 K/V 缓存选项不同。Muse Glimmer 使用 bf16，并关闭快速预填充。',
+        'NInfer k8v4 differs from the separate llama.cpp K/V formats. For Muse Glimmer choose bf16 and turn off fast prefill.'
+      ]:null;
+      const format=field(panels[0],{...p,KvType:p.KvType||kv[0]},'KvType','KV 格式','KV format','text',kv.map(v=>[v,kvLabel(v)]),kvHelp);
+      if(poly||n){
+        const notice=make('p',{class:'l-wide l-muted','data-kv-change':'','aria-live':'polite',hidden:''});
+        format.addEventListener('change',()=>{notice.hidden=true;});
+        panels[0].append(notice);
+      }
       if(poly){
         format.addEventListener('change',selectSealKv);
         panels[0].append(make('p',{class:'l-wide l-muted','data-sealkv-note':'',hidden:''},tr(

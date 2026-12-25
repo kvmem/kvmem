@@ -307,7 +307,7 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         if layers and (len(gpu_ids) < 2 or len(layers) != len(gpu_ids)):
             raise ValueError('StageLayers requires one positive count per GPU and at least two GPUs')
         if p['KvType'] not in NINFER_KV:
-            raise ValueError('Unsupported NInfer KV format')
+            raise ValueError(f"Unsupported NInfer KV format {p['KvType']!r}. Choose one of {', '.join(NINFER_KV)}.")
         if p['FastPrefill'] and p['KvType'] not in ('int8', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8'):
             raise ValueError('Fast prefill requires INT8 or supported rotated KV')
         if p['VisionResidency'] == 'cpu' and not p['Vision']:
@@ -373,9 +373,11 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         k, v = aliases.get(k, k), aliases.get(v, v)
         quantized = {'q8_0', 'q5_0', 'q4_0'}
         if k not in quantized | {'f16', 'f32'} or v not in quantized | {'f16', 'f32'}:
-            raise ValueError('Unsupported llama.cpp K/V format')
+            raise ValueError(f'Unsupported llama.cpp K/V format K={k}, V={v}. '
+                             'Choose q8_0, q5_0 or q4_0 for both caches, or use f16 or f32 for both.')
         if (k in quantized) != (v in quantized):
-            raise ValueError('Cannot mix floating-point and quantized K/V')
+            raise ValueError(f'Cannot mix floating-point and quantized K/V in llama.cpp (K={k}, V={v}). '
+                             'Choose q8_0, q5_0 or q4_0 for both caches, or use f16 or f32 for both.')
         for flag, value in [('-m', p['Model']), ('--host', p['ListenHost']), ('--port', p['Port']),
             ('-c', p['Context']), ('-n', p['MaxTokens'] or -1), ('--kvmem-budget', p['Budget']),
             ('--kvmem-gen-reserve', p['Reserve']), ('-b', p['Prefill']), ('-ub', physical_prefill)]:
