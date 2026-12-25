@@ -391,7 +391,7 @@ jobs:
           }
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-            -DKVMEM_BUILD_LLAMA=OFF -DKVMEM_BUILD_SERVER_TESTS=$env:SERVER_TESTS `
+            -DKVMEM_BUILD_LLAMA=OFF "-DKVMEM_BUILD_SERVER_TESTS=$env:SERVER_TESTS" `
             -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DGGML_HIP=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --parallel 4

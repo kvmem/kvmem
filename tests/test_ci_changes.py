@@ -181,6 +181,10 @@ class ChangeRouterTest(unittest.TestCase):
         domains = changes.classify_domains(['scripts/windows/package.ps1', 'scripts/windows/test-package.ps1'])
         self.assertEqual(_enabled(domains), {'run_ci', 'run_host_core'})
 
+    def test_exl3_converter_change_routes_to_host_core(self):
+        domains = changes.classify_domains(['tools/convert-exl3-to-gguf.py', 'tests/test_exl3_tokenizer.py'])
+        self.assertEqual(_enabled(domains), {'run_ci', 'run_host_core'})
+
     def test_workflow_per_job_diff_scopes_to_edited_job_and_fails_closed_on_header(self):
         base = (
             'name: CI\n'

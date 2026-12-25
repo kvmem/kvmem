@@ -10,6 +10,7 @@ with fused 128-point Hadamard descriptors and EXL3 codebook metadata.
 Supports:
   - MuseGlimmerForConditionalGeneration (muse-glimmer)
   - LlamaForCausalLM / Qwen2ForCausalLM / Qwen3ForCausalLM (llama / qwen2 / qwen3)
+  - DFlashDraftModel / DFlash2DraftModel (dflash)
   - Bitrates: 1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8 bpw (TRL1..TRL8 + TRL1_5/2_5/3_5)
   - Codebooks: mul1 (1), mcg (2), 3inst (3)
   - Quantized token embeddings (-eb / ngram_codec) decoded to BF16 token_embd.weight
@@ -457,6 +458,8 @@ def load_tokenizer_from_hf(model_dir: str, tc: dict, writer: SimpleGGUFWriter):
 def detect_arch_and_map(cfg: dict):
     archs = cfg.get("architectures", [])
     arch0 = archs[0] if archs else ""
+    if arch0 in ("DFlashDraftModel", "DFlash2DraftModel") or "dflash_config" in cfg:
+        return "dflash", cfg, "model"
     if arch0 == "MuseGlimmerForConditionalGeneration" or cfg.get("model_type") == "muse_glimmer":
         tc = cfg.get("text_config", cfg)
         return "muse-glimmer", tc, "model.language_model"
@@ -470,10 +473,19 @@ def map_hf_linear_name(arch: str, hf_prefix: str, key_prefix: str):
     """Map HF linear prefix (without .trellis) -> GGUF base name (without .weight)."""
     if hf_prefix == "lm_head":
         return "output"
-    lp = f"{key_prefix}.layers."
-    if not hf_prefix.startswith(lp):
-        return None
-    rest = hf_prefix[len(lp):]
+    if arch == "dflash":
+        kp = f"{key_prefix}."
+        name = hf_prefix[len(kp):] if hf_prefix.startswith(kp) else hf_prefix
+        if name == "fc":
+            return "fc"
+        if not name.startswith("layers."):
+            return None
+        rest = name[len("layers."):]
+    else:
+        lp = f"{key_prefix}.layers."
+        if not hf_prefix.startswith(lp):
+            return None
+        rest = hf_prefix[len(lp):]
     dot = rest.find(".")
     if dot < 0:
         return None
@@ -494,6 +506,44 @@ def map_hf_linear_name(arch: str, hf_prefix: str, key_prefix: str):
 
 def map_hf_plain_tensor(arch: str, hf_name: str, key_prefix: str):
     """Map non-EXL3 HF tensor -> (gguf_name, target_ggml_type, add_bias)."""
+    if arch == "dflash":
+        kp = f"{key_prefix}."
+        name = hf_name[len(kp):] if hf_name.startswith(kp) else hf_name
+        top_map = {
+            "embed_tokens.weight": ("token_embd.weight", GGML_TYPE_BF16, 0.0),
+            "lm_head.weight": ("output.weight", GGML_TYPE_BF16, 0.0),
+            "d2t": ("d2t", GGML_TYPE_I32, 0.0),
+            "fc.weight": ("fc.weight", GGML_TYPE_BF16, 0.0),
+            "hidden_norm.weight": ("enc.output_norm.weight", GGML_TYPE_F32, 0.0),
+            "norm.weight": ("output_norm.weight", GGML_TYPE_F32, 0.0),
+            "candidate_selector.hidden_projection.weight": ("selector_hidden.weight", GGML_TYPE_F16, 0.0),
+            "candidate_selector.predecessor_codebook": ("selector_predecessor.weight", GGML_TYPE_BF16, 0.0),
+            "candidate_selector.successor_codebook": ("selector_successor.weight", GGML_TYPE_BF16, 0.0),
+        }
+        if name in top_map:
+            return top_map[name]
+        if not name.startswith("layers."):
+            return None
+        rest = name[len("layers."):]
+        dot = rest.find(".")
+        if dot < 0:
+            return None
+        bid = rest[:dot]
+        sub = rest[dot + 1:]
+        layer_map = {
+            "input_layernorm.weight": (f"blk.{bid}.attn_norm.weight", GGML_TYPE_F32, 0.0),
+            "post_attention_layernorm.weight": (f"blk.{bid}.ffn_norm.weight", GGML_TYPE_F32, 0.0),
+            "self_attn.q_norm.weight": (f"blk.{bid}.attn_q_norm.weight", GGML_TYPE_F32, 0.0),
+            "self_attn.k_norm.weight": (f"blk.{bid}.attn_k_norm.weight", GGML_TYPE_F32, 0.0),
+            "self_attn.q_proj.bias": (f"blk.{bid}.attn_q.bias", GGML_TYPE_F32, 0.0),
+            "self_attn.k_proj.bias": (f"blk.{bid}.attn_k.bias", GGML_TYPE_F32, 0.0),
+            "self_attn.v_proj.bias": (f"blk.{bid}.attn_v.bias", GGML_TYPE_F32, 0.0),
+            "attention_conv.base_kernel": (f"blk.{bid}.attn_conv_base", GGML_TYPE_F32, 0.0),
+            "attention_conv.kernel_projection.weight": (f"blk.{bid}.attn_conv_proj.weight", GGML_TYPE_F16, 0.0),
+            "mlp_conv.base_kernel": (f"blk.{bid}.ffn_conv_base", GGML_TYPE_F32, 0.0),
+            "mlp_conv.kernel_projection.weight": (f"blk.{bid}.ffn_conv_proj.weight", GGML_TYPE_F16, 0.0),
+        }
+        return layer_map.get(sub)
     if hf_name == f"{key_prefix}.embed_tokens.weight":
         return ("token_embd.weight", GGML_TYPE_BF16, 0.0)
     if hf_name == "lm_head.weight":
@@ -608,6 +658,16 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
     print(f"Detected arch={arch}, key_prefix={key_prefix}, layers={tc['num_hidden_layers']}", flush=True)
 
     st = SafetensorsIndex(model_dir)
+    try:
+        _convert_loaded(model_dir, arch, tc, key_prefix, st, out_path, ref_gguf=ref_gguf, name=name)
+    finally:
+        st.close()
+
+
+def _convert_loaded(model_dir: str, arch: str, tc: dict, key_prefix: str, st: SafetensorsIndex, out_path: str, ref_gguf: str | None = None, name: str | None = None):
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     writer = SimpleGGUFWriter(out_path)
 
     # 1. Architecture metadata
@@ -646,12 +706,53 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
         else:
             swa_pat = [(i % 4) != 3 for i in range(n_layer)]
         writer.add_array(f"{arch}.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat)
+    elif arch == "dflash":
+        dc = tc.get("dflash_config")
+        if not isinstance(dc, dict) or not dc.get("target_layer_ids"):
+            raise ValueError("DFlash config.json requires dflash_config.target_layer_ids")
+        writer.add_bool(f"{arch}.attention.causal", bool(tc.get("is_causal", False)))
+        if tc.get("hidden_act") is not None:
+            writer.add_string(f"{arch}.hidden_activation", str(tc["hidden_act"]))
+        if tc.get("final_logit_softcapping") is not None:
+            writer.add_float32(f"{arch}.final_logit_softcapping", float(tc["final_logit_softcapping"]))
+        if tc.get("output_multiplier") is not None:
+            writer.add_float32(f"{arch}.logit_scale", float(tc["output_multiplier"]))
+        if dc.get("block_size") is not None:
+            writer.add_uint32(f"{arch}.block_size", int(dc["block_size"]))
+        for cfg_key, kv_key in (
+            ("conv_kernel_size", f"{arch}.conv_kernel_size"),
+            ("conv_group_size", f"{arch}.conv_group_size"),
+            ("selector_rank", f"{arch}.selector_rank"),
+            ("selector_top_k", f"{arch}.selector_top_k"),
+        ):
+            if dc.get(cfg_key) is not None:
+                writer.add_uint32(kv_key, int(dc[cfg_key]))
+        # llama.cpp DFlashModel adds +1 to HuggingFace 0-based target_layer_ids
+        extract_layers = [int(i) + 1 for i in dc["target_layer_ids"]]
+        writer.add_array(f"{arch}.target_layers", GGUF_TYPE_UINT32, extract_layers)
+        if tc.get("use_sliding_window") and tc.get("sliding_window"):
+            writer.add_uint32(f"{arch}.attention.sliding_window", int(tc["sliding_window"]))
+            layer_types = tc.get("layer_types") or ["sliding_attention"] * n_layer
+            writer.add_array(
+                f"{arch}.attention.sliding_window_pattern",
+                GGUF_TYPE_BOOL,
+                [lt == "sliding_attention" for lt in layer_types],
+            )
 
     # 2. Tokenizer metadata
     if ref_gguf:
         copy_tokenizer_kvs_from_ref_gguf(ref_gguf, writer, arch=arch)
+    elif arch == "dflash" and not os.path.exists(os.path.join(model_dir, "tokenizer.json")):
+        raise FileNotFoundError(
+            "DFlash checkpoint has no tokenizer.json; pass --ref-gguf pointing to the target or reference draft GGUF"
+        )
     else:
         load_tokenizer_from_hf(model_dir, tc, writer)
+
+    if arch == "dflash":
+        mask_id = tc.get("dflash_config", {}).get("mask_token_id")
+        if mask_id is not None and not any(k == "tokenizer.ggml.mask_token_id" for k, _, _ in writer.kvs):
+            writer.add_uint32("tokenizer.ggml.mask_token_id", int(mask_id))
 
     # 3. Discover EXL3 trellis tensors
     trellis_prefixes = sorted(
@@ -779,11 +880,16 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
             lambda p=ngram_embed_pref, h=n_embd: dequant_exl3_ngram_embed_to_bf16(st, p, h),
         )
         plain_count += 1
+    exl3_prefix_set = {p for p, *_ in exl3_entries}
     for hf_name in sorted(st.tensor_to_file.keys()):
         if hf_name.endswith((".trellis", ".signs", ".suh", ".svh", ".su", ".sv", ".mul1", ".mcg")):
             continue
+        if hf_name.endswith(".scale") and hf_name[:-len(".scale")] in exl3_prefix_set:
+            continue
         mapped = map_hf_plain_tensor(arch, hf_name, key_prefix)
         if mapped is None:
+            if arch == "dflash":
+                raise ValueError(f"Unsupported plain tensor '{hf_name}' in DFlash checkpoint")
             continue
         gguf_name, target_type, add_bias = mapped
         meta = st.meta(hf_name)
@@ -794,12 +900,17 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
         for d in shape_hf:
             numel *= d
 
-        if target_type == GGML_TYPE_BF16 and dtype_hf == "BF16" and add_bias == 0.0:
-            writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_BF16, numel * 2, (lambda n=hf_name: st.read_bytes(n)))
-        elif target_type == GGML_TYPE_BF16 and dtype_hf == "F16" and add_bias == 0.0:
-            writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F16, numel * 2, (lambda n=hf_name: st.read_bytes(n)))
-        elif target_type == GGML_TYPE_BF16 and dtype_hf == "F32" and add_bias == 0.0:
-            writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4, (lambda n=hf_name: st.read_bytes(n)))
+        if target_type in (GGML_TYPE_BF16, GGML_TYPE_F16) and add_bias == 0.0:
+            if dtype_hf == "BF16":
+                writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_BF16, numel * 2, (lambda n=hf_name: st.read_bytes(n)))
+            elif dtype_hf == "F16":
+                writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F16, numel * 2, (lambda n=hf_name: st.read_bytes(n)))
+            elif dtype_hf == "F32":
+                writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4, (lambda n=hf_name: st.read_bytes(n)))
+            else:
+                raise ValueError(f"Unsupported plain dtype {dtype_hf} for {hf_name}")
+        elif target_type == GGML_TYPE_I32 and dtype_hf == "I32" and add_bias == 0.0:
+            writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_I32, numel * 4, (lambda n=hf_name: st.read_bytes(n)))
         elif target_type == GGML_TYPE_F32:
             if dtype_hf == "BF16":
                 writer.add_tensor(gguf_name, ne_ggml, GGML_TYPE_F32, numel * 4,
@@ -816,11 +927,15 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
             raise ValueError(f"Unsupported conversion {dtype_hf} -> {target_type} for {hf_name}")
         plain_count += 1
 
-    # Sanity check: ensure required embedding and output tensors are present
+    # Sanity check: ensure required tensors are present
     written_names = {t[0] for t in writer.tensors}
-    assert "token_embd.weight" in written_names, "Missing required tensor 'token_embd.weight' in converted GGUF"
-    if not tc.get("tie_word_embeddings", False):
-        assert "output.weight" in written_names, "Missing required tensor 'output.weight' in converted GGUF"
+    if arch == "dflash":
+        for req in ("fc.weight", "enc.output_norm.weight", "output_norm.weight"):
+            assert req in written_names, f"Missing required DFlash tensor '{req}' in converted GGUF"
+    else:
+        assert "token_embd.weight" in written_names, "Missing required tensor 'token_embd.weight' in converted GGUF"
+        if not tc.get("tie_word_embeddings", False):
+            assert "output.weight" in written_names, "Missing required tensor 'output.weight' in converted GGUF"
 
     # 6. Synthesize Muse Glimmer QK-norm weights (absorb qk_scale_factor)
     if arch == "muse-glimmer":
@@ -834,12 +949,11 @@ def convert(model_dir: str, out_path: str, ref_gguf: str | None = None, name: st
 
     print(f"Writing GGUF to {out_path} ({len(writer.tensors)} tensors, {len(writer.kvs)} KVs)...", flush=True)
     writer.write()
-    st.close()
     print(f"DONE: {out_path} ({os.path.getsize(out_path) / 1e9:.2f} GB)", flush=True)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Convert ExLlamaV3 safetensors to llama.cpp GGUF (GGML_TYPE_TRL1..6)")
+    ap = argparse.ArgumentParser(description="Convert ExLlamaV3 safetensors to llama.cpp GGUF (GGML_TYPE_TRL1..8)")
     ap.add_argument("model_dir", help="Path to EXL3 HuggingFace checkpoint directory")
     ap.add_argument("-o", "--output", required=True, help="Output .gguf file path")
     ap.add_argument("--ref-gguf", default=None,
