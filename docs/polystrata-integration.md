@@ -642,7 +642,11 @@ task. Inside the suffix that fits the aligned evaluation and page budget,
 it looks for a heading, a question or a request. It can walk back over
 short answer-format directives, fenced schemas and numbered lists. Only
 the start changes. The format instructions still belong to the Query.
-The fallback is the final paragraph or the whole admissible suffix.
+Adjacent unlabelled questions, requests and numbered tasks can span
+paragraphs. A separate labelled exchange, answer, quoted example or
+unrelated paragraph stops the search. For example, both questions in
+`Where is A17?\n\nWhere is B23?\n\nReturn only the codes.` contribute
+to retrieval. The fallback is the final paragraph or the whole admissible suffix.
 The full prompt stays intact. If no tail fits, the original Query remains
 in effect. An explicit `kvmem_query` always takes precedence. A reasoning
 continuation that outgrows the inferred projection drops that inference.

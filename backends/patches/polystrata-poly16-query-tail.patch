@@ -1,8 +1,8 @@
 diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
-index 1877042e..5dd56b79 100644
+index 1877042e..9b184a70 100644
 --- a/terminal/serve/kvmem.py
 +++ b/terminal/serve/kvmem.py
-@@ -344,23 +344,106 @@ def _bounds(service, original, first, last, ids, tokenize=None):
+@@ -344,23 +344,126 @@ def _bounds(service, original, first, last, ids, tokenize=None):
  
  # The frontend knows text and the worker knows which aligned interval it can
  # project atomically. Keep the full prompt and change only implicit Query metadata.
@@ -31,11 +31,41 @@ index 1877042e..5dd56b79 100644
 +_ANSWER = re.compile(r"^(?:a|answer|assistant|答案|回答|助手)[ \t]*[:：]", re.I)
 +_TARGET = re.compile(r"\b(?:for|of|about|from)\b|关于|对应的", re.I)
 +_QUESTION_OPEN = re.compile(r"^(?:what|which|who|whose|when|why|where|how|can|could|did|does|is|are)\b", re.I)
++
++
++_NUMBERED_TASK = re.compile(
++    r"^(?:(?:task|question|q)[ \t]*\d+|(?:任务|问题)[ \t]*[一二三四五六七八九十\d]+)[ \t]*[:：.)、]", re.I,
++)
++
++
++def _request_group_start(text, lines, i):
++    """Include adjacent questions in this turn, never a previous labelled exchange."""
++    while i:
++        pos, line = lines[i - 1]
++        if not line or _ANSWER.match(line) or line.startswith(">"):
++            break
++        if _TASK_LABEL.match(line):
++            # A standalone heading or a wrapped question introduces this group.
++            # A complete labelled question starts a different exchange.
++            if _TASK_LABEL.fullmatch(line) or (
++                not line.endswith(("?", "？", ".", "。", "!", "！"))
++                and not _PARAGRAPH.search(text, pos, lines[i][0])
++            ):
++                return pos
++            break
++        if (_QUESTION_OPEN.match(line) and not line.endswith(("?", "？", ".", "。", "!", "！"))
++                and not _PARAGRAPH.search(text, pos, lines[i][0])):
++            i -= 1
++            continue
++        if not (line.endswith(("?", "？")) or _REQUEST_LINE.match(line) or _NUMBERED_TASK.match(line)):
++            break
++        i -= 1
++    return lines[i][0]
  
  
  def _task_start(text):
 -    """Last labelled task, standalone question or paragraph in the admitted tail."""
-+    """Locate the last request inside the already admitted projection."""
++    """Locate the final group of requests inside the admitted projection."""
      text = text.rstrip()
      paragraph = 0
      for match in _PARAGRAPH.finditer(text):
@@ -88,18 +118,8 @@ index 1877042e..5dd56b79 100644
 +            if line.endswith(("?", "？")):
 +                return lines[first][0]
 +            break
-+        elif line.endswith(("?", "？")) or _REQUEST_LINE.match(line):
-+            # A separate heading may introduce an unlabelled request.
-+            if i and lines[i - 1][1] and _TASK_LABEL.fullmatch(lines[i - 1][1]):
-+                return lines[i - 1][0]
-+            # Retain an unfinished question opener across a hard line wrap.
-+            if i and lines[i - 1][1]:
-+                prev, opener = lines[i - 1]
-+                if ((_TASK_LABEL.match(opener) or _QUESTION_OPEN.match(opener))
-+                        and not opener.endswith(("?", "？", ".", "。", "!", "！"))
-+                        and not _PARAGRAPH.search(text, prev, pos)):
-+                    return prev
-+            return pos
++        elif line.endswith(("?", "？")) or _REQUEST_LINE.match(line) or _NUMBERED_TASK.match(line):
++            return _request_group_start(text, lines, i)
 +        elif not _FORMAT_LINE.match(line) or _TARGET.search(line):
 +            break
 +        i -= 1

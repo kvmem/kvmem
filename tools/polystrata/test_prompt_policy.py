@@ -313,6 +313,44 @@ class SingleTurnQuery(unittest.TestCase):
             with self.subTest(task=task):
                 self.assertEqual(self.query(self.prepare("x" * 900 + "\n" + task)), task)
 
+    def test_parallel_requests_keep_every_target_in_the_admitted_tail(self):
+        self.engine.info["max_evaluation_tokens"] = 256
+        for task in (
+            "Which route for A17?\n\nWhich route for B23?\n\nReturn only the codes.",
+            "A17 的路线是什么？\r\n\r\nB23 的路线是什么？\r\n\r\n只返回编号。\r\n\r\n不要解释。",
+            "Who owns A17?\nWhere is B23?\n\nWhen did C42 arrive?",
+            "Find the route for A17.\n\nList the stops for B23.\n\nNo markdown.",
+            "请查找 A17 的编号。\n\n请列出 B23 的路线。\n\n只返回编号。",
+            "Task 1: Check A17.\n\nTask 2: Check B23.\n\nReturn only the codes.",
+            "问题一：查找 A17。\n\n问题二：查找 B23。\n\n不要解释。",
+            "What was assigned\nto A17?\n\nWhat was assigned\nto B23?",
+            "Which route for A17?\n\nWhich route for B23?\n\nOutput format:\n```json\n{}\n```",
+        ):
+            with self.subTest(task=task):
+                prefix = "x" * 900 + "\n\n"
+                text = prefix + task
+                auto = self.prepare(text)
+                explicit = self.prepare(text, kvmem_query=dict(
+                    message=0, start=len(prefix), end=len(text)))
+                self.assertEqual(self.query(auto), task)
+                self.assertEqual(auto.kvmem_query, explicit.kvmem_query)
+                self.assertEqual(auto, explicit)
+                self.assertLessEqual(len(auto) - auto.kvmem_query[0] // 32 * 32, 256)
+
+    def test_parallel_requests_stop_at_history_and_explicit_overrides_win(self):
+        self.engine.info["max_evaluation_tokens"] = 256
+        task = "What is A17?\n\nWhat is B23?"
+        for prior in ("Answer: Old?", "Question: archived?", "Previous material.",
+                      "> What is the example?", "~~~\nWho is fake?\n~~~"):
+            with self.subTest(prior=prior):
+                text = "x" * 900 + "\n\n" + prior + "\n\n" + task
+                auto = self.prepare(text)
+                self.assertEqual(self.query(auto), task)
+                last = self.prepare(text, kvmem_query=dict(
+                    message=0, start=text.index("What is B23?"), end=len(text)))
+                self.assertEqual(self.query(last), "What is B23?")
+                self.assertEqual(last, auto)
+
     def test_do_not_cross_another_task_or_unrelated_history(self):
         prefix = "x" * 900 + "\nQuestion: archived?\n\n"
         for tail, expected in [
