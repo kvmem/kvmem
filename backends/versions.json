@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "8c891e64a702aa9bec73fbbe55eca6958b2ab879",
+    "patched_tree": "fe2ab11264ce4150e2bc69dfb700dd2b89cf85ed",
     "patches": [
       {
         "id": "kvmem",
@@ -174,13 +174,13 @@
       {
         "id": "exl3-hip",
         "path": "backends/patches/llamacpp-exl3-hip.patch",
-        "sha256": "e42295e0d9b7678e823cfc3fc4f8dc1ebe207eefb1a4c8e13b0e1aba4bcb38d0",
+        "sha256": "f072e56c2073b9d41e9527cfc933cf867eb5b18049e650c09d45f8107cedf812",
         "requires": [
           "exl3-v2",
           "glimmer-qsa-hip"
         ],
-        "after_tree": "8c891e64a702aa9bec73fbbe55eca6958b2ab879",
-        "source": "Add native HIP/ROCm EXL3 + NariQ trellis kernels (ggml-trellis-hip) for AMD RDNA3 (gfx1101) and RDNA4 (gfx1201) across all 11 half-bitrates and 4 codebooks, routing rows 1..4 to Wave32 v_dot2 and rows >= 5 to WMMA tq_gemm (TT=16/32/64) with 4*sms split-K occupancy, safe on multi-arch builds."
+        "after_tree": "fe2ab11264ce4150e2bc69dfb700dd2b89cf85ed",
+        "source": "Add native HIP/ROCm EXL3 + NariQ trellis kernels (ggml-trellis-hip) and kvmem-exl3-hip-parity-test for AMD RDNA3 (gfx1101) and RDNA4 (gfx1201) across all 11 half-bitrates and 4 codebooks, routing rows 1..4 to Wave32 v_dot2 and rows >= 5 to WMMA tq_gemm (TT=16/32/64) with 4*sms split-K occupancy, safe on multi-arch builds."
       }
     ]
   },
