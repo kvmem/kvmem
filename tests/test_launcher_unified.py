@@ -171,6 +171,7 @@ class UnifiedPackageTests(unittest.TestCase):
         self.assertTrue((out / 'scripts/windows/start-ninfer.ps1').is_file())
         self.assertEqual((out / 'workers/ninfer/ninfer-kvmem-server.exe').read_bytes(), b'NINFER-WORKER-BYTES')
         self.assertEqual((out / 'ui/dist/monitor/launcher.js').read_bytes(), (out / 'ui/monitor/launcher.js').read_bytes())
+        self.assertEqual((out / 'ui/dist/monitor/launcher.css').read_bytes(), (out / 'ui/monitor/launcher.css').read_bytes())
         self.assertIn('NInfer', (out / 'README.md').read_text(encoding='utf-8'))
         with patch.object(update_check, 'current_platform', return_value='windows'):
             self.assertEqual(update_check.detect_channel(out), 'windows-x64-nvidia-unified')
@@ -232,6 +233,32 @@ class UnifiedPackageTests(unittest.TestCase):
         with patch.object(update_check, 'current_platform', return_value='windows'):
             self.assertEqual(update_check.detect_channel(out), 'windows-x64-nvidia-unified')
 
+    def test_alternate_ui_manifest_path_supported_in_console_build(self):
+        poly_files = _base_poly_files(gpu_backend='cuda', cuda_major=12)
+        ui_bytes = poly_files.pop('ui/dist/ui-build.json')
+        poly_files.pop('ui/dist/index.html')
+        poly_files['workers/share/kvmem/ui/ui-build.json'] = ui_bytes
+        poly_files['workers/share/kvmem/ui/index.html'] = b'<html>chat</html>'
+        llama_files = {
+            'VERSION': b'0.21.0\n',
+            'BUILD-INFO.json': _json_bytes({'backend': 'llamacpp', 'gpu_backend': 'cuda'}),
+            'bin/llama-kvmem-server.exe': b'LLAMA-CUDA12',
+            'bin/cublas64_12.dll': b'CUBLAS-12',
+            'bin/cublasLt64_12.dll': b'CUBLASLT-12',
+        }
+        poly_zip = self.tmp / 'poly-alt-ui.zip'
+        llama_zip = self.tmp / 'llama-alt-ui.zip'
+        poly_sha = _make_zip(poly_zip, 'poly', poly_files)
+        llama_sha = _make_zip(llama_zip, 'llama', llama_files)
+        out = self.tmp / 'out-alt-ui'
+        self._run_prepare([
+            '--llamacpp-zip', str(llama_zip), '--llamacpp-sha256', llama_sha,
+            '--polystrata-zip', str(poly_zip), '--polystrata-sha256', poly_sha,
+            '--output-dir', str(out), '--version', '0.21.0', '--launcher-source', str(ROOT),
+        ])
+        console_meta = json.loads((out / 'console-build.json').read_text(encoding='utf-8'))
+        self.assertEqual(console_meta['chat_manifest_sha256'], _digest(ui_bytes))
+
     def test_llamacpp_polystrata_amd_hip_rocm_dedup_both_layouts(self):
         poly_files = _base_poly_files(
             gpu_backend='hip', include_console_build=False,
@@ -252,6 +279,10 @@ class UnifiedPackageTests(unittest.TestCase):
             'workers/llamacpp/rocblas.dll': b'ROCBLAS-10.2',
             'workers/llamacpp/rocm/bin/rocblas/library/TensileLibrary_gfx1201.co': b'ROCBLAS-GFX1201',
             'workers/llamacpp/rocm/.kpack/blas_lib_gfx1201.kpack': b'KPACK-GFX1201',
+            'workers/llamacpp/rocm/bin/extra_llama_rocm.dll': b'EXTRA-LLAMA-ROCM-DLL',
+            'workers/llamacpp/rocblas/library/TensileLibrary_llama_only_gfx1201.co': b'LLAMA-ONLY-TENSILE',
+            'workers/llamacpp/hipblaslt/library/gfx1201/llama_only_lt.co': b'LLAMA-ONLY-LT',
+            'workers/llamacpp/.kpack/llama_only.kpack': b'LLAMA-ONLY-KPACK',
             'licenses/ExLlamaV3-MIT.txt': b'exl3 license\n',
         }
         poly_zip = self.tmp / 'poly-hip.zip'
@@ -278,10 +309,15 @@ class UnifiedPackageTests(unittest.TestCase):
                 self.assertTrue((out / expected_rocm_dir / 'bin/hipblas.dll').is_file())
                 self.assertTrue((out / expected_rocm_dir / 'bin/rocblas/library/TensileLibrary_gfx1201.co').is_file())
                 self.assertTrue((out / expected_rocm_dir / '.kpack/blas_lib_gfx1201.kpack').is_file())
-                # Deduplicated out of workers/llamacpp, while System32-shadow DLLs & VC++ CRT remain beside exe.
+                # Overlapping ROCm files are deduplicated, while non-overlapping llamacpp-unique ROCm files are preserved!
                 self.assertFalse((out / 'workers/llamacpp/hipblas.dll').exists())
                 self.assertFalse((out / 'workers/llamacpp/rocblas.dll').exists())
-                self.assertFalse((out / 'workers/llamacpp/rocm').exists())
+                self.assertFalse((out / 'workers/llamacpp/rocm/bin/rocblas/library/TensileLibrary_gfx1201.co').exists())
+                self.assertFalse((out / 'workers/llamacpp/rocm/.kpack/blas_lib_gfx1201.kpack').exists())
+                self.assertEqual((out / 'workers/llamacpp/rocm/bin/extra_llama_rocm.dll').read_bytes(), b'EXTRA-LLAMA-ROCM-DLL')
+                self.assertEqual((out / 'workers/llamacpp/rocblas/library/TensileLibrary_llama_only_gfx1201.co').read_bytes(), b'LLAMA-ONLY-TENSILE')
+                self.assertEqual((out / 'workers/llamacpp/hipblaslt/library/gfx1201/llama_only_lt.co').read_bytes(), b'LLAMA-ONLY-LT')
+                self.assertEqual((out / 'workers/llamacpp/.kpack/llama_only.kpack').read_bytes(), b'LLAMA-ONLY-KPACK')
                 self.assertEqual((out / 'workers/llamacpp/llama-kvmem-server.exe').read_bytes(), b'LLAMA-HIP-SERVER')
                 for shadow in ('amdhip64_7.dll', 'amd_comgr.dll', 'rocm_kpack.dll', 'msvcp140.dll'):
                     self.assertTrue((out / 'workers/llamacpp' / shadow).is_file(), shadow)

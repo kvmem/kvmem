@@ -165,6 +165,33 @@ def draft_vocab_path(value, source, metadata):
     return path
 
 
+def _worker_supports_query_peak_percent(worker_path):
+    """Return False only when a runnable strata-poly binary prints --help without --kvmem-query-peak-percent."""
+    env = dict(os.environ)
+    worker_dir = Path(worker_path).parent
+    subdir = 'bin' if os.name == 'nt' else 'lib'
+    rocm_dirs = [worker_dir / 'rocm' / subdir, worker_dir.parent.parent / 'runtime' / 'rocm' / subdir]
+    if env.get('ROCM_PATH'):
+        rocm_dirs.insert(0, Path(env['ROCM_PATH']) / subdir)
+    prepend = [str(p) for p in rocm_dirs if p.is_dir()]
+    if prepend:
+        path_key = 'PATH' if os.name == 'nt' else 'LD_LIBRARY_PATH'
+        existing = env.get(path_key, '')
+        env[path_key] = os.pathsep.join(prepend + ([existing] if existing else []))
+    try:
+        run = subprocess.run(
+            [str(worker_path), '--help'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10, env=env,
+            **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    text = (run.stdout or '') + '\n' + (run.stderr or '')
+    if not text.strip() or ('--kvmem-' not in text and '--model' not in text):
+        return True
+    return '--kvmem-query-peak-percent' in text
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "worker", "model"):
@@ -596,7 +623,14 @@ def main():
                    "--kvmem-query-max-tokens",str(args.query_max_tokens),
                    "--kvmem-query-replay-max-tokens",str(args.replay_max_tokens),
                    "--kv","fp16" if args.kv_type=="f16" else args.kv_type]
-    worker_args += ["--kvmem-query-peak-percent", str(peak_percent)]
+    if args.dry_run or _worker_supports_query_peak_percent(args.worker):
+        worker_args += ["--kvmem-query-peak-percent", str(peak_percent)]
+    elif peak_percent in (0, 50):
+        print("WARNING: PolyStrata worker does not support --kvmem-query-peak-percent; omitting query peak quota flag "
+              "(update strata-poly to poly.16+ for query peak quota).", file=sys.stderr)
+    else:
+        parser.error("this PolyStrata worker does not support custom --query-peak-percent; "
+                     "update strata-poly to poly.16+ or leave the default")
     if args.legacy_tool_replay is not None:
         worker_args += ["--kvmem-legacy-tool-replay", str(args.legacy_tool_replay)]
     if seal:

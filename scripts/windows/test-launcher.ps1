@@ -104,6 +104,39 @@ public class ArgvEcho {
         Check $failed 'occupied port must fail'
         Check $listener.Server.IsBound 'existing listener must survive'
     } finally { $listener.Stop() }
+    # Verify switch parameters serialize as JSON booleans (never {"IsPresent": false}) for PolyStrata Legacy
+    $polyDir = Join-Path $temp 'poly-legacy-check'
+    $polySrc = Join-Path $polyDir 'backends/polystrata/terminal/serve'
+    $null = New-Item -ItemType Directory -Path $polySrc -Force
+    [IO.File]::WriteAllText((Join-Path $polySrc 'server.py'), '')
+    [IO.File]::WriteAllText((Join-Path $polySrc 'kvmem.py'), '')
+    $polyWorker = Join-Path $polyDir 'strata-poly.exe'
+    [IO.File]::WriteAllText($polyWorker, 'fixture')
+    $polyTok = Join-Path $polyDir 'tok'
+    $null = New-Item -ItemType Directory -Path $polyTok -Force
+    foreach ($tf in @('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja')) {
+        [IO.File]::WriteAllText((Join-Path $polyTok $tf), '{}')
+    }
+    $polyCfg = Join-Path $polyDir 'cfg.json'
+    $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+    @{
+        Backend = 'polystrata'
+        Model = $model
+        Worker = $polyWorker
+        PolystrataSource = (Join-Path $polyDir 'backends/polystrata')
+        Tokenizer = $polyTok
+        Gpu = 'GPU-00000000-0000-0000-0000-000000000001'
+        RecallStrategy = 'legacy'
+        Lrfu = $false
+        QueryPeakPercent = 50
+        SpeculativeMode = 'none'
+        KvType = 'q8_0'
+    } | ConvertTo-Json | Set-Content -LiteralPath $polyCfg -Encoding UTF8
+    $polyPlan = & (Join-Path $PSScriptRoot 'describe-launch-json.ps1') -BackendRoot $repoRoot -ConfigFile $polyCfg | ConvertFrom-Json
+    Check ($polyPlan.effective_parameters.Lrfu -is [bool] -and $polyPlan.effective_parameters.Lrfu -eq $false) 'PolyStrata Legacy Lrfu switch must serialize as boolean false'
+    Check ($polyPlan.effective_parameters.DryRun -is [bool] -and $polyPlan.effective_parameters.DryRun -eq $true) 'PolyStrata DryRun switch must serialize as boolean true'
+    Check ($polyPlan.native_argv -contains '--kvmem-query-peak-percent') 'PolyStrata Legacy plan must include --kvmem-query-peak-percent'
+
     Write-Output 'Windows launcher: recipes, validation and port ownership passed'
 } finally {
     $resolved = [IO.Path]::GetFullPath($temp)

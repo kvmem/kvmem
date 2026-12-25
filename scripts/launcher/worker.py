@@ -5,8 +5,84 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 from .recall import SEALKV_FORMATS, require_recall_features, resource_defaults, token_constraints, mtp_history_default
+
+
+def pe_gpu_backend(executable):
+    """Return 'hip', 'cuda', or None from a Windows PE executable's import table."""
+    if os.name != 'nt' or not executable:
+        return None
+    try:
+        path = Path(executable)
+        if not path.is_file():
+            return None
+        with path.open('rb') as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b'MZ':
+                return None
+            pe_off = struct.unpack_from('<I', dos, 60)[0]
+            f.seek(pe_off)
+            sig = f.read(24)
+            if len(sig) < 24 or sig[:4] != b'PE\0\0':
+                return None
+            num_sections = struct.unpack_from('<H', sig, 6)[0]
+            opt_size = struct.unpack_from('<H', sig, 20)[0]
+            if not 1 <= num_sections <= 128 or not 120 <= opt_size <= 4096:
+                return None
+            opt = f.read(opt_size)
+            if len(opt) < opt_size:
+                return None
+            magic = struct.unpack_from('<H', opt, 0)[0]
+            dd_off = 112 if magic == 0x20B else (96 if magic == 0x10B else None)
+            if dd_off is None or dd_off + 16 > len(opt):
+                return None
+            imp_rva, _imp_size = struct.unpack_from('<II', opt, dd_off + 8)
+            if not imp_rva:
+                return None
+            sections = []
+            for _ in range(num_sections):
+                sec = f.read(40)
+                if len(sec) < 40:
+                    return None
+                vsize, vrva, raw_size, raw_ptr = struct.unpack_from('<IIII', sec, 8)
+                sections.append((vrva, max(vsize, raw_size), raw_ptr, raw_size))
+
+            def rva_to_off(rva):
+                for vrva, span, raw_ptr, raw_size in sections:
+                    if vrva <= rva < vrva + span and (rva - vrva) < raw_size:
+                        return raw_ptr + (rva - vrva)
+                return None
+
+            imp_off = rva_to_off(imp_rva)
+            if imp_off is None:
+                return None
+            has_hip = has_cuda = False
+            for i in range(512):
+                f.seek(imp_off + i * 20)
+                desc = f.read(20)
+                if len(desc) < 20 or desc == b'\0' * 20:
+                    break
+                name_rva = struct.unpack_from('<I', desc, 12)[0]
+                if not name_rva:
+                    continue
+                name_off = rva_to_off(name_rva)
+                if name_off is None:
+                    continue
+                f.seek(name_off)
+                dll = f.read(256).split(b'\0', 1)[0].decode('ascii', errors='ignore').lower()
+                if dll.startswith(('amdhip64', 'hipblas')):
+                    has_hip = True
+                elif dll.startswith(('cublas64_', 'cudart64_')) or dll == 'nvcuda.dll':
+                    has_cuda = True
+            if has_hip and not has_cuda:
+                return 'hip'
+            if has_cuda and not has_hip:
+                return 'cuda'
+            return None
+    except (OSError, struct.error):
+        return None
 
 
 def strategy_profile(capabilities, selected):
@@ -69,6 +145,9 @@ def probe_worker(worker, backend, environment=None):
         candidates = [path.parent / 'rocm']
         if path.parent.parent.name.lower() == 'workers':
             pkg = path.parent.parent.parent
+            cuda_dir = pkg / 'runtime' / 'cuda'
+            if os.name == 'nt' and cuda_dir.is_dir():
+                rocm_bins.append(str(cuda_dir))
             candidates.append(pkg / 'runtime' / 'rocm')
             if backend == 'llamacpp':
                 candidates.append(pkg / 'workers' / 'polystrata' / 'rocm')

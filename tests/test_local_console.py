@@ -1907,6 +1907,137 @@ class ConsoleTests(unittest.TestCase):
         finally:
             server.shutdown(); server.server_close(); thread.join()
 
+    def test_worker_is_hip_capabilities_and_platform_override(self):
+        root = Path(self.tmp.name)
+        wdir = root / 'workers/llamacpp'; wdir.mkdir(parents=True)
+        worker = wdir / 'llama-kvmem-server.exe'; worker.touch()
+        self.assertTrue(self.controller._worker_is_hip('polystrata', str(worker), {'RocmPath': '/opt/rocm'}, platform='linux'))
+        self.assertTrue(self.controller._worker_is_hip('llamacpp', str(worker), {'RocmPath': '/opt/rocm'}, platform='linux'))
+        self.assertFalse(self.controller._worker_is_hip('llamacpp', str(worker), {}, platform='linux'))
+        self.assertTrue(self.controller._worker_is_hip('polystrata', str(worker), {}, {'gpu_backend': 'hip'}))
+        self.assertFalse(self.controller._worker_is_hip('polystrata', str(worker), {}, {'gpu_backend': 'cuda'}))
+
+    def test_dual_gpu_hip_monitor_override_and_linux_cuda_guard(self):
+        import copy
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        upstream_snap = {'hardware': {'gpus': [{'name': 'NVIDIA RTX 3080 Ti', 'vendor': 'nvidia', 'uuid': 'GPU-nv'}]}}
+
+        class MockUpstream(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_GET(self):
+                if self.path == '/props':
+                    body = json.dumps({'execution': {}}).encode('utf-8')
+                elif self.path == '/api/monitor/snapshot':
+                    body = json.dumps(upstream_snap).encode('utf-8')
+                else:
+                    body = b'{}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), MockUpstream)
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+        self.addCleanup(lambda: (upstream.shutdown(), upstream.server_close(), up_thread.join()))
+
+        amd_gpu = {'name': 'AMD Radeon RX 9070 XT', 'vendor': 'amd', 'hip_ordinal': 0,
+                   'uuid': 'GPU-' + '3' * 32, 'pci_bus_id': '0000:24:00.0',
+                   'total_bytes': 16 * 1024**3, 'used_bytes': 4 * 1024**3, 'utilization_percent': 42.0}
+        state = {
+            'url': f'http://127.0.0.1:{upstream.server_port}',
+            'instance': 'inst-dual',
+            'active_config': {'parameters': {'Backend': 'llamacpp', 'Gpu': '0'}},
+            'worker': {'gpu_backend': 'hip'},
+            'monitor_devices': [],
+        }
+        server = console.Server(('127.0.0.1', 0), console.Handler)
+        server.control = SimpleNamespace(
+            port=server.server_port, token='tok',
+            status=lambda probe_health=False: copy.deepcopy(state),
+            monitor_authorization=lambda: None,
+        )
+        server.hardware = SimpleNamespace(
+            snapshot=lambda: {'gpus': [amd_gpu], 'gpu_status': 'ready', 'gpu_sampled_at_ms': 1234567890}
+        )
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), srv_thread.join()))
+        origin = f'http://127.0.0.1:{server.server_port}'
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        # 1. Ordinal -Gpu 0 HIP launch without monitor_devices populates execution.monitor_devices from AMD hardware
+        with opener.open(origin + '/props', timeout=5) as resp:
+            props = json.load(resp)
+        self.assertEqual(props['execution']['monitor_devices'][0]['pci_bus_id'], '0000:24:00.0')
+
+        # 2. Dual-GPU host: llamacpp HIP overrides NVML-only NVIDIA gpus with AMD console telemetry
+        with opener.open(origin + '/api/monitor/snapshot', timeout=5) as resp:
+            snap_hip = json.load(resp)
+        self.assertEqual(snap_hip['hardware']['gpus'], [amd_gpu])
+
+        # 3. Linux CUDA PolyStrata with monitor_devices populated must NOT overwrite NVIDIA NVML telemetry
+        state['active_config']['parameters']['Backend'] = 'polystrata'
+        state['worker'] = {'gpu_backend': 'cuda'}
+        state['monitor_devices'] = [{'rank': 0, 'uuid': 'GPU-nv'}]
+        with opener.open(origin + '/api/monitor/snapshot', timeout=5) as resp:
+            snap_cuda = json.load(resp)
+        self.assertEqual(snap_cuda['hardware']['gpus'], upstream_snap['hardware']['gpus'])
+
+    def test_polystrata_legacy_switch_bool_serialization_and_query_peak(self):
+        from launcher.recall import query_peak_percent
+        self.assertEqual(query_peak_percent({
+            'Backend': 'polystrata', 'RecallStrategy': 'legacy',
+            'Lrfu': {'IsPresent': False}, 'QueryPeakPercent': 50,
+        }), 50)
+        with self.assertRaises(ValueError):
+            query_peak_percent({
+                'Backend': 'polystrata', 'RecallStrategy': 'legacy',
+                'Lrfu': {'IsPresent': True}, 'QueryPeakPercent': 50,
+            })
+        if os.name == 'nt':
+            root = Path(self.tmp.name) / 'poly_legacy_plan'
+            serve = root / 'backends/polystrata/terminal/serve'
+            serve.mkdir(parents=True)
+            (serve / 'server.py').touch()
+            (serve / 'kvmem.py').touch()
+            worker = root / 'strata-poly.exe'; worker.touch()
+            model = root / 'model.gguf'; model.touch()
+            tok = root / 'tok'; tok.mkdir()
+            for tf in ('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja'):
+                (tok / tf).write_text('{}', encoding='utf-8')
+            with patch.object(self.controller, 'worker_capabilities', return_value={
+                'backend': 'polystrata', 'block_tokens': {'default': 32, 'supported': [32, 64]},
+                'model_architectures': ['qwen4exp'], 'query_scoring_revision': 2,
+                'independent_graph_lrfu': True, 'signed_lrfu_hits': True,
+            }):
+                plan = self.controller.plan({'schema_version': 1, 'parameters': {
+                    'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                    'PolystrataSource': str(root / 'backends/polystrata'), 'Tokenizer': str(tok),
+                    'Gpu': 'GPU-00000000-0000-0000-0000-000000000001',
+                    'RecallStrategy': 'legacy', 'Lrfu': False, 'QueryPeakPercent': 50,
+                    'SpeculativeMode': 'none', 'KvType': 'q8_0',
+                }})
+            self.assertIs(plan['effective_parameters']['Lrfu'], False)
+            self.assertEqual(plan['resolved_scoring']['query_peak_percent'], 50)
+
+    def test_build_info_multi_backend_filters_installed_backends_without_console_build(self):
+        root = Path(self.tmp.name)
+        pkg = root / 'pkg-multi-build-info'
+        (pkg / 'scripts/windows').mkdir(parents=True)
+        shutil.copyfile(console.ROOT / 'scripts/windows/start-backend.ps1', pkg / 'scripts/windows/start-backend.ps1')
+        shutil.copyfile(console.ROOT / 'scripts/launcher-capabilities.json', pkg / 'scripts/launcher-capabilities.json')
+        shutil.copyfile(console.ROOT / 'scripts/speculative-capabilities.json', pkg / 'scripts/speculative-capabilities.json')
+        (pkg / 'BUILD-INFO.json').write_text(json.dumps({
+            'backend': 'multi',
+            'supported_backends': ['llamacpp', 'polystrata'],
+        }), encoding='utf-8')
+        state = root / 'state-multi-build-info'; state.mkdir()
+        ctrl = console.Controller(pkg, state, 18195)
+        self.assertEqual(ctrl.backends, ['llamacpp', 'polystrata'])
+        self.assertEqual(ctrl.draft()['parameters']['Backend'], 'llamacpp')
+
 
 class ConsoleAssetTests(unittest.TestCase):
     def setUp(self):

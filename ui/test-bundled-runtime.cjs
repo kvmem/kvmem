@@ -25,10 +25,12 @@ const polyInfo = {
   prefer_bundled_worker: true,
   workers: {
     polystrata: { available: true, path: 'C:/new-pkg/workers/polystrata/strata-poly.exe' },
+    llamacpp: { available: true, path: 'C:/new-pkg/workers/llamacpp/llama-kvmem-server.exe' },
     radiance: { available: true, path: 'C:/new-pkg/bin/radiance-kvmem-server.exe' },
   },
   bundled_runtime_resets: {
     polystrata: ['PolystrataSource', 'Python', 'VisionWorker', 'RocmPath'],
+    llamacpp: ['RocmPath'],
     radiance: ['RadianceHome', 'RocmPath'],
   },
 };
@@ -104,6 +106,27 @@ const polyInfo = {
   assert.equal(Object.hasOwn(migrated.parameters, 'RadianceHome'), false);
   assert.equal(Object.hasOwn(migrated.parameters, 'RocmPath'), false);
   assert.equal(migrated.parameters.Model, 'D:/models/qwen.rad');
+}
+
+// 3b. Packaged llama.cpp resets stale RocmPath while keeping Model and DraftModel.
+{
+  const preferBundledWorker = loadWithInfo(polyInfo);
+  const llamaDraft = {
+    version: 2,
+    parameters: {
+      Backend: 'llamacpp',
+      Model: 'D:/models/glimmer.gguf',
+      DraftModel: 'D:/models/dflash-glimmer.gguf',
+      Worker: 'C:/old-llama/llama-kvmem-server.exe',
+      RocmPath: 'C:/old-llama/rocm',
+    },
+    raw: {},
+  };
+  const migrated = preferBundledWorker(llamaDraft);
+  assert.equal(migrated.parameters.Worker, 'C:/new-pkg/workers/llamacpp/llama-kvmem-server.exe');
+  assert.equal(Object.hasOwn(migrated.parameters, 'RocmPath'), false);
+  assert.equal(migrated.parameters.Model, 'D:/models/glimmer.gguf');
+  assert.equal(migrated.parameters.DraftModel, 'D:/models/dflash-glimmer.gguf');
 }
 
 // 4. Non-packaged mode leaves all custom runtime overrides untouched.

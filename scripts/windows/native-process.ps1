@@ -74,6 +74,80 @@ function ConvertTo-KVMemArgument([AllowEmptyString()][string]$Value) {
     '"' + [regex]::Replace([regex]::Replace($Value, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
 }
 
+function Get-KVMemPeGpuBackend([string]$Executable) {
+    $stream = $null
+    try {
+        if (!$Executable -or !(Test-Path -LiteralPath $Executable -PathType Leaf)) { return '' }
+        $stream = [IO.File]::OpenRead($Executable)
+        if ($stream.Length -lt 64) { return '' }
+        $reader = [IO.BinaryReader]::new($stream)
+        if ($reader.ReadUInt16() -ne 0x5A4D) { return '' }
+        $stream.Position = 60
+        $peOff = $reader.ReadUInt32()
+        if ($peOff -lt 64 -or ($peOff + 24) -gt $stream.Length) { return '' }
+        $stream.Position = $peOff
+        if ($reader.ReadUInt32() -ne 0x00004550) { return '' }
+        $null = $reader.ReadUInt16()
+        $numSections = $reader.ReadUInt16()
+        $stream.Position = $peOff + 20
+        $optSize = $reader.ReadUInt16()
+        if ($numSections -eq 0 -or $numSections -gt 128 -or $optSize -lt 120 -or $optSize -gt 4096) { return '' }
+        $stream.Position = $peOff + 24
+        $optMagic = $reader.ReadUInt16()
+        $ddOff = if ($optMagic -eq 0x20B) { 112 } elseif ($optMagic -eq 0x10B) { 96 } else { return '' }
+        if ($ddOff + 16 -gt $optSize) { return '' }
+        $stream.Position = $peOff + 24 + $ddOff + 8
+        $impRva = $reader.ReadUInt32()
+        if ($impRva -eq 0) { return '' }
+        $sections = @()
+        $stream.Position = $peOff + 24 + $optSize
+        for ($i = 0; $i -lt $numSections; $i++) {
+            $stream.Position = $peOff + 24 + $optSize + ($i * 40) + 8
+            $vSize = $reader.ReadUInt32()
+            $vRva = $reader.ReadUInt32()
+            $rawSize = $reader.ReadUInt32()
+            $rawPtr = $reader.ReadUInt32()
+            $span = if ($vSize -gt $rawSize) { $vSize } else { $rawSize }
+            $sections += ,@($vRva, $span, $rawPtr, $rawSize)
+        }
+        $rvaToOff = {
+            param([uint32]$rva)
+            foreach ($s in $sections) {
+                if ($rva -ge $s[0] -and $rva -lt ($s[0] + $s[1])) {
+                    $delta = $rva - $s[0]
+                    if ($delta -lt $s[3]) { return [int64]($s[2] + $delta) }
+                }
+            }
+            return [int64]-1
+        }
+        $impOff = & $rvaToOff $impRva
+        if ($impOff -lt 0) { return '' }
+        $hasHip = $false; $hasCuda = $false
+        for ($i = 0; $i -lt 512; $i++) {
+            $descOff = $impOff + ($i * 20)
+            if (($descOff + 20) -gt $stream.Length) { break }
+            $stream.Position = $descOff
+            $il = $reader.ReadUInt32(); $ts = $reader.ReadUInt32(); $fc = $reader.ReadUInt32()
+            $nameRva = $reader.ReadUInt32(); $ft = $reader.ReadUInt32()
+            if ($il -eq 0 -and $ts -eq 0 -and $fc -eq 0 -and $nameRva -eq 0 -and $ft -eq 0) { break }
+            if ($nameRva -eq 0) { continue }
+            $nameOff = & $rvaToOff $nameRva
+            if ($nameOff -lt 0 -or $nameOff -ge $stream.Length) { continue }
+            $stream.Position = $nameOff
+            $buf = $reader.ReadBytes([Math]::Min(256, [int]($stream.Length - $nameOff)))
+            $nul = [Array]::IndexOf($buf, [byte]0)
+            $len = if ($nul -ge 0) { $nul } else { $buf.Length }
+            $dll = [Text.Encoding]::ASCII.GetString($buf, 0, $len).ToLowerInvariant()
+            if ($dll -like 'amdhip64*' -or $dll -like 'hipblas*') { $hasHip = $true }
+            elseif ($dll -like 'cublas64_*' -or $dll -like 'cudart64_*' -or $dll -eq 'nvcuda.dll') { $hasCuda = $true }
+        }
+        if ($hasHip -and !$hasCuda) { return 'hip' }
+        if ($hasCuda -and !$hasHip) { return 'cuda' }
+        return ''
+    } catch { return '' }
+    finally { if ($stream) { $stream.Dispose() } }
+}
+
 function New-KVMemProcessInfo([string]$Binary, [string[]]$Arguments) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $Binary
