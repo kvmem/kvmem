@@ -897,6 +897,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             (34, 256, 54), (35, 256, 66), (39, 32, 17), (40, 64, 36), (41, 128, 18),
             (44, 16, 2), (45, 16, 4), (46, 16, 6), (47, 16, 8), (48, 16, 10), (49, 16, 12),
             (144, 128, 34), (145, 128, 26), (146, 128, 30), (147, 128, 42), (148, 128, 50), (149, 128, 58),
+            (150, 16, 3), (151, 16, 5), (152, 16, 7), (153, 16, 14), (154, 16, 16),
         ]:
             with self.subTest(kind=kind):
                 gguf(path, kind=kind, columns=block, payload=b'\0' * size)
@@ -929,6 +930,77 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertEqual(ok['features']['tokenizer'], 'present')
         write_str_array_gguf(path, truncate=True)
         self.assertFalse(self.inspect(path, 'polystrata')['can_start'])
+
+    def test_exl3_extended_trellis_block_extents_and_alignment(self):
+        path = self.root / 'exl3.gguf'
+        # GGML_TYPE_TRL1_5 (150), TRL2_5 (151), TRL3_5 (152), TRL7 (153), TRL8 (154)
+        trl_types = [(150, 16, 3), (151, 16, 5), (152, 16, 7), (153, 16, 14), (154, 16, 16)]
+
+        def write_exl3_2d(target, *, kind, dims, payload_len):
+            def s(text):
+                raw = text.encode('utf-8')
+                return struct.pack('<Q', len(raw)) + raw
+            desc = [1, 128, 1, 1, 128, 1, 0]
+            meta = [
+                s('general.architecture') + struct.pack('<I', 8) + s('muse-glimmer'),
+                s('trellis.version') + struct.pack('<II', 4, 2),
+                s('trellis.codebook') + struct.pack('<II', 4, 1),
+                s('trellis.desc.blk.0.attn_q') + struct.pack('<IIQ', 9, 5, len(desc)) + struct.pack(f'<{len(desc)}i', *desc),
+                s('trellis.codebook.blk.0.attn_q') + struct.pack('<II', 4, 1),
+            ]
+            raw = bytearray(struct.pack('<4sIQQ', b'GGUF', 3, 1, len(meta)))
+            for entry in meta:
+                raw.extend(entry)
+            raw.extend(s('blk.0.attn_q.weight') + struct.pack('<I', len(dims)))
+            for d in dims:
+                raw.extend(struct.pack('<Q', d))
+            raw.extend(struct.pack('<IQ', kind, 0))
+            raw.extend(b'\0' * (-len(raw) % 32) + b'\0' * payload_len)
+            target.write_bytes(bytes(raw))
+
+        for kind, block, size in trl_types:
+            with self.subTest(kind=kind):
+                # Valid 1D single-block extent
+                gguf(path, kind=kind, columns=block, payload=b'\0' * size)
+                report = self.inspect(path)
+                self.assertEqual(report['status'], 'ready', report)
+                self.assertTrue(report['can_start'])
+                self.assertNotIn('gguf_types', [c['code'] for c in report['checks']])
+
+                # Truncated 1D payload is rejected
+                gguf(path, kind=kind, columns=block, payload=b'\0' * (size - 1))
+                trunc = self.inspect(path)
+                self.assertFalse(trunc['can_start'])
+                self.assertEqual(trunc['status'], 'blocked')
+                self.assertTrue(any('Overlapping or truncated GGUF tensor' in c['detail'] for c in trunc['checks']))
+
+                # Misaligned 1D block shape (dims[0] % 16 != 0) is rejected even with excess payload
+                for bad_cols in (block - 1, block + 8):
+                    gguf(path, kind=kind, columns=bad_cols, payload=b'\0' * (size * 4))
+                    misaligned = self.inspect(path)
+                    self.assertFalse(misaligned['can_start'])
+                    self.assertEqual(misaligned['status'], 'blocked')
+                    self.assertTrue(any('Invalid GGUF quantization block shape' in c['detail'] for c in misaligned['checks']))
+
+                # Realistic 2D EXL3 tensor [K=128, N=64] with trellis.version / trellis.codebook / trellis.desc.* metadata
+                exact_2d = (128 * 64 // block) * size
+                write_exl3_2d(path, kind=kind, dims=(128, 64), payload_len=exact_2d)
+                ok_2d = self.inspect(path)
+                self.assertEqual(ok_2d['status'], 'ready', ok_2d)
+                self.assertTrue(ok_2d['can_start'])
+                self.assertNotIn('gguf_types', [c['code'] for c in ok_2d['checks']])
+
+                # Truncated 2D payload is rejected
+                write_exl3_2d(path, kind=kind, dims=(128, 64), payload_len=exact_2d - 1)
+                trunc_2d = self.inspect(path)
+                self.assertFalse(trunc_2d['can_start'])
+                self.assertTrue(any('Overlapping or truncated GGUF tensor' in c['detail'] for c in trunc_2d['checks']))
+
+                # Misaligned 2D K dimension (120 % 16 != 0) is rejected
+                write_exl3_2d(path, kind=kind, dims=(120, 64), payload_len=exact_2d)
+                bad_2d = self.inspect(path)
+                self.assertFalse(bad_2d['can_start'])
+                self.assertTrue(any('Invalid GGUF quantization block shape' in c['detail'] for c in bad_2d['checks']))
 
     def test_polystrata_projector_pair_and_speculative_fixes(self):
         vision_worker = self.root / 'strata-vision.exe'

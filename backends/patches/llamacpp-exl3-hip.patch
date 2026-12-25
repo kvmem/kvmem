@@ -1,0 +1,3023 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5aae13b..2fc23ae 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6489,9 +6489,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 default:
+                     return false;
+             }
+-        case GGML_OP_TRELLIS:
++        case GGML_OP_TRELLIS: {
++            const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
++#if defined(GGML_USE_HIP)
++            // HIP trellis GEMV/GEMM require RDNA3/RDNA4 Wave32 WMMA; reject RDNA2/CDNA cleanly so CPU fallback runs
++            return ggml_cuda_trellis_supported(op) && amd_wmma_available(cc_dev);
++#else
+             // trellis fork: libtrellis's GEMV / GEMM need sm_80+ (the loader probes this op for a coded weight)
+-            return ggml_cuda_trellis_supported(op) && ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_CC_AMPERE;
++            return ggml_cuda_trellis_supported(op) && cc_dev >= GGML_CUDA_CC_AMPERE;
++#endif
++        }
+         case GGML_OP_TRELLIS_GET_ROWS:
+             return false; // trellis fork: the coded embedding stays in host memory (CPU op)
+         case GGML_OP_MUL_MAT:
+diff --git a/ggml/src/ggml-cuda/trellis.cu b/ggml/src/ggml-cuda/trellis.cu
+index a825694..9ac0e99 100644
+--- a/ggml/src/ggml-cuda/trellis.cu
++++ b/ggml/src/ggml-cuda/trellis.cu
+@@ -417,7 +417,7 @@ static __device__ __forceinline__ void trellis_warp_stages(float (&v)[E], int la
+         const bool hi = lane & h;
+ #pragma unroll
+         for (int e = 0; e < E; ++e) {
+-            const float o = __shfl_xor_sync(0xffffffffu, v[e], h);
++            const float o = ggml_cuda_shfl_xor(v[e], h, 32);
+             v[e] = hi ? o - v[e] : v[e] + o;  // (a + b, a - b) of the pair (low a, high b)
+         }
+     }
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 5c58294..7255851 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -133,6 +133,62 @@ else()
+     set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE HIP)
+ endif()
+ 
++option(GGML_HIP_TRELLIS "ggml-hip: build trellis-coded (EXL3/NariQ) HIP kernels" ON)
++if (GGML_HIP_TRELLIS)
++    set(GGML_TRELLIS_HIP_CU
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/runtime_hip.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/decode_hip.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/rotate_hip.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/gemv_hip_dot2.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/gemv_hip.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/gemm_hip_lo.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/gemm_hip_hi.cu"
++        "${CMAKE_CURRENT_SOURCE_DIR}/trellis/gemm_hip.cu"
++    )
++    add_library(ggml-trellis-hip-host OBJECT
++        "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/libtrellis/src/host.cpp")
++    target_include_directories(ggml-trellis-hip-host PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/libtrellis/include")
++    target_compile_features(ggml-trellis-hip-host PRIVATE cxx_std_17)
++    set_target_properties(ggml-trellis-hip-host PROPERTIES POSITION_INDEPENDENT_CODE ON)
++
++    add_library(ggml-trellis-hip STATIC
++        ${GGML_TRELLIS_HIP_CU}
++        $<TARGET_OBJECTS:ggml-trellis-hip-host>)
++    target_include_directories(ggml-trellis-hip
++        PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/libtrellis/include"
++        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/trellis")
++    target_compile_features(ggml-trellis-hip PRIVATE cxx_std_17)
++    set_target_properties(ggml-trellis-hip PROPERTIES POSITION_INDEPENDENT_CODE ON)
++
++    if (CXX_IS_HIPCC)
++        set_source_files_properties(${GGML_TRELLIS_HIP_CU} PROPERTIES LANGUAGE CXX)
++        if (WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Debug")
++            set_source_files_properties(${GGML_TRELLIS_HIP_CU} PROPERTIES COMPILE_FLAGS "-O2 -g")
++        endif()
++        target_link_libraries(ggml-trellis-hip PRIVATE hip::device)
++        set(_trellis_rocm_root "${ROCM_PATH}")
++        if (NOT _trellis_rocm_root AND DEFINED ENV{ROCM_PATH})
++            set(_trellis_rocm_root "$ENV{ROCM_PATH}")
++        elseif (NOT _trellis_rocm_root AND DEFINED ENV{HIP_PATH})
++            set(_trellis_rocm_root "$ENV{HIP_PATH}")
++        endif()
++        if (WIN32 AND _trellis_rocm_root AND EXISTS "${_trellis_rocm_root}/lib/llvm/amdgcn/bitcode/ocml.bc")
++            file(TO_CMAKE_PATH "${_trellis_rocm_root}" _trellis_rocm_root)
++            target_compile_options(ggml-trellis-hip PRIVATE
++                "--rocm-device-lib-path=${_trellis_rocm_root}/lib/llvm/amdgcn/bitcode")
++        endif()
++    else()
++        set_source_files_properties(${GGML_TRELLIS_HIP_CU} PROPERTIES LANGUAGE HIP)
++        set_target_properties(ggml-trellis-hip PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
++        target_link_libraries(ggml-trellis-hip PRIVATE hip::host)
++    endif()
++
++    target_link_libraries(ggml-hip PRIVATE ggml-trellis-hip)
++    target_compile_definitions(ggml-hip PRIVATE GGML_CUDA_TRELLIS GGML_HIP_TRELLIS)
++    message(STATUS "HIP: trellis-coded (EXL3/NariQ) kernels enabled (ggml-trellis-hip)")
++endif()
++
+ # HIP 7.15 can spill hundreds of VGPRs in the RDNA4 Q2_K MMQ kernel.
+ # Limit loop unrolling only for built RDNA4 targets and this translation unit.
+ option(GGML_HIP_Q2_K_UNROLL_WORKAROUND "Limit Q2_K MMQ loop unrolling with HIP 7.15+" ON)
+diff --git a/ggml/src/ggml-hip/trellis/common_hip.cuh b/ggml/src/ggml-hip/trellis/common_hip.cuh
+new file mode 100644
+index 0000000..d9923f3
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/common_hip.cuh
+@@ -0,0 +1,698 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm shared helpers for trellis-coded (EXL3 / NariQ) kernels on AMD RDNA3/RDNA4.
++#pragma once
++
++#include <hip/hip_bf16.h>
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++
++#include <cstdint>
++
++#include "libtrellis.h"
++
++// ---- AMD target capability guards (safe for multi-arch gfx103*..gfx1201 builds) ------------------------------------
++
++#if defined(__GFX12__) || defined(__gfx1170__) || defined(__gfx1171__)
++#    define TQ_HIP_WMMA128 1
++#elif defined(__GFX11__)
++#    define TQ_HIP_WMMA256 1
++#endif
++
++#if defined(TQ_HIP_WMMA128) || defined(TQ_HIP_WMMA256)
++#    define TQ_HIP_WMMA 1
++#endif
++
++#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
++    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1037__) || \
++    defined(__GFX11__) || defined(__GFX12__)
++#    define TQ_HIP_FDOT2 1
++#endif
++
++namespace tq {
++
++enum WmmaArch {
++    WMMA_NONE  = 0,
++    WMMA_RDNA3 = 11,
++    WMMA_RDNA4 = 12,
++};
++
++int fail(int code, const char* what);
++int check(hipError_t e, const char* what);
++int device_sms();
++int device_wmma_arch();
++int check_matrix(const tq_matrix* m, int k_align, const char* fn);
++
++// ---- wave32 shuffles & bit-manipulation primitives (zero PTX) ------------------------------------------------------
++
++template <typename T>
++__device__ __forceinline__ T shfl_xor32(T v, int mask) {
++    return __shfl_xor(v, mask, 32);
++}
++
++template <typename T>
++__device__ __forceinline__ T shfl32(T v, int src_lane) {
++    return __shfl(v, src_lane, 32);
++}
++
++// Equivalent to CUDA __funnelshift_rc(lo, hi, sh): returns ((uint64_t(hi) << 32) | lo) >> sh for sh in [1, 32].
++// AMD v_alignbit_b32 masks sh with 31, so sh == 32 MUST be handled explicitly.
++__device__ __forceinline__ uint32_t funnelshift_rc(uint32_t lo, uint32_t hi, uint32_t sh) {
++    return sh >= 32u ? hi : __builtin_amdgcn_alignbit(hi, lo, sh);
++}
++
++// Unsigned sum of the 4 bytes of x added to acc: acc + sum_{i=0..3} ((x >> (8*i)) & 0xFF).
++// MUST remain unsigned (signed dp4a/sdot4 corrupts bytes >= 128).
++__device__ __forceinline__ uint32_t udot4_ones(uint32_t x, uint32_t acc = 0u) {
++#if defined(__GFX11__) || defined(__GFX12__)
++    return static_cast<uint32_t>(
++        __builtin_amdgcn_sudot4(false, static_cast<int>(x), false, 0x01010101, static_cast<int>(acc), false));
++#elif defined(TQ_HIP_FDOT2) || defined(__GFX9__)
++    return __builtin_amdgcn_udot4(x, 0x01010101u, acc, false);
++#else
++    return acc + (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
++#endif
++}
++
++// Agent-scope (L2-coherent across all CUs) relaxed fp32 load/store via uint32_t atomics
++// (avoids Clang Sema rejections on float* or const* atomic builtins across ROCm 6/7).
++__device__ __forceinline__ void agent_store_f32(float* p, float v) {
++    __hip_atomic_store(reinterpret_cast<uint32_t*>(p), __float_as_uint(v),
++                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++}
++
++__device__ __forceinline__ float agent_load_f32(const float* p) {
++    return __uint_as_float(__hip_atomic_load(
++        const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(p)),
++        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
++}
++
++__device__ __forceinline__ void fdot2_f32_f16(float& acc, __half2 a, __half2 b) {
++#if defined(TQ_HIP_FDOT2)
++    asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(a), "v"(b));
++#else
++    const float2 fa = __half22float2(a);
++    const float2 fb = __half22float2(b);
++    acc = fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, acc));
++#endif
++}
++
++// ---- trellis bitstream rolling-window plan (H = 2 * bpw in {2,3,4,5,6,7,8,10,12,14,16}) ----------------------------
++//
++// Ring position p = 8 a + j (a = 0..31, j = 0..7) holds tile element:
++//   output row = (a >> 2) + 8 * ((j >> 2) & 1)
++//   input  col = 2 * (a & 3) + (j & 1) + 8 * ((j >> 1) & 1)
++template <int H>
++struct Plan {
++    static constexpr bool IS_HALF = (H & 1) != 0;
++    static constexpr int K_INT = H / 2;
++    static constexpr int NW = 4 * H;
++    static constexpr int TOTAL = 128 * H;
++    static constexpr int SPAN = IS_HALF ? 4 : (16 / K_INT + 1);
++    static constexpr int ANCH = IS_HALF ? 2 : ((8 + SPAN - 1) / SPAN);
++
++    int hi[ANCH], lo[ANCH], sh[ANCH];
++
++    __device__ __forceinline__ explicit Plan(int lane) {
++        if constexpr (IS_HALF) {
++            const int e0 = ((4 * lane + 4) * H) % TOTAL;
++            const int e1 = ((4 * lane + 2) * H) % TOTAL;
++            const int w0 = ((e0 - 32 + TOTAL) >> 5) % NW;
++            const int w1 = ((e1 - 32 + TOTAL) >> 5) % NW;
++            hi[0] = w0;
++            lo[0] = (w0 + 1) % NW;
++            sh[0] = 32 - (e0 & 31);
++            hi[1] = w1;
++            lo[1] = (w1 + 1) % NW;
++            sh[1] = 32 - (e1 & 31);
++        } else {
++#pragma unroll
++            for (int a = 0; a < ANCH; ++a) {
++                const int e = ((8 * lane + 7 - a * SPAN + 1) * K_INT) % TOTAL;
++                const int w0 = ((e - 32 + TOTAL) >> 5) % NW;
++                hi[a] = w0;
++                lo[a] = (w0 + 1) % NW;
++                sh[a] = 32 - (e & 31);
++            }
++        }
++    }
++};
++
++template <int C>
++__device__ __forceinline__ uint32_t low16(uint32_t r) {
++    if constexpr (C == 0) return r & 0xFFFFu;
++    else if constexpr (C == 16) return r >> 16;
++    else return (r >> C) & 0xFFFFu;
++}
++
++template <int H, int I>
++__device__ __forceinline__ uint32_t state(const uint32_t (&r)[Plan<H>::ANCH]) {
++    if constexpr (Plan<H>::IS_HALF) {
++        constexpr int KA = Plan<H>::K_INT;
++        constexpr int A = (I >= 4) ? 0 : 1;
++        constexpr int OFF = 3 - (I & 3);
++        constexpr int SH = (OFF == 0) ? 0 : (OFF == 1) ? (KA + 1) : (OFF == 2) ? (2 * KA + 1) : (3 * KA + 2);
++        return low16<SH>(r[A]);
++    } else {
++        constexpr int A = (7 - I) / Plan<H>::SPAN;
++        constexpr int ANCHOR = 7 - A * Plan<H>::SPAN;
++        return low16<(ANCHOR - I) * Plan<H>::K_INT>(r[A]);
++    }
++}
++
++template <int H>
++__device__ __forceinline__ void anchors(const uint32_t (&w)[2 * Plan<H>::ANCH], const Plan<H>& plan,
++                                        uint32_t (&r)[Plan<H>::ANCH]) {
++#pragma unroll
++    for (int x = 0; x < Plan<H>::ANCH; ++x) {
++        r[x] = funnelshift_rc(w[2 * x], w[2 * x + 1], static_cast<uint32_t>(plan.sh[x]));
++    }
++}
++
++// ---- ExLlamaV3 & NariQ codebook constants & decoders ---------------------------------------------------------------
++
++constexpr uint32_t EXL3_MUL1_MULT    = 0x83DCD12Du;
++constexpr uint16_t EXL3_MUL1_KINV_H  = 0x1eeeu;            // 0.00676727294921875f
++constexpr uint16_t EXL3_MUL1_KBIAS_H = 0xc931u;            // -10.3828125f
++constexpr float    EXL3_MUL1_KINV_F  = 0.00676727294921875f;
++constexpr float    EXL3_MUL1_KBIAS_F = -10.3828125f;
++constexpr float    EXL3_MUL1_BIAS_F  = 1534.268310546875f; // -EXL3_MUL1_KBIAS_F / EXL3_MUL1_KINV_F
++constexpr uint32_t EXL3_MCG_MULT     = 0xCBAC1FEDu;
++constexpr uint32_t EXL3_3INST_MULT   = 89226354u;
++constexpr uint32_t EXL3_3INST_ADD    = 64248484u;
++
++__device__ __forceinline__ int v_int(uint32_t st, uint32_t mult) {
++    return static_cast<int>(udot4_ones((st * mult) & 0xFCFCFCFCu, 0u) >> 2) - 126;
++}
++
++__device__ __forceinline__ uint16_t exl3_lop3_h(uint32_t st, int cb) {
++    uint32_t x = (cb == TQ_CB_EXL3_MCG) ? (st * EXL3_MCG_MULT) : (st * EXL3_3INST_MULT + EXL3_3INST_ADD);
++    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
++    __half2 h2;
++    __builtin_memcpy(&h2, &x, sizeof(h2));
++    return __half_as_ushort(__hadd(__low2half(h2), __high2half(h2)));
++}
++
++__device__ __forceinline__ float v_float_cb(uint32_t st, uint32_t mult, int cb) {
++    if (cb == TQ_CB_NARIQ) return static_cast<float>(v_int(st, mult));
++    if (cb == TQ_CB_EXL3_MUL1) {
++        const uint32_t sum = udot4_ones(st * EXL3_MUL1_MULT, 0x6400u);
++        return __half2float(__hfma(__ushort_as_half(static_cast<uint16_t>(sum)),
++                                   __ushort_as_half(EXL3_MUL1_KINV_H),
++                                   __ushort_as_half(EXL3_MUL1_KBIAS_H)));
++    }
++    return __half2float(__ushort_as_half(exl3_lop3_h(st, cb)));
++}
++
++template <int H>
++__device__ __forceinline__ void decode_floats_cb(const uint32_t (&w)[2 * Plan<H>::ANCH], const Plan<H>& plan,
++                                                 uint32_t mult, int cb, float (&v)[8]) {
++    uint32_t r[Plan<H>::ANCH];
++    anchors<H>(w, plan, r);
++    v[0] = v_float_cb(state<H, 0>(r), mult, cb);
++    v[1] = v_float_cb(state<H, 1>(r), mult, cb);
++    v[2] = v_float_cb(state<H, 2>(r), mult, cb);
++    v[3] = v_float_cb(state<H, 3>(r), mult, cb);
++    v[4] = v_float_cb(state<H, 4>(r), mult, cb);
++    v[5] = v_float_cb(state<H, 5>(r), mult, cb);
++    v[6] = v_float_cb(state<H, 6>(r), mult, cb);
++    v[7] = v_float_cb(state<H, 7>(r), mult, cb);
++}
++
++template <int H, int I>
++__device__ __forceinline__ uint32_t masked_prod(const uint32_t (&r)[Plan<H>::ANCH], uint32_t mult, uint32_t mask) {
++    return (state<H, I>(r) * mult) & mask;
++}
++
++// Pack two fp16 (1024 + byte_sum) values into one uint32_t (half2) in 2 udot4 + 1 shift-add.
++// Max byte_sum is 1020 <= 1023, so no carry escapes bit 10 or bit 26.
++__device__ __forceinline__ uint32_t pack_h2_grid(uint32_t lo_prod, uint32_t hi_prod) {
++    const uint32_t hi = udot4_ones(hi_prod, 0u);
++    return udot4_ones(lo_prod, (hi << 16) + 0x64006400u);
++}
++
++// Fragment layout per lane a = 4*g + q (g = 0..7, q = 0..3):
++//   a[0]: half2(row g,   cols 2q,   2q+1)
++//   a[1]: half2(row g+8, cols 2q,   2q+1)
++//   a[2]: half2(row g,   cols 2q+8, 2q+9)
++//   a[3]: half2(row g+8, cols 2q+8, 2q+9)
++template <int H, bool LOP3 = false>
++__device__ __forceinline__ void decode_frag_cb(const uint32_t (&w)[2 * Plan<H>::ANCH], const Plan<H>& plan,
++                                               uint32_t mult, uint32_t mask, int cb, uint32_t (&a)[4]) {
++    uint32_t r[Plan<H>::ANCH];
++    anchors<H>(w, plan, r);
++    if constexpr (LOP3) {
++        const uint32_t f0 = exl3_lop3_h(state<H, 0>(r), cb);
++        const uint32_t f1 = exl3_lop3_h(state<H, 1>(r), cb);
++        const uint32_t f2 = exl3_lop3_h(state<H, 2>(r), cb);
++        const uint32_t f3 = exl3_lop3_h(state<H, 3>(r), cb);
++        const uint32_t f4 = exl3_lop3_h(state<H, 4>(r), cb);
++        const uint32_t f5 = exl3_lop3_h(state<H, 5>(r), cb);
++        const uint32_t f6 = exl3_lop3_h(state<H, 6>(r), cb);
++        const uint32_t f7 = exl3_lop3_h(state<H, 7>(r), cb);
++        a[0] = f0 | (f1 << 16);
++        a[1] = f4 | (f5 << 16);
++        a[2] = f2 | (f3 << 16);
++        a[3] = f6 | (f7 << 16);
++    } else {
++        a[0] = pack_h2_grid(masked_prod<H, 0>(r, mult, mask), masked_prod<H, 1>(r, mult, mask));
++        a[1] = pack_h2_grid(masked_prod<H, 4>(r, mult, mask), masked_prod<H, 5>(r, mult, mask));
++        a[2] = pack_h2_grid(masked_prod<H, 2>(r, mult, mask), masked_prod<H, 3>(r, mult, mask));
++        a[3] = pack_h2_grid(masked_prod<H, 6>(r, mult, mask), masked_prod<H, 7>(r, mult, mask));
++    }
++}
++
++template <int H, bool LOP3 = false>
++__device__ __forceinline__ void decode_exact_cb(const uint32_t (&w)[2 * Plan<H>::ANCH], const Plan<H>& plan,
++                                                uint32_t mult, uint32_t mask, int cb, uint16_t k_scale_h,
++                                                uint16_t k_bias_h, uint32_t (&a)[4]) {
++    decode_frag_cb<H, LOP3>(w, plan, mult, mask, cb, a);
++    if constexpr (!LOP3) {
++        const __half2 sc = __half2half2(__ushort_as_half(k_scale_h));
++        const __half2 bi = __half2half2(__ushort_as_half(k_bias_h));
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            __half2 hi;
++            __builtin_memcpy(&hi, &a[i], sizeof(hi));
++            const __half2 h = __hfma2(hi, sc, bi);
++            __builtin_memcpy(&a[i], &h, sizeof(h));
++        }
++    }
++}
++
++// ---- Wave32 WMMA primitives (RDNA4 WMMA128 & RDNA3 WMMA256) --------------------------------------------------------
++
++#if defined(TQ_HIP_WMMA)
++
++using floatx8_t = __attribute__((ext_vector_type(8))) float;
++
++#if defined(TQ_HIP_WMMA128)
++using wmma_frag_t = __attribute__((ext_vector_type(8))) _Float16;
++#elif defined(TQ_HIP_WMMA256)
++using wmma_frag_t = __attribute__((ext_vector_type(16))) _Float16;
++#endif
++
++// Zero-LDS Wave32 permute from trellis fragment a[0..3] (lane = 4*g + q) to AMD WMMA B-fragment:
++//   WMMA128 (gfx12 / RDNA4_M): lane l holds output row n = l % 16, inputs k = 8*(l/16) + 0..7  (halfx8_t)
++//   WMMA256 (gfx11 / RDNA3):   lane l holds output row n = l % 16, inputs k = 0..15 ascending  (halfx16_t)
++__device__ __forceinline__ wmma_frag_t exl3_to_wmma_b(const uint32_t (&a)[4], int lane) {
++    const int q = lane & 3;
++    const bool q0 = (q & 1) != 0;
++    const uint32_t s0 = shfl_xor32(q0 ? a[0] : a[1], 1);
++    const uint32_t s1 = shfl_xor32(q0 ? a[2] : a[3], 1);
++    const uint32_t p0 = q0 ? s0   : a[0];
++    const uint32_t p1 = q0 ? a[1] : s0;
++    const uint32_t p2 = q0 ? s1   : a[2];
++    const uint32_t p3 = q0 ? a[3] : s1;
++
++    const bool q1 = (q & 2) != 0;
++    const uint32_t u0 = shfl_xor32(q1 ? p0 : p2, 2);
++    const uint32_t u1 = shfl_xor32(q1 ? p1 : p3, 2);
++    const uint32_t t0 = q1 ? u0 : p0;
++    const uint32_t t1 = q1 ? u1 : p1;
++    const uint32_t t2 = q1 ? p2 : u0;
++    const uint32_t t3 = q1 ? p3 : u1;
++
++    const int src = 4 * (lane & 7) + (lane >> 3);
++    uint32_t dst[4];
++    dst[0] = shfl32(t0, src);
++    dst[1] = shfl32(t1, src);
++    dst[2] = shfl32(t2, src);
++    dst[3] = shfl32(t3, src);
++
++#if defined(TQ_HIP_WMMA128)
++    wmma_frag_t ret;
++    __builtin_memcpy(&ret, dst, sizeof(ret));
++    return ret;
++#else
++    uint32_t full[8];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const uint32_t other = shfl_xor32(dst[k], 16);
++        full[k]     = (lane < 16) ? dst[k] : other;
++        full[k + 4] = (lane < 16) ? other  : dst[k];
++    }
++    wmma_frag_t ret;
++    __builtin_memcpy(&ret, full, sizeof(ret));
++    return ret;
++#endif
++}
++
++// Compute D = A @ B^T + C where A is [16 tok, 16 k] and B is [16 out, 16 k].
++// AMD hardware stores D column-major in M: lane l holds out_n = l % 16, and register r (0..7) holds
++//   WMMA128: tok_t = 8 * (l / 16) + r
++//   WMMA256: tok_t = 2 * r + (l / 16)
++__device__ __forceinline__ floatx8_t wmma_f32_16x16x16_f16(wmma_frag_t a_x, wmma_frag_t b_w, floatx8_t c) {
++#if defined(TQ_HIP_WMMA128)
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_x, b_w, c);
++#else
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_x, b_w, c);
++#endif
++}
++
++__device__ __forceinline__ int wmma_tok_idx(int lane, int r) {
++#if defined(TQ_HIP_WMMA128)
++    return 8 * (lane >> 4) + r;
++#else
++    return 2 * r + (lane >> 4);
++#endif
++}
++
++// Load a 16x16 fp16 activation tile from bank-conflict-free XOR-swizzled LDS (32 uint4 chunks per 16x16 tile:
++// token t in 0..15, half h in {0,1} stored at chunk = 2*t + (h ^ ((t >> 2) & 1))).
++__device__ __forceinline__ wmma_frag_t load_wmma_a_swizzled(const uint4* tile_base, int lane) {
++    const int t = lane & 15;
++    const int sw = (t >> 2) & 1;
++    wmma_frag_t ret;
++#if defined(TQ_HIP_WMMA128)
++    const int h = lane >> 4;
++    const uint4 v = tile_base[2 * t + (h ^ sw)];
++    __builtin_memcpy(&ret, &v, sizeof(ret));
++#else
++    uint4 v[2];
++    v[0] = tile_base[2 * t + (0 ^ sw)];
++    v[1] = tile_base[2 * t + (1 ^ sw)];
++    __builtin_memcpy(&ret, v, sizeof(ret));
++#endif
++    return ret;
++}
++
++#endif  // defined(TQ_HIP_WMMA)
++
++// ---- warp reductions, 128-point Hadamard, row RHT stages, dtype conversions ----------------------------------------
++
++__device__ __forceinline__ float warp_max(float m) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, shfl_xor32(m, o));
++    return m;
++}
++
++__device__ __forceinline__ void hadamard128(float (&v)[4], int lane) {
++#pragma unroll
++    for (int h = 1; h < 32; h *= 2) {
++        const bool hi = (lane & h) != 0;
++#pragma unroll
++        for (int m = 0; m < 4; ++m) {
++            const float o = shfl_xor32(v[m], h);
++            v[m] = hi ? o - v[m] : v[m] + o;
++        }
++    }
++    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
++    v[0] = a + c;
++    v[1] = b + d;
++    v[2] = a - c;
++    v[3] = b - d;
++}
++
++template <int B, int THREADS>
++__device__ __forceinline__ void rht_row_stages(const float* x, const int32_t* idx, const float* pre, int base,
++                                               float (&tile)[B / 32][33]) {
++    static_assert(B % THREADS == 0 && THREADS % 32 == 0 && THREADS <= 1024, "a CTA of whole warps covers the block");
++    constexpr int VALUES = B / THREADS;
++    constexpr int COL = B < 1024 ? B / 32 : 32;
++    const int tid = threadIdx.x, lane = tid % 32;
++#pragma unroll
++    for (int i = 0; i < VALUES; ++i) {
++        const int k = tid + i * THREADS;
++        float v = x[idx != nullptr ? idx[base + k] : base + k];
++        if (pre != nullptr) v *= pre[base + k];
++#pragma unroll
++        for (int h = 1; h < 32; h *= 2) {
++            const float other = shfl_xor32(v, h);
++            v = (lane & h) ? other - v : v + other;
++        }
++        tile[k / 32][lane] = v;
++    }
++    __syncthreads();
++    float v[VALUES];
++#pragma unroll
++    for (int i = 0; i < VALUES; ++i) {
++        const int t = tid + i * THREADS;
++        v[i] = tile[t / (32 * COL) * COL + t % COL][t / COL % 32];
++#pragma unroll
++        for (int h = 1; h < COL; h *= 2) {
++            const float other = shfl_xor32(v[i], h);
++            v[i] = (lane & h) ? other - v[i] : v[i] + other;
++        }
++    }
++#pragma unroll
++    for (int step = 1024 / THREADS; step < VALUES; step *= 2) {
++#pragma unroll
++        for (int i = 0; i < VALUES; ++i) {
++            if (!(i & step)) {
++                const float a = v[i], b = v[i + step];
++                v[i] = a + b;
++                v[i + step] = a - b;
++            }
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < VALUES; ++i) {
++        const int t = tid + i * THREADS;
++        tile[t / (32 * COL) * COL + t % COL][t / COL % 32] = v[i];
++    }
++    __syncthreads();
++}
++
++template <typename T>
++__device__ __forceinline__ float to_f32(T v);
++template <>
++__device__ __forceinline__ float to_f32<float>(float v) { return v; }
++template <>
++__device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
++template <>
++__device__ __forceinline__ float to_f32<__hip_bfloat16>(__hip_bfloat16 v) { return __bfloat162float(v); }
++
++__device__ __forceinline__ void store_out(void* out, int type, int64_t idx, float v) {
++    if (type == TQ_F32) static_cast<float*>(out)[idx] = v;
++    else if (type == TQ_BF16) static_cast<__hip_bfloat16*>(out)[idx] = __float2bfloat16(v);
++    else static_cast<__half*>(out)[idx] = __float2half_rn(v);
++}
++
++}  // namespace tq
++
++#ifdef TQ_HIP_GEMM_INTERNAL
++namespace tq_gemm_hip {
++
++constexpr int W5 = 8;  // warps per CTA (128 output rows per CTA)
++
++struct Pf {
++    const uint32_t* codes;
++    int kt;
++    int nt;
++    int64_t sk;
++    int64_t sn;
++    const __half* xf;     // [kt][rows_pad16][16] linear fp16 prepared activations
++    const float* xs;      // [rows] one power-of-two scale per row
++    int rows;
++    int rows_pad16;
++    int kb;               // k-tiles per split (multiple of 8)
++    int splits;
++    float* part;          // [splits][rows][N] fp32 partials when splits > 1
++    const float* post;
++    int had;              // 1 if TQ_HAD128_OUT
++    void* out;
++    int out_type;
++    int64_t out_stride;
++    uint32_t mult;
++    uint32_t mask;
++    int cb;
++    uint16_t k_scale_h;
++    uint16_t k_bias_h;
++    float out_scale;
++};
++
++template <int H, int TT, int CK>
++struct PfSmem {
++    static constexpr int GT = TT / 16;
++    static constexpr int CODE_U4_STAGE = W5 * CK * H;
++    static constexpr int ACT_U4_STAGE = CK * GT * 32;  // 32 uint4s = 16x16 fp16 tile per (kt, g)
++    static constexpr size_t CODE_BYTES = 2 * static_cast<size_t>(CODE_U4_STAGE) * 16;
++    static constexpr size_t ACT_BYTES = 2 * static_cast<size_t>(ACT_U4_STAGE) * 16;
++    static constexpr size_t MAIN_BYTES = CODE_BYTES + ACT_BYTES;
++    static constexpr size_t EPI_BYTES = 16 * 132 * sizeof(float);  // 8,448 B
++    static constexpr size_t TOTAL = (MAIN_BYTES > EPI_BYTES) ? MAIN_BYTES : EPI_BYTES;
++};
++
++template <int H, int TT, int CK, bool LOP3>
++__global__ void __launch_bounds__(32 * W5, 2) pf_wmma_k(const Pf a) {
++#if defined(TQ_HIP_WMMA)
++    using Sm = PfSmem<H, TT, CK>;
++    constexpr int GT = Sm::GT;
++    constexpr int NW = 4 * H;
++    extern __shared__ char smem[];
++
++    const int tid = threadIdx.x;
++    const int warp = tid / 32;
++    const int lane = tid % 32;
++    const int t0 = static_cast<int>(blockIdx.x) * TT;
++    const int cb = static_cast<int>(blockIdx.y);
++    const int split = static_cast<int>(blockIdx.z);
++    if (t0 >= a.rows) return;
++
++    const int kt0 = split * a.kb;
++    const int kt1 = (kt0 + a.kb < a.kt) ? (kt0 + a.kb) : a.kt;
++    const int n_stages = (kt1 - kt0) / CK;
++    if (n_stages <= 0) return;
++
++    uint4* s_codes = reinterpret_cast<uint4*>(smem);
++    uint4* s_acts = reinterpret_cast<uint4*>(smem + Sm::CODE_BYTES);
++    const uint4* g_codes = reinterpret_cast<const uint4*>(a.codes);
++    const uint4* g_acts = reinterpret_cast<const uint4*>(a.xf);
++
++    auto load_stage = [&](int buf, int kt_stage) {
++        uint4* dst_c = s_codes + buf * Sm::CODE_U4_STAGE;
++        for (int idx = tid; idx < Sm::CODE_U4_STAGE; idx += 32 * W5) {
++            const int u = idx % H;
++            const int t_idx = idx / H;
++            const int c_loc = t_idx % CK;
++            const int w_loc = t_idx / CK;
++            const int j = cb * W5 + w_loc;
++            const int i = kt_stage + c_loc;
++            dst_c[idx] = (j < a.nt) ? g_codes[(i * a.sk + j * a.sn) * H + u] : make_uint4(0u, 0u, 0u, 0u);
++        }
++        uint4* dst_a = s_acts + buf * Sm::ACT_U4_STAGE;
++        for (int idx = tid; idx < Sm::ACT_U4_STAGE; idx += 32 * W5) {
++            const int h = idx & 1;
++            const int lt = (idx >> 1) & 15;
++            const int g_idx = (idx >> 5) % GT;
++            const int c_loc = idx / (GT * 32);
++            const int tok = t0 + 16 * g_idx + lt;
++            const int i = kt_stage + c_loc;
++            const int sw_chunk = 2 * lt + (h ^ ((lt >> 2) & 1));
++            dst_a[(c_loc * GT + g_idx) * 32 + sw_chunk] =
++                (tok < a.rows) ? g_acts[(static_cast<size_t>(i) * a.rows_pad16 + tok) * 2 + h]
++                               : make_uint4(0u, 0u, 0u, 0u);
++        }
++    };
++
++    const tq::Plan<H> plan(lane);
++    const bool warp_valid = (cb * W5 + warp) < a.nt;
++
++    tq::floatx8_t acc[GT];
++#pragma unroll
++    for (int g = 0; g < GT; ++g) {
++        acc[g] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++    }
++
++    load_stage(0, kt0);
++    __syncthreads();
++
++    for (int st = 0; st < n_stages; ++st) {
++        const int cur = st & 1;
++        const int nxt = cur ^ 1;
++        const int kt_stage = kt0 + st * CK;
++
++        if (st + 1 < n_stages) {
++            load_stage(nxt, kt_stage + CK);
++        }
++
++        if (warp_valid) {
++            const uint32_t* wc_base = reinterpret_cast<const uint32_t*>(s_codes + cur * Sm::CODE_U4_STAGE) +
++                                      (warp * CK) * NW;
++            const uint4* act_base = s_acts + cur * Sm::ACT_U4_STAGE;
++#pragma unroll
++            for (int c_loc = 0; c_loc < CK; ++c_loc) {
++                const uint32_t* p = wc_base + c_loc * NW;
++                uint32_t w[2 * tq::Plan<H>::ANCH];
++#pragma unroll
++                for (int x = 0; x < tq::Plan<H>::ANCH; ++x) {
++                    w[2 * x]     = p[plan.lo[x]];
++                    w[2 * x + 1] = p[plan.hi[x]];
++                }
++                uint32_t frag[4];
++                tq::decode_exact_cb<H, LOP3>(w, plan, a.mult, a.mask, a.cb, a.k_scale_h, a.k_bias_h, frag);
++                const tq::wmma_frag_t b_w = tq::exl3_to_wmma_b(frag, lane);
++#pragma unroll
++                for (int g = 0; g < GT; ++g) {
++                    const tq::wmma_frag_t a_x = tq::load_wmma_a_swizzled(act_base + (c_loc * GT + g) * 32, lane);
++                    acc[g] = tq::wmma_f32_16x16x16_f16(a_x, b_w, acc[g]);
++                }
++            }
++        }
++
++        if (st + 1 < n_stages) {
++            __syncthreads();
++        }
++    }
++
++    const int out_n = (cb * W5 + warp) * 16 + (lane & 15);
++    const int N = a.nt * 16;
++
++    if (a.splits > 1) {
++        if (warp_valid) {
++#pragma unroll
++            for (int g = 0; g < GT; ++g) {
++#pragma unroll
++                for (int r = 0; r < 8; ++r) {
++                    const int tok = t0 + 16 * g + tq::wmma_tok_idx(lane, r);
++                    if (tok < a.rows) {
++                        a.part[(static_cast<size_t>(split) * a.rows + tok) * N + out_n] = acc[g][r];
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    if (!a.had) {
++        if (warp_valid) {
++            const float n_scale = a.out_scale * ((a.post != nullptr) ? a.post[out_n] : 1.f);
++#pragma unroll
++            for (int g = 0; g < GT; ++g) {
++#pragma unroll
++                for (int r = 0; r < 8; ++r) {
++                    const int tok = t0 + 16 * g + tq::wmma_tok_idx(lane, r);
++                    if (tok < a.rows) {
++                        tq::store_out(a.out, a.out_type, static_cast<int64_t>(tok) * a.out_stride + out_n,
++                                      acc[g][r] * a.xs[tok] * n_scale);
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    // Fused TQ_HAD128_OUT epilogue: 16 tokens at a time in aliased LDS (8,448 B)
++    float* s_ep = reinterpret_cast<float*>(smem);
++    const int o0 = cb * 128;
++    const float h_sc = a.out_scale * 0.08838834764831845f;
++#pragma unroll
++    for (int g = 0; g < GT; ++g) {
++        if (t0 + 16 * g >= a.rows) break;
++        __syncthreads();
++        if (warp_valid) {
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++                const int lt = tq::wmma_tok_idx(lane, r);
++                s_ep[lt * 132 + warp * 16 + (lane & 15)] = acc[g][r];
++            }
++        }
++        __syncthreads();
++        for (int lt = warp; lt < 16; lt += W5) {
++            const int tok = t0 + 16 * g + lt;
++            if (tok >= a.rows) break;
++            float v[4];
++#pragma unroll
++            for (int m = 0; m < 4; ++m) v[m] = s_ep[lt * 132 + lane + 32 * m];
++            tq::hadamard128(v, lane);
++            const float r_sc = a.xs[tok] * h_sc;
++#pragma unroll
++            for (int m = 0; m < 4; ++m) {
++                const int n = o0 + lane + 32 * m;
++                float val = v[m] * r_sc;
++                if (a.post != nullptr) val *= a.post[n];
++                tq::store_out(a.out, a.out_type, static_cast<int64_t>(tok) * a.out_stride + n, val);
++            }
++        }
++    }
++#else
++    (void)a;
++#endif
++}
++
++hipError_t launch_pf_lo(int hb, bool lop3, int tt, const Pf& a, hipStream_t s);
++hipError_t launch_pf_hi(int hb, bool lop3, int tt, const Pf& a, hipStream_t s);
++
++}  // namespace tq_gemm_hip
++#endif  // TQ_HIP_GEMM_INTERNAL
+diff --git a/ggml/src/ggml-hip/trellis/decode_hip.cu b/ggml/src/ggml-hip/trellis/decode_hip.cu
+new file mode 100644
+index 0000000..689ede0
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/decode_hip.cu
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm libtrellis: decode to dense (tq_decode) and tile repacking (tq_repack).
++#include <cstdio>
++
++#include "common_hip.cuh"
++
++namespace {
++
++template <typename T>
++__device__ __forceinline__ T from_f32(float v);
++template <>
++__device__ __forceinline__ float from_f32<float>(float v) { return v; }
++template <>
++__device__ __forceinline__ __hip_bfloat16 from_f32<__hip_bfloat16>(float v) { return __float2bfloat16(v); }
++template <>
++__device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half_rn(v); }
++
++constexpr int DW = 8;         // warps per CTA: 8 k-tiles of one output tile row (16 x 128 outputs)
++constexpr int DSTRIDE = 132;  // floats per staged row (128 + 4)
++
++template <int H, typename T>
++__global__ void __launch_bounds__(32 * DW) decode_k(const uint32_t* __restrict__ codes, int kt, int64_t sk, int64_t sn,
++                                                     const __half* __restrict__ s16, uint32_t mult, int cb, int what,
++                                                     int nt0, T* __restrict__ out, int64_t ld, int in_dim, int vec) {
++    constexpr int WORDS = 4 * H;
++    __shared__ float tile[16 * DSTRIDE];
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int g = lane >> 2;
++    const int q = lane & 3;
++    const int i = blockIdx.x * DW + warp;
++    const int j = nt0 + blockIdx.y;
++    if (i < kt) {
++        const uint32_t* p = codes + (i * sk + j * sn) * WORDS;
++        const tq::Plan<H> plan(lane);
++        uint32_t w[2 * tq::Plan<H>::ANCH];
++#pragma unroll
++        for (int x = 0; x < tq::Plan<H>::ANCH; ++x) {
++            w[2 * x]     = p[plan.lo[x]];
++            w[2 * x + 1] = p[plan.hi[x]];
++        }
++        float v[8];
++        tq::decode_floats_cb<H>(w, plan, mult, cb, v);
++        const float s = (what == TQ_W && s16 != nullptr) ? __half2float(s16[i]) : 1.f;
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int r = g + 8 * ((e >> 2) & 1);
++            const int c = 16 * warp + 2 * q + (e & 1) + 8 * ((e >> 1) & 1);
++            tile[r * DSTRIDE + c] = v[e] * s;
++        }
++    }
++    __syncthreads();
++
++    const int r = threadIdx.x / 16;
++    const int c0 = (threadIdx.x % 16) * 8;
++    const int k0 = blockIdx.x * 128 + c0;
++    if (k0 >= in_dim) return;
++    T* dst = out + static_cast<int64_t>(blockIdx.y * 16 + r) * ld + k0;
++    const float* src = tile + r * DSTRIDE + c0;
++    if (vec) {
++        if constexpr (sizeof(T) == 4) {
++            reinterpret_cast<float4*>(dst)[0] = make_float4(src[0], src[1], src[2], src[3]);
++            reinterpret_cast<float4*>(dst)[1] = make_float4(src[4], src[5], src[6], src[7]);
++        } else {
++            T h[8];
++#pragma unroll
++            for (int e = 0; e < 8; ++e) h[e] = from_f32<T>(src[e]);
++            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
++        }
++    } else {
++#pragma unroll
++        for (int e = 0; e < 8; ++e) dst[e] = from_f32<T>(src[e]);
++    }
++}
++
++template <int H>
++hipError_t launch_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dtype ot, int64_t ld,
++                         hipStream_t s) {
++    const int kt = m->K / 16;
++    const dim3 grid((kt + DW - 1) / DW, n_rows / 16);
++    const dim3 block(32 * DW);
++    const uint32_t* codes = static_cast<const uint32_t*>(m->codes);
++    const __half* s16 = static_cast<const __half*>(m->block_scale);
++    const size_t es = ot == TQ_F32 ? 4 : 2;
++    const int vec = (reinterpret_cast<uintptr_t>(out) % 16 == 0) && ((ld * es) % 16 == 0);
++    switch (ot) {
++        case TQ_F32:
++            decode_k<H, float><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16, m->mult,
++                                                      m->codebook, what, n0 / 16, static_cast<float*>(out), ld, m->K,
++                                                      vec);
++            break;
++        case TQ_BF16:
++            decode_k<H, __hip_bfloat16><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16,
++                                                               m->mult, m->codebook, what, n0 / 16,
++                                                               static_cast<__hip_bfloat16*>(out), ld, m->K, vec);
++            break;
++        default:
++            decode_k<H, __half><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16, m->mult,
++                                                       m->codebook, what, n0 / 16, static_cast<__half*>(out), ld, m->K,
++                                                       vec);
++            break;
++    }
++    return hipGetLastError();
++}
++
++__global__ void repack_k(const uint4* __restrict__ src, int64_t ssk, int64_t ssn, uint4* __restrict__ dst, int64_t dsk,
++                         int64_t dsn, int units, int kt, int64_t total) {
++    const int64_t u = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (u >= total) return;
++    const int64_t tile = u / units;
++    const int part = static_cast<int>(u % units);
++    const int64_t i = tile % kt;
++    const int64_t j = tile / kt;
++    dst[(i * dsk + j * dsn) * units + part] = src[(i * ssk + j * ssn) * units + part];
++}
++
++}  // namespace
++
++namespace tq {
++
++int check_matrix(const tq_matrix* m, int k_align, const char* fn) {
++    static thread_local char msg[256];
++    if (m == nullptr || m->codes == nullptr) {
++        std::snprintf(msg, sizeof(msg), "%s: null matrix or codes", fn);
++        return fail(TQ_E_ARG, msg);
++    }
++    const int hb = tq_half_bits(m->bits);
++    if (hb == 0 || m->K <= 0 || m->N <= 0 || m->K % k_align || m->N % 16) {
++        std::snprintf(msg, sizeof(msg), "%s: unsupported bits %d, or invalid K=%d (align %d) / N=%d",
++                      fn, m->bits, m->K, k_align, m->N);
++        return fail(TQ_E_ARG, msg);
++    }
++    if ((hb & 1) && m->codebook != TQ_CB_EXL3_MUL1) {
++        std::snprintf(msg, sizeof(msg), "%s: half-integer bitrate (bits=%d) requires EXL3_MUL1 codebook", fn, m->bits);
++        return fail(TQ_E_ARG, msg);
++    }
++    if (m->codebook < TQ_CB_NARIQ || m->codebook > TQ_CB_EXL3_3INST) {
++        std::snprintf(msg, sizeof(msg), "%s: unsupported codebook %d", fn, m->codebook);
++        return fail(TQ_E_ARG, msg);
++    }
++    if (reinterpret_cast<uintptr_t>(m->codes) % 16) {
++        std::snprintf(msg, sizeof(msg), "%s: codes must be 16-byte aligned", fn);
++        return fail(TQ_E_ARG, msg);
++    }
++    return 0;
++}
++
++}  // namespace tq
++
++extern "C" {
++
++int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dtype out_type, int64_t ld,
++              void* stream) {
++    if (int e = tq::check_matrix(m, 16, "tq_decode")) return e;
++    if ((what != TQ_W && what != TQ_V) || n0 < 0 || n_rows <= 0 || n0 % 16 || n_rows % 16 || n0 + n_rows > m->N ||
++        ld < m->K || out == nullptr || out_type < TQ_F32 || out_type > TQ_F16) {
++        return tq::fail(TQ_E_ARG, "tq_decode: what TQ_W or TQ_V, rows a 16-aligned range of [0, N), ld >= K");
++    }
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    hipError_t e;
++    switch (tq_half_bits(m->bits)) {
++        case 2:  e = launch_decode<2>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 3:  e = launch_decode<3>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 4:  e = launch_decode<4>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 5:  e = launch_decode<5>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 6:  e = launch_decode<6>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 7:  e = launch_decode<7>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 8:  e = launch_decode<8>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 10: e = launch_decode<10>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 12: e = launch_decode<12>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        case 14: e = launch_decode<14>(m, what, n0, n_rows, out, out_type, ld, s); break;
++        default: e = launch_decode<16>(m, what, n0, n_rows, out, out_type, ld, s); break;
++    }
++    return tq::check(e, "tq_decode launch");
++}
++
++int tq_repack(const void* src, int64_t src_stride_k, int64_t src_stride_n, void* dst, int64_t dst_stride_k,
++              int64_t dst_stride_n, int bits, int K, int N, void* stream) {
++    const int hb = tq_half_bits(bits);
++    if (src == nullptr || dst == nullptr || hb == 0 || K <= 0 || N <= 0 || K % 16 || N % 16 ||
++        reinterpret_cast<uintptr_t>(src) % 16 || reinterpret_cast<uintptr_t>(dst) % 16) {
++        return tq::fail(TQ_E_ARG, "tq_repack: invalid bits, K/N multiples of 16, or 16-byte alignment");
++    }
++    const int units = hb;
++    const int kt = K / 16;
++    const int64_t total = static_cast<int64_t>(kt) * (N / 16) * units;
++    repack_k<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<hipStream_t>(stream)>>>(
++        static_cast<const uint4*>(src), src_stride_k, src_stride_n, static_cast<uint4*>(dst), dst_stride_k,
++        dst_stride_n, units, kt, total);
++    return tq::check(hipGetLastError(), "tq_repack launch");
++}
++
++}  // extern "C"
+diff --git a/ggml/src/ggml-hip/trellis/gemm_hip.cu b/ggml/src/ggml-hip/trellis/gemm_hip.cu
+new file mode 100644
+index 0000000..5244b0f
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/gemm_hip.cu
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm libtrellis prefill GEMM (tq_gemm): prologue, split-K reduction, tiling & C API dispatch.
++#define TQ_HIP_GEMM_INTERNAL
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++
++#include "common_hip.cuh"
++
++namespace {
++
++using tq_gemm_hip::Pf;
++using tq_gemm_hip::W5;
++
++size_t align256(size_t b) { return (b + 255) / 256 * 256; }
++
++// Keep prologue LDS <= 32 KB/CTA for 2 CTAs/CU on RDNA3/RDNA4 (buffers K <= 8128; recomputes for larger K).
++constexpr int PRO_BUF_BYTES = 32 * 1024 - 256;
++constexpr int MAX_SPLITS = 16;
++
++template <typename T>
++__global__ void __launch_bounds__(256) prologue_hip_k(const T* __restrict__ x, int64_t x_stride, int K,
++                                                      const float* __restrict__ pre, int had,
++                                                      const __half* __restrict__ s16, __half* __restrict__ xf,
++                                                      float* __restrict__ xs, int rows_pad16, int buf) {
++    extern __shared__ float rowbuf[];
++    __shared__ float wmax[8];
++    const int t = static_cast<int>(blockIdx.x);
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int nb = K / 128;
++    const T* xr = x + static_cast<int64_t>(t) * x_stride;
++
++    auto build = [&](int blk, float (&v)[4]) {
++        const int k0 = 128 * blk;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int k = k0 + lane + 32 * i;
++            v[i] = tq::to_f32<T>(xr[k]);
++            if (pre != nullptr) v[i] *= pre[k];
++        }
++        if (had) {
++            tq::hadamard128(v, lane);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
++        }
++        if (s16 != nullptr) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) v[i] *= __half2float(s16[(k0 + lane + 32 * i) >> 4]);
++        }
++    };
++
++    float mx = 0.f;
++    for (int blk = warp; blk < nb; blk += 8) {
++        float v[4];
++        build(blk, v);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            mx = fmaxf(mx, fabsf(v[i]));
++            if (buf) rowbuf[128 * blk + lane + 32 * i] = v[i];
++        }
++    }
++    mx = tq::warp_max(mx);
++    if (lane == 0) wmax[warp] = mx;
++    __syncthreads();
++
++    float row_mx = (lane < 8) ? wmax[lane] : 0.f;
++    row_mx = tq::warp_max(row_mx);
++    int x2 = 0;
++    frexpf((row_mx > 0.f && row_mx <= 3.0e38f) ? row_mx : 1.f, &x2);
++    const int e = 14 - x2;
++    if (threadIdx.x == 0) xs[t] = ldexpf(1.f, -e);
++
++    for (int blk = warp; blk < nb; blk += 8) {
++        float v[4];
++        if (buf) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) v[i] = rowbuf[128 * blk + lane + 32 * i];
++        } else {
++            build(blk, v);
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int k = lane + 32 * i;
++            const int kt = 8 * blk + (k >> 4);
++            xf[(static_cast<size_t>(kt) * rows_pad16 + t) * 16 + (k & 15)] = __float2half_rn(ldexpf(v[i], e));
++        }
++    }
++}
++
++// Deterministic split-K reduction: one warp per (row, 128-output column block).
++__global__ void __launch_bounds__(256) reduce_hip_k(const Pf a) {
++    const int cbs = (a.nt + W5 - 1) / W5;
++    const int lane = threadIdx.x % 32;
++    const int64_t item = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
++    if (item >= static_cast<int64_t>(a.rows) * cbs) return;
++    const int t = static_cast<int>(item / cbs);
++    const int cb = static_cast<int>(item % cbs);
++    const int N = a.nt * 16;
++    const int o0 = cb * 128;
++    const int nv = (N - o0 < 128) ? (N - o0) : 128;
++
++    float v[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int s = 0; s < a.splits; ++s) {
++        const float* ps = a.part + (static_cast<size_t>(s) * a.rows + t) * N + o0;
++#pragma unroll
++        for (int m = 0; m < 4; ++m) {
++            const int col = lane + 32 * m;
++            if (col < nv) v[m] += ps[col];
++        }
++    }
++    if (a.had) {
++        tq::hadamard128(v, lane);
++    }
++    const float sc = a.xs[t] * a.out_scale * (a.had ? 0.08838834764831845f : 1.f);
++#pragma unroll
++    for (int m = 0; m < 4; ++m) {
++        const int col = lane + 32 * m;
++        if (col < nv) {
++            float val = v[m] * sc;
++            if (a.post != nullptr) val *= a.post[o0 + col];
++            tq::store_out(a.out, a.out_type, static_cast<int64_t>(t) * a.out_stride + o0 + col, val);
++        }
++    }
++}
++
++int split_count(int kt, int nt, int rows, int* kb) {
++    const int64_t base = static_cast<int64_t>((nt + W5 - 1) / W5) * ((rows + 63) / 64);
++    const int64_t target = static_cast<int64_t>(4) * tq::device_sms();
++    int s = (base < target) ? static_cast<int>(std::min<int64_t>(MAX_SPLITS, (target + base - 1) / base)) : 1;
++    s = std::min(s, kt / 32);
++    if (s < 1) s = 1;
++    *kb = ((kt + s - 1) / s + 7) / 8 * 8;
++    return (kt + *kb - 1) / *kb;
++}
++
++struct FusedLayout {
++    size_t xf;
++    size_t xs;
++    size_t part;
++    size_t total;
++    int kb;
++    int splits;
++    int rows_pad16;
++};
++
++FusedLayout calc_fused_layout(int K, int N, int rows) {
++    FusedLayout l{};
++    l.rows_pad16 = (rows + 15) & ~15;
++    l.splits = split_count(K / 16, N / 16, rows, &l.kb);
++    l.xf = 0;
++    l.xs = align256(static_cast<size_t>(K) * l.rows_pad16 * sizeof(__half));
++    l.part = l.xs + align256(static_cast<size_t>(rows) * sizeof(float));
++    l.total = l.part + (l.splits > 1 ? align256(static_cast<size_t>(l.splits) * rows * N * sizeof(float)) : 0);
++    return l;
++}
++
++int pick_tt(int rows, int nt, int splits) {
++    if (rows <= 16) return 16;
++    if (rows <= 32) return 32;
++    const int cbs = (nt + W5 - 1) / W5;
++    const int sms = tq::device_sms();
++    const int c64 = cbs * ((rows + 63) / 64) * splits;
++    return (c64 < sms) ? 32 : 64;
++}
++
++int fused(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride, int rows, void* out, tq_dtype out_type,
++          int64_t out_stride, const float* pre, const float* post, int flags, void* ws, size_t ws_bytes,
++          hipStream_t s) {
++    if (tq::device_wmma_arch() == tq::WMMA_NONE) {
++        return tq::fail(TQ_E_ARCH, "tq_gemm: requires AMD RDNA3 (gfx11*) or RDNA4 (gfx12*)");
++    }
++    if ((m->N / 16 + W5 - 1) / W5 > 65535) return tq::fail(TQ_E_ARG, "tq_gemm: N above 8,388,480");
++    const FusedLayout l = calc_fused_layout(m->K, m->N, rows);
++    if (ws == nullptr || ws_bytes < l.total || reinterpret_cast<uintptr_t>(ws) % 256) {
++        return tq::fail(TQ_E_WORKSPACE, "tq_gemm: workspace smaller than tq_gemm_workspace_bytes (or not 256-aligned)");
++    }
++
++    char* w = static_cast<char*>(ws);
++    __half* xf = reinterpret_cast<__half*>(w + l.xf);
++    float* xs = reinterpret_cast<float*>(w + l.xs);
++    const __half* s16 = static_cast<const __half*>(m->block_scale);
++    const int K = m->K;
++    const int hin = (flags & TQ_HAD128_IN) ? 1 : 0;
++    const int buf = (static_cast<size_t>(K) * 4 <= static_cast<size_t>(PRO_BUF_BYTES)) ? 1 : 0;
++    const size_t psm = buf ? static_cast<size_t>(K) * 4 : 0;
++
++    switch (x_type) {
++        case TQ_F32:
++            prologue_hip_k<float><<<rows, 256, psm, s>>>(static_cast<const float*>(x), x_stride, K, pre, hin, s16, xf,
++                                                         xs, l.rows_pad16, buf);
++            break;
++        case TQ_BF16:
++            prologue_hip_k<__hip_bfloat16><<<rows, 256, psm, s>>>(static_cast<const __hip_bfloat16*>(x), x_stride, K,
++                                                                  pre, hin, s16, xf, xs, l.rows_pad16, buf);
++            break;
++        default:
++            prologue_hip_k<__half><<<rows, 256, psm, s>>>(static_cast<const __half*>(x), x_stride, K, pre, hin, s16,
++                                                          xf, xs, l.rows_pad16, buf);
++            break;
++    }
++    if (hipError_t e = hipGetLastError()) return tq::check(e, "tq_gemm prologue launch");
++
++    Pf a{};
++    a.codes = static_cast<const uint32_t*>(m->codes);
++    a.kt = K / 16;
++    a.nt = m->N / 16;
++    a.sk = m->tile_stride_k;
++    a.sn = m->tile_stride_n;
++    a.xf = xf;
++    a.xs = xs;
++    a.rows = rows;
++    a.rows_pad16 = l.rows_pad16;
++    a.kb = l.kb;
++    a.splits = l.splits;
++    a.part = reinterpret_cast<float*>(w + l.part);
++    a.post = post;
++    a.had = (flags & TQ_HAD128_OUT) ? 1 : 0;
++    a.out = out;
++    a.out_type = out_type;
++    a.out_stride = out_stride;
++    a.cb = m->codebook;
++
++    if (m->codebook == TQ_CB_EXL3_MUL1) {
++        a.mult = tq::EXL3_MUL1_MULT;
++        a.mask = 0xFFFFFFFFu;
++        a.k_scale_h = tq::EXL3_MUL1_KINV_H;
++        a.k_bias_h = tq::EXL3_MUL1_KBIAS_H;
++        a.out_scale = 1.f;
++    } else if (m->codebook >= TQ_CB_EXL3_MCG) {
++        a.mult = m->mult;
++        a.mask = 0xFFFFFFFFu;
++        a.k_scale_h = 0x3C00u;
++        a.k_bias_h = 0u;
++        a.out_scale = 1.f;
++    } else {
++        a.mult = m->mult;
++        a.mask = 0xFCFCFCFCu;
++        a.k_scale_h = 0x3C00u;  // 1.0h
++        a.k_bias_h = 0xE5F8u;   // -1528.0h
++        a.out_scale = 0.25f;
++    }
++
++    const int hb = tq_half_bits(m->bits);
++    const bool lop3 = m->codebook >= TQ_CB_EXL3_MCG;
++    const int tt = pick_tt(rows, a.nt, a.splits);
++    hipError_t e = (hb <= 8) ? tq_gemm_hip::launch_pf_lo(hb, lop3, tt, a, s)
++                             : tq_gemm_hip::launch_pf_hi(hb, lop3, tt, a, s);
++    if (e == hipSuccess && a.splits > 1) {
++        const int64_t items = static_cast<int64_t>(a.rows) * ((a.nt + W5 - 1) / W5);
++        reduce_hip_k<<<static_cast<unsigned>((items + 7) / 8), 256, 0, s>>>(a);
++        e = hipGetLastError();
++    }
++    return tq::check(e, "tq_gemm launch");
++}
++
++}  // namespace
++
++extern "C" {
++
++size_t tq_gemm_workspace_bytes(int K, int N, int rows) {
++    if (K <= 0 || N <= 0 || K % 128 || N % 16 || rows < 1) return 0;
++    return calc_fused_layout(K, N, rows).total;
++}
++
++int tq_gemm(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride, int rows, void* out,
++            tq_dtype out_type, int64_t out_stride, const float* pre, const float* post, int flags, void* ws,
++            size_t ws_bytes, void* stream) {
++    if (int e = tq::check_matrix(m, 128, "tq_gemm")) return e;
++    if (rows < 1 || x == nullptr || out == nullptr || x_stride < m->K || out_stride < m->N || x_type < TQ_F32 ||
++        x_type > TQ_F16 || out_type < TQ_F32 || out_type > TQ_F16) {
++        return tq::fail(TQ_E_ARG, "tq_gemm: rows >= 1, x and out with strides >= K and N");
++    }
++    if ((flags & TQ_HAD128_OUT) && m->N % 128) return tq::fail(TQ_E_ARG, "tq_gemm: TQ_HAD128_OUT needs N % 128 == 0");
++    return fused(m, x, x_type, x_stride, rows, out, out_type, out_stride, pre, post, flags, ws, ws_bytes,
++                 static_cast<hipStream_t>(stream));
++}
++
++}  // extern "C"
+diff --git a/ggml/src/ggml-hip/trellis/gemm_hip_hi.cu b/ggml/src/ggml-hip/trellis/gemm_hip_hi.cu
+new file mode 100644
+index 0000000..b36096b
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/gemm_hip_hi.cu
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm prefill GEMM WMMA instantiations for high bitrates H in {10,12,14,16} (5..8 bpw).
++// TT=64, CK=2: 14-16 KB LDS; TT=32, CK=4: 20-24 KB LDS; TT=16, CK=4: 14-20 KB LDS; <= 104 VGPRs.
++#define TQ_HIP_GEMM_INTERNAL
++#include "common_hip.cuh"
++
++namespace tq_gemm_hip {
++namespace {
++
++template <int H, bool LOP3>
++hipError_t launch_h(int tt, const Pf& a, hipStream_t s) {
++    const int cbs = (a.nt + W5 - 1) / W5;
++    if (tt <= 16) {
++        constexpr size_t sm = PfSmem<H, 16, 4>::TOTAL;
++        const dim3 grid((a.rows + 15) / 16, cbs, a.splits);
++        pf_wmma_k<H, 16, 4, LOP3><<<grid, dim3(32 * W5), sm, s>>>(a);
++    } else if (tt <= 32) {
++        constexpr size_t sm = PfSmem<H, 32, 4>::TOTAL;
++        const dim3 grid((a.rows + 31) / 32, cbs, a.splits);
++        pf_wmma_k<H, 32, 4, LOP3><<<grid, dim3(32 * W5), sm, s>>>(a);
++    } else {
++        constexpr size_t sm = PfSmem<H, 64, 2>::TOTAL;
++        const dim3 grid((a.rows + 63) / 64, cbs, a.splits);
++        pf_wmma_k<H, 64, 2, LOP3><<<grid, dim3(32 * W5), sm, s>>>(a);
++    }
++    return hipGetLastError();
++}
++
++}  // namespace
++
++hipError_t launch_pf_hi(int hb, bool lop3, int tt, const Pf& a, hipStream_t s) {
++    if (lop3) {
++        switch (hb) {
++            case 10: return launch_h<10, true>(tt, a, s);
++            case 12: return launch_h<12, true>(tt, a, s);
++            case 14: return launch_h<14, true>(tt, a, s);
++            default: return launch_h<16, true>(tt, a, s);
++        }
++    }
++    switch (hb) {
++        case 10: return launch_h<10, false>(tt, a, s);
++        case 12: return launch_h<12, false>(tt, a, s);
++        case 14: return launch_h<14, false>(tt, a, s);
++        default: return launch_h<16, false>(tt, a, s);
++    }
++}
++
++}  // namespace tq_gemm_hip
+diff --git a/ggml/src/ggml-hip/trellis/gemm_hip_lo.cu b/ggml/src/ggml-hip/trellis/gemm_hip_lo.cu
+new file mode 100644
+index 0000000..76d9f43
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/gemm_hip_lo.cu
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm prefill GEMM WMMA instantiations for low/half bitrates H in {2,3,4,5,6,7,8} (1..4 bpw).
++// TT=64, CK=4: 20-24 KB LDS; TT=32, CK=4: 12-16 KB LDS; TT=16, CK=4: 8.4-12 KB LDS; <= 96 VGPRs.
++#define TQ_HIP_GEMM_INTERNAL
++#include "common_hip.cuh"
++
++namespace tq_gemm_hip {
++namespace {
++
++template <int H, bool LOP3>
++hipError_t launch_h(int tt, const Pf& a, hipStream_t s) {
++    const int cbs = (a.nt + W5 - 1) / W5;
++    if (tt <= 16) {
++        constexpr size_t sm = PfSmem<H, 16, 4>::TOTAL;
++        const dim3 grid((a.rows + 15) / 16, cbs, a.splits);
++        pf_wmma_k<H, 16, 4, LOP3><<<grid, dim3(32 * W5), sm, s>>>(a);
++    } else if (tt <= 32) {
++        constexpr size_t sm = PfSmem<H, 32, 4>::TOTAL;
++        const dim3 grid((a.rows + 31) / 32, cbs, a.splits);
++        pf_wmma_k<H, 32, 4, LOP3><<<grid, dim3(32 * W5), sm, s>>>(a);
++    } else {
++        constexpr size_t sm = PfSmem<H, 64, 4>::TOTAL;
++        const dim3 grid((a.rows + 63) / 64, cbs, a.splits);
++        pf_wmma_k<H, 64, 4, LOP3><<<grid, dim3(32 * W5), sm, s>>>(a);
++    }
++    return hipGetLastError();
++}
++
++}  // namespace
++
++hipError_t launch_pf_lo(int hb, bool lop3, int tt, const Pf& a, hipStream_t s) {
++    if (lop3) {
++        switch (hb) {
++            case 2:  return launch_h<2, true>(tt, a, s);
++            case 4:  return launch_h<4, true>(tt, a, s);
++            case 6:  return launch_h<6, true>(tt, a, s);
++            default: return launch_h<8, true>(tt, a, s);
++        }
++    }
++    switch (hb) {
++        case 2:  return launch_h<2, false>(tt, a, s);
++        case 3:  return launch_h<3, false>(tt, a, s);
++        case 4:  return launch_h<4, false>(tt, a, s);
++        case 5:  return launch_h<5, false>(tt, a, s);
++        case 6:  return launch_h<6, false>(tt, a, s);
++        case 7:  return launch_h<7, false>(tt, a, s);
++        default: return launch_h<8, false>(tt, a, s);
++    }
++}
++
++}  // namespace tq_gemm_hip
+diff --git a/ggml/src/ggml-hip/trellis/gemv_hip.cu b/ggml/src/ggml-hip/trellis/gemv_hip.cu
+new file mode 100644
+index 0000000..18627b9
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/gemv_hip.cu
+@@ -0,0 +1,517 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm libtrellis: activation preparation and host dispatch for tq_gemv, tq_gemv_rht, tq_gemv_group.
++#include <cmath>
++#include <cstdio>
++
++#include "gemv_hip_internal.cuh"
++
++namespace {
++
++using tq_gemv_hip::Args;
++using tq_gemv_hip::MAX_GROUP;
++using tq_gemv_hip::MAX_ROWS;
++using tq_gemv_hip::MultiArgs;
++using tq_gemv_hip::W4;
++
++__device__ __forceinline__ void clear_counters(int* counters, int count) {
++    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++         i < static_cast<size_t>(count);
++         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
++        counters[i] = 0;
++    }
++}
++
++// Prepare one 128-input chunk c for row t into linear xf[kt][rows_pad][16] and xs[c][2][rows].
++__device__ __forceinline__ void prep_block_hip(const float (&xv)[4], int t, int c, int rows, int rows_pad,
++                                               const float* pre, int had, const __half* s16, __half* xf, float* xs) {
++    const int lane = threadIdx.x % 32;
++    const int k0 = 128 * c;
++    float v[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int k = lane + 32 * i;
++        v[i] = xv[i];
++        if (pre != nullptr) v[i] *= pre[k0 + k];
++    }
++    if (had) {
++        tq::hadamard128(v, lane);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
++    }
++    if (s16 != nullptr) {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) v[i] *= __half2float(s16[(k0 + lane + 32 * i) >> 4]);
++    }
++    const float m = tq::warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
++    int x2 = 0;
++    frexpf((m > 0.f && m <= 3.0e38f) ? m : 1.f, &x2);
++    const int e = 14 - x2;
++    float sum[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int k = lane + 32 * i;
++        const __half h = __float2half_rn(ldexpf(v[i], e));
++        const int kt = 8 * c + (k >> 4);
++        xf[(static_cast<size_t>(kt) * rows_pad + t) * 16 + (k & 15)] = h;
++        sum[i] = __half2float(h);
++    }
++    float total = (sum[0] + sum[1]) + (sum[2] + sum[3]);
++#pragma unroll
++    for (int o = 1; o < 32; o *= 2) total += tq::shfl_xor32(total, o);
++    if (lane == 0) {
++        xs[static_cast<size_t>(c) * (2 * rows) + t]        = ldexpf(1.f, -e);
++        xs[static_cast<size_t>(c) * (2 * rows) + rows + t] = total;
++    }
++}
++
++template <typename T>
++__global__ void __launch_bounds__(256) prepare_hip_k(const T* __restrict__ x, int64_t x_stride, int rows, int rows_pad,
++                                                      int K, const float* __restrict__ pre, int had,
++                                                      const __half* __restrict__ s16, __half* __restrict__ xf,
++                                                      float* __restrict__ xs, int* counters, int count) {
++    clear_counters(counters, count);
++    const int lane = threadIdx.x % 32;
++    const int nb = K / 128;
++    const int item = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
++    if (item >= rows * nb) return;
++    const int t = item / nb;
++    const int c = item % nb;
++    const T* xr = x + static_cast<int64_t>(t) * x_stride + 128 * c;
++    float v[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) v[i] = tq::to_f32<T>(xr[lane + 32 * i]);
++    prep_block_hip(v, t, c, rows, rows_pad, pre, had, s16, xf, xs);
++}
++
++struct PrepMulti {
++    int n;
++    const float* pre[MAX_GROUP];
++    const __half* s16[MAX_GROUP];
++    __half* xf[MAX_GROUP];
++    float* xs[MAX_GROUP];
++    int had[MAX_GROUP];
++};
++
++template <typename T>
++__global__ void __launch_bounds__(256) prepare_multi_hip_k(const T* __restrict__ x, int64_t x_stride, int rows,
++                                                            int rows_pad, int K, const PrepMulti p, int* counters,
++                                                            int count) {
++    if (blockIdx.y == 0) clear_counters(counters, count);
++    const int lane = threadIdx.x % 32;
++    const int nb = K / 128;
++    const int item = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
++    if (item >= rows * nb) return;
++    const int t = item / nb;
++    const int c = item % nb;
++    const T* xr = x + static_cast<int64_t>(t) * x_stride + 128 * c;
++    float v[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) v[i] = tq::to_f32<T>(xr[lane + 32 * i]);
++    for (int m = static_cast<int>(blockIdx.y); m < p.n; m += static_cast<int>(gridDim.y)) {
++        prep_block_hip(v, t, c, rows, rows_pad, p.pre[m], p.had[m], p.s16[m], p.xf[m], p.xs[m]);
++    }
++}
++
++template <int B, int THREADS>
++__global__ void __launch_bounds__(THREADS) prepare_rht_hip_k(const float* __restrict__ x,
++                                                              const int32_t* __restrict__ idx,
++                                                              const float* __restrict__ pre, float c_norm,
++                                                              const __half* __restrict__ s16, __half* __restrict__ xf,
++                                                              float* __restrict__ xs, int* counters, int count) {
++    clear_counters(counters, count);
++    __shared__ float tile[B / 32][33];
++    tq::rht_row_stages<B, THREADS>(x, idx, pre, static_cast<int>(blockIdx.x) * B, tile);
++    const int lane = threadIdx.x % 32;
++    for (int w = threadIdx.x / 32; w < B / 128; w += THREADS / 32) {
++        float v[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) v[i] = tile[4 * w + i][lane] * c_norm;
++        prep_block_hip(v, 0, (static_cast<int>(blockIdx.x) * B) / 128 + w, 1, 1, nullptr, 0, s16, xf, xs);
++    }
++}
++
++size_t align256(size_t b) { return (b + 255) / 256 * 256; }
++
++constexpr int MAX_SPLITS_DOT2 = 16;
++
++int split_kb(int kt, int nt) {
++    const int cbs = (nt + W4 - 1) / W4;
++    const int target = 2 * tq::device_sms();
++    int kb = kt < 128 ? kt : 128;
++    while (kb > 8) {
++        const int next = kb - 8;
++        const int splits = (kt + next - 1) / next;
++        if (cbs * ((kt + kb - 1) / kb) >= target || splits > MAX_SPLITS_DOT2) break;
++        kb = next;
++    }
++    return kb;
++}
++
++struct Layout {
++    size_t counters;
++    size_t xf;
++    size_t xs;
++    size_t part;
++    size_t total;
++};
++
++Layout calc_layout(int K, int N, int rows) {
++    const int kt = K / 16;
++    const int bound = ((kt + 127) / 128 > MAX_SPLITS_DOT2) ? ((kt + 127) / 128) : MAX_SPLITS_DOT2;
++    Layout l;
++    l.counters = 0;
++    l.xf = TQ_GEMV_COUNTER_BYTES;
++    l.xs = l.xf + align256(static_cast<size_t>(K) * rows * sizeof(__half));
++    l.part = l.xs + align256(static_cast<size_t>(K / 128) * 2 * rows * sizeof(float));
++    l.total = l.part + align256(static_cast<size_t>(bound) * rows * N * sizeof(float));
++    return l;
++}
++
++size_t calc_group_layout(int n, const tq_matrix* ms, int rows, size_t (&xf)[MAX_GROUP], size_t (&xs)[MAX_GROUP],
++                         size_t (&part)[MAX_GROUP]) {
++    const int K = ms[0].K;
++    const int kt = K / 16;
++    const int bound = ((kt + 127) / 128 > MAX_SPLITS_DOT2) ? ((kt + 127) / 128) : MAX_SPLITS_DOT2;
++    const size_t xf_sz = align256(static_cast<size_t>(K) * rows * sizeof(__half));
++    const size_t xs_sz = align256(static_cast<size_t>(K / 128) * 2 * rows * sizeof(float));
++    size_t off = TQ_GEMV_COUNTER_BYTES;
++    for (int i = 0; i < n; ++i) {
++        xf[i] = off;
++        off += xf_sz;
++        xs[i] = off;
++        off += xs_sz;
++    }
++    for (int i = 0; i < n; ++i) {
++        part[i] = off;
++        off += align256(static_cast<size_t>(bound) * rows * ms[i].N * sizeof(float));
++    }
++    return off;
++}
++
++void fill_cb_args(Args& a, const tq_matrix* m) {
++    a.cb = m->codebook;
++    if (m->codebook == TQ_CB_EXL3_MUL1) {
++        a.mult = tq::EXL3_MUL1_MULT;
++        a.mask = 0xFFFFFFFFu;
++        a.bias = tq::EXL3_MUL1_BIAS_F;
++        a.out_scale = tq::EXL3_MUL1_KINV_F;
++    } else if (m->codebook >= TQ_CB_EXL3_MCG) {
++        a.mult = m->mult;
++        a.mask = 0xFFFFFFFFu;
++        a.bias = 0.f;
++        a.out_scale = 1.f;
++    } else {
++        a.mult = m->mult;
++        a.mask = 0xFCFCFCFCu;
++        a.bias = 1528.f;
++        a.out_scale = 0.25f;
++    }
++}
++
++hipError_t launch_prepare(const void* x, tq_dtype x_type, int64_t x_stride, int rows, int rows_pad, int K,
++                          const float* pre, int had, const void* s16, void* xf, void* xs, hipStream_t s, int* counters,
++                          int count) {
++    const int warps = (rows == 1) ? 1 : 8;
++    const unsigned blocks = static_cast<unsigned>((rows * (K / 128) + warps - 1) / warps);
++    const __half* sc = static_cast<const __half*>(s16);
++    __half* f = static_cast<__half*>(xf);
++    float* sx = static_cast<float*>(xs);
++    switch (x_type) {
++        case TQ_F32:
++            prepare_hip_k<float><<<blocks, 32 * warps, 0, s>>>(static_cast<const float*>(x), x_stride, rows, rows_pad,
++                                                               K, pre, had, sc, f, sx, counters, count);
++            break;
++        case TQ_BF16:
++            prepare_hip_k<__hip_bfloat16><<<blocks, 32 * warps, 0, s>>>(
++                static_cast<const __hip_bfloat16*>(x), x_stride, rows, rows_pad, K, pre, had, sc, f, sx, counters,
++                count);
++            break;
++        default:
++            prepare_hip_k<__half><<<blocks, 32 * warps, 0, s>>>(static_cast<const __half*>(x), x_stride, rows, rows_pad,
++                                                                K, pre, had, sc, f, sx, counters, count);
++            break;
++    }
++    return hipGetLastError();
++}
++
++int gemv_prepared(const tq_matrix* m, int rows, char* w, const Layout& l, void* out, tq_dtype out_type,
++                  int64_t out_stride, const float* post, int flags, hipStream_t s) {
++    const int kt = m->K / 16;
++    const int nt = m->N / 16;
++    const int cbs = (nt + W4 - 1) / W4;
++    const int kb = split_kb(kt, nt);
++    Args a{};
++    a.codes = static_cast<const uint32_t*>(m->codes);
++    a.kt = kt;
++    a.nt = nt;
++    a.sk = m->tile_stride_k;
++    a.sn = m->tile_stride_n;
++    a.xf = reinterpret_cast<const __half*>(w + l.xf);
++    a.xs = reinterpret_cast<const float*>(w + l.xs);
++    a.rows = rows;
++    a.rows_pad = rows;
++    a.kb = kb;
++    a.splits = (kt + kb - 1) / kb;
++    a.cbs = cbs;
++    a.ws = reinterpret_cast<float*>(w + l.part);
++    a.counters = reinterpret_cast<int*>(w + l.counters);
++    a.out = out;
++    a.out_type = out_type;
++    a.out_stride = out_stride;
++    a.post = post;
++    a.had = (flags & TQ_HAD128_OUT) ? 1 : 0;
++    fill_cb_args(a, m);
++
++    const int hb = tq_half_bits(m->bits);
++    const bool lop3 = m->codebook >= TQ_CB_EXL3_MCG;
++    const hipError_t e = tq_gemv_hip::launch_dot2_single(hb, lop3, a, cbs, s);
++    return tq::check(e, "tq_gemv launch");
++}
++
++}  // namespace
++
++extern "C" {
++
++size_t tq_gemv_workspace_bytes(int K, int N, int rows) {
++    if (K <= 0 || N <= 0 || K % 128 || N % 16 || rows < 1 || rows > MAX_ROWS) return 0;
++    if (rows >= 5) return tq_gemm_workspace_bytes(K, N, rows);
++    return calc_layout(K, N, rows).total;
++}
++
++int tq_gemv(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride, int rows, void* out,
++            tq_dtype out_type, int64_t out_stride, const float* pre, const float* post, int flags, void* ws,
++            size_t ws_bytes, void* stream) {
++    if (int e = tq::check_matrix(m, 128, "tq_gemv")) return e;
++    if (rows < 1 || rows > MAX_ROWS || x == nullptr || out == nullptr || x_stride < m->K || out_stride < m->N ||
++        x_type < TQ_F32 || x_type > TQ_F16 || out_type < TQ_F32 || out_type > TQ_F16) {
++        return tq::fail(TQ_E_ARG, "tq_gemv: 1-64 rows, x and out with strides >= K and N");
++    }
++    if ((flags & TQ_HAD128_OUT) && m->N % 128) return tq::fail(TQ_E_ARG, "tq_gemv: TQ_HAD128_OUT needs N % 128 == 0");
++    if (tq::device_wmma_arch() == tq::WMMA_NONE) {
++        return tq::fail(TQ_E_ARCH, "tq_gemv: requires AMD RDNA3 (gfx11*) or RDNA4 (gfx12*)");
++    }
++    const int cbs = (m->N / 16 + W4 - 1) / W4;
++    if (cbs > TQ_GEMV_COUNTER_BYTES / static_cast<int>(sizeof(int))) {
++        return tq::fail(TQ_E_ARG, "tq_gemv: N above the counters' capacity (2,097,152 outputs)");
++    }
++    if (rows >= 5) {
++        return tq_gemm(m, x, x_type, x_stride, rows, out, out_type, out_stride, pre, post, flags, ws, ws_bytes, stream);
++    }
++    const Layout l = calc_layout(m->K, m->N, rows);
++    if (ws == nullptr || ws_bytes < l.total || reinterpret_cast<uintptr_t>(ws) % 256) {
++        return tq::fail(TQ_E_WORKSPACE, "tq_gemv: workspace smaller than tq_gemv_workspace_bytes (or not 256-aligned)");
++    }
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    char* w = static_cast<char*>(ws);
++    int* counters = reinterpret_cast<int*>(w + l.counters);
++    if (hipError_t e = launch_prepare(x, x_type, x_stride, rows, rows, m->K, pre,
++                                      (flags & TQ_HAD128_IN) ? 1 : 0, m->block_scale, w + l.xf, w + l.xs, s, counters,
++                                      cbs)) {
++        return tq::check(e, "tq_gemv prepare launch");
++    }
++    return gemv_prepared(m, rows, w, l, out, out_type, out_stride, post, flags, s);
++}
++
++int tq_gemv_rht(const tq_matrix* m, const float* x, const int32_t* idx, int block, const float* pre, void* out,
++                tq_dtype out_type, const float* post, int flags, void* ws, size_t ws_bytes, void* stream) {
++    if (int e = tq::check_matrix(m, 128, "tq_gemv_rht")) return e;
++    if (x == nullptr || out == nullptr || out_type < TQ_F32 || out_type > TQ_F16 || block < 256 || block > 4096 ||
++        (block & (block - 1)) || m->K % block || (flags & TQ_HAD128_IN)) {
++        return tq::fail(TQ_E_ARG, "tq_gemv_rht: block a power of two in 256-4096 dividing K, no TQ_HAD128_IN");
++    }
++    if ((flags & TQ_HAD128_OUT) && m->N % 128) {
++        return tq::fail(TQ_E_ARG, "tq_gemv_rht: TQ_HAD128_OUT needs N % 128 == 0");
++    }
++    if (tq::device_wmma_arch() == tq::WMMA_NONE) {
++        return tq::fail(TQ_E_ARCH, "tq_gemv_rht: requires AMD RDNA3 (gfx11*) or RDNA4 (gfx12*)");
++    }
++    const int cbs = (m->N / 16 + W4 - 1) / W4;
++    if (cbs > TQ_GEMV_COUNTER_BYTES / static_cast<int>(sizeof(int))) {
++        return tq::fail(TQ_E_ARG, "tq_gemv_rht: N above the counters' capacity (2,097,152 outputs)");
++    }
++    const Layout l = calc_layout(m->K, m->N, 1);
++    if (ws == nullptr || ws_bytes < l.total || reinterpret_cast<uintptr_t>(ws) % 256) {
++        return tq::fail(TQ_E_WORKSPACE,
++                        "tq_gemv_rht: workspace smaller than tq_gemv_workspace_bytes (or not 256-aligned)");
++    }
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    char* w = static_cast<char*>(ws);
++    int* counters = reinterpret_cast<int*>(w + l.counters);
++    const float c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));
++    const __half* sc = static_cast<const __half*>(m->block_scale);
++    __half* xf = reinterpret_cast<__half*>(w + l.xf);
++    float* xs = reinterpret_cast<float*>(w + l.xs);
++    const unsigned blocks = static_cast<unsigned>(m->K / block);
++    switch (block) {
++        case 256:  prepare_rht_hip_k<256, 256><<<blocks, 256, 0, s>>>(x, idx, pre, c, sc, xf, xs, counters, cbs); break;
++        case 512:  prepare_rht_hip_k<512, 512><<<blocks, 512, 0, s>>>(x, idx, pre, c, sc, xf, xs, counters, cbs); break;
++        case 1024: prepare_rht_hip_k<1024, 1024><<<blocks, 1024, 0, s>>>(x, idx, pre, c, sc, xf, xs, counters, cbs); break;
++        case 2048: prepare_rht_hip_k<2048, 1024><<<blocks, 1024, 0, s>>>(x, idx, pre, c, sc, xf, xs, counters, cbs); break;
++        default:   prepare_rht_hip_k<4096, 1024><<<blocks, 1024, 0, s>>>(x, idx, pre, c, sc, xf, xs, counters, cbs); break;
++    }
++    if (hipError_t e = hipGetLastError()) return tq::check(e, "tq_gemv_rht prepare launch");
++    return gemv_prepared(m, 1, w, l, out, out_type, m->N, post, flags, s);
++}
++
++size_t tq_gemv_group_workspace_bytes(int n, const tq_matrix* ms, int rows) {
++    if (n < 1 || n > MAX_GROUP || ms == nullptr || rows < 1 || rows > MAX_ROWS) return 0;
++    for (int i = 0; i < n; ++i) {
++        if (ms[i].K <= 0 || ms[i].N <= 0 || ms[i].K % 128 || ms[i].N % 16 || ms[i].K != ms[0].K) return 0;
++    }
++    if (rows >= 5) {
++        size_t need = 0;
++        for (int i = 0; i < n; ++i) {
++            const size_t b = tq_gemm_workspace_bytes(ms[0].K, ms[i].N, rows);
++            if (b > need) need = b;
++        }
++        return need;
++    }
++    size_t xf[MAX_GROUP], xs[MAX_GROUP], part[MAX_GROUP];
++    return calc_group_layout(n, ms, rows, xf, xs, part);
++}
++
++int tq_gemv_group(int n, const tq_matrix* ms, const void* x, tq_dtype x_type, int64_t x_stride, int rows,
++                  void* const* outs, tq_dtype out_type, const int64_t* out_strides, const float* const* pre,
++                  const float* const* post, const int* flags, void* ws, size_t ws_bytes, void* stream) {
++    if (n < 1 || n > MAX_GROUP || ms == nullptr || outs == nullptr) {
++        return tq::fail(TQ_E_ARG, "tq_gemv_group: 1-8 matrices, and an output for each");
++    }
++    int total_cbs = 0;
++    for (int i = 0; i < n; ++i) {
++        if (int e = tq::check_matrix(&ms[i], 128, "tq_gemv_group")) return e;
++        const int64_t os = out_strides != nullptr ? out_strides[i] : ms[i].N;
++        if (ms[i].K != ms[0].K || outs[i] == nullptr || os < ms[i].N) {
++            return tq::fail(TQ_E_ARG, "tq_gemv_group: one K for every matrix, outputs with strides >= N");
++        }
++        if (flags != nullptr && (flags[i] & TQ_HAD128_OUT) && ms[i].N % 128) {
++            return tq::fail(TQ_E_ARG, "tq_gemv_group: TQ_HAD128_OUT needs N % 128 == 0");
++        }
++        total_cbs += (ms[i].N / 16 + W4 - 1) / W4;
++    }
++    const int K = ms[0].K;
++    if (rows < 1 || rows > MAX_ROWS || x == nullptr || x_stride < K || x_type < TQ_F32 || x_type > TQ_F16 ||
++        out_type < TQ_F32 || out_type > TQ_F16) {
++        return tq::fail(TQ_E_ARG, "tq_gemv_group: 1-64 rows, x with stride >= K");
++    }
++    if (tq::device_wmma_arch() == tq::WMMA_NONE) {
++        return tq::fail(TQ_E_ARCH, "tq_gemv_group: requires AMD RDNA3 (gfx11*) or RDNA4 (gfx12*)");
++    }
++    const int max_cnt = TQ_GEMV_COUNTER_BYTES / static_cast<int>(sizeof(int));
++    if (total_cbs > max_cnt) {
++        return tq::fail(TQ_E_ARG, "tq_gemv_group: outputs above the counters' capacity (2,097,152 in all)");
++    }
++    if (rows >= 5) {
++        const size_t need = tq_gemv_group_workspace_bytes(n, ms, rows);
++        if (ws == nullptr || ws_bytes < need || reinterpret_cast<uintptr_t>(ws) % 256) {
++            return tq::fail(TQ_E_WORKSPACE,
++                            "tq_gemv_group: workspace smaller than tq_gemv_group_workspace_bytes (or not 256-aligned)");
++        }
++        for (int i = 0; i < n; ++i) {
++            const int64_t os = out_strides != nullptr ? out_strides[i] : ms[i].N;
++            const float* p_pre = pre != nullptr ? pre[i] : nullptr;
++            const float* p_post = post != nullptr ? post[i] : nullptr;
++            const int f = flags != nullptr ? flags[i] : 0;
++            if (int e = tq_gemm(&ms[i], x, x_type, x_stride, rows, outs[i], out_type, os, p_pre, p_post, f, ws,
++                                ws_bytes, stream)) {
++                return e;
++            }
++        }
++        return 0;
++    }
++    size_t xf[MAX_GROUP], xs[MAX_GROUP], part[MAX_GROUP];
++    const size_t need = calc_group_layout(n, ms, rows, xf, xs, part);
++    if (ws == nullptr || ws_bytes < need || reinterpret_cast<uintptr_t>(ws) % 256) {
++        return tq::fail(TQ_E_WORKSPACE,
++                        "tq_gemv_group: workspace smaller than tq_gemv_group_workspace_bytes (or not 256-aligned)");
++    }
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    char* w = static_cast<char*>(ws);
++
++    PrepMulti p{};
++    p.n = n;
++    for (int i = 0; i < n; ++i) {
++        p.pre[i] = pre != nullptr ? pre[i] : nullptr;
++        p.s16[i] = static_cast<const __half*>(ms[i].block_scale);
++        p.xf[i]  = reinterpret_cast<__half*>(w + xf[i]);
++        p.xs[i]  = reinterpret_cast<float*>(w + xs[i]);
++        p.had[i] = (flags != nullptr && (flags[i] & TQ_HAD128_IN)) ? 1 : 0;
++    }
++
++    int* counters = reinterpret_cast<int*>(w);
++    const int warps = (rows == 1) ? 1 : 8;
++    const dim3 blocks(static_cast<unsigned>((rows * (K / 128) + warps - 1) / warps), rows == 1 ? n : 1);
++    switch (x_type) {
++        case TQ_F32:
++            prepare_multi_hip_k<float><<<blocks, 32 * warps, 0, s>>>(
++                static_cast<const float*>(x), x_stride, rows, rows, K, p, counters, total_cbs);
++            break;
++        case TQ_BF16:
++            prepare_multi_hip_k<__hip_bfloat16><<<blocks, 32 * warps, 0, s>>>(
++                static_cast<const __hip_bfloat16*>(x), x_stride, rows, rows, K, p, counters, total_cbs);
++            break;
++        default:
++            prepare_multi_hip_k<__half><<<blocks, 32 * warps, 0, s>>>(
++                static_cast<const __half*>(x), x_stride, rows, rows, K, p, counters, total_cbs);
++            break;
++    }
++    if (hipError_t e = hipGetLastError()) return tq::check(e, "tq_gemv_group prepare launch");
++
++    Args a[MAX_GROUP];
++    for (int i = 0, cum = 0; i < n; ++i) {
++        const tq_matrix* m = &ms[i];
++        const int kt = K / 16;
++        const int nt = m->N / 16;
++        const int cbs = (nt + W4 - 1) / W4;
++        const int kb = split_kb(kt, nt);
++        Args& ai = a[i];
++        ai = Args{};
++        ai.codes = static_cast<const uint32_t*>(m->codes);
++        ai.kt = kt;
++        ai.nt = nt;
++        ai.sk = m->tile_stride_k;
++        ai.sn = m->tile_stride_n;
++        ai.xf = reinterpret_cast<const __half*>(w + xf[i]);
++        ai.xs = reinterpret_cast<const float*>(w + xs[i]);
++        ai.rows = rows;
++        ai.rows_pad = rows;
++        ai.kb = kb;
++        ai.splits = (kt + kb - 1) / kb;
++        ai.cbs = cbs;
++        ai.ws = reinterpret_cast<float*>(w + part[i]);
++        ai.counters = counters + cum;
++        ai.out = outs[i];
++        ai.out_type = out_type;
++        ai.out_stride = out_strides != nullptr ? out_strides[i] : m->N;
++        ai.post = post != nullptr ? post[i] : nullptr;
++        ai.had = (flags != nullptr && (flags[i] & TQ_HAD128_OUT)) ? 1 : 0;
++        fill_cb_args(ai, m);
++        cum += cbs;
++    }
++
++    // Bucket members by unique (half_bits, lop3_family) to keep register pressure low and preserve exact parity.
++    bool done[MAX_GROUP] = {};
++    for (int i = 0; i < n; ++i) {
++        if (done[i]) continue;
++        const int hbi = tq_half_bits(ms[i].bits);
++        const bool lop3 = ms[i].codebook >= TQ_CB_EXL3_MCG;
++        MultiArgs g{};
++        int max_sp = 0;
++        for (int j = i; j < n; ++j) {
++            if (done[j] || tq_half_bits(ms[j].bits) != hbi || (ms[j].codebook >= TQ_CB_EXL3_MCG) != lop3) continue;
++            done[j] = true;
++            g.a[g.n++] = a[j];
++        }
++        for (int k = 0, at = 0; k < g.n; ++k) {
++            g.cb0[k] = at;
++            at += g.a[k].cbs;
++            g.cb0[k + 1] = at;
++            if (g.a[k].splits > max_sp) max_sp = g.a[k].splits;
++        }
++        const hipError_t e = tq_gemv_hip::launch_dot2_multi(hbi, lop3, g, rows, max_sp, s);
++        if (e != hipSuccess) return tq::check(e, "tq_gemv_group launch");
++    }
++    return 0;
++}
++
++}  // extern "C"
+diff --git a/ggml/src/ggml-hip/trellis/gemv_hip_dot2.cu b/ggml/src/ggml-hip/trellis/gemv_hip_dot2.cu
+new file mode 100644
+index 0000000..58b4706
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/gemv_hip_dot2.cu
+@@ -0,0 +1,348 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm Wave32 v_dot2_f32_f16 decode GEMV for rows = 1..4 (zero register permute, <= 19 KB LDS, <= 64 VGPRs).
++#include "gemv_hip_internal.cuh"
++
++namespace tq_gemv_hip {
++namespace {
++
++template <int H, int ROWS_T>
++struct Dot2Smem {
++    static constexpr int C_STAGE = (H <= 8) ? 8 : 4;
++    static constexpr int CODE_U4_STAGE = W4 * C_STAGE * H;
++    static constexpr int ACT_U4_STAGE = C_STAGE * ROWS_T * 2;  // 2 uint4s = 16 halfs per (kt, tok)
++    static constexpr size_t CODE_BYTES = 2 * static_cast<size_t>(CODE_U4_STAGE) * 16;
++    static constexpr size_t ACT_BYTES = 2 * static_cast<size_t>(ACT_U4_STAGE) * 16;
++    static constexpr size_t MAIN_BYTES = CODE_BYTES + ACT_BYTES;
++    static constexpr size_t EPI_BYTES = static_cast<size_t>(ROWS_T) * 128 * sizeof(float);
++    static constexpr size_t TOTAL = (MAIN_BYTES > EPI_BYTES) ? MAIN_BYTES : EPI_BYTES;
++};
++
++template <int H, int ROWS_T, bool LOP3>
++__device__ __forceinline__ void dot2_body(const Args& a, int cb, int split, char* smem) {
++    using Sm = Dot2Smem<H, ROWS_T>;
++    constexpr int C_STAGE = Sm::C_STAGE;
++    constexpr int NW = 4 * H;
++
++    const int tid = threadIdx.x;
++    const int warp = tid / 32;
++    const int lane = tid % 32;
++    const int g = lane >> 2;
++    const int q = lane & 3;
++
++    const int kt0 = split * a.kb;
++    const int kt1 = (kt0 + a.kb < a.kt) ? (kt0 + a.kb) : a.kt;
++    const int n_stages = (kt1 - kt0) / C_STAGE;
++    if (n_stages <= 0) return;
++
++    uint4* s_codes = reinterpret_cast<uint4*>(smem);
++    uint4* s_acts = reinterpret_cast<uint4*>(smem + Sm::CODE_BYTES);
++
++    const uint4* g_codes = reinterpret_cast<const uint4*>(a.codes);
++    const uint4* g_acts = reinterpret_cast<const uint4*>(a.xf);
++
++    auto load_stage = [&](int buf, int kt_stage) {
++        uint4* dst_c = s_codes + buf * Sm::CODE_U4_STAGE;
++        for (int idx = tid; idx < Sm::CODE_U4_STAGE; idx += 32 * W4) {
++            const int u = idx % H;
++            const int t_idx = idx / H;
++            const int c_loc = t_idx % C_STAGE;
++            const int w_loc = t_idx / C_STAGE;
++            const int j = cb * W4 + w_loc;
++            const int i = kt_stage + c_loc;
++            dst_c[idx] = (j < a.nt) ? g_codes[(i * a.sk + j * a.sn) * H + u] : make_uint4(0u, 0u, 0u, 0u);
++        }
++        uint4* dst_a = s_acts + buf * Sm::ACT_U4_STAGE;
++        for (int idx = tid; idx < C_STAGE * a.rows * 2; idx += 32 * W4) {
++            const int h = idx & 1;
++            const int rt = idx >> 1;
++            const int tok = rt % a.rows;
++            const int c_loc = rt / a.rows;
++            const int i = kt_stage + c_loc;
++            dst_a[(c_loc * ROWS_T + tok) * 2 + h] =
++                g_acts[(static_cast<size_t>(i) * a.rows_pad + tok) * 2 + h];
++        }
++    };
++
++    const tq::Plan<H> plan(lane);
++    float tot_lo[ROWS_T];
++    float tot_hi[ROWS_T];
++    float c_lo[ROWS_T];
++    float c_hi[ROWS_T];
++#pragma unroll
++    for (int t = 0; t < ROWS_T; ++t) {
++        tot_lo[t] = 0.f;
++        tot_hi[t] = 0.f;
++        c_lo[t] = 0.f;
++        c_hi[t] = 0.f;
++    }
++
++    const bool warp_valid = (cb * W4 + warp) < a.nt;
++
++    load_stage(0, kt0);
++    __syncthreads();
++
++    for (int st = 0; st < n_stages; ++st) {
++        const int cur = st & 1;
++        const int nxt = cur ^ 1;
++        const int kt_stage = kt0 + st * C_STAGE;
++
++        if (st + 1 < n_stages) {
++            load_stage(nxt, kt_stage + C_STAGE);
++        }
++
++        if (warp_valid) {
++            const uint32_t* wc_base = reinterpret_cast<const uint32_t*>(s_codes + cur * Sm::CODE_U4_STAGE) +
++                                      (warp * C_STAGE) * NW;
++            const __half2* act_base = reinterpret_cast<const __half2*>(s_acts + cur * Sm::ACT_U4_STAGE);
++#pragma unroll
++            for (int c_loc = 0; c_loc < C_STAGE; ++c_loc) {
++                const uint32_t* p = wc_base + c_loc * NW;
++                uint32_t w[2 * tq::Plan<H>::ANCH];
++#pragma unroll
++                for (int x = 0; x < tq::Plan<H>::ANCH; ++x) {
++                    w[2 * x]     = p[plan.lo[x]];
++                    w[2 * x + 1] = p[plan.hi[x]];
++                }
++                uint32_t frag[4];
++                tq::decode_frag_cb<H, LOP3>(w, plan, a.mult, a.mask, a.cb, frag);
++                __half2 a0, a1, a2, a3;
++                __builtin_memcpy(&a0, &frag[0], sizeof(a0));
++                __builtin_memcpy(&a1, &frag[1], sizeof(a1));
++                __builtin_memcpy(&a2, &frag[2], sizeof(a2));
++                __builtin_memcpy(&a3, &frag[3], sizeof(a3));
++
++#pragma unroll
++                for (int t = 0; t < ROWS_T; ++t) {
++                    if (t < a.rows) {
++                        const __half2* xh2 = act_base + (c_loc * ROWS_T + t) * 8;
++                        const __half2 b0 = xh2[q];
++                        const __half2 b1 = xh2[q + 4];
++                        tq::fdot2_f32_f16(c_lo[t], a0, b0);
++                        tq::fdot2_f32_f16(c_hi[t], a1, b0);
++                        tq::fdot2_f32_f16(c_lo[t], a2, b1);
++                        tq::fdot2_f32_f16(c_hi[t], a3, b1);
++                    }
++                }
++            }
++
++            // Flush chunk every 8 k-tiles (C_STAGE == 8: every stage; C_STAGE == 4: odd stages)
++            constexpr int FLUSH_MASK = (8 / C_STAGE) - 1;
++            if ((st & FLUSH_MASK) == FLUSH_MASK) {
++                const int chunk = (kt_stage + C_STAGE - 1) >> 3;
++                const float* xsc = a.xs + static_cast<size_t>(chunk) * (2 * a.rows);
++#pragma unroll
++                for (int t = 0; t < ROWS_T; ++t) {
++                    if (t < a.rows) {
++                        const float sc = xsc[t];
++                        const float bsum = (q == 0 && !LOP3) ? (a.bias * xsc[a.rows + t]) : 0.f;
++                        tot_lo[t] = fmaf(c_lo[t] - bsum, sc, tot_lo[t]);
++                        tot_hi[t] = fmaf(c_hi[t] - bsum, sc, tot_hi[t]);
++                        c_lo[t] = 0.f;
++                        c_hi[t] = 0.f;
++                    }
++                }
++            }
++        }
++
++        if (st + 1 < n_stages) {
++            __syncthreads();
++        }
++    }
++
++    // 4-lane quad reduction across q = 0..3
++#pragma unroll
++    for (int t = 0; t < ROWS_T; ++t) {
++        if (t < a.rows) {
++            tot_lo[t] += tq::shfl_xor32(tot_lo[t], 1);
++            tot_lo[t] += tq::shfl_xor32(tot_lo[t], 2);
++            tot_hi[t] += tq::shfl_xor32(tot_hi[t], 1);
++            tot_hi[t] += tq::shfl_xor32(tot_hi[t], 2);
++        }
++    }
++
++    const int n_lo = (cb * W4 + warp) * 16 + g;
++    const int n_hi = n_lo + 8;
++    const int N = a.nt * 16;
++
++    if (a.splits == 1) {
++        if (!a.had) {
++            if (warp_valid && q == 0) {
++                const float p_lo = (a.post != nullptr) ? a.post[n_lo] : 1.f;
++                const float p_hi = (a.post != nullptr) ? a.post[n_hi] : 1.f;
++                const float s_lo = a.out_scale * p_lo;
++                const float s_hi = a.out_scale * p_hi;
++#pragma unroll
++                for (int t = 0; t < ROWS_T; ++t) {
++                    if (t < a.rows) {
++                        tq::store_out(a.out, a.out_type, static_cast<int64_t>(t) * a.out_stride + n_lo, tot_lo[t] * s_lo);
++                        tq::store_out(a.out, a.out_type, static_cast<int64_t>(t) * a.out_stride + n_hi, tot_hi[t] * s_hi);
++                    }
++                }
++            }
++        } else {
++            __syncthreads();
++            float* s_ep = reinterpret_cast<float*>(smem);
++            if (warp_valid && q == 0) {
++#pragma unroll
++                for (int t = 0; t < ROWS_T; ++t) {
++                    if (t < a.rows) {
++                        s_ep[t * 128 + warp * 16 + g]     = tot_lo[t];
++                        s_ep[t * 128 + warp * 16 + g + 8] = tot_hi[t];
++                    }
++                }
++            }
++            __syncthreads();
++            if (warp < a.rows) {
++                const int t = warp;
++                const int o0 = cb * 128;
++                float v[4];
++#pragma unroll
++                for (int m = 0; m < 4; ++m) v[m] = s_ep[t * 128 + lane + 32 * m];
++                tq::hadamard128(v, lane);
++                const float h_sc = a.out_scale * 0.08838834764831845f;
++#pragma unroll
++                for (int m = 0; m < 4; ++m) {
++                    const int n = o0 + lane + 32 * m;
++                    float val = v[m] * h_sc;
++                    if (a.post != nullptr) val *= a.post[n];
++                    tq::store_out(a.out, a.out_type, static_cast<int64_t>(t) * a.out_stride + n, val);
++                }
++            }
++        }
++        return;
++    }
++
++    // Split-K > 1: agent-scope atomic stores + ACQ_REL counter arrival
++    if (warp_valid && q == 0) {
++#pragma unroll
++        for (int t = 0; t < ROWS_T; ++t) {
++            if (t < a.rows) {
++                const size_t base = (static_cast<size_t>(split) * a.rows + t) * N;
++                tq::agent_store_f32(a.ws + base + n_lo, tot_lo[t]);
++                tq::agent_store_f32(a.ws + base + n_hi, tot_hi[t]);
++            }
++        }
++    }
++    __syncthreads();
++    __shared__ int s_last;
++    if (tid == 0) {
++        const int prev = __hip_atomic_fetch_add(a.counters + cb, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
++        s_last = (prev == a.splits - 1) ? 1 : 0;
++    }
++    __syncthreads();
++    if (s_last) {
++        finish_split_k_rows(a, cb, 0, a.rows);
++    }
++}
++
++template <int H, int ROWS_T, bool LOP3>
++__global__ void __launch_bounds__(32 * W4, 2) gemv_dot2_k(const Args a) {
++    extern __shared__ char smem[];
++    dot2_body<H, ROWS_T, LOP3>(a, static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), smem);
++}
++
++template <int H, int ROWS_T, bool LOP3>
++__global__ void __launch_bounds__(32 * W4, 2) gemv_dot2_multi_k(const MultiArgs g) {
++    extern __shared__ char smem[];
++    const int b = static_cast<int>(blockIdx.x);
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < MAX_GROUP; ++i) {
++        if (i < g.n && b >= g.cb0[i]) m = i;
++    }
++    const int split = static_cast<int>(blockIdx.y);
++    if (split >= g.a[m].splits) return;
++    dot2_body<H, ROWS_T, LOP3>(g.a[m], b - g.cb0[m], split, smem);
++}
++
++template <int H, bool LOP3>
++hipError_t dispatch_single_h(const Args& a, int cbs, hipStream_t s) {
++    if (a.rows == 1) {
++        constexpr size_t sm = Dot2Smem<H, 1>::TOTAL;
++        gemv_dot2_k<H, 1, LOP3><<<dim3(cbs, a.splits), dim3(32 * W4), sm, s>>>(a);
++    } else if (a.rows <= 2) {
++        constexpr size_t sm = Dot2Smem<H, 2>::TOTAL;
++        gemv_dot2_k<H, 2, LOP3><<<dim3(cbs, a.splits), dim3(32 * W4), sm, s>>>(a);
++    } else {
++        constexpr size_t sm = Dot2Smem<H, 4>::TOTAL;
++        gemv_dot2_k<H, 4, LOP3><<<dim3(cbs, a.splits), dim3(32 * W4), sm, s>>>(a);
++    }
++    return hipGetLastError();
++}
++
++template <int H, bool LOP3>
++hipError_t dispatch_multi_h(const MultiArgs& g, int rows, int splits, hipStream_t s) {
++    const int total_cbs = g.cb0[g.n];
++    if (rows == 1) {
++        constexpr size_t sm = Dot2Smem<H, 1>::TOTAL;
++        gemv_dot2_multi_k<H, 1, LOP3><<<dim3(total_cbs, splits), dim3(32 * W4), sm, s>>>(g);
++    } else if (rows <= 2) {
++        constexpr size_t sm = Dot2Smem<H, 2>::TOTAL;
++        gemv_dot2_multi_k<H, 2, LOP3><<<dim3(total_cbs, splits), dim3(32 * W4), sm, s>>>(g);
++    } else {
++        constexpr size_t sm = Dot2Smem<H, 4>::TOTAL;
++        gemv_dot2_multi_k<H, 4, LOP3><<<dim3(total_cbs, splits), dim3(32 * W4), sm, s>>>(g);
++    }
++    return hipGetLastError();
++}
++
++}  // namespace
++
++hipError_t launch_dot2_single(int hb, bool lop3, const Args& a, int cbs, hipStream_t s) {
++    if (lop3) {
++        switch (hb) {
++            case 2:  return dispatch_single_h<2, true>(a, cbs, s);
++            case 4:  return dispatch_single_h<4, true>(a, cbs, s);
++            case 6:  return dispatch_single_h<6, true>(a, cbs, s);
++            case 8:  return dispatch_single_h<8, true>(a, cbs, s);
++            case 10: return dispatch_single_h<10, true>(a, cbs, s);
++            case 12: return dispatch_single_h<12, true>(a, cbs, s);
++            case 14: return dispatch_single_h<14, true>(a, cbs, s);
++            default: return dispatch_single_h<16, true>(a, cbs, s);
++        }
++    }
++    switch (hb) {
++        case 2:  return dispatch_single_h<2, false>(a, cbs, s);
++        case 3:  return dispatch_single_h<3, false>(a, cbs, s);
++        case 4:  return dispatch_single_h<4, false>(a, cbs, s);
++        case 5:  return dispatch_single_h<5, false>(a, cbs, s);
++        case 6:  return dispatch_single_h<6, false>(a, cbs, s);
++        case 7:  return dispatch_single_h<7, false>(a, cbs, s);
++        case 8:  return dispatch_single_h<8, false>(a, cbs, s);
++        case 10: return dispatch_single_h<10, false>(a, cbs, s);
++        case 12: return dispatch_single_h<12, false>(a, cbs, s);
++        case 14: return dispatch_single_h<14, false>(a, cbs, s);
++        default: return dispatch_single_h<16, false>(a, cbs, s);
++    }
++}
++
++hipError_t launch_dot2_multi(int hb, bool lop3, const MultiArgs& g, int rows, int splits, hipStream_t s) {
++    if (lop3) {
++        switch (hb) {
++            case 2:  return dispatch_multi_h<2, true>(g, rows, splits, s);
++            case 4:  return dispatch_multi_h<4, true>(g, rows, splits, s);
++            case 6:  return dispatch_multi_h<6, true>(g, rows, splits, s);
++            case 8:  return dispatch_multi_h<8, true>(g, rows, splits, s);
++            case 10: return dispatch_multi_h<10, true>(g, rows, splits, s);
++            case 12: return dispatch_multi_h<12, true>(g, rows, splits, s);
++            case 14: return dispatch_multi_h<14, true>(g, rows, splits, s);
++            default: return dispatch_multi_h<16, true>(g, rows, splits, s);
++        }
++    }
++    switch (hb) {
++        case 2:  return dispatch_multi_h<2, false>(g, rows, splits, s);
++        case 3:  return dispatch_multi_h<3, false>(g, rows, splits, s);
++        case 4:  return dispatch_multi_h<4, false>(g, rows, splits, s);
++        case 5:  return dispatch_multi_h<5, false>(g, rows, splits, s);
++        case 6:  return dispatch_multi_h<6, false>(g, rows, splits, s);
++        case 7:  return dispatch_multi_h<7, false>(g, rows, splits, s);
++        case 8:  return dispatch_multi_h<8, false>(g, rows, splits, s);
++        case 10: return dispatch_multi_h<10, false>(g, rows, splits, s);
++        case 12: return dispatch_multi_h<12, false>(g, rows, splits, s);
++        case 14: return dispatch_multi_h<14, false>(g, rows, splits, s);
++        default: return dispatch_multi_h<16, false>(g, rows, splits, s);
++    }
++}
++
++}  // namespace tq_gemv_hip
+diff --git a/ggml/src/ggml-hip/trellis/gemv_hip_internal.cuh b/ggml/src/ggml-hip/trellis/gemv_hip_internal.cuh
+new file mode 100644
+index 0000000..762d2f3
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/gemv_hip_internal.cuh
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// Internal declarations shared between gemv_hip.cu and gemv_hip_dot2.cu.
++#pragma once
++
++#include "common_hip.cuh"
++
++namespace tq_gemv_hip {
++
++constexpr int W4 = 8;          // warps per CTA (128 output rows per CTA)
++constexpr int MAX_ROWS = 64;
++constexpr int MAX_GROUP = 8;
++
++struct Args {
++    const uint32_t* codes;
++    int kt;
++    int nt;
++    int64_t sk;
++    int64_t sn;
++    const __half* xf;          // [kt][rows_pad][16] linear fp16 prepared activations
++    const float* xs;           // [kt/8][2][rows] (scales then unscaled sums)
++    int rows;
++    int rows_pad;
++    int kb;                    // k-tiles per split (multiple of 8)
++    int splits;
++    int cbs;                   // (nt + W4 - 1) / W4
++    float* ws;                 // [splits][rows][N] fp32 split partials
++    int* counters;             // [cbs] split completion counters
++    void* out;
++    int out_type;
++    int64_t out_stride;
++    const float* post;
++    int had;                   // 1 if TQ_HAD128_OUT
++    uint32_t mult;
++    uint32_t mask;
++    int cb;
++    float bias;
++    float out_scale;
++};
++
++struct MultiArgs {
++    int n;
++    int cb0[MAX_GROUP + 1];
++    Args a[MAX_GROUP];
++};
++
++// Shared last-split deterministic reduction across splits 0..a.splits-1 for tokens [row0, row0 + t_cnt).
++__device__ __forceinline__ void finish_split_k_rows(const Args& a, int cb, int row0, int t_cnt) {
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int N = a.nt * 16;
++    const int o0 = cb * 128;
++    const int nv = (N - o0 < 128) ? (N - o0) : 128;
++    const float h_sc = a.out_scale * (a.had ? 0.08838834764831845f : 1.f);
++
++    for (int lt = warp; lt < t_cnt; lt += W4) {
++        const int tok = row0 + lt;
++        if (tok >= a.rows) break;
++        float v[4] = {0.f, 0.f, 0.f, 0.f};
++        for (int s = 0; s < a.splits; ++s) {
++            const float* ps = a.ws + (static_cast<size_t>(s) * a.rows + tok) * N + o0;
++#pragma unroll
++            for (int m = 0; m < 4; ++m) {
++                const int col = lane + 32 * m;
++                if (col < nv) {
++                    v[m] += tq::agent_load_f32(ps + col);
++                }
++            }
++        }
++        if (a.had) {
++            tq::hadamard128(v, lane);
++        }
++#pragma unroll
++        for (int m = 0; m < 4; ++m) {
++            const int col = lane + 32 * m;
++            if (col < nv) {
++                float val = v[m] * h_sc;
++                if (a.post != nullptr) val *= a.post[o0 + col];
++                tq::store_out(a.out, a.out_type, static_cast<int64_t>(tok) * a.out_stride + o0 + col, val);
++            }
++        }
++    }
++}
++
++// Launchers implemented in gemv_hip_dot2.cu (rows = 1..4; rows = 5..64 route to tq_gemm).
++hipError_t launch_dot2_single(int hb, bool lop3, const Args& a, int cbs, hipStream_t s);
++hipError_t launch_dot2_multi(int hb, bool lop3, const MultiArgs& g, int rows, int splits, hipStream_t s);
++
++}  // namespace tq_gemv_hip
+diff --git a/ggml/src/ggml-hip/trellis/rotate_hip.cu b/ggml/src/ggml-hip/trellis/rotate_hip.cu
+new file mode 100644
+index 0000000..8595e8f
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/rotate_hip.cu
+@@ -0,0 +1,514 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm libtrellis: Sylvester RHT and Paley Kronecker Hadamard rotations (tq_rht, tq_rht_gather, tq_rht_rows, tq_hadfull).
++#include <cmath>
++#include <cstdio>
++
++#include "common_hip.cuh"
++
++namespace {
++
++constexpr int RHT_MAX = 16384;
++constexpr int HADFULL_MAX = 24576;
++
++struct Paley {
++    signed char h[68 * 68];
++};
++
++constexpr int chi(int d, int q) {
++    d = ((d % q) + q) % q;
++    if (d == 0) return 0;
++    for (int i = 1; i < q; ++i)
++        if ((i * i) % q == d) return 1;
++    return -1;
++}
++
++constexpr Paley paley(int m) {
++    Paley p{};
++    const int q = m - 1;
++    for (int i = 0; i < m; ++i) {
++        for (int j = 0; j < m; ++j) {
++            const int s = i == 0 ? (j > 0 ? 1 : 0) : (j == 0 ? -1 : chi(j - i, q));
++            p.h[i * m + j] = static_cast<signed char>(s + (i == j ? 1 : 0));
++        }
++    }
++    return p;
++}
++
++__constant__ Paley k_h12 = paley(12);
++__constant__ Paley k_h20 = paley(20);
++__constant__ Paley k_h68 = paley(68);
++
++__device__ __forceinline__ int paley_base(int m, int a, int b) {
++    return m == 12 ? k_h12.h[a * 12 + b] : (m == 20 ? k_h20.h[a * 20 + b] : k_h68.h[a * 68 + b]);
++}
++
++template <int E>
++__device__ __forceinline__ void warp_stages(float (&v)[E], int p, int lane) {
++    const int hmax = p < 32 * E ? p : 32 * E;
++#pragma unroll
++    for (int h = 1; h < 32; h *= 2) {
++        if (h < hmax) {
++            const bool hi = (lane & h) != 0;
++#pragma unroll
++            for (int e = 0; e < E; ++e) {
++                const float o = tq::shfl_xor32(v[e], h);
++                v[e] = hi ? o - v[e] : v[e] + o;
++            }
++        }
++    }
++#pragma unroll
++    for (int g = 1; g < E; g *= 2) {
++        if (32 * g < hmax) {
++#pragma unroll
++            for (int e = 0; e < E; ++e) {
++                if (!(e & g)) {
++                    const float a = v[e], b = v[e + g];
++                    v[e] = a + b;
++                    v[e + g] = a - b;
++                }
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ void smem_stages(float* s, int len, int p, int h0) {
++    for (int h = h0; h < p; h *= 2) {
++        __syncthreads();
++        const int sh = __ffs(h) - 1;
++        for (int i = threadIdx.x; i < len / 2; i += blockDim.x) {
++            const int lo = ((i >> sh) << (sh + 1)) | (i & (h - 1));
++            const int hi = lo + h;
++            const float a = s[lo], b = s[hi];
++            s[lo] = a + b;
++            s[hi] = a - b;
++        }
++    }
++    __syncthreads();
++}
++
++template <int E>
++__global__ void __launch_bounds__(256) rht_warp_k(const float* x, int64_t xs, float* y, int64_t ys, int rows, int n,
++                                                   int block, float c, const float* __restrict__ pre,
++                                                   const float* __restrict__ post) {
++    constexpr int S = 32 * E;
++    const int lane = threadIdx.x % 32;
++    const int chunks = (n + S - 1) / S;
++    const int64_t item = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
++    if (item >= static_cast<int64_t>(rows) * chunks) return;
++    const int64_t row = item / chunks;
++    const int k0 = static_cast<int>(item % chunks) * S;
++    const float* xr = x + row * xs;
++    float v[E];
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int k = k0 + lane + 32 * e;
++        v[e] = k < n ? (pre != nullptr ? xr[k] * pre[k] : xr[k]) : 0.f;
++    }
++    warp_stages<E>(v, block, lane);
++    float* yr = y + row * ys;
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int k = k0 + lane + 32 * e;
++        if (k < n) yr[k] = post != nullptr ? v[e] * c * post[k] : v[e] * c;
++    }
++}
++
++template <int E>
++__global__ void __launch_bounds__(1024) rht_cta_k(const float* x, int64_t xs, float* y, int64_t ys, int block, float c,
++                                                   const float* __restrict__ pre, const float* __restrict__ post) {
++    extern __shared__ float s[];
++    const int lane = threadIdx.x % 32;
++    const int warp = threadIdx.x / 32;
++    const int64_t row = blockIdx.y;
++    const int k0 = blockIdx.x * block;
++    const float* xr = x + row * xs + k0;
++    float* yr = y + row * ys + k0;
++    float v[E];
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int k = 32 * E * warp + lane + 32 * e;
++        v[e] = pre != nullptr ? xr[k] * pre[k0 + k] : xr[k];
++    }
++    warp_stages<E>(v, block, lane);
++    if (block <= 32 * E) {
++#pragma unroll
++        for (int e = 0; e < E; ++e) {
++            const int k = lane + 32 * e;
++            yr[k] = post != nullptr ? v[e] * c * post[k0 + k] : v[e] * c;
++        }
++        return;
++    }
++#pragma unroll
++    for (int e = 0; e < E; ++e) s[32 * E * warp + lane + 32 * e] = v[e];
++    smem_stages(s, block, block, 32 * E);
++    for (int i = threadIdx.x; i < block; i += blockDim.x) {
++        yr[i] = post != nullptr ? s[i] * c * post[k0 + i] : s[i] * c;
++    }
++}
++
++template <int B, int THREADS, bool GATHER>
++__device__ __forceinline__ void rht_row(const float* x, const int32_t* idx, float* y, float c, const float* pre,
++                                        const float* post, int base) {
++    __shared__ float tile[B / 32][33];
++    tq::rht_row_stages<B, THREADS>(x, GATHER ? idx : nullptr, pre, base, tile);
++    const int tid = threadIdx.x;
++    const int lane = tid % 32;
++#pragma unroll
++    for (int i = 0; i < B / THREADS; ++i) {
++        const int k = tid + i * THREADS;
++        const float z = tile[k / 32][lane] * c;
++        y[base + k] = (!GATHER && post != nullptr) ? z * post[base + k] : z;
++    }
++}
++
++template <int B, int THREADS, bool GATHER>
++__global__ void __launch_bounds__(THREADS) rht_row_k(const float* x, const int32_t* idx, float* y, float c,
++                                                     const float* pre, const float* post) {
++    rht_row<B, THREADS, GATHER>(x, idx, y, c, pre, post, blockIdx.x * B);
++}
++
++constexpr int MAX_ROWS_SET = 8;
++struct RowsSet {
++    float* y[MAX_ROWS_SET];
++    const float* post[MAX_ROWS_SET];
++    int cta0[MAX_ROWS_SET];
++    int n;
++    float c;
++};
++
++template <int B, int THREADS>
++__global__ void __launch_bounds__(THREADS) rht_rows_k(const RowsSet set) {
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < MAX_ROWS_SET; ++i) {
++        if (i < set.n && static_cast<int>(blockIdx.x) >= set.cta0[i]) m = i;
++    }
++    rht_row<B, THREADS, false>(set.y[m], nullptr, set.y[m], set.c, nullptr, set.post[m],
++                               (static_cast<int>(blockIdx.x) - set.cta0[m]) * B);
++}
++
++// ---- tq_hadfull ----------------------------------------------------------------------------------------------------
++
++constexpr int MAX_PARTS = 8;
++struct Parts {
++    int n;
++    int start[MAX_PARTS];
++    int shard[MAX_PARTS];
++    int cum[MAX_PARTS + 1];
++};
++
++__device__ __forceinline__ int64_t stored(const Parts& p, int r, int l) {
++    int start = p.start[0], shard = p.shard[0], cum = p.cum[0];
++#pragma unroll
++    for (int i = 1; i < MAX_PARTS; ++i) {
++        if (i < p.n && l >= p.cum[i]) {
++            start = p.start[i];
++            shard = p.shard[i];
++            cum = p.cum[i];
++        }
++    }
++    return start + static_cast<int64_t>(r) * shard + (l - cum);
++}
++
++template <int E>
++__global__ void __launch_bounds__(256) hf_runs_k(const float* x, int64_t xs, float* y, int64_t ys, Parts parts,
++                                                  int rows, int shards, int len, int run, float c,
++                                                  const float* __restrict__ pre, const float* __restrict__ post) {
++    constexpr int S = 32 * E;
++    const int lane = threadIdx.x % 32;
++    const int cps = (len + S - 1) / S;
++    const int64_t item = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
++    if (item >= static_cast<int64_t>(rows) * shards * cps) return;
++    const int64_t row = item / (static_cast<int64_t>(shards) * cps);
++    const int r = static_cast<int>((item / cps) % shards);
++    const int k0 = static_cast<int>(item % cps) * S;
++    const float* xr = x + row * xs;
++    float v[E];
++    int64_t at[E];
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int l = k0 + lane + 32 * e;
++        at[e] = l < len ? stored(parts, r, l) : -1;
++        v[e] = at[e] >= 0 ? (pre != nullptr ? xr[at[e]] * pre[at[e]] : xr[at[e]]) : 0.f;
++    }
++    warp_stages<E>(v, run, lane);
++    float* yr = y + row * ys;
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        if (at[e] >= 0) yr[at[e]] = post != nullptr ? v[e] * c * post[at[e]] : v[e] * c;
++    }
++}
++
++template <int E>
++__global__ void __launch_bounds__(E >= 16 ? 512 : 1024) hf_runs_cta_k(const float* x, int64_t xs, float* y, int64_t ys,
++                                                                      Parts parts, int run, float c,
++                                                                      const float* __restrict__ pre,
++                                                                      const float* __restrict__ post) {
++    extern __shared__ float s[];
++    const int lane = threadIdx.x % 32;
++    const int warp = threadIdx.x / 32;
++    const int r = blockIdx.y;
++    const int k0 = blockIdx.x * run;
++    const int64_t row = blockIdx.z;
++    const float* xr = x + row * xs;
++    float* yr = y + row * ys;
++    float v[E];
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int64_t i = stored(parts, r, k0 + 32 * E * warp + lane + 32 * e);
++        v[e] = pre != nullptr ? xr[i] * pre[i] : xr[i];
++    }
++    warp_stages<E>(v, run, lane);
++    if (run <= 32 * E) {
++#pragma unroll
++        for (int e = 0; e < E; ++e) {
++            const int64_t i = stored(parts, r, k0 + lane + 32 * e);
++            yr[i] = post != nullptr ? v[e] * c * post[i] : v[e] * c;
++        }
++        return;
++    }
++#pragma unroll
++    for (int e = 0; e < E; ++e) s[32 * E * warp + lane + 32 * e] = v[e];
++    smem_stages(s, run, run, 32 * E);
++    for (int l = threadIdx.x; l < run; l += blockDim.x) {
++        const int64_t i = stored(parts, r, k0 + l);
++        yr[i] = post != nullptr ? s[l] * c * post[i] : s[l] * c;
++    }
++}
++
++__global__ void __launch_bounds__(1024) hf_cross_k(const float* x, int64_t xs, float* y, int64_t ys, Parts parts, int m,
++                                                   int run, int g, float c, int transpose,
++                                                   const float* __restrict__ pre, const float* __restrict__ post) {
++    __shared__ float t[68 * 33];
++    const int ncol = run < g ? run : g;
++    const int j0 = blockIdx.x * g;
++    const int r = blockIdx.y;
++    const int64_t row = blockIdx.z;
++    const float* xr = x + row * xs;
++    for (int idx = threadIdx.x; idx < m * ncol; idx += blockDim.x) {
++        const int b = idx / ncol;
++        const int jj = idx % ncol;
++        const int64_t i = stored(parts, r, b * run + j0 + jj);
++        t[b * 33 + jj] = pre != nullptr ? xr[i] * pre[i] : xr[i];
++    }
++    __syncthreads();
++    float* yr = y + row * ys;
++    for (int idx = threadIdx.x; idx < m * ncol; idx += blockDim.x) {
++        const int a = idx / ncol;
++        const int jj = idx % ncol;
++        float acc = 0.f;
++        for (int b = 0; b < m; ++b) {
++            const int h = transpose ? paley_base(m, b, a) : paley_base(m, a, b);
++            const float v = t[b * 33 + jj];
++            acc += h > 0 ? v : -v;
++        }
++        const int64_t i = stored(parts, r, a * run + j0 + jj);
++        yr[i] = post != nullptr ? acc * c * post[i] : acc * c;
++    }
++}
++
++int rot_e(int block, bool runs = false) {
++    int e = 4;
++    while (e < 32 && block / (32 * e) > (runs && e >= 16 ? 16 : 32)) e *= 2;
++    while (32 * e > block) e /= 2;
++    return e;
++}
++
++template <int E>
++hipError_t launch_runs(const float* x, int64_t xs, float* y, int64_t ys, const Parts& p, int rows, int shards, int len,
++                       int run, float c, const float* pre, const float* post, hipStream_t s) {
++    const int64_t items = static_cast<int64_t>(rows) * shards * ((len + 32 * E - 1) / (32 * E));
++    hf_runs_k<E><<<static_cast<unsigned>((items + 7) / 8), 256, 0, s>>>(x, xs, y, ys, p, rows, shards, len, run, c, pre,
++                                                                        post);
++    return hipGetLastError();
++}
++
++template <int E>
++hipError_t launch_rht_cta(const float* x, int64_t xs, float* y, int64_t ys, int rows, int n, int block, float c,
++                          const float* pre, const float* post, hipStream_t s) {
++    const int smem = block > 32 * E ? block * 4 : 0;
++    rht_cta_k<E><<<dim3(n / block, rows), block / E, smem, s>>>(x, xs, y, ys, block, c, pre, post);
++    return hipGetLastError();
++}
++
++template <int E>
++hipError_t launch_runs_cta(const float* x, int64_t xs, float* y, int64_t ys, const Parts& p, int rows, int shards,
++                           int len, int run, float c, const float* pre, const float* post, hipStream_t s) {
++    const int smem = run > 32 * E ? run * 4 : 0;
++    hf_runs_cta_k<E><<<dim3(len / run, shards, rows), run / E, smem, s>>>(x, xs, y, ys, p, run, c, pre, post);
++    return hipGetLastError();
++}
++
++template <int E>
++hipError_t launch_rht_warp(const float* x, int64_t xs, float* y, int64_t ys, int rows, int n, int block, float c,
++                           const float* pre, const float* post, hipStream_t s) {
++    const int64_t chunks = static_cast<int64_t>(rows) * ((n + 32 * E - 1) / (32 * E));
++    rht_warp_k<E><<<static_cast<unsigned>((chunks + 7) / 8), 256, 0, s>>>(x, xs, y, ys, rows, n, block, c, pre, post);
++    return hipGetLastError();
++}
++
++}  // namespace
++
++extern "C" {
++
++int tq_rht(const float* x, int64_t x_stride, float* y, int64_t y_stride, int rows, int n, int block, const float* pre,
++           const float* post, void* stream) {
++    if (x == nullptr || y == nullptr || rows < 1 || n < 1 || block < 16 || block > RHT_MAX || (block & (block - 1)) ||
++        n % block || x_stride < n || y_stride < n || rows > 65535) {
++        return tq::fail(TQ_E_ARG, "tq_rht: block a power of two in 16-16384 dividing n, strides >= n, rows <= 65535");
++    }
++    const float c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    if (rows == 1 && block >= 256 && block <= 4096) {
++        switch (block) {
++            case 256:  rht_row_k<256, 256, false><<<n / block, 256, 0, s>>>(x, nullptr, y, c, pre, post); break;
++            case 512:  rht_row_k<512, 256, false><<<n / block, 256, 0, s>>>(x, nullptr, y, c, pre, post); break;
++            case 1024: rht_row_k<1024, 256, false><<<n / block, 256, 0, s>>>(x, nullptr, y, c, pre, post); break;
++            case 2048: rht_row_k<2048, 1024, false><<<n / block, 1024, 0, s>>>(x, nullptr, y, c, pre, post); break;
++            default:   rht_row_k<4096, 1024, false><<<n / block, 1024, 0, s>>>(x, nullptr, y, c, pre, post); break;
++        }
++        return tq::check(hipGetLastError(), "tq_rht launch");
++    }
++    hipError_t e;
++    switch (block) {
++        case 16:
++        case 32:  e = launch_rht_warp<1>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++        case 64:  e = launch_rht_warp<2>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++        case 128: e = launch_rht_warp<4>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++        default:
++            switch (rot_e(block)) {
++                case 4:  e = launch_rht_cta<4>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++                case 8:  e = launch_rht_cta<8>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++                case 16: e = launch_rht_cta<16>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++                default: e = launch_rht_cta<32>(x, x_stride, y, y_stride, rows, n, block, c, pre, post, s); break;
++            }
++            break;
++    }
++    return tq::check(e, "tq_rht launch");
++}
++
++int tq_rht_gather(const float* x, const int32_t* idx, float* y, int n, int block, const float* pre, void* stream) {
++    if (x == nullptr || idx == nullptr || y == nullptr || n < 1 || block < 256 || block > 4096 ||
++        (block & (block - 1)) || n % block) {
++        return tq::fail(TQ_E_ARG, "tq_rht_gather: block a power of two in 256-4096 dividing n");
++    }
++    const float c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    switch (block) {
++        case 256:  rht_row_k<256, 256, true><<<n / block, 256, 0, s>>>(x, idx, y, c, pre, nullptr); break;
++        case 512:  rht_row_k<512, 512, true><<<n / block, 512, 0, s>>>(x, idx, y, c, pre, nullptr); break;
++        case 1024: rht_row_k<1024, 1024, true><<<n / block, 1024, 0, s>>>(x, idx, y, c, pre, nullptr); break;
++        case 2048: rht_row_k<2048, 1024, true><<<n / block, 1024, 0, s>>>(x, idx, y, c, pre, nullptr); break;
++        default:   rht_row_k<4096, 1024, true><<<n / block, 1024, 0, s>>>(x, idx, y, c, pre, nullptr); break;
++    }
++    return tq::check(hipGetLastError(), "tq_rht_gather launch");
++}
++
++int tq_rht_rows(int n, float* const* y, const int* len, const float* const* post, int block, void* stream) {
++    if (n < 1 || n > MAX_ROWS_SET || y == nullptr || len == nullptr || block < 256 || block > 4096 ||
++        (block & (block - 1))) {
++        return tq::fail(TQ_E_ARG, "tq_rht_rows: 1-8 vectors, block a power of two in 256-4096");
++    }
++    RowsSet set{};
++    set.n = n;
++    set.c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));
++    int ctas = 0;
++    for (int i = 0; i < n; ++i) {
++        if (y[i] == nullptr || len[i] < block || len[i] % block) {
++            return tq::fail(TQ_E_ARG, "tq_rht_rows: every vector a multiple of block");
++        }
++        set.y[i] = y[i];
++        set.post[i] = post != nullptr ? post[i] : nullptr;
++        set.cta0[i] = ctas;
++        ctas += len[i] / block;
++    }
++    hipStream_t s = static_cast<hipStream_t>(stream);
++    switch (block) {
++        case 256:  rht_rows_k<256, 256><<<ctas, 256, 0, s>>>(set); break;
++        case 512:  rht_rows_k<512, 256><<<ctas, 256, 0, s>>>(set); break;
++        case 1024: rht_rows_k<1024, 256><<<ctas, 256, 0, s>>>(set); break;
++        case 2048: rht_rows_k<2048, 1024><<<ctas, 1024, 0, s>>>(set); break;
++        default:   rht_rows_k<4096, 1024><<<ctas, 1024, 0, s>>>(set); break;
++    }
++    return tq::check(hipGetLastError(), "tq_rht_rows launch");
++}
++
++int tq_hadfull(const float* x, int64_t x_stride, float* y, int64_t y_stride, int rows, int n, const int* parts,
++               int nparts, int shards, int inverse, const float* pre, const float* post, void* stream) {
++    if (x == nullptr || y == nullptr || rows < 1 || rows > 65535 || n < 1 || shards < 1 || x_stride < n ||
++        y_stride < n || (parts != nullptr && (nparts < 1 || nparts > MAX_PARTS))) {
++        return tq::fail(TQ_E_ARG, "tq_hadfull: rows 1-65535, 1-8 parts, strides >= n");
++    }
++    Parts p{};
++    p.n = parts != nullptr ? nparts : 1;
++    int start = 0, cum = 0;
++    for (int i = 0; i < p.n; ++i) {
++        const int size = parts != nullptr ? parts[i] : n;
++        if (size <= 0 || size % shards) return tq::fail(TQ_E_ARG, "tq_hadfull: every part must split into the shards");
++        p.start[i] = start;
++        p.shard[i] = size / shards;
++        p.cum[i] = cum;
++        start += size;
++        cum += size / shards;
++    }
++    p.cum[p.n] = cum;
++    if (start != n) return tq::fail(TQ_E_ARG, "tq_hadfull: the parts must add up to n");
++    const int len = n / shards;
++    int m = 0;
++    for (int b : {1, 12, 20, 68}) {
++        if (len % b == 0 && ((len / b) & (len / b - 1)) == 0) {
++            m = b;
++            break;
++        }
++    }
++    if (m == 0 || len > HADFULL_MAX || len / m < 16) {
++        static thread_local char msg[160];
++        std::snprintf(msg, sizeof(msg),
++                      "tq_hadfull: a slice of %d is not m 2^k with m in 1, 12, 20, 68, 2^k >= 16 (at most %d)", len,
++                      HADFULL_MAX);
++        return tq::fail(TQ_E_ARG, msg);
++    }
++    const int run = len / m;
++    const float c_run = static_cast<float>(std::pow(static_cast<double>(run), -0.5));
++    const float c_m = static_cast<float>(std::pow(static_cast<double>(m), -0.5));
++    hipStream_t s = static_cast<hipStream_t>(stream);
++
++    auto do_runs = [&](const float* src, int64_t ss, const float* pr, const float* po) -> hipError_t {
++        switch (run) {
++            case 16:
++            case 32:  return launch_runs<1>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++            case 64:  return launch_runs<2>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++            case 128: return launch_runs<4>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++            default:
++                switch (rot_e(run, true)) {
++                    case 4:  return launch_runs_cta<4>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++                    case 8:  return launch_runs_cta<8>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++                    case 16: return launch_runs_cta<16>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++                    default: return launch_runs_cta<32>(src, ss, y, y_stride, p, rows, shards, len, run, c_run, pr, po, s);
++                }
++        }
++    };
++    auto do_cross = [&](const float* src, int64_t ss, const float* pr, const float* po, int transpose) -> hipError_t {
++        const int g = m >= 68 ? 8 : (m >= 20 ? 16 : 32);
++        const int ncol = run < g ? run : g;
++        const int threads = (m * ncol + 31) / 32 * 32 < 1024 ? (m * ncol + 31) / 32 * 32 : 1024;
++        hf_cross_k<<<dim3((run + g - 1) / g, shards, rows), threads, 0, s>>>(src, ss, y, y_stride, p, m, run, g, c_m,
++                                                                            transpose, pr, po);
++        return hipGetLastError();
++    };
++
++    hipError_t e;
++    if (m == 1) {
++        e = do_runs(x, x_stride, pre, post);
++    } else if (!inverse) {
++        e = do_runs(x, x_stride, pre, nullptr);
++        if (e == hipSuccess) e = do_cross(y, y_stride, nullptr, post, 0);
++    } else {
++        e = do_cross(x, x_stride, pre, nullptr, 1);
++        if (e == hipSuccess) e = do_runs(y, y_stride, nullptr, post);
++    }
++    return tq::check(e, "tq_hadfull launch");
++}
++
++}  // extern "C"
+diff --git a/ggml/src/ggml-hip/trellis/runtime_hip.cu b/ggml/src/ggml-hip/trellis/runtime_hip.cu
+new file mode 100644
+index 0000000..d67206e
+--- /dev/null
++++ b/ggml/src/ggml-hip/trellis/runtime_hip.cu
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Nari Labs
++// HIP/ROCm libtrellis runtime: error reporting, device queries (gcnArchName), matrix constructors.
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++
++#include "common_hip.cuh"
++
++namespace {
++
++thread_local char g_error[512] = "";
++constexpr int MAX_DEVICES = 64;
++
++// g_sms[dev] != 0 (stored last with release) guarantees g_wmma[dev] is initialized.
++std::atomic<int> g_sms[MAX_DEVICES] = {};
++std::atomic<int> g_wmma[MAX_DEVICES] = {};
++std::mutex g_mutex;
++
++int current_device() {
++    int dev = 0;
++    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= MAX_DEVICES) return 0;
++    return dev;
++}
++
++int parse_wmma_arch(const char* arch) {
++    if (arch == nullptr) return tq::WMMA_NONE;
++    // RDNA4 (gfx12*) and RDNA4_M (gfx1170 / gfx1171) use 128-bit WMMA (halfx8_t).
++    if (std::strncmp(arch, "gfx12", 5) == 0 ||
++        std::strncmp(arch, "gfx1170", 7) == 0 ||
++        std::strncmp(arch, "gfx1171", 7) == 0) {
++        return tq::WMMA_RDNA4;
++    }
++    // RDNA3 / RDNA3.5 (gfx11*) use 256-bit WMMA (halfx16_t).
++    if (std::strncmp(arch, "gfx11", 5) == 0) {
++        return tq::WMMA_RDNA3;
++    }
++    // RDNA2 (gfx103*), CDNA (gfx9*), etc. lack RDNA wave32 WMMA.
++    return tq::WMMA_NONE;
++}
++
++void query(int dev) {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (g_sms[dev].load(std::memory_order_relaxed) != 0) return;
++    int sms = 0;
++    (void)hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
++    hipDeviceProp_t prop{};
++    int wmma = tq::WMMA_NONE;
++    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
++        wmma = parse_wmma_arch(prop.gcnArchName);
++    }
++    g_wmma[dev].store(wmma, std::memory_order_relaxed);
++    g_sms[dev].store(sms > 0 ? sms : 1, std::memory_order_release);
++}
++
++}  // namespace
++
++namespace tq {
++
++int fail(int code, const char* what) {
++    std::snprintf(g_error, sizeof(g_error), "%s", what);
++    return code;
++}
++
++int check(hipError_t e, const char* what) {
++    if (e == hipSuccess) return 0;
++    std::snprintf(g_error, sizeof(g_error), "%s: %s", what, hipGetErrorString(e));
++    return static_cast<int>(e);
++}
++
++int device_sms() {
++    const int dev = current_device();
++    if (g_sms[dev].load(std::memory_order_acquire) == 0) query(dev);
++    return g_sms[dev].load(std::memory_order_acquire);
++}
++
++int device_wmma_arch() {
++    const int dev = current_device();
++    if (g_sms[dev].load(std::memory_order_acquire) == 0) query(dev);
++    return g_wmma[dev].load(std::memory_order_relaxed);
++}
++
++}  // namespace tq
++
++extern "C" {
++
++const char* tq_last_error(void) { return g_error; }
++int tq_version(void) { return TQ_VERSION; }
++
++tq_matrix tq_matrix_exl3(const void* codes, int bits, int K, int N, const void* block_scale) {
++    tq_matrix m{};
++    m.codes = codes;
++    m.bits = bits;
++    m.K = K;
++    m.N = N;
++    m.tile_stride_k = N / 16;
++    m.tile_stride_n = 1;
++    m.block_scale = block_scale;
++    m.mult = TQ_INT8_MULT;
++    m.codebook = TQ_CB_NARIQ;
++    return m;
++}
++
++tq_matrix tq_matrix_rows(const void* codes, int bits, int K, int N, const void* block_scale) {
++    tq_matrix m{};
++    m.codes = codes;
++    m.bits = bits;
++    m.K = K;
++    m.N = N;
++    m.tile_stride_k = 1;
++    m.tile_stride_n = K / 16;
++    m.block_scale = block_scale;
++    m.mult = TQ_INT8_MULT;
++    m.codebook = TQ_CB_NARIQ;
++    return m;
++}
++
++}  // extern "C"

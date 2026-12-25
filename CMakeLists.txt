@@ -502,6 +502,14 @@ if (KVMEM_BUILD_LLAMA)
         --unset=KVMEM_GDN_OUT_FUSION $<TARGET_FILE:kvmem-gdn-output-fusion-test>)
     set_tests_properties(kvmem-gdn-output-fusion-test PROPERTIES SKIP_RETURN_CODE 77)
 
+    if (KVMEM_GPU_BACKEND STREQUAL "HIP" AND TARGET ggml-trellis-hip)
+        add_executable(kvmem-exl3-hip-parity-test tests/exl3-hip-parity-test.cpp)
+        target_link_libraries(kvmem-exl3-hip-parity-test PRIVATE ggml-trellis-hip ggml hip::host)
+        target_compile_features(kvmem-exl3-hip-parity-test PRIVATE cxx_std_17)
+        add_test(NAME kvmem-exl3-hip-parity-test COMMAND kvmem-exl3-hip-parity-test)
+        set_tests_properties(kvmem-exl3-hip-parity-test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endif()
+
 elseif (KVMEM_BUILD_SERVER_TESTS)
     # These tests use llama-common and mtmd, without the GPU-only KVMem adapter.
     set(LLAMA_KVMEM OFF CACHE BOOL "" FORCE)
