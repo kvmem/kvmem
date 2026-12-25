@@ -10,7 +10,7 @@ module.exports = async function modelAdaptQaChecks({browser, base, info}) {
     const context = await browser.newContext({viewport: {width: 1440, height: 1100}});
     const page = await context.newPage(), errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    const cudaGpu = {uuid: 'GPU-11111111-2222-3333-4444-555555555555', name: 'NVIDIA RTX 3080 Ti', vendor: 'nvidia', memory_mib: 12288};
+    const cudaGpu = {uuid: 'GPU-00000000-0000-0000-0000-000000000001', name: 'NVIDIA RTX 3080 Ti', vendor: 'nvidia', memory_mib: 12288};
     const amdGpu = {uuid: 'GPU-30303030303033363030303030303030', name: 'AMD Radeon RX 9070 XT', vendor: 'amd', memory_mib: 16384};
     let workerGpuBackend = 'cuda';
     let workerProfile = {
@@ -138,7 +138,7 @@ module.exports = async function modelAdaptQaChecks({browser, base, info}) {
     const context = await browser.newContext({viewport: {width: 1440, height: 1100}});
     const page = await context.newPage(), errors = [], inspectCalls = [], capCalls = [];
     page.on('pageerror', e => errors.push(e.message));
-    const cudaGpu = {uuid: 'GPU-11111111-2222-3333-4444-555555555555', name: 'NVIDIA RTX 3080 Ti', vendor: 'nvidia', memory_mib: 12288};
+    const cudaGpu = {uuid: 'GPU-00000000-0000-0000-0000-000000000001', name: 'NVIDIA RTX 3080 Ti', vendor: 'nvidia', memory_mib: 12288};
     const amdGpu = {uuid: 'GPU-30303030303033363030303030303030', name: 'AMD Radeon RX 9070 XT', vendor: 'amd', memory_mib: 16384};
     let llamaGpuBackend = 'cuda';
     await page.route('**/api/launcher/info', r => r.fulfill({json: {
