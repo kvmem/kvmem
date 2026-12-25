@@ -325,11 +325,103 @@ class PlanTest(unittest.TestCase):
     def test_speculative_capability_boundaries(self):
         for backend, values in [('ninfer', dict(SpeculativeMode='dflash2', DraftPolicy='adaptive')),
                                 ('llamacpp', dict(SpeculativeMode='mtp', DraftTokens=6)),
+                                ('llamacpp', dict(SpeculativeMode='dflash2', DraftTokens=16,
+                                                  DraftModel=str(self.models['llamacpp']))),
                                 ('ninfer', dict(SpeculativeMode='none', NgramDrafts=5)),
                                 ('llamacpp', dict(SpeculativeMode='dflash2')),
                                 ('ninfer', dict(MtpDrafts=4, DraftTokens=3))]:
             with self.subTest(backend=backend, values=values), self.assertRaises(ValueError):
                 self.plan(backend, **values)
+
+    def test_llamacpp_dflash2_allows_up_to_15_draft_tokens(self):
+        draft = self.models['llamacpp']
+        for count in (1, 5, 7, 15):
+            with self.subTest(count=count):
+                plan = self.plan('llamacpp', SpeculativeMode='dflash2', DraftTokens=count, DraftModel=str(draft))
+                args = plan['argv']
+                self.assertEqual(args[args.index('--spec-type') + 1], 'draft-dflash')
+                self.assertEqual(args[args.index('--spec-draft-n-max') + 1], str(count))
+                self.assertEqual(args[args.index('--spec-draft-model') + 1], str(draft))
+
+    def test_llamacpp_hip_launch_plan_shared_rocm_and_probe_env(self):
+        amd_win_uuid = 'GPU-0123456789abcdef0123456789abcdef'
+        amd_linux_uuid = 'GPU-0123456789abcdef'
+        for layout in ('polystrata', 'runtime'):
+            with self.subTest(layout=layout):
+                pkg = self.directory / f'amd-pkg-{layout}'
+                worker = pkg / 'workers/llamacpp/llama-kvmem-server.exe'
+                worker.parent.mkdir(parents=True); worker.touch()
+                rocm_root = pkg / ('workers/polystrata/rocm' if layout == 'polystrata' else 'runtime/rocm')
+                (rocm_root / 'bin').mkdir(parents=True)
+                (rocm_root / 'bin/amdhip64_7.dll').touch()
+                fake_dev = [{'uuid': amd_win_uuid, 'ordinal': 1, 'name': 'AMD Radeon RX 9070 XT', 'pci_bus_id': '0000:03:00.0'}]
+                data = self.config('llamacpp')
+                data['parameters'].update(Worker=str(worker), Gpu=amd_win_uuid)
+                with patch('console_hardware.windows_hip_inventory', return_value=fake_dev):
+                    plan = build_plan(data, platform='windows')
+                self.assertEqual(plan['gpu_backend'], 'hip')
+                self.assertEqual(plan['argv'][plan['argv'].index('--device') + 1], 'ROCm0')
+                self.assertEqual(plan['environment']['HIP_VISIBLE_DEVICES'], '1')
+                self.assertNotIn('CUDA_VISIBLE_DEVICES', plan['environment'])
+                self.assertEqual(plan['environment']['ROCM_PATH'], str(rocm_root.resolve()))
+                self.assertEqual(plan['environment']['HIP_PATH'], str(rocm_root.resolve()))
+                self.assertTrue(plan['environment']['PATH'].startswith(str((rocm_root / 'bin').resolve())))
+                self.assertEqual(plan['monitor_devices'][0]['hip_ordinal'], 1)
+                # HIP worker rejects NVIDIA UUID.
+                bad_nv = self.config('llamacpp')
+                bad_nv['parameters'].update(Worker=str(worker), Gpu=GPU)
+                with self.assertRaisesRegex(ValueError, 'AMD HIP build'):
+                    build_plan(bad_nv, platform='windows')
+                # probe_worker prepends shared ROCm bin directory for llamacpp.
+                cap = dict(schema_version=1, backend='llamacpp', query_scoring_revision=2,
+                           independent_graph_lrfu=True, signed_lrfu_hits=True)
+                seen_env = {}
+                def fake_run(cmd, **kwargs):
+                    seen_env.update(kwargs.get('env', {}))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(cap), stderr='')
+                with patch('launcher.worker.subprocess.run', side_effect=fake_run):
+                    probe_worker(worker, 'llamacpp')
+                self.assertIn(str((rocm_root / 'bin').resolve()), seen_env.get('PATH', '').split(os.pathsep))
+        # CUDA worker rejects AMD HIP UUID (both local cublas and unified runtime/cuda layout).
+        cuda_dir = self.directory / 'cuda-llama'
+        cuda_worker = cuda_dir / 'llama-kvmem-server.exe'
+        cuda_dir.mkdir(); cuda_worker.touch(); (cuda_dir / 'cublas64_12.dll').touch()
+        bad_amd = self.config('llamacpp')
+        bad_amd['parameters'].update(Worker=str(cuda_worker), Gpu=amd_win_uuid)
+        with self.assertRaisesRegex(ValueError, 'NVIDIA CUDA build'):
+            build_plan(bad_amd, platform='windows')
+        nv_unified = self.directory / 'nv-unified-pkg'
+        nv_worker = nv_unified / 'workers/llamacpp/llama-kvmem-server.exe'
+        nv_worker.parent.mkdir(parents=True); nv_worker.touch()
+        (nv_unified / 'runtime/cuda').mkdir(parents=True)
+        (nv_unified / 'runtime/cuda/cublas64_12.dll').touch()
+        for bad_gpu in (amd_win_uuid,):
+            bad_unified = self.config('llamacpp')
+            bad_unified['parameters'].update(Worker=str(nv_worker), Gpu=bad_gpu)
+            with self.assertRaisesRegex(ValueError, 'NVIDIA CUDA build'):
+                build_plan(bad_unified, platform='windows')
+        ok_unified = self.config('llamacpp')
+        ok_unified['parameters'].update(Worker=str(nv_worker), Gpu=GPU)
+        nv_plan = build_plan(ok_unified, platform='windows')
+        self.assertEqual(nv_plan['gpu_backend'], 'cuda')
+        self.assertEqual(nv_plan['environment']['CUDA_VISIBLE_DEVICES'], GPU)
+        self.assertNotIn('--device', nv_plan['argv'])
+        # Linux HIP path with KFD UUID emits ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES and --device ROCm0.
+        if os.name != 'nt':
+            linux_pkg = self.directory / 'amd-linux-pkg'
+            linux_worker = linux_pkg / 'workers/llamacpp/llama-kvmem-server'
+            linux_worker.parent.mkdir(parents=True); linux_worker.touch(); linux_worker.chmod(0o755)
+            (linux_pkg / 'runtime/rocm/lib').mkdir(parents=True)
+            (linux_pkg / 'runtime/rocm/lib/libamdhip64.so').touch()
+            linux_data = self.config('llamacpp')
+            linux_data['parameters'].update(Worker=str(linux_worker), Gpu=amd_linux_uuid)
+            with patch('launcher.polystrata.hip_ordinal', return_value=2):
+                lplan = build_plan(linux_data, platform='linux')
+            self.assertEqual(lplan['gpu_backend'], 'hip')
+            self.assertEqual(lplan['argv'][lplan['argv'].index('--device') + 1], 'ROCm0')
+            self.assertEqual(lplan['environment']['HIP_VISIBLE_DEVICES'], '2')
+            self.assertEqual(lplan['environment']['ROCR_VISIBLE_DEVICES'], '2')
+            self.assertIn(str((linux_pkg / 'runtime/rocm/lib').resolve()), lplan['environment']['LD_LIBRARY_PATH'])
 
     def test_concurrent_ngram_limit_preserves_other_settings(self):
         plan = self.plan(SpeculativeMode='mtp', DraftTokens=4, DraftPolicy='adaptive',

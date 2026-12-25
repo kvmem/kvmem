@@ -264,10 +264,53 @@ class Controller:
 
     @staticmethod
     def _polystrata_probe_env(parameters):
-        if parameters.get('Backend') != 'polystrata':
+        if parameters.get('Backend') not in ('polystrata', 'llamacpp'):
             return None
         rocm = str(parameters.get('RocmPath') or '').strip()
         return {'ROCM_PATH': rocm, 'HIP_PATH': rocm} if rocm else None
+
+    def _worker_is_hip(self, backend, worker_path, parameters):
+        if str(parameters.get('RocmPath') or '').strip():
+            return True
+        worker_dir = Path(worker_path).parent
+        pkg_roots = []
+        if worker_dir.name.lower() == backend and worker_dir.parent.name.lower() == 'workers':
+            pkg_roots.append(worker_dir.parent.parent)
+        try:
+            if worker_dir.resolve().is_relative_to(self.backend_root.resolve()):
+                pkg_roots.append(self.backend_root)
+        except (OSError, ValueError):
+            pass
+        if os.name == 'nt':
+            if ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file()
+                    or (worker_dir / 'amdhip64_7.dll').is_file()
+                    or (backend == 'llamacpp' and (worker_dir / 'ggml-hip.dll').is_file())):
+                return True
+            worker_has_cuda = (
+                any(worker_dir.glob('cublas64_*.dll'))
+                or any((pkg / 'runtime/cuda').is_dir() and any((pkg / 'runtime/cuda').glob('cublas64_*.dll')) for pkg in pkg_roots)
+                or (backend == 'llamacpp' and (worker_dir / 'ggml-cuda.dll').is_file())
+            )
+            if worker_has_cuda:
+                return False
+            for pkg in pkg_roots:
+                if (pkg / 'runtime/rocm/bin/amdhip64_7.dll').is_file():
+                    return True
+                if backend == 'llamacpp' and (pkg / 'workers/polystrata/rocm/bin/amdhip64_7.dll').is_file():
+                    return True
+            return False
+        if ((worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+                or (worker_dir / 'libamdhip64.so').is_file()
+                or (backend == 'llamacpp' and (worker_dir / 'libggml-hip.so').is_file())):
+            return True
+        if backend == 'llamacpp' and (worker_dir / 'libggml-cuda.so').is_file():
+            return False
+        for pkg in pkg_roots:
+            if (pkg / 'runtime/rocm/lib/libamdhip64.so').is_file():
+                return True
+            if backend == 'llamacpp' and (pkg / 'workers/polystrata/rocm/lib/libamdhip64.so').is_file():
+                return True
+        return False
 
     def selected_worker_capabilities(self, data):
         parameters = request_parameters(data)
@@ -286,15 +329,11 @@ class Controller:
         if backend == 'ninfer':
             identity['vision_overlay'] = supports_vision_overlay(value)
             identity['host_embedding'] = value.get('host_embedding') is True
-        elif backend == 'polystrata':
-            worker_dir = Path(value['path']).parent
-            is_hip = (
-                bool(str(parameters.get('RocmPath') or '').strip())
-                or ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file())
-                if os.name == 'nt' else (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
-            )
+        elif backend in ('polystrata', 'llamacpp'):
+            is_hip = self._worker_is_hip(backend, value['path'], parameters)
             identity['gpu_backend'] = 'hip' if is_hip else 'cuda'
-            identity['vision_overlay'] = not is_hip
+            if backend == 'polystrata':
+                identity['vision_overlay'] = not is_hip
         if 'explicit_thinking_switches' in value:
             identity['explicit_thinking_switches'] = value['explicit_thinking_switches']
         return dict(schema_version=1, backend=backend, strategy=selected,
@@ -402,6 +441,42 @@ class Controller:
         workers = self.worker_defaults()
         resets = {backend: [] for backend in self.backends}
         exe = '.exe' if os.name == 'nt' else ''
+        shared_rocm = (
+            (self.backend_root / 'runtime/rocm/bin/amdhip64_7.dll').is_file()
+            if os.name == 'nt' else (self.backend_root / 'runtime/rocm/lib/libamdhip64.so').is_file()
+        )
+        poly_rocm = (
+            (self.backend_root / 'workers/polystrata/rocm/bin/amdhip64_7.dll').is_file()
+            if os.name == 'nt' else (self.backend_root / 'workers/polystrata/rocm/lib/libamdhip64.so').is_file()
+        )
+        shared_cuda = (
+            os.name == 'nt'
+            and (self.backend_root / 'runtime/cuda').is_dir()
+            and any((self.backend_root / 'runtime/cuda').glob('cublas64_*.dll'))
+        )
+        if 'llamacpp' in resets:
+            items = resets['llamacpp']
+            worker = workers.get('llamacpp')
+            if worker and worker['available']:
+                worker_dir = Path(worker['path']).parent
+                worker_cuda = os.name == 'nt' and (
+                    any(worker_dir.glob('cublas64_*.dll')) or (worker_dir / 'ggml-cuda.dll').is_file()
+                )
+                bundled_rocm = (
+                    (worker_dir / 'rocm/bin/amdhip64_7.dll').is_file()
+                    or (worker_dir / 'amdhip64_7.dll').is_file()
+                    or (worker_dir / 'ggml-hip.dll').is_file()
+                    or (not worker_cuda and (shared_rocm or poly_rocm))
+                ) if os.name == 'nt' else (
+                    (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+                    or (worker_dir / 'libamdhip64.so').is_file()
+                    or (worker_dir / 'libggml-hip.so').is_file()
+                    or shared_rocm
+                    or poly_rocm
+                )
+                bundled_cuda = os.name == 'nt' and not bundled_rocm and (worker_cuda or shared_cuda)
+                if bundled_rocm or bundled_cuda:
+                    items.append('RocmPath')
         if 'polystrata' in resets:
             items = resets['polystrata']
             poly_root = self.backend_root / 'backends/polystrata'
@@ -415,11 +490,13 @@ class Controller:
                 worker_dir = Path(worker['path']).parent
                 if (worker_dir / f'strata-vision{exe}').is_file() or (worker_dir / f'strata-vision-hip{exe}').is_file():
                     items.append('VisionWorker')
+                worker_cuda = os.name == 'nt' and any(worker_dir.glob('cublas64_*.dll'))
                 bundled_rocm = (
-                    ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file())
-                    if os.name == 'nt' else (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+                    ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file()
+                     or (not worker_cuda and shared_rocm))
+                    if os.name == 'nt' else ((worker_dir / 'rocm/lib/libamdhip64.so').is_file() or shared_rocm)
                 )
-                bundled_cuda = os.name == 'nt' and not bundled_rocm and any(worker_dir.glob('cublas64_*.dll'))
+                bundled_cuda = os.name == 'nt' and not bundled_rocm and (worker_cuda or shared_cuda)
                 if bundled_rocm or bundled_cuda:
                     items.append('RocmPath')
         if 'radiance' in resets:
@@ -549,9 +626,9 @@ class Controller:
             warnings = (run.stdout[:start].strip(), result.get('warnings', ''))
             result['warnings'] = self.redact('\n'.join(filter(None, warnings)))
             native_argv = result.get('native_argv', argv)
-            probe_env = result.get('environment') if params['Backend'] == 'polystrata' else None
+            probe_env = result.get('environment') if params['Backend'] in ('polystrata', 'llamacpp') else None
             result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'], probe_env)
-            if params['Backend'] == 'polystrata':
+            if params['Backend'] in ('polystrata', 'llamacpp') and result.get('gpu_backend'):
                 result['worker']['gpu_backend'] = result.get('gpu_backend')
             require_launch_features(result['worker'], result.get('effective_parameters', params))
             apply_worker_keep_compat(result, result['worker'])
@@ -1634,7 +1711,14 @@ class Controller:
                 except OSError as error:
                     raise ValueError(f'端口 {port} 无法使用，可能已有服务占用。请在“服务与并发”中更换端口，'
                                      '或先停止原服务。此控制台不会停止外部服务。') from error
-            env = dict(os.environ); env.update(result.get('environment', {}))
+            env = dict(os.environ)
+            if result.get('gpu_backend') == 'hip':
+                env.pop('CUDA_VISIBLE_DEVICES', None)
+                env.pop('ROCR_VISIBLE_DEVICES', None)
+            elif result.get('gpu_backend') == 'cuda' or clean['parameters']['Backend'] in ('ninfer', 'llamacpp'):
+                env.pop('HIP_VISIBLE_DEVICES', None)
+                env.pop('ROCR_VISIBLE_DEVICES', None)
+            env.update(result.get('environment', {}))
             plan_summary = {'resolved_scoring': result.get('resolved_scoring'), 'worker': result.get('worker'), 'token_settings': result.get('token_settings'),
                             'monitor_devices': result.get('monitor_devices')}
             self.observed_scoring = {}; self.observed_offset = 0; self.observed_pending = ''
@@ -2043,13 +2127,20 @@ class Handler(BaseHTTPRequestHandler):
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body = enrich_hardware(json.loads(body), self.server.hardware.snapshot())
-                        elif path == '/props' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                        elif path == '/props' and state.get('active_config',{}).get('parameters',{}).get('Backend') in ('polystrata', 'llamacpp') and state.get('monitor_devices'):
                             props = json.loads(body)
                             execution = props.get('execution') or {}
-                            if not isinstance(execution.get('monitor_devices'), list) or not execution.get('monitor_devices'):
-                                props['execution'] = {**execution, 'mode': 'single', 'monitor_devices': copy.deepcopy(state['monitor_devices'])}
+                            existing = execution.get('monitor_devices')
+                            if not isinstance(existing, list) or not existing:
+                                props['execution'] = {**execution, 'mode': execution.get('mode') or 'single', 'monitor_devices': copy.deepcopy(state['monitor_devices'])}
+                            elif not any(isinstance(item, dict) and (item.get('uuid') or item.get('hip_ordinal') is not None) for item in existing):
+                                merged = []
+                                for idx, fallback in enumerate(state['monitor_devices']):
+                                    base_dev = existing[idx] if idx < len(existing) and isinstance(existing[idx], dict) else {}
+                                    merged.append({**base_dev, **copy.deepcopy(fallback)})
+                                props['execution'] = {**execution, 'monitor_devices': merged}
                             body = props
-                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') in ('polystrata', 'llamacpp') and state.get('monitor_devices'):
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             snap = json.loads(body)
@@ -2280,6 +2371,14 @@ def main():
     cuda_runtime = args.backend_root.resolve() / 'runtime/cuda'
     if os.name == 'nt' and cuda_runtime.is_dir():
         os.environ['PATH'] = str(cuda_runtime) + os.pathsep + os.environ.get('PATH', '')
+    if os.name == 'nt':
+        for rel in ('runtime/rocm', 'workers/polystrata/rocm', 'workers/llamacpp/rocm'):
+            rocm_runtime = args.backend_root.resolve() / rel
+            if (rocm_runtime / 'bin/amdhip64_7.dll').is_file():
+                os.environ['PATH'] = str(rocm_runtime / 'bin') + os.pathsep + os.environ.get('PATH', '')
+                os.environ.setdefault('ROCM_PATH', str(rocm_runtime))
+                os.environ.setdefault('HIP_PATH', str(rocm_runtime))
+                break
     control = Controller(args.backend_root, args.state_dir, args.port, args.prefer_bundled_worker)
     if args.profiles_root:
         control.profiles_root = args.profiles_root.resolve()

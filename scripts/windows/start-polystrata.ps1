@@ -52,14 +52,33 @@ if(!(Test-Path -LiteralPath $python -PathType Leaf)) {
 $worker=(Resolve-Path -LiteralPath $worker).Path;$model=(Resolve-Path -LiteralPath $model).Path;$python=(Resolve-Path -LiteralPath $python).Path
 $workerDir=Split-Path $worker
 $workerRocmDir=Join-Path $workerDir 'rocm'
-$workerIsHip=(Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf)
-$workerIsCuda=(@(Get-ChildItem -LiteralPath $workerDir -Filter 'cublas64_*.dll' -File -ErrorAction SilentlyContinue).Count -gt 0) -and !$workerIsHip
+$workerParent=Split-Path $workerDir
+$workerPkgRoot=if((Split-Path -Leaf $workerDir) -ieq 'polystrata' -and (Split-Path -Leaf $workerParent) -ieq 'workers'){Split-Path $workerParent}else{''}
+$rootPrefix=$Root.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
+$workerUnderRoot=$workerDir.Equals($Root.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase) -or
+    ($workerDir.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar).StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)
+$sharedRocmCandidates=@()
+$cudaDirs=@($workerDir)
+if($workerPkgRoot) {
+    $sharedRocmCandidates += (Join-Path $workerPkgRoot 'runtime/rocm')
+    $cudaDirs += (Join-Path $workerPkgRoot 'runtime/cuda')
+}
+if($workerUnderRoot) {
+    $sharedRocmCandidates += (Join-Path $Root 'runtime/rocm')
+    $cudaDirs += (Join-Path $Root 'runtime/cuda')
+}
+$sharedRocmDir=$sharedRocmCandidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'bin/amdhip64_7.dll') -PathType Leaf } | Select-Object -First 1
+$workerHasCuda=@($cudaDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
+    Get-ChildItem -LiteralPath $_ -Filter 'cublas64_*.dll' -File -ErrorAction SilentlyContinue
+}).Count -gt 0
+$workerIsHip=(Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf) -or ([bool]$sharedRocmDir -and !$workerHasCuda)
+$workerIsCuda=$workerHasCuda -and !$workerIsHip
 $rocmPath=Setting 'RocmPath' ''
 $gpu=Setting 'Gpu' $(if($workerIsHip -or $rocmPath){''}else{$env:CUDA_VISIBLE_DEVICES})
 $gpuIsHipUuid=$gpu -match '^GPU-[0-9a-fA-F]{32}$'
 $gpuIsOrdinal=$gpu -match '^[0-9]{1,10}$'
 if($workerIsHip -and !$gpuIsHipUuid -and !$gpuIsOrdinal) { throw '[KVMEM_CONFIG] This PolyStrata worker is an AMD HIP build; select an AMD GPU.' }
-if($workerIsCuda -and ($gpuIsHipUuid -or $gpuIsOrdinal)) { throw '[KVMEM_CONFIG] This PolyStrata worker is an NVIDIA CUDA build; select an NVIDIA GPU.' }
+if($workerIsCuda -and ($gpuIsHipUuid -or $gpuIsOrdinal -or [bool]$rocmPath)) { throw '[KVMEM_CONFIG] This PolyStrata worker is an NVIDIA CUDA build; select an NVIDIA GPU.' }
 $useHip=$workerIsHip -or [bool]$rocmPath -or $gpuIsHipUuid -or $gpuIsOrdinal
 $polyBackend=if($useHip){'hip'}else{'cuda'}
 $rocmRoot=''
@@ -71,6 +90,8 @@ if($useHip) {
         $rocmRoot=(Resolve-Path -LiteralPath $rocmPath).Path
     } elseif(Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) {
         $rocmRoot=(Resolve-Path -LiteralPath $workerRocmDir).Path
+    } elseif($sharedRocmDir) {
+        $rocmRoot=(Resolve-Path -LiteralPath $sharedRocmDir).Path
     } elseif($env:ROCM_PATH -and (Test-Path -LiteralPath (Join-Path $env:ROCM_PATH 'bin/amdhip64_7.dll') -PathType Leaf)) {
         $rocmRoot=(Resolve-Path -LiteralPath $env:ROCM_PATH).Path
     } elseif($env:HIP_PATH -and (Test-Path -LiteralPath (Join-Path $env:HIP_PATH 'bin/amdhip64_7.dll') -PathType Leaf)) {

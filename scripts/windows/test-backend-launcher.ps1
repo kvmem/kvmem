@@ -606,6 +606,35 @@ try {
         try { $null = & $launcher @common @argsCase } catch { $rejected = $true }
         if (!$rejected) { throw 'Invalid backend configuration was accepted' }
     }
+    $dflashDraft = Join-Path $testDir 'draft-dflash.gguf'
+    [IO.File]::WriteAllText($dflashDraft, 'dry-run fixture')
+    $dflash15 = & $launcher @common -Backend llamacpp -Model (Join-Path $testDir 'model.gguf') `
+        -SpeculativeMode dflash2 -DraftTokens 15 -DraftModel $dflashDraft | ConvertFrom-Json
+    if ($dflash15.argv[[array]::IndexOf($dflash15.argv, '--spec-type') + 1] -ne 'draft-dflash' -or
+        $dflash15.argv[[array]::IndexOf($dflash15.argv, '--spec-draft-n-max') + 1] -ne '15' -or
+        $dflash15.argv[[array]::IndexOf($dflash15.argv, '--spec-draft-model') + 1] -ne $dflashDraft) {
+        throw 'llama.cpp DFlash2 with 15 draft tokens lost its native mapping'
+    }
+    $dflash16Rejected = $false
+    try {
+        $null = & $launcher @common -Backend llamacpp -Model (Join-Path $testDir 'model.gguf') `
+            -SpeculativeMode dflash2 -DraftTokens 16 -DraftModel $dflashDraft
+    } catch { $dflash16Rejected = $true }
+    if (!$dflash16Rejected) { throw 'llama.cpp DFlash2 accepted DraftTokens=16' }
+
+    $rocmFixture = Join-Path $testDir 'rocm-fixture'
+    $null = New-Item -ItemType Directory -Path (Join-Path $rocmFixture 'bin') -Force
+    [IO.File]::WriteAllText((Join-Path $rocmFixture 'bin/amdhip64_7.dll'), 'dry-run fixture')
+    $hipPlan = & $launcher -Backend llamacpp -Worker (Join-Path $testDir 'worker.exe') `
+        -Model (Join-Path $testDir 'model.gguf') -Gpu '0' -RocmPath $rocmFixture -DryRun -WarningAction SilentlyContinue | ConvertFrom-Json
+    if ($hipPlan.gpu_backend -ne 'hip' -or
+        $hipPlan.argv[[array]::IndexOf($hipPlan.argv, '--device') + 1] -ne 'ROCm0' -or
+        $hipPlan.environment.HIP_VISIBLE_DEVICES -ne '0' -or
+        $hipPlan.environment.ROCM_PATH -ne $rocmFixture -or
+        $hipPlan.environment.PSObject.Properties['CUDA_VISIBLE_DEVICES']) {
+        throw 'llama.cpp AMD HIP launch plan mismatch'
+    }
+
     foreach ($backend in 'ninfer', 'llamacpp') {
         $description = & $launcher -Backend $backend -Describe | ConvertFrom-Json
         if ($description.backend -ne $backend -or !$description.text_chat) { throw 'Capability query failed' }
@@ -615,6 +644,5 @@ try {
     $resolved = [IO.Path]::GetFullPath($testDir)
     if (!$resolved.StartsWith($tempRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
         [IO.Path]::GetFileName($resolved) -notlike 'kvmem-backend-test-*') { throw 'Unexpected fixture directory' }
-    Get-ChildItem -LiteralPath $resolved -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
-    Remove-Item -LiteralPath $resolved
+    Remove-Item -LiteralPath $resolved -Recurse -Force
 }

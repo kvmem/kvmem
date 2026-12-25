@@ -1,3 +1,43 @@
+#include "ggml.h"
+#include "kvmem/speculative.hpp"
+#include <cstdint>
+#include <string>
+
+inline constexpr uint32_t kvmem_server_mtp_max_draft_tokens = 5;
+inline constexpr uint32_t kvmem_server_dflash2_max_draft_tokens = 15;
+
+inline bool kvmem_server_validate_spec_options(
+        kvmem::SpeculativeAlgorithm algorithm,
+        bool kvmem_enabled,
+        int mtp_state,
+        int spec_n_max,
+        std::string & error) {
+    if (algorithm == kvmem::SpeculativeAlgorithm::Mtp &&
+            kvmem_enabled && mtp_state == 2 &&
+            (spec_n_max < 1 || spec_n_max > (int) kvmem_server_mtp_max_draft_tokens)) {
+        error = "ReplaySSM requires --spec-draft-n-max in 1..5";
+        return false;
+    }
+    if (algorithm == kvmem::SpeculativeAlgorithm::DFlash2 &&
+            (spec_n_max < 1 || spec_n_max > (int) kvmem_server_dflash2_max_draft_tokens)) {
+        error = "DFlash2 requires --spec-draft-n-max in 1..15";
+        return false;
+    }
+    return true;
+}
+
+inline ggml_type kvmem_server_resolve_spec_cache_type(
+        kvmem::SpeculativeAlgorithm algorithm,
+        bool spec_cache_type_set,
+        ggml_type spec_cache_type) {
+    if (!spec_cache_type_set && algorithm == kvmem::SpeculativeAlgorithm::DFlash2) {
+        return GGML_TYPE_COUNT;
+    }
+    return spec_cache_type;
+}
+
+#ifndef KVMEM_SERVER_SPEC_HELPERS_ONLY
+
 #include "llama-kvmem-diag.h"
 #include "llama.h"
 #include "llama-ext.h"
@@ -182,7 +222,7 @@ static void print_usage(const char * argv0) {
             "  -ctk, --cache-type-k TYPE  GPU K cache type (llama.cpp name; default q8_0)\n"
             "  -ctv, --cache-type-v TYPE  GPU V cache type (quantized: independently q8_0 | q5_0 | q4_0)\n"
             "  --spec-type TYPE           none | draft-mtp | draft-dflash (default none)\n"
-            "  --spec-kv-dtype TYPE       draft K/V type (default f16)\n"
+            "  --spec-kv-dtype TYPE       draft K/V type (default: f16 for MTP, inherit target for DFlash2)\n"
             "  --spec-draft-n-max N       draft tokens (default 3)\n"
             "  --spec-draft-p-min P       min draft probability (default 0)\n"
             "  --spec-draft-model PATH    DFlash2 draft GGUF; optional sidecar for MTP\n"
@@ -988,6 +1028,8 @@ int main(int argc, char ** argv) {
     kvmem_execution_scope startup_execution(st.execution.get());
     kvmem_server_options options;
     int requested_conversations = 1;
+    bool mtp_state_set = false;
+    bool spec_cache_type_set = false;
     st.kparams.mtp_state = 2; // ReplaySSM by default when MTP is enabled.
     st.kparams.block_tokens = 32;
     st.kparams.recent_tokens = 0;
@@ -1149,6 +1191,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             st.kparams.mtp_state = mode == "replay" ? 2 : mode == "auto" ? 1 : 0;
+            mtp_state_set = true;
         } else if (eq(arg, "--kvmem-query-replay-max-tokens")) {
             st.query_replay_max_tokens = kvmem_cli_int(arg, need(arg));
             if (st.query_replay_max_tokens <= 0) throw std::invalid_argument("--kvmem-query-replay-max-tokens must be positive");
@@ -1191,6 +1234,7 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "unsupported MTP cache type (want f16|q8_0|q5_0|q4_0|f32)\n");
                 return 1;
             }
+            spec_cache_type_set = true;
         } else if (eq(arg, "--spec-type")) {
             const char * t = need(arg);
             if (eq(t, "draft-mtp") || eq(t, "mtp")) {
@@ -1380,10 +1424,20 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "KVMEM_STARTUP_ERROR --kvmem-block-tokens must be positive\n");
         return 1;
     }
-    if (st.spec_enabled && st.kparams.enabled && st.kparams.mtp_state == 2 &&
-            (st.spec_n_max < 1 || st.spec_n_max > 5)) {
-        fprintf(stderr, "KVMEM_STARTUP_ERROR ReplaySSM requires --spec-draft-n-max in 1..5\n");
-        return 1;
+    // ReplaySSM is the default only for MTP; DFlash2 and non-speculative runs
+    // default to snapshots (0) unless --kvmem-mtp-state was explicitly set.
+    if (!mtp_state_set && st.spec_algorithm != kvmem::SpeculativeAlgorithm::Mtp) {
+        st.kparams.mtp_state = 0;
+    }
+    st.spec_cache_type = kvmem_server_resolve_spec_cache_type(
+            st.spec_algorithm, spec_cache_type_set, st.spec_cache_type);
+    {
+        std::string spec_err;
+        if (!kvmem_server_validate_spec_options(
+                st.spec_algorithm, st.kparams.enabled, st.kparams.mtp_state, st.spec_n_max, spec_err)) {
+            fprintf(stderr, "KVMEM_STARTUP_ERROR %s\n", spec_err.c_str());
+            return 1;
+        }
     }
 
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -1918,8 +1972,8 @@ int main(int argc, char ** argv) {
         kvmem::SpeculativeStatistics total;
         for (const auto * lane : lanes) total.add(lane->spec.telemetry->snapshot());
         current["speculative"] = kvmem::speculative_json<json>(st.spec.config,
-            {{kvmem::SpeculativeAlgorithm::Mtp, 5, false, false, 8, 8, "optional_gguf"},
-             {kvmem::SpeculativeAlgorithm::DFlash2, 5, false, false, 8, 1, "required_gguf"}}, total);
+            {{kvmem::SpeculativeAlgorithm::Mtp, kvmem_server_mtp_max_draft_tokens, false, false, 8, 8, "optional_gguf"},
+             {kvmem::SpeculativeAlgorithm::DFlash2, kvmem_server_dflash2_max_draft_tokens, false, false, 8, 1, "required_gguf"}}, total);
         if (lane_conversations) current["kvmem"]["usage"] = lane_conversations->status();
         res.set_header("Cache-Control", "no-store");
         res.set_content(current.dump(), "application/json");
@@ -3214,3 +3268,4 @@ int main(int argc, char ** argv) {
     }
     return 0;
 }
+#endif // KVMEM_SERVER_SPEC_HELPERS_ONLY

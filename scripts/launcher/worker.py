@@ -63,19 +63,35 @@ def probe_worker(worker, backend, environment=None):
     identity = _identity(path)
     env = {**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
            'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'}
-    if backend == 'polystrata':
+    if backend in ('polystrata', 'llamacpp'):
         rocm_bins = []
-        for candidate in (
-            path.parent / 'rocm' / 'bin',
-            *(Path(env[key]) / 'bin' for key in ('ROCM_PATH', 'HIP_PATH') if env.get(key)),
-        ):
-            if candidate.is_dir():
-                text = str(candidate)
+        rocm_libs = []
+        candidates = [path.parent / 'rocm']
+        if path.parent.parent.name.lower() == 'workers':
+            pkg = path.parent.parent.parent
+            candidates.append(pkg / 'runtime' / 'rocm')
+            if backend == 'llamacpp':
+                candidates.append(pkg / 'workers' / 'polystrata' / 'rocm')
+        for key in ('ROCM_PATH', 'HIP_PATH'):
+            if env.get(key):
+                candidates.append(Path(env[key]))
+        for base in candidates:
+            bin_dir = base / 'bin'
+            if bin_dir.is_dir():
+                text = str(bin_dir)
                 if text not in rocm_bins:
                     rocm_bins.append(text)
+            lib_dir = base / 'lib'
+            if os.name != 'nt' and lib_dir.is_dir():
+                text = str(lib_dir)
+                if text not in rocm_libs:
+                    rocm_libs.append(text)
         if rocm_bins:
             current_path = env.get('PATH', '')
             env['PATH'] = os.pathsep.join(rocm_bins) + (os.pathsep + current_path if current_path else '')
+        if rocm_libs:
+            current_ld = env.get('LD_LIBRARY_PATH', '')
+            env['LD_LIBRARY_PATH'] = os.pathsep.join(rocm_libs) + (os.pathsep + current_ld if current_ld else '')
     probe = dict(capture_output=True, encoding='utf-8', errors='replace', timeout=10, cwd=path.parent,
                  env=env,
                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

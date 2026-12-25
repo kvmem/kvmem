@@ -1,5 +1,8 @@
 #include "kvmem-server-options.h"
 #include "kvmem-server-env.h"
+#define KVMEM_SERVER_SPEC_HELPERS_ONLY
+#include "llama-kvmem-server.cpp"
+#undef KVMEM_SERVER_SPEC_HELPERS_ONLY
 #include <cstdio>
 #include <functional>
 
@@ -246,5 +249,46 @@ int main() {
     check(!o.metrics);
     parse("--metrics", "");
     check(o.metrics);
+    // Speculative draft count validation & draft KV dtype defaults:
+    // DFlash2 accepts 1..15 (even with KVMem enabled) and inherits target KV
+    // when --spec-kv-dtype is omitted; MTP ReplaySSM still enforces 1..5 and
+    // preserves its default f16 draft cache type.
+    {
+        check(kvmem_server_mtp_max_draft_tokens == 5);
+        check(kvmem_server_dflash2_max_draft_tokens == 15);
+        std::string err;
+        for (int n : {1, 5, 7, 15}) {
+            err.clear();
+            check(kvmem_server_validate_spec_options(kvmem::SpeculativeAlgorithm::DFlash2, true, 2, n, err));
+            check(err.empty());
+            check(kvmem_server_validate_spec_options(kvmem::SpeculativeAlgorithm::DFlash2, false, 0, n, err));
+            check(err.empty());
+        }
+        for (int bad : {0, -1, 16}) {
+            err.clear();
+            check(!kvmem_server_validate_spec_options(kvmem::SpeculativeAlgorithm::DFlash2, true, 0, bad, err));
+            check(err.find("1..15") != std::string::npos);
+            err.clear();
+            check(!kvmem_server_validate_spec_options(kvmem::SpeculativeAlgorithm::DFlash2, false, 0, bad, err));
+            check(err.find("1..15") != std::string::npos);
+        }
+        for (int n : {1, 2, 5}) {
+            err.clear();
+            check(kvmem_server_validate_spec_options(kvmem::SpeculativeAlgorithm::Mtp, true, 2, n, err));
+            check(err.empty());
+        }
+        for (int bad : {0, 6, 15}) {
+            err.clear();
+            check(!kvmem_server_validate_spec_options(kvmem::SpeculativeAlgorithm::Mtp, true, 2, bad, err));
+            check(err.find("ReplaySSM") != std::string::npos);
+            check(err.find("1..5") != std::string::npos);
+        }
+        // Draft KV dtype resolution: DFlash2 inherits target (GGML_TYPE_COUNT) unless explicitly set.
+        check(kvmem_server_resolve_spec_cache_type(kvmem::SpeculativeAlgorithm::DFlash2, false, GGML_TYPE_F16) == GGML_TYPE_COUNT);
+        check(kvmem_server_resolve_spec_cache_type(kvmem::SpeculativeAlgorithm::DFlash2, true,  GGML_TYPE_F16) == GGML_TYPE_F16);
+        check(kvmem_server_resolve_spec_cache_type(kvmem::SpeculativeAlgorithm::DFlash2, true,  GGML_TYPE_Q8_0) == GGML_TYPE_Q8_0);
+        check(kvmem_server_resolve_spec_cache_type(kvmem::SpeculativeAlgorithm::Mtp,     false, GGML_TYPE_F16) == GGML_TYPE_F16);
+        check(kvmem_server_resolve_spec_cache_type(kvmem::SpeculativeAlgorithm::Mtp,     true,  GGML_TYPE_Q8_0) == GGML_TYPE_Q8_0);
+    }
     std::puts("server options: passed");
 }

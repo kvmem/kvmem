@@ -77,9 +77,43 @@ class Worker {
                 self.assertEqual(args[args.index('--spec-draft-n-max') + 1], '5')
                 paired = self.plan(llama(['-DraftModel', str(draft), '-Concurrency', '8']))['argv']
                 self.assertEqual(paired[paired.index('--parallel') + 1], '8')
+                wide = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                    str(ROOT / 'scripts/windows/start-backend.ps1'), '-Backend', 'llamacpp', '-Worker', sys.executable,
+                    '-Model', str(target), '-Gpu', 'GPU-test', '-SpeculativeMode', 'dflash2', '-DraftTokens', '15',
+                    '-DraftModel', str(draft), '-DryRun'], capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+                wide_args = self.plan(wide)['argv']
+                self.assertEqual(wide_args[wide_args.index('--spec-draft-n-max') + 1], '15')
+                too_wide = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                    str(ROOT / 'scripts/windows/start-backend.ps1'), '-Backend', 'llamacpp', '-Worker', sys.executable,
+                    '-Model', str(target), '-Gpu', 'GPU-test', '-SpeculativeMode', 'dflash2', '-DraftTokens', '16',
+                    '-DraftModel', str(draft), '-DryRun'], capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+                self.assertNotEqual(too_wide.returncode, 0)
                 for invalid in ([], ['-DraftModel', str(draft), '-DraftPolicy', 'adaptive'],
                                 ['-DraftModel', str(draft), '-Concurrency', '9']):
                     self.assertNotEqual(llama(invalid).returncode, 0)
+
+    def test_llamacpp_amd_hip_launcher_maps_rocm_env_and_device(self):
+        target = self.folder / 'target.gguf'; target.touch()
+        rocm = self.folder / 'rocm'
+        (rocm / 'bin').mkdir(parents=True)
+        (rocm / 'bin/amdhip64_7.dll').touch()
+        hip_worker = self.folder / 'workers/llamacpp/llama-kvmem-server.exe'
+        hip_worker.parent.mkdir(parents=True)
+        shutil.copyfile(self.binary, hip_worker)
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                run = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                    str(ROOT / 'scripts/windows/start-backend.ps1'), '-Backend', 'llamacpp', '-Worker', str(hip_worker),
+                    '-Model', str(target), '-Gpu', '0', '-RocmPath', str(rocm), '-DryRun'],
+                    capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+                plan = self.plan(run)
+                self.assertEqual(plan['gpu_backend'], 'hip')
+                self.assertEqual(plan['argv'][plan['argv'].index('--device') + 1], 'ROCm0')
+                self.assertEqual(plan['environment']['HIP_VISIBLE_DEVICES'], '0')
+                self.assertNotIn('CUDA_VISIBLE_DEVICES', plan['environment'])
+                self.assertEqual(plan['environment']['ROCM_PATH'], str(rocm.resolve()))
+                self.assertEqual(plan['environment']['HIP_PATH'], str(rocm.resolve()))
+                self.assertTrue(plan['environment']['PATH'].startswith(str((rocm / 'bin').resolve())))
 
     def test_layerwise_prefill_reaches_shared_launcher_through_ninfer_shortcut(self):
         for shell in SHELLS:

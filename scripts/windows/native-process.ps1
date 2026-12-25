@@ -85,5 +85,16 @@ function New-KVMemProcessInfo([string]$Binary, [string[]]$Arguments) {
     if (Test-Path -LiteralPath $cudaRuntime -PathType Container) {
         $info.EnvironmentVariables['PATH'] = $cudaRuntime + ';' + $info.EnvironmentVariables['PATH']
     }
+    $rocmRuntime = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../runtime/rocm'))
+    $rocmBin = Join-Path $rocmRuntime 'bin'
+    if (Test-Path -LiteralPath (Join-Path $rocmBin 'amdhip64_7.dll') -PathType Leaf) {
+        $info.EnvironmentVariables['PATH'] = $rocmBin + ';' + $info.EnvironmentVariables['PATH']
+        if (!$info.EnvironmentVariables.ContainsKey('ROCM_PATH') -or !$info.EnvironmentVariables['ROCM_PATH']) {
+            $info.EnvironmentVariables['ROCM_PATH'] = $rocmRuntime
+        }
+        if (!$info.EnvironmentVariables.ContainsKey('HIP_PATH') -or !$info.EnvironmentVariables['HIP_PATH']) {
+            $info.EnvironmentVariables['HIP_PATH'] = $rocmRuntime
+        }
+    }
     return $info
 }

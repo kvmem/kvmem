@@ -153,8 +153,8 @@ if ($Backend -eq 'polystrata') {
     }
 }
 if ($Describe) { $capabilities | ConvertTo-Json -Depth 4; return }
-if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('RocmPath')) {
-    throw 'RocmPath configures PolyStrata HIP in this launcher'
+if ($Backend -notin @('polystrata', 'llamacpp') -and $PSBoundParameters.ContainsKey('RocmPath')) {
+    throw 'RocmPath configures PolyStrata or llama.cpp HIP in this launcher'
 }
 if ($Backend -ne 'ninfer' -and $PSBoundParameters.ContainsKey('EmbeddingPlacement')) {
     throw 'EmbeddingPlacement configures NInfer only in this launcher'
@@ -301,7 +301,114 @@ $Model = (Resolve-Path -LiteralPath $Model).Path
 if ([IO.Path]::GetExtension($Model) -ne $capabilities.model_format) {
     throw "$Backend requires a $($capabilities.model_format) model"
 }
+$llamaUseHip = $false
+$llamaGpuBackend = 'cuda'
+$llamaRocmRoot = ''
+$llamaHipOrdinal = ''
+$llamaMonitorDevices = @()
+if ($Backend -eq 'llamacpp') {
+    $workerDir = Split-Path -Parent $Worker
+    $workerRocmDir = Join-Path $workerDir 'rocm'
+    $workerParent = Split-Path -Parent $workerDir
+    $workerPkgRoot = if ((Split-Path -Leaf $workerDir) -ieq 'llamacpp' -and (Split-Path -Leaf $workerParent) -ieq 'workers') { Split-Path -Parent $workerParent } else { '' }
+    $rootPrefix = $root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $workerUnderRoot = $workerDir.Equals($root.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase) -or
+        ($workerDir.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar).StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)
+    $rocmCandidates = @($workerRocmDir)
+    $cudaDirs = @($workerDir)
+    if ($workerPkgRoot) {
+        $rocmCandidates += @(
+            (Join-Path $workerPkgRoot 'runtime/rocm'),
+            (Join-Path $workerPkgRoot 'workers/polystrata/rocm')
+        )
+        $cudaDirs += (Join-Path $workerPkgRoot 'runtime/cuda')
+    }
+    if ($workerUnderRoot) {
+        $rocmCandidates += @(
+            (Join-Path $root 'runtime/rocm'),
+            (Join-Path $root 'workers/polystrata/rocm')
+        )
+        $cudaDirs += (Join-Path $root 'runtime/cuda')
+    }
+    $workerDirHasHip = (Test-Path -LiteralPath (Join-Path $workerRocmDir 'bin/amdhip64_7.dll') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $workerDir 'ggml-hip.dll') -PathType Leaf)
+    $workerDirHasCuda = (@($cudaDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
+            Get-ChildItem -LiteralPath $_ -Filter 'cublas64_*.dll' -File -ErrorAction SilentlyContinue
+        }).Count -gt 0) -or
+        (Test-Path -LiteralPath (Join-Path $workerDir 'ggml-cuda.dll') -PathType Leaf)
+    $pkgRocmRoot = $rocmCandidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'bin/amdhip64_7.dll') -PathType Leaf } | Select-Object -First 1
+    $workerIsHip = $workerDirHasHip -or ([bool]$pkgRocmRoot -and !$workerDirHasCuda)
+    $workerIsCuda = $workerDirHasCuda -and !$workerIsHip
+    if (!$PSBoundParameters.ContainsKey('Gpu') -and ($workerIsHip -or $RocmPath)) { $Gpu = '' }
+}
 if (!$Gpu -or $Gpu.Trim() -eq '-1') { throw 'Select a GPU UUID with -Gpu or CUDA_VISIBLE_DEVICES' }
+if ($Backend -eq 'llamacpp') {
+    $gpuTrim = $Gpu.Trim()
+    $gpuIsHipUuid = $gpuTrim -match '^GPU-[0-9a-fA-F]{32}$'
+    $gpuIsOrdinal = $gpuTrim -match '^[0-9]{1,10}$'
+    if ($workerIsHip -and !$gpuIsHipUuid -and !$gpuIsOrdinal) {
+        throw '[KVMEM_CONFIG] This llama.cpp worker is an AMD HIP build; select an AMD GPU.'
+    }
+    if ($workerIsCuda -and ($gpuIsHipUuid -or $gpuIsOrdinal -or [bool]$RocmPath)) {
+        throw '[KVMEM_CONFIG] This llama.cpp worker is an NVIDIA CUDA build; select an NVIDIA GPU.'
+    }
+    $llamaUseHip = $workerIsHip -or [bool]$RocmPath -or $gpuIsHipUuid -or $gpuIsOrdinal
+    if ($llamaUseHip) {
+        if ($gpuTrim -match ',') {
+            throw '[KVMEM_CONFIG] llama.cpp AMD HIP currently supports a single GPU.'
+        }
+        $llamaGpuBackend = 'hip'
+        if ($RocmPath) {
+            if (!(Test-Path -LiteralPath (Join-Path $RocmPath 'bin/amdhip64_7.dll') -PathType Leaf)) {
+                throw "[KVMEM_CONFIG] Missing ROCm runtime: $(Join-Path $RocmPath 'bin/amdhip64_7.dll')"
+            }
+            $llamaRocmRoot = (Resolve-Path -LiteralPath $RocmPath).Path
+        } elseif ($pkgRocmRoot) {
+            $llamaRocmRoot = (Resolve-Path -LiteralPath $pkgRocmRoot).Path
+        } elseif ($env:ROCM_PATH -and (Test-Path -LiteralPath (Join-Path $env:ROCM_PATH 'bin/amdhip64_7.dll') -PathType Leaf)) {
+            $llamaRocmRoot = (Resolve-Path -LiteralPath $env:ROCM_PATH).Path
+        } elseif ($env:HIP_PATH -and (Test-Path -LiteralPath (Join-Path $env:HIP_PATH 'bin/amdhip64_7.dll') -PathType Leaf)) {
+            $llamaRocmRoot = (Resolve-Path -LiteralPath $env:HIP_PATH).Path
+        }
+        if ($gpuIsHipUuid) {
+            $hipDll = if ($llamaRocmRoot) { Join-Path $llamaRocmRoot 'bin/amdhip64_7.dll' }
+                elseif (Test-Path -LiteralPath (Join-Path $workerDir 'amdhip64_7.dll') -PathType Leaf) { Join-Path $workerDir 'amdhip64_7.dll' }
+                else { '' }
+            if (!$hipDll) {
+                throw '[KVMEM_CONFIG] Windows HIP runtime (amdhip64_7.dll) not found; configure RocmPath or use an AMD KVMem package.'
+            }
+            $hwPython = $Python
+            if (!$hwPython) {
+                $bundledPy = Join-Path $root 'runtime/python/python.exe'
+                if (Test-Path -LiteralPath $bundledPy -PathType Leaf) { $hwPython = $bundledPy }
+                else { $hwPython = (Get-Command python -ErrorAction Stop).Source }
+            }
+            $hwInfo = New-KVMemProcessInfo $hwPython @('-I', (Join-Path $root 'scripts/console_hardware.py'), '--hip-devices', $hipDll)
+            foreach ($k in 'HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','CUDA_VISIBLE_DEVICES') { $null = $hwInfo.EnvironmentVariables.Remove($k) }
+            $hwInfo.RedirectStandardOutput = $true; $hwInfo.RedirectStandardError = $true
+            $hwProc = [Diagnostics.Process]::Start($hwInfo)
+            $hwOut = $hwProc.StandardOutput.ReadToEndAsync(); $hwErr = $hwProc.StandardError.ReadToEndAsync()
+            try {
+                if (!$hwProc.WaitForExit(10000)) { $hwProc.Kill(); throw '[KVMEM_CONFIG] Windows HIP device enumeration timed out' }
+                $devices = if ($hwProc.ExitCode -eq 0 -and $hwOut.Result.Trim()) { @($hwOut.Result | ConvertFrom-Json) } else { @() }
+            } finally { $hwProc.Dispose() }
+            $matches = @($devices | Where-Object { $_.uuid -and $_.uuid.ToLowerInvariant() -eq $gpuTrim.ToLowerInvariant() })
+            if ($matches.Count -ne 1) {
+                throw "[KVMEM_CONFIG] Windows HIP device $gpuTrim is missing or ambiguous; refresh GPU selection"
+            }
+            $matched = $matches[0]
+            $llamaHipOrdinal = [string]$matched.ordinal
+            $devRecord = @{ rank = 0; hip_ordinal = [int]$matched.ordinal; uuid = [string]$matched.uuid; name = [string]$matched.name }
+            if ($matched.PSObject.Properties['pci_bus_id'] -and $matched.pci_bus_id) { $devRecord.pci_bus_id = [string]$matched.pci_bus_id }
+            $llamaMonitorDevices = @($devRecord)
+        } elseif ($gpuIsOrdinal) {
+            $llamaHipOrdinal = $gpuTrim
+        } else {
+            throw '[KVMEM_CONFIG] llama.cpp HIP requires an AMD GPU UUID or non-negative device ordinal'
+        }
+    }
+}
 if ($Backend -eq 'ninfer') {
     $gpuIds = @($Gpu.Split(',') | ForEach-Object { $_.Trim() })
     if ($gpuIds.Count -gt 8 -or @($gpuIds | Where-Object { !$_ -or $_ -eq '-1' }).Count -or
@@ -427,6 +534,9 @@ if ($Backend -eq 'ninfer') {
     $nativeArgs = @('-m', $Model, '--host', $ListenHost, '--port', "$Port", '-c', "$resolvedContext",
         '-n', $(if ($MaxTokens -eq 0) { '-1' } else { "$MaxTokens" }), '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve",
         '-b', "$Prefill", '-ub', "$llamaPhysicalPrefill")
+    if ($llamaUseHip -and !(@($WorkerArgs | Where-Object { $_ -match '^(--device|-dev)(=|$)' }).Count)) {
+        $nativeArgs += @('--device', 'ROCm0')
+    }
     if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
     if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
     if ($separateKv) { $nativeArgs += @('--cache-type-k', $effectiveK, '--cache-type-v', $effectiveV) }
@@ -497,7 +607,16 @@ $effective.DraftPolicy=if($AdaptiveMtp){'adaptive'}else{'fixed'}
 $effective.Vision=[bool]$Vision;$effective.TensorParallel=[bool]$TensorParallel;$effective.AdaptiveMtp=[bool]$AdaptiveMtp
 if ($PSBoundParameters.ContainsKey('LayerwiseSampleThinking')) { $effective.LayerwiseSampleThinking = [bool]$LayerwiseSampleThinking }
 if ($DiskPath) { $effective.DiskPath=$DiskPath; $effective.DiskMiB=$DiskMiB }
-$launchEnvironment = @{ CUDA_VISIBLE_DEVICES = $Gpu; CUDA_DEVICE_ORDER = 'PCI_BUS_ID' }
+if ($Backend -eq 'llamacpp' -and $llamaUseHip) {
+    $launchEnvironment = @{ HIP_VISIBLE_DEVICES = $llamaHipOrdinal }
+    if ($llamaRocmRoot) {
+        $launchEnvironment['ROCM_PATH'] = $llamaRocmRoot
+        $launchEnvironment['HIP_PATH'] = $llamaRocmRoot
+        $launchEnvironment['PATH'] = (Join-Path $llamaRocmRoot 'bin') + [IO.Path]::PathSeparator + $env:PATH
+    }
+} else {
+    $launchEnvironment = @{ CUDA_VISIBLE_DEVICES = $Gpu; CUDA_DEVICE_ORDER = 'PCI_BUS_ID' }
+}
 if ($Backend -eq 'ninfer') {
     $launchEnvironment['KVMEM_CHECKPOINT_EXTRA_RECOMPUTE_TOKENS'] = "$CheckpointExtraRecomputeTokens"
 }
@@ -508,11 +627,15 @@ if ($DryRun) {
             $i++; $displayArgs[$i] = '<redacted>'
         } elseif ($displayArgs[$i] -match '^--api-key=') { $displayArgs[$i] = '--api-key=<redacted>' }
     }
-    @{ backend = $Backend; argv = @($Worker) + $displayArgs; capabilities = $capabilities
+    $dryPlan = @{ backend = $Backend; argv = @($Worker) + $displayArgs; capabilities = $capabilities
        effective_parameters = $effective
        token_settings = $tokenPlan
-       environment = $launchEnvironment } |
-        ConvertTo-Json -Depth 6
+       environment = $launchEnvironment }
+    if ($Backend -eq 'llamacpp') {
+        $dryPlan['gpu_backend'] = $llamaGpuBackend
+        if ($llamaMonitorDevices.Count) { $dryPlan['monitor_devices'] = $llamaMonitorDevices }
+    }
+    $dryPlan | ConvertTo-Json -Depth 6
     return
 }
 Invoke-KVMemRecallWorkerCheck $Worker $effective $root
@@ -526,6 +649,13 @@ if ($strictProbe -or $autoKeepBands) {
     $probeInfo.RedirectStandardOutput = $true
     $probeInfo.RedirectStandardError = $true
     $probeInfo.EnvironmentVariables['CUDA_VISIBLE_DEVICES'] = '-1'
+    $probeInfo.EnvironmentVariables['HIP_VISIBLE_DEVICES'] = '-1'
+    $probeInfo.EnvironmentVariables['ROCR_VISIBLE_DEVICES'] = '-1'
+    if ($Backend -eq 'llamacpp' -and $llamaRocmRoot) {
+        $probeInfo.EnvironmentVariables['ROCM_PATH'] = $llamaRocmRoot
+        $probeInfo.EnvironmentVariables['HIP_PATH'] = $llamaRocmRoot
+        $probeInfo.EnvironmentVariables['PATH'] = (Join-Path $llamaRocmRoot 'bin') + [IO.Path]::PathSeparator + $probeInfo.EnvironmentVariables['PATH']
+    }
     $probe = [Diagnostics.Process]::new()
     $probe.StartInfo = $probeInfo
     try {
@@ -596,6 +726,11 @@ if ($strictProbe -or $autoKeepBands) {
     } finally { $probe.Dispose() }
 }
 $info = New-KVMemProcessInfo $Worker $nativeArgs
+if ($Backend -eq 'llamacpp' -and $llamaUseHip) {
+    foreach ($stale in 'CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES') { $null = $info.EnvironmentVariables.Remove($stale) }
+} else {
+    foreach ($stale in 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES') { $null = $info.EnvironmentVariables.Remove($stale) }
+}
 foreach ($entry in $launchEnvironment.GetEnumerator()) { $info.EnvironmentVariables[$entry.Key] = $entry.Value }
 $child = New-Object System.Diagnostics.Process
 $child.StartInfo = $info
