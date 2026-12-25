@@ -103,6 +103,21 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     p.n_ctx = opts.n_ctx > 0 ? opts.n_ctx : (int) llama_n_ctx(ctx_tgt);
     p.n_batch = opts.n_batch;
     p.n_ubatch = opts.n_ubatch > 0 ? opts.n_ubatch : opts.n_batch;
+    if (dflash2) {
+        // DFlash2 only drafts up to block_size (16) tokens per round; inheriting
+        // the target's full ubatch inflates sched_reserve() on the 5-layer draft
+        // graph (FFN + non-causal attention) with no prefill gain. process()
+        // already chunks feature injection by llama_n_ubatch(ctx_dft).
+        int dflash_ubatch = 128;
+        if (const char * env = std::getenv("KVMEM_DFLASH_DRAFT_UBATCH")) {
+            const int v = std::atoi(env);
+            if (v > 0) dflash_ubatch = v;
+        }
+        const int min_ub = std::max(16, 1 + std::max(0, opts.n_max));
+        dflash_ubatch = std::max(min_ub, dflash_ubatch);
+        if (p.n_ubatch > dflash_ubatch) p.n_ubatch = dflash_ubatch;
+        if (p.n_batch > p.n_ubatch) p.n_batch = p.n_ubatch;
+    }
     p.n_parallel = 1;
     if (opts.n_threads > 0) p.cpuparams.n_threads = opts.n_threads;
     if (opts.n_threads_batch > 0) p.cpuparams_batch.n_threads = opts.n_threads_batch;
