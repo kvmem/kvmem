@@ -194,10 +194,13 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  await page.locator('[data-fs-dialog] [data-fs-confirm]').click();
  await page.waitForFunction(()=>document.querySelector('[data-param=Model]').value.includes('selected model'));
  await page.locator('[data-param=Model]').fill('');
- await page.locator('[data-recent-model]').selectOption(picked);
+ await page.locator('[data-recent-toggle]').click();
+ assert.equal(await page.locator('[data-recent-item]').count(),1);
+ await page.locator('[data-recent-pick]').first().click();
  assert.equal(await page.locator('[data-param=Model]').inputValue(),picked);
  await page.reload();await page.locator('[data-browse-model]').waitFor();
- assert.equal(await page.locator('[data-recent-model] option').count(),2);
+ assert.equal(await page.locator('[data-recent-item]').count(),1);
+ assert.match(await page.locator('[data-recent-toggle]').textContent(),/最近选择（1）/);
  await page.unroute('**/api/launcher/browse-fs');
  const chooserPage=await browser.newPage();
  try{
@@ -231,9 +234,12 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
   await chooserPage.getByText('已加入该引擎的最近选择列表。',{exact:true}).waitFor();
   assert.equal(await browse.isDisabled(),true);
   assert.equal(await chooserPage.locator('[data-param=Model]').inputValue(),model);
+  assert.match(await chooserPage.locator('[data-recent-toggle]').textContent(),/最近选择（1）/);
+  assert.equal(await chooserPage.locator('[data-recent-toggle]').isDisabled(),true);
   chooserStatus={state:'stopped'};
   await chooserPage.locator('[data-running-config]').waitFor({state:'detached'});
   assert.equal(await browse.isEnabled(),true);
+  assert.equal(await chooserPage.locator('[data-recent-toggle]').isEnabled(),true);
   assert.deepEqual(chooserErrors,[]);
  }finally{await chooserPage.close();}
  // The built-in recipe uses the regular embedding control and one native graph option.
@@ -541,6 +547,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  await require('./test-query-scoring.cjs')({browser,base,info});
  await require('./test-recall-layout.cjs')({browser,base,info,task:process.env.SCREENSHOT_DIR});
  await require('./test-model-adapt-qa.cjs')({browser,base,info});
+ await require('./test-recent-models-browser.cjs')({browser,base,info});
  if(process.env.TEST_MODEL&&process.env.TEST_WORKER&&process.env.TEST_GPU){
   const config={schema_version:1,parameters:{Backend:'llamacpp',Model:process.env.TEST_MODEL,Worker:'',Gpu:process.env.TEST_GPU,Context:4096,Budget:2048,Reserve:512,HostMiB:256,Prefill:128,MaxTokens:128,Port:port+1,ListenHost:'127.0.0.1',SinkTokens:512,RecentTokens:64,QueryScorer:'meanq-cosine',ScoreAggregation:'mean',GraphAlpha:.2,Lrfu:false,QueryMaxTokens:128,QueryReplayMaxTokens:512,WorkerArgs:['--n-gpu-layers','99']}};
   const preview=await api('preview',config);assert.equal(preview.code,200,JSON.stringify(preview.body));assert.ok(preview.body.argv.includes('--kvmem'));
