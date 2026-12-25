@@ -24,11 +24,73 @@ FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Visio
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
 ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+EXL3_TRELLIS_TYPES = frozenset({44, 45, 46, 47, 48, 49, 150, 151, 152, 153, 154})
 _EFFORT_MAP_RE = re.compile(r'\b[a-zA-Z0-9_]*effort_map\s*=\s*\{([^}]{1,1000})\}')
 _EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
 _EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
 _EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\'](?:\s*,\s*(?:true|false))?\s*\)')
 _NEXTN_EH_PROJ_RE = re.compile(r'^blk\.(\d+)\.nextn\.eh_proj\.weight$')
+_BLK_INDEX_RE = re.compile(r'^blk\.(\d+)\.')
+
+
+def classify_gguf_companion(meta, names):
+    """Return 'mmproj', 'draft', or 'mtp_draft' if GGUF is a companion asset rather than a main model, else None."""
+    arch = str((meta or {}).get('general.architecture') or '').strip().lower()
+    gtype = str((meta or {}).get('general.type') or '').strip().lower()
+    if arch == 'clip' or gtype == 'mmproj':
+        return 'mmproj'
+    if arch in ('dflash', 'gemma4-assistant'):
+        return 'draft'
+    has_nextn = any('nextn' in n for n in names)
+    if has_nextn:
+        blk_indices = set()
+        nextn_blk_indices = set()
+        for n in names:
+            m = _BLK_INDEX_RE.match(n)
+            if m:
+                idx = int(m.group(1))
+                blk_indices.add(idx)
+                if '.nextn.' in n:
+                    nextn_blk_indices.add(idx)
+        if (blk_indices and blk_indices <= nextn_blk_indices) or (not blk_indices and 'token_embd.weight' not in names):
+            return 'mtp_draft'
+    return None
+
+
+def inspect_gguf_summary(path):
+    """Bounded header-only summary across shards of a real GGUF file, or None if not a GGUF file."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with p.open('rb') as f:
+            if f.read(4) != b'GGUF':
+                return None
+    except OSError:
+        return None
+    ins = Inspection({'Backend': 'llamacpp', 'Model': str(p)}, p.parent)
+    first = ins.gguf(p)
+    meta = first['metadata']
+    names = set(first['names'])
+    exl3 = bool(first.get('exl3_trellis'))
+    count = meta.get('split.count', 1)
+    if type(count) is int and 1 < count <= MAX_PARTS:
+        match = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})\.gguf', p.name, re.I)
+        if match and int(match[3]) == count and int(match[2]) == 1 and meta.get('split.no') == 0:
+            for index in range(1, count):
+                part_path = p.with_name(f'{match[1]}-{index+1:05}-of-{count:05}.gguf')
+                if part_path.is_file():
+                    part = ins.gguf(part_path)
+                    names.update(part['names'])
+                    exl3 = exl3 or bool(part.get('exl3_trellis'))
+    arch = str(meta.get('general.architecture') or '').strip().lower()
+    return {
+        'architecture': arch,
+        'metadata': meta,
+        'names': names,
+        'exl3_trellis': exl3,
+        'companion_kind': classify_gguf_companion(meta, names),
+    }
 
 
 def same_polystrata_mtp_family(target_arch, draft_arch):
@@ -108,7 +170,10 @@ def validate_polystrata_dflash2(target_arch, target_meta, draft_path):
         cfg = json.loads(config.read_text(encoding='utf-8'))
         if not isinstance(cfg, dict) or 'DFlash2DraftModel' not in (cfg.get('architectures') or []):
             raise ValueError('expected DFlash2DraftModel in config.json')
-        taps = (cfg.get('dflash_config') or {}).get('target_layer_ids')
+        dflash_cfg = cfg.get('dflash_config') or {}
+        if dflash_cfg.get('mtp_prefix') or dflash_cfg.get('mtp'):
+            raise ValueError('this checkpoint is a DMTP drafter (mtp_prefix=true); select DMTP mode instead of DFlash2')
+        taps = dflash_cfg.get('target_layer_ids')
         width = cfg.get('hidden_size')
         if (not isinstance(taps, list) or not taps or type(width) is not int or width <= 0
                 or any(type(i) is not int or not 0 <= i < target_meta.get('qwen4exp.block_count', 41) for i in taps)
@@ -290,10 +355,16 @@ def extract_template_efforts(template_text, architecture=None, backend='polystra
                 if backend == 'polystrata' and arch in ('inkling2_loop', 'inkling2') and 'medium' in coeffs:
                     # PolyStrata's Inkling frontend maps "medium" to 0.4 instead of template's 0.7.
                     coeffs['medium'] = 0.4
+                default_m = _EFFORT_DEFAULT_RE.search(template_text)
+                default_val = (
+                    default_m.group(1)
+                    if default_m and default_m.group(1) in efforts
+                    else ('medium' if 'medium' in efforts else efforts[0])
+                )
                 return {
                     'efforts': efforts,
                     'source': 'template',
-                    'default': 'medium' if 'medium' in efforts else efforts[0],
+                    'default': default_val,
                     'coeffs': coeffs,
                 }
         if 'reasoning_effort' in template_text:
@@ -595,6 +666,7 @@ class Inspection:
         self.deadline = time.monotonic() + 5
         self.files = {}
         self._gguf_meta = None
+        self._draft_checked = False
         self.report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
                        'model': {}, 'features': {}, 'checks': []}
 
@@ -761,6 +833,7 @@ class Inspection:
                            150:(16,3), 151:(16,5), 152:(16,7), 153:(16,14), 154:(16,16)})
             names, spans, unknown = set(), [], set()
             dspark_quantized = False
+            exl3_trellis = False
             alignment = metadata.get('general.alignment', 32)
             if type(alignment) is not int or not 1 <= alignment <= 1048576 or alignment & (alignment - 1):
                 raise Invalid('Invalid GGUF alignment')
@@ -773,6 +846,8 @@ class Inspection:
                 if any(d == 0 for d in dims) or math.prod(dims) > (1 << 63):
                     raise Invalid('Invalid GGUF tensor dimensions')
                 kind, offset = number('I'), number('Q')
+                if kind in EXL3_TRELLIS_TYPES:
+                    exl3_trellis = True
                 # Older dSpark loaders already accept Q8_0 attention weights, but these
                 # projection tensors and BF16 masks need the extended loader.
                 if (kind == 8 and name in ('markov_w1.weight', 'markov_w2.weight', 'joint_proj.weight',
@@ -796,7 +871,7 @@ class Inspection:
                     raise Invalid('Overlapping or truncated GGUF tensor: ' + name)
                 end = offset + (extent or 1)
         return dict(metadata=metadata, names=names, unknown=unknown, bytes=size, version=version,
-                    dspark_quantized=dspark_quantized)
+                    dspark_quantized=dspark_quantized, exl3_trellis=exl3_trellis)
 
     def inspect_gguf(self, path):
         first = self.gguf(path)
@@ -806,6 +881,7 @@ class Inspection:
             raise Incomplete('GGUF split count exceeds inspection limit')
         names, total = set(first['names']), first['bytes']
         unknown = set(first['unknown'])
+        exl3_trellis = bool(first.get('exl3_trellis'))
         if count > 1:
             match = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})\.gguf', path.name, re.I)
             if not match or int(match[3]) != count:
@@ -822,6 +898,7 @@ class Inspection:
                 if names & part['names']:
                     raise Invalid('Duplicate tensors across GGUF shards')
                 names.update(part['names']); total += part['bytes']; unknown.update(part['unknown'])
+                exl3_trellis = exl3_trellis or bool(part.get('exl3_trellis'))
             if len(names) != meta.get('split.tensors.count'):
                 raise Invalid('GGUF split tensor count does not match')
         if not names:
@@ -833,18 +910,64 @@ class Inspection:
         if not isinstance(tokenizer, dict):
             raise Invalid('Expected GGUF tokenizer token array')
         self._gguf_meta = meta
+        companion_kind = classify_gguf_companion(meta, names)
         self.report['model'] = dict(name=str(meta.get('general.name', path.name))[:160],
             format='GGUF', version=first['version'], architecture=arch or 'unknown',
             tensors=len(names), files=count, bytes=total,
-            context=meta.get(arch + '.context_length'), layers=meta.get(arch + '.block_count'))
+            context=meta.get(arch + '.context_length'), layers=meta.get(arch + '.block_count'),
+            exl3_trellis=exl3_trellis)
         mtp = meta.get(arch + '.nextn_predict_layers')
-        self.report['features'] = dict(text='present', vision='external',
-            mtp='present' if isinstance(mtp, int) and mtp > 0 or any('nextn' in n for n in names) else 'unknown',
-            tokenizer='present' if tokenizer.get('count', 0) else 'unknown',
-            template='present' if meta.get('tokenizer.chat_template') else 'unknown')
+        has_embedded_mtp = (isinstance(mtp, int) and mtp > 0) or any('nextn' in n for n in names)
+        if companion_kind == 'mmproj':
+            self.report['model']['companion_kind'] = 'mmproj'
+            self.report['features'] = dict(text='absent', vision='external', mtp='absent',
+                tokenizer='absent', template='absent')
+        elif companion_kind == 'draft':
+            self.report['model']['companion_kind'] = 'draft'
+            self.report['features'] = dict(text='absent', vision='external', mtp='absent',
+                tokenizer='present' if tokenizer.get('count', 0) else 'absent',
+                template='present' if meta.get('tokenizer.chat_template') else 'absent')
+        elif companion_kind == 'mtp_draft':
+            self.report['model']['companion_kind'] = 'mtp_draft'
+            self.report['features'] = dict(text='absent', vision='external', mtp='external',
+                tokenizer='present' if tokenizer.get('count', 0) else 'absent',
+                template='present' if meta.get('tokenizer.chat_template') else 'absent')
+        else:
+            self.report['features'] = dict(text='present', vision='external',
+                mtp='present' if has_embedded_mtp else 'absent',
+                tokenizer='present' if tokenizer.get('count', 0) else 'unknown',
+                template='present' if meta.get('tokenizer.chat_template') else 'unknown')
         self.check('gguf_directory', 'pass', 'GGUF 目录与分片检查通过', 'GGUF directory and shards checked', f'{len(names)} tensors / {count} files')
+        if companion_kind == 'mmproj':
+            self.check('model_is_mmproj', 'error',
+                       '所选文件是视觉投影文件（mmproj/CLIP），不能作为主模型使用，请在“模板与图像 → 图像配套文件”中选择它',
+                       'Selected file is a vision projector (mmproj/CLIP), not a main model; select it under Vision assets instead',
+                       f'architecture={arch or "unknown"}, type={meta.get("general.type", "")}', 'file')
+        elif companion_kind == 'draft':
+            self.check('model_is_draft', 'error',
+                       '所选文件是投机解码草稿模型（DFlash/assistant），不能作为主模型使用，请在“草稿模型”中选择它',
+                       'Selected file is a speculative draft model (DFlash/assistant), not a main model; select it under Draft model instead',
+                       f'architecture={arch}', 'file')
+        elif companion_kind == 'mtp_draft':
+            self.check('model_is_mtp_draft', 'error',
+                       '所选文件是外部 MTP 草稿层 GGUF（仅含 nextn 预测层，不含主模型层），不能作为主模型使用，请在“草稿模型”中选择它',
+                       'Selected file is an external MTP draft GGUF (nextn layers only, no main model blocks), not a main model; select it under Draft model instead',
+                       f'architecture={arch or "unknown"}, tensors={len(names)}', 'file')
         if unknown:
             self.check('gguf_types', 'unknown', '部分量化格式尚未验证尺寸', 'Some quantization sizes are unverified', ', '.join(map(str, sorted(unknown))))
+        pre_tok = str(meta.get('tokenizer.ggml.pre') or '').strip().lower()
+        if pre_tok:
+            self.report['model']['tokenizer_pre'] = pre_tok
+        if self.p['Backend'] == 'polystrata' and exl3_trellis:
+            self.check('poly_exl3_unsupported', 'error',
+                       'EXL3 Trellis 量化 GGUF 需要 llama.cpp 后端，PolyStrata 暂不支持 EXL3 量化权重',
+                       'EXL3 Trellis quantized GGUF requires the llama.cpp backend; PolyStrata does not support EXL3 weights',
+                       'exl3_trellis=true', 'worker')
+        if self.p['Backend'] == 'llamacpp' and companion_kind is None and (arch == 'qwen4exp' or pre_tok == 'qwen4'):
+            self.check('llama_qwen4_unsupported', 'error',
+                       '当前 llama.cpp 后端不支持 Qwen4（qwen4exp / qwen4 分词器）模型，请切换至 PolyStrata 后端运行',
+                       'The current llama.cpp worker does not support Qwen4 (qwen4exp / qwen4 pre-tokenizer) models; switch to the PolyStrata backend',
+                       f'architecture={arch or "unknown"}, tokenizer.ggml.pre={pre_tok or "none"}', 'worker')
         tpl_text = meta.get('tokenizer.chat_template') if isinstance(meta.get('tokenizer.chat_template'), str) else ''
         if self.p.get('ChatTemplateFile'):
             try:
@@ -861,9 +984,17 @@ class Inspection:
             if effort_info.get('coeffs'):
                 self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
         poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0', 'nvfp4', 'sk4v4', 'sk4v2'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0', 'q4_0'), 'inkling2': ('f16', 'fp8', 'q8_0', 'q4_0')}
-        if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
+        if self.p['Backend'] == 'polystrata' and companion_kind is None and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
-        if self.p['Backend'] == 'polystrata' and arch in poly_kv:
+        if self.p['Backend'] == 'polystrata' and companion_kind is None and arch != 'qwen4exp' and (
+                self.p.get('SpeculativeMode') == 'dmtp' or self.p.get('DmtpDir')):
+            self.check(
+                'poly_dmtp_arch_unsupported', 'error',
+                f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch or "unknown"}',
+                f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch or "unknown"}',
+                f'arch={arch or "unknown"}', 'config', 'disable_speculative',
+            )
+        if self.p['Backend'] == 'polystrata' and companion_kind is None and arch in poly_kv:
             if arch != 'qwen4exp' and ('BatchMtpCap' in self.p or self.p.get('DraftVocabFile')):
                 self.check('poly_qwen4_draft', 'error', '并发 MTP 上限和精选草稿词表仅适用于 Qwen4',
                            'Batch MTP limits and curated draft vocabularies require Qwen4', arch, 'config')
@@ -952,13 +1083,6 @@ class Inspection:
                                 'Qwen4 DMTP cascade drafter directory validated',
                                 str(resolved_dmtp.name), 'config',
                             )
-            elif self.p.get('SpeculativeMode') == 'dmtp' or self.p.get('DmtpDir'):
-                self.check(
-                    'poly_dmtp_arch_unsupported', 'error',
-                    f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch}',
-                    f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch}',
-                    f'arch={arch}', 'config', 'disable_speculative',
-                )
             if arch=='gemma4':
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
@@ -997,63 +1121,108 @@ class Inspection:
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
         if self.p['Backend'] == 'polystrata':
-            projector = self._resolve_polystrata_projector(path)
-            vision_worker, worker_is_hip = self._resolve_polystrata_vision_worker()
-            gpu = self.p.get('Gpu', '')
-            overlay_supported = (
-                not worker_is_hip
-                and ',' not in gpu
-            )
-            if self.p.get('Vision'):
-                proj_info = None
-                if projector is None:
-                    self.check('projector_missing', 'error', '请在“模板与图像 → 图像配套文件”选择匹配的视觉投影文件', 'Select the matching projector in Templates & vision > Vision assets', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
-                elif projector.suffix.lower() != '.gguf':
-                    self.check('projector_invalid', 'error', '视觉投影文件必须是 GGUF', 'Vision projector must be a GGUF file', str(projector), 'config', 'disable_vision')
-                elif self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
+            if companion_kind is not None:
+                self.report['model']['vision_auto_ready'] = False
+            else:
+                projector = self._resolve_polystrata_projector(path)
+                vision_worker, worker_is_hip = self._resolve_polystrata_vision_worker()
+                gpu = self.p.get('Gpu', '')
+                overlay_supported = (
+                    not worker_is_hip
+                    and ',' not in gpu
+                )
+                if self.p.get('Vision'):
+                    proj_info = None
+                    if projector is None:
+                        self.check('projector_missing', 'error', '请在“模板与图像 → 图像配套文件”选择匹配的视觉投影文件', 'Select the matching projector in Templates & vision > Vision assets', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
+                    elif projector.suffix.lower() != '.gguf':
+                        self.check('projector_invalid', 'error', '视觉投影文件必须是 GGUF', 'Vision projector must be a GGUF file', str(projector), 'config', 'disable_vision')
+                    elif self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
+                        try:
+                            proj_info = self.gguf(projector)
+                            self.report['features']['vision'] = 'present'
+                        except (Invalid, UnicodeError) as e:
+                            self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+                    worker_ok = vision_worker is not None and self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
+                    if self.p.get('VisionResidency') == 'overlay':
+                        if worker_is_hip:
+                            self.check('poly_vision_overlay_hip', 'error',
+                                       'PolyStrata AMD HIP 暂不支持 GPU Overlay（GPU 按需加载与自动卸载），请改选 GPU 常驻或 CPU',
+                                       'PolyStrata GPU Overlay (on-demand GPU load/unload) is not supported on AMD HIP; select GPU resident or CPU',
+                                       'VisionResidency=overlay', 'config')
+                        elif ',' in gpu:
+                            self.check('poly_vision_overlay_multigpu', 'error',
+                                       'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
+                                       'PolyStrata GPU Overlay requires a single NVIDIA GPU',
+                                       f'Gpu={gpu}', 'config')
+                        else:
+                            self.check('poly_vision_overlay', 'pass',
+                                       '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',
+                                       'GPU Overlay enabled (loads vision encoder on demand and returns expert VRAM when idle)',
+                                       'VisionResidency=overlay', 'config')
+                    if proj_info is not None:
+                        self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
+                        if worker_ok and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                            self.report['model']['vision_auto_ready'] = True
+                            self.report['model']['mmproj'] = str(projector)
+                            self.report['model']['vision_overlay_supported'] = overlay_supported
+                elif (projector is not None and projector.is_file() and projector.suffix.lower() == '.gguf'
+                      and vision_worker is not None and vision_worker.is_file()):
                     try:
                         proj_info = self.gguf(projector)
+                    except (Invalid, UnicodeError, OSError):
+                        proj_info = None
+                    if proj_info is not None and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
                         self.report['features']['vision'] = 'present'
-                    except (Invalid, UnicodeError) as e:
-                        self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
-                worker_ok = vision_worker is not None and self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
-                if self.p.get('VisionResidency') == 'overlay':
-                    if worker_is_hip:
-                        self.check('poly_vision_overlay_hip', 'error',
-                                   'PolyStrata AMD HIP 暂不支持 GPU Overlay（GPU 按需加载与自动卸载），请改选 GPU 常驻或 CPU',
-                                   'PolyStrata GPU Overlay (on-demand GPU load/unload) is not supported on AMD HIP; select GPU resident or CPU',
-                                   'VisionResidency=overlay', 'config')
-                    elif ',' in gpu:
-                        self.check('poly_vision_overlay_multigpu', 'error',
-                                   'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
-                                   'PolyStrata GPU Overlay requires a single NVIDIA GPU',
-                                   f'Gpu={gpu}', 'config')
-                    else:
-                        self.check('poly_vision_overlay', 'pass',
-                                   '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',
-                                   'GPU Overlay enabled (loads vision encoder on demand and returns expert VRAM when idle)',
-                                   'VisionResidency=overlay', 'config')
-                if proj_info is not None:
-                    self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
-                    if worker_ok and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
                         self.report['model']['vision_auto_ready'] = True
                         self.report['model']['mmproj'] = str(projector)
                         self.report['model']['vision_overlay_supported'] = overlay_supported
-            elif (projector is not None and projector.is_file() and projector.suffix.lower() == '.gguf'
-                  and vision_worker is not None and vision_worker.is_file()):
-                try:
-                    proj_info = self.gguf(projector)
-                except (Invalid, UnicodeError, OSError):
-                    proj_info = None
-                if proj_info is not None and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
-                    self.report['features']['vision'] = 'present'
-                    self.report['model']['vision_auto_ready'] = True
-                    self.report['model']['mmproj'] = str(projector)
-                    self.report['model']['vision_overlay_supported'] = overlay_supported
-        elif self.p.get('Vision'):
-            explicit = self.p.get('Mmproj')
-            exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-            candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+        else:
+            if companion_kind is not None:
+                self.report['model']['vision_auto_ready'] = False
+                self.report['model']['dflash_auto_path'] = None
+            else:
+                self._inspect_llamacpp_companions(path, meta, arch)
+        self.report['model']['mtp'] = self.report['features'].get('mtp')
+
+    def _find_adjacent_llamacpp_dflash(self, path, text_meta, arch):
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        candidates = []
+        try:
+            entries = sorted(path.parent.iterdir())
+        except OSError:
+            return None
+        for cand in entries:
+            if cand == path or not cand.is_file() or cand.suffix.lower() != '.gguf':
+                continue
+            low = cand.name.lower()
+            if 'mmproj' in low or 'projector' in low or 'dflash' not in low:
+                continue
+            try:
+                info = self.gguf(cand)
+            except (Invalid, Incomplete, UnicodeError, OSError):
+                continue
+            dmeta = info.get('metadata') or {}
+            if str(dmeta.get('general.architecture') or '').strip().lower() != 'dflash':
+                continue
+            dembd = dmeta.get('dflash.embedding_length')
+            if type(text_embd) is int and type(dembd) is int and dembd != text_embd:
+                continue
+            candidates.append(cand)
+        if len(candidates) == 1:
+            return str(candidates[0].resolve())
+        return None
+
+    def _inspect_llamacpp_companions(self, path, meta, arch):
+        explicit = self.p.get('Mmproj')
+        exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf'))
+                 if p != path and p.is_file()]
+        candidates = exact or sorted(
+            p for p in path.parent.iterdir()
+            if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf'
+        )
+        vision_auto_ready = False
+        if self.p.get('Vision'):
             if not explicit and len(candidates) != 1:
                 self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
             else:
@@ -1063,8 +1232,118 @@ class Inspection:
                         proj_info = self.gguf(projector)
                         self.report['features']['vision'] = 'present'
                         self.check_projector_pair(meta, arch, proj_info['metadata'], self.p['Backend'], str(projector))
+                        if self._projector_is_compatible(meta, arch, proj_info['metadata'], self.p['Backend']):
+                            vision_auto_ready = True
+                            self.report['model']['mmproj'] = str(projector)
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+        else:
+            cand = self.path(explicit) if explicit else (candidates[0] if len(candidates) == 1 else None)
+            if cand is not None and cand != path and cand.is_file() and cand.suffix.lower() == '.gguf':
+                try:
+                    proj_info = self.gguf(cand)
+                except (Invalid, Incomplete, UnicodeError, OSError):
+                    proj_info = None
+                if proj_info is not None and self._projector_is_compatible(meta, arch, proj_info['metadata'], self.p['Backend']):
+                    self.report['features']['vision'] = 'present'
+                    vision_auto_ready = True
+                    self.report['model']['mmproj'] = str(cand)
+        self.report['model']['vision_auto_ready'] = vision_auto_ready
+        self.report['model']['dflash_auto_path'] = self._find_adjacent_llamacpp_dflash(path, meta, arch)
+
+        spec_mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
+        draft_raw = str(self.p.get('DraftModel') or '').strip()
+        if spec_mode == 'dflash2':
+            if not draft_raw:
+                self.check('llama_dflash2_draft_missing', 'error',
+                           'llama.cpp DFlash2 模式需要选择配套的 DFlash2 草稿 GGUF 文件',
+                           'DFlash2 on llama.cpp requires selecting a compatible DFlash2 draft GGUF file',
+                           'DraftModel', 'config', 'disable_speculative')
+            else:
+                self._validate_llamacpp_draft(meta, arch, spec_mode, self.path(draft_raw))
+        elif spec_mode == 'mtp':
+            if draft_raw:
+                self._validate_llamacpp_draft(meta, arch, spec_mode, self.path(draft_raw))
+            elif self.report['features'].get('mtp') != 'present':
+                self.check('llama_mtp_absent', 'error',
+                           '当前模型不包含内置 MTP 预测层；请关闭投机解码、选择外部 MTP 草稿，或改用配套 DFlash2 草稿',
+                           'This model has no embedded MTP layers; disable speculative decoding, choose an external MTP draft, or switch to DFlash2',
+                           f'architecture={arch or "unknown"}, mtp={self.report["features"].get("mtp")}',
+                           'config', 'disable_speculative')
+        elif draft_raw:
+            self._validate_llamacpp_draft(meta, arch, spec_mode, self.path(draft_raw))
+
+    def _validate_llamacpp_draft(self, target_meta, target_arch, spec_mode, draft_path):
+        self._draft_checked = True
+        if draft_path.suffix.lower() != '.gguf':
+            self.check('draft_model', 'error', '草稿模型必须是 GGUF 文件',
+                       'Draft model must be a GGUF file', draft_path.name, 'config', 'disable_speculative')
+            return
+        if not self.required_file(draft_path, 'draft_model', '外部草稿模型文件', 'External draft model file', 'disable_speculative'):
+            return
+        try:
+            draft_info = self.gguf(draft_path)
+        except (Invalid, UnicodeError) as e:
+            self.check('draft_model_invalid', 'error', '外部草稿 GGUF 文件无效或损坏',
+                       'External draft GGUF is invalid or corrupt', str(e), 'config', 'disable_speculative')
+            return
+        d_meta = draft_info['metadata']
+        d_names = draft_info['names']
+        d_arch = str(d_meta.get('general.architecture') or '').strip().lower()
+        d_type = str(d_meta.get('general.type') or '').strip().lower()
+        if d_arch == 'clip' or d_type == 'mmproj':
+            self.check('llama_draft_is_mmproj', 'error',
+                       '所选草稿文件是视觉投影文件（mmproj/CLIP），不能作为草稿模型使用',
+                       'Selected draft file is a vision projector (mmproj/CLIP), not a draft model',
+                       draft_path.name, 'config', 'disable_speculative')
+            return
+        target_embd = target_meta.get(target_arch + '.embedding_length') if target_arch else None
+        if spec_mode == 'dflash2':
+            if d_arch != 'dflash':
+                self.check('llama_dflash2_draft_arch', 'error',
+                           f'DFlash2 模式需要 dflash 架构草稿 GGUF，当前草稿架构为 {d_arch or "unknown"}',
+                           f'DFlash2 mode requires a dflash draft GGUF; got architecture {d_arch or "unknown"}',
+                           f'expected=dflash, actual={d_arch or "unknown"}', 'config', 'disable_speculative')
+                return
+            d_embd = d_meta.get('dflash.embedding_length')
+            if type(target_embd) is int and type(d_embd) is int and d_embd != target_embd:
+                self.check('llama_dflash2_dim_mismatch', 'error',
+                           f'DFlash2 草稿嵌入维度（{d_embd}）与主模型（{target_embd}）不匹配',
+                           f'DFlash2 draft embedding_length ({d_embd}) does not match main model ({target_embd})',
+                           f'target={target_embd}, draft={d_embd}', 'config', 'disable_speculative')
+                return
+            self.check('llama_dflash2_draft', 'pass', 'DFlash2 草稿 GGUF 与主模型匹配',
+                       'DFlash2 draft GGUF matches the main model', draft_path.name, 'config')
+        elif spec_mode == 'mtp':
+            if d_arch == 'dflash':
+                self.check('llama_mtp_draft_is_dflash', 'error',
+                           '所选草稿是 DFlash2 模型，不能用于 MTP 模式；请切换为 DFlash2 或更换 MTP 草稿',
+                           'Selected draft is a DFlash2 GGUF and cannot be used in MTP mode; switch to DFlash2 or choose an MTP draft',
+                           f'draft_arch={d_arch}', 'config', 'disable_speculative')
+                return
+            if target_arch and d_arch and d_arch != target_arch.lower():
+                self.check('llama_mtp_draft_arch', 'error',
+                           f'外部 MTP 草稿架构（{d_arch}）与主模型（{target_arch}）不匹配',
+                           f'External MTP draft architecture ({d_arch}) does not match main model ({target_arch})',
+                           f'target={target_arch}, draft={d_arch}', 'config', 'disable_speculative')
+                return
+            d_mtp = d_meta.get(d_arch + '.nextn_predict_layers') if d_arch else None
+            if not (any('nextn' in n for n in d_names) or (isinstance(d_mtp, int) and d_mtp > 0)):
+                self.check('llama_mtp_draft_missing_nextn', 'error',
+                           '外部 MTP 草稿 GGUF 不包含 MTP nextn 预测层',
+                           'External MTP draft GGUF contains no MTP nextn layers',
+                           draft_path.name, 'config', 'disable_speculative')
+                return
+            d_embd = d_meta.get(d_arch + '.embedding_length') if d_arch else None
+            if type(target_embd) is int and type(d_embd) is int and d_embd != target_embd:
+                self.check('llama_mtp_dim_mismatch', 'error',
+                           f'外部 MTP 草稿嵌入维度（{d_embd}）与主模型（{target_embd}）不匹配',
+                           f'External MTP draft embedding_length ({d_embd}) does not match main model ({target_embd})',
+                           f'target={target_embd}, draft={d_embd}', 'config', 'disable_speculative')
+                return
+            self.report['features']['mtp'] = 'external'
+            self.check('llama_mtp_draft', 'pass', '外部 MTP 草稿 GGUF 检查通过',
+                       'External MTP draft GGUF validated', draft_path.name, 'config')
 
     def _resolve_polystrata_projector(self, path):
         explicit = self.p.get('Mmproj')
@@ -1144,9 +1423,12 @@ class Inspection:
         text_embd = text_meta.get(arch + '.embedding_length') if arch else None
         if type(proj_dim) is int and type(text_embd) is int and proj_dim != text_embd:
             return False
-        expected_types = self.POLY_PROJECTORS.get(arch) if backend == 'polystrata' else None
-        if expected_types and isinstance(proj_type, str) and proj_type and proj_type not in expected_types:
-            return False
+        if backend == 'polystrata':
+            expected_types = self.POLY_PROJECTORS.get(arch)
+            if not expected_types:
+                return False
+            if isinstance(proj_type, str) and proj_type and proj_type not in expected_types:
+                return False
         return True
 
     def check_projector_pair(self, text_meta, arch, proj_meta, backend, label=''):
@@ -1503,7 +1785,7 @@ class Inspection:
                         tok_json_ok = ok
                 if tok_json_ok:
                     self.check_tokenizer_pair(directory)
-            if self.p.get('DraftModel'):
+            if self.p.get('DraftModel') and not self._draft_checked:
                 self.required_file(self.path(self.p['DraftModel']), 'draft_model', '外部草稿模型文件', 'External draft model file')
             if self.p.get('Worker'):
                 self.required_file(self.path(self.p['Worker']), 'worker_file', 'Worker 文件', 'Worker file')

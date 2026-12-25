@@ -254,7 +254,104 @@ def supports_vision_overlay(capabilities):
     return isinstance(residency, list) and 'overlay' in residency
 
 
+def _validate_gguf_launch_contract(capabilities, parameters):
+    backend = parameters.get('Backend')
+    if backend not in ('polystrata', 'llamacpp'):
+        return
+    model_path = parameters.get('Model')
+    summary = None
+    if model_path:
+        from model_health import inspect_gguf_summary
+        summary = inspect_gguf_summary(model_path)
+    if summary is not None:
+        companion = summary.get('companion_kind')
+        if companion == 'mmproj':
+            raise ValueError('所选文件是视觉投影文件（mmproj/CLIP），不能作为主模型使用。 / '
+                             'Selected file is a vision projector (mmproj/CLIP), not a main model.')
+        if companion == 'draft':
+            raise ValueError('所选文件是投机解码草稿模型（DFlash/assistant），不能作为主模型使用。 / '
+                             'Selected file is a speculative draft model (DFlash/assistant), not a main model.')
+        if companion == 'mtp_draft':
+            raise ValueError('所选文件是外部 MTP 草稿层 GGUF，不能作为主模型使用。 / '
+                             'Selected file is an external MTP draft GGUF, not a main model.')
+        if backend == 'polystrata' and summary.get('exl3_trellis'):
+            raise ValueError('EXL3 Trellis 量化 GGUF 需要 llama.cpp 后端，PolyStrata 暂不支持。 / '
+                             'EXL3 Trellis quantized GGUF requires llama.cpp; PolyStrata does not support EXL3 weights.')
+        arch = summary.get('architecture') or ''
+        if backend == 'polystrata' and arch:
+            declared = capabilities.get('model_architectures')
+            cap_arch = 'inkling2_loop' if arch == 'inkling2' else arch
+            if isinstance(declared, list) and declared and cap_arch not in declared:
+                raise ValueError(
+                    f'当前 PolyStrata 后端不支持模型架构 {arch}（支持：{", ".join(map(str, declared))}）。 / '
+                    f'This PolyStrata worker does not support model architecture {arch} (supported: {", ".join(map(str, declared))}).'
+                )
+        if backend == 'llamacpp':
+            mode = parameters.get('SpeculativeMode') or ('mtp' if parameters.get('MtpDrafts') else 'none')
+            draft_raw = str(parameters.get('DraftModel') or '').strip()
+            meta = summary.get('metadata') or {}
+            names = summary.get('names') or ()
+            pre_tok = str(meta.get('tokenizer.ggml.pre') or '').strip().lower()
+            declared = capabilities.get('model_architectures')
+            if (arch == 'qwen4exp' or pre_tok == 'qwen4') and not (isinstance(declared, list) and 'qwen4exp' in declared):
+                raise ValueError(
+                    '当前 llama.cpp 后端不支持 Qwen4（qwen4exp / qwen4 分词器）模型，请切换至 PolyStrata 后端运行。 / '
+                    'The current llama.cpp worker does not support Qwen4 (qwen4exp / qwen4 pre-tokenizer) models; switch to the PolyStrata backend.'
+                )
+            target_embd = meta.get(arch + '.embedding_length') if arch else None
+            if mode == 'dflash2' and not draft_raw:
+                raise ValueError('llama.cpp DFlash2 模式需要选择配套的 DFlash2 草稿 GGUF 文件。 / '
+                                 'DFlash2 on llama.cpp requires selecting a compatible DFlash2 draft GGUF file.')
+            if draft_raw:
+                draft_summary = inspect_gguf_summary(draft_raw)
+                if draft_summary is not None:
+                    d_arch = draft_summary.get('architecture') or ''
+                    d_meta = draft_summary.get('metadata') or {}
+                    d_names = draft_summary.get('names') or ()
+                    if draft_summary.get('companion_kind') == 'mmproj':
+                        raise ValueError('Selected draft file is a vision projector (mmproj/CLIP), not a draft model.')
+                    if mode == 'dflash2':
+                        if d_arch != 'dflash':
+                            raise ValueError(f'DFlash2 on llama.cpp requires a dflash draft GGUF; got {d_arch or "unknown"}')
+                        d_embd = d_meta.get('dflash.embedding_length')
+                        if type(target_embd) is int and type(d_embd) is int and d_embd != target_embd:
+                            raise ValueError(f'DFlash2 draft embedding_length ({d_embd}) does not match target ({target_embd})')
+                    elif mode == 'mtp':
+                        if d_arch == 'dflash':
+                            raise ValueError('Selected draft is a DFlash2 GGUF and cannot be used in MTP mode')
+                        if arch and d_arch and d_arch != arch:
+                            raise ValueError(f'External MTP draft architecture ({d_arch}) does not match target ({arch})')
+                        d_mtp = d_meta.get(d_arch + '.nextn_predict_layers') if d_arch else None
+                        if not (any('nextn' in n for n in d_names) or (isinstance(d_mtp, int) and d_mtp > 0)):
+                            raise ValueError('外部 MTP 草稿 GGUF 不包含 MTP nextn 预测层。 / '
+                                             'External MTP draft GGUF contains no MTP nextn layers.')
+                        d_embd = d_meta.get(d_arch + '.embedding_length') if d_arch else None
+                        if type(target_embd) is int and type(d_embd) is int and d_embd != target_embd:
+                            raise ValueError(
+                                f'外部 MTP 草稿嵌入维度（{d_embd}）与主模型（{target_embd}）不匹配。 / '
+                                f'External MTP draft embedding_length ({d_embd}) does not match target ({target_embd}).'
+                            )
+            elif mode == 'mtp':
+                mtp_layers = meta.get(arch + '.nextn_predict_layers') if arch else None
+                has_embedded_mtp = (isinstance(mtp_layers, int) and mtp_layers > 0) or any('nextn' in n for n in names)
+                if not has_embedded_mtp:
+                    raise ValueError(
+                        '当前模型不包含内置 MTP 预测层；请关闭投机解码、选择外部 MTP 草稿，或改用配套 DFlash2 草稿。 / '
+                        'This model has no embedded MTP layers; disable speculative decoding, choose an external MTP draft, or switch to DFlash2.'
+                    )
+    elif backend == 'polystrata' and parameters.get('ModelArchitecture'):
+        arch = str(parameters['ModelArchitecture']).strip().lower()
+        declared = capabilities.get('model_architectures')
+        cap_arch = 'inkling2_loop' if arch == 'inkling2' else arch
+        if isinstance(declared, list) and declared and cap_arch not in declared:
+            raise ValueError(
+                f'当前 PolyStrata 后端不支持模型架构 {arch}（支持：{", ".join(map(str, declared))}）。 / '
+                f'This PolyStrata worker does not support model architecture {arch} (supported: {", ".join(map(str, declared))}).'
+            )
+
+
 def require_launch_features(capabilities, parameters):
+    _validate_gguf_launch_contract(capabilities, parameters)
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') in SEALKV_FORMATS:
         if (parameters.get('ModelArchitecture', 'qwen4exp') != 'qwen4exp'
                 or not supports_qwen4_sealkv(capabilities, parameters['KvType'])):

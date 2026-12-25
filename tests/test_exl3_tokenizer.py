@@ -276,10 +276,29 @@ class Exl3DFlashConverterTest(unittest.TestCase):
                 expected_byte = (i * 17 + j * 31) & 0xFF
                 self.assertEqual(fc_data[off], expected_byte)
 
-        # Verify model_health accepts the converted DFlash2 EXL3 GGUF cleanly
-        report = health.Inspection(dict(Backend="llamacpp", Model=str(out_path)), self.root).run()
-        self.assertEqual(report["status"], "ready")
-        self.assertTrue(report["can_start"])
+        # Verify model_health parses all converted DFlash2 EXL3 tensors cleanly as a DraftModel,
+        # and blocks selecting a dflash draft GGUF directly as the main Model.
+        as_main = health.Inspection(dict(Backend="llamacpp", Model=str(out_path)), self.root).run()
+        self.assertEqual(as_main["status"], "blocked")
+        self.assertFalse(as_main["can_start"])
+        self.assertIn("gguf_directory", {c["code"] for c in as_main["checks"] if c["status"] == "pass"})
+        self.assertIn("model_is_draft", {c["code"] for c in as_main["checks"] if c["status"] == "error"})
+        target_gguf = self.root / "target-main.gguf"
+        raw = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, 1, 2))
+        def _s(text):
+            b = text.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        raw.extend(_s("general.architecture") + struct.pack("<I", 8) + _s("muse-glimmer"))
+        raw.extend(_s("muse-glimmer.embedding_length") + struct.pack("<IQ", 10, 128))
+        raw.extend(_s("blk.0.attn_q.weight") + struct.pack("<IQIQ", 1, 4, 0, 0))
+        raw.extend(b"\0" * (-len(raw) % 32) + b"\0" * 16)
+        target_gguf.write_bytes(bytes(raw))
+        as_draft = health.Inspection(
+            dict(Backend="llamacpp", Model=str(target_gguf), SpeculativeMode="dflash2", DraftModel=str(out_path)),
+            self.root,
+        ).run()
+        self.assertEqual(as_draft["status"], "ready", as_draft)
+        self.assertTrue(as_draft["can_start"])
 
     def test_dflash_v1_with_model_prefix_and_local_tokenizer(self):
         model_dir = self.root / "dflash1-exl3"

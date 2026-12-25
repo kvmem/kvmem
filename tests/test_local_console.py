@@ -1229,12 +1229,16 @@ class ConsoleTests(unittest.TestCase):
     def test_scan_filters_backend_auxiliary_and_split_files_without_loading(self):
         folder = Path(self.tmp.name)
         nested = folder / 'models'; nested.mkdir()
-        for name in ('main.GGUF', 'mmproj-F16.gguf', 'vision-projector.gguf',
+        for name in ('main.GGUF', 'Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf',
+                     'mmproj-F16.gguf', 'vision-projector.gguf',
+                     'dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf', 'dflash_draft.gguf',
+                     'mtp-Qwen4-35B-A3B-Q8_0.gguf', 'mtp_head.gguf', 'dspark-inkling.gguf',
                      'split-00001-of-00002.gguf', 'split-00002-of-00002.gguf',
                      'native.ninfer', 'wrong.infer', 'download.gguf.part'):
             (nested / name).write_bytes(b'not parsed or loaded')
         result = self.controller.scan_models({'backend':'llamacpp','directory':str(folder)})
-        self.assertEqual({x['name'] for x in result['models']}, {'main.GGUF','split-00001-of-00002.gguf'})
+        self.assertEqual({x['name'] for x in result['models']},
+                         {'main.GGUF', 'Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf', 'split-00001-of-00002.gguf'})
         self.assertFalse(result['limited'])
         result = self.controller.scan_models({'backend':'ninfer','directory':str(folder)})
         self.assertEqual([x['name'] for x in result['models']], ['native.ninfer'])
@@ -1733,6 +1737,80 @@ class ConsoleTests(unittest.TestCase):
             console.main()
         inventory.assert_not_called()
         browser.assert_not_called()
+
+    def test_preview_contract_rejects_unsupported_polystrata_arch_exl3_and_companions(self):
+        from test_model_health import gguf
+        from launcher.worker import require_launch_features
+        root = Path(self.tmp.name)
+        glim = root / 'glimmer.gguf'
+        gguf(glim, meta={'general.architecture': 'muse-glimmer'})
+        exl3 = root / 'q4-exl3.gguf'
+        gguf(exl3, meta={'general.architecture': 'qwen4exp'}, kind=152, columns=16, payload=b'\0' * 7)
+        dflash = root / 'dflash.gguf'
+        gguf(dflash, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656})
+        mmproj = root / 'mmproj.gguf'
+        gguf(mmproj, meta={'general.architecture': 'clip', 'general.type': 'mmproj'})
+        mtp_only = root / 'mtp-q4.gguf'
+        gguf(mtp_only, meta={'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 41, 'qwen4exp.nextn_predict_layers': 1},
+             tensors=('token_embd.weight', 'blk.40.nextn.eh_proj.weight'))
+        poly_caps = {'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop', 'qwen4exp']}
+
+        with self.assertRaisesRegex(ValueError, 'muse-glimmer'):
+            require_launch_features(poly_caps, {'Backend': 'polystrata', 'Model': str(glim)})
+        with self.assertRaisesRegex(ValueError, 'EXL3'):
+            require_launch_features(poly_caps, {'Backend': 'polystrata', 'Model': str(exl3)})
+        for backend in ('llamacpp', 'polystrata'):
+            for path, pattern in ((dflash, 'draft'), (mmproj, 'mmproj|projector'), (mtp_only, 'MTP')):
+                with self.subTest(backend=backend, file=path.name), self.assertRaisesRegex(ValueError, pattern):
+                    require_launch_features(poly_caps, {'Backend': backend, 'Model': str(path)})
+
+        # llamacpp MTP parity between /preview (require_launch_features) and /inspect-model
+        q35_no_mtp = root / 'q35-no-mtp.gguf'
+        gguf(q35_no_mtp, meta={'general.architecture': 'qwen35moe', 'qwen35moe.block_count': 41, 'qwen35moe.embedding_length': 2048},
+             tensors=('blk.0.attn_q.weight',))
+        q35_with_mtp = root / 'q35-with-mtp.gguf'
+        gguf(q35_with_mtp, meta={'general.architecture': 'qwen35moe', 'qwen35moe.block_count': 41,
+                                 'qwen35moe.embedding_length': 2048, 'qwen35moe.nextn_predict_layers': 1},
+             tensors=('blk.0.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
+        mtp_no_nextn = root / 'mtp-bad-nonextn.gguf'
+        gguf(mtp_no_nextn, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048},
+             tensors=('blk.0.attn_q.weight',))
+        mtp_bad_dim = root / 'mtp-bad-dim.gguf'
+        gguf(mtp_bad_dim, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 4096,
+                                'qwen35moe.nextn_predict_layers': 1},
+             tensors=('token_embd.weight', 'blk.40.nextn.eh_proj.weight'))
+        mtp_good = root / 'mtp-good.gguf'
+        gguf(mtp_good, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048,
+                             'qwen35moe.nextn_predict_layers': 1},
+             tensors=('token_embd.weight', 'blk.40.nextn.eh_proj.weight'))
+        q4_main = root / 'q4-main.gguf'
+        gguf(q4_main, meta={'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 41, 'qwen4exp.embedding_length': 2048},
+             tensors=('blk.0.attn_q.weight',))
+        q4_pre = root / 'q4-pre.gguf'
+        gguf(q4_pre, meta={'general.architecture': 'qwen35moe', 'tokenizer.ggml.pre': 'qwen4',
+                           'qwen35moe.block_count': 41, 'qwen35moe.embedding_length': 2048},
+             tensors=('blk.0.attn_q.weight',))
+
+        # llamacpp rejects qwen4exp / tokenizer.ggml.pre=qwen4 unless worker declares qwen4exp support
+        with self.assertRaisesRegex(ValueError, 'PolyStrata'):
+            require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q4_main)})
+        with self.assertRaisesRegex(ValueError, 'PolyStrata'):
+            require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q4_pre)})
+        require_launch_features({'model_architectures': ['qwen4exp']}, {'Backend': 'llamacpp', 'Model': str(q4_main)})
+
+        with self.assertRaisesRegex(ValueError, 'embedded MTP'):
+            require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q35_no_mtp), 'SpeculativeMode': 'mtp'})
+        with self.assertRaisesRegex(ValueError, 'nextn'):
+            require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q35_no_mtp), 'SpeculativeMode': 'mtp',
+                                         'DraftModel': str(mtp_no_nextn)})
+        with self.assertRaisesRegex(ValueError, 'embedding_length'):
+            require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q35_no_mtp), 'SpeculativeMode': 'mtp',
+                                         'DraftModel': str(mtp_bad_dim)})
+        with self.assertRaisesRegex(ValueError, 'DFlash2'):
+            require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(glim), 'SpeculativeMode': 'dflash2'})
+        require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q35_with_mtp), 'SpeculativeMode': 'mtp'})
+        require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q35_no_mtp), 'SpeculativeMode': 'mtp',
+                                     'DraftModel': str(mtp_good)})
 
     def test_dual_backend_llamacpp_polystrata_without_ninfer_and_hip_resets(self):
         root = Path(self.tmp.name)
