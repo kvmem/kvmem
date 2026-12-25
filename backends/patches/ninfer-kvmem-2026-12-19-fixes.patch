@@ -1,0 +1,78 @@
+diff --git a/apps/cli/main.cpp b/apps/cli/main.cpp
+index 4da3699b..d8e4e173 100644
+--- a/apps/cli/main.cpp
++++ b/apps/cli/main.cpp
+@@ -490,6 +490,7 @@ int main(int argc, char** argv) {
+             // The sparse native owner retains its own exact request history;
+             // the unrelated catalog/hybrid cache has no one-shot consumer.
+             engine_options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
++            engine_options.concurrent_prefill = false;
+         }
+         if (cli.use_alt_prefix_caching) {
+             engine_options.context_cache.enabled = true;
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 00000000..11111111 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -586,7 +586,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+ 
+         if (options.purpose != EnginePurpose::Generation || options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
+             options.concurrent_prefill ||
+-            (options.enable_vision && options.vision_residency != VisionResidency::Resident &&
++            (options.enable_vision && options.vision_residency != VisionResidency::Auto &&
++                options.vision_residency != VisionResidency::Resident &&
+                 options.vision_residency != VisionResidency::Cpu &&
+                 options.vision_residency != VisionResidency::Overlay) ||
+             !memory_spec_supported ||
+diff --git a/tools/convert/gguf_blocks.py b/tools/convert/gguf_blocks.py
+index 2e833550..e575c35e 100644
+--- a/tools/convert/gguf_blocks.py
++++ b/tools/convert/gguf_blocks.py
+@@ -45,7 +45,19 @@ from .methods import cast_direct, grouped_absmax, import_encoded
+ from .official_recipes import Q4, Q5, Q6, Q8
+ from .sources.gguf import TYPE_BF16, TYPE_PTQ1_0, GGUFFile, TYPE_NAMES, decode_ptq1_0
+ from .sources.logical import EncodedRows, LogicalSource, array_source
+-from .ternary import DENSE_GEOMETRY, HIDDEN, VOCABULARY, RowMap, _direct, _flat, _norm, rows
++from .ternary import (
++    DENSE_GEOMETRY,
++    GDN_HEAD_DIM,
++    GDN_KEY_HEADS,
++    GDN_VALUE_HEADS,
++    HIDDEN,
++    VOCABULARY,
++    RowMap,
++    _direct,
++    _flat,
++    _norm,
++    rows,
++)
+ from .dense_geometry import DenseGeometry
+ 
+ GDN_CONTROL_TYPES = ("F32", "F16", "BF16", *(TYPE_NAMES[t] for t in GGUF_FORMATS_BY_TYPE))
+@@ -767,7 +779,7 @@ def text_sources(
+             g + "ssm_out.weight",
+             (geom.hidden, geom.value_dim),
+             rows(),
+-            tiled_input_columns(geom),
++            tiled_input_columns(geom.key_heads, geom.value_heads, geom.head_dim),
+         )
+         for role, tensor in (("a_projection", "ssm_alpha.weight"), ("b_projection", "ssm_beta.weight")):
+             direct[n + role] = gdn_control_source(gguf, g + tensor, geom)
+@@ -921,14 +933,14 @@ def qwen3_5_dense_gguf(model, recipe, sources):
+     # The GGUF's own MTP head (block 64), unless `--source mtp` names another one, which takes the
+     # official recipe's Q8 projections.
+     mtp = "mtp" in model.components and "mtp" not in sources
+-    if mtp and not has_mtp(gguf):
+-        raise ValueError(f"{gguf.path}: the MTP component needs an -mtp GGUF (blk.64.nextn.*)")
++    if mtp and not has_mtp(gguf, geom):
++        raise ValueError(f"{gguf.path}: the MTP component needs an -mtp GGUF (blk.{geom.layers}.nextn.*)")
+     _companions(model, recipe, sources)
+     if "mtp" in model.components and not mtp:
+         for name, parameter in model.parameters.items():
+             if name.startswith("mtp/") and parameter.projection:
+                 recipe.assign(name, format=Q8, method=grouped_absmax)
+-    encoded, direct = text_sources(gguf, mtp=mtp, vocabulary=vocabulary)
++    encoded, direct = text_sources(gguf, mtp=mtp, geom=geom, vocabulary=vocabulary)
+     formats = {}
+     for name, source in encoded.items():
+         format = source.read_encoded(0, 1).format
