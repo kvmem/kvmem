@@ -6,7 +6,10 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthRetryTimer=null, healthRetries=0, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoVision=false, polyVisionManuallySet=false, healthModelKey='';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoVision=false, polyVisionManuallySet=false, polyModelSwitched=false, healthModelKey='';
+  let llamaAdaptedModel='', llamaAutoSpecMode='', llamaAutoDraftModel='', llamaVisionManuallySet=false, llamaSpecManuallySet=false;
+  let effortManuallySet=false, effortApplyDefault=false;
+  let lastModelPath='', activePolyDraftPaths=null, refreshGpuValidation=()=>{};
   const POLY_DMTP_MIN_VRAM_MIB=10240;
   const POLY_VISION_OVERLAY_MIN_VRAM_MIB=7168;
   let workerContract=null, workerKey='', workerTimer=null, workerAbort=null, workerSequence=0, workerError='';
@@ -225,15 +228,24 @@
         const key=polyAdaptationKey(p);
         if(polyAdaptedModel!==key)return true;
       }
+      if(p.Backend==='llamacpp'&&p.Model?.trim()){
+        const key=JSON.stringify([p.Backend,p.Model,p.Worker,p.RocmPath||'',p.ChatTemplateFile||'']);
+        if(llamaAdaptedModel!==key)return true;
+      }
     }
     return false;
   }
-  function workerSelection(){const backend=root.querySelector('[data-param=Backend]')?.value;
+  function workerSelection(){
+    const backend=root.querySelector('[data-param=Backend]')?.value;
     const rocm=['polystrata','llamacpp'].includes(backend)?root.querySelector('[data-param=RocmPath]')?.value||'':'';
+    const gpuEl=root.querySelector('[data-param=Gpu]');
+    const gpu=(backend==='polystrata'||backend==='llamacpp')&&gpuEl?(gpuEl.multiple?Array.from(gpuEl.selectedOptions,x=>x.value).filter(Boolean).join(','):gpuEl.value||''):'';
     return {Backend:backend,
       Worker:root.querySelector('[data-param=Worker]')?.value||'',
       ...(rocm?{RocmPath:rocm}:{}),
-      RecallStrategy:root.querySelector('[data-param=RecallStrategy]')?.value||'legacy'};}
+      ...(gpu?{Gpu:gpu}:{}),
+      RecallStrategy:root.querySelector('[data-param=RecallStrategy]')?.value||'legacy'};
+  }
   function workerProbeSelection(){return {...workerSelection(),RecallStrategy:'layerwise'};}
   function currentWorkerProfile(){return workerSelection().RecallStrategy==='layerwise'&&workerKey===JSON.stringify(workerProbeSelection())?workerContract?.profile:null;}
   function workerTokenConstraints(profile,cap,concurrency){
@@ -404,7 +416,9 @@
       select.dataset.effortSignature=sig;
     }
     const valid=new Set(opts.map(([v])=>v));
-    let nextVal=valid.has(previous)?previous:(matched&&valid.has(modelEffort.defaultEffort)?modelEffort.defaultEffort:(poly?(valid.has('medium')?'medium':list[0]||''):''));
+    const useDefault=matched&&effortApplyDefault&&!effortManuallySet&&Boolean(modelEffort.defaultEffort)&&valid.has(modelEffort.defaultEffort);
+    let nextVal=useDefault?modelEffort.defaultEffort:(valid.has(previous)?previous:(matched&&valid.has(modelEffort.defaultEffort)?modelEffort.defaultEffort:(poly?(valid.has('medium')?'medium':list[0]||''):'')));
+    if(matched)effortApplyDefault=false;
     if(!nextVal&&poly&&list.length)nextVal=list[0];
     select.value=nextVal;
     if(!configurationLocked()){
@@ -414,10 +428,11 @@
     return select.value!==previous?select.value:null;
   }
   function adaptPolyModelDefaults(parameters,adaptKey,result){
-    if(parameters.Backend!=='polystrata'||parameters.RecallStrategy==='layerwise'||!result.model?.architecture||polyAdaptedModel===adaptKey)return false;
+    if(parameters.Backend!=='polystrata'||!result.model?.architecture||polyAdaptedModel===adaptKey)return false;
     polyAdaptedModel=adaptKey;
     const spec=root.querySelector('[data-param=SpeculativeMode]');
     if(!spec)return false;
+    const layerwise=parameters.RecallStrategy==='layerwise';
     const draftTokens=root.querySelector('[data-param=DraftTokens]');
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
@@ -426,84 +441,208 @@
     const concurrency=Number(root.querySelector('[data-param=Concurrency]')?.value||1);
     const canAutoSpec=spec.value==='none'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode);
     let changed=false;
-    if(arch==='qwen35moe'||arch==='qwen4exp'){
-      const dmtpReady=arch==='qwen4exp'&&result.features?.dmtp==='present'&&result.features?.mtp==='present'&&!hasDraftModel&&concurrency===1;
-      if(dmtpReady&&canAutoSpec&&polyVramDmtpAllowed(parameters.Gpu)){
-        if(spec.value!=='dmtp'||draftTokens?.value!=='7'||draftPolicy?.value!=='adaptive'||(dmtpDir&&!dmtpDir.value.trim())){
-          spec.value='dmtp';
-          if(draftTokens)draftTokens.value='7';
-          if(draftPolicy)draftPolicy.value='adaptive';
-          if(dmtpDir&&!dmtpDir.value.trim())dmtpDir.value='auto';
+    if(!layerwise){
+      if(arch==='qwen35moe'||arch==='qwen4exp'){
+        const dmtpReady=arch==='qwen4exp'&&result.features?.dmtp==='present'&&result.features?.mtp==='present'&&!hasDraftModel&&concurrency===1;
+        if(dmtpReady&&canAutoSpec&&polyVramDmtpAllowed(parameters.Gpu)){
+          if(spec.value!=='dmtp'||draftTokens?.value!=='7'||draftPolicy?.value!=='adaptive'||(dmtpDir&&!dmtpDir.value.trim())){
+            spec.value='dmtp';
+            if(draftTokens)draftTokens.value='7';
+            if(draftPolicy)draftPolicy.value='adaptive';
+            if(dmtpDir&&!dmtpDir.value.trim()){dmtpDir.value='auto';dmtpDir.title='auto';}
+            changed=true;
+          }
+          polyAutoSpecMode='dmtp';
+        }else if(arch==='qwen35moe'&&spec.value==='dmtp'){
+          if(result.features?.mtp==='present'||hasDraftModel){
+            spec.value='mtp';
+            if(draftTokens)draftTokens.value='3';
+            if(draftPolicy)draftPolicy.value='adaptive';
+            if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
+            polyAutoSpecMode=hasDraftModel?'':'mtp';
+          }else{
+            spec.value='none';
+            if(draftTokens)draftTokens.value='0';
+            if(draftPolicy)draftPolicy.value='fixed';
+            if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
+            polyAutoSpecMode='';
+          }
           changed=true;
+        }else if(result.features?.mtp==='present'&&canAutoSpec&&!hasDraftModel){
+          if(spec.value!=='mtp'||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'){
+            spec.value='mtp';
+            if(draftTokens)draftTokens.value='3';
+            if(draftPolicy)draftPolicy.value='adaptive';
+            changed=true;
+          }
+          polyAutoSpecMode='mtp';
         }
-        polyAutoSpecMode='dmtp';
-      }else if(arch==='qwen35moe'&&spec.value==='dmtp'){
-        if(result.features?.mtp==='present'||hasDraftModel){
-          spec.value='mtp';
-          if(draftTokens)draftTokens.value='3';
-          if(draftPolicy)draftPolicy.value='adaptive';
-          polyAutoSpecMode=hasDraftModel?'':'mtp';
-        }else{
+      }else if(arch==='gemma4'){
+        if((result.features?.mtp==='unsupported'||spec.value==='dmtp')&&spec.value!=='none'){
           spec.value='none';
           if(draftTokens)draftTokens.value='0';
           if(draftPolicy)draftPolicy.value='fixed';
+          if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
           polyAutoSpecMode='';
-        }
-        changed=true;
-      }else if(result.features?.mtp==='present'&&canAutoSpec&&!hasDraftModel){
-        if(spec.value!=='mtp'||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'){
-          spec.value='mtp';
-          if(draftTokens)draftTokens.value='3';
-          if(draftPolicy)draftPolicy.value='adaptive';
           changed=true;
         }
-        polyAutoSpecMode='mtp';
+      }else if(arch==='inkling2_loop'||arch==='inkling2'){
+        if((spec.value==='dmtp'||(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel))){
+          spec.value='none';
+          if(draftTokens)draftTokens.value='0';
+          if(draftPolicy)draftPolicy.value='fixed';
+          if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
+          polyAutoSpecMode='';
+          changed=true;
+        }
+        if(result.checks?.some(c=>c.code==='inkling_multi_session_worker')){
+          const conc=root.querySelector('[data-param=Concurrency]'),ret=root.querySelector('[data-param=RetainedSessions]');
+          if(conc&&conc.value!=='1'){conc.value='1';changed=true;}
+          if(ret&&ret.value!=='0'){ret.value='0';changed=true;}
+        }
+      }else{
+        if(spec.value==='dmtp'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode)){
+          spec.value='none';
+          if(draftTokens)draftTokens.value='0';
+          if(draftPolicy)draftPolicy.value='fixed';
+          if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
+          polyAutoSpecMode='';
+          changed=true;
+        }
       }
-    }else if(arch==='gemma4'){
-      if((result.features?.mtp==='unsupported'||spec.value==='dmtp')&&spec.value!=='none'){
+    }else if(arch!=='qwen4exp'){
+      const unsupportedArch=!['qwen35moe','qwen4exp','gemma4','inkling2_loop','inkling2'].includes(arch);
+      if(spec.value==='dmtp'||(unsupportedArch&&polyAutoSpecMode&&spec.value===polyAutoSpecMode)){
         spec.value='none';
         if(draftTokens)draftTokens.value='0';
         if(draftPolicy)draftPolicy.value='fixed';
+        if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
         polyAutoSpecMode='';
         changed=true;
-      }
-    }else if(arch==='inkling2_loop'||arch==='inkling2'){
-      if((spec.value==='dmtp'||(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel))){
-        spec.value='none';
-        if(draftTokens)draftTokens.value='0';
-        if(draftPolicy)draftPolicy.value='fixed';
-        polyAutoSpecMode='';
-        changed=true;
-      }
-      if(result.checks?.some(c=>c.code==='inkling_multi_session_worker')){
-        const conc=root.querySelector('[data-param=Concurrency]'),ret=root.querySelector('[data-param=RetainedSessions]');
-        if(conc&&conc.value!=='1'){conc.value='1';changed=true;}
-        if(ret&&ret.value!=='0'){ret.value='0';changed=true;}
       }
     }
     const visionInput=root.querySelector('[data-param=Vision]');
     const visionRes=root.querySelector('[data-param=VisionResidency]');
-    const visionReady=spec.value!=='dflash2'&&result.model?.vision_auto_ready===true&&result.features?.vision!=='unsupported';
+    const mmprojInput=root.querySelector('[data-param=Mmproj]');
+    const hasManualMmproj=Boolean(mmprojInput?.value?.trim());
+    const supportedPolyArch=['qwen35moe','qwen4exp','gemma4','inkling2_loop','inkling2'].includes(arch);
+    const overlayAllowed=polyVisionOverlayAllowed(parameters.Gpu,result);
+    const visionReady=supportedPolyArch&&!isSealKv(parameters.KvType)&&spec.value!=='dflash2'&&result.model?.vision_auto_ready===true&&result.features?.vision!=='unsupported';
+    const canClearAutoVision=(polyAutoVision||polyModelSwitched)&&!hasManualMmproj;
+    polyModelSwitched=false;
     if(visionInput&&!polyVisionManuallySet){
-      const targetRes=polyVisionOverlayAllowed(parameters.Gpu,result)?'overlay':'cpu';
-      if(visionReady&&(!visionInput.checked||polyAutoVision)){
+      const targetRes=overlayAllowed?'overlay':'cpu';
+      if(layerwise){
+        if(!visionReady&&canClearAutoVision&&visionInput.checked){
+          visionInput.checked=false;
+          polyAutoVision=false;
+          if(visionRes&&visionRes.value==='overlay'&&!overlayAllowed)visionRes.value='cpu';
+          changed=true;
+        }else if(visionInput.checked&&visionRes&&visionRes.value==='overlay'&&!overlayAllowed){
+          visionRes.value='cpu';
+          changed=true;
+        }else if(visionReady&&visionInput.checked){
+          polyAutoVision=true;
+        }
+      }else if(visionReady&&(!visionInput.checked||polyAutoVision)){
         if(!visionInput.checked){visionInput.checked=true;changed=true;}
         if(visionRes&&visionRes.value!==targetRes){visionRes.value=targetRes;changed=true;}
         polyAutoVision=true;
-      }else if(!visionReady&&polyAutoVision&&visionInput.checked){
+      }else if(visionReady&&visionInput.checked){
+        if(visionRes&&visionRes.value==='overlay'&&!overlayAllowed){visionRes.value='cpu';changed=true;}
+        polyAutoVision=true;
+      }else if(!visionReady&&canClearAutoVision&&visionInput.checked){
         visionInput.checked=false;
         polyAutoVision=false;
+        if(visionRes&&visionRes.value==='overlay'&&!overlayAllowed)visionRes.value='cpu';
         changed=true;
       }
     }
     if(changed)syncDependencies();
     return changed;
   }
+  function adaptLlamaModelDefaults(parameters,modelKey,result){
+    if(parameters.Backend!=='llamacpp'||!result.model?.architecture||llamaAdaptedModel===modelKey)return false;
+    llamaAdaptedModel=modelKey;
+    let changed=false;
+    const visionInput=root.querySelector('[data-param=Vision]');
+    const mmprojInput=root.querySelector('[data-param=Mmproj]');
+    if(visionInput&&!llamaVisionManuallySet&&typeof result.model.vision_auto_ready==='boolean'){
+      if(result.model.vision_auto_ready&&!visionInput.checked){
+        visionInput.checked=true;changed=true;
+      }else if(!result.model.vision_auto_ready&&visionInput.checked&&!mmprojInput?.value?.trim()){
+        visionInput.checked=false;changed=true;
+      }
+    }
+    const spec=root.querySelector('[data-param=SpeculativeMode]');
+    const draftTokens=root.querySelector('[data-param=DraftTokens]');
+    const draftModel=root.querySelector('[data-param=DraftModel]');
+    if(spec){
+      const mtpState=result.features?.mtp??result.model?.mtp;
+      const dflashPath=typeof result.model.dflash_auto_path==='string'?result.model.dflash_auto_path.trim():'';
+      const currentDraft=draftModel?.value?.trim()||'';
+      const hasManualDraft=Boolean(currentDraft&&currentDraft!==llamaAutoDraftModel);
+      const canAutoSpec=!llamaSpecManuallySet||(llamaAutoSpecMode&&spec.value===llamaAutoSpecMode);
+      const dflashOpt=spec.querySelector('option[value=dflash2]');
+      const dflashCap=info?.speculative_capabilities?.llamacpp?.dflash2;
+      if(mtpState==='present'){
+        if(spec.value==='mtp'&&!hasManualDraft){
+          llamaAutoSpecMode='mtp';
+        }else if(canAutoSpec&&!hasManualDraft&&(spec.value==='none'||(spec.value==='dflash2'&&!currentDraft))){
+          spec.value='mtp';
+          if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>3))draftTokens.value='3';
+          llamaAutoSpecMode='mtp';llamaAutoDraftModel='';changed=true;
+        }
+      }else if(dflashPath&&dflashOpt&&!dflashOpt.disabled&&canAutoSpec&&!hasManualDraft){
+        const maxTok=Number.isInteger(dflashCap?.max_draft_tokens)?dflashCap.max_draft_tokens:15;
+        const targetTok=String(Math.min(5,maxTok));
+        if(spec.value!=='dflash2'||currentDraft!==dflashPath){
+          spec.value='dflash2';
+          if(draftModel){draftModel.value=dflashPath;draftModel.title=dflashPath;}
+          if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxTok||Number(draftTokens.value)===3))draftTokens.value=targetTok;
+          llamaAutoSpecMode='dflash2';llamaAutoDraftModel=dflashPath;changed=true;
+        }
+      }else if(!hasManualDraft&&canAutoSpec&&((spec.value==='mtp'&&mtpState&&mtpState!=='present')||(spec.value==='dflash2'&&!currentDraft))){
+        spec.value='none';
+        if(draftTokens)draftTokens.value='0';
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';changed=true;
+      }
+    }
+    if(changed)syncDependencies();
+    return changed;
+  }
+  function clearStaleModelAssets(nextPath){
+    const trimmed=String(nextPath||'').trim();
+    if(!trimmed)return;
+    if(lastModelPath!==trimmed){
+      effortManuallySet=false;effortApplyDefault=true;
+    }
+    if(lastModelPath&&lastModelPath!==trimmed){
+      const mmproj=root.querySelector('[data-param=Mmproj]');
+      if(mmproj&&mmproj.value){mmproj.value='';mmproj.title='';}
+      const draftModel=root.querySelector('[data-param=DraftModel]');
+      if(draftModel&&draftModel.value){draftModel.value='';draftModel.title='';}
+      const dmtpDir=root.querySelector('[data-param=DmtpDir]');
+      if(dmtpDir&&dmtpDir.value.trim()&&dmtpDir.value.trim().toLowerCase()!=='auto'){
+        dmtpDir.value=root.querySelector('[data-param=SpeculativeMode]')?.value==='dmtp'?'auto':'';
+        dmtpDir.title=dmtpDir.value;
+      }
+      activePolyDraftPaths?.clear();
+      polyVisionManuallySet=false;polyModelSwitched=true;
+      llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;
+    }
+    lastModelPath=trimmed;
+  }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
     const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']),adaptKey=polyAdaptationKey(parameters);
     if(healthModelKey!==modelKey){
-      if(healthModelKey)polyVisionManuallySet=false;
+      if(healthModelKey){
+        let prevBackend='';try{prevBackend=JSON.parse(healthModelKey)[0]||'';}catch{}
+        if(prevBackend===parameters.Backend){
+          polyVisionManuallySet=false;llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=true;
+        }
+      }
       healthModelKey=modelKey;healthRetries=0;
     }
     if(modelKv?.key!==modelKey)modelKv=null;
@@ -513,7 +652,7 @@
       autoHistory.checked=true;
       autoHistory.dataset.uiOnly='true';
     }
-    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;}
+    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;}
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
@@ -541,7 +680,7 @@
         if(!response.ok||result.schema_version!==1||typeof result.can_start!=='boolean')throw Error('Inspection unavailable');
         if(sequence!==healthSequence)return;
         health=result;healthState=result.status;
-        if(result.status==='unchecked'&&parameters.Backend==='polystrata'&&!result.model?.architecture&&parameters.Model?.trim()&&healthRetries<2){
+        if((result.status==='unavailable'||result.status==='unchecked')&&(parameters.Backend==='polystrata'||parameters.Backend==='llamacpp')&&!result.model?.architecture&&parameters.Model?.trim()&&healthRetries<2){
           healthRetries++;
           healthRetryTimer=setTimeout(()=>{if(sequence===healthSequence&&!configurationLocked())scheduleHealth(true);},1000);
         }
@@ -565,7 +704,9 @@
             delete autoHistory.dataset.uiOnly;
           }
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
-          const specChanged=adaptPolyModelDefaults(parameters,adaptKey,result);
+          const specChanged=parameters.Backend==='llamacpp'
+            ?adaptLlamaModelDefaults(parameters,modelKey,result)
+            :adaptPolyModelDefaults(parameters,adaptKey,result);
           if((parameters.Backend==='polystrata'&&!specChanged)||(parameters.Backend==='ninfer'&&kvChanged))syncDependencies();
           if(kvChanged||specChanged||effortChanged){
             scheduleSave();
@@ -793,7 +934,9 @@
   }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
-    polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;
+    polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;
+    llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;
+    effortManuallySet=false;effortApplyDefault=false;
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
     let parameters=draft.parameters;
     let nativeArgs=draft.raw?.WorkerArgs;
@@ -1510,6 +1653,7 @@
     historyChoice?.setCustomValidity(layerwise&&nativeHistory&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');
     for(const option of historyChoice?.options||[])option.disabled=layerwise&&nativeHistory&&!!option.value&&!baseCap.history_policies?.includes(option.value);
     syncRecallOptions();
+    refreshGpuValidation();
     if(backend==='polystrata'){
       syncPolyRecall(get,profile,layerwise,mode,selectedGpuIds);
       syncQueryAggregation(get,layerwise);
@@ -1832,7 +1976,8 @@
       placeholder:tr('点击选择模型，也可粘贴文件路径','Choose a model, or paste a file path')});
     input.value = p.Model || '';
     input.title = input.value;
-    input.addEventListener('input',()=>{input.title=input.value;});
+    input.addEventListener('input',()=>{input.title=input.value;clearStaleModelAssets(input.value);});
+    input.addEventListener('change',()=>{input.title=input.value;clearStaleModelAssets(input.value);});
     const browse = make('button', {type:'button', class:'s-button', 'data-browse-model':''}, tr('选择模型…','Choose model…'));
     browse.disabled = pickingModel;
     if(!hasPickerButton()){browse.hidden=true;input.placeholder=tr('输入此 Linux 主机上的模型完整路径','Enter the full model path on this Linux host');}
@@ -2027,6 +2172,14 @@
       polyAutoSpecMode = '';
       polyAutoVision = false;
       polyVisionManuallySet = false;
+      polyModelSwitched = false;
+      llamaAdaptedModel = '';
+      llamaAutoSpecMode = '';
+      llamaAutoDraftModel = '';
+      llamaVisionManuallySet = false;
+      llamaSpecManuallySet = false;
+      effortManuallySet = false;
+      effortApplyDefault = true;
       activeTab = 0;
       const normalized = preferBundledWorker({version: 2, parameters: next, raw: {}}).parameters;
       render(normalized);
@@ -2319,6 +2472,9 @@
     if(poly&&p.VramReserveMiB===undefined)p.VramReserveMiB=256;
     if(rad&&p.VramReserveMiB===undefined)p.VramReserveMiB=1024;
     closeHelp();root.replaceChildren();
+    lastModelPath=(p.Model||'').trim();
+    activePolyDraftPaths=null;
+    refreshGpuValidation=()=>{};
     const heading=make('div',{class:'l-heading l-page-heading'}),intro=make('div',{class:'l-intro'}),savedState=make('button',{type:'button',class:'l-save-state l-muted','data-draft-state':'','aria-live':'polite'});savedState.onclick=saveEditing;intro.append(make('h1',{},tr('启动配置','Launch configuration')),savedState);heading.append(intro);root.append(heading);
     const layout=make('div',{class:'l-layout'}),main=make('div',{class:'l-main'}),side=make('aside',{class:'l-side'});layout.append(main,side);root.append(layout);
     const form=make('form',{'aria-label':tr('启动配置','Launch configuration')});form.style.display='contents';main.append(form);form.addEventListener('submit',e=>e.preventDefault());
@@ -2390,13 +2546,22 @@
         checks.forEach(check=>{check.checked=order.includes(check.dataset.gpuChoice);check.closest('label').classList.toggle('is-selected',check.checked);});
         const maxDevices=rad?(info.backend_capabilities?.[b]?.supported_combinations?.text?.max_devices||1):(l||poly)?1:8;
         const tooMany=order.length>maxDevices;
-        const foreignGpu=rad&&order.some(id=>{const vendor=info.gpus.find(g=>g.uuid===id)?.vendor;return vendor&&vendor.toLowerCase()!=='amd';});
-        const reason=tooMany?(rad?tr(`当前后端最多支持 ${maxDevices} 张显卡。请调整选择后启动。`,`This backend supports up to ${maxDevices} GPUs. Adjust the selection before starting.`):tr('当前后端仅接入单卡。已保留原选择，请只勾选一张显卡后再启动。','This backend currently exposes one GPU. Your selection is retained; select just one GPU before starting.')):foreignGpu?tr('Radiance 需要 AMD 显卡，请更改当前选择。','Radiance requires an AMD GPU; change the selected device.'):!order.length?tr('请至少选择一张显卡','Select at least one GPU'):'';
+        const selectedVendor=id=>info.gpus.find(g=>g.uuid===id)?.vendor?.toLowerCase()||'';
+        const workerGpuBackend=(l||poly)&&workerContract?.backend===b?workerContract?.worker?.gpu_backend:null;
+        const foreignRad=rad&&order.some(id=>{const v=selectedVendor(id);return v&&v!=='amd';});
+        const foreignHip=workerGpuBackend==='hip'&&order.some(id=>{const v=selectedVendor(id);return v&&v!=='amd';});
+        const foreignCuda=workerGpuBackend==='cuda'&&order.some(id=>{const v=selectedVendor(id);return v&&v!=='nvidia';});
+        const foreignGpu=foreignRad||foreignHip||foreignCuda;
+        const foreignReason=foreignRad?tr('Radiance 需要 AMD 显卡，请更改当前选择。','Radiance requires an AMD GPU; change the selected device.'):
+          foreignHip?tr('当前为 AMD HIP 后端，需要 AMD 显卡，请更改当前选择。','This AMD HIP worker requires an AMD GPU; change the selected device.'):
+          foreignCuda?tr('当前为 NVIDIA CUDA 后端，需要 NVIDIA 显卡，请更改当前选择。','This NVIDIA CUDA worker requires an NVIDIA GPU; change the selected device.'):'';
+        const reason=tooMany?(rad?tr(`当前后端最多支持 ${maxDevices} 张显卡。请调整选择后启动。`,`This backend supports up to ${maxDevices} GPUs. Adjust the selection before starting.`):tr('当前后端仅接入单卡。已保留原选择，请只勾选一张显卡后再启动。','This backend currently exposes one GPU. Your selection is retained; select just one GPU before starting.')):foreignGpu?foreignReason:!order.length?tr('请至少选择一张显卡','Select at least one GPU'):'';
         gpuLimit.textContent=reason;gpuLimit.hidden=!reason;gpuLimit.classList.toggle('l-error',tooMany||foreignGpu);
         checks[0].setCustomValidity(reason);choices.setAttribute('aria-invalid',String(!!reason));drawOrder();
       }
       gpu.addEventListener('change',()=>{order=Array.from(gpu.selectedOptions).map(option=>option.value);sync();});sync();gpu.after(choices);box.append(ordered,gpuLimit);
       refreshGpuOrder=drawOrder;
+      refreshGpuValidation=sync;
     }
     field(fields,p,'Context','最大上下文 · tokens','Context limit · tokens','number');
     const outputLimit=field(fields,p,'MaxTokens','默认最大输出 · tokens','Default output limit · tokens','number',null,['聊天请求可以覆盖默认输出预算。温度、top-p 等采样参数由聊天请求设置。','Chat requests can override the default output budget. Temperature, top-p and other sampling controls are set by chat requests.']);
@@ -2567,9 +2732,11 @@
     // Switching between the embedded head and an external drafter should
     // not pass a safetensors file to MTP, or a GGUF to DFlash2.
     const polyDraftPaths=new Map();
+    if(poly)activePolyDraftPaths=polyDraftPaths;
     let lastPolyDraftKind=specMode.value==='dflash2'?'safetensors':'gguf';
     specMode.addEventListener('change',()=>{
       polyAutoSpecMode='';
+      if(l){llamaSpecManuallySet=true;llamaAutoSpecMode='';}
       if(poly){
         const file=root.querySelector('[data-param=DraftModel]');
         if(file){
@@ -2615,7 +2782,10 @@
       }
     });
     const draftModel=field(panels[1],p,'DraftModel',poly?'草稿模型文件':'草稿模型 GGUF',poly?'Draft model file':'Draft model GGUF','text',null,
-      poly?['Qwen4 DFlash2 请选择与 config.json 同目录的 model.safetensors。仅支持 CUDA、1–8 路并发、传统召回、Q8_0 KV 和纯文本。其他草稿模式请选择匹配的 GGUF。','For Qwen4 DFlash2 select model.safetensors beside config.json. Use CUDA, 1–8 requests, legacy recall, Q8_0 KV and text only. Other draft methods use GGUF.']:['Inkling 2 Mini dSpark、Gemma 4 Guess 和 llama.cpp DFlash2 需要配套草稿 GGUF；Qwen4 / Qwen3.5 MoE 选填外部同架构 MTP GGUF 时将忽略模型自带 MTP 头。','Inkling 2 Mini dSpark, Gemma 4 Guess and llama.cpp DFlash2 require matching draft GGUFs; on Qwen4 / Qwen3.5 MoE an optional homogeneous MTP GGUF overrides the embedded MTP head.'],n||rad);
+      poly?['Qwen4 DFlash2 请选择与 config.json 同目录的 model.safetensors。仅支持 CUDA、1–8 路并发、传统召回、Q8_0 KV 和纯文本。其他草稿模式请选择匹配的 GGUF。','For Qwen4 DFlash2 select model.safetensors beside config.json. Use CUDA, 1–8 requests, legacy recall, Q8_0 KV and text only. Other draft methods use GGUF.']:
+      l?['llama.cpp DFlash2 需要配套的 DFlash2 草稿 GGUF；若同目录存在唯一匹配的 dflash*.gguf 会自动发现并填入。使用外部 MTP GGUF 时也可在此指定。','llama.cpp DFlash2 requires a matching DFlash2 draft GGUF (auto-detected when a unique compatible dflash*.gguf sits beside the model). You may also specify an external MTP draft GGUF here.']:
+      ['此后端使用模型内置草稿组件，无需外部草稿 GGUF。','This backend uses embedded draft weights and does not require an external draft GGUF.'],n||rad);
+    if(l)draftModel.addEventListener('input',()=>{if(draftModel.value!==llamaAutoDraftModel)llamaAutoDraftModel='';});
     if(!n&&!rad&&hasPickerButton()){
       const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-draft':''},tr('选择文件','Choose file'));row.append(choose);
       choose.onclick=async()=>{
@@ -2700,9 +2870,10 @@
     if(p.ThinkingMode==='default')thinking.options[0].disabled=true;
     const thinkingBudget=field(panels[3],p,'ThinkingBudget','默认思考预算 · tokens','Default thinking budget · tokens','number',null,(poly||l)?['0：根据输出上限自动给答案留空间；正数：思考 token 上限，也受总输出预算约束。','0: automatically reserve answer space within the output limit. Positive values cap reasoning tokens, subject to the total output budget.']:['0：不设置单独的思考限额，仍受总输出预算约束。正数：思考 token 上限。','0: no separate reasoning cap; the total output budget still applies. Positive values cap reasoning tokens.']);
     thinkingBudget.required=true;
-    field(panels[3],p,'ReasoningEffort','默认思考强度（可选）','Default reasoning effort (optional)','text',[
+    const effortSelect=field(panels[3],p,'ReasoningEffort','默认思考强度（可选）','Default reasoning effort (optional)','text',[
       ...(!poly?[['',tr('不设置强度','No effort override')]]:[]),...(poly?['low','medium','xhigh']:rad?['low','medium','high','xhigh','max']:['minimal','low','medium','high','xhigh','max']).map(x=>[x,x])
     ],['默认思考强度，具体支持取决于模型；与思考 token 预算分别设置。','Default reasoning effort; supported levels depend on the model. Separate from the thinking-token budget.']);
+    effortSelect.addEventListener('change',()=>{effortManuallySet=true;effortApplyDefault=false;});
     if(n){
       const preserve=field(panels[3],{PreserveThinking:p.PreserveThinking===true?'true':'false'},'PreserveThinking','保留历史思考','Preserve previous reasoning','text',[['true',tr('开启','On')],['false',tr('关闭','Off')]],['控制后续提示是否保留已结束轮次的思考内容。聊天请求可单独覆盖。','Control whether later prompts retain reasoning from finished turns. A chat request can override it.']);preserve.dataset.booleanSelect='true';
       panels[3].append(make('p',{class:'l-error l-wide','data-thinking-worker-warning':'',role:'status',hidden:''}));
@@ -2731,6 +2902,9 @@
     if(poly){
       visionBox.addEventListener('change',()=>{polyAutoVision=false;polyVisionManuallySet=true;});
       visionResField.addEventListener('change',()=>{polyVisionManuallySet=true;});
+    }
+    if(l){
+      visionBox.addEventListener('change',()=>{llamaVisionManuallySet=true;});
     }
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
@@ -2889,7 +3063,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
-        polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
+        polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}
     };

@@ -1069,8 +1069,11 @@ class Controller:
                                     limited = True; reasons.add('depth')
                                     locations[location]['status'] = 'partial'
                             elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in other:
-                                # Auxiliary vision projectors and non-first GGUF shards aren't standalone models.
+                                # Auxiliary vision projectors, standalone draft GGUFs and non-first shards aren't main models.
                                 if re.search(r'(?:mmproj|projector)', entry.name, re.I):
+                                    continue
+                                actual_suffix = Path(entry.name).suffix.lower()
+                                if actual_suffix == '.gguf' and re.match(r'^(?:dflash2?|mtp|dspark)(?:[-_.]|$)', entry.name, re.I):
                                     continue
                                 shard = re.search(r'-(\d{5})-of-\d{5}\.gguf$', entry.name, re.I)
                                 if shard and shard[1] != '00001':
@@ -1080,7 +1083,6 @@ class Controller:
                                 file_stat = os.stat(entry.path, follow_symlinks=False)
                                 key = ((file_stat.st_dev, file_stat.st_ino) if file_stat.st_ino
                                        else os.path.normcase(entry.path))
-                                actual_suffix = Path(entry.name).suffix.lower()
                                 if actual_suffix != suffix:
                                     other[actual_suffix].add(key)
                                     continue
@@ -1544,6 +1546,7 @@ class Controller:
                         if arch == 'qwen4exp' and worker.get('qwen4_dflash2') is not True:
                             report['features']['dflash2'] = 'unsupported'
                             if parameters.get('SpeculativeMode') == 'dflash2':
+                                report.update(status='blocked', can_start=False)
                                 report['checks'].append({
                                     'code': 'poly_dflash2_worker', 'layer': 'worker', 'status': 'error',
                                     'zh': '当前 PolyStrata worker 不支持 Qwen4 DFlash2，请选择新版 CUDA worker',
@@ -1594,6 +1597,28 @@ class Controller:
                             report['checks'].insert(compat_idx, cap_check)
                         else:
                             report['checks'].append(cap_check)
+            elif parameters.get('Backend') == 'llamacpp' and parameters.get('Worker') and any(
+                    c.get('code') == 'llama_qwen4_unsupported' for c in report.get('checks', [])):
+                try:
+                    probe_env = self._polystrata_probe_env(parameters)
+                    worker = (self.worker_capabilities(parameters['Worker'], 'llamacpp', probe_env)
+                              if probe_env else self.worker_capabilities(parameters['Worker'], 'llamacpp'))
+                    probed = isinstance(worker, dict) and bool(worker)
+                except (OSError, ValueError):
+                    worker = {}
+                    probed = False
+                if probed:
+                    declared = worker.get('model_architectures')
+                    if isinstance(declared, list) and 'qwen4exp' in declared:
+                        kept = [c for c in report.get('checks', []) if c.get('code') != 'llama_qwen4_unsupported']
+                        if len(kept) != len(report.get('checks', [])):
+                            report['checks'] = kept
+                            if any(c.get('status') == 'error' for c in kept):
+                                report.update(status='blocked', can_start=False)
+                            elif any(c.get('status') == 'warning' for c in kept):
+                                report.update(status='warning', can_start=True)
+                            else:
+                                report.update(status='ready', can_start=True)
             return report
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return unchecked('Inspector unavailable or timed out; retry or attempt launch')

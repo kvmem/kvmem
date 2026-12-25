@@ -14,16 +14,25 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import model_health as health
 
 
-def gguf(path, *, meta=None, tensor='weight', kind=0, offset=0, payload=b'\0'*4, columns=1):
+def gguf(path, *, meta=None, tensor='weight', tensors=None, kind=0, offset=0, payload=b'\0'*4, columns=1):
     def string(s):
         raw = s.encode('utf-8'); return struct.pack('<Q', len(raw)) + raw
     metadata = {'general.architecture':'qwen35', **(meta or {})}
-    raw = struct.pack('<4sIQQ', b'GGUF', 3, 1, len(metadata))
+    names = list(tensors) if tensors is not None else [tensor]
+    raw = struct.pack('<4sIQQ', b'GGUF', 3, len(names), len(metadata))
     for key, value in metadata.items():
         raw += string(key)
         raw += struct.pack('<I', 8) + string(value) if isinstance(value, str) else struct.pack('<IQ', 10, value)
-    raw += string(tensor) + struct.pack('<IQIQ', 1, columns, kind, offset)
-    raw += b'\0' * (-len(raw) % 32) + payload
+    if tensors is None:
+        raw += string(names[0]) + struct.pack('<IQIQ', 1, columns, kind, offset)
+        raw += b'\0' * (-len(raw) % 32) + payload
+    else:
+        stride = max(32, ((len(payload) + 31) // 32) * 32)
+        for index, name in enumerate(names):
+            raw += string(name) + struct.pack('<IQIQ', 1, columns, kind, index * stride)
+        raw += b'\0' * (-len(raw) % 32)
+        for _ in names:
+            raw += payload + b'\0' * (stride - len(payload))
     path.write_bytes(raw)
 
 
@@ -1247,8 +1256,13 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         map_report = self.inspect(map_model, 'llamacpp')
         self.assertEqual(map_report['model']['reasoning_efforts'], ['low', 'medium', 'high', 'xhigh'])
         self.assertEqual(map_report['model']['reasoning_effort_source'], 'template')
-        self.assertEqual(map_report['model']['default_reasoning_effort'], 'medium')
+        self.assertEqual(map_report['model']['default_reasoning_effort'], 'xhigh')
         self.assertEqual(map_report['model']['reasoning_effort_coeffs'], {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512})
+
+        # Effort map without explicit default() still falls back to medium
+        map_no_default = "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+        gguf(map_model, meta={'general.architecture': 'qwen3moe', 'tokenizer.chat_template': map_no_default})
+        self.assertEqual(self.inspect(map_model, 'llamacpp')['model']['default_reasoning_effort'], 'medium')
 
         # Conditional template with default('high', true)
         cond_tpl = (
@@ -1298,7 +1312,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         q4_with_mtp = self.root / 'qwen4-embedded.gguf'
         gguf(q4_with_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 41,
                                 'qwen4exp.nextn_predict_layers': 1},
-             tensor='blk.40.nextn.eh_proj.weight')
+             tensors=('blk.0.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
         for name, tensor_name in (('q4-mtp-blk40.gguf', 'blk.40.nextn.eh_proj.weight'),
                                   ('q4-mtp-blk0.gguf', 'blk.0.nextn.eh_proj.weight')):
             ext = self.root / name
@@ -1331,7 +1345,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         q35_model = self.root / 'q35.gguf'
         gguf(q35_model, meta={'general.architecture': 'qwen35moe', 'qwen35moe.block_count': 41,
                               'qwen35moe.nextn_predict_layers': 1},
-             tensor='blk.40.nextn.eh_proj.weight')
+             tensors=('blk.0.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
         q35_ext = self.root / 'q35-mtp.gguf'
         gguf(q35_ext, meta={'general.architecture': 'qwen35moe'}, tensor='blk.0.nextn.eh_proj.weight')
         ok_q35 = self.inspect(q35_model, 'polystrata', KvType='q8_0', SpeculativeMode='mtp', DraftTokens=2,
@@ -1422,7 +1436,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         q4_with_mtp = self.root / 'qwen4-mtp.gguf'
         gguf(q4_with_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
                                 'qwen4exp.block_count': 41, 'qwen4exp.nextn_predict_layers': 1},
-             tensor='blk.40.nextn.eh_proj.weight')
+             tensors=('blk.0.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
         q4_no_mtp = self.root / 'qwen4-plain.gguf'
         gguf(q4_no_mtp, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
                               'qwen4exp.block_count': 40})
@@ -1566,6 +1580,227 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertTrue(ambig['can_start'], ambig)
         self.assertEqual(ambig['features']['vision'], 'external')
         self.assertFalse(ambig['model'].get('vision_auto_ready'))
+
+    def test_companion_draft_and_mmproj_blocked_as_main_model_and_no_self_match(self):
+        # 1. mmproj / clip selected as Model is blocked and NEVER self-matches when Vision=True
+        mmproj = self.root / 'mmproj-F16.gguf'
+        gguf(mmproj, meta={'general.architecture': 'clip', 'general.type': 'mmproj',
+                           'clip.has_vision_encoder': 1, 'clip.vision.projection_dim': 2048})
+        for backend in ('llamacpp', 'polystrata'):
+            for vision in (False, True):
+                res = self.inspect(mmproj, backend, Vision=vision)
+                self.assertFalse(res['can_start'], (backend, vision, res))
+                self.assertEqual(res['status'], 'blocked')
+                codes = {c['code'] for c in res['checks'] if c['status'] == 'error'}
+                self.assertIn('model_is_mmproj', codes)
+                self.assertNotIn('projector_pair', {c['code'] for c in res['checks']})
+                self.assertFalse(res['model'].get('vision_auto_ready'))
+
+        # 2. dflash draft selected as Model is blocked
+        df = self.root / 'dflash-glimmer.gguf'
+        gguf(df, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656})
+        for backend in ('llamacpp', 'polystrata'):
+            res = self.inspect(df, backend)
+            self.assertFalse(res['can_start'])
+            self.assertIn('model_is_draft', {c['code'] for c in res['checks'] if c['status'] == 'error'})
+            self.assertFalse(res['model'].get('vision_auto_ready'))
+
+        # 3. External nextn-only MTP GGUF (even WITH token_embd.weight & output.weight, like mtp-Qwen4) is blocked
+        mtp_only = self.root / 'mtp-Qwen4-35B-A3B-Q8_0.gguf'
+        gguf(mtp_only, meta={'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 41,
+                             'qwen4exp.nextn_predict_layers': 1},
+             tensors=('token_embd.weight', 'output.weight', 'blk.40.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
+        for backend in ('llamacpp', 'polystrata'):
+            res = self.inspect(mtp_only, backend, KvType='q8_0')
+            self.assertFalse(res['can_start'], (backend, res))
+            self.assertIn('model_is_mtp_draft', {c['code'] for c in res['checks'] if c['status'] == 'error'})
+            self.assertFalse(res['model'].get('vision_auto_ready'))
+            self.assertNotIn('dmtp_dir', res['model'])
+
+    def test_exl3_trellis_flagged_and_blocked_on_polystrata(self):
+        exl3_glim = self.root / 'glimmer-exl3.gguf'
+        gguf(exl3_glim, meta={'general.architecture': 'muse-glimmer'}, tensor='blk.0.attn_q.weight',
+             kind=152, columns=16, payload=b'\0' * 7)
+        llama_res = self.inspect(exl3_glim, 'llamacpp')
+        self.assertTrue(llama_res['can_start'], llama_res)
+        self.assertTrue(llama_res['model']['exl3_trellis'])
+
+        exl3_q4 = self.root / 'qwen4-exl3.gguf'
+        gguf(exl3_q4, meta={'general.architecture': 'qwen4exp'}, tensor='blk.0.attn_q.weight',
+             kind=152, columns=16, payload=b'\0' * 7)
+        poly_res = self.inspect(exl3_q4, 'polystrata', KvType='q8_0')
+        self.assertFalse(poly_res['can_start'])
+        self.assertEqual(poly_res['status'], 'blocked')
+        self.assertTrue(poly_res['model']['exl3_trellis'])
+        self.assertIn('poly_exl3_unsupported', {c['code'] for c in poly_res['checks'] if c['status'] == 'error'})
+
+        plain = self.root / 'glimmer-plain.gguf'
+        gguf(plain, meta={'general.architecture': 'muse-glimmer'})
+        self.assertFalse(self.inspect(plain, 'llamacpp')['model']['exl3_trellis'])
+
+        # qwen4exp and tokenizer.ggml.pre='qwen4' are blocked on llamacpp with guidance to use PolyStrata
+        q4_arch = self.root / 'qwen4-llama.gguf'
+        gguf(q4_arch, meta={'general.architecture': 'qwen4exp'})
+        q4_pre = self.root / 'qwen4-pretok.gguf'
+        gguf(q4_pre, meta={'general.architecture': 'qwen35moe', 'tokenizer.ggml.pre': 'qwen4'})
+        for path in (q4_arch, q4_pre):
+            blk = self.inspect(path, 'llamacpp')
+            self.assertFalse(blk['can_start'], blk)
+            self.assertEqual(blk['status'], 'blocked')
+            self.assertIn('llama_qwen4_unsupported', {c['code'] for c in blk['checks'] if c['status'] == 'error'})
+
+    def test_polystrata_unsupported_arch_vision_auto_ready_dmtp_and_dflash2_mtp_prefix(self):
+        glim_dir = self.root / 'glim_poly'
+        glim_dir.mkdir()
+        glim = glim_dir / 'glimmer.gguf'
+        gguf(glim, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656})
+        proj = glim_dir / 'mmproj-glimmer.gguf'
+        gguf(proj, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
+                         'clip.vision.projector_type': 'muse-glimmer-1.5', 'clip.vision.projection_dim': 6656})
+        wdir = self.root / 'poly_cuda'; wdir.mkdir()
+        worker = wdir / 'strata-poly.exe'; worker.write_bytes(b'w')
+        (wdir / 'strata-vision.exe').write_bytes(b'v')
+        # Unsupported PolyStrata arch must NEVER report vision_auto_ready=True
+        res = self.inspect(glim, 'polystrata', Worker=str(worker), Vision=False)
+        self.assertFalse(res['model'].get('vision_auto_ready'))
+        self.assertEqual(res['features']['vision'], 'external')
+        # DMTP on unsupported arch outside poly_kv must emit poly_dmtp_arch_unsupported
+        dmtp_res = self.inspect(glim, 'polystrata', SpeculativeMode='dmtp', DmtpDir='auto')
+        self.assertFalse(dmtp_res['can_start'])
+        self.assertIn('poly_dmtp_arch_unsupported', {c['code'] for c in dmtp_res['checks'] if c['status'] == 'error'})
+        # validate_polystrata_dflash2 must reject DMTP checkpoint (mtp_prefix=true)
+        dmtp_sf = self.root / 'dmtp_as_df2.safetensors'
+        header = json.dumps({'fc.weight': {'shape': [2048, 10240], 'data_offsets': [0, 4]}}).encode()
+        dmtp_sf.write_bytes(len(header).to_bytes(8, 'little') + header + bytes(4))
+        (self.root / 'config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'], 'hidden_size': 2048, 'block_size': 8,
+            'dflash_config': {'target_layer_ids': [0, 10, 20, 30, 39], 'mtp_prefix': True, 'mtp': True},
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'DMTP'):
+            health.validate_polystrata_dflash2('qwen4exp', {'qwen4exp.embedding_length': 2048, 'qwen4exp.block_count': 41}, dmtp_sf)
+
+    def test_llamacpp_auto_discovery_and_speculative_validation(self):
+        glim_dir = self.root / 'glim_llama'
+        glim_dir.mkdir()
+        glim = glim_dir / 'Muse-Glimmer.gguf'
+        gguf(glim, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656})
+        df_ok = glim_dir / 'dflash-Muse-Glimmer-Q4_K.gguf'
+        gguf(df_ok, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656})
+        proj_ok = glim_dir / 'mmproj-Muse-Glimmer.gguf'
+        gguf(proj_ok, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1, 'clip.vision.projection_dim': 6656})
+
+        # Passive auto-discovery: vision_auto_ready=True, dflash_auto_path=df_ok, mtp='absent'
+        base = self.inspect(glim, 'llamacpp', Vision=False, SpeculativeMode='none')
+        self.assertTrue(base['can_start'], base)
+        self.assertIs(base['model']['vision_auto_ready'], True)
+        self.assertEqual(base['model']['dflash_auto_path'], str(df_ok.resolve()))
+        self.assertEqual(base['features']['mtp'], 'absent')
+        self.assertEqual(base['model']['mtp'], 'absent')
+
+        # MTP on non-MTP model without draft blocks with llama_mtp_absent
+        bad_mtp = self.inspect(glim, 'llamacpp', SpeculativeMode='mtp', DraftTokens=3)
+        self.assertFalse(bad_mtp['can_start'])
+        self.assertIn('llama_mtp_absent', {c['code'] for c in bad_mtp['checks'] if c['status'] == 'error'})
+
+        # DFlash2 without DraftModel blocks with llama_dflash2_draft_missing
+        missing_df = self.inspect(glim, 'llamacpp', SpeculativeMode='dflash2', DraftTokens=5)
+        self.assertFalse(missing_df['can_start'])
+        self.assertIn('llama_dflash2_draft_missing', {c['code'] for c in missing_df['checks'] if c['status'] == 'error'})
+
+        # DFlash2 with matching draft passes
+        good_df = self.inspect(glim, 'llamacpp', SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(df_ok))
+        self.assertTrue(good_df['can_start'], good_df)
+        self.assertIn('llama_dflash2_draft', {c['code'] for c in good_df['checks'] if c['status'] == 'pass'})
+
+        # DFlash2 with wrong dim, wrong arch, or mmproj blocks
+        df_bad_dim = self.root / 'dflash-bad-dim.gguf'
+        gguf(df_bad_dim, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048})
+        r_dim = self.inspect(glim, 'llamacpp', SpeculativeMode='dflash2', DraftModel=str(df_bad_dim))
+        self.assertFalse(r_dim['can_start'])
+        self.assertIn('llama_dflash2_dim_mismatch', {c['code'] for c in r_dim['checks'] if c['status'] == 'error'})
+
+        r_clip = self.inspect(glim, 'llamacpp', SpeculativeMode='dflash2', DraftModel=str(proj_ok))
+        self.assertFalse(r_clip['can_start'])
+        self.assertIn('llama_draft_is_mmproj', {c['code'] for c in r_clip['checks'] if c['status'] == 'error'})
+
+        ext_mtp = self.root / 'mtp-q35.gguf'
+        gguf(ext_mtp, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048,
+                            'qwen35moe.nextn_predict_layers': 1}, tensor='blk.40.nextn.eh_proj.weight')
+        r_wrong_arch = self.inspect(glim, 'llamacpp', SpeculativeMode='dflash2', DraftModel=str(ext_mtp))
+        self.assertFalse(r_wrong_arch['can_start'])
+        self.assertIn('llama_dflash2_draft_arch', {c['code'] for c in r_wrong_arch['checks'] if c['status'] == 'error'})
+
+        # MTP mode with dflash draft blocks; matching external MTP on supported llamacpp arch (qwen35moe) passes
+        q35_dir = self.root / 'q35_llama'; q35_dir.mkdir()
+        q35 = q35_dir / 'qwen35.gguf'
+        gguf(q35, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048,
+                        'qwen35moe.nextn_predict_layers': 1},
+             tensors=('blk.0.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
+        q35_plain = self.inspect(q35, 'llamacpp', Vision=False, SpeculativeMode='mtp', DraftTokens=3)
+        self.assertTrue(q35_plain['can_start'], q35_plain)
+        self.assertIs(q35_plain['model']['vision_auto_ready'], False)
+        self.assertIsNone(q35_plain['model']['dflash_auto_path'])
+        self.assertEqual(q35_plain['model']['mtp'], 'present')
+
+        r_mtp_df = self.inspect(q35, 'llamacpp', SpeculativeMode='mtp', DraftModel=str(df_ok))
+        self.assertFalse(r_mtp_df['can_start'])
+        self.assertIn('llama_mtp_draft_is_dflash', {c['code'] for c in r_mtp_df['checks'] if c['status'] == 'error'})
+
+        r_mtp_ok = self.inspect(q35, 'llamacpp', SpeculativeMode='mtp', DraftModel=str(ext_mtp))
+        self.assertTrue(r_mtp_ok['can_start'], r_mtp_ok)
+        self.assertEqual(r_mtp_ok['features']['mtp'], 'external')
+        self.assertIn('llama_mtp_draft', {c['code'] for c in r_mtp_ok['checks'] if c['status'] == 'pass'})
+
+    def test_console_inspect_model_poly_dflash2_worker_blocks_and_llama_qwen4_compat(self):
+        spec = importlib.util.spec_from_file_location('health_console_ext', ROOT / 'scripts/local-console.py')
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        controller = console.Controller(ROOT, self.root / 'state_ext', 18298)
+        controller.backends = ['polystrata', 'llamacpp']
+        worker = self.root / 'strata-poly.exe'; worker.write_bytes(b'fixture')
+        q4 = self.root / 'q4.gguf'
+        gguf(q4, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048, 'qwen4exp.block_count': 41})
+        # Valid DFlash2 safetensors fixture
+        sf = self.root / 'valid_df2.safetensors'
+        header = json.dumps({'fc.weight': {'shape': [2048, 10240], 'data_offsets': [0, 4]}}).encode()
+        sf.write_bytes(len(header).to_bytes(8, 'little') + header + bytes(4))
+        (self.root / 'config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'], 'hidden_size': 2048, 'block_size': 8,
+            'dflash_config': {'target_layer_ids': [0, 10, 20, 30, 39]},
+        }), encoding='utf-8')
+
+        # 1. poly_dflash2_worker error MUST set status='blocked', can_start=False
+        df_report = self.inspect(q4, 'polystrata', KvType='q8_0', SpeculativeMode='dflash2', DraftModel=str(sf))
+        self.assertTrue(df_report['can_start'], df_report)
+        hip_caps = {'model_architectures': ['qwen4exp'], 'model_kv_formats': {'qwen4exp': ['f16', 'q8_0']}, 'qwen4_dflash2': False}
+        with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(df_report))), \
+             patch.object(controller, 'worker_capabilities', return_value=hip_caps):
+            blocked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                'Backend': 'polystrata', 'Model': str(q4), 'Worker': str(worker), 'KvType': 'q8_0',
+                'SpeculativeMode': 'dflash2', 'DraftModel': str(sf),
+            }})
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertFalse(blocked['can_start'])
+        self.assertIn('poly_dflash2_worker', {c['code'] for c in blocked['checks'] if c['status'] == 'error'})
+
+        # 2. llamacpp blocks qwen4exp by default, and allows it if a future worker advertises model_architectures=['qwen4exp']
+        q4_llama_rep = self.inspect(q4, 'llamacpp')
+        self.assertFalse(q4_llama_rep['can_start'])
+        with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(q4_llama_rep))), \
+             patch.object(controller, 'worker_capabilities', return_value={'backend': 'llamacpp'}):
+            still_blocked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                'Backend': 'llamacpp', 'Model': str(q4), 'Worker': str(worker),
+            }})
+        self.assertFalse(still_blocked['can_start'])
+        self.assertIn('llama_qwen4_unsupported', {c['code'] for c in still_blocked['checks'] if c['status'] == 'error'})
+        with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(q4_llama_rep))), \
+             patch.object(controller, 'worker_capabilities', return_value={'backend': 'llamacpp', 'model_architectures': ['qwen4exp']}):
+            future_ok = controller.inspect_model({'schema_version': 1, 'parameters': {
+                'Backend': 'llamacpp', 'Model': str(q4), 'Worker': str(worker),
+            }})
+        self.assertTrue(future_ok['can_start'], future_ok)
+        self.assertEqual(future_ok['status'], 'ready')
+        self.assertNotIn('llama_qwen4_unsupported', {c['code'] for c in future_ok['checks']})
 
 
 if __name__ == '__main__':

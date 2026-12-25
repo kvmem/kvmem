@@ -288,9 +288,9 @@ module.exports = async function settingsChecks({browser,base,info}) {
   assert.equal(await field('Mmproj').inputValue(),manual,'late picker cannot overwrite a newer manual path');
   assert.equal((await preview()).Mmproj,manual,'newer path reaches launch preview');
   await delayedProjector(()=>setFieldInert('Model','C:/models/new-model.gguf'));
-  assert.equal(await field('Mmproj').inputValue(),manual,'a projector chosen for an old model cannot replace the current path');
+  assert.equal(await field('Mmproj').inputValue(),'','switching models clears the previous projector and rejects the late picker');
   await saved();await page.reload();await field('Mmproj').waitFor({state:'attached'});
-  assert.equal(await field('Mmproj').inputValue(),manual,'newer manual path survives reload after the late response');
+  assert.equal(await field('Mmproj').inputValue(),'','cleared projector survives reload after the late response');
   await field('Backend').selectOption('ninfer');
   assert.equal(await field('BlockTokens').count(),0,'block switch is PolyStrata only');
   await field('Model').fill('C:/models/ui fixture.ninfer');

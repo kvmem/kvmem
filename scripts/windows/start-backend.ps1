@@ -560,8 +560,8 @@ if ($Backend -eq 'ninfer') {
         if (!$Mmproj) {
             $folder = Split-Path -Parent $Model
             $stem = [IO.Path]::GetFileNameWithoutExtension($Model)
-            $exact = @(@((Join-Path $folder "$stem-mmproj.gguf"), (Join-Path $folder "mmproj-$stem.gguf")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
-            $candidates = @(if ($exact.Count) { $exact } else { Get-ChildItem -LiteralPath $folder -File -Filter '*mmproj*.gguf' | ForEach-Object { $_.FullName } })
+            $exact = @(@((Join-Path $folder "$stem-mmproj.gguf"), (Join-Path $folder "mmproj-$stem.gguf")) | Where-Object { $_ -ne $Model -and (Test-Path -LiteralPath $_ -PathType Leaf) })
+            $candidates = @(if ($exact.Count) { $exact } else { Get-ChildItem -LiteralPath $folder -File -Filter '*mmproj*.gguf' | Where-Object { $_.FullName -ne $Model } | ForEach-Object { $_.FullName } })
             if ($candidates.Count -ne 1) { throw 'Vision requires -Mmproj: no unique adjacent projector was found; select the matching GGUF explicitly' }
             $Mmproj = $candidates[0]
         }

@@ -407,8 +407,9 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         if p['Vision']:
             model = Path(p['Model'])
             if not p.get('Mmproj'):
-                exact = [model.parent / (model.stem + '-mmproj.gguf'), model.parent / ('mmproj-' + model.stem + '.gguf')]
-                candidates = [path for path in exact if path.is_file()] or list(model.parent.glob('*mmproj*.gguf'))
+                exact = [path for path in (model.parent / (model.stem + '-mmproj.gguf'), model.parent / ('mmproj-' + model.stem + '.gguf'))
+                         if path.resolve() != model.resolve() and path.is_file()]
+                candidates = exact or [path for path in model.parent.glob('*mmproj*.gguf') if path.resolve() != model.resolve()]
                 if len(candidates) != 1:
                     raise ValueError('Vision requires Mmproj: no unique adjacent projector was found')
                 p['Mmproj'] = str(candidates[0])
