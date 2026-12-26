@@ -207,7 +207,7 @@ let browser;
     assert.match(await page.locator('[data-preset=ninfer-layerwise]').textContent(), /分层召回（实验）/);
     await f('Backend').selectOption('llamacpp');
     assert.equal(await page.locator('[data-preset=llamacpp-layerwise]').count(), 0);
-    assert.deepEqual(await page.locator('[data-preset]').evaluateAll(nodes => nodes.map(n => n.dataset.preset)), ['llamacpp-default']);
+    assert.deepEqual(await page.locator('[data-preset]').evaluateAll(nodes => nodes.map(n => n.dataset.preset)), ['llamacpp-default', 'llamacpp-glimmer-1m']);
 
     assert.deepEqual(errors, []);
     console.log('PASS: Experimental Layerwise labels (CN/EN), llamacpp-layerwise removal, HIP CUDA-only reason, SealKV highlight/cleanup & Tab-0 switch_to_legacy');
