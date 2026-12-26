@@ -104,11 +104,11 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     p.n_batch = opts.n_batch;
     p.n_ubatch = opts.n_ubatch > 0 ? opts.n_ubatch : opts.n_batch;
     if (dflash2) {
-        // DFlash2 only drafts up to block_size (16) tokens per round; inheriting
-        // the target's full ubatch inflates sched_reserve() on the 5-layer draft
-        // graph (FFN + non-causal attention) with no prefill gain. process()
-        // already chunks feature injection by llama_n_ubatch(ctx_dft).
-        int dflash_ubatch = 128;
+        // sched_reserve() already bounds the 5-layer DFlash token-draft graph to
+        // dflash_block_size and reserves feature injection separately, so 512 costs
+        // only ~78 MiB and avoids chunking overhead at the default target -b 512 on
+        // CUDA/ROCm while keeping injection bounded when target -b is raised (1024/2048).
+        int dflash_ubatch = 512;
         if (const char * env = std::getenv("KVMEM_DFLASH_DRAFT_UBATCH")) {
             const int v = std::atoi(env);
             if (v > 0) dflash_ubatch = v;

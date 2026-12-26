@@ -1,0 +1,120 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index dfc8c94..93187b0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -887,11 +887,25 @@ void llama_context::sched_reserve() {
+     int n_inputs_tg        = -1;
+     int n_input_tensors_tg = -1;
+ 
+-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    // DFlash decoders only run the full multi-layer token-draft graph up to
++    // dflash_block_size tokens per sequence; wider batches are exclusively
++    // feature-injection passes (fc + K/V projection, no attention or FFN).
++    // Reserve the token-draft graph at its real block bound and reserve the
++    // injection graph separately at n_ubatch so high-water-mark allocation
++    // covers both without inflating buffers for a never-run wide draft graph.
++    const bool is_dflash_decoder =
++            model.arch == LLM_ARCH_DFLASH &&
++            !cparams.training &&
++            ctx_type_to_graph_type(cparams.ctx_type) != LLM_GRAPH_TYPE_ENCODER &&
++            model.hparams.dflash_block_size > 0;
++    const uint32_t n_tokens_pp = is_dflash_decoder
++            ? std::min(n_tokens, n_seqs * std::max<uint32_t>(model.hparams.dflash_block_size, cparams.n_outputs_max_per_seq))
++            : n_tokens;
++    const uint32_t n_outputs_pp = std::min(n_tokens_pp, cparams.n_outputs_max);
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
++        auto * gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(),
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+         if (!gf) {
+             if (cparams.pipeline_parallel) {
+@@ -902,7 +916,7 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
++                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+@@ -917,6 +931,20 @@ void llama_context::sched_reserve() {
+         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+     }
+ 
++    if (is_dflash_decoder) {
++        std::vector<size_t> inject_sizes(backend_ptrs.size(), 0);
++        auto * gf_inj = graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(),
++                model.no_alloc(), model.no_alloc() ? inject_sizes.data() : nullptr, /*is_embd=*/true);
++        if (!gf_inj) {
++            throw std::runtime_error("failed to allocate compute dflash inject buffers");
++        }
++        if (model.no_alloc()) {
++            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], inject_sizes[i]);
++            }
++        }
++    }
++
+     // reserve with tg (token generation) graph to get the number of splits and nodes
+     if (cparams.training) {
+         // no tg graph for training
+@@ -948,7 +976,7 @@ void llama_context::sched_reserve() {
+                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                 break;
+             default:
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
++                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+         };
+ 
+         if (!gf) {
+@@ -979,7 +1007,7 @@ void llama_context::sched_reserve() {
+ 
+         LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
+                 __func__,
+-                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
++                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens_pp, n_seqs).c_str() : "",
+                 val(n_nodes_pp, n_nodes_tg).c_str(),
+                 val(n_splits_pp, n_splits_tg).c_str(),
+                 val(n_inputs_pp, n_inputs_tg).c_str(),
+@@ -3211,7 +3239,7 @@ static void ubatch_prepare_reserve(
+ }
+ 
+ ggml_cgraph * llama_context::graph_reserve(
+-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
++        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool is_embd) {
+     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
+     GGML_ASSERT(n_outputs >= 1);
+ 
+@@ -3233,6 +3261,17 @@ ggml_cgraph * llama_context::graph_reserve(
+ 
+     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
++    static float dummy_embd = 0.0f;
++    static int32_t dummy_embd_row = 0;
++    if (is_embd) {
++        ubatch.token = nullptr;
++        const ggml_tensor * layer_inp_src = supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
++        if (layer_inp_src != nullptr && layer_inp_src->ne[0] == model.hparams.n_embd_inp_enc()) {
++            ubatch.embd_row = &dummy_embd_row;
++        } else {
++            ubatch.embd = &dummy_embd;
++        }
++    }
+ 
+     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e324c9f..a4c86c3 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -282,7 +282,7 @@ public:
+ 
+     // reserve a graph with a dummy ubatch of the specified size
+     ggml_cgraph * graph_reserve(
+-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
++        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, bool is_embd = false);
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
