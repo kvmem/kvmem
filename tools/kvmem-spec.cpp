@@ -103,6 +103,21 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     p.n_ctx = opts.n_ctx > 0 ? opts.n_ctx : (int) llama_n_ctx(ctx_tgt);
     p.n_batch = opts.n_batch;
     p.n_ubatch = opts.n_ubatch > 0 ? opts.n_ubatch : opts.n_batch;
+    if (dflash2) {
+        // sched_reserve() already bounds the 5-layer DFlash token-draft graph to
+        // dflash_block_size and reserves feature injection separately, so 512 costs
+        // only ~78 MiB and avoids chunking overhead at the default target -b 512 on
+        // CUDA/ROCm while keeping injection bounded when target -b is raised (1024/2048).
+        int dflash_ubatch = 512;
+        if (const char * env = std::getenv("KVMEM_DFLASH_DRAFT_UBATCH")) {
+            const int v = std::atoi(env);
+            if (v > 0) dflash_ubatch = v;
+        }
+        const int min_ub = std::max(16, 1 + std::max(0, opts.n_max));
+        dflash_ubatch = std::max(min_ub, dflash_ubatch);
+        if (p.n_ubatch > dflash_ubatch) p.n_ubatch = dflash_ubatch;
+        if (p.n_batch > p.n_ubatch) p.n_batch = p.n_ubatch;
+    }
     p.n_parallel = 1;
     if (opts.n_threads > 0) p.cpuparams.n_threads = opts.n_threads;
     if (opts.n_threads_batch > 0) p.cpuparams_batch.n_threads = opts.n_threads_batch;

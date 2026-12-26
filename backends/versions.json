@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "9c2c6c3e1093eeb979e8f4a50a900f3bd174dd8e",
+    "patched_tree": "84f23f55b66002b6ca83f57e51d8288fe29445e5",
     "patches": [
       {
         "id": "kvmem",
@@ -193,11 +193,21 @@
         "source": "Eliminate RDNA4 hipBLASLt cold-start stalls (default ROCBLAS_USE_HIPBLASLT=0 on RDNA4 when unset + cublasSgemmStridedBatched for batched F32 on HIP), give DFlash decode-width KV injection a dedicated scheduler/graph slot to eliminate alternating draft/inject rebuild thrashing, and use GPU-side event wait on CUDA/ROCm decode-width DFlash injection."
       },
       {
+        "id": "dflash-split-reserve",
+        "path": "backends/patches/llamacpp-dflash-split-reserve.patch",
+        "sha256": "c5b1ca487bf814e783cb4a70afc3023a6c96c84d67162b82f509ec1560672c0a",
+        "requires": [
+          "rocm-dflash2-perf"
+        ],
+        "after_tree": "175b3a36ab7a7942f8a73e2763cc05b61e93a46f",
+        "source": "Split sched_reserve() for LLM_ARCH_DFLASH decoders so the 5-layer token-draft graph reserves at its true dflash_block_size bound while build_inject() reserves separately at n_ubatch (matching device embd_row input when available), cutting ~790 MiB VRAM at -b 512 and ~3.38 GiB at -b 2048 across CUDA and ROCm."
+      },
+      {
         "id": "qwen4-tokenizer",
         "path": "backends/patches/llamacpp-qwen4-tokenizer.patch",
         "sha256": "03527dac3fd378c1c13d213f7d4956027201bc830e8938c35cbea0e12917ef1c",
         "requires": [],
-        "after_tree": "dc0e97620c92a431c9487c53b28e3ec29046448e",
+        "after_tree": "754bf08741ee4b0232373e34f1c8a813edeece62",
         "source": "Backport the qwen4 pre-tokenizer mapping from ggml-org/llama.cpp 309dc3403ad7ce504ef0dec3d3cae079d08e0616 (Qwen3.5 split rules with ignore_merges)."
       },
       {
@@ -207,7 +217,7 @@
         "requires": [
           "qwen4-tokenizer"
         ],
-        "after_tree": "9c2c6c3e1093eeb979e8f4a50a900f3bd174dd8e",
+        "after_tree": "84f23f55b66002b6ca83f57e51d8288fe29445e5",
         "source": "Use native QSA slots, invalidate stale pools and resolve PLE across gaps. Retain query outputs across equal-shape graph rebuilds."
       }
     ]
@@ -430,7 +440,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -518,7 +528,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",
