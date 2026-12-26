@@ -63,7 +63,10 @@ if($child.ExitCode){throw $errors};$output;$child.Dispose()
         self.assertEqual(p['DraftTokens'],0)
         self.assertFalse(p['AdaptiveMtp']);self.assertEqual(p['NgramDrafts'],0)
         self.assertFalse(p['Vision'])
-        for flag in ('--spec','--draft-tokens','--adaptive-mtp','--ngram-draft-tokens','--vision',
+        # Without an explicit --spec none the worker can select its own drafter.
+        self.assertEqual(argv.count('--spec'), 1)
+        self.assertEqual(argv[argv.index('--spec') + 1], 'none')
+        for flag in ('--draft-tokens','--adaptive-mtp','--ngram-draft-tokens','--vision',
                      '--kvmem-layerwise-mtp-history','--kvmem-sink-tokens','--kvmem-recent-tokens'):
             self.assertNotIn(flag,argv)
 

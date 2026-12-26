@@ -1,0 +1,2675 @@
+{
+  "schema_version": 1,
+  "report": {
+    "title": "NInfer 262K on two RTX 3080 20 GB (sm_86, no P2P): KV budget ladder, drafting, concurrency and long-context recall",
+    "slug": "ninfer-ampere-dual-3080-262k-20261207",
+    "date": "2026-12-07",
+    "status": "final",
+    "measurement_dates": [
+      "2026-11-08",
+      "2026-11-09"
+    ],
+    "pairs_with": [
+      "ninfer-ampere-dual-3080-262k-20261207.md",
+      "../ninfer-ampere-dual-gpu-262k.md"
+    ],
+    "scope": "Decode, drafting, prefill, concurrency, recall and vision measurements taken on one Ampere pair with one self-built binary and one model, plus the KV budget ladder that divides a 262,144-token pool across 1, 2 and 4 lanes.",
+    "conventions": {
+      "numbers_policy": "Only numbers printed in tables.md T1-T11 are carried here; no extra digits are imported from normalized.json. Where a table prints a percentage, it is stored as a fraction (58.5% -> 0.585), which is a unit change, not a rounding change.",
+      "source_format": "`<file>:<line>` matching normalized.json's source_file:source_line. Series B log rows keep the qwen27b-opt/ prefix that normalized.json uses.",
+      "decode_tps": "tok/s, server-side steady state from the response timings block; it excludes queueing, prefill and HTTP overhead.",
+      "end_to_end_tps": "completion_tokens/(wall_s - prompt_ms), reported only where the table prints an end-to-end column.",
+      "acceptance": "fraction of drafted tokens accepted; tokens_per_round is the same counter's other expression, so the two are not independent measurements.",
+      "stat_mean_of_replicates": "the value is the arithmetic mean of the listed repeat records, which are named in `sources`.",
+      "stat_aggregate": "the value is the end-to-end concurrency aggregate: sum of output tokens over the wall clock of the whole request set."
+    }
+  },
+  "hardware": {
+    "gpus": {
+      "model": "NVIDIA GeForce RTX 3080 20 GB",
+      "count": 2,
+      "memory_mib_each": 20480,
+      "compute_capability": "sm_86",
+      "interconnect": "PCIe 4.0 x16",
+      "peer_access": "none"
+    },
+    "driver": "580.196.07",
+    "cpu": "AMD Ryzen Threadripper PRO 5955WX, 32 cores",
+    "ram_gib": 125,
+    "os": "Ubuntu 24.04.5",
+    "notes": [
+      "No peer-to-peer path exists between devices 0 and 1, so cross-card transfers go through host memory.",
+      "A third GPU (a laptop-class RTX A3000) is present in the host and is deliberately excluded with CUDA_VISIBLE_DEVICES; it took no part in any measurement here.",
+      "Device order matters: the first card carries embeddings, the output head, the MTP/DFlash2 heads and the vision tower, which is why an even 0.5/0.5 tensor split is also the tightest one worth using."
+    ]
+  },
+  "binary": {
+    "name": "apps/ninfer-serve",
+    "build_id": "d0da397-dirty",
+    "version_string": "untagged+d0da397-dirty",
+    "size_bytes": 857057888,
+    "sha256": "b09b742644885c41b3890850aa0839d8e68c570263eab20f439efc1afdca068c",
+    "arch": "sm_86",
+    "cuda_architectures": "86",
+    "sm_count": null,
+    "sm_count_note": "not recorded in the evidence set; the only SM fact on record is the sm_86 build target",
+    "build": {
+      "cuda": "13.2 (nvcc 13.2.86)",
+      "gcc": "13.3.0",
+      "cmake": "3.28.3",
+      "ninja": "1.11.1",
+      "CMAKE_CUDA_ARCHITECTURES": "86",
+      "CMAKE_BUILD_TYPE": "Release",
+      "sm_compat_path": "NINFER_SM8X_COMPAT=1 (mma.sync compatibility path for sm_86)"
+    }
+  },
+  "engine_pin": {
+    "upstream_repo": "iamwavecut/ninfer-all",
+    "base_commit": "d0da39796697b79fd08fc570e1781d75943dddb1",
+    "base_commit_date": "2026-10-30",
+    "base_commit_note": "merge of PR #184 dev/tp-share-a4-a8",
+    "patch_series": {
+      "count": 43,
+      "declared_in": "backends/versions.json of the kvmem superproject",
+      "prepared_tree": "10f9fa4feb9191f604e813bb7ec20f9de05e5b2e"
+    },
+    "kvmem_core": {
+      "repo": "kvmem/kvmem",
+      "note": "the KVMem core is built from the same superproject as the engine tree (NINFER_KVMEM_SOURCE_DIR points at the kvmem checkout), so the engine patches and the KVMem runtime are one build, not a pinned release pair"
+    },
+    "upstream_at_authoring": {
+      "repo": "kvmem/kvmem master",
+      "commit": "f2200851c24a2659075616f9585852ec9382ee20",
+      "date": "2026-12-05",
+      "ninfer_base": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
+      "patch_count": 17,
+      "patched_tree": "93c77a2b69f56e14cfbc8b53c65229f788e55218"
+    },
+    "drift_note": "The measured binary is the 43-patch tree, which is older than the current upstream 17-patch tree. The two differ by upstream drift plus a restructured patch series, and upstream also changed several KVMem defaults (sink/recent selection, unified auto keep, Query caps). Re-running the argv in this file on current master will not reproduce these numbers unless those KVMem defaults are pinned explicitly."
+  },
+  "model": {
+    "name": "Qwen3.8-27B-Coder390-EfficientThink-W4A4-W8A8-MTP-DFlash2.ninfer",
+    "size_bytes": 23773675264,
+    "sha256": "cccfbf0ba3ec4e86837e8e6481ec32ee3e10636633e421429f19ea3ea97926e2",
+    "quantization": "NVFP4 W4A4/W8A8 (text + vision + MTP + DFlash2 heads)"
+  },
+  "launch": {
+    "common_flags": [
+      "--devices 0,1",
+      "--tensor-parallel --tensor-attention heads --tensor-split 0.5,0.5",
+      "--max-context 262144 --kv-dtype int8 --gdn-state-fp16",
+      "--spec dflash2 --draft-tokens 7 --lm-head-draft",
+      "--vision --vision-residency cpu --vision-max-merged 1024",
+      "--nvfp4-w4a8-int --embedding-residency host",
+      "--no-thinking --ngram-draft-tokens 0 --device-profile auto"
+    ],
+    "kv_dtype": "int8",
+    "temperature": 0,
+    "streaming": false,
+    "tiers": {
+      "single": {
+        "role": "one session with the full 262K window",
+        "max_concurrency": 1,
+        "kvmem_budget": 245760,
+        "kvmem_gen_reserve": 16384,
+        "kv_capacity": 262144,
+        "kvmem_sessions": 1,
+        "window_per_lane": 262144,
+        "identity": "(245760 + 16384) x 1 = 262144"
+      },
+      "balanced": {
+        "role": "recorded default: two sessions at 131K full-attention each",
+        "max_concurrency": 2,
+        "kvmem_budget": 114688,
+        "kvmem_gen_reserve": 16384,
+        "kv_capacity": 262144,
+        "kvmem_sessions": 2,
+        "window_per_lane": 131072,
+        "identity": "(114688 + 16384) x 2 = 262144"
+      },
+      "throughput": {
+        "role": "four sessions at 61K full-attention each",
+        "max_concurrency": 4,
+        "kvmem_budget": 45056,
+        "kvmem_gen_reserve": 16384,
+        "kv_capacity": 245760,
+        "kvmem_sessions": 4,
+        "window_per_lane": 61440,
+        "identity": "(45056 + 16384) x 4 = 245760",
+        "startup_note": "the 4-lane tier at --kv-capacity 262144 missed by roughly 174 MiB and refused to start, so the pool is 245,760"
+      }
+    },
+    "exact_argv": {
+      "single": {
+        "argv": [
+          "<build>/apps/ninfer-serve",
+          "<model>.ninfer",
+          "--model-id",
+          "qwen3.8-27b-coder390",
+          "--host",
+          "0.0.0.0",
+          "--port",
+          "2363",
+          "--devices",
+          "0,1",
+          "--tensor-parallel",
+          "--tensor-attention",
+          "heads",
+          "--tensor-split",
+          "0.5,0.5",
+          "--max-context",
+          "262144",
+          "--kv-capacity",
+          "262144",
+          "--kv-dtype",
+          "int8",
+          "--gdn-state-fp16",
+          "--spec",
+          "dflash2",
+          "--draft-tokens",
+          "7",
+          "--lm-head-draft",
+          "--vision",
+          "--vision-residency",
+          "cpu",
+          "--vision-max-merged",
+          "1024",
+          "--max-concurrency",
+          "1",
+          "--prefill-chunk",
+          "4096",
+          "--kvmem",
+          "--kvmem-budget",
+          "245760",
+          "--kvmem-gen-reserve",
+          "16384",
+          "--kvmem-host-mib",
+          "32768",
+          "--kvmem-sessions",
+          "1",
+          "--nvfp4-w4a8-int",
+          "--embedding-residency",
+          "host",
+          "--no-thinking",
+          "--ngram-draft-tokens",
+          "0",
+          "--device-profile",
+          "auto"
+        ],
+        "command": "<build>/apps/ninfer-serve <model>.ninfer --model-id qwen3.8-27b-coder390 --host 0.0.0.0 --port 2363 --devices 0,1 --tensor-parallel --tensor-attention heads --tensor-split 0.5,0.5 --max-context 262144 --kv-capacity 262144 --kv-dtype int8 --gdn-state-fp16 --spec dflash2 --draft-tokens 7 --lm-head-draft --vision --vision-residency cpu --vision-max-merged 1024 --max-concurrency 1 --prefill-chunk 4096 --kvmem --kvmem-budget 245760 --kvmem-gen-reserve 16384 --kvmem-host-mib 32768 --kvmem-sessions 1 --nvfp4-w4a8-int --embedding-residency host --no-thinking --ngram-draft-tokens 0 --device-profile auto",
+        "tier_max_concurrency": 1,
+        "placeholders": "<build> is the build directory that holds apps/ninfer-serve; <model> is the .ninfer weights path"
+      },
+      "balanced": {
+        "argv": [
+          "<build>/apps/ninfer-serve",
+          "<model>.ninfer",
+          "--model-id",
+          "qwen3.8-27b-coder390",
+          "--host",
+          "0.0.0.0",
+          "--port",
+          "2363",
+          "--devices",
+          "0,1",
+          "--tensor-parallel",
+          "--tensor-attention",
+          "heads",
+          "--tensor-split",
+          "0.5,0.5",
+          "--max-context",
+          "262144",
+          "--kv-capacity",
+          "262144",
+          "--kv-dtype",
+          "int8",
+          "--gdn-state-fp16",
+          "--spec",
+          "dflash2",
+          "--draft-tokens",
+          "7",
+          "--lm-head-draft",
+          "--vision",
+          "--vision-residency",
+          "cpu",
+          "--vision-max-merged",
+          "1024",
+          "--max-concurrency",
+          "2",
+          "--prefill-chunk",
+          "4096",
+          "--kvmem",
+          "--kvmem-budget",
+          "114688",
+          "--kvmem-gen-reserve",
+          "16384",
+          "--kvmem-host-mib",
+          "32768",
+          "--kvmem-sessions",
+          "2",
+          "--nvfp4-w4a8-int",
+          "--embedding-residency",
+          "host",
+          "--no-thinking",
+          "--ngram-draft-tokens",
+          "0",
+          "--device-profile",
+          "auto"
+        ],
+        "command": "<build>/apps/ninfer-serve <model>.ninfer --model-id qwen3.8-27b-coder390 --host 0.0.0.0 --port 2363 --devices 0,1 --tensor-parallel --tensor-attention heads --tensor-split 0.5,0.5 --max-context 262144 --kv-capacity 262144 --kv-dtype int8 --gdn-state-fp16 --spec dflash2 --draft-tokens 7 --lm-head-draft --vision --vision-residency cpu --vision-max-merged 1024 --max-concurrency 2 --prefill-chunk 4096 --kvmem --kvmem-budget 114688 --kvmem-gen-reserve 16384 --kvmem-host-mib 32768 --kvmem-sessions 2 --nvfp4-w4a8-int --embedding-residency host --no-thinking --ngram-draft-tokens 0 --device-profile auto",
+        "tier_max_concurrency": 2,
+        "placeholders": "<build> is the build directory that holds apps/ninfer-serve; <model> is the .ninfer weights path"
+      },
+      "throughput": {
+        "argv": [
+          "<build>/apps/ninfer-serve",
+          "<model>.ninfer",
+          "--model-id",
+          "qwen3.8-27b-coder390",
+          "--host",
+          "0.0.0.0",
+          "--port",
+          "2363",
+          "--devices",
+          "0,1",
+          "--tensor-parallel",
+          "--tensor-attention",
+          "heads",
+          "--tensor-split",
+          "0.5,0.5",
+          "--max-context",
+          "262144",
+          "--kv-capacity",
+          "245760",
+          "--kv-dtype",
+          "int8",
+          "--gdn-state-fp16",
+          "--spec",
+          "dflash2",
+          "--draft-tokens",
+          "7",
+          "--lm-head-draft",
+          "--vision",
+          "--vision-residency",
+          "cpu",
+          "--vision-max-merged",
+          "1024",
+          "--max-concurrency",
+          "4",
+          "--prefill-chunk",
+          "4096",
+          "--kvmem",
+          "--kvmem-budget",
+          "45056",
+          "--kvmem-gen-reserve",
+          "16384",
+          "--kvmem-host-mib",
+          "32768",
+          "--kvmem-sessions",
+          "4",
+          "--nvfp4-w4a8-int",
+          "--embedding-residency",
+          "host",
+          "--no-thinking",
+          "--ngram-draft-tokens",
+          "0",
+          "--device-profile",
+          "auto"
+        ],
+        "command": "<build>/apps/ninfer-serve <model>.ninfer --model-id qwen3.8-27b-coder390 --host 0.0.0.0 --port 2363 --devices 0,1 --tensor-parallel --tensor-attention heads --tensor-split 0.5,0.5 --max-context 262144 --kv-capacity 245760 --kv-dtype int8 --gdn-state-fp16 --spec dflash2 --draft-tokens 7 --lm-head-draft --vision --vision-residency cpu --vision-max-merged 1024 --max-concurrency 4 --prefill-chunk 4096 --kvmem --kvmem-budget 45056 --kvmem-gen-reserve 16384 --kvmem-host-mib 32768 --kvmem-sessions 4 --nvfp4-w4a8-int --embedding-residency host --no-thinking --ngram-draft-tokens 0 --device-profile auto",
+        "tier_max_concurrency": 4,
+        "placeholders": "<build> is the build directory that holds apps/ninfer-serve; <model> is the .ninfer weights path"
+      }
+    },
+    "capacity_identity": "with KVMem on, --kv-capacity must be explicit and equal to (budget + gen-reserve) x sessions"
+  },
+  "series": {
+    "A": {
+      "batch": "A",
+      "date": "2026-11-08",
+      "source_id_root": "series A workspace; ids in this file appear as bench/<file>.jsonl and logs/<file>.log",
+      "covers": [
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5",
+        "T6",
+        "T7"
+      ],
+      "notes": [
+        "All rows are single-request, non-streaming, max-concurrency 1, temperature 0.",
+        "Thinking is off for every row carried here; the earlier thinking-on runs are not part of T1-T11.",
+        "The 131K and 248K decode rows resume from a cached prefix, so they are predictions over a long history rather than cold starts."
+      ]
+    },
+    "B": {
+      "batch": "B",
+      "date": "2026-11-09",
+      "source_id_root": "series B workspace; ids in this file keep the qwen27b-opt/ prefix used by normalized.json",
+      "covers": [
+        "T8",
+        "T9",
+        "T10",
+        "T11"
+      ],
+      "notes": [
+        "Server logs and sweep.jsonl from the qwen27b-opt optimisation run.",
+        "Concurrency rows are end-to-end aggregates; single-request rows are per-request.",
+        "The short prompt in series B is a different one from series A, so absolute rates are comparable only within a series."
+      ]
+    }
+  },
+  "experiments": {
+    "long_context_decode": {
+      "question": "What does a 262K context cost at depth, and what does the KVMem window buy?",
+      "tables": [
+        "T1",
+        "T2",
+        "T11"
+      ],
+      "groups": {
+        "T1_shipping_config_at_depth": {
+          "table": "T1",
+          "series": "A",
+          "conditions": "2026-11-08 11:05, single request, --kv-dtype int8 + KVMem (KVCAP 81920 / budget 65536 / reserve 16384), DFlash2 7 drafts, --no-thinking, --ngram-draft-tokens 0, temperature 0, max-concurrency 1, non-streaming.",
+          "sample_count": "one request per row",
+          "coverage_note": "The 131K row is an exception: it is the 09:31 full-window int8 run (cache_n=114,688) and not the KVMem configuration.",
+          "end_to_end_note": "end_to_end_tps = completion/(wall - prompt_ms); it is 2.8%-18.2% below the server-side decode rate, and the gap grows as output gets shorter.",
+          "arms": [
+            {
+              "arm": "short_prompt_lru",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kvmem_gen_reserve": 16384,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "streaming": false,
+                "prompt": "short prompt, write an LRU cache (36 tok)"
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 36,
+                  "context_depth_tokens": 36,
+                  "output_tokens": 512,
+                  "decode_tps": 135.27,
+                  "acceptance": 0.585,
+                  "tokens_per_round": 5.059,
+                  "ms_per_round": 37.4,
+                  "end_to_end_tps": 131.7,
+                  "source": "bench/deploy-final.jsonl:1"
+                }
+              ]
+            },
+            {
+              "arm": "doc_17k_parser",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kvmem_gen_reserve": 16384,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "streaming": false,
+                "prompt": "17K document, write a parser"
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 16742,
+                  "context_depth_tokens": 16742,
+                  "output_tokens": 256,
+                  "decode_tps": 135.43,
+                  "acceptance": 0.629,
+                  "tokens_per_round": 5.312,
+                  "ms_per_round": 39.23,
+                  "end_to_end_tps": 128.2,
+                  "source": "bench/deploy-final.jsonl:2"
+                }
+              ]
+            },
+            {
+              "arm": "depth_131k_full_window_int8",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "streaming": false,
+                "prompt": "continue at 131K depth",
+                "exception": "this row is the 09:31 full-window int8 run (cache_n=114,688), not the KVMem configuration"
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 15431,
+                  "context_depth_tokens": 130119,
+                  "output_tokens": 256,
+                  "cache_n": 114688,
+                  "decode_tps": 124.03,
+                  "acceptance": 0.657,
+                  "tokens_per_round": 5.543,
+                  "ms_per_round": 44.7,
+                  "end_to_end_tps": 113.7,
+                  "source": "bench/int8-final.jsonl:5"
+                }
+              ]
+            },
+            {
+              "arm": "depth_248k",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kvmem_gen_reserve": 16384,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "streaming": false,
+                "prompt": "continue at 248K depth"
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 546,
+                  "context_depth_tokens": 248211,
+                  "output_tokens": 215,
+                  "cache_n": 247665,
+                  "decode_tps": 120.98,
+                  "acceptance": 0.625,
+                  "tokens_per_round": 5.35,
+                  "ms_per_round": 44.22,
+                  "end_to_end_tps": 102.4,
+                  "source": "bench/final-248k.jsonl:2"
+                }
+              ]
+            }
+          ]
+        },
+        "T2_kvmem_window_vs_native_full_window": {
+          "table": "T2",
+          "series": "A",
+          "conditions": "int8 KV, 262,144-token logical context, DFlash2 7 drafts, thinking off, max-concurrency 1. Both decode rows resume from a cached prefix (cache_n 247,665 / 245,760), so they are continuations, not cold starts. The KVMem row attends over the 64K selected pages on the GPU; the full-window row attends over all 248K. This is a configuration difference, not an engine regression.",
+          "sample_count": "one request per row; the cold-start contrast arms are one request each",
+          "arms": [
+            {
+              "arm": "kvmem_64k_window",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "window": "attention over the 64K selected pages on the GPUs; the rest of the 248K history stays in host memory"
+              },
+              "samples": [
+                {
+                  "decode_tps": 120.98,
+                  "acceptance": 0.625,
+                  "tokens_per_round": 5.35,
+                  "ms_per_round": 44.22,
+                  "prefill_tps": 175.79,
+                  "cache_n": 247665,
+                  "note": "same request as long_context_decode.shipping_config_at_depth arm depth_248k",
+                  "source": "bench/final-248k.jsonl:2"
+                }
+              ]
+            },
+            {
+              "arm": "native_full_window",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "window": "attention over all 248K positions, no KVMem"
+              },
+              "samples": [
+                {
+                  "decode_tps": 71.01,
+                  "acceptance": 0.576,
+                  "tokens_per_round": 5.032,
+                  "ms_per_round": 70.87,
+                  "prefill_tps": 597.07,
+                  "cache_n": 245760,
+                  "source": "bench/int8-231k.jsonl:2"
+                }
+              ]
+            },
+            {
+              "arm": "cold_start_contrast_kvmem_248k",
+              "role": "cold_start_contrast",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "note": "the same group's decode rows resume from a cached prefix; this arm is the cold 248K needle request"
+              },
+              "samples": [
+                {
+                  "ttft_s": 223.3,
+                  "prefill_tps": 1111.5,
+                  "source": "bench/final-248k.jsonl:1"
+                }
+              ]
+            },
+            {
+              "arm": "cold_start_contrast_full_window_248k",
+              "role": "cold_start_contrast",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "note": "cold 248K needle request, full window"
+              },
+              "samples": [
+                {
+                  "ttft_s": 284.6,
+                  "prefill_tps": 872.0,
+                  "source": "bench/int8-231k.jsonl:1"
+                }
+              ]
+            }
+          ]
+        },
+        "T11_full_262k_window": {
+          "table": "T11",
+          "series": "B",
+          "conditions": "Series B, DFlash2 7 drafts, thinking off, single request unless the row says C=4; 130,094-token cold document per arm.",
+          "sample_count": "one request per configuration",
+          "erratum": "The optimization report's section 10 table printed 52.1 for the rk4v4 row and 56.2 for the int8 row; the raw logs give 56.8 (rk4v4@131K) and 58.0 (int8@131K), and 52.1 is the int8@248K decode. This file carries the raw values, as printed in T11.",
+          "capacity_note": "KV runtime/free figures are per-start and depend on the whole argument set: the same 262,144-token int8 pool has been observed at 5.06/2.69 and 5.89/1.86 GiB under other launch parameters, so they are not a fixed overhead.",
+          "arms": [
+            {
+              "arm": "rk4v4_full_window_262k",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "rk4v4",
+                "kv_pool_tokens": 262144,
+                "kv_runtime_gib": 3.15,
+                "kv_free_gib": 4.32,
+                "kvmem": false,
+                "window": "full window",
+                "source": "qwen27b-opt/logs/srv2-full262.log:15"
+              },
+              "samples": [
+                {
+                  "decode_tps": 56.8,
+                  "prefill_tps": 769.1,
+                  "ttft_s": 169.4,
+                  "context_depth_tokens": 130094,
+                  "source": "qwen27b-opt/logs/srv2-full262.log:58"
+                }
+              ]
+            },
+            {
+              "arm": "int8_full_window_262k",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_pool_tokens": 262144,
+                "kv_runtime_gib": 5.06,
+                "kv_free_gib": 2.69,
+                "kvmem": false,
+                "window": "full window",
+                "source": "qwen27b-opt/logs/srv2-full262-int8.log:15"
+              },
+              "samples": [
+                {
+                  "decode_tps": 58.0,
+                  "prefill_tps": 1110.0,
+                  "ttft_s": 117.7,
+                  "context_depth_tokens": 130094,
+                  "source": "qwen27b-opt/logs/srv2-full262-int8.log:48"
+                }
+              ]
+            },
+            {
+              "arm": "int8_kvmem_c4_245760",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_pool_tokens": 245760,
+                "kv_runtime_gib": 7.29,
+                "kv_free_gib": 1.64,
+                "kvmem": true,
+                "kvmem_budget": 45056,
+                "max_concurrency": 4,
+                "window": "KVMem, 4 lanes",
+                "source": "qwen27b-opt/logs/srv2-c4-int8-131k.log:15"
+              },
+              "samples": [
+                {
+                  "decode_tps": 69.5,
+                  "prefill_tps": 1230.0,
+                  "ttft_s": 105.8,
+                  "context_depth_tokens": 130094,
+                  "source": "qwen27b-opt/logs/srv2-c4-int8-131k.log:45"
+                }
+              ]
+            },
+            {
+              "arm": "int8_full_window_248k_cold",
+              "role": "supplemental",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_pool_tokens": 262144,
+                "kvmem": false,
+                "window": "full window",
+                "note": "T11 supplement: cold 248,186-token prefill"
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 248186,
+                  "prefill_tps": 911.5,
+                  "ttft_s": 272.9,
+                  "decode_tps": 52.1,
+                  "note": "the 52.1 decode printed in T11's correction note as the raw int8@248K value the optimization report misattributed to the rk4v4 row",
+                  "source": "qwen27b-opt/logs/srv2-full262-int8.log:105"
+                }
+              ]
+            },
+            {
+              "arm": "int8_full_window_248k_replay",
+              "role": "supplemental",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_pool_tokens": 262144,
+                "kvmem": false,
+                "window": "full window",
+                "note": "T11 supplement: same prefix replayed from the prefix cache"
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 248186,
+                  "cache_n": 248185,
+                  "ttft_s": 1.3,
+                  "source": "qwen27b-opt/logs/srv2-full262-int8.log:108"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "draft_backends": {
+      "question": "Which draft backend pays off on this model?",
+      "tables": [
+        "T3"
+      ],
+      "groups": {
+        "T3_draft_backend_ab": {
+          "table": "T3",
+          "series": "A",
+          "conditions": "Same TP2 / 262K / rk8v4 / thinking-off configuration; ab3_draft.sh restarts the service per configuration. Short prompts emit 512 tokens, the 17K cell 256.",
+          "sample_count": "one request per cell",
+          "acceptance_column": "the acceptance value belongs to the short/code cell only",
+          "arms": [
+            {
+              "arm": "dflash2_k7_adopted",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "spec": "dflash2",
+                "draft_tokens": 7
+              },
+              "samples": [
+                {
+                  "task": "short-code 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 129.96,
+                  "acceptance": 0.5631,
+                  "source": "bench/final-d7-results.jsonl:1"
+                },
+                {
+                  "task": "short-algorithm 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 142.88,
+                  "source": "bench/final-d7-results.jsonl:2"
+                },
+                {
+                  "task": "doc-17k 256 tok",
+                  "output_tokens": 256,
+                  "decode_tps": 127.5,
+                  "source": "bench/final-d7-results.jsonl:3"
+                }
+              ]
+            },
+            {
+              "arm": "dflash2_k5",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "spec": "dflash2",
+                "draft_tokens": 5
+              },
+              "samples": [
+                {
+                  "task": "short-code 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 124.84,
+                  "acceptance": 0.6706,
+                  "source": "bench/ab3-draft.jsonl:1"
+                },
+                {
+                  "task": "short-algorithm 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 132.51,
+                  "source": "bench/ab3-draft.jsonl:2"
+                },
+                {
+                  "task": "doc-17k 256 tok",
+                  "output_tokens": 256,
+                  "decode_tps": 131.53,
+                  "source": "bench/ab3-draft.jsonl:3"
+                }
+              ]
+            },
+            {
+              "arm": "mtp_k4",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "spec": "mtp",
+                "draft_tokens": 4
+              },
+              "samples": [
+                {
+                  "task": "short-code 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 93.63,
+                  "acceptance": 0.6057,
+                  "source": "bench/ab3-draft.jsonl:10"
+                },
+                {
+                  "task": "short-algorithm 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 95.78,
+                  "source": "bench/ab3-draft.jsonl:11"
+                },
+                {
+                  "task": "doc-17k 256 tok",
+                  "output_tokens": 256,
+                  "decode_tps": 93.97,
+                  "source": "bench/ab3-draft.jsonl:12"
+                }
+              ]
+            },
+            {
+              "arm": "mtp_k3",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "spec": "mtp",
+                "draft_tokens": 3
+              },
+              "samples": [
+                {
+                  "task": "short-code 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 93.91,
+                  "acceptance": 0.7463,
+                  "source": "bench/ab3-draft.jsonl:7"
+                },
+                {
+                  "task": "short-algorithm 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 92.86,
+                  "source": "bench/ab3-draft.jsonl:8"
+                },
+                {
+                  "task": "doc-17k 256 tok",
+                  "output_tokens": 256,
+                  "decode_tps": 91.97,
+                  "source": "bench/ab3-draft.jsonl:9"
+                }
+              ]
+            },
+            {
+              "arm": "mtp_k5",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "spec": "mtp",
+                "draft_tokens": 5
+              },
+              "samples": [
+                {
+                  "task": "short-code 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 86.96,
+                  "acceptance": 0.4692,
+                  "source": "bench/ab3-draft.jsonl:13"
+                },
+                {
+                  "task": "short-algorithm 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 90.01,
+                  "source": "bench/ab3-draft.jsonl:14"
+                },
+                {
+                  "task": "doc-17k 256 tok",
+                  "output_tokens": 256,
+                  "decode_tps": 98.21,
+                  "source": "bench/ab3-draft.jsonl:15"
+                }
+              ]
+            },
+            {
+              "arm": "mtp_k3_adaptive",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "spec": "mtp",
+                "draft_tokens": 3
+              },
+              "samples": [
+                {
+                  "task": "short-code 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 92.56,
+                  "acceptance": 0.7463,
+                  "source": "bench/ab3-draft.jsonl:16"
+                },
+                {
+                  "task": "short-algorithm 512 tok",
+                  "output_tokens": 512,
+                  "decode_tps": 92.0,
+                  "source": "bench/ab3-draft.jsonl:17"
+                },
+                {
+                  "task": "doc-17k 256 tok",
+                  "output_tokens": 256,
+                  "decode_tps": 90.59,
+                  "source": "bench/ab3-draft.jsonl:18"
+                }
+              ]
+            }
+          ]
+        },
+        "T3_no_speculation_baseline": {
+          "table": "T3 (note)",
+          "series": "A",
+          "conditions": "A different configuration: --spec none, rk8v4, thinking ON. T3 prints these two rates only to keep them out of the ratio above.",
+          "sample_count": "one request per row",
+          "comparable_with_main_rows": false,
+          "arms": [
+            {
+              "arm": "no_speculation_baseline",
+              "role": "different_configuration_baseline",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "spec": "none",
+                "kv_dtype": "rk8v4",
+                "kv_capacity": 262144,
+                "kvmem": false,
+                "tensor_parallel": 2,
+                "tensor_split": "0.5,0.5",
+                "ngram_draft_tokens": "default(15)",
+                "thinking": "on",
+                "max_concurrency": 1,
+                "warning": "thinking is ON and KV is rk8v4 here; these rates must not be divided against the rows above (see limitations)"
+              },
+              "samples": [
+                {
+                  "task": "short",
+                  "decode_tps": 33.55,
+                  "source": "bench/ab2-results.jsonl:15"
+                },
+                {
+                  "task": "17K document",
+                  "decode_tps": 32.0,
+                  "source": "bench/ab2-results.jsonl:16"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "draft_width_sweep": {
+      "question": "Where does the draft-width round-time step land?",
+      "tables": [
+        "T8"
+      ],
+      "groups": {
+        "T8_draft_width_full_sweep": {
+          "table": "T8",
+          "series": "B",
+          "conditions": "2026-11-09, int8 + KVMem budget 65536, TP2, prefill-chunk 1024, ngram 0, thinking off, max-concurrency 1; two greedy repeats (r1/r2) per cell, values are the two-repeat mean and the two differ by <0.4%.",
+          "sample_count": "2 repeats x 2 tasks per draft width; the d7 arm also has base/base2, i.e. 4 repeats per task",
+          "prompt_note": "Series B's short prompt is 'LRU with TTL' (39 tok), not series A's 36-tok LRU prompt, so d7 lands at 114.4 tok/s here while the series A shipping configuration reports 135.27.",
+          "arms": [
+            {
+              "arm": "draft_4",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 4
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 101.72,
+                  "tokens_per_round": 3.599,
+                  "ms_per_round": 35.38,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:29",
+                    "qwen27b-opt/bench/sweep.jsonl:30"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 119.84,
+                  "tokens_per_round": 4.294,
+                  "ms_per_round": 35.84,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:31",
+                    "qwen27b-opt/bench/sweep.jsonl:32"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "draft_5",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 5
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 109.34,
+                  "tokens_per_round": 3.871,
+                  "ms_per_round": 35.41,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:21",
+                    "qwen27b-opt/bench/sweep.jsonl:22"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 134.58,
+                  "tokens_per_round": 4.821,
+                  "ms_per_round": 35.82,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:23",
+                    "qwen27b-opt/bench/sweep.jsonl:24"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "draft_6",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 6
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 114.53,
+                  "tokens_per_round": 4.294,
+                  "ms_per_round": 37.5,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:25",
+                    "qwen27b-opt/bench/sweep.jsonl:26"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 132.1,
+                  "tokens_per_round": 5.01,
+                  "ms_per_round": 37.92,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:27",
+                    "qwen27b-opt/bench/sweep.jsonl:28"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "draft_7",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 7
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 4,
+                  "decode_tps": 114.43,
+                  "tokens_per_round": 4.258,
+                  "ms_per_round": 37.22,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:1",
+                    "qwen27b-opt/bench/sweep.jsonl:2",
+                    "qwen27b-opt/bench/sweep.jsonl:17",
+                    "qwen27b-opt/bench/sweep.jsonl:18"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 4,
+                  "decode_tps": 156.67,
+                  "tokens_per_round": 5.874,
+                  "ms_per_round": 37.49,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:3",
+                    "qwen27b-opt/bench/sweep.jsonl:4",
+                    "qwen27b-opt/bench/sweep.jsonl:19",
+                    "qwen27b-opt/bench/sweep.jsonl:20"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "draft_10",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 10
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 90.69,
+                  "tokens_per_round": 4.562,
+                  "ms_per_round": 50.31,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:5",
+                    "qwen27b-opt/bench/sweep.jsonl:6"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 130.78,
+                  "tokens_per_round": 6.636,
+                  "ms_per_round": 50.75,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:7",
+                    "qwen27b-opt/bench/sweep.jsonl:8"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "draft_12",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 12
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 90.22,
+                  "tokens_per_round": 4.731,
+                  "ms_per_round": 52.44,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:9",
+                    "qwen27b-opt/bench/sweep.jsonl:10"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 144.43,
+                  "tokens_per_round": 7.627,
+                  "ms_per_round": 52.81,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:11",
+                    "qwen27b-opt/bench/sweep.jsonl:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "draft_15",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "tensor_parallel": 2,
+                "prefill_chunk": 1024,
+                "ngram_draft_tokens": 0,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "short_prompt": "LRU with TTL (39 tok), not the 36-tok LRU prompt of series A",
+                "spec": "dflash2",
+                "draft_tokens": 15
+              },
+              "samples": [
+                {
+                  "task": "short-new-code",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 87.18,
+                  "tokens_per_round": 4.776,
+                  "ms_per_round": 54.78,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:13",
+                    "qwen27b-opt/bench/sweep.jsonl:14"
+                  ]
+                },
+                {
+                  "task": "short-algorithm",
+                  "stat": "mean_of_replicates",
+                  "n_repeats": 2,
+                  "decode_tps": 128.39,
+                  "tokens_per_round": 7.097,
+                  "ms_per_round": 55.28,
+                  "sources": [
+                    "qwen27b-opt/bench/sweep.jsonl:15",
+                    "qwen27b-opt/bench/sweep.jsonl:16"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "ngram_sweep": {
+      "question": "Is the n-gram copy drafter worth leaving on?",
+      "tables": [
+        "T4"
+      ],
+      "groups": {
+        "T4_ngram_draft_tokens_sweep": {
+          "table": "T4",
+          "series": "A",
+          "conditions": "ngram_sweep.sh; int8 + KVMem budget 65536, DFlash2 7 drafts, thinking off, max-concurrency 1.",
+          "sample_count": "one request per cell (the ngram=0 arm repeats the deployment re-measurement)",
+          "prefill_column_note": "T4's last column is headed 'short-code prefill tok/s' but its values are the 17K document's prefill (1,399.57 / 1,376.96 / 1,365.63 / 1,363.05 belong to the 17,039-token rows); the short-prompt prefills of the same runs are 97-108 tok/s. Each value is attached here to the 17K sample it was actually measured on.",
+          "arms": [
+            {
+              "arm": "ngram_0",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "ngram_draft_tokens": 0,
+                "ngram_note": "0 is the adopted value; 15 is the engine default"
+              },
+              "samples": [
+                {
+                  "task": "short-code",
+                  "decode_tps": 135.14,
+                  "source": "bench/ngram.jsonl:1"
+                },
+                {
+                  "task": "short-algorithm",
+                  "decode_tps": 146.55,
+                  "source": "bench/ngram.jsonl:2"
+                },
+                {
+                  "task": "17K document",
+                  "decode_tps": 134.83,
+                  "prefill_tps": 1399.57,
+                  "source": "bench/ngram.jsonl:3"
+                }
+              ]
+            },
+            {
+              "arm": "ngram_15",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "ngram_draft_tokens": 15,
+                "ngram_note": "0 is the adopted value; 15 is the engine default"
+              },
+              "samples": [
+                {
+                  "task": "short-code",
+                  "decode_tps": 133.99,
+                  "source": "bench/ngram.jsonl:4"
+                },
+                {
+                  "task": "short-algorithm",
+                  "decode_tps": 144.33,
+                  "source": "bench/ngram.jsonl:5"
+                },
+                {
+                  "task": "17K document",
+                  "decode_tps": 125.36,
+                  "prefill_tps": 1376.96,
+                  "source": "bench/ngram.jsonl:6"
+                }
+              ]
+            },
+            {
+              "arm": "ngram_31",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "ngram_draft_tokens": 31
+              },
+              "samples": [
+                {
+                  "task": "short-code",
+                  "decode_tps": 132.72,
+                  "source": "bench/ngram.jsonl:7"
+                },
+                {
+                  "task": "short-algorithm",
+                  "decode_tps": 145.39,
+                  "source": "bench/ngram.jsonl:8"
+                },
+                {
+                  "task": "17K document",
+                  "decode_tps": 120.86,
+                  "prefill_tps": 1365.63,
+                  "source": "bench/ngram.jsonl:9"
+                }
+              ]
+            },
+            {
+              "arm": "ngram_63",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "temperature": 0,
+                "ngram_draft_tokens": 63
+              },
+              "samples": [
+                {
+                  "task": "short-code",
+                  "decode_tps": 131.08,
+                  "source": "bench/ngram.jsonl:10"
+                },
+                {
+                  "task": "short-algorithm",
+                  "decode_tps": 140.35,
+                  "source": "bench/ngram.jsonl:11"
+                },
+                {
+                  "task": "17K document",
+                  "decode_tps": 111.98,
+                  "prefill_tps": 1363.05,
+                  "source": "bench/ngram.jsonl:12"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "prefill_knobs": {
+      "question": "Do the prefill knobs move long prompts, and do they move 17K prompts?",
+      "tables": [
+        "T5",
+        "T10"
+      ],
+      "groups": {
+        "T5_prefill_knobs_131k": {
+          "table": "T5",
+          "series": "A",
+          "conditions": "130,094-token cold document, int8 + KVMem, DFlash2 7 drafts, thinking off, max-concurrency 1; one process per configuration (prefill_sweep.sh).",
+          "sample_count": "one request per cell",
+          "relative_note": "Against the baseline: --fast-prefill-kernel -1.6%, kernel+chunk4096 +0.55%, cublas+chunk4096 +0.57%, all three +0.67%. The +2.2% figure belongs to the 17K series (T10), not here.",
+          "arms": [
+            {
+              "arm": "baseline_chunk1024",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "prefill_flags": [
+                  "--prefill-chunk 1024"
+                ],
+                "label": "baseline (chunk 1024)"
+              },
+              "samples": [
+                {
+                  "prefill_tps": 1153.97,
+                  "ttft_s": 112.7,
+                  "wall_s": 113.374,
+                  "source": "bench/prefill.jsonl:1"
+                }
+              ]
+            },
+            {
+              "arm": "fast_prefill_kernel",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "prefill_flags": [
+                  "--fast-prefill-kernel"
+                ],
+                "label": "--fast-prefill-kernel"
+              },
+              "samples": [
+                {
+                  "prefill_tps": 1135.55,
+                  "ttft_s": 114.6,
+                  "wall_s": 115.198,
+                  "source": "bench/prefill.jsonl:3"
+                }
+              ]
+            },
+            {
+              "arm": "fast_prefill_kernel_chunk4096",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "prefill_flags": [
+                  "--fast-prefill-kernel",
+                  "--prefill-chunk 4096"
+                ],
+                "label": "--fast-prefill-kernel --prefill-chunk 4096"
+              },
+              "samples": [
+                {
+                  "prefill_tps": 1160.32,
+                  "ttft_s": 112.1,
+                  "wall_s": 112.764,
+                  "source": "bench/prefill.jsonl:5"
+                }
+              ]
+            },
+            {
+              "arm": "prefill_cublas_chunk4096",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "prefill_flags": [
+                  "--prefill-cublas",
+                  "--prefill-chunk 4096"
+                ],
+                "label": "--prefill-cublas --prefill-chunk 4096"
+              },
+              "samples": [
+                {
+                  "prefill_tps": 1160.57,
+                  "ttft_s": 112.1,
+                  "wall_s": 112.741,
+                  "source": "bench/prefill.jsonl:7"
+                }
+              ]
+            },
+            {
+              "arm": "all_three",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "max_concurrency": 1,
+                "prefill_flags": [
+                  "--fast-prefill-kernel",
+                  "--prefill-cublas",
+                  "--prefill-chunk 4096"
+                ],
+                "label": "fast-prefill kernel + cublas + chunk 4096"
+              },
+              "samples": [
+                {
+                  "prefill_tps": 1161.71,
+                  "ttft_s": 112.0,
+                  "wall_s": 112.635,
+                  "source": "bench/prefill.jsonl:9"
+                }
+              ]
+            }
+          ]
+        },
+        "T10_prefill_knobs_17k": {
+          "table": "T10",
+          "series": "B",
+          "conditions": "Series B production shape (int8, KVCAP 262,144, chunk 4096 unless it is the baseline, vision on the CPU), thinking off, max-concurrency 1; the same 17,044-token synthetic document, service restarted per cell.",
+          "sample_count": "one request per cell",
+          "relative_note": "chunk 1024 -> 4096 is 1,360 -> 1,390 tok/s = +2.21% with TTFT 12.6 -> 12.3 s; the same knob is worth only +0.55% on the 130K prompt of T5, so the +2.2% must always be quoted with its context length.",
+          "arms": [
+            {
+              "arm": "chunk_1024",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_capacity": 262144,
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "vision_residency": "cpu",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "label": "chunk 1024 (baseline)",
+                "prefill_chunk": 1024
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 17044,
+                  "prefill_tps": 1360.0,
+                  "ttft_s": 12.6,
+                  "wall_s": 12.7,
+                  "source": "qwen27b-opt/logs/srv2-p0-chunk1024.log:26"
+                }
+              ]
+            },
+            {
+              "arm": "chunk_2048",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_capacity": 262144,
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "vision_residency": "cpu",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "label": "chunk 2048",
+                "prefill_chunk": 2048
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 17044,
+                  "prefill_tps": 1380.0,
+                  "ttft_s": 12.4,
+                  "wall_s": 12.5,
+                  "source": "qwen27b-opt/logs/srv2-p1-chunk2048.log:26"
+                }
+              ]
+            },
+            {
+              "arm": "chunk_4096",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_capacity": 262144,
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "vision_residency": "cpu",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "label": "chunk 4096",
+                "prefill_chunk": 4096
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 17044,
+                  "prefill_tps": 1390.0,
+                  "ttft_s": 12.3,
+                  "wall_s": 12.4,
+                  "source": "qwen27b-opt/logs/srv2-p2-chunk4096.log:26"
+                }
+              ]
+            },
+            {
+              "arm": "prompt_fast",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_capacity": 262144,
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "vision_residency": "cpu",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "label": "NINFER_PROMPT_FAST=1",
+                "env": {
+                  "NINFER_PROMPT_FAST": "1"
+                }
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 17044,
+                  "prefill_tps": 1350.0,
+                  "ttft_s": 12.6,
+                  "wall_s": 12.8,
+                  "source": "qwen27b-opt/logs/srv2-p3-promptfast.log:26"
+                }
+              ]
+            },
+            {
+              "arm": "gdn_two_stage",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_capacity": 262144,
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "vision_residency": "cpu",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "label": "NINFER_GDN_TWO_STAGE=1",
+                "env": {
+                  "NINFER_GDN_TWO_STAGE": "1"
+                }
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 17044,
+                  "prefill_tps": 1360.0,
+                  "ttft_s": 12.5,
+                  "wall_s": 12.7,
+                  "source": "qwen27b-opt/logs/srv2-p4-gdn2stage.log:26"
+                }
+              ]
+            },
+            {
+              "arm": "prompt_splits_4",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "kv_dtype": "int8",
+                "kv_capacity": 262144,
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "vision_residency": "cpu",
+                "thinking": "off",
+                "max_concurrency": 1,
+                "label": "NINFER_PROMPT_SPLITS=4",
+                "env": {
+                  "NINFER_PROMPT_SPLITS": "4"
+                }
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 17044,
+                  "prefill_tps": 1350.0,
+                  "ttft_s": 12.7,
+                  "wall_s": 12.8,
+                  "source": "qwen27b-opt/logs/srv2-p5-splits4.log:26"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "concurrency": {
+      "question": "What does a second, third and fourth lane buy, and at what per-lane cost?",
+      "tables": [
+        "T9"
+      ],
+      "groups": {
+        "T9_concurrency_aggregate": {
+          "table": "T9",
+          "series": "B",
+          "conditions": "Series B service: int8 + KVMem, DFlash2 (7 drafts unless the row says 5), thinking off, --max-concurrency per row. Long-output arms force 68,000 tokens per lane. All requests are cache=0 (measure.py appends a random suffix).",
+          "sample_count": "one round per concurrency level (C=4 is one round of 4 requests); C=1 is a single request",
+          "aggregation_note": "aggregate_tps = sum(output tokens)/wall clock, so admission and TTFT are included and the aggregate sits below the sum of the per-lane server-side decode rates.",
+          "per_lane_note": "per_lane_tps is aggregate/lanes, which is the per-lane column of T9; per_lane_end_to_end_tps and per_lane_server_decode_tps are the per-request detail the table also prints.",
+          "outlier_note": "In the C=4 / 8,192-token arm the first lane stopped early (3,893 tokens); the aggregate is still total tokens over wall clock.",
+          "arms": [
+            {
+              "arm": "long68_c1",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 1,
+                "output_tokens_per_lane": 68000,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "68,000 tok/lane, C=1",
+                "log": "srv2-long68-c1.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "long68_c1",
+                  "total_output_tokens": 68000,
+                  "wall_s": 358.3,
+                  "aggregate_tps": 189.79,
+                  "per_lane_tps": 189.8,
+                  "per_lane_end_to_end_tps": [
+                    189.8
+                  ],
+                  "per_lane_server_decode_tps": [
+                    194.7
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-long68-c1.log:95"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "long68_c2",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 2,
+                "output_tokens_per_lane": 68000,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "68,000 tok/lane, C=2",
+                "log": "srv2-long68-c2.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "long68_c2",
+                  "total_output_tokens": 136000,
+                  "wall_s": 520.1,
+                  "aggregate_tps": 261.49,
+                  "per_lane_tps": 130.7,
+                  "per_lane_end_to_end_tps": [
+                    131.2,
+                    130.7
+                  ],
+                  "per_lane_server_decode_tps": [
+                    135.9,
+                    135.8
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-long68-c2.log:128",
+                    "qwen27b-opt/logs/srv2-long68-c2.log:130"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "long68_c4",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 4,
+                "output_tokens_per_lane": 68000,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "68,000 tok/lane, C=4",
+                "log": "srv2-long68-c4.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "long68_c4",
+                  "total_output_tokens": 272000,
+                  "wall_s": 754.4,
+                  "aggregate_tps": 360.55,
+                  "per_lane_tps": 90.1,
+                  "per_lane_end_to_end_tps": [
+                    90.4,
+                    90.3,
+                    90.2,
+                    90.1
+                  ],
+                  "per_lane_server_decode_tps": [
+                    95.3,
+                    95.3,
+                    95.2,
+                    95.2
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-long68-c4.log:177",
+                    "qwen27b-opt/logs/srv2-long68-c4.log:178",
+                    "qwen27b-opt/logs/srv2-long68-c4.log:179",
+                    "qwen27b-opt/logs/srv2-long68-c4.log:180"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "gen8k_c1",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 1,
+                "output_tokens_per_lane": 8192,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "8,192 tok/lane, C=1",
+                "log": "srv2-g-c1.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "gen8k_c1",
+                  "total_output_tokens": 8192,
+                  "wall_s": 39.7,
+                  "aggregate_tps": 206.35,
+                  "per_lane_tps": 206.3,
+                  "per_lane_end_to_end_tps": [
+                    206.3
+                  ],
+                  "per_lane_server_decode_tps": [
+                    211.9
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-g-c1.log:31"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "gen8k_c2",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 2,
+                "output_tokens_per_lane": 8192,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "8,192 tok/lane, C=2",
+                "log": "srv2-g-c2.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "gen8k_c2",
+                  "total_output_tokens": 16384,
+                  "wall_s": 58.7,
+                  "aggregate_tps": 279.11,
+                  "per_lane_tps": 139.6,
+                  "per_lane_end_to_end_tps": [
+                    140.5,
+                    139.6
+                  ],
+                  "per_lane_server_decode_tps": [
+                    145.3,
+                    145.3
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-g-c2.log:36",
+                    "qwen27b-opt/logs/srv2-g-c2.log:37"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "gen8k_c4",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 4,
+                "output_tokens_per_lane": 8192,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "8,192 tok/lane, C=4",
+                "log": "srv2-g-c4.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "gen8k_c4",
+                  "total_output_tokens": 28469,
+                  "wall_s": 83.9,
+                  "aggregate_tps": 339.32,
+                  "per_lane_tps": 84.8,
+                  "per_lane_end_to_end_tps": [
+                    97.1,
+                    98.7,
+                    98.1,
+                    97.6
+                  ],
+                  "per_lane_server_decode_tps": [
+                    103.9,
+                    103.5,
+                    103.4,
+                    103.6
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-g-c4.log:35",
+                    "qwen27b-opt/logs/srv2-g-c4.log:44",
+                    "qwen27b-opt/logs/srv2-g-c4.log:45",
+                    "qwen27b-opt/logs/srv2-g-c4.log:46"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "conc512_c4_d7",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 4,
+                "output_tokens_per_lane": 512,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "512 tok/lane, C=4, 7 drafts",
+                "log": "srv2-c4final.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "conc512_c4_d7",
+                  "total_output_tokens": 2048,
+                  "wall_s": 8.8,
+                  "aggregate_tps": 232.73,
+                  "per_lane_tps": 58.2,
+                  "per_lane_end_to_end_tps": [
+                    64.0,
+                    62.4,
+                    58.9,
+                    58.2
+                  ],
+                  "per_lane_server_decode_tps": [
+                    76.4,
+                    75.6,
+                    72.1,
+                    73.3
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-c4final.log:31",
+                    "qwen27b-opt/logs/srv2-c4final.log:32",
+                    "qwen27b-opt/logs/srv2-c4final.log:33",
+                    "qwen27b-opt/logs/srv2-c4final.log:34"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "conc512_c4_d5",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 4,
+                "output_tokens_per_lane": 512,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 5,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "512 tok/lane, C=4, 5 drafts",
+                "log": "srv2-c4d5.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "conc512_c4_d5",
+                  "total_output_tokens": 2048,
+                  "wall_s": 10.4,
+                  "aggregate_tps": 196.92,
+                  "per_lane_tps": 49.2,
+                  "per_lane_end_to_end_tps": [
+                    53.3,
+                    50.7,
+                    49.7,
+                    49.2
+                  ],
+                  "per_lane_server_decode_tps": [
+                    65.0,
+                    60.7,
+                    61.2,
+                    62.0
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-c4d5.log:28",
+                    "qwen27b-opt/logs/srv2-c4d5.log:30",
+                    "qwen27b-opt/logs/srv2-c4d5.log:31",
+                    "qwen27b-opt/logs/srv2-c4d5.log:32"
+                  ]
+                }
+              ]
+            },
+            {
+              "arm": "conc256_c2",
+              "config": {
+                "series": "B",
+                "batch_date": "2026-11-09",
+                "concurrency": 2,
+                "output_tokens_per_lane": 256,
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "thinking": "off",
+                "cache": "all requests cache=0 (random suffix per request)",
+                "label": "256 tok/lane, C=2",
+                "log": "srv2-cc2.log"
+              },
+              "samples": [
+                {
+                  "stat": "aggregate",
+                  "checks_key": "conc256_c2",
+                  "total_output_tokens": 512,
+                  "wall_s": 3.5,
+                  "aggregate_tps": 146.29,
+                  "per_lane_tps": 73.1,
+                  "per_lane_end_to_end_tps": [
+                    77.6,
+                    73.1
+                  ],
+                  "per_lane_server_decode_tps": [
+                    106.5,
+                    103.2
+                  ],
+                  "sources": [
+                    "qwen27b-opt/logs/srv2-cc2.log:25",
+                    "qwen27b-opt/logs/srv2-cc2.log:26"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "recall": {
+      "question": "Does access-code recall survive 131K and 248K, in both KV types and both window modes?",
+      "tables": [
+        "T6"
+      ],
+      "groups": {
+        "T6_access_code_recall": {
+          "table": "T6",
+          "series": "A",
+          "conditions": "Each prompt contains three access codes; bench.py --expect does a whole-string substring match against 'UDAX-4332 XDVX-8196 BACG-3890'; max_tokens=24.",
+          "sample_count": "one query per row; '3/3' means all three codes appeared in that single answer, not three independent trials",
+          "trap": "results-262k-rk8-d7.jsonl:3/5/7/9 have expect_ok=false with an empty text_head and a non-empty reasoning_head: thinking mode consumed the 30-token budget. They are not recall failures and are not used here.",
+          "arms": [
+            {
+              "arm": "int8_full_131k",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "window": "full window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 130094,
+                  "cache_n": 0,
+                  "decode_tps": 57.17,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/int8-final.jsonl:4"
+                }
+              ]
+            },
+            {
+              "arm": "int8_kvmem64_248k",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "window": "KVMem 64K window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 248183,
+                  "cache_n": 3,
+                  "decode_tps": 65.14,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/final-248k.jsonl:1"
+                }
+              ]
+            },
+            {
+              "arm": "int8_full_248k",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "window": "full window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 248186,
+                  "cache_n": 0,
+                  "decode_tps": 39.94,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/int8-231k.jsonl:1"
+                }
+              ]
+            },
+            {
+              "arm": "int8_kvmem64_248k_repeat",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "int8",
+                "kvmem": true,
+                "kvmem_budget": 65536,
+                "kv_capacity": 81920,
+                "window": "KVMem 64K window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 248183,
+                  "cache_n": 3,
+                  "decode_tps": 65.06,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/kvmem-int8.jsonl:3"
+                }
+              ]
+            },
+            {
+              "arm": "rk8v4_full_131k_d7",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "window": "full window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 130094,
+                  "cache_n": 0,
+                  "decode_tps": 57.52,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/final-d7-results.jsonl:4"
+                }
+              ]
+            },
+            {
+              "arm": "rk8v4_full_231801_d7",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "spec": "dflash2",
+                "draft_tokens": 7,
+                "window": "full window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 231802,
+                  "cache_n": 16384,
+                  "decode_tps": 50.35,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/final-d7-results.jsonl:6"
+                }
+              ]
+            },
+            {
+              "arm": "rk8v4_full_131k_d5",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "spec": "dflash2",
+                "draft_tokens": 5,
+                "window": "full window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 130094,
+                  "cache_n": 0,
+                  "decode_tps": 61.24,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/final-results.jsonl:4"
+                }
+              ]
+            },
+            {
+              "arm": "rk8v4_full_231801_d5",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "kv_dtype": "rk8v4",
+                "kvmem": false,
+                "kv_capacity": 262144,
+                "spec": "dflash2",
+                "draft_tokens": 5,
+                "window": "full window",
+                "max_tokens": 24
+              },
+              "samples": [
+                {
+                  "prompt_tokens": 231802,
+                  "cache_n": 16384,
+                  "decode_tps": 54.42,
+                  "expect_ok": true,
+                  "needle_hits": "3/3",
+                  "source": "bench/final-results.jsonl:6"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "vision": {
+      "question": "Does the resident vision tower answer correctly, and what does it cost?",
+      "tables": [
+        "T7"
+      ],
+      "groups": {
+        "T7_vision_three_shapes": {
+          "table": "T7",
+          "series": "A",
+          "conditions": "Same assets/vision_3shapes.png (PNG 896x896 RGB) through vision_test.py, single request, max_tokens=200.",
+          "sample_count": "6 runs",
+          "result_note": "All six answers are correct; latency spans 0.99-6.87 s with a median of 1.36 s. The README's '1.6 s total' corresponds only to the 10:28 run; the same request on the full-window configuration takes 6.87 s.",
+          "arms": [
+            {
+              "arm": "rk8v4_dflash2_k5",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "image": "896x896 RGB PNG, three shapes",
+                "max_tokens": 200,
+                "max_concurrency": 1,
+                "run": "rk8v4 full window, DFlash2 K=5, --no-thinking"
+              },
+              "samples": [
+                {
+                  "wall_s": 0.99,
+                  "answer": "A red circle, a blue triangle, and a green square.",
+                  "source": "logs/final_test.log:20"
+                }
+              ]
+            },
+            {
+              "arm": "rk8v4_dflash2_k7",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "image": "896x896 RGB PNG, three shapes",
+                "max_tokens": 200,
+                "max_concurrency": 1,
+                "run": "rk8v4 full window, DFlash2 K=7, --no-thinking"
+              },
+              "samples": [
+                {
+                  "wall_s": 1.44,
+                  "answer": "A red circle, a blue triangle, and a green square.",
+                  "source": "logs/depth_d7.log:20"
+                }
+              ]
+            },
+            {
+              "arm": "int8_kvmem64_ngram15_1028",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "image": "896x896 RGB PNG, three shapes",
+                "max_tokens": 200,
+                "max_concurrency": 1,
+                "run": "int8 + KVMem 64K, ngram 15, 10:28 run"
+              },
+              "samples": [
+                {
+                  "wall_s": 1.63,
+                  "answer": "A red circle, a blue triangle, and a green square.",
+                  "source": "logs/deploy-final.log:19"
+                }
+              ]
+            },
+            {
+              "arm": "int8_kvmem64_ngram0_1105",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "image": "896x896 RGB PNG, three shapes",
+                "max_tokens": 200,
+                "max_concurrency": 1,
+                "run": "int8 + KVMem 64K, ngram 0, 11:05 run"
+              },
+              "samples": [
+                {
+                  "wall_s": 1.26,
+                  "answer": "A red circle, a blue triangle, and a green square.",
+                  "source": "logs/deploy-final.log:51"
+                }
+              ]
+            },
+            {
+              "arm": "int8_kvmem64_1001",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "image": "896x896 RGB PNG, three shapes",
+                "max_tokens": 200,
+                "max_concurrency": 1,
+                "run": "int8 + KVMem 64K, 10:01 run"
+              },
+              "samples": [
+                {
+                  "wall_s": 1.28,
+                  "answer": "A red circle, a blue triangle, and a green square.",
+                  "source": "logs/kvmem-depth.log:17"
+                }
+              ]
+            },
+            {
+              "arm": "int8_full_262k_0936",
+              "config": {
+                "series": "A",
+                "batch_date": "2026-11-08",
+                "image": "896x896 RGB PNG, three shapes",
+                "max_tokens": 200,
+                "max_concurrency": 1,
+                "run": "int8 full 262K window, 09:36 run"
+              },
+              "samples": [
+                {
+                  "wall_s": 6.87,
+                  "answer": "A red circle, a blue triangle, and a green square.",
+                  "source": "logs/retry231.log:7"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "audit": {
+    "tables_covered": [
+      "T1",
+      "T2",
+      "T3",
+      "T4",
+      "T5",
+      "T6",
+      "T7",
+      "T8",
+      "T9",
+      "T10",
+      "T11"
+    ],
+    "included_samples": 93,
+    "included_unique_records": 126,
+    "excluded": [
+      {
+        "ids": [
+          "bench/results-262k-rk8-d7.jsonl:3",
+          "bench/results-262k-rk8-d7.jsonl:5",
+          "bench/results-262k-rk8-d7.jsonl:7",
+          "bench/results-262k-rk8-d7.jsonl:9"
+        ],
+        "reason": "expect_ok=false, but text_head is empty and reasoning_head is not: thinking mode consumed the 30-token budget. Not a recall failure, so they must not be quoted as 0/4 recall.",
+        "table_context": "T6 trap note"
+      },
+      {
+        "ids": [
+          "qwen27b-opt/logs/sweep-d3.log:10",
+          "qwen27b-opt/logs/sweep-d3.log:11"
+        ],
+        "reason": "The d3 draft-width row (128.5* / 2.2 / 17.1*) has no raw measurement behind it: the d3 server never started, and its log holds only a startup failure plus cudaMalloc cudaErrorMemoryAllocation. With no record to anchor, the row is excluded rather than reported as a low value.",
+        "table_context": "not in T1-T11; the d3 row appears only in the optimisation report"
+      },
+      {
+        "ids": [
+          "logs/depth-int8_pos.log:1"
+        ],
+        "reason": "The only record of the --tensor-attention positions run is 'Permission denied' from a lost executable bit, not a capability result; the same flag ran at 77.34/90.67 tok/s in ab-results.jsonl:7-8. Excluded as a startup artefact.",
+        "table_context": "not in T1-T11"
+      },
+      {
+        "ids": [
+          "logs/deploy-final.log:14",
+          "logs/deploy-final.log:16"
+        ],
+        "reason": "The 10:28 run of the shipping configuration, taken before --ngram-draft-tokens 0 was added (ngram=15). Its jsonl was overwritten by the 11:05 run, so T1 quotes the 11:05 rows instead; these two log-only records differ by 6% at 17K on a different configuration.",
+        "table_context": "superseded; T1 uses bench/deploy-final.jsonl"
+      },
+      {
+        "ids": [
+          "bench/results-262k-rk8-d7.jsonl:1",
+          "bench/results-262k-rk8-d7.jsonl:2"
+        ],
+        "reason": "Thinking-on runs from an earlier configuration; no T1-T11 row uses them.",
+        "table_context": "not in T1-T11"
+      },
+      {
+        "ids": [
+          "bench/ab-results.jsonl:2"
+        ],
+        "reason": "First of a two-run pair whose spread is 25.9% (70.66 vs 88.98 tok/s); the first run was a cold-start/contention outlier. No T1-T11 row uses it.",
+        "table_context": "not in T1-T11"
+      }
+    ],
+    "corrections_applied": [
+      {
+        "claim": "the optimisation report's section 10 table printed decode 52.1 for the rk4v4 @131K row and 56.2 for the int8 @131K row",
+        "raw": "56.8 (rk4v4 @131K) and 58.0 (int8 @131K); 52.1 is the int8 @248K decode",
+        "evidence": [
+          "qwen27b-opt/logs/srv2-full262.log:58",
+          "qwen27b-opt/logs/srv2-full262-int8.log:48",
+          "qwen27b-opt/logs/srv2-full262-int8.log:105"
+        ]
+      },
+      {
+        "claim": "a +2.2% prefill gain applies to the 131K prompt",
+        "raw": "+2.21% at 17K (series B, T10) but only +0.55% at 130,094 tok (series A, T5)",
+        "evidence": [
+          "bench/prefill.jsonl:1",
+          "bench/prefill.jsonl:5",
+          "qwen27b-opt/logs/srv2-p0-chunk1024.log:26",
+          "qwen27b-opt/logs/srv2-p2-chunk4096.log:26"
+        ]
+      }
+    ],
+    "not_measurable_here": [
+      "The 733-785 GB/s bandwidth figure of the report is arithmetic on a measured ms_per_round and a chosen weight total, not a counter measurement, so it is deliberately absent from this file.",
+      "No quality, perplexity or RULER-class suite exists behind any recall row."
+    ]
+  },
+  "limitations": [
+    "Single samples: every row is one request unless the section says otherwise. Only the series B draft-width sweep has repeats (2, or 4 for d7), and nothing here is a distribution or a confidence interval. Do not describe these as sustained rates.",
+    "One machine, one binary, one model: both series ran on the same pair of cards, the same self-built binary and the same weights. There is no second Ampere configuration, no sm_80/sm_89 or NVLink card, and no comparison against native sm_120a routes.",
+    "The numbers come from an older build: the binary is the 43-patch prepared tree, upstream has since moved to a 17-patch series and changed KVMem defaults, so the same argv on current master will not reproduce these values without pinning those defaults.",
+    "Series A and series B are not directly comparable: prompt sets and KV settings differ (series A's short prompt is a 36-token LRU request against series B's 39-token 'LRU with TTL' prompt; series A's shipping rows run a 64K KVMem window while its draft A/B runs rk8v4 full window, and series B's width sweep uses a 65,536-token budget), so only within-series comparisons are meaningful.",
+    "decode_tps is a server-side steady-state rate, not what a client sees. Measured end to end it is 2.8%-18.2% lower, and the gap grows as output gets shorter, so a client-visible claim must quote the end-to-end column or say 'server-side'.",
+    "acceptance and tokens_per_round come from the same counter, so 'decode = tokens_per_round / ms_per_round' is an identity, not an independent check; the only independent cross-check is wall-clock time, which is systematically lower.",
+    "The recall rows are one query each: '3/3' means three codes matched inside a single answer, not three trials. There is no accuracy benchmark, no RULER-class suite and no perplexity comparison, and nothing here says what int8 KV costs in answer quality.",
+    "The deep-context decode rows (131K, 248K) are continuations after a prefix-cache hit (cache_n 114,688 / 247,665), not cold-start decode; the cold numbers in the same tables are TTFT and prefill, and the two must not be mixed.",
+    "The KVMem and full-window rows at 248K measure two configurations, not an engine regression: one attends over a 64K window, the other over the whole 248K history. Their ratio is a configuration ratio.",
+    "Concurrency numbers are end-to-end aggregates that include admission and time-to-first-token, so they sit below the sum of the per-lane server-side decode rates, and the aggregate depends heavily on per-lane output length (360.55 and 232.73 tok/s are the same machine and the same tier).",
+    "Vision is six single requests over one 896x896 PNG with a three-shape answer; it shows the path works and gives a latency range, not an image-understanding score.",
+    "Nothing was re-measured at publication time: the machine was under other load, so every number is the recorded value with a source anchor rather than a fresh run.",
+    "The 4-lane tier cannot hold 262,144 tokens: at --kv-capacity 262144 the run missed by roughly 174 MiB and refused to start, so its pool is 245,760 and its lanes get a 61,440-token window. Its numbers are therefore not the same pool size as the other tiers.",
+    "Two rows in this file are deliberately not comparable with their neighbours: T1's 131K row is the full-window int8 run (not KVMem), and T3's no-speculation baseline has thinking on with rk8v4 KV. Both are flagged in place."
+  ]
+}

@@ -224,6 +224,8 @@ python scripts/prepare-backends.py --check
 
 Uses pinned submodules and ordered patches (`backends/versions.json`; GitHub ZIPs omit submodules). See [Build guide](docs/multi-backend-repository.md), [ROCm guide](docs/rocm.md), and [Docker image](docs/docker-image.md).
 
+Building only PolyStrata on Linux? Follow the [CUDA build and API smoke test](docs/linux-launcher.md#polystrata-cuda).
+
 ---
 
 <a id="documentation"></a>
