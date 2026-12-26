@@ -210,7 +210,7 @@
     "base_commit": "474a055cb43a3327ef132fbf3a3e3333b9585fa7",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Rebased KVMem NInfer integration stack (18 patches consolidated) onto iamwavecut/ninfer-all 2026-12-19.11 (474a055c); verify patch and prepared tree.",
-    "patched_tree": "0a66a336be7c9c5451d035392feb3f0db59be19c",
+    "patched_tree": "f6d2f1ce46b5890a36fc73bb7d3f4f5a1e9bc7b6",
     "patches": [
       {
         "id": "kvmem-2026-12-19",
@@ -259,6 +259,16 @@
         ],
         "after_tree": "0a66a336be7c9c5451d035392feb3f0db59be19c",
         "source": "Resume an asynchronous Legacy window at the same logical cursor before checking the next append (PR #362)."
+      },
+      {
+        "id": "ninfer-kvmem-window-policy",
+        "path": "backends/patches/ninfer-kvmem-window-policy.patch",
+        "sha256": "08ccd0df91c4b89fe63e6cbcfafc66780c95716e6cff6fdbd51e7c431bf53cfc",
+        "requires": [
+          "ninfer-kvmem-window-resume"
+        ],
+        "after_tree": "f6d2f1ce46b5890a36fc73bb7d3f4f5a1e9bc7b6",
+        "source": "Defer Layerwise MTP reconstruction to the accepted endpoint, diagnose incomplete boundaries, and cover window publication and checkpoint policy in host tests."
       }
     ]
   },
