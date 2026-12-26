@@ -5,6 +5,7 @@
 #include "kvmem/raw_kv_store.hpp"
 #include <cassert>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -38,12 +39,16 @@ int main(int argc, char ** argv) {
     httplib::Server server;
     constexpr int worker_count = 4;
     if (!legacy) assert(kvmem_configure_http_pool(server, 1) == worker_count);
-    std::set<std::thread::id> workers;
+    server.set_keep_alive_timeout(30);
+    std::set<std::thread::id> workers, document_workers;
+    std::thread::id document_worker;
     server.Post("/document", [&](const httplib::Request &, httplib::Response & response) {
         std::lock_guard<std::mutex> lock(store_mutex);
         // Requests are sequential; keep only one completed store, with a
         // transient old/new overlap matching a conversation handover.
-        workers.insert(std::this_thread::get_id());
+        document_worker = std::this_thread::get_id();
+        document_workers.insert(document_worker);
+        workers.insert(document_worker);
         auto old = std::move(current);
         current = std::make_unique<kvmem::RawKvStore>(cfg);
         std::vector<uint8_t> data(block * row_bytes, 17);
@@ -73,23 +78,39 @@ int main(int argc, char ** argv) {
     const int port = server.bind_to_any_port("127.0.0.1"); assert(port > 0);
     std::thread serving([&] { assert(server.listen_after_bind()); });
     server.wait_until_ready();
-    auto post = [&](const char * path) {
-        httplib::Client client("127.0.0.1", port); client.set_read_timeout(15, 0);
+    auto post = [](httplib::Client & client, const char * path) {
         auto response = client.Post(path, "", "text/plain");
         assert(response && response->status == 200 && response->body == "OK");
     };
+    // One keep-alive connection occupies one worker. Rotate fresh connections,
+    // leaving the preceding three open so every worker has actually allocated
+    // a document before the baseline. Separate short connections for questions
+    // can leave half the pool cold until the scheduler changes the rotation.
+    std::deque<httplib::Client> clients;
     uint64_t warm = 0, last = 0;
-    for (int i = 1; i <= 12; ++i) {
-        post("/document"); post("/question");
-        last = rss_bytes(); if (i == 4) warm = last;
+    for (int i = 1; i <= 3 * worker_count; ++i) {
+        if (clients.size() == worker_count) clients.pop_front();
+        auto & client = clients.emplace_back("127.0.0.1", port);
+        client.set_keep_alive(true);
+        client.set_read_timeout(15, 0);
+        post(client, "/document");
+        post(client, "/question");
+        std::lock_guard<std::mutex> lock(store_mutex);
+        last = rss_bytes();
+        if (i == worker_count) {
+            assert(document_workers.size() == worker_count);
+            warm = last;
+        }
         const auto heap = mallinfo2();
         std::cout << "case=" << i << " rss_bytes=" << last << " charged=" << storage->charged_bytes()
+                  << " document_worker=" << document_worker << " document_workers=" << document_workers.size()
                   << " arena_free=" << heap.fordblks << '\n';
     }
     // Allow half a live payload of noise after warm-up, but reject the
     // document-sized-per-new-worker slope seen with the old default.
     const bool plateau = last <= warm + payload / 2;
-    post("/clear");
+    post(clients.back(), "/clear");
+    clients.clear();
     const auto freed = rss_bytes(); const auto heap = mallinfo2();
     malloc_trim(0); const auto trimmed = rss_bytes();
     server.stop(); serving.join();
