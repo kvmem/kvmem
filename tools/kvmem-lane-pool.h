@@ -47,6 +47,7 @@ public:
                 std::lock_guard<std::mutex> lock(pool->mu_);
                 pool->busy_[index] = false;
                 pool->keys_[index].clear();
+                pool->last_release_ = std::chrono::steady_clock::now();
             }
             pool->changed_.notify_all();
         }
@@ -57,6 +58,15 @@ public:
     };
     explicit kvmem_lane_pool(size_t count) : busy_(count, false), keys_(count) {
         if (count == 0) throw std::invalid_argument("lane pool cannot be empty");
+    }
+
+    // Maintenance must never wait behind an admission/selection callback.
+    // An empty timestamp also covers a server that has never served a turn.
+    std::chrono::steady_clock::time_point idle_since() {
+        std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+        if (!lock || !waiting_.empty() ||
+            std::find(busy_.begin(), busy_.end(), true) != busy_.end()) return {};
+        return last_release_;
     }
 
     std::shared_ptr<ticket> enqueue(std::string key = {}) {
@@ -140,6 +150,7 @@ private:
     std::vector<bool> busy_;
     std::vector<std::string> keys_;
     std::deque<ticket *> waiting_;
+    std::chrono::steady_clock::time_point last_release_{};
     size_t next_ = 0;
     void erase_waiter(ticket * request) {
         auto it = std::find(waiting_.begin(), waiting_.end(), request);

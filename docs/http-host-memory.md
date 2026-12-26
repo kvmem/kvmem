@@ -24,9 +24,26 @@ explicitly if the expected concurrent HTTP load requires it, accounting for the
 extra memory high-water marks. An explicit single worker can delay control
 requests during generation.
 
-The fix does not change process-wide allocator settings, trim memory after
-every request, restart the model, or change KV ownership or inference policy.
+## Returning unused memory on Linux
+
+On glibc 2.33 and later, the llama.cpp server with KVMem enabled checks for
+unused heap pages after an inference lane finishes. The HTTP listener waits
+for a quiet interval, then schedules one job in the existing pool when all
+lanes have been free for at least two seconds and the admission queue is empty.
+The job rechecks the lanes before inspecting the heap. Busy lanes,
+queued turns and continuing connections can delay reclamation.
+
+When glibc reports at least 64 MiB of free arena memory, the worker calls
+`malloc_trim(0)` at most once every five seconds. The allocator can return
+unused pages anywhere in the process. Live KV records, reservations and
+session state remain intact. A new document may need to fault pages back in.
+This does not impose a hard limit on process RSS. A workload that never goes
+idle can still retain memory across turns.
+
+## Tests
+
 The model-free HTTP test checks queue bounds, health traffic and streaming.
-The Linux/glibc memory test uses the real host KV store and includes an optional
+The Linux/glibc memory test uses the real host KV store, keeps a lane busy
+while checking the plateau, then checks idle reclamation. It includes an optional
 `--unbounded-control` diagnostic to demonstrate that the old pool fails its
 memory plateau invariant.
