@@ -1,4 +1,4 @@
-"""Compile and run the prepared NInfer policy contract with no CUDA dependency."""
+"""Compile and run the prepared NInfer host policy contracts with no CUDA dependency."""
 import argparse
 import json
 import os
@@ -30,7 +30,9 @@ def main():
     if not ninja:
         parser.error('Ninja is required for the focused build audit')
     test = source / 'tests/models/qwen3_5/test_dflash_conditioning.cpp'
-    if not test.is_file():
+    window_test = source / 'tests/models/qwen3_5/test_kvmem_window_policy.cpp'
+    targets = ['ninfer_dflash_conditioning_host', 'ninfer_window_policy_host']
+    if not test.is_file() or not window_test.is_file():
         parser.error('prepare the pinned NInfer source before running this test')
     project = build / 'project'
     project.mkdir(parents=True, exist_ok=True)
@@ -43,7 +45,11 @@ def main():
         'target_link_libraries(ninfer_dflash_conditioning_host PRIVATE kvmem Threads::Threads)\n'
         'target_compile_features(ninfer_dflash_conditioning_host PRIVATE cxx_std_20)\n'
         'target_include_directories(ninfer_dflash_conditioning_host PRIVATE "' +
-        (source / 'include').as_posix() + '" "' + (source / 'src').as_posix() + '" "' + shared_include.as_posix() + '")\n',
+        (source / 'include').as_posix() + '" "' + (source / 'src').as_posix() + '" "' + shared_include.as_posix() + '")\n'
+        'add_executable(ninfer_window_policy_host "' + window_test.as_posix() + '")\n'
+        'target_compile_features(ninfer_window_policy_host PRIVATE cxx_std_20)\n'
+        'target_include_directories(ninfer_window_policy_host PRIVATE "' +
+        (source / 'src').as_posix() + '" "' + shared_include.as_posix() + '")\n',
         encoding='utf-8')
     subprocess.run(['cmake', '-S', str(project), '-B', str(build), '-G', 'Ninja',
                     '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
@@ -72,13 +78,14 @@ def main():
             {'command': command, 'actual_prefix_hex': prefix.hex(),
              'corrected_generated_rule': corrected != original}, indent=2), encoding='utf-8')
     plan = subprocess.check_output([ninja, '-C', str(build), '-n', '-d', 'explain',
-                                   'ninfer_dflash_conditioning_host'], stderr=subprocess.STDOUT, text=True)
+                                   *targets], stderr=subprocess.STDOUT, text=True)
     (build / 'policy-plan.log').write_text(plan, encoding='utf-8')
     print(plan)
     compilations = [line.replace('\\', '/') for line in plan.splitlines() if 'Building ' in line]
-    # Keep the two policy and 26 host limits. Account for the indexer and
+    # Bound each policy target and the portable host build. Account for the indexer and
     # the three portable capture sources individually, even on partial builds.
-    remaining = {'/ninfer_dflash_conditioning_host.dir/': 2, '/kvmem.dir/src/host/': 26}
+    remaining = {'/ninfer_dflash_conditioning_host.dir/': 2, '/ninfer_window_policy_host.dir/': 1,
+                 '/kvmem.dir/src/host/': 26}
     capture = {f'/kvmem.dir/third_party/kvmem-vllm/src/{name}.cpp'
                for name in ('kvmem_repository', 'kvmem_repository_gc', 'kvmem_gc')}
     indexer = '/kvmem.dir/src/host/qsa_indexer.cpp'
@@ -101,10 +108,10 @@ def main():
         raise RuntimeError('policy test expanded beyond the host test and portable KVMem library')
     if args.plan_only:
         return
-    subprocess.run([ninja, '-C', str(build), '-j', '8', 'ninfer_dflash_conditioning_host'], check=True)
-    executable = build / ('ninfer_dflash_conditioning_host.exe' if os.name == 'nt'
-                          else 'ninfer_dflash_conditioning_host')
-    subprocess.run([str(executable)], check=True)
+    subprocess.run([ninja, '-C', str(build), '-j', '8', *targets], check=True)
+    for target in targets:
+        executable = build / (target + '.exe' if os.name == 'nt' else target)
+        subprocess.run([str(executable)], check=True)
 
 
 if __name__ == '__main__':
