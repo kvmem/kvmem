@@ -112,7 +112,7 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(
-  ['healthParameters', 'renderHostCapacityHint', 'renderHealth'].map(production).join('\n'),
+  ['healthParameters', 'renderHostCapacityHint', 'renderKvGuidance', 'renderHealth'].map(production).join('\n'),
   context
 );
 

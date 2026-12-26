@@ -26,6 +26,8 @@ module.exports=async({browser,base,info})=>{
   await page.locator('[data-language-select]').selectOption('zh-CN');
   assert.equal(await field('KvType').count(),0,'llama has two controls, no competing combined override');
   assert.deepEqual(await pair(),['q5_0','q5_0'],'legacy KvType initializes both sides');
+  const pairHelp=await page.locator('.l-kv-field .l-help').getAttribute('aria-describedby');
+  assert.match(await page.locator('#'+pairHelp).textContent(),/8 位 K.*4 位 V.*q8_0.*q4_0.*NInfer.*k8v4/);
   for(const key of ['KvTypeK','KvTypeV'])assert.deepEqual(await field(key).locator('option').evaluateAll(items=>items.map(item=>item.value)),['q8_0','q5_0','q4_0','f16','f32']);
   await field('KvTypeK').selectOption('q8_0');await field('KvTypeV').selectOption('q4_0');
   const mixedBits=await check();assert.equal(mixedBits.KvTypeK,'q8_0');assert.equal(mixedBits.KvTypeV,'q4_0');assert.equal(Object.hasOwn(mixedBits,'KvType'),false);
@@ -45,6 +47,15 @@ module.exports=async({browser,base,info})=>{
   await saved();await page.reload();await field('KvTypeK').waitFor();assert.deepEqual(await pair(),['q8_0','q4_0'],'the independent pair survives reload');
   await field('Backend').selectOption('ninfer');assert.equal(await field('KvTypeK').count(),0);assert.equal(await field('KvTypeV').count(),0);assert.equal(await field('KvType').inputValue(),'int8');
   await field('Model').fill('C:/models/kv-test.ninfer');const ninfer=await check();assert.equal(ninfer.KvType,'int8');assert.equal(Object.hasOwn(ninfer,'KvTypeK'),false);assert.equal(Object.hasOwn(ninfer,'KvTypeV'),false);
+  await page.route('**/api/launcher/inspect-model',route=>route.fulfill({json:{schema_version:1,status:'ready',can_start:true,
+   model:{architecture:'glimmer',architecture_id:'MuseGlimmerForCausalLM',kv_types:['bf16']},checks:[]}}));
+  await field('Model').fill('C:/models/custom.ninfer');
+  const guide=page.locator('[data-kv-guidance]');
+  await guide.waitFor();assert.match(await guide.textContent(),/Muse Glimmer.*单卡.*bf16.*快速预填充/);
+  assert.equal(await field('KvType').inputValue(),'bf16');
+  assert.equal(await field('FastPrefill').isDisabled(),true);
+  await field('Model').fill('');assert.equal(await guide.isVisible(),false);
+  await page.unroute('**/api/launcher/inspect-model');
   await field('Backend').selectOption('llamacpp');assert.deepEqual(await pair(),['q8_0','q4_0'],'backend switches retain each pair');
   await page.evaluate(p=>{const key='kvmem-launch-templates-v1',items=JSON.parse(localStorage.getItem(key));items.push({id:'legacy-kv',name:'旧 KV 模板',draft:{version:2,parameters:p}});localStorage.setItem(key,JSON.stringify(items));},parameters);
   await saved();await page.reload();await field('KvTypeK').waitFor();
