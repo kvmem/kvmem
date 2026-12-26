@@ -106,6 +106,26 @@ caps and prompts that cannot fit retain their capacity errors.
 Thinking tokens count toward total output. Native API zero-value conventions remain
 backend-specific; the launcher's zero is translated into each backend's no-cap setting.
 
+## Sharing a launch template between browsers
+
+**My templates** stays in the current browser. To share one saved template,
+open **Manage → Save to console** and confirm the name. Anyone with access
+to this console can view and delete that copy. Review the description, file
+paths and native arguments before sharing. The API key field is excluded.
+Saving a template never starts a worker.
+
+In another browser connected to the same console, choose the same backend
+and open **Shared**. Use **Refresh shared templates** to see later changes.
+Select a template to fill the draft, or use **Manage → Copy to My templates**
+to keep an independent local copy. Deleting a shared template requires
+confirmation and leaves personal copies intact.
+
+Shared copies use the console's state directory on Windows and Linux.
+Edits in a browser do not overwrite a shared copy. Choose another name to
+share an updated configuration. To move between different consoles or use
+a console without a Shared tab, export a JSON file from **My templates**
+and import it in the destination browser.
+
 ## Backend logs
 
 The **Backend logs** tab (`/monitor/#logs`) reads the controller's shared stdout /

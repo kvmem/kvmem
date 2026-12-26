@@ -24,6 +24,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  const info=await until(async()=>{const r=await api('info');return r.code===200&&r.body;});token=info.token;
  browser=await chromium.launch({headless:true,...(process.env.CHROMIUM?{executablePath:process.env.CHROMIUM}:{})});
  await require('./test-radiance-launcher.cjs')({browser,base,info});
+ await require('./test-shared-templates.cjs')({browser,base,info});
  if(info.platform==='linux'){
   await require('./test-launcher-linux.cjs')({browser,base,info,state});
   return;
@@ -370,6 +371,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  assert.equal(await page.locator('[data-param=Context]').inputValue(),'8192');
  await page.locator('[data-preset-undo]').click();
  assert.equal(await page.locator('[data-param=Context]').inputValue(),'9000');
+ await require('./test-template-files.cjs')(page);
  await page.locator('.l-template-menu > summary').click();
  await page.locator('[data-template-edit=rename]').click();
  await page.locator('[data-template-name]').fill('我的日常配置');
