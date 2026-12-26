@@ -1035,6 +1035,61 @@
     return values.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&validDraft(x.draft)).slice(0,100).map(x=>{delete x.draft.parameters.ApiKey;return x;});
   }
   function writeTemplates(values){if(values.length>100)throw Error(tr('最多保存 100 个模板','Up to 100 templates can be saved'));localStorage.setItem(TEMPLATE_KEY,JSON.stringify(values));}
+  function portableDraft(draft){
+    const invalid=Error(tr('模板参数无效，请检查原生参数和显卡分配。','Invalid template settings. Check native arguments and GPU assignments.'));
+    if(!usableDraft(draft))throw invalid;
+    const {version,parameters,raw}=draft;
+    const clean={...parameters};
+    for(const key of Object.keys(clean)){
+      if(/^api[-_]?key$/i.test(key)){delete clean[key];continue;}
+      if(['__proto__','prototype','constructor'].includes(key))throw invalid;
+      if(['WorkerArgs','StageLayers','TensorSplit'].includes(key))continue;
+      const value=clean[key];
+      if(typeof value!=='string'&&typeof value!=='boolean'&&!Number.isFinite(value))throw invalid;
+    }
+    if(typeof clean.Model!=='string'||(Object.hasOwn(clean,'Gpu')&&typeof clean.Gpu!=='string')||
+       !raw||!['TensorSplit','StageLayers','WorkerArgs'].every(key=>typeof raw[key]==='string'))throw invalid;
+    // The editor restores raw values over the parsed fields. Never accept a
+    // second, different set of arguments hidden in the editable text.
+    let args;
+    try{args=JSON.parse(raw.WorkerArgs);}catch{throw invalid;}
+    const options=info.native_options[clean.Backend];
+    if(!Array.isArray(args)||args.length>20||JSON.stringify(args)!==JSON.stringify(clean.WorkerArgs)||
+       args.some(arg=>typeof arg!=='string'||/[\0\r\n]/.test(arg)||
+         (/^-{1,2}[a-z]/i.test(arg)&&!options.includes(arg)&&!(clean.Backend==='ninfer'&&arg==='--embedding-residency'))))throw invalid;
+    for(const key of ['TensorSplit','StageLayers']){
+      const values=raw[key].trim()?raw[key].split(',').map(Number):[];
+      if(values.length>8||values.some(x=>!Number.isFinite(x)||x<=0||(key==='StageLayers'&&!Number.isInteger(x)))||
+         JSON.stringify(values)!==JSON.stringify(clean[key]))throw invalid;
+    }
+    return {version,parameters:clean,raw:{TensorSplit:raw.TensorSplit,StageLayers:raw.StageLayers,WorkerArgs:raw.WorkerArgs}};
+  }
+  function exportTemplate({name,description,draft}){
+    const data={format:'kvmem-template-v1',name,description,draft:portableDraft(draft)};
+    const file=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    if(file.size>1024*1024)throw Error(tr('模板文件不能超过 1 MiB','Template file exceeds 1 MiB'));
+    const url=URL.createObjectURL(file);
+    const link=make('a',{href:url,download:'kvmem-'+name.replace(/[^a-zA-Z0-9一-龥_-]/g,'_')+'.json'});
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  async function importTemplate(file){
+    if(!file||configurationLocked())return;
+    try{
+      if(file.size>1024*1024)throw Error(tr('模板文件不能超过 1 MiB','Template file exceeds 1 MiB'));
+      const invalid=Error(tr('请选择有效的单个 KVMem 模板 JSON 文件','Select a valid single KVMem template JSON file'));
+      const text=await file.text();
+      if(configurationLocked())return;
+      let data;
+      try{data=JSON.parse(text);}catch{throw invalid;}
+      const {name,description='',draft}=data||{};
+      if(data?.format!=='kvmem-template-v1'||typeof name!=='string'||!name.trim()||name.length>80||
+         typeof description!=='string'||description.length>240||!validDraft(draft))throw invalid;
+      if(draft.parameters.Backend!==root.querySelector('[data-param=Backend]').value)
+        throw Error(tr('请先切换到模板对应的引擎','Switch to the matching backend before importing'));
+      templateEditor('import',{name,description,draft:portableDraft(draft)});
+    }catch(error){showError(error);}
+  }
   function dialog(title,kind){
     closeHelp();closeRecent();
     const el=make('dialog',{class:'l-dialog','data-dialog':kind,'aria-label':title});
@@ -1046,18 +1101,19 @@
   function refreshTemplates(){const current=root.querySelector('.l-presets');if(current){const side=current.parentElement;current.querySelectorAll('.l-help').forEach(button=>{if(openHelp?.button===button)closeHelp();document.getElementById(button.getAttribute('aria-describedby'))?.remove();});current.remove();
     presetPanel(side);}}
   function templateEditor(mode='create',item=null){
-    const snapshot=captureDraft(),title=mode==='delete'?tr('删除模板','Delete template'):mode==='rename'?tr('重命名模板','Rename template'):mode==='update'?tr('更新模板','Update template'):tr('另存为模板','Save as template');
+    const importing=mode==='import',snapshot=importing?item.draft:captureDraft();
+    const title=importing?tr('导入模板','Import template'):mode==='delete'?tr('删除模板','Delete template'):mode==='rename'?tr('重命名模板','Rename template'):mode==='update'?tr('更新模板','Update template'):tr('另存为模板','Save as template');
     const el=dialog(title,'template'),form=make('form'),error=make('p',{class:'l-error',role:'alert'});
     const label=make('label',{class:'l-field'},tr('模板名称','Template name')),name=make('input',{required:'',maxlength:'80','data-template-name':''});
     name.value=item?.name||'';label.append(name);
     const descLabel=make('label',{class:'l-field'},tr('说明（可选）','Description (optional)')),description=make('textarea',{maxlength:'240',rows:'2','data-template-description':''});description.value=item?.description||'';descLabel.append(description);
     if(mode==='delete')form.append(make('p',{},tr(`删除“${item.name}”？已填入编辑区的配置不受影响。`,`Delete “${item.name}”? The current draft will remain unchanged.`)));
-    else form.append(label,descLabel,make('p',{class:'l-muted'},mode==='rename'?tr('仅修改名称和说明。','Only the name and description change.'):tr('保存当前模型路径、显卡顺序和参数；不保存 API 密钥。模板保存在当前浏览器，保存不会启动服务。','Save the current model path, GPU order and settings, excluding the API key. Templates stay in this browser; saving does not start a service.')));
+    else form.append(label,descLabel,make('p',{class:'l-muted'},importing?tr('仅导入可信来源的模板。使用前请检查模型路径和启动参数。保存不会启动服务。','Only import trusted templates. Review paths and worker arguments before use. Saving does not start a service.'):mode==='rename'?tr('仅修改名称和说明。','Only the name and description change.'):tr('保存当前模型路径、显卡顺序和参数；不保存 API 密钥。模板保存在当前浏览器，保存不会启动服务。','Save the current model path, GPU order and settings, excluding the API key. Templates stay in this browser; saving does not start a service.')));
     const submit=make('button',{type:'submit',class:'s-button l-primary','data-template-confirm':''},mode==='delete'?tr('删除模板','Delete template'):mode==='update'?tr('确认更新','Update template'):tr('保存模板','Save template'));
     form.append(error,submit);el.append(form);if(mode!=='delete')name.focus();
     form.onsubmit=event=>{event.preventDefault();try{
-      const list=readTemplates(),index=item?list.findIndex(x=>x.id===item.id):-1;
-      if(item&&index<0)throw Error(tr('模板已不存在，请重新打开列表','Template no longer exists. Reopen the list.'));
+      const list=readTemplates(),index=item&&!importing?list.findIndex(x=>x.id===item.id):-1;
+      if(item&&!importing&&index<0)throw Error(tr('模板已不存在，请重新打开列表','Template no longer exists. Reopen the list.'));
       const trimmed=name.value.trim();if(mode!=='delete'&&!trimmed)throw Error(tr('请填写模板名称','Enter a template name'));
       if(mode!=='delete'&&list.some(x=>x.id!==item?.id&&x.draft.parameters.Backend===snapshot.parameters.Backend&&x.name.toLocaleLowerCase()===trimmed.toLocaleLowerCase()))throw Error(tr('已有同名模板，请使用其他名称','A template with this name already exists'));
       if(mode==='delete')list.splice(index,1);
@@ -2392,6 +2448,11 @@
     }
     if(templateTab==='mine'){
       try{
+        const picker=make('input',{type:'file',accept:'.json,application/json',hidden:'','data-template-file':''});
+        const load=make('button',{type:'button',class:'s-button','data-template-import':''},tr('导入 JSON','Import JSON'));
+        load.onclick=()=>picker.click();
+        picker.onchange=()=>{const file=picker.files[0];picker.value='';importTemplate(file);};
+        list.append(load,picker);
         const saved=readTemplates().filter(item=>item.draft.parameters.Backend===root.querySelector('[data-param=Backend]').value);
         if(!saved.length)list.append(make('p',{class:'l-muted'},tr('还没有个人模板。点击页面顶部“另存为模板”保存当前设置。','No templates yet. Use Save as template above to keep these settings.')));
         for(const item of saved){
@@ -2400,6 +2461,9 @@
           button.onclick=()=>{if(busy)return;presetUndo={draft:captureDraft(),selected:selectedPreset,tab:activeTab};selectedPreset=item.id;restoreDraft(structuredClone(item.draft));scheduleSave();message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));};
           const menu=make('details',{class:'l-template-menu'});menu.append(make('summary',{},tr('管理','Manage')));
           for(const [mode,zh,en] of [['update','用当前设置更新','Update from current settings'],['rename','重命名','Rename'],['delete','删除','Delete']]){const action=make('button',{type:'button',class:'s-button','data-template-edit':mode},tr(zh,en));action.onclick=()=>templateEditor(mode,item);menu.append(action);}
+          const download=make('button',{type:'button',class:'s-button','data-template-export':item.id},tr('导出 JSON','Export JSON'));
+          download.onclick=()=>{try{exportTemplate(item);}catch(error){showError(error);}};
+          menu.append(download);
           wrapper.append(button,menu);list.append(wrapper);
         }
       }catch(error){list.append(make('p',{class:'l-error'},error.message));}
