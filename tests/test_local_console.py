@@ -1286,6 +1286,105 @@ class ConsoleTests(unittest.TestCase):
                 self.controller.browse_model(request, folder=True)
         self.assertFalse(self.controller.picker_lock.locked())
 
+    @staticmethod
+    def shared_request(name='Test', backend='llamacpp'):
+        draft = {'version': 2, 'parameters': {
+            'Backend': backend, 'Model': 'missing model.gguf', 'WorkerArgs': ['--threads', '4'],
+            'StageLayers': [8, 12], 'TensorSplit': [], 'DiskEnabled': True},
+            'raw': {'WorkerArgs': '[ "--threads", "4" ]', 'StageLayers': '8, 12', 'TensorSplit': ''}}
+        return {'action': 'save', 'name': name, 'description': 'My draft', 'draft': draft}
+
+    def test_shared_templates_survive_restart_without_changing_the_launch_draft(self):
+        ctl = self.controller
+        self.assertEqual(ctl.shared_templates(), {'templates': []})
+        req = self.shared_request('  Example  ')
+        req['draft']['parameters'].update(ApiKey='discard-this', API_KEY='discard-this')
+        with patch.object(ctl, 'save', side_effect=AssertionError), patch.object(ctl, 'start', side_effect=AssertionError):
+            result = ctl.update_shared_templates(req)
+        item, = result['templates']
+        self.assertEqual(item['name'], 'Example')
+        self.assertEqual(item['draft']['raw'], req['draft']['raw'])
+        self.assertNotIn('discard-this', json.dumps(result))
+        self.assertNotIn('discard-this', (ctl.state_dir / 'launch-templates.json').read_text())
+        self.assertFalse(ctl.draft_path.exists())
+        other = console.Controller(console.ROOT, self.tmp.name, 18197)
+        self.assertEqual(other.shared_templates(), result)
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            other.update_shared_templates(self.shared_request('EXAMPLE'))
+        other.backends = ['ninfer']
+        other.update_shared_templates(self.shared_request('Example', 'ninfer'))
+        self.assertEqual(len(ctl.shared_templates()['templates']), 2)
+        with self.assertRaises(ValueError):
+            other.update_shared_templates(self.shared_request('unavailable'))
+        deleted = ctl.update_shared_templates({'action': 'delete', 'id': item['id']})
+        self.assertEqual(deleted['templates'][0]['draft']['parameters']['Backend'], 'ninfer')
+        self.assertEqual(other.shared_templates(), deleted)
+        with self.assertRaises(ValueError):
+            ctl.update_shared_templates({'action': 'delete', 'id': item['id']})
+
+    def test_shared_templates_validate_drafts_and_editor_text(self):
+        store = self.controller.update_shared_templates
+        for bad in ({'name': '  '}, {'name': 'a'*81}, {'description': 'x'*241}, {'id': 'overwrite'},
+                    {'draft': None}, {'action': 'write'}, {'action': 'delete'}, {'action': 'start'}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                store({**self.shared_request(), **bad})
+        for overrides in [
+                {'Backend': 'unknown'}, {'Model': 2}, {'Model': 'bad\0path'}, {'Worker': 'bad\npath'},
+                {'Model': 'x'*8193}, {'Token': 'no'}, {'__proto__': {}}, {'Vision': []},
+                {'Worker': r'\\server\worker.exe'}, {'Model': 'https://host/file'}, {'Budget': 10**400},
+                {'StageLayers': [True]}, {'TensorSplit': [float('nan')]}, {'WorkerArgs': ['--threads', '5']}]:
+            req = self.shared_request()
+            req['draft']['parameters'].update(overrides)
+            with self.subTest(params=overrides), self.assertRaises(ValueError):
+                store(req)
+        for overrides in [{'StageLayers': '8,13'}, {'TensorSplit': '1,2'}, {'WorkerArgs': '{}'},
+                          {'WorkerArgs': '[]'}, {'ApiKey': 'should never be stored'}]:
+            req = self.shared_request()
+            req['draft']['raw'].update(overrides)
+            with self.subTest(raw=overrides), self.assertRaises(ValueError):
+                store(req)
+        for args in [['--api-key', 'secret'], ['--threads'], ['--threads', '--api-key'],
+                     ['--threads', '4', '--threads', '8'], ['--threads', 4], ['--threads', '4\n']]:
+            req = self.shared_request()
+            req['draft']['parameters']['WorkerArgs'] = args
+            req['draft']['raw']['WorkerArgs'] = json.dumps(args)
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                store(req)
+        self.assertEqual(self.controller.shared_templates(), {'templates': []})
+
+    def test_shared_template_count_limit_still_allows_deletion(self):
+        ctl = self.controller
+        req = self.shared_request()
+        req.pop('action')
+        entries = [dict(req, id=f'{i:032x}', name=str(i)) for i in range(100)]
+        path = ctl.state_dir / 'launch-templates.json'
+        path.write_text(json.dumps({'schema_version': 1, 'templates': entries}), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, '100'):
+            ctl.update_shared_templates(self.shared_request('Full'))
+        self.assertEqual(len(ctl.update_shared_templates({'action': 'delete', 'id': entries[0]['id']})['templates']), 99)
+
+    def test_shared_templates_serialize_writes_and_preserve_existing_file_on_error(self):
+        from concurrent.futures import ThreadPoolExecutor
+        ctl = self.controller
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(ctl.update_shared_templates, [self.shared_request(str(i)) for i in range(8)]))
+        self.assertEqual({x['name'] for x in ctl.shared_templates()['templates']}, {str(i) for i in range(8)})
+        path = ctl.state_dir / 'launch-templates.json'
+        previous = path.read_bytes()
+        with patch.object(console, 'TEMPLATE_FILE_LIMIT', len(previous)), self.assertRaises(ValueError):
+            ctl.update_shared_templates(self.shared_request())
+        with patch.object(os, 'replace', side_effect=OSError), self.assertRaises(OSError):
+            ctl.update_shared_templates(self.shared_request())
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertFalse(list(ctl.state_dir.glob('.templates-*.tmp')))
+        for corrupt in [b'{', b'{"schema_version":2,"templates":[]}', b'{"schema_version":1,"templates":[{}]}']:
+            path.write_bytes(corrupt)
+            with self.assertRaises(ValueError):
+                ctl.shared_templates()
+            with self.assertRaises(ValueError):
+                ctl.update_shared_templates(self.shared_request())
+            self.assertEqual(path.read_bytes(), corrupt)
+
     def test_model_directories_survive_restart_and_forgetting_keeps_files(self):
         folder = Path(self.tmp.name) / '模型 library & spaces'; folder.mkdir()
         model = folder / 'local.ninfer'; model.write_bytes(b'model')
@@ -1500,14 +1599,23 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(code, 200)
             info_json = json.loads(body)
             self.assertEqual(info_json['file_browser_version'], 1)
+            self.assertTrue(info_json['shared_templates'])
             token = info_json['token']
             headers = {'Content-Type': 'application/json', 'X-KVMem-Token': token, 'Origin': origin}
             self.assertEqual(request('/api/launcher/save', headers, self.config)[0], 200)
             self.assertEqual(request('/api/launcher/browse-fs', headers, {'backend': 'llamacpp', 'mode': 'model', 'path': str(Path(self.tmp.name))})[0], 200)
+            route = '/api/launcher/templates'
+            self.assertEqual(json.loads(request(route)[1]), {'templates': []})
+            self.assertEqual(request(route, headers, self.shared_request())[0], 200)
+            self.assertEqual(json.loads(request(route)[1])['templates'][0]['name'], 'Test')
+            self.assertEqual(request(route, headers, {'action': 'start'})[0], 400)
+            with patch.object(console, 'TEMPLATE_BODY_LIMIT', 10):
+                self.assertEqual(request(route, headers, self.shared_request('too big'))[0], 400)
             for bad in [dict(headers, Origin='https://attacker.invalid'), dict(headers, Host='attacker.invalid'),
                         dict(headers, **{'X-KVMem-Token': 'wrong'}),
                         dict(headers, **{'Sec-Fetch-Site': 'cross-site'})]:
                 self.assertEqual(request('/api/launcher/start', bad, self.config)[0], 403)
+                self.assertEqual(request(route, bad, self.shared_request('bad'))[0], 403)
             self.assertEqual(request('/monitor/../../scripts/local-console.py')[0], 404)
             self.assertEqual(request('/api/monitor/snapshot')[0], 503)
             self.assertEqual(request('/monitor/launcher.js')[0], 200)

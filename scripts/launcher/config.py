@@ -390,6 +390,13 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('TensorSplit requires one weight per GPU, in UUID order')
     elif split:
         raise ValueError('TensorSplit requires TensorParallel')
+    normalize_worker_args(p, path_root)
+    validate_recall(p)
+    return {'schema_version': 1, 'parameters': p}
+
+
+def normalize_worker_args(p, path_root, *, resolve_files=True):
+    """Validate native options. Inactive template drafts must not probe paths."""
     args = p.get('WorkerArgs', [])
     if not isinstance(args, list) or len(args) > 20 or any(not isinstance(x, str) for x in args):
         raise ValueError('Native arguments must be an array of strings')
@@ -410,10 +417,11 @@ def normalize(data, backends, *, path_root=None):
             if (index == len(args) or not args[index].strip() or args[index].startswith('--')
                     or any(c in args[index] for c in '\x00\r\n')):
                 raise ValueError(f'{flag} requires an existing MCP configuration file')
-            path = Path(path_root or '.') / args[index]
-            if not path.is_file():
-                raise ValueError(f'{flag} requires an existing MCP configuration file')
-            args[index] = str(path.resolve())
+            if resolve_files:
+                path = Path(path_root or '.') / args[index]
+                if not path.is_file():
+                    raise ValueError(f'{flag} requires an existing MCP configuration file')
+                args[index] = str(path.resolve())
             index += 1
             continue
         if p['Backend'] == 'ninfer' and flag == '--embedding-residency':
@@ -443,10 +451,11 @@ def normalize(data, backends, *, path_root=None):
             if (not value.strip() or value.lstrip().startswith('-') or len(value) > 8192
                     or any(c in value for c in '\x00\r\n')):
                 raise ValueError('--expert-profile requires a file path')
-            path = Path(path_root or '.') / value
-            if path.exists() and not path.is_file():
-                raise ValueError('--expert-profile requires a file path')
-            args[index] = str(path.resolve())
+            if resolve_files:
+                path = Path(path_root or '.') / value
+                if path.exists() and not path.is_file():
+                    raise ValueError('--expert-profile requires a file path')
+                args[index] = str(path.resolve())
             index += 1
             continue
         if flag == '--attn-requant':
@@ -470,5 +479,3 @@ def normalize(data, backends, *, path_root=None):
         if flag == '--elastic-physical-reserve-mib' and not 256 <= int(args[index]) <= 4096:
             raise ValueError('Elastic physical reserve must be 256..4096 MiB')
         index += 1
-    validate_recall(p)
-    return {'schema_version': 1, 'parameters': p}
