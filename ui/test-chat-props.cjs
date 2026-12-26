@@ -14,7 +14,7 @@ const server=http.createServer((request,response)=>{
 function settings(backend){
  const props={model_alias:'native-'+backend,default_generation_settings:{n_ctx:8192,params:{n_predict:-1,temperature:.2}},modalities:{vision:false}};
  if(backend==='ninfer')props.kvmem={enabled:true,selected_tokens:768};
- if(backend==='llamacpp')props.kvmem={generation_limit:8192,defaults:{enable_thinking:false,reasoning_budget_tokens:0,chat_template_kwargs:{}},sampling:{non_thinking:{temperature:.7},thinking:{temperature:.6}}};
+ if(backend==='llamacpp')props.kvmem={generation_limit:8192,defaults:{enable_thinking:false,reasoning_budget_tokens:1024,chat_template_kwargs:{}},sampling:{non_thinking:{temperature:.7},thinking:{temperature:.6}}};
  const input={state:{state:'ready',instance:'fixture-'+backend,url:'http://localhost:99',active_config:{parameters:{Backend:backend}}},props,
   settings:backend==='polystrata'?{effective:{reasoning_effort:'none',max_tokens:0,reasoning_budget_tokens:32,preserve_thinking:true}}:null};
  const script='import json,sys;sys.path.insert(0,"scripts");from console_chat import context_payload;print(json.dumps(context_payload(**json.load(sys.stdin))))';
@@ -118,8 +118,21 @@ function settings(backend){
     await page.getByRole('button',{name:'参数',exact:true}).click();
     await thinking.selectOption('true');
     assert.equal(await dialog.getByLabel('temperature',{exact:true}).inputValue(),backend==='llamacpp'?'0.6':'0.2');
+    if(backend==='llamacpp'){
+      const budget=dialog.getByLabel('思考预算 · tokens',{exact:true});
+      assert.equal(await budget.inputValue(),'1024');
+      await budget.fill('-1');await budget.press('Tab');
+      await dialog.getByRole('alert').filter({hasText:'reasoning_budget_tokens'}).waitFor();
+      assert.equal(await budget.inputValue(),'1024');
+      await budget.fill('0');await budget.press('Tab');
+      assert.equal(await budget.inputValue(),'0');
+    }
     await dialog.getByLabel('关闭面板').click();await send();
     assert.equal(sent.at(-1).chat_template_kwargs.enable_thinking,true);
+    if(backend==='llamacpp'){
+      assert.equal(sent.at(-1).reasoning_budget_tokens,-1,'llama.cpp 0 budget in chat UI must send -1 (unlimited)');
+      assert.equal((await page.locator('.thinking-budget').textContent()).trim().replace(/\s+/g,' '),'预算 不限');
+    }
     if(backend==='polystrata')assert.equal(sent.at(-1).reasoning_effort,'xhigh');
     await page.reload();await page.locator('.message-footer').nth(5).waitFor();
     assert.equal(await page.locator('form').getByRole('button',{name:'删除对话',exact:true}).count(),0);

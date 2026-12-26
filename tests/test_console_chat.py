@@ -98,6 +98,13 @@ class TransportTests(unittest.TestCase):
         c,r=self.request(reasoning_budget_tokens=16);r.read();c.close()
         payload=self.up.received[0][1];self.assertEqual(payload['thinking_budget'],16);self.assertNotIn('reasoning_budget_tokens',payload)
         c,r=self.request(id='invalid',reasoning_budget_tokens=0);self.assertEqual(r.status,400);r.read();c.close()
+    def test_llamacpp_zero_budget_maps_to_unlimited(self):
+        self.control.backend='llamacpp'
+        c,r=self.request(id='zero',reasoning_budget_tokens=0);self.assertEqual(r.status,200);r.read();c.close()
+        self.assertEqual(self.up.received[0][1]['reasoning_budget_tokens'],-1)
+        c,r=self.request(id='cap',reasoning_budget_tokens=4096);self.assertEqual(r.status,200);r.read();c.close()
+        self.assertEqual(self.up.received[1][1]['reasoning_budget_tokens'],4096)
+        c,r=self.request(id='neg',reasoning_budget_tokens=-2);self.assertEqual(r.status,400);r.read();c.close()
 
 class ContextTests(unittest.TestCase):
     def test_exact_native_id_join_and_ambiguous_rows(self):
@@ -175,5 +182,14 @@ class ContextTests(unittest.TestCase):
         props_legacy={'model_alias':'legacy','default_generation_settings':{'n_ctx':8192,'params':{}}}
         result_legacy=context_payload(state,props_legacy)
         self.assertEqual(result_legacy['capabilities']['efforts'],['minimal','low','medium','high','xhigh','max'])
+
+    def test_llamacpp_unlimited_budget_displays_as_zero(self):
+        state={'state':'ready','instance':'one','url':'http://localhost:99',
+               'active_config':{'parameters':{'Backend':'llamacpp','ThinkingBudget':0}}}
+        props={'model_alias':'glimmer','default_generation_settings':{'n_ctx':8192,'params':{}},
+               'kvmem':{'generation_limit':8192,'defaults':{'enable_thinking':True,'reasoning_budget_tokens':-1,'chat_template_kwargs':{}}}}
+        result=context_payload(state,props)
+        self.assertEqual(result['effective']['reasoning_budget_tokens'],0)
+        self.assertEqual(result['budget_min'],0)
 
 if __name__=='__main__':unittest.main()
