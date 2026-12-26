@@ -18,7 +18,7 @@ tensor parallelism does and does not buy when the cards cannot talk to each othe
 
 | Question | Answer measured here | Evidence |
 | --- | --- | --- |
-| Does 262K fit on 2 × 20 GB? | Yes, with `int8` KV and an explicit KVMem ladder. Single-lane 262K window, 2-lane 131K window, 4-lane 61K window, all on the same 262,144-token pool (4-lane uses `245760`). | §2, §3 |
+| Does 262K fit on 2 × 20 GB? | Yes, with `int8` KV and an explicit KVMem ladder. One or two lanes share 262,144 KV slots. Four lanes share 245,760 slots (61,440 each). | §2, §3 |
 | What does the window cost at depth? | At 248K of history, the 64K KVMem window decodes at **120.98 tok/s** against **71.01 tok/s** for a native full-window run on the same build. The window is what keeps depth affordable. | §3 |
 | Is tensor parallelism a speed feature here? | Not for bandwidth. One token takes **29.8 ms** without drafting, which works out to 738–785 GB/s of weight movement against a 760 GB/s single-card peak, so the pair sits near one card's bandwidth grade. Read TP here as a capacity feature. | §7 |
 | Best drafting width? | **7** for new-code workloads, **15** for high-acceptance rewrites. Round time steps up between 7 and 10 drafts (37 ms → 50 ms), so the token gain beyond 7 does not pay for the longer round. | §4 |

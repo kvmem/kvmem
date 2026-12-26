@@ -4,11 +4,10 @@ How to build NInfer for `sm_86` (Ampere) and serve a 262,144-token context acros
 that have no peer-to-peer access between them. Measurements for this recipe are in
 [the 2026-12-07 benchmark report](benchmarks/ninfer-ampere-dual-3080-262k-20261207.md).
 
-Ampere is compile-checked upstream but not hardware-qualified:
-`docs/benchmarks/ninfer-prefill-architectures-20261114.json` lists `sm_75`, `sm_80`, `sm_86` and
-`sm_89` under `matrix.not_hardware_tested`, and the packaged binaries and the Docker default target
-`sm_120a`. This page covers the `sm_86` build and the KV budget ladder that makes 262K fit on
-2 × 20 GB. It does not claim cross-architecture results.
+The measurements used NInfer `d0da397` and the KVMem patch set listed in §6.
+They cover two 20 GB `sm_86` devices. For current [Docker builds](docker-image.md),
+`scripts/docker/build.sh` detects the host GPUs unless you set `CUDA_ARCH`.
+Pass `--build-arg CUDA_ARCH=86` explicitly when using `docker build` directly.
 
 ---
 
@@ -106,8 +105,9 @@ older than the window lives in host memory under `--kvmem-host-mib`.
 | Balanced (recorded default) | 2 | 114688 | 16384 | 262144 | 2 | 131072 |
 | Throughput | 4 | 45056 | 16384 | 245760 | 4 | 61440 |
 
-All three satisfy the identity. The three tiers trade the same 262K pool between per-session
-attention window and lane count; the benchmark report measures what each one buys.
+The single-session and balanced configurations each allocate 262,144 KV slots.
+The four-lane configuration allocates 245,760 slots (4 × 61,440).
+All three allow a logical context of 262,144 tokens per session.
 
 Two constraints that are easy to miss:
 
