@@ -410,12 +410,7 @@
         key,
       )
     ) {
-      if (
-        raw === "" ||
-        (key === "reasoning_budget_tokens" &&
-          Number(raw) === -1 &&
-          ctx.backend === "llamacpp")
-      ) {
+      if (raw === "") {
         const n = { ...overrides };
         delete n[key];
         overrides = n;
@@ -604,6 +599,8 @@
       template: Row = {};
     for (const [k, v] of Object.entries(overrides)) {
       if (["enable_thinking", "preserve_thinking"].includes(k)) template[k] = v;
+      else if (k === "reasoning_budget_tokens" && ctx?.backend === "llamacpp" && v === 0)
+        body[k] = -1;
       else body[k] = v;
     }
     if (Object.keys(template).length) body.chat_template_kwargs = template;
@@ -1453,7 +1450,11 @@
                   >{t("预算")}
                   {value("reasoning_budget_tokens") === -1
                     ? t("不限（-1）")
-                    : value("reasoning_budget_tokens")}</span
+                    : value("reasoning_budget_tokens") === 0 &&
+                        (ctx?.backend === "llamacpp" ||
+                          ctx?.backend === "polystrata")
+                      ? t("不限")
+                      : value("reasoning_budget_tokens")}</span
                 >{/if}
               {#if Object.keys(overrides).length}<button
                   type="button"
@@ -1548,7 +1549,7 @@
                 >{/each}</select
             ></label
           >{/if}
-        {#each [{ key: "reasoning_budget_tokens", label: "思考预算 · tokens", min: ctx?.backend === "llamacpp" ? -1 : (ctx?.budget_min ?? 0) }, { key: "max_tokens", label: "总输出上限 · tokens", min: 1 }] as f}<label
+        {#each [{ key: "reasoning_budget_tokens", label: "思考预算 · tokens", min: ctx?.budget_min ?? 0 }, { key: "max_tokens", label: "总输出上限 · tokens", min: 1 }] as f}<label
             >{t(f.label)}<small>{source(f.key)}</small><input
               aria-label={t(f.label)}
               type="number"
@@ -1563,8 +1564,8 @@
           >{t(
             ctx?.backend === "ninfer"
               ? "思考预算必须为正整数；总输出包含思考和正文。"
-              : ctx?.backend === "polystrata"
-                ? "思考预算 0 表示不设思考预算；总输出仍限制思考和正文。"
+              : ctx?.backend === "polystrata" || ctx?.backend === "llamacpp"
+                ? "思考预算 0 表示不设思考预算；留空恢复服务设置；总输出仍限制思考和正文。"
                 : "思考预算 0 会立即结束思考；-1 恢复服务设置。",
           )}</small
         >

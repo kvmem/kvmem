@@ -21,11 +21,14 @@ export const english: Record<string, string> = {
   "参数超出有效范围，已保留原值":
     "Value is out of range; the previous setting was kept",
   "不限（-1）": "Unlimited (-1)",
+  不限: "Unlimited",
   "未设独立输出上限": "No separate output cap",
   "思考预算必须为正整数；总输出包含思考和正文。":
     "The thinking budget must be positive. The output limit includes reasoning and answers.",
   "思考预算 0 表示不设思考预算；总输出仍限制思考和正文。":
     "A zero thinking budget removes that cap. The output limit still includes reasoning and answers.",
+  "思考预算 0 表示不设思考预算；留空恢复服务设置；总输出仍限制思考和正文。":
+    "A zero thinking budget removes that cap; clear the field to restore service settings. The output limit still includes reasoning and answers.",
   "思考预算 0 会立即结束思考；-1 恢复服务设置。":
     "Zero closes reasoning immediately; -1 restores service settings.",
   服务设置: "Service settings",

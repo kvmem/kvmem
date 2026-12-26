@@ -106,6 +106,8 @@ def context_payload(state, props, settings=None, model_efforts=None):
                     and (state.get('worker') or {}).get('explicit_thinking_switches') is not True):
                 value = None
             put(field, value, 'launch')
+    if backend == 'llamacpp' and effective.get('reasoning_budget_tokens') == -1:
+        put('reasoning_budget_tokens', 0, sources.get('reasoning_budget_tokens', 'engine'))
     if backend == 'radiance' and settings:
         for key,value in effective_settings(settings,state.get('radiance_template_effort')).items(): put(key,value)
     mode = launch.get('ThinkingMode')
@@ -308,6 +310,13 @@ class ChatBridge:
             if state.get('active_config', {}).get('parameters', {}).get('Backend') == 'polystrata':
                 payload['_kvmem_request_id'] = request_id
                 raw = json.dumps(payload, ensure_ascii=False).encode()
+            elif state.get('active_config', {}).get('parameters', {}).get('Backend') == 'llamacpp' and 'reasoning_budget_tokens' in payload:
+                budget = payload['reasoning_budget_tokens']
+                if type(budget) is not int or budget < -1:
+                    raise ValueError('llama.cpp thinking budget must be an integer >= 0')
+                if budget == 0:
+                    payload['reasoning_budget_tokens'] = -1
+                    raw = json.dumps(payload, ensure_ascii=False).encode()
             elif state.get('active_config', {}).get('parameters', {}).get('Backend') == 'ninfer' and 'reasoning_budget_tokens' in payload:
                 budget = payload.pop('reasoning_budget_tokens')
                 if type(budget) is not int or budget < 1:
