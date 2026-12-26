@@ -278,10 +278,12 @@ def main():
     ap.add_argument('--default-mmproj', required=True)
     ap.add_argument('--default-vision-device', choices=('cpu', 'gpu'), required=True)
     ap.add_argument('--kv', required=True)
-    ap.add_argument('--cache-type-k', '-ctk', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0'),
+    ap.add_argument('--cache-type-k', '-ctk', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0', 'sk4v4', 'sk4v2', 'sk2v2'),
                     help='override the recipe K cache type')
-    ap.add_argument('--cache-type-v', '-ctv', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0'),
+    ap.add_argument('--cache-type-v', '-ctv', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0', 'sk4v4', 'sk4v2', 'sk2v2'),
                     help='override the recipe V cache type')
+    ap.add_argument('--sealkv', choices=('none', 'sk4v4', 'sk4v2', 'sk2v2'),
+                    help='enable SealKV compressed CUDA KV cache (CUDA SM80+ single-stream)')
     ap.add_argument('--budget', type=int, required=True)
     ap.add_argument('--reserve', type=int, required=True)
     ap.add_argument('--kvmem-block-tokens', type=int, help='override retrieval block size (server default 32)')
@@ -365,7 +367,7 @@ def main():
             argv += [flag, str(value)]
     if args.kvmem_lrfu is not None:
         argv += ['--kvmem-lrfu' if args.kvmem_lrfu else '--no-kvmem-lrfu']
-    for flag, value in (('--cache-type-k', args.cache_type_k), ('--cache-type-v', args.cache_type_v)):
+    for flag, value in (('--cache-type-k', args.cache_type_k), ('--cache-type-v', args.cache_type_v), ('--sealkv', args.sealkv)):
         if value is not None:
             argv += [flag, value]
     if args.api_key is not None:
