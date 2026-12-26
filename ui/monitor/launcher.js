@@ -1035,35 +1035,57 @@
     return values.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&validDraft(x.draft)).slice(0,100).map(x=>{delete x.draft.parameters.ApiKey;return x;});
   }
   function writeTemplates(values){if(values.length>100)throw Error(tr('最多保存 100 个模板','Up to 100 templates can be saved'));localStorage.setItem(TEMPLATE_KEY,JSON.stringify(values));}
-  function portableDraft({version,parameters,raw}){
+  function portableDraft(draft){
+    const invalid=Error(tr('模板参数无效，请检查原生参数和显卡分配。','Invalid template settings. Check native arguments and GPU assignments.'));
+    if(!usableDraft(draft))throw invalid;
+    const {version,parameters,raw}=draft;
     const clean={...parameters};
-    delete clean.ApiKey;
-    return {version,parameters:clean,raw:raw&&{TensorSplit:raw.TensorSplit,StageLayers:raw.StageLayers,WorkerArgs:raw.WorkerArgs}};
+    for(const key of Object.keys(clean)){
+      if(/^api[-_]?key$/i.test(key)){delete clean[key];continue;}
+      if(['__proto__','prototype','constructor'].includes(key))throw invalid;
+      if(['WorkerArgs','StageLayers','TensorSplit'].includes(key))continue;
+      const value=clean[key];
+      if(typeof value!=='string'&&typeof value!=='boolean'&&!Number.isFinite(value))throw invalid;
+    }
+    if(typeof clean.Model!=='string'||(Object.hasOwn(clean,'Gpu')&&typeof clean.Gpu!=='string')||
+       !raw||!['TensorSplit','StageLayers','WorkerArgs'].every(key=>typeof raw[key]==='string'))throw invalid;
+    // The editor restores raw values over the parsed fields. Never accept a
+    // second, different set of arguments hidden in the editable text.
+    let args;
+    try{args=JSON.parse(raw.WorkerArgs);}catch{throw invalid;}
+    const options=info.native_options[clean.Backend];
+    if(!Array.isArray(args)||args.length>20||JSON.stringify(args)!==JSON.stringify(clean.WorkerArgs)||
+       args.some(arg=>typeof arg!=='string'||/[\0\r\n]/.test(arg)||
+         (/^-{1,2}[a-z]/i.test(arg)&&!options.includes(arg)&&!(clean.Backend==='ninfer'&&arg==='--embedding-residency'))))throw invalid;
+    for(const key of ['TensorSplit','StageLayers']){
+      const values=raw[key].trim()?raw[key].split(',').map(Number):[];
+      if(values.length>8||values.some(x=>!Number.isFinite(x)||x<=0||(key==='StageLayers'&&!Number.isInteger(x)))||
+         JSON.stringify(values)!==JSON.stringify(clean[key]))throw invalid;
+    }
+    return {version,parameters:clean,raw:{TensorSplit:raw.TensorSplit,StageLayers:raw.StageLayers,WorkerArgs:raw.WorkerArgs}};
   }
   function exportTemplate({name,description,draft}){
     const data={format:'kvmem-template-v1',name,description,draft:portableDraft(draft)};
-    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+    const file=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    if(file.size>1024*1024)throw Error(tr('模板文件不能超过 1 MiB','Template file exceeds 1 MiB'));
+    const url=URL.createObjectURL(file);
     const link=make('a',{href:url,download:'kvmem-'+name.replace(/[^a-zA-Z0-9一-龥_-]/g,'_')+'.json'});
     link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
   async function importTemplate(file){
-    if(!file)return;
+    if(!file||configurationLocked())return;
     try{
       if(file.size>1024*1024)throw Error(tr('模板文件不能超过 1 MiB','Template file exceeds 1 MiB'));
       const invalid=Error(tr('请选择有效的单个 KVMem 模板 JSON 文件','Select a valid single KVMem template JSON file'));
       const text=await file.text();
+      if(configurationLocked())return;
       let data;
       try{data=JSON.parse(text);}catch{throw invalid;}
       const {name,description='',draft}=data||{};
       if(data?.format!=='kvmem-template-v1'||typeof name!=='string'||!name.trim()||name.length>80||
-         typeof description!=='string'||description.length>240||!usableDraft(draft))throw invalid;
-      const {parameters,raw}=draft;
-      if(typeof parameters.Model!=='string'||Object.keys(parameters).some(key=>['__proto__','constructor','prototype'].includes(key))||
-         !Array.isArray(parameters.WorkerArgs)||!parameters.WorkerArgs.every(x=>typeof x==='string')||
-         ![parameters.TensorSplit,parameters.StageLayers].every(a=>Array.isArray(a)&&a.every(Number.isFinite))||
-         !raw||!['TensorSplit','StageLayers','WorkerArgs'].every(k=>typeof raw[k]==='string'))throw invalid;
-      if(parameters.Backend!==root.querySelector('[data-param=Backend]').value)
+         typeof description!=='string'||description.length>240||!validDraft(draft))throw invalid;
+      if(draft.parameters.Backend!==root.querySelector('[data-param=Backend]').value)
         throw Error(tr('请先切换到模板对应的引擎','Switch to the matching backend before importing'));
       templateEditor('import',{name,description,draft:portableDraft(draft)});
     }catch(error){showError(error);}
@@ -2440,7 +2462,7 @@
           const menu=make('details',{class:'l-template-menu'});menu.append(make('summary',{},tr('管理','Manage')));
           for(const [mode,zh,en] of [['update','用当前设置更新','Update from current settings'],['rename','重命名','Rename'],['delete','删除','Delete']]){const action=make('button',{type:'button',class:'s-button','data-template-edit':mode},tr(zh,en));action.onclick=()=>templateEditor(mode,item);menu.append(action);}
           const download=make('button',{type:'button',class:'s-button','data-template-export':item.id},tr('导出 JSON','Export JSON'));
-          download.onclick=()=>exportTemplate(item);
+          download.onclick=()=>{try{exportTemplate(item);}catch(error){showError(error);}};
           menu.append(download);
           wrapper.append(button,menu);list.append(wrapper);
         }
