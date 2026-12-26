@@ -219,7 +219,10 @@ Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) support F16 and Q8_0 for KVMem.
 Qwen4 also supports native NVFP4 on NVIDIA CUDA SM80+ with Legacy or Layerwise recall.
 Select `nvfp4` in the console, pass `--kv-type nvfp4` to `tools/polystrata/server.py`
 or use `--kv nvfp4` with `strata-poly`. The worker must advertise `nvfp4` under
-`model_kv_formats.qwen4exp`. The Linux console also has a CUDA path for Qwen4 Layerwise. For concurrent drafting see [Qwen4 batch MTP](#qwen4-batch-mtp-opt-in).
+`model_kv_formats.qwen4exp`. In the Linux console, select **Layerwise** and one
+NVIDIA GPU for NVFP4. The Linux console's Legacy path uses HIP. Use Q8_0 on
+HIP, or run the CUDA server directly for Legacy NVFP4. For concurrent drafting
+see [Qwen4 batch MTP](#qwen4-batch-mtp-opt-in).
 
 Each 256-element KV head stores 128 bytes of packed E2M1 and 16 bytes of UE4M3 scales.
 Two KV heads use 576 bytes per token per attention layer for K and V together.
