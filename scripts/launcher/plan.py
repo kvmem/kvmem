@@ -243,6 +243,8 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     supplied = normalize(data, tuple(caps), path_root=root)['parameters']
     p = dict(LAUNCH_DEFAULTS, **supplied)
     backend = p['Backend']
+    if backend == 'llamacpp' and 'Prefill' not in supplied:
+        p['Prefill'] = 512
     if backend == 'radiance':
         from .radiance import build_radiance_plan
         plan = build_radiance_plan(supplied, root, platform, reveal_secrets, caps[backend])

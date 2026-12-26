@@ -345,6 +345,18 @@ class PlanTest(unittest.TestCase):
             with self.subTest(backend=backend, values=values), self.assertRaises(ValueError):
                 self.plan(backend, **values)
 
+    def test_llamacpp_default_prefill_is_512(self):
+        from launcher.config import ENGINE_DEFAULTS
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['Prefill'], 512)
+        plan = self.plan('llamacpp')
+        argv = plan['argv']
+        self.assertEqual(plan['token_settings']['effective']['Prefill'], 512)
+        self.assertEqual(argv[argv.index('-b') + 1], '512')
+        self.assertEqual(argv[argv.index('-ub') + 1], '512')
+        override = self.plan('llamacpp', Prefill=256)
+        self.assertEqual(override['argv'][override['argv'].index('-b') + 1], '256')
+        self.assertEqual(override['argv'][override['argv'].index('-ub') + 1], '256')
+
     def test_llamacpp_dflash2_allows_up_to_15_draft_tokens(self):
         draft = self.models['llamacpp']
         for count in (1, 5, 7, 15):
