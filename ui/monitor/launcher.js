@@ -2578,6 +2578,7 @@
   const DISMISSED_UPDATE_KEY = 'kvmem-dismissed-update-v1';
   const ALLOWED_RELEASE_HOSTS = new Set(['github.com', 'kvmem.ai', 'www.kvmem.ai', 'updates.kvmem.ai']);
   let updatePollTimer = null;
+  let pendingUpdateRequests = 0;
   function safeReleaseUrl(url) {
     if (typeof url !== 'string' || !url) return '';
     try {
@@ -2600,16 +2601,33 @@
     const banner = root.querySelector('[data-update-banner]');
     if (banner) banner._syncUpdate?.(state);
   }
-  function scheduleUpdateRefresh(attempts = 0) {
+  async function requestUpdateStatus(path, data, timeout, attempts = 0) {
     clearTimeout(updatePollTimer);
-    if (!info?.update_check?.checking || attempts >= 4) return;
-    updatePollTimer = setTimeout(async () => {
-      try {
-        const updated = await api('update-check', undefined, 5000);
-        syncAllUpdateViews(updated);
-        if (updated.checking) scheduleUpdateRefresh(attempts + 1);
-      } catch {}
-    }, 1200);
+    const previous = info.update_check;
+    pendingUpdateRequests++;
+    try {
+      const updated = await api(path, data, timeout);
+      if (data === undefined) {
+        // Never overwrite a pending or completed user action with an older read.
+        if (pendingUpdateRequests > 1 || info.update_check !== previous) return;
+        // Avoid repeating unchanged announcements in the live regions.
+        if (JSON.stringify(updated) === JSON.stringify(previous)) return;
+      }
+      syncAllUpdateViews(updated);
+    } finally {
+      pendingUpdateRequests--;
+      if (!pendingUpdateRequests) scheduleUpdateRefresh(previous.checking ? attempts + 1 : 0);
+    }
+  }
+  function scheduleUpdateRefresh(attempts = 0) {
+    const state = info?.update_check;
+    if (!state?.supported || (!state.enabled && !state.checking)) return;
+    // Read only the console's cached status. Back off after four quick reads.
+    const idleDelay = 60_000;
+    const delay = state.checking ? Math.min(idleDelay, 1200 * 2 ** Math.max(0, attempts - 3)) : idleDelay;
+    updatePollTimer = setTimeout(() => {
+      requestUpdateStatus('update-check', undefined, 5000, attempts).catch(() => {});
+    }, delay);
   }
   function updateBanner() {
     const box = make('section', {class:'l-notice', 'data-update-banner':'', role:'status', hidden:'',
@@ -2745,8 +2763,7 @@
       const desired = toggle.checked;
       toggle.disabled = true;
       try {
-        const updated = await api('update-check', {enabled: desired});
-        syncAllUpdateViews(updated);
+        await requestUpdateStatus('update-check', {enabled: desired});
       } catch (error) {
         toggle.checked = !desired;
         sync(info.update_check || initial);
@@ -2757,8 +2774,7 @@
       checkBtn.disabled = true;
       checkBtn.textContent = tr('正在检查…','Checking…');
       try {
-        const updated = await api('update-check/run', {}, 10000);
-        syncAllUpdateViews(updated);
+        await requestUpdateStatus('update-check/run', {}, 10000);
       } catch (error) {
         sync(info.update_check || initial);
         statusEl.textContent = error.message || String(error);
