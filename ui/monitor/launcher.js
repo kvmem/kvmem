@@ -1098,8 +1098,8 @@
     close.onclick=()=>el.close();el.addEventListener('close',()=>el.remove());el.showModal();return el;
   }
   function showError(error){const el=dialog(tr('操作未完成','Action could not complete'),'error');el.append(make('p',{class:'l-error',role:'alert'},error.message||String(error)));}
-  function refreshTemplates(){const current=root.querySelector('.l-presets');if(current){const side=current.parentElement;current.querySelectorAll('.l-help').forEach(button=>{if(openHelp?.button===button)closeHelp();document.getElementById(button.getAttribute('aria-describedby'))?.remove();});current.remove();
-    presetPanel(side);}}
+  function refreshTemplates(sharedItems){const current=root.querySelector('.l-presets');if(current){const side=current.parentElement;current.querySelectorAll('.l-help').forEach(button=>{if(openHelp?.button===button)closeHelp();document.getElementById(button.getAttribute('aria-describedby'))?.remove();});current.remove();
+    presetPanel(side,sharedItems);}}
   function templateEditor(mode='create',item=null){
     const importing=mode==='import',snapshot=importing?item.draft:captureDraft();
     const title=importing?tr('导入模板','Import template'):mode==='delete'?tr('删除模板','Delete template'):mode==='rename'?tr('重命名模板','Rename template'):mode==='update'?tr('更新模板','Update template'):tr('另存为模板','Save as template');
@@ -2429,13 +2429,100 @@
       root.querySelector(`[data-preset="${preset.id}"]`).focus();
     } catch (error) { message(error.message, true); }
   }
-  function presetPanel(side) {
+  function confirmSharedTemplate(item,deleting=false){
+    if(configurationLocked()||busy||info.shared_templates!==true)return;
+    const title=deleting?tr('删除共享模板','Delete shared template'):tr('保存到控制台','Save to console');
+    const el=dialog(title,'shared-template'),form=make('form');
+    const name=make('input',{required:'',maxlength:'80','data-share-name':''});
+    if(deleting){
+      form.append(make('p',{},tr('删除共享模板“'+item.name+'”？所有访问者都将无法再使用这份共享副本。浏览器中的个人模板不受影响。',
+        'Delete “'+item.name+'” for everyone using this console? Personal browser copies will be kept.')));
+    }else{
+      const label=make('label',{class:'l-field'},tr('共享模板名称','Shared template name'));
+      name.value=item.name;label.append(name);
+      form.append(label,make('p',{},tr(
+        '所有能访问此控制台的人都可以查看和删除共享副本。模板包含说明、模型路径和启动参数，不含 API 密钥。请先检查是否包含其他敏感信息。',
+        'Anyone with access to this console can view or delete this copy. It includes the description, model paths and launch settings. The API key is excluded. Check for other sensitive information before sharing.')));
+    }
+    const error=make('p',{class:'l-error',role:'alert'});
+    const submit=make('button',{type:'submit',class:'s-button l-primary','data-share-confirm':''},title);
+    form.append(error,submit);el.append(form);
+    if(!deleting)name.focus();
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if(configurationLocked()||busy||submit.disabled)return;
+      submit.disabled=true;
+      try{
+        const data=deleting?{action:'delete',id:item.id}:
+          {action:'save',name:name.value.trim(),description:item.description||'',draft:portableDraft(item.draft)};
+        const result=await api('templates',data);
+        if(!el.open)return;
+        el.close();templateTab='shared';refreshTemplates(result.templates);
+        message(deleting?tr('共享模板已删除。','Shared template deleted.'):tr('模板已保存到控制台。','Template saved to console.'));
+      }catch(e){error.textContent=e.message;submit.disabled=false;}
+    };
+  }
+  function savedTemplateButton(item,shared=false){
+    const id=shared?'shared-'+item.id:item.id;
+    const button=make('button',{type:'button',class:'l-preset','data-apply-template':id,'aria-pressed':String(selectedPreset===id)});
+    button.append(make('span',{},item.name),make('small',{},item.description||names[item.draft.parameters.Backend]));
+    if(shared)button.append(make('small',{},item.draft.parameters.Model));
+    button.onclick=()=>{
+      if(busy||configurationLocked())return;
+      try{
+        const draft=shared?portableDraft(item.draft):item.draft;
+        presetUndo={draft:captureDraft(),selected:selectedPreset,tab:activeTab};selectedPreset=id;
+        restoreDraft(structuredClone(draft));scheduleSave();
+        message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
+      }catch(e){showError(e);}
+    };
+    return button;
+  }
+  async function sharedTemplateList(list,templates){
+    const refresh=make('button',{type:'button',class:'s-button','data-share-refresh':''},tr('刷新共享模板','Refresh shared templates'));
+    refresh.onclick=()=>refreshTemplates();
+    list.append(refresh);
+    const pending=make('p',{class:'l-muted',role:'status'},tr('正在读取共享模板…','Loading shared templates…'));
+    try{
+      if(!templates){
+        list.append(pending);
+        templates=(await api('templates')).templates;
+        // Refresh, language and backend changes replace the entire panel.
+        if(!list.isConnected)return;
+      }
+      const backend=root.querySelector('[data-param=Backend]').value;
+      const visible=templates.filter(item=>item.draft.parameters.Backend===backend);
+      list.append(make('p',{class:'l-muted'},visible.length
+        ?tr('仅套用可信模板。请先核对模型、程序路径和启动参数。','Only apply trusted templates. Check the model, worker paths and launch settings.')
+        :tr('当前引擎暂无共享模板。打开“我的模板”，在“管理”中选择“保存到控制台”。','No shared templates for this backend. In My templates, choose Manage and then Save to console.')));
+      for(const item of visible){
+        const row=make('div',{class:'l-user-template','data-shared-template':item.id});
+        const menu=make('details',{class:'l-template-menu'});
+        const copy=make('button',{type:'button',class:'s-button','data-share-copy':''},tr('复制到我的模板','Copy to My templates'));
+        copy.onclick=()=>{
+          try{templateEditor('import',{name:item.name,description:item.description,draft:portableDraft(item.draft)});}
+          catch(e){showError(e);}
+        };
+        const remove=make('button',{type:'button',class:'s-button','data-share-delete':''},tr('删除共享模板','Delete shared template'));
+        remove.onclick=()=>confirmSharedTemplate(item,true);
+        menu.append(make('summary',{},tr('管理','Manage')),copy,remove);
+        row.append(savedTemplateButton(item,true),menu);list.append(row);
+      }
+    }catch(e){list.append(make('p',{class:'l-error',role:'alert'},e.message));}
+    finally{
+      pending.remove();
+      if(list.isConnected&&configurationLocked())applyConfigurationLock();
+    }
+  }
+  function presetPanel(side,sharedItems) {
     const panel = make('section', {class:'s-card l-presets'});
     const title=make('h2',{class:'s-title'},tr('启动模板','Launch templates'));panel.append(title);
     help(title,tr('启动模板','Launch templates'),tr('套用参数后再点击启动，模型路径按引擎保留。草稿与个人模板保存在当前浏览器，不包含 API 密钥；清除网站数据会删除这些设置。','Apply a recipe, then start. Model paths are retained per backend. Drafts and templates stay in this browser without API keys; clearing site data removes them.'));
     const list = make('div', {class:'l-preset-list'});
     const switcher=make('div',{class:'l-template-tabs'});
-    for(const [id,zh,en] of [['builtin','内置模板','Built-in'],['mine','我的模板','My templates']]){const tab=make('button',{type:'button',class:'s-button','data-template-tab':id,'aria-pressed':String(templateTab===id)},tr(zh,en));tab.onclick=()=>{templateTab=id;refreshTemplates();};switcher.append(tab);}panel.append(switcher);
+    const tabs=[['builtin','内置模板','Built-in'],['mine','我的模板','My templates']];
+    if(info.shared_templates===true)tabs.push(['shared','共享模板','Shared']);
+    for(const [id,zh,en] of tabs){const tab=make('button',{type:'button',class:'s-button','data-template-tab':id,'aria-pressed':String(templateTab===id)},tr(zh,en));tab.onclick=()=>{templateTab=id;refreshTemplates();};switcher.append(tab);}panel.append(switcher);
     for (const preset of templateTab==='builtin'?presets.filter(p=>p.parameters.Backend===root.querySelector('[data-param=Backend]').value):[]) {
       const available = info.backends.includes(preset.parameters.Backend);
       const button = make('button', {type:'button', class:'l-preset', 'data-preset':preset.id,
@@ -2446,6 +2533,7 @@
       button.onclick = () => applyPreset(preset);
       list.append(button);
     }
+    if(templateTab==='shared'&&info.shared_templates===true)sharedTemplateList(list,sharedItems);
     if(templateTab==='mine'){
       try{
         const picker=make('input',{type:'file',accept:'.json,application/json',hidden:'','data-template-file':''});
@@ -2456,14 +2544,17 @@
         const saved=readTemplates().filter(item=>item.draft.parameters.Backend===root.querySelector('[data-param=Backend]').value);
         if(!saved.length)list.append(make('p',{class:'l-muted'},tr('还没有个人模板。点击页面顶部“另存为模板”保存当前设置。','No templates yet. Use Save as template above to keep these settings.')));
         for(const item of saved){
-          const wrapper=make('div',{class:'l-user-template','data-user-template':item.id}),button=make('button',{type:'button',class:'l-preset','data-apply-template':item.id,'aria-pressed':String(selectedPreset===item.id)});
-          button.append(make('span',{},item.name),make('small',{},item.description||names[item.draft.parameters.Backend]));
-          button.onclick=()=>{if(busy)return;presetUndo={draft:captureDraft(),selected:selectedPreset,tab:activeTab};selectedPreset=item.id;restoreDraft(structuredClone(item.draft));scheduleSave();message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));};
+          const wrapper=make('div',{class:'l-user-template','data-user-template':item.id}),button=savedTemplateButton(item);
           const menu=make('details',{class:'l-template-menu'});menu.append(make('summary',{},tr('管理','Manage')));
           for(const [mode,zh,en] of [['update','用当前设置更新','Update from current settings'],['rename','重命名','Rename'],['delete','删除','Delete']]){const action=make('button',{type:'button',class:'s-button','data-template-edit':mode},tr(zh,en));action.onclick=()=>templateEditor(mode,item);menu.append(action);}
           const download=make('button',{type:'button',class:'s-button','data-template-export':item.id},tr('导出 JSON','Export JSON'));
           download.onclick=()=>{try{exportTemplate(item);}catch(error){showError(error);}};
           menu.append(download);
+          if(info.shared_templates===true){
+            const share=make('button',{type:'button',class:'s-button','data-template-share':''},tr('保存到控制台','Save to console'));
+            share.onclick=()=>confirmSharedTemplate(item);
+            menu.append(share);
+          }
           wrapper.append(button,menu);list.append(wrapper);
         }
       }catch(error){list.append(make('p',{class:'l-error'},error.message));}

@@ -12,6 +12,7 @@ import ipaddress
 from ctypes import wintypes
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -60,13 +61,90 @@ def media_type(name):
 
 from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     STRINGS, INTEGERS, BOOLEANS, DECIMALS, NATIVE, NATIVE_SWITCHES,
-    without_secrets, normalize)
+    without_secrets, normalize, normalize_worker_args)
 from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
 from launcher.recall import PIN_FLAGS, pin_config, pin_settings
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
 from launcher.worker import (pe_gpu_backend, require_launch_features, strategy_profile,
     supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_qwen4_sealkv, supports_vision_overlay)
+
+
+# Templates are editable UI drafts, not launch plans. Keep disabled resource
+# settings and editable numeric fields. Full launch validation still runs on use.
+TEMPLATE_BODY_LIMIT = 1024 * 1024
+TEMPLATE_FILE_LIMIT = 4 * TEMPLATE_BODY_LIMIT
+TEMPLATE_FIELDS = STRINGS | INTEGERS | BOOLEANS | DECIMALS | {
+    'DiskEnabled', 'PinEnabled', 'ElasticExpertsMode', 'ElasticHeadroomMiB',
+    'ElasticPhysicalReserveMiB', 'LoraScale', 'StageLayers', 'TensorSplit', 'WorkerArgs'}
+TEMPLATE_ARRAYS = {'TensorSplit', 'StageLayers', 'WorkerArgs'}
+TEMPLATE_PATHS = {'Model', 'Worker', 'Mmproj', 'Lora', 'DiskPath', 'Tokenizer', 'ChatTemplateFile',
+                  'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftVocabFile', 'VisionWorker', 'Python',
+                  'PolystrataSource', 'RocmPath', 'RadianceHome'}
+
+
+def template_path(value):
+    # Sharing a draft never needs to resolve the path or access a network share.
+    return not value.strip().startswith(('\\\\', '//')) and '://' not in value
+
+
+def template_item(item, backends):
+    invalid = ValueError('模板数据无效，请检查名称和参数。 Invalid shared template.')
+    if not isinstance(item, dict) or set(item) != {'id', 'name', 'description', 'draft'}:
+        raise invalid
+    uid, name, description, draft = (item[k] for k in ('id', 'name', 'description', 'draft'))
+    if (not isinstance(uid, str) or not re.fullmatch('[a-f0-9]{32}', uid)
+            or not isinstance(name, str) or not name.strip() or len(name) > 80 or re.search(r'[\0\r\n]', name)
+            or not isinstance(description, str) or len(description) > 240 or '\0' in description
+            or not isinstance(draft, dict) or set(draft) != {'version', 'parameters', 'raw'}
+            or type(draft['version']) is not int or draft['version'] != 2):
+        raise invalid
+    params, raw = draft['parameters'], draft['raw']
+    if (not isinstance(params, dict) or not isinstance(params.get('Backend'), str)
+            or params['Backend'] not in backends or not isinstance(params.get('Model'), str)
+            or not isinstance(raw, dict) or set(raw) != TEMPLATE_ARRAYS
+            or any(not isinstance(value, str) for value in raw.values())):
+        raise invalid
+    clean = {k: v for k, v in params.items() if not re.fullmatch(r'api[-_]?key', k, re.I)}
+    if set(clean) - TEMPLATE_FIELDS or not TEMPLATE_ARRAYS.issubset(clean):
+        raise invalid
+    for key in clean.keys() - TEMPLATE_ARRAYS:
+        value = clean[key]
+        if isinstance(value, str):
+            if (len(value) > 8192 or re.search(r'[\0\r\n]', value)
+                    or (key in TEMPLATE_PATHS and not template_path(value))):
+                raise invalid
+        elif (key in STRINGS or type(value) not in (bool, int, float)
+              or (type(value) is int and abs(value) > 2**53 - 1)
+              or not math.isfinite(value)):
+            raise invalid
+    # The browser restores the raw editor text over the typed values. Validate
+    # both forms, including on reads, so a mismatched argument cannot reappear.
+    try:
+        args = clean['WorkerArgs']
+        if (not isinstance(args, list) or len(args) > 20
+                or any(not isinstance(x, str) or len(x) > 8192 or re.search(r'[\0\r\n]', x)
+                       or not template_path(x) for x in args)
+                or json.loads(raw['WorkerArgs']) != args):
+            raise invalid
+        normalize_worker_args({**clean, 'WorkerArgs': args.copy()}, None, resolve_files=False)
+        for key in ('TensorSplit', 'StageLayers'):
+            values = clean[key]
+            if (not isinstance(values, list) or len(values) > 8
+                    or any(type(x) not in (float, int) or not math.isfinite(x) or x <= 0
+                           or (key == 'StageLayers' and int(x) != x) for x in values)):
+                raise invalid
+            parts = raw[key].split(',') if raw[key].strip() else []
+            if len(parts) != len(values) or any('_' in s or float(s) != x for s, x in zip(parts, values)):
+                raise invalid
+    except (ValueError, OverflowError, RecursionError):
+        raise invalid from None
+    return {'id': uid, 'name': name.strip(), 'description': description.strip(),
+            'draft': {'version': 2, 'parameters': clean, 'raw': raw}}
+
+
+def template_identity(item):
+    return item['draft']['parameters']['Backend'], item['name'].casefold()
 
 
 def private_log(path, *, truncate=False):
@@ -211,6 +289,7 @@ class Controller:
         self.lock = threading.RLock()
         self.inspection_slots = threading.BoundedSemaphore(2)
         self.picker_lock = threading.Lock()
+        self.template_lock = threading.Lock()
         self.process = self.job = self.log = None
         self.budget_busy = False
         self.budget_job = None
@@ -977,6 +1056,68 @@ class Controller:
             except OSError:
                 raise ValueError('无法保存模型目录，请检查控制台状态目录的写入权限。') from None
         return self.model_directories()
+
+    def shared_templates(self):
+        with self.template_lock:
+            return {'templates': self._read_templates()}
+
+    def _read_templates(self):
+        path = self.state_dir / 'launch-templates.json'
+        try:
+            try:
+                meta = path.lstat()
+            except FileNotFoundError:
+                return []
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size > TEMPLATE_FILE_LIMIT:
+                raise ValueError()
+            data = json.loads(path.read_bytes())
+            if (not isinstance(data, dict) or set(data) != {'schema_version', 'templates'}
+                    or type(data['schema_version']) is not int or data['schema_version'] != 1
+                    or not isinstance(data['templates'], list) or len(data['templates']) > 100):
+                raise ValueError()
+            # Keep templates from other installations sharing this state directory.
+            items = [template_item(item, NATIVE) for item in data['templates']]
+            if (len({item['id'] for item in items}) != len(items)
+                    or len({template_identity(item) for item in items}) != len(items)):
+                raise ValueError()
+            return items
+        except (OSError, ValueError, OverflowError, RecursionError):
+            raise ValueError('共享模板文件无法读取。 Cannot read launch-templates.json.') from None
+
+    def update_shared_templates(self, data):
+        invalid = ValueError('Invalid shared template request')
+        if not isinstance(data, dict):
+            raise invalid
+        with self.template_lock:
+            items = self._read_templates()
+            if data.get('action') == 'save' and set(data) == {'action', 'name', 'description', 'draft'}:
+                if len(items) >= 100:
+                    raise ValueError('最多保存 100 个共享模板。 Up to 100 shared templates can be saved.')
+                entry = template_item(dict(id=secrets.token_hex(16), name=data['name'],
+                                           description=data['description'], draft=data['draft']), self.backends)
+                if any(template_identity(item) == template_identity(entry) for item in items):
+                    raise ValueError('已有同名共享模板。 A shared template with this name already exists.')
+                items.append(entry)
+            elif data.get('action') == 'delete' and set(data) == {'action', 'id'}:
+                kept = [item for item in items if item['id'] != data['id']]
+                if len(kept) == len(items):
+                    raise ValueError('共享模板已不存在。 Shared template no longer exists.')
+                items = kept
+            else:
+                raise invalid
+            payload = json.dumps({'schema_version': 1, 'templates': items},
+                                 ensure_ascii=False, allow_nan=False).encode('utf-8')
+            if len(payload) > TEMPLATE_FILE_LIMIT:
+                raise ValueError('共享模板总大小不能超过 4 MiB。 Shared template storage exceeds 4 MiB.')
+            target = self.state_dir / 'launch-templates.json'
+            fd, temp = tempfile.mkstemp(dir=self.state_dir, prefix='.templates-', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(payload)
+                os.replace(temp, target)
+            finally:
+                Path(temp).unlink(missing_ok=True)
+            return {'templates': items}
 
     def scan_models(self, data):
         if not isinstance(data, dict) or set(data) - {'backend', 'current_path', 'directory', 'worker_path'}:
@@ -2175,6 +2316,7 @@ class Handler(BaseHTTPRequestHandler):
                                 'console_protocol': 1, 'console_root': str(ROOT.resolve()),
                                 'prefer_bundled_worker': self.control.prefer_bundled_worker,
                                 'model_library_version': 1,
+                                'shared_templates': True,
                                 'file_browser_version': 1,
                                 'model_inspection_version': 1,
                                 'kv_cache_version': 1,
@@ -2200,6 +2342,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, self.control.update_check_status())
             elif path == '/api/launcher/model-directories':
                 self.reply(200, self.control.model_directories())
+            elif path == '/api/launcher/templates':
+                self.reply(200, self.control.shared_templates())
             elif path == '/api/launcher/status':
                 self.reply(200, self.runtime_status())
             elif path == '/api/launcher/services':
@@ -2332,7 +2476,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Expected application/json')
             size = int(self.headers.get('Content-Length', '0'))
             is_chat = self.path == '/api/chat/completions'
-            if not 0 < size <= (MAX_BODY if is_chat else 65536):
+            limit = TEMPLATE_BODY_LIMIT if self.path == '/api/launcher/templates' else 65536
+            if not 0 < size <= (MAX_BODY if is_chat else limit):
                 raise ValueError('Invalid request size')
             data = json.loads(self.rfile.read(size))
             if is_chat:
@@ -2354,6 +2499,7 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/inspect-model': self.control.inspect_model,
                        '/api/launcher/worker-capabilities': self.control.selected_worker_capabilities,
                        '/api/launcher/model-directories': self.control.update_model_directories,
+                       '/api/launcher/templates': self.control.update_shared_templates,
                        '/api/launcher/update-check': self.control.set_update_check,
                        '/api/launcher/update-check/run': self.control.run_update_check,
                        '/api/launcher/start': self.control.start, '/api/launcher/retry-memory': self.control.retry_memory,

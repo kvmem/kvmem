@@ -1,0 +1,113 @@
+/* Independent storage contexts, one model-free console and real template routes. */
+const assert=require('node:assert/strict');
+
+module.exports=async function checkSharedTemplates({browser,base,info}){
+ const a=await browser.newContext(),b=await browser.newContext();
+ const calls=[],errors=[],key='kvmem-launch-templates-v1';
+ const backend=info.backends.includes('ninfer')?'ninfer':info.backends[0];
+ const local=page=>page.evaluate(k=>JSON.parse(localStorage.getItem(k)||'[]'),key);
+ const setup=async(context,lang)=>{
+  const page=await context.newPage();
+  page.on('pageerror',e=>errors.push(e.message));
+  page.on('request',r=>{
+   const path=new URL(r.url()).pathname;
+   if(path==='/api/launcher/templates')calls.push(r.method()==='GET'?'read':r.postDataJSON());
+   if(['/api/launcher/start','/api/launcher/start-revision'].includes(path))errors.push('unexpected launch');
+  });
+  await page.goto(base+'/monitor/?lang='+lang+'#config');
+  await page.locator('[data-param=Backend]').selectOption(backend);
+  return page;
+ };
+ try{
+  assert.equal(info.shared_templates,true);
+  const first=await setup(a,'zh-CN');
+  // Older consoles do not expose sharing and must not receive new requests.
+  await b.route('**/api/launcher/info',route=>route.fulfill({json:{...info,shared_templates:undefined}}));
+  const second=await setup(b,'en');
+  assert.equal(await second.locator('[data-template-tab=shared]').count(),0);
+  await second.locator('[data-template-tab=mine]').click();
+  assert.deepEqual(calls,[]);
+  await b.unroute('**/api/launcher/info');
+  await second.reload();
+  await second.locator('[data-param=Backend]').selectOption(backend);
+  await second.locator('[data-param=Context]').fill('65536');
+  await first.locator('[data-param=Model]').fill('shared-model.gguf');
+  await first.locator('[data-param=Context]').fill('8192');
+  const keyInput=first.locator('[data-param=ApiKey]');
+  if(await keyInput.count())await keyInput.evaluate(el=>{el.value='private-test-key';el.dispatchEvent(new Event('input',{bubbles:true}));});
+  await first.locator('[data-action=template]').click();
+  await first.locator('[data-template-name]').fill('Browser A');
+  await first.locator('[data-template-description]').fill('Test transfer');
+  await first.locator('[data-template-confirm]').click();
+  const original=await local(first);
+  assert.equal(original.length,1);
+  await first.locator('.l-template-menu > summary').click();
+  await first.locator('[data-template-share]').click();
+  await first.locator('[data-dialog=shared-template] [data-dialog-close]').click();
+  assert.deepEqual(calls,[],'personal saves and cancelled sharing are private');
+  await second.locator('[data-template-tab=shared]').click();
+  await second.getByText(/No shared templates for this backend/).waitFor();
+  await first.locator('[data-template-share]').click();
+  await first.locator('[data-share-name]').fill('Shared <A>');
+  await first.locator('[data-share-confirm]').click();
+  await first.locator('[data-shared-template]').waitFor();
+  assert.deepEqual(await local(first),original);
+  assert.equal(calls[1].action,'save');
+  assert.equal(calls[1].draft.parameters.ApiKey,undefined);
+  assert.equal(calls[1].id,undefined);
+  assert.ok(!JSON.stringify(calls).includes('private-test-key'));
+  await first.locator('[data-template-tab=mine]').click();
+  await first.locator('.l-template-menu > summary').click();
+  await first.locator('[data-template-share]').click();
+  await first.locator('[data-share-name]').fill('SHARED <a>');
+  await first.locator('[data-share-confirm]').click();
+  await first.locator('[data-dialog=shared-template] [role=alert]').filter({hasText:'同名'}).waitFor();
+  await first.locator('[data-dialog=shared-template] [data-dialog-close]').click();
+  await first.locator('[data-template-tab=shared]').click();
+  await first.locator('[data-shared-template]').waitFor();
+  await second.locator('[data-share-refresh]').click();
+  const row=second.locator('[data-shared-template]').filter({hasText:'Shared <A>'});
+  await row.waitFor();
+  assert.equal(await second.locator('[data-shared-template]').count(),1);
+  assert.deepEqual(await local(second),[]);
+  assert.equal(await second.locator('[data-param=Context]').inputValue(),'65536');
+  const other=info.backends.find(v=>v!==backend);
+  if(other){
+   await second.locator('[data-param=Backend]').selectOption(other);
+   await second.getByText(/No shared templates for this backend/).waitFor();
+   assert.equal(await second.locator('[data-shared-template]').count(),0);
+   await second.locator('[data-param=Backend]').selectOption(backend);
+   await row.waitFor();
+  }
+  await second.setViewportSize({width:390,height:900});
+  assert.ok(await second.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),'shared tabs fit mobile');
+  await row.locator('[data-apply-template]').click();
+  assert.equal(await second.locator('[data-param=Context]').inputValue(),'8192');
+  await second.locator('[data-preset-undo]').click();
+  assert.equal(await second.locator('[data-param=Context]').inputValue(),'65536');
+  await row.locator('summary').click();
+  await row.locator('[data-share-copy]').click();
+  await second.locator('[data-template-confirm]').click();
+  const copies=await local(second);
+  assert.equal(copies.length,1);
+  assert.equal(copies[0].name,'Shared <A>');
+  assert.equal(copies[0].draft.parameters.Context,8192);
+  assert.notEqual(copies[0].id,original[0].id);
+  await second.locator('[data-template-tab=shared]').click();
+  await row.locator('summary').click();
+  await row.locator('[data-share-delete]').click();
+  await second.keyboard.press('Escape');
+  await second.locator('[data-dialog=shared-template]').waitFor({state:'detached'});
+  assert.equal(calls.filter(x=>x.action==='delete').length,0);
+  await row.locator('[data-share-delete]').click();
+  await second.locator('[data-share-confirm]').click();
+  await second.getByText(/No shared templates for this backend/).waitFor();
+  assert.equal(calls.filter(x=>x.action==='delete').length,1);
+  await first.locator('[data-share-refresh]').click();
+  await first.getByText(/当前引擎暂无共享模板/).waitFor();
+  assert.deepEqual(await local(first),original);
+  assert.deepEqual(await local(second),copies);
+  assert.deepEqual(errors,[]);
+  console.log('PASS: explicit console sharing, separate browser storage, backend filtering, copy, undo, confirmed deletion and compatibility');
+ }finally{await a.close();await b.close();}
+};
