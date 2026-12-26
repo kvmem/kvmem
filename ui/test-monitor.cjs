@@ -516,6 +516,38 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
     assert.match(detailText, /纯预填充 2,560\.0 tok\/s（3\.20s） · 端到端有效 1,638\.4 tok\/s/);
     assert.match(detailText, /KVMem 处理 1\.80s（恢复 0\.20s · 换页\/驱逐 0\.90s · 检查点 0\.10s · 召回\/刷新 0\.60s）/);
     await page.locator('[data-close]').click();
+    // Short requests must not round to zero, or accidentally rescale their rates.
+    const tiny = {...record(), id:'tiny', status:'completed', elapsed_ms:12, prefill_ms:2, ttft_ms:2,
+      prompt_tokens:84, cached_tokens:80, prefill_tps:2000, decode_ms:10, decode_tps_mean:100};
+    recent = [tiny, {...tiny,id:'none',elapsed_ms:null,prefill_ms:null,ttft_ms:null},
+      {...tiny,id:'zero',elapsed_ms:0}, {...tiny,id:'fraction',elapsed_ms:0.25}, polySplitDone];
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('tiny'));
+    assert.deepEqual(await page.locator('[data-requests] tr td:last-child').allTextContents(),
+      ['12ms','—','0ms','0.25ms','1.5s']);
+    assert.equal(await page.locator('[data-value="prefill-times"]').textContent(), '预填充 2ms · 首 token 2ms');
+    assert.equal(await page.locator('[data-value="prefill"]').textContent(), '2,000');
+    assert.equal(await page.locator('[data-value="decode-mean"]').textContent(), '100.0');
+    await page.locator('[data-requests] button').first().click();
+    assert.match(await page.locator('[data-detail-body]').textContent(), /耗时 12ms\n预填充 2ms · 首 token 2ms\n解码耗时 10ms/);
+    await page.locator('[data-language-select]').selectOption('en');
+    assert.match(await page.locator('[data-detail-body]').textContent(), /Duration 12ms\nPrefill 2ms · First token 2ms\nDecode time 10ms/);
+    await page.locator('[data-requests] button').nth(1).click();
+    assert.match(await page.locator('[data-detail-body]').textContent(), /Duration —\nPrefill — · First token —/);
+    await page.locator('[data-close]').click();
+    fixtureScenario.active = [{...polySplitLive, id:'tiny-split', prefill_elapsed_ms:2.25,
+      prefill_compute_ms:2, kvmem_ms:0.25, prompt_processed_tokens:8196}];
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('tiny-split'));
+    await expectPrefill('2,000');
+    assert.equal(await page.locator('[data-value="prefill-times"]').textContent(), 'Prefilling · Compute 2ms · KVMem 0.25ms');
+    assert.equal(await page.locator('[data-kvmem-time] .s-number').textContent(), '0.25ms');
+    assert.equal(await page.locator('[data-requests] tr').first().locator('td').nth(5).textContent(), '0.25ms');
+    fixtureScenario.active = [{...polySplitLive, id:'tiny-reset', kvmem_ms:0.001}];
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('tiny-reset'));
+    assert.equal(await page.locator('[data-kvmem-time] .s-number').textContent(), '<0.01ms');
+    fixtureScenario.active = [polySplitLive];
+    await page.waitForFunction(() => document.querySelector('[data-value="request-scope"]').textContent.includes('poly-split-live'));
+    assert.equal(await page.locator('[data-kvmem-time] .s-number').textContent(), '0.98s');
+    await page.locator('[data-language-select]').selectOption('zh-CN');
     recent = savedRecent;
     fixtureScenario = {backend:'polystrata'};
     await page.waitForFunction(() => document.querySelector('[data-value="decode"]').textContent === '8.0');
