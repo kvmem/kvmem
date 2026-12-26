@@ -6,7 +6,7 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthRetryTimer=null, healthRetries=0, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoDraftModel='', polyAutoVision=false, polyVisionManuallySet=false, polyModelSwitched=false, healthModelKey='';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoDraftModel='', polySpecManuallySet=false, polyAutoVision=false, polyVisionManuallySet=false, polyModelSwitched=false, healthModelKey='';
   let llamaAdaptedModel='', llamaAutoSpecMode='', llamaAutoDraftModel='', llamaVisionManuallySet=false, llamaSpecManuallySet=false;
   let effortManuallySet=false, effortApplyDefault=false;
   let lastModelPath='', activePolyDraftPaths=null, refreshGpuValidation=()=>{};
@@ -484,7 +484,7 @@
     }
     const hasDraftModel=Boolean(currentDraft&&!isAutoDraft);
     const concurrency=Number(root.querySelector('[data-param=Concurrency]')?.value||1);
-    const canAutoSpec=spec.value==='none'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode);
+    const canAutoSpec=!polySpecManuallySet&&(spec.value==='none'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode));
     let changed=false;
     if(!layerwise){
       if(arch==='qwen35moe'||arch==='qwen4exp'){
@@ -687,7 +687,8 @@
       const dflashOpt=spec.querySelector('option[value=dflash2]');
       const dflashCap=info?.speculative_capabilities?.llamacpp?.dflash2;
       const dflashMaxDevices=Number.isInteger(dflashCap?.max_devices)?dflashCap.max_devices:1;
-      const dflashAllowed=Boolean(dflashPath&&dflashOpt&&!dflashOpt.disabled&&selectedGpuCount<=dflashMaxDevices);
+      const dflashReadyOpt=Boolean(dflashOpt&&!dflashOpt.disabled&&selectedGpuCount<=dflashMaxDevices);
+      const dflashAllowed=Boolean(dflashPath&&dflashReadyOpt);
       if(mtpState==='present'&&mtpAllowed){
         if(canAutoSpec&&!hasManualDraft){
           const needMode=spec.value!=='mtp';
@@ -716,7 +717,7 @@
         llamaAutoSpecMode='mtp';llamaAutoDraftModel=mtpPath;
       }else if(dflashAllowed&&canAutoSpec&&!hasManualDraft){
         const maxTok=Number.isInteger(dflashCap?.max_draft_tokens)?dflashCap.max_draft_tokens:15;
-        const targetTok=String(Math.min(5,maxTok));
+        const targetTok=String(Math.min(selectedPreset==='llamacpp-glimmer-1m'?15:5,maxTok));
         const needMode=spec.value!=='dflash2';
         const needDraft=currentDraft!==dflashPath;
         const needTok=Boolean(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxTok||needMode));
@@ -729,14 +730,20 @@
         }
         llamaAutoSpecMode='dflash2';llamaAutoDraftModel=dflashPath;
       }else if(!hasManualDraft&&canAutoSpec){
-        const needFallback=(spec.value==='mtp'&&((mtpState&&mtpState!=='present')||!mtpAllowed))||(spec.value==='dflash2'&&(!dflashAllowed||!currentDraft));
-        if(needFallback||currentDraft){
-          if(spec.value!=='none'){spec.value='none';changed=true;}
+        const preserveGlimmerPreset=selectedPreset==='llamacpp-glimmer-1m'&&dflashReadyOpt&&spec.value==='dflash2';
+        if(preserveGlimmerPreset){
           if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';changed=true;}
-          if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
-          if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
+          llamaAutoSpecMode='dflash2';llamaAutoDraftModel='';
+        }else{
+          const needFallback=(spec.value==='mtp'&&((mtpState&&mtpState!=='present')||!mtpAllowed))||(spec.value==='dflash2'&&(!dflashAllowed||!currentDraft));
+          if(needFallback||currentDraft){
+            if(spec.value!=='none'){spec.value='none';changed=true;}
+            if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';changed=true;}
+            if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
+            if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
+          }
+          llamaAutoSpecMode='none';llamaAutoDraftModel='';
         }
-        llamaAutoSpecMode='none';llamaAutoDraftModel='';
       }
     }
     if(changed)syncDependencies();
@@ -759,7 +766,7 @@
         dmtpDir.title=dmtpDir.value;
       }
       activePolyDraftPaths?.clear();
-      polyAutoDraftModel='';polyVisionManuallySet=false;polyModelSwitched=true;
+      polyAutoDraftModel='';polySpecManuallySet=false;polyVisionManuallySet=false;polyModelSwitched=true;
       llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;
     }
     lastModelPath=trimmed;
@@ -771,7 +778,7 @@
       if(healthModelKey){
         let prevBackend='';try{prevBackend=JSON.parse(healthModelKey)[0]||'';}catch{}
         if(prevBackend===parameters.Backend){
-          polyVisionManuallySet=false;llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=true;
+          polyVisionManuallySet=false;polySpecManuallySet=false;llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=true;
         }
       }
       healthModelKey=modelKey;healthRetries=0;
@@ -783,7 +790,7 @@
       autoHistory.checked=true;
       autoHistory.dataset.uiOnly='true';
     }
-    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoDraftModel='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;}
+    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoDraftModel='';polySpecManuallySet=false;polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;}
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
@@ -1111,7 +1118,7 @@
   }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
-    polyAutoSpecMode='';polyAutoDraftModel='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;
+    polyAutoSpecMode='';polyAutoDraftModel='';polySpecManuallySet=false;polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;
     llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;
     effortManuallySet=false;effortApplyDefault=false;
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
@@ -2504,7 +2511,7 @@
         }
       }
       for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DmtpDir','DiskPath']) {
-        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality' || preset.id === 'llamacpp-default')) continue;
+        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality' || preset.id === 'llamacpp-default' || preset.id === 'llamacpp-glimmer-1m')) continue;
         if (key === 'DmtpDir' && preset.parameters.SpeculativeMode !== 'dmtp') continue;
         if (assets[key]) next[key] = assets[key];
       }
@@ -2517,6 +2524,7 @@
       polyAdaptedModel = '';
       polyAutoSpecMode = '';
       polyAutoDraftModel = '';
+      polySpecManuallySet = false;
       polyAutoVision = false;
       polyVisionManuallySet = false;
       polyModelSwitched = false;
@@ -2578,7 +2586,13 @@
       try{
         const draft=shared?portableDraft(item.draft):item.draft;
         presetUndo={draft:captureDraft(),selected:selectedPreset,tab:activeTab};selectedPreset=id;
-        restoreDraft(structuredClone(draft));scheduleSave();
+        restoreDraft(structuredClone(draft));
+        const hasExplicitSpec=Boolean(draft.parameters&&(typeof draft.parameters.SpeculativeMode==='string'||typeof draft.parameters.MtpEnabled==='boolean'||Number.isFinite(draft.parameters.MtpDrafts)));
+        if(hasExplicitSpec){
+          if(draft.parameters.Backend==='llamacpp'){llamaSpecManuallySet=true;llamaAutoSpecMode='';}
+          else if(draft.parameters.Backend==='polystrata'){polySpecManuallySet=true;polyAutoSpecMode='';}
+        }
+        scheduleSave();
         message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
       }catch(e){showError(e);}
     };
@@ -2722,7 +2736,7 @@
       syncAllUpdateViews(updated);
     } finally {
       pendingUpdateRequests--;
-      if (!pendingUpdateRequests) scheduleUpdateRefresh(previous.checking ? attempts + 1 : 0);
+      if (!pendingUpdateRequests) scheduleUpdateRefresh(previous?.checking ? attempts + 1 : 0);
     }
   }
   function scheduleUpdateRefresh(attempts = 0) {
@@ -3211,6 +3225,7 @@
     let lastPolyDraftKind=specMode.value==='dflash2'?'safetensors':'gguf';
     specMode.addEventListener('change',()=>{
       polyAutoSpecMode='';polyAutoDraftModel='';
+      if(poly)polySpecManuallySet=true;
       if(l){llamaSpecManuallySet=true;llamaAutoSpecMode='';}
       if(poly){
         const file=root.querySelector('[data-param=DraftModel]');
@@ -3539,7 +3554,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
-        polyAdaptedModel='';polyAutoSpecMode='';polyAutoDraftModel='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
+        polyAdaptedModel='';polyAutoSpecMode='';polyAutoDraftModel='';polySpecManuallySet=false;polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}
     };
