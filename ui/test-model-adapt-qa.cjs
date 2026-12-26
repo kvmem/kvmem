@@ -159,6 +159,11 @@ module.exports = async function modelAdaptQaChecks({browser, base, info}) {
       const p = r.request().postDataJSON().parameters;
       inspectCalls.push(p);
       const m = String(p.Model || '').toLowerCase();
+      if (m.includes('qwen4-35b')) {
+        const ready = p.SpeculativeMode === 'none';
+        return r.fulfill({json: {schema_version: 1, status: ready ? 'ready' : 'blocked', can_start: ready,
+          model: {architecture: 'qwen4exp', vision_auto_ready: false, dflash_auto_path: 'C:/models/draft.gguf'}, features: {mtp: 'present'}, checks: []}});
+      }
       if (m.includes('qwen35-iq3')) {
         return r.fulfill({json: {schema_version: 1, status: p.Vision ? 'blocked' : 'ready', can_start: !p.Vision, model: {architecture: 'qwen35moe', vision_auto_ready: false, dflash_auto_path: null, reasoning_efforts: ['low', 'high', 'xhigh'], default_reasoning_effort: 'high'}, features: {mtp: 'present'}, checks: []}});
       }
@@ -243,6 +248,12 @@ module.exports = async function modelAdaptQaChecks({browser, base, info}) {
       const qwenInspects = inspectCalls.slice(beforeSwitchIdx).filter(c => String(c.Model || '').includes('Qwen35-Q4_K_M'));
       assert.ok(qwenInspects.length > 0);
       assert.ok(qwenInspects.every(c => !c.Mmproj && !c.DraftModel), 'stale Glimmer Mmproj/DraftModel must never be sent when inspecting next model');
+      // Qwen4 must clear inherited MTP and skip adjacent drafts even with an embedded head.
+      await f('Model').fill('C:/models/Qwen4-35B-A3B.gguf');
+      await page.waitForFunction(() => document.querySelector('[data-param=SpeculativeMode]')?.value === 'none' &&
+        document.querySelector('[data-model-health]')?.dataset.state === 'ready');
+      assert.equal(await f('DraftTokens').inputValue(), '0');
+      assert.equal(await f('DraftModel').inputValue(), '');
       // Fresh default preset ('medium') -> selecting Glimmer directly picks template default 'xhigh'!
       await page.locator('[data-preset=llamacpp-default]').click();
       await f('Model').fill('C:/models/Muse-Glimmer-IQ3_S.gguf');

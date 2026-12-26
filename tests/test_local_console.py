@@ -1796,7 +1796,12 @@ class ConsoleTests(unittest.TestCase):
             require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q4_main)})
         with self.assertRaisesRegex(ValueError, 'PolyStrata'):
             require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q4_pre)})
-        require_launch_features({'model_architectures': ['qwen4exp']}, {'Backend': 'llamacpp', 'Model': str(q4_main)})
+        q4_caps = {'model_architectures': ['qwen4exp']}
+        q4_params = {'Backend': 'llamacpp', 'Model': str(q4_main)}
+        require_launch_features(q4_caps, q4_params)
+        for mode in ('mtp', 'dflash2'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Disable speculative'):
+                require_launch_features(q4_caps, dict(q4_params, SpeculativeMode=mode))
 
         with self.assertRaisesRegex(ValueError, 'embedded MTP'):
             require_launch_features({}, {'Backend': 'llamacpp', 'Model': str(q35_no_mtp), 'SpeculativeMode': 'mtp'})

@@ -1828,6 +1828,9 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertTrue(future_ok['can_start'], future_ok)
         self.assertEqual(future_ok['status'], 'ready')
         self.assertNotIn('llama_qwen4_unsupported', {c['code'] for c in future_ok['checks']})
+        for mode in ('mtp', 'dflash2'):
+            report = self.inspect(q4, 'llamacpp', SpeculativeMode=mode)
+            self.assertIn('llama_qwen4_spec_unsupported', {c['code'] for c in report['checks'] if c['status'] == 'error'})
 
 
 if __name__ == '__main__':
