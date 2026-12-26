@@ -880,7 +880,15 @@ class Inspection:
                     dspark_quantized=dspark_quantized, exl3_trellis=exl3_trellis)
 
     def inspect_gguf(self, path):
-        first = self.gguf(path)
+        match = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})\.gguf', path.name, re.I)
+        try:
+            first = self.gguf(path)
+        except FileNotFoundError:
+            if not match:
+                raise
+            self.check('gguf_shard_missing', 'error', '找不到所选 GGUF 分片，请检查下载目录和文件名',
+                       'Selected GGUF shard not found. Check the download folder and filename.', path.name)
+            return
         meta = first['metadata']
         count = meta.get('split.count', 1)
         if type(count) is not int or not 1 <= count <= MAX_PARTS:
@@ -889,13 +897,22 @@ class Inspection:
         unknown = set(first['unknown'])
         exl3_trellis = bool(first.get('exl3_trellis'))
         if count > 1:
-            match = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})\.gguf', path.name, re.I)
             if not match or int(match[3]) != count:
                 raise Invalid('GGUF split filename does not match split.count')
-            if int(match[2]) != 1 or meta.get('split.no') != 0:
-                raise Invalid('Select the first GGUF shard (-00001-of-...)')
+            if int(match[2]) != 1:
+                self.check('gguf_first_shard_required', 'error', '请选择 GGUF 的第一个分片',
+                           'Select the first GGUF shard.', f'{match[1]}-00001-of-{count:05}.gguf')
+                return
+            if meta.get('split.no') != 0:
+                raise Invalid('Inconsistent GGUF shard metadata')
             for index in range(1, count):
-                part = self.gguf(path.with_name(f'{match[1]}-{index+1:05}-of-{count:05}.gguf'))
+                part_path = path.with_name(f'{match[1]}-{index+1:05}-of-{count:05}.gguf')
+                try:
+                    part = self.gguf(part_path)
+                except FileNotFoundError:
+                    self.check('gguf_shard_missing', 'error', '缺少 GGUF 分片，请下载并放在首个分片所在的目录',
+                               'Missing GGUF shard. Download it into the same folder as the first shard.', part_path.name)
+                    return
                 pm = part['metadata']
                 if (pm.get('split.no') != index or pm.get('split.count') != count
                         or pm.get('split.tensors.count') != meta.get('split.tensors.count')
