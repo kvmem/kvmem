@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "76f55c3fcf9fa628845e09ece579c9366a1dedc6",
+    "patched_tree": "58f20a12ac1485d7b955fd1f0ac73ba33cc65f09",
     "patches": [
       {
         "id": "kvmem",
@@ -205,11 +205,11 @@
       {
         "id": "sealkv",
         "path": "backends/patches/llamacpp-sealkv.patch",
-        "sha256": "e59a402c73f047a12d78e3532815a92550936e6cc7e978d8c5ef7be562c82ea4",
+        "sha256": "7aed00ae7f97c0c03fba68cde3ab4031e60c68bf34aacd75201c956aba91f063",
         "requires": [
           "glimmer-kvqsa"
         ],
-        "after_tree": "76f55c3fcf9fa628845e09ece579c9366a1dedc6",
+        "after_tree": "58f20a12ac1485d7b955fd1f0ac73ba33cc65f09",
         "source": "Add CUDA SM80+ single-stream SealKV compressed KV cache (sk4v4, sk4v2, sk2v2) for head_dim 128/256 full-attention layers (including hybrid GDN+Attn models) with vendored Apache-2.0 SealKV CUDA kernels from iamwavecut/ninfer-all@474a055c, zero-double-allocation llama_kv_cache storage, graph-reuse safe positions input, and --sealkv / LLAMA_SEALKV CLI & env support."
       }
     ]
