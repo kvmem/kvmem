@@ -51,6 +51,7 @@ jobs:
           python3 tests/test_validation_portability.py
           python3 tests/test_public_evidence.py
           python3 tests/test_multi_needle.py
+          python3 tests/test_bench_chat_rounds.py
           python3 -m unittest discover -s scripts -p test_native_stats.py
       - name: Test offline CPU image evidence checks
         if: steps.classify.outputs.run_ci == 'true'
@@ -102,6 +103,7 @@ jobs:
             tests/test_radiance_launcher.py \
             tests/test_console_hardware.py \
             tests/test_layerwise_launcher.py \
+            tests/test_polystrata_launcher.py \
             tests/test_launcher_services.py \
             tests/test_auto_budget.py \
             tests/test_console_memory.py \

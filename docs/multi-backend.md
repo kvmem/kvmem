@@ -201,6 +201,8 @@ H 必须容纳所有并发 lane 的基本工作区，H+D 还需为换页预留�
 
 ## PolyStrata 接入
 
+Linux 控制台使用 Qwen4 的 NVFP4 KV 时，请选择 Layerwise 和一张支持 SM80+ 的 NVIDIA 显卡，并确认推理程序声明支持该格式。Linux 控制台的 Legacy 路径使用 HIP，可选 Q8_0。若需在 CUDA 上使用 Legacy 和 NVFP4，可直接运行 [PolyStrata 服务](polystrata-integration.md)。比较不同 KV 的同题结果时，可使用[三轮评测工具](bench-chat-rounds.md)。
+
 当前源码固定 PolyStrata `v0.2.20-poly.16` / `bb3381bda362`，支持单卡的 `qwen35moe` GGUF（F16/Q8_0 KV）、`Qwen4-35B-A3B`（`qwen4exp`，F16/Q8_0 KV，CUDA SM80+ 另支持 NVFP4 KV，QSA indexer + PLE 状态归档与内嵌 MTP）、Gemma 4 26B-A4B（F16/int8/int8k KV）和 Inkling 2 Mini（`inkling2_loop` / `inkling2`，Windows CUDA 支持 FP16/Q8_0/FP8 KV 和单路 Q4_0 KV，AMD HIP 支持 FP16/Q8_0 KV）。Gemma 的独立 assistant、原生状态配额见 [Gemma 接入说明](polystrata-integration.md#gemma-4-26b-a4b)，Inkling 2 Mini 的视觉、默认采样（`temperature=0.7` / `top_p=1.0` / `top_k=0`）与 dSpark 边界见 [Inkling 2 Mini 说明](polystrata-integration.md#inkling-2-mini)。使用同一个 GGUF 导出的 tokenizer/template；图像输入还需要匹配的 mmproj，以及 CUDA/CPU 视觉程序 `strata-vision.exe` 或 AMD HIP GPU 视觉程序 `strata-vision-hip.exe`（支持自动回退到 `strata-vision.exe`）。Python 运行环境需具备固定上游 requirements 中的 frontend 依赖。
 
 Qwen4 在支持的 CUDA 后端上可将控制台的 KV 格式设为 `nvfp4`，也可用 PowerShell 参数 `-KvType nvfp4` 或 Python 参数 `--kv-type nvfp4`。Legacy 和 Layerwise 都支持，控制台预设仍使用 `q8_0`。Qwen4 在单卡 CUDA、Legacy 召回和内置 MTP 下可用 `--kv-type nvfp4 --concurrency 4 --mtp-drafts 3 --batch-mtp`。新 worker 需要在 `qwen4_batch_mtp_kv_formats` 声明 `nvfp4`，原先的 `q8_0` 组合保持可用。上游的 `k8v4` 仅在独立的 `strata` 引擎中提供，KVMem 使用的 `strata-poly` 没有这个选项。
