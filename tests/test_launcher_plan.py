@@ -348,6 +348,10 @@ class PlanTest(unittest.TestCase):
     def test_llamacpp_default_prefill_is_512(self):
         from launcher.config import ENGINE_DEFAULTS
         self.assertEqual(ENGINE_DEFAULTS['llamacpp']['Prefill'], 512)
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['SpeculativeMode'], 'none')
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['DraftTokens'], 0)
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['DraftPolicy'], 'fixed')
+        self.assertIs(ENGINE_DEFAULTS['llamacpp']['Vision'], False)
         plan = self.plan('llamacpp')
         argv = plan['argv']
         self.assertEqual(plan['token_settings']['effective']['Prefill'], 512)
@@ -356,6 +360,23 @@ class PlanTest(unittest.TestCase):
         override = self.plan('llamacpp', Prefill=256)
         self.assertEqual(override['argv'][override['argv'].index('-b') + 1], '256')
         self.assertEqual(override['argv'][override['argv'].index('-ub') + 1], '256')
+
+    def test_llamacpp_dflash2_launch_contract_rejects_inkling_dspark(self):
+        from launcher.worker import require_launch_features
+        from test_model_health import gguf
+        target = self.directory / 'glimmer-target.gguf'
+        dspark = self.directory / 'inkling-dspark.gguf'
+        gguf(target, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 2048})
+        gguf(dspark, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048},
+             tensor='markov_w1.weight')
+        with self.assertRaisesRegex(ValueError, 'Inkling dSpark'):
+            require_launch_features({'backend': 'llamacpp'}, {
+                'Backend': 'llamacpp',
+                'Model': str(target),
+                'SpeculativeMode': 'dflash2',
+                'DraftTokens': 5,
+                'DraftModel': str(dspark),
+            })
 
     def test_llamacpp_dflash2_allows_up_to_15_draft_tokens(self):
         draft = self.models['llamacpp']

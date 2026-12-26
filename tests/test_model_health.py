@@ -1857,6 +1857,237 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertEqual(future_ok['status'], 'ready')
         self.assertNotIn('llama_qwen4_unsupported', {c['code'] for c in future_ok['checks']})
 
+    def test_llamacpp_unified_companion_discovery_and_dspark_rejection(self):
+        # 1. External MTP discovery ignores full sibling models, wrong arch, and wrong embedding_length.
+        mtp_dir = self.root / 'llama_mtp_auto'
+        mtp_dir.mkdir()
+        target = mtp_dir / 'qwen35-main.gguf'
+        gguf(target, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048},
+             tensor='blk.0.attn_q.weight')
+        ext_mtp = mtp_dir / 'sidecar-head.gguf'
+        gguf(ext_mtp, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048,
+                            'qwen35moe.nextn_predict_layers': 1}, tensor='blk.40.nextn.eh_proj.weight')
+        sibling_full = mtp_dir / 'qwen35-other-full.gguf'
+        gguf(sibling_full, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048,
+                                 'qwen35moe.nextn_predict_layers': 1},
+             tensors=('blk.0.attn_q.weight', 'blk.40.nextn.eh_proj.weight'))
+        wrong_arch_mtp = mtp_dir / 'mtp-llama.gguf'
+        gguf(wrong_arch_mtp, meta={'general.architecture': 'llama', 'llama.embedding_length': 2048},
+             tensor='blk.32.nextn.eh_proj.weight')
+        wrong_dim_mtp = mtp_dir / 'mtp-q35-4096.gguf'
+        gguf(wrong_dim_mtp, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 4096},
+             tensor='blk.40.nextn.eh_proj.weight')
+
+        res_mtp = self.inspect(target, 'llamacpp', Vision=False, SpeculativeMode='none')
+        self.assertTrue(res_mtp['can_start'], res_mtp)
+        self.assertEqual(res_mtp['model']['mtp'], 'absent')
+        self.assertEqual(res_mtp['model']['mtp_auto_path'], str(ext_mtp.resolve()))
+        self.assertIsNone(res_mtp['model']['dflash_auto_path'])
+
+        # 2. Non-'dflash'-named valid DFlash GGUF is discovered while Inkling dSpark is excluded & rejected.
+        df_dir = self.root / 'llama_dflash_noname'
+        df_dir.mkdir()
+        glim = df_dir / 'glimmer.gguf'
+        gguf(glim, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656})
+        dspark = df_dir / 'dflash-inkling-dspark.gguf'
+        gguf(dspark, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656},
+             tensor='markov_w1.weight')
+        only_dspark = self.inspect(glim, 'llamacpp', Vision=False, SpeculativeMode='none')
+        self.assertIsNone(only_dspark['model']['dflash_auto_path'])
+        self.assertIsNone(only_dspark['model']['mtp_auto_path'])
+
+        bad_dspark = self.inspect(glim, 'llamacpp', SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(dspark))
+        self.assertFalse(bad_dspark['can_start'])
+        dspark_err = next((c for c in bad_dspark['checks'] if c['code'] == 'llama_dflash2_draft_is_dspark'), None)
+        self.assertIsNotNone(dspark_err, bad_dspark['checks'])
+        self.assertEqual(dspark_err['status'], 'error')
+        self.assertEqual(dspark_err.get('fix'), 'disable_speculative')
+
+        noname_df = df_dir / 'spec-head-custom.gguf'
+        gguf(noname_df, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656})
+        with_df = self.inspect(glim, 'llamacpp', Vision=False, SpeculativeMode='none')
+        self.assertEqual(with_df['model']['dflash_auto_path'], str(noname_df.resolve()))
+
+        # 3. EXL3 tie-breaker resolves dual EXL3/non-EXL3 drafts cleanly, while same-format pairs remain ambiguous.
+        tie_dir = self.root / 'llama_exl3_tie'
+        tie_dir.mkdir()
+        m_exl3 = tie_dir / 'glim-exl3.gguf'
+        m_std = tie_dir / 'glim-std.gguf'
+        df_exl3 = tie_dir / 'spec-exl3.gguf'
+        df_std = tie_dir / 'spec-std.gguf'
+        gguf(m_exl3, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656},
+             kind=152, columns=16, payload=b'\0' * 7)
+        gguf(m_std, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656}, kind=0)
+        gguf(df_exl3, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656},
+             kind=152, columns=16, payload=b'\0' * 7)
+        gguf(df_std, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656}, kind=0)
+        self.assertEqual(
+            self.inspect(m_exl3, 'llamacpp', SpeculativeMode='none')['model']['dflash_auto_path'],
+            str(df_exl3.resolve()),
+        )
+        self.assertEqual(
+            self.inspect(m_std, 'llamacpp', SpeculativeMode='none')['model']['dflash_auto_path'],
+            str(df_std.resolve()),
+        )
+        df_std_2 = tie_dir / 'spec-std-2.gguf'
+        gguf(df_std_2, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656}, kind=0)
+        self.assertIsNone(self.inspect(m_std, 'llamacpp', SpeculativeMode='none')['model']['dflash_auto_path'])
+        self.assertEqual(
+            self.inspect(m_exl3, 'llamacpp', SpeculativeMode='none')['model']['dflash_auto_path'],
+            str(df_exl3.resolve()),
+        )
+
+        # EXL3 tie-breaker for external MTP drafts as well.
+        mtp_tie_dir = self.root / 'llama_mtp_exl3_tie'
+        mtp_tie_dir.mkdir()
+        q_exl3 = mtp_tie_dir / 'q-exl3.gguf'
+        q_std = mtp_tie_dir / 'q-std.gguf'
+        mtp_exl3 = mtp_tie_dir / 'mtp-exl3.gguf'
+        mtp_std = mtp_tie_dir / 'mtp-std.gguf'
+        gguf(q_exl3, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048},
+             tensor='blk.0.attn_q.weight', kind=152, columns=16, payload=b'\0' * 7)
+        gguf(q_std, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048},
+             tensor='blk.0.attn_q.weight', kind=0)
+        gguf(mtp_exl3, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048},
+             tensor='blk.40.nextn.eh_proj.weight', kind=152, columns=16, payload=b'\0' * 7)
+        gguf(mtp_std, meta={'general.architecture': 'qwen35moe', 'qwen35moe.embedding_length': 2048},
+             tensor='blk.40.nextn.eh_proj.weight', kind=0)
+        self.assertEqual(
+            self.inspect(q_exl3, 'llamacpp', SpeculativeMode='none')['model']['mtp_auto_path'],
+            str(mtp_exl3.resolve()),
+        )
+        self.assertEqual(
+            self.inspect(q_std, 'llamacpp', SpeculativeMode='none')['model']['mtp_auto_path'],
+            str(mtp_std.resolve()),
+        )
+
+        # 4. Split shards are skipped before MAX_COMPANION_SCAN, and non-shard scan stays bounded (<= 16).
+        shard_dir = self.root / 'llama_shard_skip'
+        shard_dir.mkdir()
+        main_s = shard_dir / 'main.gguf'
+        gguf(main_s, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656})
+        for idx in range(1, 21):
+            (shard_dir / f'big-{idx:05d}-of-00020.gguf').write_bytes(b'not-parsed-shard')
+        late_df = shard_dir / 'z-spec-draft.gguf'
+        gguf(late_df, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656})
+        res_shard = self.inspect(main_s, 'llamacpp', SpeculativeMode='none')
+        self.assertEqual(res_shard['model']['dflash_auto_path'], str(late_df.resolve()))
+
+        cap_dir = self.root / 'llama_scan_cap'
+        cap_dir.mkdir()
+        cap_main = cap_dir / '00-main.gguf'
+        gguf(cap_main, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656})
+        for idx in range(20):
+            gguf(cap_dir / f'a-{idx:02d}-other.gguf', meta={'general.architecture': 'llama'})
+        gguf(cap_dir / 'z-after-cap.gguf', meta={'general.architecture': 'dflash', 'dflash.embedding_length': 6656})
+        seen_paths = []
+        orig_gguf = health.Inspection.gguf
+        def counting_gguf(ins, p):
+            seen_paths.append(p)
+            return orig_gguf(ins, p)
+        with patch.object(health.Inspection, 'gguf', counting_gguf):
+            res_cap = self.inspect(cap_main, 'llamacpp', SpeculativeMode='none')
+        self.assertLessEqual(len(seen_paths), 1 + health.MAX_COMPANION_SCAN)
+        self.assertIsNone(res_cap['model']['dflash_auto_path'])
+
+        # 5. Companion files inspected directly suppress auto-discovery fields.
+        comp_res = self.inspect(noname_df, 'llamacpp', SpeculativeMode='none')
+        self.assertFalse(comp_res['can_start'])
+        self.assertIsNone(comp_res['model']['dflash_auto_path'])
+        self.assertIsNone(comp_res['model']['mtp_auto_path'])
+        self.assertIs(comp_res['model']['vision_auto_ready'], False)
+
+    def test_polystrata_dspark_and_external_mtp_auto_discovery(self):
+        # 1. Inkling 2 / inkling2_loop discovers unique adjacent Inkling dSpark GGUF and ignores plain dflash / EXL3.
+        for arch in ('inkling2_loop', 'inkling2'):
+            ink_dir = self.root / f'poly_{arch}'
+            ink_dir.mkdir()
+            model = ink_dir / f'{arch}.gguf'
+            gguf(model, meta={'general.architecture': arch, f'{arch}.embedding_length': 2048})
+            plain_df = ink_dir / 'plain-dflash.gguf'
+            gguf(plain_df, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048})
+            exl3_dspark = ink_dir / 'exl3-dspark.gguf'
+            gguf(exl3_dspark, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048},
+                 tensor='markov_w1.weight', kind=152, columns=16, payload=b'\0' * 7)
+            dspark = ink_dir / 'inkling-draft.gguf'
+            gguf(dspark, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048},
+                 tensor='markov_w1.weight')
+            res = self.inspect(model, 'polystrata', KvType='f16', SpeculativeMode='none')
+            self.assertTrue(res['can_start'], res)
+            self.assertEqual(res['model']['dspark_auto_path'], str(dspark.resolve()))
+            self.assertIsNone(res['model']['mtp_auto_path'])
+
+            # Ambiguous second valid dSpark -> None.
+            dspark2 = ink_dir / 'inkling-draft-2.gguf'
+            gguf(dspark2, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048},
+                 tensor='markov_w1.weight')
+            ambig = self.inspect(model, 'polystrata', KvType='f16', SpeculativeMode='none')
+            self.assertIsNone(ambig['model']['dspark_auto_path'])
+
+        # Console inspect_model clears dspark_auto_path when worker lacks inkling2_dspark capability.
+        spec = importlib.util.spec_from_file_location('health_console_dspark_cap', ROOT / 'scripts/local-console.py')
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        controller = console.Controller(ROOT, self.root / 'state_dspark_cap', 18297)
+        controller.backends = ['polystrata', 'llamacpp']
+        ink_cap_dir = self.root / 'poly_ink_worker_cap'
+        ink_cap_dir.mkdir()
+        ink_m = ink_cap_dir / 'inkling.gguf'
+        ink_d = ink_cap_dir / 'dspark.gguf'
+        worker = ink_cap_dir / 'strata-poly.exe'; worker.write_bytes(b'fixture')
+        gguf(ink_m, meta={'general.architecture': 'inkling2_loop'})
+        gguf(ink_d, meta={'general.architecture': 'dflash'}, tensor='markov_w1.weight')
+        base_rep = self.inspect(ink_m, 'polystrata', KvType='f16', SpeculativeMode='none')
+        self.assertEqual(base_rep['model']['dspark_auto_path'], str(ink_d.resolve()))
+        for supported in (False, True):
+            caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'fp8', 'q8_0']}, 'inkling2_dspark': supported}
+            with patch.object(console.subprocess, 'run',
+                              return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(base_rep))), \
+                 patch.object(controller, 'worker_capabilities', return_value=caps):
+                checked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                    'Backend': 'polystrata', 'Model': str(ink_m), 'Worker': str(worker),
+                    'KvType': 'f16', 'SpeculativeMode': 'none',
+                }})
+            self.assertEqual(checked['model']['dspark_auto_path'], str(ink_d.resolve()) if supported else None)
+
+        # 2. Qwen4 & Qwen3.5 without embedded MTP discover unique adjacent external MTP; suppressed when embedded MTP exists.
+        for arch, bc in (('qwen4exp', 40), ('qwen35moe', 40)):
+            q_dir = self.root / f'poly_mtp_{arch}'
+            q_dir.mkdir()
+            no_mtp = q_dir / f'{arch}-no-mtp.gguf'
+            with_mtp = q_dir / f'{arch}-with-mtp.gguf'
+            gguf(no_mtp, meta={'general.architecture': arch, f'{arch}.block_count': bc, f'{arch}.embedding_length': 2048},
+                 tensor='blk.0.attn_q.weight')
+            gguf(with_mtp, meta={'general.architecture': arch, f'{arch}.block_count': bc + 1,
+                                 f'{arch}.nextn_predict_layers': 1, f'{arch}.embedding_length': 2048},
+                 tensors=('blk.0.attn_q.weight', f'blk.{bc}.nextn.eh_proj.weight'))
+            ext_ok = q_dir / f'sidecar-{arch}.gguf'
+            gguf(ext_ok, meta={'general.architecture': arch, f'{arch}.embedding_length': 2048},
+                 tensor=f'blk.{bc}.nextn.eh_proj.weight')
+            ext_priv = q_dir / f'sidecar-{arch}-priv.gguf'
+            gguf(ext_priv, meta={'general.architecture': arch, f'{arch}.embedding_length': 2048},
+                 tensors=(f'blk.{bc}.nextn.eh_proj.weight', f'blk.{bc}.nextn.embed_tokens.weight'))
+            ext_wrong_dim = q_dir / f'sidecar-{arch}-4096.gguf'
+            gguf(ext_wrong_dim, meta={'general.architecture': arch, f'{arch}.embedding_length': 4096},
+                 tensor=f'blk.{bc}.nextn.eh_proj.weight')
+
+            r_no = self.inspect(no_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='none')
+            self.assertTrue(r_no['can_start'], r_no)
+            self.assertEqual(r_no['model']['mtp'], 'absent')
+            self.assertEqual(r_no['model']['mtp_auto_path'], str(ext_ok.resolve()))
+            self.assertIsNone(r_no['model']['dspark_auto_path'])
+
+            r_with = self.inspect(with_mtp, 'polystrata', KvType='q8_0', SpeculativeMode='none')
+            self.assertTrue(r_with['can_start'], r_with)
+            self.assertEqual(r_with['model']['mtp'], 'present')
+            self.assertIsNone(r_with['model']['mtp_auto_path'])
+
+            # Companion inspected directly on PolyStrata suppresses auto-discovery fields.
+            r_comp = self.inspect(ext_ok, 'polystrata', KvType='q8_0', SpeculativeMode='none')
+            self.assertFalse(r_comp['can_start'])
+            self.assertIsNone(r_comp['model']['mtp_auto_path'])
+            self.assertIsNone(r_comp['model']['dspark_auto_path'])
+
 
 if __name__ == '__main__':
     unittest.main()

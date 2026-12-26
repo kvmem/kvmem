@@ -17,6 +17,7 @@ MAX_DIRECTORY = 16 * 1024 * 1024
 MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
+MAX_COMPANION_SCAN = 16
 FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
           'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType', 'DraftVocabFile', 'BatchMtpCap',
@@ -31,6 +32,7 @@ _EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not
 _EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\'](?:\s*,\s*(?:true|false))?\s*\)')
 _NEXTN_EH_PROJ_RE = re.compile(r'^blk\.(\d+)\.nextn\.eh_proj\.weight$')
 _BLK_INDEX_RE = re.compile(r'^blk\.(\d+)\.')
+_SPLIT_GGUF_RE = re.compile(r'(.+)-(\d{5})-of-(\d{5})\.gguf', re.I)
 
 
 def poly_kv_detail(arch, selected, formats):
@@ -1150,9 +1152,15 @@ class Inspection:
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
         if self.p['Backend'] == 'polystrata':
+            dspark_auto_path = None
+            mtp_auto_path = None
             if companion_kind is not None:
                 self.report['model']['vision_auto_ready'] = False
             else:
+                if arch in ('inkling2_loop', 'inkling2'):
+                    dspark_auto_path = self._find_adjacent_polystrata_dspark(path, meta, arch)
+                elif arch in ('qwen4exp', 'qwen35moe') and not has_embedded_mtp:
+                    mtp_auto_path = self._find_adjacent_polystrata_mtp(path, meta, arch)
                 projector = self._resolve_polystrata_projector(path)
                 vision_worker, worker_is_hip = self._resolve_polystrata_vision_worker()
                 gpu = self.p.get('Gpu', '')
@@ -1206,41 +1214,124 @@ class Inspection:
                         self.report['model']['vision_auto_ready'] = True
                         self.report['model']['mmproj'] = str(projector)
                         self.report['model']['vision_overlay_supported'] = overlay_supported
+            self.report['model']['dspark_auto_path'] = dspark_auto_path
+            self.report['model']['mtp_auto_path'] = mtp_auto_path
         else:
             if companion_kind is not None:
                 self.report['model']['vision_auto_ready'] = False
                 self.report['model']['dflash_auto_path'] = None
+                self.report['model']['mtp_auto_path'] = None
             else:
                 self._inspect_llamacpp_companions(path, meta, arch)
         self.report['model']['mtp'] = self.report['features'].get('mtp')
 
-    def _find_adjacent_llamacpp_dflash(self, path, text_meta, arch):
-        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
-        candidates = []
+    def _scan_adjacent_gguf_companions(self, path):
+        """Scan up to MAX_COMPANION_SCAN adjacent non-shard, non-projector GGUF headers."""
         try:
-            entries = sorted(path.parent.iterdir())
+            entries = sorted(path.parent.iterdir(), key=lambda p: p.name.lower())
         except OSError:
-            return None
+            return []
+        try:
+            target_resolved = path.resolve()
+        except OSError:
+            target_resolved = None
+        scanned = []
+        checked = 0
         for cand in entries:
+            if checked >= MAX_COMPANION_SCAN:
+                break
             if cand == path or not cand.is_file() or cand.suffix.lower() != '.gguf':
                 continue
+            if target_resolved is not None:
+                try:
+                    if cand.resolve() == target_resolved:
+                        continue
+                except OSError:
+                    pass
             low = cand.name.lower()
-            if 'mmproj' in low or 'projector' in low or 'dflash' not in low:
+            if 'mmproj' in low or 'projector' in low or _SPLIT_GGUF_RE.fullmatch(cand.name):
                 continue
+            checked += 1
             try:
                 info = self.gguf(cand)
             except (Invalid, Incomplete, UnicodeError, OSError):
                 continue
+            scanned.append((cand, info))
+        return scanned
+
+    @staticmethod
+    def _pick_unique_companion(matches, target_exl3=None):
+        """Return unique resolved path string from [(Path, info), ...], tie-breaking on exl3_trellis."""
+        if len(matches) == 1:
+            return str(matches[0][0].resolve())
+        if len(matches) > 1 and target_exl3 is not None:
+            narrowed = [item for item in matches if bool(item[1].get('exl3_trellis')) == bool(target_exl3)]
+            if len(narrowed) == 1:
+                return str(narrowed[0][0].resolve())
+        return None
+
+    def _find_adjacent_polystrata_dspark(self, path, text_meta, arch):
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        matches = []
+        for cand, info in self._scan_adjacent_gguf_companions(path):
+            if info.get('exl3_trellis'):
+                continue
             dmeta = info.get('metadata') or {}
+            dnames = info.get('names') or ()
             if str(dmeta.get('general.architecture') or '').strip().lower() != 'dflash':
+                continue
+            if 'markov_w1.weight' not in dnames:
                 continue
             dembd = dmeta.get('dflash.embedding_length')
             if type(text_embd) is int and type(dembd) is int and dembd != text_embd:
                 continue
-            candidates.append(cand)
-        if len(candidates) == 1:
-            return str(candidates[0].resolve())
-        return None
+            matches.append((cand, info))
+        return self._pick_unique_companion(matches)
+
+    def _find_adjacent_polystrata_mtp(self, path, text_meta, arch):
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        matches = []
+        for cand, info in self._scan_adjacent_gguf_companions(path):
+            if info.get('exl3_trellis'):
+                continue
+            dmeta = info.get('metadata') or {}
+            dnames = info.get('names') or ()
+            if classify_gguf_companion(dmeta, dnames) != 'mtp_draft':
+                continue
+            ok_mtp, _src_layer, _err = validate_polystrata_external_mtp(arch, text_meta, info)
+            if not ok_mtp:
+                continue
+            d_arch = str(dmeta.get('general.architecture') or '').strip().lower()
+            dembd = dmeta.get(d_arch + '.embedding_length') if d_arch else None
+            if type(text_embd) is int and type(dembd) is int and dembd != text_embd:
+                continue
+            matches.append((cand, info))
+        return self._pick_unique_companion(matches)
+
+    def _find_adjacent_llamacpp_companions(self, path, text_meta, arch):
+        target_arch = str(arch or '').strip().lower()
+        target_exl3 = bool(self.report['model'].get('exl3_trellis'))
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        dflash_matches = []
+        mtp_matches = []
+        for cand, info in self._scan_adjacent_gguf_companions(path):
+            dmeta = info.get('metadata') or {}
+            dnames = info.get('names') or ()
+            d_arch = str(dmeta.get('general.architecture') or '').strip().lower()
+            if d_arch == 'dflash' and 'markov_w1.weight' not in dnames:
+                dembd = dmeta.get('dflash.embedding_length')
+                if not (type(text_embd) is int and type(dembd) is int and dembd != text_embd):
+                    dflash_matches.append((cand, info))
+                continue
+            if classify_gguf_companion(dmeta, dnames) == 'mtp_draft':
+                if target_arch and d_arch == target_arch:
+                    dembd = dmeta.get(d_arch + '.embedding_length')
+                    if not (type(text_embd) is int and type(dembd) is int and dembd != text_embd):
+                        mtp_matches.append((cand, info))
+        return (
+            self._pick_unique_companion(dflash_matches, target_exl3),
+            self._pick_unique_companion(mtp_matches, target_exl3),
+        )
 
     def _inspect_llamacpp_companions(self, path, meta, arch):
         explicit = self.p.get('Mmproj')
@@ -1278,7 +1369,9 @@ class Inspection:
                     vision_auto_ready = True
                     self.report['model']['mmproj'] = str(cand)
         self.report['model']['vision_auto_ready'] = vision_auto_ready
-        self.report['model']['dflash_auto_path'] = self._find_adjacent_llamacpp_dflash(path, meta, arch)
+        dflash_auto_path, mtp_auto_path = self._find_adjacent_llamacpp_companions(path, meta, arch)
+        self.report['model']['dflash_auto_path'] = dflash_auto_path
+        self.report['model']['mtp_auto_path'] = mtp_auto_path
 
         spec_mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
         draft_raw = str(self.p.get('DraftModel') or '').strip()
@@ -1333,6 +1426,12 @@ class Inspection:
                            f'DFlash2 模式需要 dflash 架构草稿 GGUF，当前草稿架构为 {d_arch or "unknown"}',
                            f'DFlash2 mode requires a dflash draft GGUF; got architecture {d_arch or "unknown"}',
                            f'expected=dflash, actual={d_arch or "unknown"}', 'config', 'disable_speculative')
+                return
+            if 'markov_w1.weight' in d_names:
+                self.check('llama_dflash2_draft_is_dspark', 'error',
+                           '所选草稿是 Inkling dSpark GGUF，仅支持 PolyStrata（MTP 模式），不能用于 llama.cpp DFlash2',
+                           'Selected draft is an Inkling dSpark GGUF, which requires PolyStrata (MTP mode) and cannot be used with llama.cpp DFlash2',
+                           draft_path.name, 'config', 'disable_speculative')
                 return
             d_embd = d_meta.get('dflash.embedding_length')
             if type(target_embd) is int and type(d_embd) is int and d_embd != target_embd:
