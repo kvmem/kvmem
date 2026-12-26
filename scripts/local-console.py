@@ -1617,6 +1617,8 @@ class Controller:
                         })
                     if worker.get('inkling2_dspark') is not True:
                         report['features']['mtp'] = 'unsupported'
+                        if isinstance(model, dict):
+                            model['dspark_auto_path'] = None
                         if drafting:
                             report.update(status='blocked', can_start=False)
                             report['checks'].append({

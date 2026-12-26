@@ -259,4 +259,268 @@ module.exports = async function modelAdaptQaChecks({browser, base, info}) {
       await context.close();
     }
   }
+
+  // 3. llama.cpp speculative auto-cascade: llamacpp-default baseline & click recovery, reload recovery,
+  //    multi-GPU skipping dflash2, and full embedded mtp -> external mtp -> dflash2 -> none priority cascade.
+  {
+    const context = await browser.newContext({viewport: {width: 1440, height: 1100}});
+    const page = await context.newPage(), errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const gpu1 = {uuid: 'GPU-00000000-0000-0000-0000-000000000001', name: 'NVIDIA RTX 3080 Ti A', vendor: 'nvidia', memory_mib: 12288};
+    const gpu2 = {uuid: 'GPU-00000000-0000-0000-0000-000000000002', name: 'NVIDIA RTX 3080 Ti B', vendor: 'nvidia', memory_mib: 12288};
+    const extMtp = 'C:/models/qwen-external-mtp.gguf';
+    const dflashGlimmer = 'C:/models/glimmer-drafter.gguf';
+    await page.route('**/api/launcher/info', r => r.fulfill({json: {
+      ...info, gpus: [gpu1, gpu2], status: {state: 'stopped'},
+      draft: {schema_version: 1, parameters: {...info.draft.parameters, Backend: 'llamacpp', Model: '', Gpu: gpu1.uuid, Vision: false, SpeculativeMode: 'none', DraftTokens: 0, DraftPolicy: 'fixed', KvTypeK: 'q8_0', KvTypeV: 'q8_0'}},
+    }}));
+    await page.route('**/api/launcher/status', r => r.fulfill({json: {state: 'stopped'}}));
+    await page.route('**/api/launcher/worker-capabilities', r => {
+      const p = r.request().postDataJSON().parameters;
+      return r.fulfill({json: {
+        schema_version: 1, backend: p.Backend, strategy: p.RecallStrategy, requested_worker: p.Worker,
+        worker: {path: p.Worker, executable_sha256: 'd'.repeat(64), gpu_backend: 'cuda'}, profile: null,
+      }});
+    });
+    await page.route('**/api/launcher/inspect-model', r => {
+      const p = r.request().postDataJSON().parameters;
+      const m = String(p.Model || '').toLowerCase();
+      if (m.includes('embedded-mtp')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen35moe', vision_auto_ready: false, mtp_auto_path: extMtp, dflash_auto_path: dflashGlimmer}, features: {mtp: 'present'}, checks: []}});
+      }
+      if (m.includes('external-mtp')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen35moe', vision_auto_ready: false, mtp_auto_path: extMtp, dflash_auto_path: dflashGlimmer}, features: {mtp: 'absent'}, checks: []}});
+      }
+      if (m.includes('glimmer-dflash')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'muse-glimmer', vision_auto_ready: true, mtp_auto_path: null, dflash_auto_path: dflashGlimmer}, features: {mtp: 'absent'}, checks: []}});
+      }
+      return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'llama', vision_auto_ready: false, mtp_auto_path: null, dflash_auto_path: null}, features: {mtp: 'absent'}, checks: []}});
+    });
+    const f = k => page.locator(`[data-param=${k}]`);
+    try {
+      await page.goto(base + '/monitor/?lang=en#config');
+      await f('Backend').waitFor();
+      // Fresh llamacpp-default baseline uses SpeculativeMode=none, DraftTokens=0, Vision=false, Prefill=512.
+      await page.locator('[data-preset=llamacpp-default]').click();
+      assert.equal(await f('SpeculativeMode').inputValue(), 'none');
+      assert.equal(await f('DraftTokens').inputValue(), '0');
+      assert.equal(await f('DraftPolicy').inputValue(), 'fixed');
+      assert.equal(await f('Vision').isChecked(), false);
+      assert.equal(await f('Prefill').inputValue(), '512');
+
+      // Priority 1: embedded MTP beats external MTP and DFlash2.
+      await f('Model').fill('C:/models/embedded-mtp.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'mtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '3');
+      assert.equal(await f('DraftPolicy').inputValue(), 'fixed');
+
+      // Priority 2: external MTP beats DFlash2 when embedded MTP is absent.
+      await f('Model').fill('C:/models/external-mtp.gguf');
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'mtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '3', extMtp);
+
+      // Priority 3: DFlash2 when neither embedded nor external MTP exists.
+      await f('Model').fill('C:/models/glimmer-dflash.gguf');
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'dflash2' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '5' &&
+        document.querySelector('[data-param=Vision]')?.checked === true, dflashGlimmer);
+
+      // Clicking llamacpp-default while Glimmer+DFlash is active must NOT carry stale DraftModel into MTP;
+      // it resets cleanly and re-adapts to dflash2 + dflashGlimmer.
+      await page.locator('[data-preset=llamacpp-default]').click();
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'dflash2' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '5' &&
+        document.querySelector('[data-param=Vision]')?.checked === true, dflashGlimmer);
+
+      // Reload recovery: even a stale saved draft with SpeculativeMode='mtp' + persisted auto DraftModel recovers to dflash2!
+      await page.evaluate(draftPath => {
+        const saved = JSON.parse(localStorage.getItem('kvmem-launch-draft-v2') || '{}');
+        saved.parameters = {...saved.parameters, SpeculativeMode: 'mtp', DraftTokens: 3, DraftModel: draftPath};
+        localStorage.setItem('kvmem-launch-draft-v2', JSON.stringify(saved));
+      }, dflashGlimmer);
+      await page.reload();
+      await f('Model').waitFor();
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'dflash2' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '5', dflashGlimmer);
+
+      // Multi-GPU guard: selecting 2 GPUs skips dflash2 (max_devices=1) and falls back to none; unchecking re-enables dflash2.
+      await page.locator(`[data-gpu-choice="${gpu2.uuid}"]`).check();
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'none' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '0');
+      await page.locator(`[data-gpu-choice="${gpu2.uuid}"]`).uncheck();
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'dflash2' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '5', dflashGlimmer);
+
+      // Priority 4: fallback to none when neither MTP nor DFlash2 exists.
+      await f('Model').fill('C:/models/plain-none.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'none' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '0');
+
+      // Manual custom draft on reload must NOT be overwritten by auto-cascade.
+      const customDraft = 'C:/models/user-custom-draft.gguf';
+      await f('Model').fill('C:/models/glimmer-dflash.gguf');
+      await page.waitForFunction(expected => document.querySelector('[data-param=DraftModel]')?.value === expected, dflashGlimmer);
+      await page.getByRole('tab', {name: 'Hardware & acceleration'}).click();
+      await f('DraftModel').fill(customDraft);
+      await page.waitForFunction(expected => JSON.parse(localStorage.getItem('kvmem-launch-draft-v2') || '{}').parameters?.DraftModel === expected, customDraft);
+      await page.reload();
+      await f('DraftModel').waitFor({state: 'attached'});
+      await page.waitForFunction(() => document.querySelector('[data-model-health]')?.dataset.state === 'ready');
+      assert.equal(await f('DraftModel').inputValue(), customDraft, 'manual custom DraftModel survives reload without auto-overwrite');
+      assert.deepEqual(errors, []);
+      console.log('PASS: llama.cpp speculative auto-cascade (preset reset, reload recovery, multi-GPU guard, 4-tier priority & manual draft preservation)');
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 4. PolyStrata speculative auto-cascade completions: Inkling 2 dspark_auto_path + manual draft preservation,
+  //    Qwen4 dmtp -> embedded mtp -> external mtp_auto_path -> none, and Qwen3.5 external mtp_auto_path -> none.
+  {
+    const context = await browser.newContext({viewport: {width: 1440, height: 1100}});
+    const page = await context.newPage(), errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const cudaGpu = {uuid: 'GPU-00000000-0000-0000-0000-000000000001', name: 'NVIDIA RTX 3080 Ti', vendor: 'nvidia', memory_mib: 12288};
+    const dsparkPath = 'C:/models/inkling2-dspark.gguf';
+    const qwen4ExtMtp = 'C:/models/qwen4-external-mtp.gguf';
+    const qwen35ExtMtp = 'C:/models/qwen35-external-mtp.gguf';
+    const baseParams = {
+      ...info.draft.parameters, Backend: 'polystrata', Model: '', Worker: 'C:/workers/strata-poly.exe',
+      Gpu: cudaGpu.uuid, KvType: 'q8_0', Context: 262144, Budget: 16384, Reserve: 2048, HostMiB: 12288,
+      Prefill: 1024, Concurrency: 1, RetainedSessions: 2, MaxTokens: 0, ThinkingMode: 'on',
+      BlockTokens: 32, Vision: false, VisionResidency: 'cpu', SpeculativeMode: 'none', DraftTokens: 0, DraftPolicy: 'fixed',
+    };
+    await page.route('**/api/launcher/info', r => r.fulfill({json: {
+      ...info, gpus: [cudaGpu], status: {state: 'stopped'}, draft: {schema_version: 1, parameters: baseParams},
+    }}));
+    await page.route('**/api/launcher/status', r => r.fulfill({json: {state: 'stopped'}}));
+    await page.route('**/api/launcher/worker-capabilities', r => {
+      const p = r.request().postDataJSON().parameters;
+      return r.fulfill({json: {
+        schema_version: 1, backend: p.Backend, strategy: p.RecallStrategy, requested_worker: p.Worker,
+        worker: {path: p.Worker, executable_sha256: 'e'.repeat(64), gpu_backend: 'cuda', vision_overlay: true}, profile: null,
+      }});
+    });
+    await page.route('**/api/launcher/inspect-model', r => {
+      const p = r.request().postDataJSON().parameters;
+      const m = String(p.Model || '').toLowerCase();
+      if (m.includes('inkling-with-dspark')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'inkling2_loop', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, dspark_auto_path: dsparkPath}, features: {mtp: 'absent'}, checks: []}});
+      }
+      if (m.includes('inkling-no-dspark')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'inkling2_loop', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, dspark_auto_path: null}, features: {mtp: 'absent'}, checks: []}});
+      }
+      if (m.includes('qwen4-dmtp')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen4exp', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, mtp_auto_path: qwen4ExtMtp}, features: {mtp: 'present', dmtp: 'present'}, checks: []}});
+      }
+      if (m.includes('qwen4-emb-mtp')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen4exp', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, mtp_auto_path: qwen4ExtMtp}, features: {mtp: 'present', dmtp: 'missing'}, checks: []}});
+      }
+      if (m.includes('qwen4-ext-mtp')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen4exp', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, mtp_auto_path: qwen4ExtMtp}, features: {mtp: p.DraftModel ? 'external' : 'absent', dmtp: 'missing'}, checks: []}});
+      }
+      if (m.includes('qwen4-plain')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen4exp', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, mtp_auto_path: null}, features: {mtp: 'absent', dmtp: 'missing'}, checks: []}});
+      }
+      if (m.includes('qwen35-ext-mtp')) {
+        return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen35moe', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, mtp_auto_path: qwen35ExtMtp}, features: {mtp: p.DraftModel ? 'external' : 'absent'}, checks: []}});
+      }
+      return r.fulfill({json: {schema_version: 1, status: 'ready', can_start: true, model: {architecture: 'qwen35moe', kv_types: ['f16', 'q8_0'], vision_auto_ready: false, mtp_auto_path: null}, features: {mtp: 'absent'}, checks: []}});
+    });
+    const f = k => page.locator(`[data-param=${k}]`);
+    try {
+      await page.goto(base + '/monitor/?lang=en#config');
+      await f('Model').waitFor();
+
+      // Inkling 2 with adjacent dSpark GGUF auto-selects MTP + dSpark path + adaptive 3.
+      await f('Model').fill('C:/models/inkling-with-dspark.gguf');
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'mtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '3' &&
+        document.querySelector('[data-param=DraftPolicy]')?.value === 'adaptive', dsparkPath);
+
+      // Reload with auto-filled dSpark stays healthy, and switching to Inkling 2 without dSpark cleanly falls back to none.
+      await page.waitForFunction(expected => JSON.parse(localStorage.getItem('kvmem-launch-draft-v2') || '{}').parameters?.DraftModel === expected, dsparkPath);
+      await page.reload();
+      await f('Model').waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-model-health]')?.dataset.state === 'ready');
+      assert.equal(await f('DraftModel').inputValue(), dsparkPath);
+      await f('Model').fill('C:/models/inkling-no-dspark.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'none' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '0');
+
+      // Manual Inkling 2 draft path is NEVER overwritten by dspark_auto_path.
+      const manualDspark = 'C:/models/manual-dspark.gguf';
+      await f('Model').fill('C:/models/inkling-with-dspark.gguf');
+      await page.waitForFunction(expected => document.querySelector('[data-param=DraftModel]')?.value === expected, dsparkPath);
+      await page.getByRole('tab', {name: 'Hardware & acceleration'}).click();
+      await f('DraftModel').fill(manualDspark);
+      await page.waitForFunction(expected => JSON.parse(localStorage.getItem('kvmem-launch-draft-v2') || '{}').parameters?.DraftModel === expected, manualDspark);
+      await page.reload();
+      await f('DraftModel').waitFor({state: 'attached'});
+      await page.waitForFunction(() => document.querySelector('[data-model-health]')?.dataset.state === 'ready');
+      assert.equal(await f('DraftModel').inputValue(), manualDspark, 'manual PolyStrata DraftModel must not be overwritten');
+
+      // Qwen4 full cascade: dmtp -> embedded mtp -> external mtp_auto_path -> none.
+      await f('Model').fill('C:/models/qwen4-dmtp.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'dmtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '7' &&
+        document.querySelector('[data-param=DmtpDir]')?.value === 'auto');
+      await f('Model').fill('C:/models/qwen4-emb-mtp.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'mtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '3' &&
+        document.querySelector('[data-param=DmtpDir]')?.value === '');
+      await f('Model').fill('C:/models/qwen4-ext-mtp.gguf');
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'mtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '3' &&
+        document.querySelector('[data-param=DraftPolicy]')?.value === 'adaptive', qwen4ExtMtp);
+      await f('Model').fill('C:/models/qwen4-plain.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'none' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '0');
+
+      // Qwen3.5 external mtp_auto_path -> none cascade.
+      await f('Model').fill('C:/models/qwen35-ext-mtp.gguf');
+      await page.waitForFunction(expected =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'mtp' &&
+        document.querySelector('[data-param=DraftModel]')?.value === expected &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '3', qwen35ExtMtp);
+      await f('Model').fill('C:/models/qwen35-plain.gguf');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-param=SpeculativeMode]')?.value === 'none' &&
+        document.querySelector('[data-param=DraftModel]')?.value === '' &&
+        document.querySelector('[data-param=DraftTokens]')?.value === '0');
+
+      assert.deepEqual(errors, []);
+      console.log('PASS: PolyStrata speculative auto-cascade (Inkling2 dSpark + reload + manual guard, Qwen4/Qwen3.5 external MTP -> none)');
+    } finally {
+      await context.close();
+    }
+  }
 };

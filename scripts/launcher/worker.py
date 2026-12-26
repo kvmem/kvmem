@@ -313,6 +313,11 @@ def _validate_gguf_launch_contract(capabilities, parameters):
                     if mode == 'dflash2':
                         if d_arch != 'dflash':
                             raise ValueError(f'DFlash2 on llama.cpp requires a dflash draft GGUF; got {d_arch or "unknown"}')
+                        if 'markov_w1.weight' in d_names:
+                            raise ValueError(
+                                '所选草稿是 Inkling dSpark GGUF，仅支持 PolyStrata（MTP 模式），不能用于 llama.cpp DFlash2。 / '
+                                'Selected draft is an Inkling dSpark GGUF, which requires PolyStrata (MTP mode) and cannot be used with llama.cpp DFlash2.'
+                            )
                         d_embd = d_meta.get('dflash.embedding_length')
                         if type(target_embd) is int and type(d_embd) is int and d_embd != target_embd:
                             raise ValueError(f'DFlash2 draft embedding_length ({d_embd}) does not match target ({target_embd})')

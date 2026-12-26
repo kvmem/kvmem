@@ -81,7 +81,10 @@ module.exports=async({browser,base,info})=>{
   assert.deepEqual(await order(),[gpus[0].uuid]);assert.equal(await page.locator('[data-gpu-limit]').isVisible(),false);
   assert.equal(await page.locator('[data-gpu-order]').isVisible(),false,'single-GPU mode has no unnecessary order controls');
   assert.equal(await field('StageLayers').isDisabled(),true);
-  for(const key of ['DraftTokens','Vision','ThinkingBudget','ReasoningEffort','PreserveThinking'])assert.equal(await field(key).isDisabled(),false,key);
+  assert.equal(await field('SpeculativeMode').inputValue(),'none');
+  assert.equal(await field('DraftTokens').isDisabled(),true);
+  assert.equal(await field('Vision').isChecked(),false);
+  for(const key of ['Vision','ThinkingBudget','ReasoningEffort','PreserveThinking'])assert.equal(await field(key).isDisabled(),false,key);
   await page.locator('[data-language-select]').selectOption('en');assert.deepEqual(await order(),[gpus[0].uuid]);
   await page.locator('[data-language-select]').selectOption('zh-CN');
   await group(4);await field('Concurrency').fill('9');
@@ -95,7 +98,9 @@ module.exports=async({browser,base,info})=>{
   assert.equal(previews.length,1);assert.equal(previews[0].Gpu,gpus[0].uuid);
   assert.equal(previews[0].KvTypeK,'q8_0');assert.equal(previews[0].KvTypeV,'q4_0');assert.equal(Object.hasOwn(previews[0],'KvType'),false);
   assert.equal(Object.hasOwn(previews[0],'StageLayers'),false);
-  for(const [key,value] of Object.entries({DraftTokens:3,Vision:true,ThinkingBudget:16384,ReasoningEffort:'medium',PreserveThinking:true,MaxTokens:0}))assert.equal(previews[0][key],value,key+' reaches llama');
+  assert.equal(Object.hasOwn(previews[0],'DraftTokens'),false);
+  assert.equal(Object.hasOwn(previews[0],'Vision'),false);
+  for(const [key,value] of Object.entries({SpeculativeMode:'none',ThinkingBudget:16384,ReasoningEffort:'medium',PreserveThinking:true,MaxTokens:0}))assert.equal(previews[0][key],value,key+' reaches llama');
   await closeCheck();
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'backend-switch-llama.png'),fullPage:true});
   await field('Backend').selectOption('ninfer');
