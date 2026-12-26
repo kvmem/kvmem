@@ -97,6 +97,40 @@ class PolyStrataPlanTest(unittest.TestCase):
             with self.subTest(kv=kv), self.assertRaisesRegex(ValueError, 'CUDA SM80'):
                 self.plan(KvType=kv)
 
+    def test_linux_nvfp4_requires_cuda_layerwise_and_qualified_qwen4_worker(self):
+        from launcher.worker import require_launch_features
+        from test_layerwise_launcher import contract
+        from test_model_health import gguf
+
+        gguf(self.model, meta={'general.architecture': 'qwen4exp'})
+        params = dict(Backend='polystrata', Model=self.model.name, KvType='nvfp4',
+                      Gpu='GPU-00000000-0000-0000-0000-000000000001', RecallStrategy='layerwise',
+                      BlockTokens=64, SpeculativeMode='none')
+        for invalid in (dict(RecallStrategy='legacy'), dict(Gpu='GPU-b3daa19c59249446'), dict(RocmPath='rocm')):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'NVFP4.*CUDA SM80'):
+                build_plan(dict(schema_version=1, parameters={**params, **invalid}), self.root, platform='linux')
+
+        params.update(LayerwiseQueryScorer='qsa_indexer', LayerwisePrefillScorer='indexer_raw')
+        plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+        for source, flag, value in [('argv', '--backend', 'cuda'), ('argv', '--gpu', params['Gpu']),
+                                    ('argv', '--kv-type', 'nvfp4'), ('native_argv', '--kv', 'nvfp4')]:
+            args = plan[source]
+            self.assertEqual(args.count(flag), 1)
+            self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertNotIn('--kv-whole', plan['native_argv'])
+        self.assertNotIn('--no-graphs', plan['native_argv'])
+        caps = contract(model_architectures=['qwen4exp'], kv_formats=['q8_0', 'nvfp4'], qsa_indexer=True)
+        caps.update(gpu_backend='cuda', model_kv_formats={'qwen4exp': ['q8_0', 'nvfp4']})
+        effective = plan['effective_parameters']
+        require_launch_features(caps, effective)
+        with self.assertRaisesRegex(ValueError, 'NVFP4'):
+            require_launch_features(dict(caps, model_kv_formats={'qwen4exp': ['q8_0']}), effective)
+        with self.assertRaisesRegex(ValueError, 'CUDA worker'):
+            require_launch_features(dict(caps, gpu_backend='hip'), effective)
+        gguf(self.model, meta={'general.architecture': 'gemma4'})
+        with self.assertRaisesRegex(ValueError, 'architecture'):
+            require_launch_features(caps, effective)
+
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_draft_vocabulary_and_batch_mtp_limits(self):
         data = self.source / 'terminal' / 'data'
