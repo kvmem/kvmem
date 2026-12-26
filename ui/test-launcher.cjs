@@ -23,6 +23,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
 (async()=>{
  const info=await until(async()=>{const r=await api('info');return r.code===200&&r.body;});token=info.token;
  browser=await chromium.launch({headless:true,...(process.env.CHROMIUM?{executablePath:process.env.CHROMIUM}:{})});
+ await require('./test-update-check.cjs')({browser,base,info});
  await require('./test-radiance-launcher.cjs')({browser,base,info});
  await require('./test-shared-templates.cjs')({browser,base,info});
  if(info.platform==='linux'){
