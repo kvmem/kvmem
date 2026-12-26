@@ -286,6 +286,12 @@ if (KVMEM_BUILD_LLAMA)
             set_source_files_properties(src/adapter/llama-kvmem-stagein.cu PROPERTIES LANGUAGE CXX)
         else()
             set_source_files_properties(src/adapter/llama-kvmem-stagein.cu PROPERTIES LANGUAGE HIP)
+            # Build the shared page scorer with the existing 32-lane HIP bridge.
+            set(_kvmem_page_scorer kvmem/src/cuda/page_softmax.cu)
+            set_source_files_properties(${_kvmem_page_scorer} PROPERTIES LANGUAGE HIP
+                INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/backends/radiance/adapter/hip_compat")
+            target_sources(kvmem-stagein-hip PRIVATE ${_kvmem_page_scorer})
+            target_compile_definitions(llama PUBLIC KVMEM_PAGE_SOFTMAX_HIP=1)
             set_property(TARGET kvmem-stagein-hip PROPERTY HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
         endif()
         target_include_directories(kvmem-stagein-hip PRIVATE
@@ -428,6 +434,12 @@ if (KVMEM_BUILD_LLAMA)
                 --out ${CMAKE_CURRENT_BINARY_DIR}/gemma4-query-regression)
         set_tests_properties(kvmem-gemma4-query-regression
             PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
+        add_test(NAME kvmem-qwen4-query-regression
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4-query-regression.py
+                --exe $<TARGET_FILE:llama-kvmem-server>
+                --out ${CMAKE_CURRENT_BINARY_DIR}/qwen4-query-regression)
+        set_tests_properties(kvmem-qwen4-query-regression
+            PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
         add_test(NAME kvmem-session-restore-regression
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/session-restore-regression.py
                 --exe $<TARGET_FILE:llama-kvmem-server>
@@ -470,6 +482,10 @@ if (KVMEM_BUILD_LLAMA)
         add_test(NAME kvmem-gemma4-prepare-test COMMAND kvmem-gemma4-prepare-test)
         set_tests_properties(kvmem-gemma4-prepare-test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
     endif()
+
+    add_executable(kvmem-capture-lifetime-test tests/capture-lifetime-test.cpp)
+    target_link_libraries(kvmem-capture-lifetime-test PRIVATE ggml)
+    add_test(NAME kvmem-capture-lifetime-test COMMAND kvmem-capture-lifetime-test)
 
     add_executable(kvmem-gdn-replay-test tests/gdn-replay-test.cpp)
     add_executable(kvmem-bonsai-quant-test tests/bonsai-quant-test.cpp)

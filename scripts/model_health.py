@@ -1265,7 +1265,12 @@ class Inspection:
 
         spec_mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
         draft_raw = str(self.p.get('DraftModel') or '').strip()
-        if spec_mode == 'dflash2':
+        if arch == 'qwen4exp' and spec_mode != 'none':
+            self.check('llama_qwen4_spec_unsupported', 'error',
+                       'Qwen4 llama.cpp KVMem 需要关闭投机解码',
+                       'Disable speculative decoding for Qwen4 on llama.cpp KVMem',
+                       'SpeculativeMode', 'config', 'disable_speculative')
+        elif spec_mode == 'dflash2':
             if not draft_raw:
                 self.check('llama_dflash2_draft_missing', 'error',
                            'llama.cpp DFlash2 模式需要选择配套的 DFlash2 草稿 GGUF 文件',

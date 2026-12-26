@@ -604,8 +604,10 @@
     const draftTokens=root.querySelector('[data-param=DraftTokens]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     if(spec){
-      const mtpState=result.features?.mtp??result.model?.mtp;
-      const dflashPath=typeof result.model.dflash_auto_path==='string'?result.model.dflash_auto_path.trim():'';
+      // The Qwen4 GGUF can contain MTP weights even though llama.cpp KVMem requires speculation off.
+      const supportsSpec=result.model.architecture!=='qwen4exp';
+      const mtpState=supportsSpec?(result.features?.mtp??result.model.mtp):'unsupported';
+      const dflashPath=supportsSpec&&typeof result.model.dflash_auto_path==='string'?result.model.dflash_auto_path.trim():'';
       const currentDraft=draftModel?.value?.trim()||'';
       const hasManualDraft=Boolean(currentDraft&&currentDraft!==llamaAutoDraftModel);
       const canAutoSpec=!llamaSpecManuallySet||(llamaAutoSpecMode&&spec.value===llamaAutoSpecMode);

@@ -721,6 +721,11 @@ static std::vector<uint64_t> kvmem_tensor_kv_row_bytes(
     return bytes;
 }
 
+static size_t qsa_row_bytes(const llama_model & model, ggml_type type) {
+    const auto & h = model.hparams;
+    return model.arch == LLM_ARCH_QWEN4EXP ? ggml_row_size(type, h.indexer_head_size * h.indexer_kpool_row) : 0;
+}
+
 static kvmem_pool_plan kvmem_compute_pool(
         const llama_model & model,
         const llama_memory_params & params,
@@ -750,7 +755,7 @@ static kvmem_pool_plan kvmem_compute_pool(
     const uint32_t n_attn = layers.empty() ? kvmem_n_attn_layers(model) : uint32_t(layers.size());
     const uint32_t n_embd_k = model.hparams.n_embd_k_gqa(il0);
     const uint32_t n_embd_v = model.hparams.n_embd_v_gqa(il0);
-    const uint64_t k_row = ggml_row_size(params.type_k, n_embd_k);
+    const uint64_t k_row = ggml_row_size(params.type_k, n_embd_k) + qsa_row_bytes(model, params.type_k);
     const uint64_t v_row = ggml_row_size(params.type_v, n_embd_v);
     p.block_bytes = static_cast<uint64_t>(n_attn) * (k_row + v_row) * p.block_tokens;
 
@@ -781,6 +786,7 @@ static kvmem_pool_plan kvmem_compute_pool(
         auto * dev = model.dev_layer(static_cast<int>(il));
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
         bytes_per_token[dev] += ggml_row_size(params.type_k, model.hparams.n_embd_k_gqa(il))
+                              + qsa_row_bytes(model, params.type_k)
                               + ggml_row_size(params.type_v, model.hparams.n_embd_v_gqa(il));
     }
     ggml_backend_dev_t mtp_owner = nullptr;
@@ -918,6 +924,14 @@ llama_memory_i * llama_memory_kvmem_maybe_create(
     if (!kvmem_current_execution().params.enabled) {
         return nullptr;
     }
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.n_rs_seq || cparams.n_seq_max != 1 ||
+                !cparams.flash_attn || model.n_devices() > 1 || kvmem_tensor_multi_gpu(model) ||
+                !model.hparams.indexer_kpool || model.hparams.indexer_kpool_row != 2) {
+            throw std::invalid_argument("Qwen4 KVMem requires single-sequence, single-GPU QSA with Flash Attention and speculative decoding disabled");
+        }
+        return new llama_memory_kvmem_qwen4(model, params, cparams);
+    }
     // DFlash companions retain their independent native cache.
     if (model.arch == LLM_ARCH_DFLASH) return nullptr;
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
@@ -960,8 +974,9 @@ llama_memory_kvmem::llama_memory_kvmem(
         const llama_model & model,
         const llama_memory_params & params,
         const llama_cparams & cparams,
-        llama_kv_cache * ext_kv) :
-    model_(model) {
+        llama_kv_cache * ext_kv,
+        llama_memory_hybrid_idx * indexed) :
+    model_(model), indexed_(indexed) {
     backend_.owner = this;
     trace_ = kvmem_diag_enabled();
     perf_.enabled = kvmem_env_perf();
@@ -1128,6 +1143,24 @@ llama_memory_kvmem::llama_memory_kvmem(
         rcfg.k_row_bytes = ggml_row_size(type_k_, n_embd_k_);
     }
     rcfg.k_gpu_row_bytes = ggml_row_size(type_k_, n_embd_k_);
+    if (indexed_) {
+        auto * idx = indexed_->get_mem_idx();
+        if (!native_contract_supported() || !idx || idx->get_size() != kv_size_ ||
+                idx->get_layer_ids() != kv_->get_layer_ids()) {
+            throw std::invalid_argument("Qwen4 requires matching index and attention pools with native packed transfers");
+        }
+        for (uint32_t il : layers_) {
+            const auto * t = idx->get_k_storage(il);
+            if (!t || t->type != type_k_ || t->nb[1] != qsa_row_bytes(model, type_k_))
+                throw std::invalid_argument("unexpected QSA key layout");
+        }
+        // Snapshot the entire native index row with K. Rebuild its pool after residency changes.
+        rcfg.k_gpu_row_bytes += qsa_row_bytes(model, type_k_);
+        size_t bytes = 0;
+        for (const auto & entry : idx->memory_breakdown()) bytes += entry.second;
+        LLAMA_LOG_INFO("KVMEM_QSA cells=%u bytes=%zu kpool=%u top_k=%u\n",
+                kv_size_, bytes, indexed_->get_kpool(), model.hparams.indexer_top_k);
+    }
     if (!v_trans_) {
         rcfg.v_gpu_row_bytes = ggml_row_size(type_v_, n_embd_v_);
     }
@@ -1711,7 +1744,7 @@ std::unique_ptr<llama_memory_kvmem::ConvStore> llama_memory_kvmem::detach_conv()
     // a byte snapshot. This also drops an untrimmed speculative tail, which
     // attention_view() counts as live attention.
     if (kv_) {
-        (void) kv_->seq_rm(0, -1, -1);
+        (void) erase_rows(0, -1, -1, false);
     }
     if (mtp_) {
         mtp_->drop_gpu();
@@ -1927,7 +1960,7 @@ void llama_memory_kvmem::conv_reset_to_empty(const char * what) noexcept {
             // not the attention cells, so empty them the way detach_conv()
             // does: apply_plan_to_kv() may already have admitted cells for a
             // store that is about to be emptied.
-            (void) kv_->seq_rm(0, -1, -1);
+            (void) erase_rows(0, -1, -1, false);
         }
         // Set before reset_policy(), which clears it again on its way out. A
         // store whose cells are gone while its block table still reads full is
@@ -2218,8 +2251,11 @@ void llama_memory_kvmem::apply_plan_to_kv(const kvmem::NativeResidencyPlan & pla
             }
             const kvmem::KvMemBlock & b = store.blocks()[id];
             if (b.n_tokens > 0) {
-                kv_->seq_rm_logical(0, static_cast<llama_pos>(b.orig_pos_start),
-                            static_cast<llama_pos>(b.orig_pos_end()));
+                if (trace_ && indexed_) {
+                    kvmem_diag("KVMEM_QSA stage_out block=%u orig=%u n=%u\n", id, b.orig_pos_start, b.n_tokens);
+                }
+                if (!erase_rows(0, b.orig_pos_start, b.orig_pos_end(), true))
+                    throw std::runtime_error("failed to release attention rows");
             }
         }
         if (retr_.enabled) {
@@ -2309,6 +2345,27 @@ void llama_memory_kvmem::occupy_in(llama_kv_cache * cache, uint32_t block_id) {
 
 void llama_memory_kvmem::occupy_block_cells(uint32_t block_id) {
     occupy_in(kv_, block_id);
+    if (indexed_) {
+        occupy_in(indexed_->get_mem_idx(), block_id);
+        indexed_->invalidate_kpool();
+    }
+}
+
+bool kvmem_ple_prev_tokens(const llama_ubatch & ub, uint32_t n, std::vector<llama_token> & prev) {
+    auto * mem = kvmem_capture_active();
+    return mem && mem->ple_prev_tokens(ub, n, prev);
+}
+
+bool llama_memory_kvmem::ple_prev_tokens(const llama_ubatch & ub, uint32_t n, std::vector<llama_token> & prev) const {
+    if (!indexed_ || !ub.token || ub.is_mixed()) return false;
+    prev.assign(ub.n_tokens * n, LLAMA_TOKEN_NULL);
+    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+        const llama_pos pos = ub.logical_pos ? ub.logical_pos[i] : ub.pos[i];
+        for (uint32_t j = 1; j <= n && (llama_pos) j <= pos; ++j) {
+            prev[i*n + n - j] = row_positions_.at(pos - j).token;
+        }
+    }
+    return true;
 }
 
 llama_pos llama_memory_kvmem::model_pos(uint32_t logical) const {
@@ -2331,10 +2388,23 @@ bool llama_memory_kvmem::remove_logical(llama_context * ctx, llama_pos begin, ll
             if (!recr_->seq_rm(0, p, -1)) return false;
         }
     }
-    return kv_->seq_rm_logical(0, begin, end);
+    return erase_rows(0, begin, end, true);
+}
+
+bool llama_memory_kvmem::erase_rows(llama_seq_id seq, llama_pos begin, llama_pos end, bool logical) {
+    auto erase = [&](llama_kv_cache * cache) {
+        return logical ? cache->seq_rm_logical(seq, begin, end) : cache->seq_rm(seq, begin, end);
+    };
+    if (!erase(kv_)) return false;
+    if (!indexed_) return true;
+    auto * idx = indexed_->get_mem_idx();
+    if (begin <= idx->seq_pos_max(0)) indexed_->invalidate_kpool(begin);
+    return erase(idx);
 }
 
 bool llama_memory_kvmem::layout_gpu_slots_by_orig_pos() {
+    // QSA gathers in sequence order from explicit cell lists. Keep both planes in place.
+    if (indexed_) return false;
     auto & store = runtime_->store();
     struct Item {
         uint32_t id;
@@ -2790,6 +2860,7 @@ bool llama_memory_kvmem::prepare_ubatches(
         harvest_flush();
         harvest_gpu_v_commit();
         raw_->invalidate_packed_from(rewrite_begin);
+        if (indexed_) indexed_->invalidate_kpool(rewrite_begin);
         if (mtp_) mtp_->invalidate_packed_from(rewrite_begin);
         content_->change_execution();
         ++attention_epoch_;
@@ -2883,13 +2954,17 @@ void llama_memory_kvmem::clear(bool data) {
     harvest_gpu_v_commit();
     if (kv_) {
         kv_->clear(data);
+        if (indexed_) {
+            indexed_->get_mem_idx()->clear(data);
+            indexed_->invalidate_kpool();
+        }
     }
     reset_policy();
 }
 
 bool llama_memory_kvmem::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     ++attention_epoch_;
-    const bool ok = kv_->seq_rm(seq_id, p0, p1);
+    const bool ok = erase_rows(seq_id, p0, p1, false);
     if (!ok) {
         return false;
     }
@@ -3888,6 +3963,35 @@ void llama_memory_kvmem::harvest_capture(ggml_tensor * t, int il, char which) {
     if (timed) perf_.multi_host_us += ggml_time_us() - t_host - read_us;
 }
 
+void llama_memory_kvmem::harvest_write(const HarvestVJob & job, const uint8_t * data, const uint8_t * index) {
+    if (!job.is_k) {
+        raw_->write_layer_v_gpu(job.pos0, job.n, job.il, data);
+        llama_kvmem_record_snapshot_capture(llama_kvmem_capture_plane::packed_v, job.nbytes);
+        return;
+    }
+    const size_t row = raw_cfg_.k_gpu_row_bytes;
+    std::vector<uint8_t> packed;
+    if (indexed_) {
+        const size_t krow = job.nbytes / job.n;
+        auto * it = indexed_->get_mem_idx()->get_k_storage(job.il);
+        // A slab may end between K and its index. Finish both before publishing the row.
+        std::vector<uint8_t> fallback;
+        if (!index) {
+            fallback.resize(job.n * it->nb[1]);
+            kvmem_tensor_get(it, fallback.data(), (job.tensor_off / krow)*it->nb[1], fallback.size());
+            index = fallback.data();
+        }
+        packed.resize(job.n * row);
+        for (uint32_t i = 0; i < job.n; ++i) {
+            std::memcpy(packed.data() + i*row, data + i*krow, krow);
+            std::memcpy(packed.data() + i*row + krow, index + i*it->nb[1], row - krow);
+        }
+        data = packed.data();
+    }
+    raw_->write_layer_k_gpu(job.pos0, job.n, job.il, data);
+    llama_kvmem_record_snapshot_capture(llama_kvmem_capture_plane::packed_k, indexed_ ? packed.size() : job.nbytes);
+}
+
 void llama_memory_kvmem::harvest_write_batch() {
     HarvestVBatch & b = harvest_v_pending_;
     if (b.jobs.empty()) {
@@ -3899,24 +4003,15 @@ void llama_memory_kvmem::harvest_write_batch() {
             return;
         }
         std::vector<uint8_t> packed(j.nbytes);
-        auto commit = [&](const uint8_t * src) {
-            if (j.is_k) {
-                raw_->write_layer_k_gpu(j.pos0, j.n, j.il, src);
-            } else {
-                raw_->write_layer_v_gpu(j.pos0, j.n, j.il, src);
-            }
-            llama_kvmem_record_snapshot_capture(j.is_k ? llama_kvmem_capture_plane::packed_k :
-                llama_kvmem_capture_plane::packed_v, j.nbytes);
-        };
         if (j.gpu_src &&
             kvmem_copy(packed.data(), j.gpu_src, j.nbytes,
                        cudaMemcpyDeviceToHost) == cudaSuccess) {
-            commit(packed.data());
+            harvest_write(j, packed.data());
             return;
         }
         if (j.vt) {
             kvmem_tensor_get(j.vt, packed.data(), j.tensor_off, j.nbytes);
-            commit(packed.data());
+            harvest_write(j, packed.data());
         }
     };
     const uint8_t * base = (b.slot >= 0) ? kvmem_stageout_slot_base(b.slot) : nullptr;
@@ -3924,13 +4019,7 @@ void llama_memory_kvmem::harvest_write_batch() {
     for (const HarvestVJob & j : b.jobs) {
         const uint8_t * p = (base && j.nbytes) ? base + j.pin_off : nullptr;
         if (p) {
-            if (j.is_k) {
-                raw_->write_layer_k_gpu(j.pos0, j.n, j.il, p);
-            } else {
-                raw_->write_layer_v_gpu(j.pos0, j.n, j.il, p);
-            }
-            llama_kvmem_record_snapshot_capture(j.is_k ? llama_kvmem_capture_plane::packed_k :
-                llama_kvmem_capture_plane::packed_v, j.nbytes);
+            harvest_write(j, p, j.index_staged ? p + j.nbytes : nullptr);
         } else {
             fallback(j);
         }
@@ -4039,30 +4128,27 @@ void llama_memory_kvmem::harvest_gpu_v(uint32_t block_id) {
         job.is_k = is_k;
         job.gpu_src = gpu_src;
         job.nbytes = nbytes;
-        job.pin_off = kvmem_stageout_used();
         job.vt = t;
         job.tensor_off = toff;
-        if (gpu_src && kvmem_stageout_enqueue(gpu_src, nbytes)) {
+        auto enqueue = [&]() {
+            job.pin_off = kvmem_stageout_used();
+            if (!kvmem_stageout_enqueue(gpu_src, nbytes)) return false;
+            if (is_k && indexed_) {
+                auto * it = indexed_->get_mem_idx()->get_k_storage(il);
+                auto * src = kvmem_cuda_tensor_ptr(it);
+                job.index_staged = src && kvmem_stageout_enqueue(src + cell0*it->nb[1], nget*it->nb[1]);
+            }
             harvest_v_jobs_.push_back(job);
-            return;
-        }
+            return true;
+        };
+        if (gpu_src && enqueue()) return;
         if (gpu_src && (!harvest_v_jobs_.empty() || harvest_v_pending_.slot >= 0)) {
             harvest_gpu_v_flush_slab();
-            job.pin_off = kvmem_stageout_used();
-            if (kvmem_stageout_enqueue(gpu_src, nbytes)) {
-                harvest_v_jobs_.push_back(job);
-                return;
-            }
+            if (enqueue()) return;
         }
         std::vector<uint8_t> packed(nbytes);
         kvmem_tensor_get(t, packed.data(), toff, nbytes);
-        if (is_k) {
-            raw_->write_layer_k_gpu(blk.orig_pos_start, nget, il, packed.data());
-        } else {
-            raw_->write_layer_v_gpu(blk.orig_pos_start, nget, il, packed.data());
-        }
-        llama_kvmem_record_snapshot_capture(is_k ? llama_kvmem_capture_plane::packed_k :
-            llama_kvmem_capture_plane::packed_v, nbytes);
+        harvest_write(job, packed.data());
     };
     uint32_t n_ok = 0;
     uint32_t n_skip = 0;
@@ -4456,6 +4542,22 @@ void llama_memory_kvmem::decode_mean_flush() {
     }
 }
 
+bool llama_memory_kvmem::read_packed_key(uint32_t id, uint32_t il, uint32_t n,
+        std::vector<uint8_t> & keys, std::vector<uint8_t> & index) const {
+    if (!indexed_) return raw_->copy_k_gpu(id, il, keys.data(), n);
+    const size_t row = raw_cfg_.k_gpu_row_bytes;
+    const size_t krow = ggml_row_size(type_k_, n_embd_k_);
+    const size_t stride = row - krow;
+    std::vector<uint8_t> packed(n * row);
+    if (!raw_->copy_k_gpu(id, il, packed.data(), n)) return false;
+    index.resize(n * stride);
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memcpy(keys.data() + i*krow, packed.data() + i*row, krow);
+        std::memcpy(index.data() + i*stride, packed.data() + i*row + krow, stride);
+    }
+    return true;
+}
+
 void llama_memory_kvmem::write_block_to_gpu(uint32_t block_id) {
     auto & store = runtime_->store();
     if (block_id >= store.block_count()) {
@@ -4507,7 +4609,8 @@ void llama_memory_kvmem::write_block_to_gpu(uint32_t block_id) {
             continue;
         }
         const int64_t t_copy = ggml_time_us();
-        const bool have_k = raw_->copy_k_gpu(block_id, il, kpack.data(), nt);
+        std::vector<uint8_t> index;
+        const bool have_k = read_packed_key(block_id, il, nt, kpack, index);
         const bool have_v = !v_trans_ && raw_->copy_v_gpu(block_id, il, vpack.data(), nt);
         if (native_transfer_pending_ && (!have_k || !have_v))
             throw std::runtime_error("KVMem packed K/V read failed");
@@ -4523,6 +4626,10 @@ void llama_memory_kvmem::write_block_to_gpu(uint32_t block_id) {
         uint8_t * vbase = multi_gpu_ ? nullptr : (vt && !v_trans_) ? kvmem_cuda_tensor_ptr(vt) : nullptr;
         if (have_k) {
             write_packed(kt, kbase, kpack.data(), krow, krow * (size_t) nt);
+            if (indexed_) {
+                auto * it = indexed_->get_mem_idx()->get_k_storage(il);
+                write_packed(it, kvmem_cuda_tensor_ptr(it), index.data(), it->nb[1], index.size());
+            }
         }
         if (have_v) {
             write_packed(vt, vbase, vpack.data(), vrow, vrow * (size_t) nt);
@@ -4636,8 +4743,12 @@ void llama_memory_kvmem::score_retrieval(const llama_kvmem_tail_mean_state* pref
         const auto aggregation = score_agg_ ? kvmem::GqaScoreAggregation::Max : kvmem::GqaScoreAggregation::Mean;
         if (query_meanq_cosine_) {
             scores=kvmem::mean_query_cosine_scores(statistics(),query,uint32_t(frame.starts.size()),aggregation);
+#if defined(KVMEM_PAGE_SOFTMAX_HIP)
+        } else if (!indexed_) {
+            scores=kvmem::page_softmax_scores(statistics(),query,frame,aggregation);
+#endif
         } else {
-#ifdef KVMEM_PAGE_SOFTMAX_CUDA
+#if defined(KVMEM_PAGE_SOFTMAX_CUDA) || defined(KVMEM_PAGE_SOFTMAX_HIP)
             if(!query_scorer_) {
                 int device=0;
                 if(cudaGetDevice(&device)!=cudaSuccess) throw std::runtime_error("KVMem Query CUDA device unavailable");
@@ -4735,6 +4846,7 @@ bool llama_memory_kvmem::query_overlaps(uint32_t n, const llama_pos * rows) cons
 
 bool llama_memory_kvmem::gpu_kv_complete(uint32_t id, const llama_kv_cache * cache) const {
     if (!cache || id >= store().block_count()) return false;
+    if (cache == kv_ && indexed_ && !gpu_kv_complete(id, indexed_->get_mem_idx())) return false;
     const auto & b = store().blocks()[id];
     if (b.gpu_slot < 0 || b.tier != kvmem::KvTier::GPU || b.in_flight || !b.n_tokens) return false;
     const auto & cells = cache->get_cells(0);
@@ -4762,13 +4874,15 @@ llama_kvmem_attention_view llama_memory_kvmem::attention_view(bool canonical) co
     for (const auto & b : store().blocks()) {
         if (b.gpu_slot < 0 || !b.n_tokens) continue;
         resident_rows += b.n_tokens;
-        if ((canonical && b.gpu_slot != (int32_t) view.blocks.size()) || !gpu_kv_complete(b.block_id, kv_) ||
+        // QSA orders the explicit cell list by position, so a gap between physical slots is valid.
+        if ((canonical && !indexed_ && b.gpu_slot != (int32_t) view.blocks.size()) || !gpu_kv_complete(b.block_id, kv_) ||
                 (mtp_ && !gpu_kv_complete(b.block_id, mtp_->get_kv()))) view.valid = false;
         view.blocks.push_back(b.block_id);
     }
     // Extra live cells (for example an untrimmed speculative tail) are also
     // part of attention. A proof must account for them, not just known blocks.
     if (kv_ && kv_->get_cells(0).get_used() != resident_rows) view.valid = false;
+    if (indexed_ && indexed_->get_mem_idx()->get_cells(0).get_used() != resident_rows) view.valid = false;
     if (mtp_ && mtp_->get_kv()->get_cells(0).get_used() != resident_rows) view.valid = false;
     return view;
 }
@@ -5304,7 +5418,20 @@ void llama_memory_kvmem::dump_kv_compare(int32_t block_id, bool writeback_test) 
         }
         char tag[64];
         std::vector<uint8_t> kpack(static_cast<size_t>(nt) * krow);
-        if (raw_->copy_k_gpu(bid, il, kpack.data(), nt)) {
+        std::vector<uint8_t> index;
+        if (read_packed_key(bid, il, nt, kpack, index)) {
+            if (indexed_) {
+                auto * it = indexed_->get_mem_idx()->get_k_storage(il);
+                std::vector<uint8_t> got(index.size());
+                kvmem_tensor_get(it, got.data(), cell0 * it->nb[1], got.size());
+                const size_t raw = ggml_row_size(type_k_, model_.hparams.indexer_head_size);
+                size_t mismatches = 0;
+                for (uint32_t i = 0; i < nt; ++i) {
+                    const size_t off = i * it->nb[1];
+                    mismatches += std::memcmp(got.data() + off, index.data() + off, raw) != 0;
+                }
+                kvmem_diag("KVMEM_QSA block=%u layer=%u raw_mismatch=%zu rows=%u\n", bid, il, mismatches, nt);
+            }
             ggml_tensor * kt = kv_->get_k_storage(static_cast<int32_t>(il));
             size_t nmis = 0;
             if (kt && cell0 < kv_size_) {
@@ -5668,6 +5795,12 @@ bool llama_kvmem_remove_logical(llama_context * ctx, llama_pos begin, llama_pos 
         auto * recurrent = hybrid->get_mem_recr();
         if (model_begin >= 0 && recurrent->seq_pos_max(0) >= model_begin
                 && !recurrent->seq_rm(0, model_begin, -1)) return false;
+    }
+    if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(hybrid)) {
+        if (auto * idx = indexed->get_mem_idx()) {
+            if (begin <= idx->seq_pos_max(0)) indexed->invalidate_kpool(begin);
+            if (!idx->seq_rm_logical(0, begin, end)) return false;
+        }
     }
     return kv->seq_rm_logical(0, begin, end);
 }
@@ -6173,6 +6306,12 @@ bool llama_memory_kvmem::native_cells_complete(const kvmem::BlockDescriptor & bl
     for (uint32_t j = 0; j < block.valid_tokens; ++j) {
         const auto & row = row_positions_[(size_t) block.original_start + j];
         const auto & ext = cells.ext_get(cell0 + j);
+        if (indexed_) {
+            const auto & idx = indexed_->get_mem_idx()->get_cells(0);
+            if (idx.is_empty(cell0 + j) || !idx.seq_has(cell0 + j, 0) ||
+                    idx.ext_get(cell0 + j).logical_pos != ext.logical_pos ||
+                    idx.pos_get(cell0 + j) != row.pos[0]) return false;
+        }
         if (cells.is_empty(cell0 + j) || !cells.seq_has(cell0 + j, 0) ||
             ext.logical_pos != (llama_pos) (block.original_start + j) || cells.pos_get(cell0 + j) != row.pos[0] ||
             (row.spatial && (ext.y != row.pos[1] || ext.x != row.pos[2]))) return false;
@@ -6293,7 +6432,8 @@ struct llama_memory_kvmem::NativeTransfer final : kvmem::MemoryTransfer {
             if (!o.native_cells_complete(item.block))
                 throw std::runtime_error("native publish before complete KV restoration");
         }
-        if (cells.get_used() != view.visible_tokens)
+        if (cells.get_used() != view.visible_tokens ||
+                (o.indexed_ && o.indexed_->get_mem_idx()->get_cells(0).get_used() != view.visible_tokens))
             throw std::runtime_error("native publish contains unaccounted attention rows");
         if (o.native_probe_) o.native_probe_(o, kvmem::MemoryPhase::Ready);
         o.content_->publish(plan.expected, view.stamp);
@@ -6343,7 +6483,7 @@ std::unique_ptr<kvmem::MemoryTransfer> llama_memory_kvmem::NativeBackend::prepar
     if (!kvmem_stagein_gpu_ready((size_t) o.block_tokens_ * std::max(o.n_embd_k_, o.n_embd_v_),
             o.block_tokens_ * std::max(ggml_row_size(o.type_k_, o.n_embd_k_), ggml_row_size(o.type_v_, o.n_embd_v_))))
         throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded, "native copy scratch unavailable");
-    if (purpose == NativePurpose::Retrieval && !selected.empty()) {
+    if (!o.indexed_ && purpose == NativePurpose::Retrieval && !selected.empty()) {
         const size_t bytes = selected.size() * o.block_tokens_ *
                 (ggml_row_size(o.type_k_, o.n_embd_k_) + ggml_row_size(o.type_v_, o.n_embd_v_));
         if (cudaMalloc(reinterpret_cast<void **>(&transfer->layout), bytes) != cudaSuccess) {

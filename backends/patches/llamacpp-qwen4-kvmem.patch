@@ -1,0 +1,114 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 65d2bea..863b695 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -472,6 +472,7 @@ struct leaf_alloc {
+ };
+ 
+ struct node_alloc {
++    bool output;
+     struct tensor_alloc dst;
+     struct tensor_alloc src[GGML_MAX_SRC];
+ };
+@@ -854,6 +855,7 @@ static bool ggml_gallocr_reserve_n_impl(
+     for (int i = 0; i < graph->n_nodes; i++) {
+         struct ggml_tensor * node = graph->nodes[i];
+         struct node_alloc * node_alloc = &galloc->node_allocs[i];
++        node_alloc->output = (node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+         if (node->view_src || node->data) {
+             node_alloc->dst.buffer_id = -1;
+             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -1022,6 +1024,11 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+         struct ggml_tensor * node = graph->nodes[i];
+         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+ 
++        // A newly retained output cannot reuse a temporary's lifetime, even at the same size.
++        if (!node_alloc->output && (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return true;
++        }
++
+         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+ #ifndef NDEBUG
+             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index da17476..90b2708 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -116,7 +116,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
+         }
+ 
+         // prepare the attention cache
+-        auto heads_attn = get_mem_attn()->prepare(ubatches);
++        auto heads_attn = prepare_attn(ubatches);
+         if (heads_attn.empty()) {
+             LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 59940db..49f8b22 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -107,6 +107,14 @@ public:
+     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
+     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+ 
++    // External slot edits can change every group, including previously pooled representatives.
++    void invalidate_kpool(llama_pos begin = 0) { mem_idx_stale_set(-1, begin); }
++
++protected:
++    virtual llama_kv_cache::slot_info_vec_t prepare_attn(const std::vector<llama_ubatch> & ubatches) {
++        return get_mem_attn()->prepare(ubatches);
++    }
++
+ private:
+     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 181e4dc..306c2f7 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2,6 +2,9 @@
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
++#if defined(LLAMA_KVMEM)
++#include "llama-kvmem-capture.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -1049,6 +1052,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
++    auto * q_pre = Qcur;
++    auto * k_pre = Kcur;
++
+     // Apply IMRoPE
+     Qcur = build_rope(Qcur, inp_pos, il);
+     Kcur = build_rope(Kcur, inp_pos, il);
+@@ -1066,6 +1072,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+                     nullptr, nullptr, nullptr,
+                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     }
++    // Preserve the native QSA graph's Q/V/K expansion order.
++    kvmem_capture_q(q_pre, il);
++    kvmem_capture_k(k_pre, il);
++    kvmem_capture_v(Vcur, il);
+     cb(cur, "attn_pregate", il);
+ 
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+@@ -1321,7 +1331,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     }
+ 
+     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
+-    mctx->get_prev_tokens(*ubatch, n_prev, prev);
++#if defined(LLAMA_KVMEM)
++    // Sparse residency can leave holes in the PLE n-gram window.
++    if (!kvmem_ple_prev_tokens(*ubatch, n_prev, prev))
++#endif
++    {
++        mctx->get_prev_tokens(*ubatch, n_prev, prev);
++    }
+ 
+     for (int64_t i = 0; i < n_tokens; ++i) {
+         // an EOS in the window resets everything at or before it

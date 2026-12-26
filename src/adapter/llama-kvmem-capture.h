@@ -9,6 +9,9 @@
 class llama_memory_kvmem;
 class llama_memory_kvmem_mtp;
 struct ggml_tensor;
+struct llama_ubatch;
+
+bool kvmem_ple_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & prev);
 
 void kvmem_capture_bind(llama_memory_kvmem * mem);
 void kvmem_capture_unbind(llama_memory_kvmem * mem);

@@ -157,3 +157,36 @@ bool llama_memory_kvmem_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_
     return attn_kvmem_ ? attn_kvmem_->seq_rm(seq_id, p0, p1)
                        : get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
+
+llama_memory_kvmem_qwen4::llama_memory_kvmem_qwen4(
+        const llama_model & model, const llama_memory_params & params, const llama_cparams & cparams) :
+    llama_memory_hybrid_idx(
+            model, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
+            llama_kvmem_pool_cells(model, params, cparams), model.hparams.n_swa, model.hparams.swa_type,
+            GGML_TYPE_F32, GGML_TYPE_F32, 1, 1, 0, cparams.offload_kqv, /* unified */ true,
+            [&](uint32_t il) { return il < model.hparams.n_layer() && !model.hparams.is_recr(il); },
+            [&](uint32_t il) { return il < model.hparams.n_layer() &&  model.hparams.is_recr(il); },
+            [&](uint32_t il) { return il < model.hparams.n_layer() && !model.hparams.is_recr(il); }),
+    attn_(model, params, cparams, get_mem_attn(), this) {
+    attn_.set_recurrent(get_mem_recr());
+}
+
+llama_kv_cache::slot_info_vec_t llama_memory_kvmem_qwen4::prepare_attn(
+        const std::vector<llama_ubatch> & ubatches) {
+    uint32_t n = 0;
+    for (const auto & ub : ubatches) n += ub.n_tokens;
+    llama_kv_cache::slot_info_vec_t slots;
+    if (!attn_.prepare_ubatches(ubatches, n, slots)) return {};
+    return slots;
+}
+
+void llama_memory_kvmem_qwen4::clear(bool data) {
+    attn_.clear(data);
+    get_mem_recr()->clear(data);
+}
+
+bool llama_memory_kvmem_qwen4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // Replay restores the recurrent checkpoint separately. Only a full reset drops it here.
+    if (seq_id <= 0 && p0 <= 0 && p1 < 0 && !get_mem_recr()->seq_rm(seq_id, p0, p1)) return false;
+    return attn_.seq_rm(seq_id, p0, p1);
+}

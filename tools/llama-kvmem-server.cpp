@@ -992,6 +992,7 @@ static bool parse_chat_request(const json & body, ChatRequest & out, std::string
 int main(int argc, char ** argv) {
     if (argc == 2 && std::string(argv[1]) == "--kvmem-capabilities") {
         auto contract = json::parse(kvmem::launch_capabilities("llamacpp"));
+        contract["model_architectures"] = {"qwen4exp"};
         contract["fixed_lora"] = true;
 #ifdef LLAMA_SUBPROCESS
         contract["mcp_stdio"] = true;

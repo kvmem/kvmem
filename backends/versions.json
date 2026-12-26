@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
+    "patched_tree": "9c2c6c3e1093eeb979e8f4a50a900f3bd174dd8e",
     "patches": [
       {
         "id": "kvmem",
@@ -191,6 +191,24 @@
         ],
         "after_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
         "source": "Eliminate RDNA4 hipBLASLt cold-start stalls (default ROCBLAS_USE_HIPBLASLT=0 on RDNA4 when unset + cublasSgemmStridedBatched for batched F32 on HIP), give DFlash decode-width KV injection a dedicated scheduler/graph slot to eliminate alternating draft/inject rebuild thrashing, and use GPU-side event wait on CUDA/ROCm decode-width DFlash injection."
+      },
+      {
+        "id": "qwen4-tokenizer",
+        "path": "backends/patches/llamacpp-qwen4-tokenizer.patch",
+        "sha256": "03527dac3fd378c1c13d213f7d4956027201bc830e8938c35cbea0e12917ef1c",
+        "requires": [],
+        "after_tree": "dc0e97620c92a431c9487c53b28e3ec29046448e",
+        "source": "Backport the qwen4 pre-tokenizer mapping from ggml-org/llama.cpp 309dc3403ad7ce504ef0dec3d3cae079d08e0616 (Qwen3.5 split rules with ignore_merges)."
+      },
+      {
+        "id": "qwen4-kvmem",
+        "path": "backends/patches/llamacpp-qwen4-kvmem.patch",
+        "sha256": "8eceb5403870f5d96f6957101edcac140f68f669a0ff70b501e460d43aadf906",
+        "requires": [
+          "qwen4-tokenizer"
+        ],
+        "after_tree": "9c2c6c3e1093eeb979e8f4a50a900f3bd174dd8e",
+        "source": "Use native QSA slots, invalidate stale pools and resolve PLE across gaps. Retain query outputs across equal-shape graph rebuilds."
       }
     ]
   },

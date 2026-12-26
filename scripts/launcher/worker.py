@@ -292,12 +292,14 @@ def _validate_gguf_launch_contract(capabilities, parameters):
             meta = summary.get('metadata') or {}
             names = summary.get('names') or ()
             pre_tok = str(meta.get('tokenizer.ggml.pre') or '').strip().lower()
-            declared = capabilities.get('model_architectures')
-            if (arch == 'qwen4exp' or pre_tok == 'qwen4') and not (isinstance(declared, list) and 'qwen4exp' in declared):
+            if (arch == 'qwen4exp' or pre_tok == 'qwen4') and not supports_qwen4(capabilities):
                 raise ValueError(
                     '当前 llama.cpp 后端不支持 Qwen4（qwen4exp / qwen4 分词器）模型，请切换至 PolyStrata 后端运行。 / '
                     'The current llama.cpp worker does not support Qwen4 (qwen4exp / qwen4 pre-tokenizer) models; switch to the PolyStrata backend.'
                 )
+            if arch == 'qwen4exp' and mode != 'none':
+                raise ValueError('Qwen4 llama.cpp KVMem 需要关闭投机解码。 / '
+                                 'Disable speculative decoding for Qwen4 on llama.cpp KVMem.')
             target_embd = meta.get(arch + '.embedding_length') if arch else None
             if mode == 'dflash2' and not draft_raw:
                 raise ValueError('llama.cpp DFlash2 模式需要选择配套的 DFlash2 草稿 GGUF 文件。 / '
