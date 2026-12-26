@@ -35,9 +35,10 @@ int main() {
         assert(kvmem_configure_http_pool(explicit_single, 1, 1) == 1);
     }
 
+    kvmem_lane_pool lanes(1);
     httplib::Server server;
     constexpr int worker_count = 4;
-    assert(kvmem_configure_http_pool(server, 1) == worker_count);
+    assert(kvmem_configure_http_pool(server, 1, -1, &lanes) == worker_count);
     std::mutex mutex;
     std::condition_variable changed;
     std::set<std::thread::id> threads;
