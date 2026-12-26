@@ -106,6 +106,18 @@ caps and prompts that cannot fit retain their capacity errors.
 Thinking tokens count toward total output. Native API zero-value conventions remain
 backend-specific; the launcher's zero is translated into each backend's no-cap setting.
 
+## Model defaults in chat
+
+In the chat parameter panel, open **Sampling settings**. Change the values
+you want to reuse and select **Save as model defaults**. This saves explicit
+overrides for temperature, top_p, top_k, min_p and seed in the current browser
+for this console, backend and model. New chats inherit those values. You can
+still override them in an individual chat.
+
+**Clear model defaults** restores the service defaults for new chats.
+Existing conversations keep their settings. Output limits, thinking controls
+and launch templates are independent of these preferences.
+
 ## Sharing a launch template between browsers
 
 **My templates** stays in the current browser. To share one saved template,

@@ -1782,9 +1782,9 @@ int main(int argc, char ** argv) {
     httplib::Server svr;
     svr.set_read_timeout(options.timeout, 0);
     svr.set_write_timeout(options.timeout, 0);
-    const int http_workers = kvmem_configure_http_pool(svr, options.parallel, options.threads_http);
+    const int http_workers = kvmem_configure_http_pool(svr, options.parallel, options.threads_http,
+                                                       st.kparams.enabled ? &lane_pool : nullptr);
     kvmem_diag("KVMEM_HTTP threads=%d max_threads=%d timeout=%d\n", http_workers, http_workers, options.timeout);
-    svr.set_idle_interval(0, 100000);
     svr.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Headers", "*"},

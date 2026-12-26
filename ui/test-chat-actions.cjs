@@ -233,5 +233,6 @@ const server = http.createServer((request, response) => {
     assert.deepEqual(errors, []);
     console.log('PASS last-turn regeneration/edit, branching and reload, draft preservation, blank/cancel guards, failures, interruption, image-only input, English and mobile');
     console.log('PASS file drop/picker, text-only model, attachment-only prompt, edit/retry/reload persistence, invalid/oversize/count/vision/busy guards, mobile layout');
+    await require('./test-chat-sampling.cjs')({ browser, url: page.url(), expect });
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => server.close());

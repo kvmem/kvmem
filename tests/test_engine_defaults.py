@@ -133,6 +133,23 @@ class ChatDefaultsTests(unittest.TestCase):
     def state(self, backend, **params):
         return {'state':'ready','active_config':{'parameters':{'Backend':backend,**params}}}
 
+    def test_model_scope_follows_loaded_path_not_instance_or_draft(self):
+        state = self.state('llamacpp', Model='/a/模型.gguf')
+        state['instance'] = 'one'
+        params = state['active_config']['parameters']
+        props = {'model_alias':'same'}
+        first = context_payload(state, props)
+        self.assertRegex(first['model_scope'], r'^[0-9a-f]{64}$')
+        self.assertNotIn(params['Model'], str(first))
+        state.update(instance='two', draft={'parameters':{'Model':'/b/模型.gguf'}})
+        self.assertEqual(context_payload(state, props)['model_scope'], first['model_scope'])
+        params['Model'] = '/b/模型.gguf'
+        second = context_payload(state, props)
+        self.assertEqual(first['model'], second['model'])
+        self.assertNotEqual(first['model_scope'], second['model_scope'])
+        del params['Model']
+        self.assertNotIn('model_scope', context_payload(state, props))
+
     def test_native_preservation_takes_precedence(self):
         result=context_payload(self.state('llamacpp',PreserveThinking=False),{
             'kvmem':{'defaults':{'chat_template_kwargs':{'preserve_thinking':True,'reasoning_effort':'xhigh'}}}})

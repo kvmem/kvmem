@@ -4,6 +4,7 @@ No prompts or responses are retained here. Only bounded request metadata lives
 in memory. Cancellation closes the upstream connection, including during prefill.
 """
 import copy
+import hashlib
 import http.client
 import json
 import math
@@ -72,6 +73,11 @@ def _normalize_numeric_poly_effort(value, allowed):
 def context_payload(state, props, settings=None, model_efforts=None):
     launch = (state.get('active_config') or {}).get('parameters', {})
     backend = launch.get('Backend')
+    # Distinguish identical API aliases and filenames without copying model
+    # paths into browser preferences. Only the running configuration counts.
+    path = launch.get('Model')
+    model_scope = (hashlib.sha256(path.encode('utf-8', 'surrogatepass')).hexdigest()
+                   if isinstance(path, str) and path else None)
     native = props.get('kvmem', {})
     generation = props.get('default_generation_settings', {})
     params = generation.get('params', {})
@@ -181,6 +187,7 @@ def context_payload(state, props, settings=None, model_efforts=None):
         else:
             sampling_by_effort[k] = v
     return {'schema_version':1, 'state':state['state'], 'instance':state.get('instance'),
+            **({'model_scope':model_scope} if model_scope else {}),
             'backend':backend, 'model':props.get('model_name') or props.get('model_alias') or props.get('model'),
             'context':generation.get('n_ctx', launch.get('Context')),
             'limit':native.get('generation_limit') or generation.get('n_ctx') or launch.get('Context'),

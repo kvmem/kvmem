@@ -50,8 +50,18 @@ export const english: Record<string, string> = {
   未报告: "Not reported",
   恢复服务设置: "Reset to service settings",
   完成: "Done",
-  "修改仅用于当前对话，下一次发送生效。":
-    "Changes apply to this conversation on the next request.",
+  "修改和恢复服务设置只影响当前对话，下一次发送生效。":
+    "Edits and resets apply to this chat on the next request.",
+  模型默认值: "Model default",
+  保存为模型默认值: "Save as model defaults",
+  清除模型默认值: "Clear model defaults",
+  请先修改要保存的采样参数: "Change a sampling setting before saving.",
+  已保存模型默认值: "Model defaults saved",
+  已清除模型默认值: "Model defaults cleared",
+  "仅保存改过的采样参数，供此浏览器中同一引擎和模型的新对话使用。清除后，新对话使用服务设置。":
+    "Save only the sampling overrides for new chats with this engine and model in this browser. Clear them to use service settings for new chats.",
+  "无法更新模型默认值，请检查浏览器存储权限和空间。":
+    "Could not update model defaults. Check browser storage permissions and available space.",
   "总输出包含思考和正文；思考预算 0 的含义以当前引擎为准。":
     "The output limit includes reasoning and answers. A zero thinking budget depends on the engine.",
   "保留历史思考可能增加上下文占用；不影响思考内容的展开或折叠。":

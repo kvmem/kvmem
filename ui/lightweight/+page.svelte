@@ -6,6 +6,7 @@
   import { context, streamChat, requestRecord, cancelRequest } from "./api";
   import { activeBranch, normalizeHistory } from "./history";
   import { english } from "./labels";
+  import { samplingKeys, samplingOnly, validSample } from "./sampling";
   import { readAttachment, fileAccept, supportedAttachment, attachmentContent } from "./attachments";
   import { setMode } from "mode-watcher";
   import {
@@ -79,7 +80,25 @@
     const accepted = spec?.mtp_accepted_tokens ?? (totals ? spec.accepted_tokens : null);
     return Number.isFinite(offered) && Number.isFinite(accepted) ? {offered,accepted,generic} : null;
   }
-  const scope = () => ctx?.backend + ":" + ctx?.model;
+  const legacyScope = () => ctx?.backend + ":" + ctx?.model;
+  // Keep different files served under one API alias separate. Older consoles
+  // only report the loaded filename, or just the model alias.
+  const scope = () => {
+    const file = ctx?.model_scope || ctx?.display_model;
+    if (!file) return legacyScope();
+    // Some engines expose an absolute filename as the API model name.
+    // The controller already provides an opaque ID for the loaded path.
+    const alias = ctx.model_scope && /^(?:[a-z]:[\\/]|[\\/])/i.test(ctx.model)
+      ? modelLabel(ctx.model)
+      : ctx.model;
+    return JSON.stringify([ctx.backend, alias, file]);
+  };
+  const defaultsKey = $derived(
+    ctx?.backend && ctx?.model ? "kvmem-chat-sampling-v1:" + scope() : "",
+  );
+  let modelDefaults = $state<Record<string, number>>({});
+  let defaultsMessage = $state("");
+  const samples = $derived(samplingOnly(overrides));
   const draftKey = () => "kvmem-console-draft:" + (active?.id || "new");
   function get(key: string, fallback: any) {
     try {
@@ -260,8 +279,47 @@
       },
     };
   }
-  const source = (key: string) =>
-    t(Object.hasOwn(overrides, key) ? "本对话已修改" : "服务设置");
+  function source(key: string) {
+    if (!Object.hasOwn(overrides, key)) return t("服务设置");
+    if (!active && Object.hasOwn(modelDefaults, key) && modelDefaults[key] === overrides[key])
+      return t("模型默认值");
+    return t("本对话已修改");
+  }
+  function loadSettings() {
+    defaultsMessage = "";
+    modelDefaults = defaultsKey ? samplingOnly(get(defaultsKey, {})) : {};
+    // A conversation snapshots its own settings on first send. Even an old
+    // conversation with no overrides must not pick up new model defaults.
+    overrides = active
+      ? active.consoleSettings?.[scope()] ?? active.consoleSettings?.[legacyScope()] ?? {}
+      : { ...modelDefaults };
+  }
+  function storeDefaults(clear: boolean) {
+    if (!defaultsKey || ctx?.state !== "ready") return;
+    if (!clear && !Object.keys(samples).length) {
+      defaultsMessage = "请先修改要保存的采样参数";
+      return;
+    }
+    defaultsMessage = "";
+    try {
+      if (clear) localStorage.removeItem(defaultsKey);
+      else localStorage.setItem(defaultsKey, JSON.stringify(samples));
+    } catch {
+      error = t("无法更新模型默认值，请检查浏览器存储权限和空间。");
+      return;
+    }
+    if (clear && !active) {
+      // Keep any edits the user has already made to this unsent draft.
+      const next = { ...overrides };
+      for (const [key, value] of Object.entries(modelDefaults)) {
+        if (next[key] === value) delete next[key];
+      }
+      overrides = next;
+    }
+    modelDefaults = clear ? {} : { ...samples };
+    defaultsMessage = clear ? "已清除模型默认值" : "已保存模型默认值";
+    error = "";
+  }
   function value(key: string): any {
     if (key === "enable_thinking" && ctx?.backend === "radiance" && overrides.reasoning_effort) {
       if (["minimal", "none"].includes(overrides.reasoning_effort)) return false;
@@ -299,7 +357,7 @@
       const old = scope();
       ctx = await context();
       if (ctx.state === "ready" && scope() !== old) {
-        overrides = active?.consoleSettings?.[scope()] ?? {};
+        loadSettings();
         if (old !== "undefined:undefined")
           notice = t("模型已切换，已读取该模型的对话设置");
       }
@@ -344,6 +402,7 @@
     }
   }
   function edit(key: string, raw: any) {
+    defaultsMessage = "";
     error = "";
     let v = raw;
     if (
@@ -365,16 +424,11 @@
       }
       v = Number(raw);
       if (
-        !Number.isFinite(v) ||
-        (key !== "seed" && key !== "reasoning_budget_tokens" && v < 0) ||
-        (["max_tokens", "reasoning_budget_tokens", "top_k", "seed"].includes(
-          key,
-        ) &&
-          !Number.isInteger(v)) ||
-        (key === "max_tokens" && (v < 1 || v > ctx.limit)) ||
-        (key === "reasoning_budget_tokens" && v < (ctx.budget_min ?? 0)) ||
-        (["top_p", "min_p"].includes(key) && v > 1) ||
-        (key === "temperature" && v > 10)
+        samplingKeys.includes(key)
+          ? !validSample(key, v)
+          : !Number.isInteger(v) ||
+            (key === "max_tokens" && (v < 1 || v > ctx.limit)) ||
+            (key === "reasoning_budget_tokens" && v < (ctx.budget_min ?? 0))
       ) {
         error = t("参数超出有效范围，已保留原值") + ": " + key;
         return;
@@ -410,6 +464,7 @@
     field.value = String(shown(key) ?? "");
   }
   function reset() {
+    defaultsMessage = "";
     overrides = {};
     void saveSettings();
     notice = t("已恢复当前服务设置");
@@ -446,7 +501,7 @@
             uiStatus: m.uiStatus === "pending" ? "interrupted" : m.uiStatus,
           })) : [];
       active = current;
-      overrides = current?.consoleSettings?.[scope()] ?? {};
+      loadSettings();
       input = get(draftKey(), "");
       images = plain(draftAttachments.get(draftKey()) || []);
       cancelEdit();
@@ -1465,7 +1520,7 @@
       </header>
       <div class="settings-body">
         {#if error}<div class="chat-error" role="alert">{error}</div>{/if}
-        <p>{t("修改仅用于当前对话，下一次发送生效。")}</p>
+        <p>{t("修改和恢复服务设置只影响当前对话，下一次发送生效。")}</p>
         <label
           >{t("思考")}<small>{source("enable_thinking")}</small><select
             aria-label={t("思考")}
@@ -1531,7 +1586,7 @@
           >{/if}
         <details>
           <summary>{t("采样参数")}</summary
-          >{#each ["temperature", "top_p", "top_k", "min_p", "seed"] as key}<label
+          >{#each samplingKeys as key}<label
               >{key}<small>{source(key)}</small><input
                 aria-label={key}
                 type="number"
@@ -1541,6 +1596,21 @@
                 onchange={(e) => editNumber(key, e.currentTarget)}
               /></label
             >{/each}
+          <div class="model-defaults">
+            <strong>{backendLabel(ctx?.backend)} · {modelLabel(ctx?.display_model || ctx?.model)}</strong>
+            <p>{t("仅保存改过的采样参数，供此浏览器中同一引擎和模型的新对话使用。清除后，新对话使用服务设置。")}</p>
+            <div>
+              <button
+                disabled={!defaultsKey || ctx?.state !== "ready"}
+                onclick={() => storeDefaults(false)}>{t("保存为模型默认值")}</button
+              >
+              <button
+                disabled={!defaultsKey || ctx?.state !== "ready" || !Object.keys(modelDefaults).length}
+                onclick={() => storeDefaults(true)}>{t("清除模型默认值")}</button
+              >
+            </div>
+            {#if defaultsMessage}<small role="status">{t(defaultsMessage)}</small>{/if}
+          </div>
         </details>
       </div>
       <footer>
@@ -2369,6 +2439,30 @@
   #app .settings-body .check input:checked::before {
     background: #fff;
     transform: translateX(18px);
+  }
+  .model-defaults {
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--s-soft);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .model-defaults p {
+    margin: 6px 0 10px;
+    line-height: 1.6;
+  }
+  .model-defaults div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .model-defaults button {
+    padding: 6px 9px;
+    border: 1px solid var(--s-line);
+  }
+  .model-defaults small {
+    display: block;
+    margin-top: 8px;
   }
   .settings-body details summary {
     font-size: 13px;
