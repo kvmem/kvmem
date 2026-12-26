@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
+    "patched_tree": "175b3a36ab7a7942f8a73e2763cc05b61e93a46f",
     "patches": [
       {
         "id": "kvmem",
@@ -191,6 +191,16 @@
         ],
         "after_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
         "source": "Eliminate RDNA4 hipBLASLt cold-start stalls (default ROCBLAS_USE_HIPBLASLT=0 on RDNA4 when unset + cublasSgemmStridedBatched for batched F32 on HIP), give DFlash decode-width KV injection a dedicated scheduler/graph slot to eliminate alternating draft/inject rebuild thrashing, and use GPU-side event wait on CUDA/ROCm decode-width DFlash injection."
+      },
+      {
+        "id": "dflash-split-reserve",
+        "path": "backends/patches/llamacpp-dflash-split-reserve.patch",
+        "sha256": "c5b1ca487bf814e783cb4a70afc3023a6c96c84d67162b82f509ec1560672c0a",
+        "requires": [
+          "rocm-dflash2-perf"
+        ],
+        "after_tree": "175b3a36ab7a7942f8a73e2763cc05b61e93a46f",
+        "source": "Split sched_reserve() for LLM_ARCH_DFLASH decoders so the 5-layer token-draft graph reserves at its true dflash_block_size bound while build_inject() reserves separately at n_ubatch (matching device embd_row input when available), cutting ~790 MiB VRAM at -b 512 and ~3.38 GiB at -b 2048 across CUDA and ROCm."
       }
     ]
   },
@@ -412,7 +422,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -500,7 +510,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",
