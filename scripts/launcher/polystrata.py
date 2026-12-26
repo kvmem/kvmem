@@ -147,18 +147,16 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if not 0 <= p.get('ThinkingBudget', 0) <= p['Context']:
         raise ValueError('ThinkingBudget must be in [0,Context]')
     if p.get('SpeculativeMode') == 'dflash2':
-        raise ValueError('Qwen4 DFlash2 requires CUDA. The Linux console launches PolyStrata on HIP.')
+        raise ValueError('Qwen4 DFlash2 requires CUDA. The Linux console uses HIP for PolyStrata Legacy.')
     if 'BatchMtpCap' in p:
-        raise ValueError('BatchMtpCap requires Qwen4 on CUDA. The Linux console launches PolyStrata on HIP.')
+        raise ValueError('BatchMtpCap requires Qwen4 on CUDA. The Linux console uses HIP for PolyStrata Legacy.')
     if p.get('KvType') == 'q4_0':
-        raise ValueError('Inkling Q4_0 KV requires Windows CUDA SM80+. The Linux console launches PolyStrata on HIP.')
-    if p.get('KvType') == 'nvfp4':
-        raise ValueError('NVFP4 KV requires Qwen4 on CUDA SM80+. The Linux console launches PolyStrata on HIP.')
+        raise ValueError('Inkling Q4_0 KV requires Windows CUDA SM80+. Use q8_0 for Inkling on Linux.')
     seal = p.get('KvType') in SEALKV_FORMATS
     if seal:
         validate_recall(p)
-    if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k', *SEALKV_FORMATS):
-        raise ValueError('PolyStrata KV formats are f16, q8_0, int8, int8k or SealKV on CUDA')
+    if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k', 'nvfp4', *SEALKV_FORMATS):
+        raise ValueError('PolyStrata KV formats are f16, q8_0, int8 and int8k. CUDA also supports NVFP4 and SealKV.')
     tokens = token_settings('polystrata', p, p.get('BlockTokens', 32))
     p.update(tokens['effective'])
     _speculative(p, supplied)
@@ -169,6 +167,9 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if len(gpu_ids) != 1 or not gpu_ids[0]:
         raise ValueError('PolyStrata currently supports one GPU')
     cuda = layerwise and bool(re.fullmatch(r'GPU-[0-9a-fA-F-]{36}', gpu_ids[0]))
+    if p.get('KvType') == 'nvfp4' and (not cuda or p.get('RocmPath')):
+        raise ValueError('NVFP4 KV requires Qwen4 on CUDA SM80+. Select Layerwise and one NVIDIA GPU '
+                         'in the Linux console, or use q8_0 for Qwen4 on HIP.')
     if layerwise and not cuda:
         raise ValueError('PolyStrata Layerwise requires one NVIDIA CUDA GPU')
     if p.get('VisionResidency') == 'overlay' and (not cuda or not p.get('Vision')):
@@ -292,8 +293,10 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if layerwise:
         native_argv += ['--window', str(1 + p['MtpDrafts']), '--lookup', '0',
                         '--kvmem-mtp' if p['MtpDrafts'] else '--no-draft']
+    if seal or p['KvType'] == 'nvfp4':
+        native_argv += ['--kv', p['KvType']]
     if seal:
-        native_argv += ['--kv', p['KvType'], '--kv-whole', '--no-graphs']
+        native_argv += ['--kv-whole', '--no-graphs']
     if p.get('CacheMinTokens'):
         native_argv += ['--kvmem-cache-min-tokens', str(p['CacheMinTokens'])]
     if p.get('DraftVocabFile'):

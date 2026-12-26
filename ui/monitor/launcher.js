@@ -897,8 +897,36 @@
     }
     hint.hidden=false;
   }
+  function renderKvGuidance(){
+    const note=root.querySelector('[data-kv-guidance]');
+    if(!note)return;
+    const model=health?.model,format=root.querySelector('[data-param=KvType]')?.value;
+    const {Backend,Gpu,RocmPath}=workerSelection();
+    let text='';
+    if(Backend==='ninfer'&&model?.architecture_id==='MuseGlimmerForCausalLM'){
+      text=tr('Muse Glimmer 的 KVMem 模式仅支持单卡。请选择 bf16 并关闭快速预填充。',
+        'Muse Glimmer with KVMem requires one GPU. Select bf16 and turn off fast prefill.');
+    }else if(Backend==='polystrata'&&model?.architecture==='qwen4exp'&&!isSealKv(format)){
+      const hip=polyGpuIsHip(Gpu)||RocmPath?.trim()||workerContract?.worker?.gpu_backend==='hip';
+      if(hip){
+        text=tr('Qwen4 在 HIP 上不支持 NVFP4 KV。建议使用 q8_0 和经典召回。',
+          'Qwen4 on HIP does not support NVFP4 KV. Use q8_0 with Legacy recall.');
+      }else if(format==='nvfp4'&&root.querySelector('[data-param=SpeculativeMode]')?.value==='dflash2'){
+        text=tr('Qwen4 使用 NVFP4 KV 时请关闭 DFlash2。','Turn off DFlash2 to use NVFP4 KV with Qwen4.');
+      }else if(format==='nvfp4'||(Array.isArray(model.kv_types)&&!model.kv_types.includes('nvfp4'))){
+        text=tr('Qwen4 的 NVFP4 KV 需要 CUDA SM80+ 和声明支持该格式的 worker。',
+          'Qwen4 NVFP4 KV requires CUDA SM80+ and a worker that advertises NVFP4 KV.');
+      }
+      if(text&&!hip&&info.platform==='linux'){
+        text+=tr(' Linux 控制台请选分层召回和单张 NVIDIA 显卡。',' In the Linux console, select Layerwise recall and one NVIDIA GPU.');
+      }
+    }
+    if(note.textContent!==text)note.textContent=text;
+    note.hidden=!text;
+  }
   function renderHealth(){
     const box=root.querySelector('[data-model-health]');if(!box)return;
+    renderKvGuidance();
     const expanded=box.querySelector('details')?.open||false;
     box.replaceChildren();box.dataset.state=healthState;
     box.setAttribute('aria-busy',String(healthState==='checking'));
@@ -3087,7 +3115,7 @@
       const valueType=field(pair,types,'KvTypeV','V 缓存格式','V cache format','text',kv.map(v=>[v,v]));
       for(const [input,side] of [[keyType,'K'],[valueType,'V']]){const label=input.closest('label');label.className='l-kv-side';label.firstChild.textContent=side;}
       keyType.required=true;valueType.required=true;
-      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择：q8_0、q5_0、q4_0 可互配；f16、f32 可互配。浮点与量化不能混搭。','Choose K and V independently: q8_0, q5_0 and q4_0 can be combined; f16 and f32 can be combined. Floating-point and quantized types cannot be mixed.'));
+      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32). For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
     }else{
       const kv=kvTypes(b,p.KvType);
@@ -3102,7 +3130,7 @@
       if(poly||n){
         const notice=make('p',{class:'l-wide l-muted','data-kv-change':'','aria-live':'polite',hidden:''});
         format.addEventListener('change',()=>{notice.hidden=true;});
-        panels[0].append(notice);
+        panels[0].append(notice,make('p',{class:'l-wide l-muted','data-kv-guidance':'','aria-live':'polite',hidden:''}));
       }
       if(poly){
         format.addEventListener('change',selectSealKv);
