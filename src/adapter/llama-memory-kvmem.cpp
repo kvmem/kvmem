@@ -1,6 +1,7 @@
 #include "kvmem/query_policy.hpp"
 #include "llama-kvmem-diag.h"
 #include "llama-memory-kvmem.h"
+#include "llama-memory-kvmem-staging.h"
 #include "llama-kvmem-snapshot-stats.h"
 #include "kvmem/retrieval_options.hpp"
 #include "llama-memory-kvmem-hybrid.h"
@@ -413,6 +414,23 @@ llama_kvmem_transfer_stats llama_kvmem_get_transfer_stats() {
 }
 
 struct llama_memory_kvmem::CaptureD2hPipe {
+    // A turn boundary or teardown may run with another lane's device current.
+    struct DeviceScope {
+        int restore = -1;
+        bool ok = false;
+        explicit DeviceScope(int device) {
+            int current;
+            if (cudaGetDevice(&current) != cudaSuccess) return;
+            if (current != device) {
+                if (cudaSetDevice(device) != cudaSuccess) return;
+                restore = current;
+            }
+            ok = true;
+        }
+        ~DeviceScope() {
+            if (restore >= 0) (void) cudaSetDevice(restore);
+        }
+    };
     struct Item {
         int il = 0;
         char which = 0;
@@ -435,15 +453,29 @@ struct llama_memory_kvmem::CaptureD2hPipe {
         bool inflight = false;
         std::vector<Item> items;
         std::vector<llama_pos> pos;
+
+        void release() {
+            if (gpu) cudaFree(gpu);
+            if (pin) cudaFreeHost(pin);
+            gpu = pin = nullptr;
+            cap = 0;
+        }
     };
     cudaStream_t stream = nullptr;
     cudaEvent_t snap = nullptr;
     ggml_backend_event_t compute_done = nullptr;
     ggml_backend_event_t snap_be = nullptr;
     Slot slots[2];
+    kvmem_capture_staging::ReclaimWindow window;
     int next = 0;
     int device = 0;
     bool ok = false;
+
+    void finish_turn() {
+        if (!window.peak) return;
+        DeviceScope scope(device);
+        if (scope.ok) window.finish_turn(slots);
+    }
 };
 
 struct llama_memory_kvmem::MultiD2hPipe {
@@ -1228,6 +1260,7 @@ void llama_memory_kvmem::reset_policy() {
 
 void llama_memory_kvmem::begin_cached_turn() {
     harvest_flush();
+    if (d2h_) d2h_->finish_turn();
     query_frozen_ = false;
     decode_mean_flush();
     decode_mean_discard();
@@ -2880,6 +2913,7 @@ llama_memory_context_ptr llama_memory_kvmem::init_update(llama_context * lctx, b
 
 void llama_memory_kvmem::clear(bool data) {
     harvest_flush();
+    if (d2h_) d2h_->finish_turn();
     harvest_gpu_v_commit();
     if (kv_) {
         kv_->clear(data);
@@ -2901,6 +2935,7 @@ bool llama_memory_kvmem::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
         // A new logical history must not inherit packed rows from the previous
         // incarnation. Drain writers before discarding either half of the store.
         harvest_flush();
+        if (d2h_) d2h_->finish_turn();
         harvest_gpu_v_commit();
         if (mtp_) mtp_->truncate_cached(0);
         reset_policy();
@@ -3024,6 +3059,9 @@ bool llama_memory_kvmem::d2h_init() {
     if (!d2h_) {
         d2h_ = std::make_unique<CaptureD2hPipe>();
     }
+    if (!d2h_->stream && !kvmem_cuda_ok(cudaGetDevice(&d2h_->device), "capture device")) return false;
+    CaptureD2hPipe::DeviceScope scope(d2h_->device);
+    if (!scope.ok) return false;
     if (d2h_->stream == nullptr) {
         if (!kvmem_cuda_ok(cudaStreamCreateWithFlags(&d2h_->stream, cudaStreamNonBlocking),
                            "stream")) {
@@ -3044,9 +3082,6 @@ bool llama_memory_kvmem::d2h_init() {
             }
         }
     }
-    if (cudaGetDevice(&d2h_->device) != cudaSuccess) {
-        d2h_->device = 0;
-    }
     d2h_->ok = true;
     harvest_worker_start();
     return true;
@@ -3056,24 +3091,18 @@ void llama_memory_kvmem::d2h_free() {
     if (!d2h_) {
         return;
     }
+    CaptureD2hPipe::DeviceScope scope(d2h_->device);
+    if (!scope.ok) return;
     if (d2h_->stream) {
         cudaStreamSynchronize(d2h_->stream);
     }
     for (int i = 0; i < 2; ++i) {
         auto & s = d2h_->slots[i];
-        if (s.gpu) {
-            cudaFree(s.gpu);
-            s.gpu = nullptr;
-        }
-        if (s.pin) {
-            cudaFreeHost(s.pin);
-            s.pin = nullptr;
-        }
+        s.release();
         if (s.done) {
             cudaEventDestroy(s.done);
             s.done = nullptr;
         }
-        s.cap = 0;
         s.inflight = false;
     }
     if (d2h_->snap) {
@@ -3244,6 +3273,8 @@ void llama_memory_kvmem::harvest_worker_start() {
     if (!harvest_w_) {
         harvest_w_ = std::make_unique<HarvestWorker>();
     }
+    // Queue publication must not allocate after the copy has been submitted.
+    harvest_w_->q.reserve(2);
     harvest_w_->stop = false;
     harvest_w_->th = std::thread([this] { harvest_loop(); });
 }
@@ -3323,21 +3354,19 @@ void llama_memory_kvmem::d2h_commit(int slot) {
         }
     }
     const int64_t pack_wall_us = ggml_time_us() - tp;
+    const int64_t commit_us = ggml_time_us() - t0;
+    s.items.clear();
+    s.pos.clear();
+    std::unique_lock<std::mutex> lk;
+    if (harvest_w_) lk = std::unique_lock<std::mutex>(harvest_w_->mu);
     perf_.last_d2h_wait_us = wait_us;
     perf_.last_pack_us = pack_wall_us;
-    perf_.last_commit_us = ggml_time_us() - t0;
+    perf_.last_commit_us = commit_us;
     perf_.d2h_wait_us += perf_.last_d2h_wait_us;
     perf_.pack_us += perf_.last_pack_us;
     perf_.commit_us += perf_.last_commit_us;
-    s.items.clear();
-    s.pos.clear();
-    if (harvest_w_) {
-        std::lock_guard<std::mutex> lk(harvest_w_->mu);
-        s.inflight = false;
-        harvest_w_->cv.notify_all();
-    } else {
-        s.inflight = false;
-    }
+    s.inflight = false;
+    if (harvest_w_) harvest_w_->cv.notify_all();
 }
 
 void llama_memory_kvmem::harvest_flush() {
@@ -3349,8 +3378,10 @@ void llama_memory_kvmem::harvest_flush() {
                     !d2h_->slots[1].inflight;
         });
     } else if (d2h_) {
-        d2h_commit(1 - d2h_->next);
+        // next is opposite the last submission. If both slots are still
+        // pending, it therefore holds the older one.
         d2h_commit(d2h_->next);
+        d2h_commit(1 - d2h_->next);
     }
     if (mtp_) {
         mtp_->harvest_flush();
@@ -3393,38 +3424,42 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
     if (bytes == 0) {
         return false;
     }
-    auto & s = d2h_->slots[d2h_->next];
-    if (s.inflight) {
-        if (harvest_worker_on()) {
+    CaptureD2hPipe::DeviceScope scope(d2h_->device);
+    if (!scope.ok) return false;
+    const bool worker = harvest_worker_on();
+    int submitted;
+    if (worker) {
+        // An idle slot stays ours until we publish it. Re-evaluate the fit
+        // after a wait: both slots may have finished while the lock was out.
+        std::unique_lock<std::mutex> lk(harvest_w_->mu);
+        submitted = kvmem_capture_staging::choose(d2h_->slots, d2h_->next, bytes);
+        if (submitted < 0) {
             const int64_t tw = ggml_time_us();
-            harvest_wait_slot(d2h_->next);
+            harvest_w_->cv.wait(lk, [&] {
+                submitted = kvmem_capture_staging::choose(d2h_->slots, d2h_->next, bytes);
+                return submitted >= 0;
+            });
             perf_.last_commit_us = ggml_time_us() - tw;
             perf_.commit_us += perf_.last_commit_us;
-        } else {
+        }
+    } else {
+        submitted = kvmem_capture_staging::choose(d2h_->slots, d2h_->next, bytes);
+        if (submitted < 0) {
             d2h_commit(d2h_->next);
+            submitted = d2h_->next;
         }
     }
+    auto & s = d2h_->slots[submitted];
     perf_.last_sync_us = 0;
     perf_.last_d2d_us = 0;
     perf_.last_snap_wait_us = 0;
     perf_.last_d2h_submit_us = 0;
     const int64_t t_submit0 = ggml_time_us();
     if (s.cap < bytes) {
-        if (s.gpu) {
-            cudaFree(s.gpu);
-            s.gpu = nullptr;
-        }
-        if (s.pin) {
-            cudaFreeHost(s.pin);
-            s.pin = nullptr;
-        }
+        s.release();
         if (!kvmem_cuda_ok(kvmem_alloc_scratch(&s.gpu, bytes), "gpu staging") ||
             !kvmem_cuda_ok(kvmem_alloc_scratch(&s.pin, bytes, /*pinned_host=*/true), "pinned host")) {
-            if (s.gpu) {
-                cudaFree(s.gpu);
-                s.gpu = nullptr;
-            }
-            s.cap = 0;
+            s.release();
             return false;
         }
         s.cap = bytes;
@@ -3461,8 +3496,14 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
         perf_.sync_us += perf_.last_sync_us;
     }
     s.items.clear();
-    s.pos = std::move(pos_queue_.front());
-    pos_queue_.erase(pos_queue_.begin());
+    s.items.reserve(pending_capture_.size());
+    // A partially queued transfer must finish before this idle slot can be
+    // reused. Keep the position in the queue for harvest_pending_impl's fallback.
+    const auto failed = [&] {
+        (void) cudaStreamSynchronize(d2h_->stream);
+        s.items.clear();
+        return false;
+    };
     size_t off = 0;
     uint32_t n_q = 0, n_k = 0, n_v = 0, n_host = 0, n_dev = 0;
     const int64_t t_d2d = ggml_time_us();
@@ -3491,8 +3532,7 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
             if (!kvmem_cuda_ok(kvmem_copy_async(s.gpu + off, src, it.nbytes,
                                                cudaMemcpyDeviceToDevice, d2h_->stream),
                                "D2D")) {
-                pos_queue_.insert(pos_queue_.begin(), std::move(s.pos));
-                return false;
+                return failed();
             }
             it.from_gpu = true;
             n_dev++;
@@ -3511,7 +3551,7 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
     perf_.d2d_us += perf_.last_d2d_us;
     if (n_dev > 0) {
         if (!kvmem_cuda_ok(cudaEventRecord(d2h_->snap, d2h_->stream), "snap record")) {
-            return false;
+            return failed();
         }
         const int64_t t_snap = ggml_time_us();
         cudaEvent_t snap_cuda = kvmem_ggml_cuda_event(d2h_->snap_be);
@@ -3519,18 +3559,18 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
             // Record the ggml event on the harvest stream (never
             // ggml_backend_event_record(snap_be, be) — that is the compute stream).
             if (!kvmem_cuda_ok(cudaEventRecord(snap_cuda, d2h_->stream), "snap_be record")) {
-                return false;
+                return failed();
             }
             ggml_backend_event_wait(be, d2h_->snap_be);
         } else if (!kvmem_cuda_ok(cudaEventSynchronize(d2h_->snap), "snap wait")) {
-            return false;
+            return failed();
         }
         perf_.last_snap_wait_us = ggml_time_us() - t_snap;
         perf_.snap_wait_us += perf_.last_snap_wait_us;
         if (n_host == 0) {
             if (!kvmem_cuda_ok(kvmem_copy_async(s.pin, s.gpu, off, cudaMemcpyDeviceToHost, d2h_->stream),
                                "D2H")) {
-                return false;
+                return failed();
             }
         } else {
             for (const auto & it : s.items) {
@@ -3540,16 +3580,20 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
                 if (!kvmem_cuda_ok(kvmem_copy_async(s.pin + it.offset, s.gpu + it.offset, it.nbytes,
                                                    cudaMemcpyDeviceToHost, d2h_->stream),
                                    "D2H item")) {
-                    return false;
+                    return failed();
                 }
             }
         }
     }
     if (!kvmem_cuda_ok(cudaEventRecord(s.done, d2h_->stream), "record")) {
-        return false;
+        return failed();
     }
-    const int submitted = d2h_->next;
-    if (harvest_worker_on()) {
+    s.pos = std::move(pos_queue_.front());
+    pos_queue_.erase(pos_queue_.begin());
+    // The worker can clear both vectors as soon as the queue lock is released.
+    const size_t n_items = s.items.size(), n_pos = s.pos.size();
+    d2h_->window.observe(bytes);
+    if (worker) {
         {
             std::lock_guard<std::mutex> lk(harvest_w_->mu);
             s.inflight = true;
@@ -3566,9 +3610,9 @@ bool llama_memory_kvmem::d2h_submit(ggml_backend_t be) {
     perf_.d2h_submit_us += perf_.last_d2h_submit_us;
     if (trace_) {
         kvmem_diag("KVMEM_TRACE harvest n=%zu q=%u k=%u v=%u host=%u gpu=%u bytes=%zu n_pos=%zu async=1 slot=%d\n",
-                s.items.size(), n_q, n_k, n_v, n_host, n_dev, off, s.pos.size(), submitted);
+                n_items, n_q, n_k, n_v, n_host, n_dev, off, n_pos, submitted);
     }
-    d2h_->next = 1 - d2h_->next;
+    d2h_->next = 1 - submitted;
     return true;
 }
 
@@ -3597,9 +3641,13 @@ void llama_memory_kvmem::harvest_pending_impl(ggml_backend_sched_t sched) {
         return;
     }
     const int64_t t_entry = ggml_time_us();
-    perf_.last_commit_us = 0;
-    perf_.last_d2h_wait_us = 0;
-    perf_.last_pack_us = 0;
+    if (perf_.enabled) {
+        std::unique_lock<std::mutex> lk;
+        if (harvest_w_) lk = std::unique_lock<std::mutex>(harvest_w_->mu);
+        perf_.last_commit_us = 0;
+        perf_.last_d2h_wait_us = 0;
+        perf_.last_pack_us = 0;
+    }
     perf_.last_sync_us = 0;
     perf_.last_d2d_us = 0;
     perf_.last_snap_wait_us = 0;
@@ -3689,6 +3737,13 @@ void llama_memory_kvmem::harvest_pending_impl(ggml_backend_sched_t sched) {
     perf_.n_ubatch += 1;
     perf_.n_tok += n_pos;
     if (perf_.enabled) {
+        int64_t commit_us, pack_us;
+        {
+            std::unique_lock<std::mutex> lk;
+            if (harvest_w_) lk = std::unique_lock<std::mutex>(harvest_w_->mu);
+            commit_us = perf_.last_commit_us;
+            pack_us = perf_.last_pack_us;
+        }
         fprintf(stderr, "KVMEM_HARVEST ubatch=%u n=%u is_mtp=0 "
                 "harvest_entry_us=%lld sync_us=%lld d2d_us=%lld snap_wait_us=%lld "
                 "d2h_submit_us=%lld commit_us=%lld pack_us=%lld "
@@ -3699,8 +3754,8 @@ void llama_memory_kvmem::harvest_pending_impl(ggml_backend_sched_t sched) {
                 (long long) perf_.last_d2d_us,
                 (long long) perf_.last_snap_wait_us,
                 (long long) perf_.last_d2h_submit_us,
-                (long long) perf_.last_commit_us,
-                (long long) perf_.last_pack_us);
+                (long long) commit_us,
+                (long long) pack_us);
     }
 }
 
