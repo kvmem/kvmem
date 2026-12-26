@@ -446,6 +446,34 @@ class HealthTests(unittest.TestCase):
         result=self.inspect(path)
         self.assertEqual(result['status'],'unavailable')
 
+    def test_gguf_shard_guidance_names_the_file_to_open_or_download(self):
+        first = self.root / 'model-00001-of-00002.gguf'
+        second = self.root / 'model-00002-of-00002.gguf'
+        meta = {'general.architecture': 'qwen4exp', 'split.count': 2,
+                'split.no': 0, 'split.tensors.count': 2}
+
+        def blocked(path, code, filename):
+            for backend in ('llamacpp', 'polystrata'):
+                with self.subTest(backend=backend, case=code):
+                    result = self.inspect(path, backend)
+                    self.assertFalse(result['can_start'])
+                    check = next(c for c in result['checks'] if c['status'] == 'error')
+                    self.assertEqual(check['code'], code)
+                    self.assertIn(filename, check['detail'])
+                    self.assertIn('分片', check['zh'])
+                    self.assertIn('shard', check['en'])
+
+        blocked(first, 'gguf_shard_missing', first.name)
+        gguf(first, meta=meta, tensor='first')
+        blocked(first, 'gguf_shard_missing', second.name)
+        gguf(second, meta={**meta, 'split.no': 1}, tensor='second')
+        blocked(second, 'gguf_first_shard_required', first.name)
+        self.assertEqual(self.inspect(first)['model']['files'], 2)
+        # A malformed first shard must not tell the user to select the same file.
+        gguf(first, meta={**meta, 'split.no': 1}, tensor='first')
+        self.assertEqual(self.inspect(first)['checks'][0]['code'], 'invalid_file')
+        self.assertEqual(self.inspect(self.root / 'absent.gguf')['checks'][0]['code'], 'invalid_file')
+
     def test_gguf_shards_missing_wrong_index_and_tensor_overlap(self):
         path=self.root/'model-00001-of-00002.gguf'; second=self.root/'model-00002-of-00002.gguf'
         meta={'split.count':2,'split.no':0,'split.tensors.count':2}
