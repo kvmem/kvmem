@@ -40,7 +40,12 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await field('SpeculativeMode').inputValue(),'none','SealKV keeps SpeculativeMode off after MTP model health probe');
   await page.unroute('**/api/launcher/inspect-model');
   await field('Model').fill('C:/models/kv-test.gguf');
+  // Switching back from SealKV clears any SealKV-only Concurrency validity error.
+  await field('Concurrency').fill('2');await field('Concurrency').dispatchEvent('change');
+  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),false,'SealKV rejects Concurrency > 1');
   await field('KvTypeK').selectOption('q8_0');await field('KvTypeV').selectOption('q4_0');
+  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),true,'switching back to q8_0/q4_0 clears SealKV Concurrency validity');
+  await field('Concurrency').fill('1');await field('Concurrency').dispatchEvent('change');
   const mixedBits=await check();assert.equal(mixedBits.KvTypeK,'q8_0');assert.equal(mixedBits.KvTypeV,'q4_0');assert.equal(Object.hasOwn(mixedBits,'KvType'),false);
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'llama-kv-types.png'),fullPage:true});
   await field('KvTypeK').selectOption('f16');

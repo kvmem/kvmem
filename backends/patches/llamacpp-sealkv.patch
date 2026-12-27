@@ -6829,7 +6829,7 @@ index 1984404..babcd69 100644
      ~llama_kv_cache_iswa() = default;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 65726bd..82676e4 100644
+index 65726bd..568e48e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,5 +1,6 @@
@@ -6986,7 +6986,32 @@ index 65726bd..82676e4 100644
      if (data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
-@@ -440,6 +519,37 @@ void llama_kv_cache::clear(bool data) {
+@@ -437,9 +516,53 @@ void llama_kv_cache::clear(bool data) {
+     }
+ }
+ 
++bool llama_kv_cache::sealkv_can_truncate(llama_pos cur_max, llama_pos p0, llama_pos p1) const {
++    if (!sealkv_ctx || cur_max < 0 || p0 <= 0) {
++        return true;
++    }
++    // Reject mid-sequence deletions: SealKV requires contiguous positions [0 .. p0 - 1].
++    if (p1 <= cur_max) {
++        return false;
++    }
++    // SealKV pins page 0 at edge slot 0 and keeps a 3-page ring of non-zero edge pages:
++    // after writing up to cur_max, live non-zero edge pages are [max(1, cur_page - 2) .. cur_page].
++    // The next token at pos = p0 reads page 0 only when p0 <= 64; for p0 > 64 it reads the full
++    // raw edge window starting at max(1, p0 / 64 - 1). Reject truncation if any required raw edge
++    // page was already overwritten by the 3-page ring so callers fall back to a clean recompute.
++    if (p0 <= 64) {
++        return true;
++    }
++    const int32_t cur_page        = (int32_t) cur_max / 64;
++    const int32_t ring_min_live   = std::max<int32_t>(1, cur_page - 2);
++    const int32_t needed_edge_min = std::max<int32_t>(1, (int32_t) (p0 / 64) - 1);
++    return needed_edge_min >= ring_min_live;
++}
++
  bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
      p0 = std::max<llama_pos>(p0, 0);
      p1 = p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1;
@@ -7007,24 +7032,15 @@ index 65726bd..82676e4 100644
 +                cur_max = p;
 +            }
 +        }
-+        if (cur_max >= 0 && p0 > 0) {
-+            // SealKV only keeps page 0 + a 3-page edge ring; reject mid-sequence deletes
-+            // or tail truncations whose kept frontier fell out of the edge ring.
-+            if (p1 <= cur_max) {
-+                return false;
-+            }
-+            const int32_t cur_page  = (int32_t) cur_max / 64;
-+            const int32_t keep_page = (int32_t) (p0 - 1) / 64;
-+            if (cur_page >= 3 && keep_page < cur_page - 2) {
-+                return false;
-+            }
++        if (!sealkv_can_truncate(cur_max, p0, p1)) {
++            return false;
 +        }
 +    }
 +
      for (uint32_t s = 0; s < n_stream; ++s) {
          auto & cells = v_cells[s];
          for (uint32_t i = 0; i < cells.size(); ++i) {
-@@ -459,6 +569,11 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -459,6 +582,11 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
              v_heads[s] = std::min(v_heads[s], i);
          }
      }
@@ -7036,30 +7052,21 @@ index 65726bd..82676e4 100644
      return true;
  }
  
-@@ -479,6 +594,22 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -479,6 +607,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          p1 = std::numeric_limits<llama_pos>::max();
      }
  
 +    if (sealkv_ctx) {
 +        const llama_pos cur_max = v_cells[0].seq_pos_max(0);
-+        if (cur_max >= 0 && p0 > 0) {
-+            // SealKV only keeps page 0 + a 3-page edge ring; reject mid-sequence deletes
-+            // or tail truncations whose kept frontier fell out of the edge ring.
-+            if (p1 <= cur_max) {
-+                return false;
-+            }
-+            const int32_t cur_page  = (int32_t) cur_max / 64;
-+            const int32_t keep_page = (int32_t) (p0 - 1) / 64;
-+            if (cur_page >= 3 && keep_page < cur_page - 2) {
-+                return false;
-+            }
++        if (!sealkv_can_truncate(cur_max, p0, p1)) {
++            return false;
 +        }
 +    }
 +
      if (seq_id >= 0) {
          auto & cells = v_cells[seq_to_stream[seq_id]];
          auto & head  = v_heads[seq_to_stream[seq_id]];
-@@ -528,6 +659,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -528,6 +663,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          }
      }
  
@@ -7070,7 +7077,7 @@ index 65726bd..82676e4 100644
      return true;
  }
  
-@@ -772,6 +907,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown()
+@@ -772,6 +911,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown()
          ret[buft] += size;
      }
  
@@ -7090,7 +7097,7 @@ index 65726bd..82676e4 100644
      return ret;
  }
  
-@@ -1271,6 +1419,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1271,6 +1423,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -7100,7 +7107,7 @@ index 65726bd..82676e4 100644
      // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
      if (model.arch == LLM_ARCH_STEP35) {
          return false;
-@@ -1655,7 +1806,7 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
+@@ -1655,7 +1810,7 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
  std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
      std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
      for (const auto & [il, idx] : map_layer_ids) {
@@ -7109,7 +7116,7 @@ index 65726bd..82676e4 100644
      }
      return res;
  }
-@@ -1663,7 +1814,7 @@ std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
+@@ -1663,7 +1818,7 @@ std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
  std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
      std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
      for (const auto & [il, idx] : map_layer_ids) {
@@ -7118,7 +7125,7 @@ index 65726bd..82676e4 100644
      }
      return res;
  }
-@@ -2177,7 +2328,11 @@ size_t llama_kv_cache::size_k_bytes() const {
+@@ -2177,7 +2332,11 @@ size_t llama_kv_cache::size_k_bytes() const {
      size_t size_k_bytes = 0;
  
      for (const auto & layer : layers) {
@@ -7131,7 +7138,7 @@ index 65726bd..82676e4 100644
      }
  
      return size_k_bytes;
-@@ -2187,7 +2342,11 @@ size_t llama_kv_cache::size_v_bytes() const {
+@@ -2187,7 +2346,11 @@ size_t llama_kv_cache::size_v_bytes() const {
      size_t size_v_bytes = 0;
  
      for (const auto & layer : layers) {
@@ -7144,7 +7151,7 @@ index 65726bd..82676e4 100644
      }
  
      return size_v_bytes;
-@@ -2322,6 +2481,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2322,6 +2485,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -7155,7 +7162,7 @@ index 65726bd..82676e4 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2403,6 +2566,10 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2403,6 +2570,10 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -7166,7 +7173,7 @@ index 65726bd..82676e4 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -3187,6 +3354,18 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
+@@ -3187,6 +3358,18 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
      return kv->get_v_rot();
  }
  
@@ -7186,7 +7193,7 @@ index 65726bd..82676e4 100644
      kv->set_input_k_shift(dst);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 9cf94aa..b5a809c 100644
+index 9cf94aa..42f27ab 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -12,6 +12,7 @@ struct llama_cparams;
@@ -7223,7 +7230,7 @@ index 9cf94aa..b5a809c 100644
      void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
      void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
  
-@@ -344,6 +352,12 @@ private:
+@@ -344,6 +352,14 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
@@ -7233,10 +7240,12 @@ index 9cf94aa..b5a809c 100644
 +    ggml_backend_buffer_type_t sealkv_buft = nullptr;
 +    std::vector<bool>          sealkv_layers;
 +
++    bool sealkv_can_truncate(llama_pos cur_max, llama_pos p0, llama_pos p1) const;
++
      size_t total_size() const;
  
      size_t size_k_bytes() const;
-@@ -453,6 +467,10 @@ public:
+@@ -453,6 +469,10 @@ public:
      std::vector<ggml_tensor *> get_k_rot() const;
      std::vector<ggml_tensor *> get_v_rot() const;
  
