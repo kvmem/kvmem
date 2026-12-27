@@ -201,8 +201,10 @@ class TestVoiceInstaller(unittest.TestCase):
             base = Path(td)
             audio_dir = base / "tools/kvdive/audio"
             audio_dir.mkdir(parents=True)
-            (audio_dir / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
-            (audio_dir / "onnxruntime.dll").write_bytes(b"ort")
+            sherpa_name = "sherpa-onnx-c-api.dll" if os.name == "nt" else "libsherpa-onnx-c-api.so"
+            ort_name = "onnxruntime.dll" if os.name == "nt" else "libonnxruntime.so"
+            (audio_dir / sherpa_name).write_bytes(b"dll")
+            (audio_dir / ort_name).write_bytes(b"ort")
             (audio_dir / "silero_vad.onnx").write_bytes(b"vad")
 
             # Build synthetic tar.bz2 containing valid files + a traversal attempt that must be ignored
@@ -322,8 +324,10 @@ class TestVoiceInstaller(unittest.TestCase):
             base = Path(td)
             audio_dir = base / "audio"
             audio_dir.mkdir(parents=True)
-            (audio_dir / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
-            (audio_dir / "onnxruntime.dll").write_bytes(b"ort")
+            sherpa_name = "sherpa-onnx-c-api.dll" if os.name == "nt" else "libsherpa-onnx-c-api.so"
+            ort_name = "onnxruntime.dll" if os.name == "nt" else "libonnxruntime.so"
+            (audio_dir / sherpa_name).write_bytes(b"dll")
+            (audio_dir / ort_name).write_bytes(b"ort")
             (audio_dir / "silero_vad.onnx").write_bytes(b"vad")
 
             tokens_data = b"0 <blk>\n1 ok\n"
