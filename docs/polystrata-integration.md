@@ -1,5 +1,7 @@
 # PolyStrata integration
 
+For the experimental single-request CUDA CLI, see [ReadOnly QKV recall for Qwen4 Legacy](polystrata-readonly.md).
+
 The integration pins upstream `v0.2.20-poly.16` at
 `bb3381bda362cfac82dd15ae5ff791f95672f9ce`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
