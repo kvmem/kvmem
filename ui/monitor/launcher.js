@@ -1980,15 +1980,11 @@
       const sealReady=sealK&&sealV&&!badSeal;
       if(llamaSealNote){llamaSealNote.hidden=!sealReady;}
       const specEl=get('SpeculativeMode'),concEl=get('Concurrency');
-      if(specEl){
-        specEl.setCustomValidity(sealReady&&specEl.value&&specEl.value!=='none'
-          ?tr('llama.cpp SealKV 暂不支持推测解码，请先将推测解码设为关闭。','llama.cpp SealKV does not support speculative decoding yet; set speculation to off.')
-          :'');
+      if(specEl&&sealReady&&specEl.value&&specEl.value!=='none'&&!specEl.validationMessage){
+        specEl.setCustomValidity(tr('llama.cpp SealKV 暂不支持推测解码，请先将推测解码设为关闭。','llama.cpp SealKV does not support speculative decoding yet; set speculation to off.'));
       }
-      if(concEl){
-        concEl.setCustomValidity(sealReady&&Number(concEl.value)>1
-          ?tr('llama.cpp SealKV 仅支持单路并发（Concurrency = 1）。','llama.cpp SealKV requires single-stream concurrency (Concurrency = 1).')
-          :'');
+      if(concEl&&sealReady&&Number(concEl.value)>1&&!concEl.validationMessage){
+        concEl.setCustomValidity(tr('llama.cpp SealKV 仅支持单路并发（Concurrency = 1）。','llama.cpp SealKV requires single-stream concurrency (Concurrency = 1).'));
       }
     }
     if(openHelp)showHelp(openHelp);
