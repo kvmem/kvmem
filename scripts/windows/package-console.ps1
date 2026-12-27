@@ -36,23 +36,23 @@ if ($copyChat -and (Test-Path -LiteralPath (Join-Path $output 'ui/dist'))) { thr
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $PythonSha256) {
     throw 'Python archive SHA-256 does not match the release publisher supplied checksum'
 }
-$files = @('START-HERE-CN.bat', 'START-HERE-EN.bat', 'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_radiance.py', 'scripts/console_state.py', 'scripts/windows/start-ui.ps1',
+$files = @('START-HERE-CN.bat', 'START-HERE-EN.bat', 'START-SKYDIVE-CN.bat', 'START-SKYDIVE-EN.bat', 'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_radiance.py', 'scripts/console_state.py', 'scripts/windows/start-ui.ps1', 'scripts/windows/start-skydive.ps1',
            'scripts/windows/describe-launch-json.ps1', 'scripts/windows/start-backend.ps1',
            'scripts/windows/start-ninfer.ps1', 'scripts/windows/start-dflash2.ps1','scripts/windows/start-polystrata.ps1','tools/polystrata/server.py','tools/polystrata/assets.py',
            'scripts/windows/native-process.ps1', 'scripts/windows/query-scoring.ps1', 'scripts/windows/token-settings.ps1', 'scripts/windows/select-model.ps1', 'scripts/speculative-capabilities.json')
 $files += 'scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/requirements-console.txt'
 $files += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $files += 'scripts/launcher-capabilities.json'
-$files += 'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1'
+$files += 'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1', 'scripts/install-skydive-voice.py'
 $files += 'backends/radiance/tools/inspect_rad.py', 'backends/radiance/tools/draft_control.py'
-foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
+foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'skydive.py', 'working_set_pins.py', 'update_check.py') {
     $files += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
     $files += 'scripts/model_health_ninfer/' + $name
 }
 foreach ($name in 'index.html', 'monitor.css', 'monitor.js', 'i18n.js', 'launcher.css', 'launcher.js',
-                  'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css', 'history-export.html', 'logs.js', 'logs.css') {
+                  'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css', 'history-export.html', 'logs.js', 'logs.css', 'skydive.js', 'skydive.css') {
     $files += 'ui/monitor/' + $name
 }
 if ($Backend -eq 'ninfer') {

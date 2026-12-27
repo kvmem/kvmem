@@ -47,6 +47,18 @@ const server = http.createServer((req, res) => {
     res.setHeader("Cache-Control", "no-store");
     if (req.url === '/slots' && fixture.backend === 'radiance') { res.statusCode=404; return res.end('{}'); }
     if (req.url === '/stats') return res.end(JSON.stringify(fixture.nativeStats || {queue:{depth:2}}));
+    if (req.url === '/api/skydive/status') {
+      return res.end(JSON.stringify({
+        schema_version: 1,
+        binary: { found: false, path: '', version: null, raw_version: null },
+        voice_runtime: { audio_dir: '', sherpa_dll: false, onnxruntime_dll: false, silero_vad: false, ready: false },
+        asr: { sensevoice_ready: false, qwen3_ready: false, ready: false, sensevoice_dir: '' },
+        voice_download: { state: 'idle', component: 'all', percent: 0, bytes: 0, total_bytes: 0, speed_bps: 0, source: '', source_label: '', message: '', error: '', running: false, updated_at: null },
+        settings: { settings_path: 'data/KV-Dive.settings.json', exists: false, allowDesktopApps: false, allowSystemInput: false, confirmGate: true, appendOnlyHistory: true, consent_ready: false },
+        process: { running: false, pid: null, mode: null, started_at: null, exit_code: null, recent_logs: [] },
+        kvmem: { reachable: false, health_ok: false, url: 'http://127.0.0.1:18200', port: 18200, backend: null, managed_state: 'stopped', model: null, vision_images: null, duplex_active: false, codesign_version: null, duplex_features: [], max_context: null, kvmem_budget: null, kvmem_sparse_paging: null },
+      }));
+    }
     if (req.url === '/api/launcher/hardware') {
       if (!fixture.sharedDisk || fixture.diskFailure) {
         res.statusCode = fixture.diskFailure ? 503 : 404; return res.end('{}');
@@ -157,7 +169,7 @@ if (process.env.MONITOR_FIXTURE_ONLY) {
   });
   try {
     // The fallback is authored in HTML, so it survives MIME rejection and disabled JS.
-    for (const script of ['i18n.js', 'monitor.js', 'launcher.js', 'logs.js', 'console-shell.js']) {
+    for (const script of ['i18n.js', 'monitor.js', 'launcher.js', 'logs.js', 'skydive.js', 'console-shell.js']) {
       const broken = await browser.newPage();
       try {
         await broken.route(`**/monitor/${script}`, route => route.fulfill({

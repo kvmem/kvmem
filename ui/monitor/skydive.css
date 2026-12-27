@@ -1,0 +1,461 @@
+/* KVMem Skydive Mode Console UI — matches KVMem dark, blue & system themes. */
+#app .s-skydive-page {
+  max-width: 1240px;
+  margin: auto;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+#app .s-skydive-hero {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+#app .s-skydive-hero-text {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+#app .s-skydive-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+#app .s-skydive-hero h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+#app .s-skydive-subtitle {
+  margin: 6px 0 0;
+  color: var(--s-muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+#app .s-skydive-hero-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#app .s-skydive-alert {
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--s-line);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+#app .s-skydive-alert[data-tone="error"] {
+  background: var(--s-error-tint);
+  color: var(--s-error-text);
+  border-color: color-mix(in srgb, var(--s-error-text) 35%, transparent);
+}
+
+#app .s-skydive-alert[data-tone="warn"] {
+  background: var(--s-warn-tint);
+  color: var(--s-warn-text);
+  border-color: color-mix(in srgb, var(--s-warn-text) 35%, transparent);
+}
+
+#app .s-skydive-alert[data-tone="ok"] {
+  background: var(--s-green-tint);
+  color: var(--s-green-text);
+  border-color: color-mix(in srgb, var(--s-green-text) 35%, transparent);
+}
+
+#app .s-skydive-alert[data-tone="info"] {
+  background: var(--s-info-tint);
+  color: var(--s-info-text);
+  border-color: color-mix(in srgb, var(--s-info-text) 35%, transparent);
+}
+
+#app .s-skydive-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 18px;
+  align-items: start;
+}
+
+#app .s-skydive-col {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+#app .s-skydive-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+#app .s-skydive-card-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--s-muted);
+}
+
+/* Readiness checklist */
+#app .s-skydive-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#app .s-skydive-check {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--s-line);
+  background: var(--s-soft);
+}
+
+#app[data-theme="dark"] .s-skydive-check {
+  border-radius: 8px;
+}
+
+#app .s-skydive-check-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#app .s-skydive-check-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--s-ink);
+}
+
+#app .s-skydive-check-detail {
+  margin: 0;
+  font-size: 12px;
+  color: var(--s-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#app .s-skydive-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#app .s-skydive-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--s-surface);
+  border: 1px solid var(--s-line);
+  color: var(--s-muted);
+  font-family: var(--g-mono, Consolas, monospace);
+}
+
+#app .s-skydive-chip[data-tone="ok"] {
+  background: var(--s-green-tint);
+  color: var(--s-green-text);
+  border-color: transparent;
+}
+
+#app .s-skydive-chip[data-tone="info"] {
+  background: var(--s-info-tint);
+  color: var(--s-info-text);
+  border-color: transparent;
+}
+
+#app .s-skydive-check-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Voice download progress */
+#app .s-skydive-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+#app .s-skydive-progress-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-muted);
+}
+
+#app .s-skydive-progress-error {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--s-error-text);
+  overflow-wrap: anywhere;
+}
+
+/* Safety consent switches */
+#app .s-skydive-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#app .s-skydive-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--s-line);
+  background: var(--s-soft);
+  cursor: pointer;
+}
+
+#app[data-theme="dark"] .s-skydive-toggle {
+  border-radius: 8px;
+}
+
+#app .s-skydive-toggle input[type="checkbox"] {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin: 2px 0 0;
+  accent-color: var(--s-accent);
+  cursor: pointer;
+}
+
+#app .s-skydive-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+#app .s-skydive-toggle-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-ink);
+}
+
+#app .s-skydive-toggle-copy small {
+  font-size: 12px;
+  color: var(--s-muted);
+  line-height: 1.45;
+}
+
+#app .s-skydive-path {
+  margin: 0;
+  font-size: 11px;
+  color: var(--s-muted);
+  font-family: var(--g-mono, Consolas, monospace);
+  overflow-wrap: anywhere;
+}
+
+/* Hotkeys */
+#app .s-skydive-hotkeys {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  padding-top: 4px;
+}
+
+#app .s-skydive-hotkey {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--s-line-soft);
+  background: var(--s-bg);
+  font-size: 12px;
+  color: var(--s-muted);
+}
+
+#app .s-skydive-hotkey kbd {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--s-line);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font-family: var(--g-mono, Consolas, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Launch controls & runtime logs */
+#app .s-skydive-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+#app .s-skydive-btn-primary {
+  background: var(--s-action);
+  border-color: var(--s-action);
+  color: #fff;
+}
+
+#app .s-skydive-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: var(--s-action);
+}
+
+#app .s-skydive-btn-danger {
+  background: var(--s-error-tint);
+  border-color: color-mix(in srgb, var(--s-error-text) 45%, transparent);
+  color: var(--s-error-text);
+}
+
+#app .s-skydive-btn-danger:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--s-error-tint);
+}
+
+#app .s-skydive-controls button:disabled,
+#app .s-skydive-check-actions button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+#app .s-skydive-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--s-line);
+  background: var(--s-soft);
+  font-size: 12px;
+}
+
+#app .s-skydive-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#app .s-skydive-meta dt {
+  color: var(--s-muted);
+  font-size: 11px;
+}
+
+#app .s-skydive-meta dd {
+  margin: 0;
+  color: var(--s-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--g-mono, Consolas, monospace);
+  overflow-wrap: anywhere;
+}
+
+#app .s-skydive-log-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--s-muted);
+}
+
+#app .s-skydive-logs {
+  margin: 0;
+  padding: 12px 14px;
+  min-height: 120px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--s-line);
+  background: var(--s-bg);
+  color: var(--s-ink);
+  font: 12px/1.6 var(--g-mono, "Cascadia Code", Consolas, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* System requirements list */
+#app .s-skydive-req-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--s-muted);
+  line-height: 1.55;
+}
+
+#app .s-skydive-req-list strong {
+  color: var(--s-ink);
+}
+
+#app .s-skydive-disclaimer {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--s-warn-tint);
+  color: var(--s-warn-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* Compact density & mobile responsive */
+#app[data-density="compact"] .s-skydive-page {
+  padding: 16px;
+  gap: 14px;
+}
+
+#app[data-density="compact"] .s-skydive-card {
+  padding: 15px;
+  gap: 10px;
+}
+
+#app[data-density="compact"] .s-skydive-check,
+#app[data-density="compact"] .s-skydive-toggle {
+  padding: 9px 11px;
+}
+
+@media (max-width: 920px) {
+  #app .s-skydive-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  #app .s-skydive-page {
+    padding: 14px 12px;
+  }
+  #app .s-skydive-hero h1 {
+    font-size: 20px;
+  }
+  #app .s-skydive-controls {
+    flex-direction: column;
+  }
+  #app .s-skydive-controls button {
+    width: 100%;
+  }
+}
