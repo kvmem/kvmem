@@ -1,0 +1,1665 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 0d3170f72b05424f6fea0150c34788011d7dd82c..9b0a773e1883a5a664f92ab99182dfed82bab6e8 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -492,6 +492,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+                                            Threads::Threads)
+   _strata_poly_attach_stack(strata-poly)
+   set(STRATA_KVMEM_SOURCE_DIR "" CACHE PATH "Optional portable KVMem core source directory")
++  option(STRATA_Q4_READONLY "Build experimental single-request Qwen4 Legacy recall" OFF)
++  if(STRATA_Q4_READONLY AND (NOT STRATA_KVMEM_SOURCE_DIR OR NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
++    message(FATAL_ERROR "STRATA_Q4_READONLY requires STRATA_KVMEM_SOURCE_DIR and CUDA")
++  endif()
+   if(STRATA_KVMEM_SOURCE_DIR)
+     if(NOT (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+       message(FATAL_ERROR "The opt-in qwen35moe KVMem adapter requires CUDA or HIP")
+@@ -613,6 +617,22 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+       _strata_poly_attach_stack(${_test})
+     endforeach()
+     target_compile_definitions(poly_elastic_test PRIVATE STRATA_ELASTIC_TESTING=1)
++    if(STRATA_Q4_READONLY)
++      add_library(poly_q4_readonly STATIC src/poly/readonly/readonly.cpp
++        src/poly/readonly/probe.cu src/poly/readonly/route.cu)
++      set_target_properties(poly_q4_readonly PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
++      target_link_libraries(poly_q4_readonly PUBLIC CUDA::cudart)
++      target_link_libraries(strata-poly PRIVATE poly_q4_readonly)
++      target_compile_definitions(strata-poly PRIVATE STRATA_Q4_READONLY=1)
++      if(STRATA_BUILD_TESTS)
++        add_executable(poly_readonly_policy_test src/poly/readonly/policy_test.cpp)
++        add_test(NAME poly_readonly_policy_test COMMAND poly_readonly_policy_test)
++        add_executable(poly_readonly_probe_test src/poly/readonly/probe_test.cpp)
++        target_link_libraries(poly_readonly_probe_test PRIVATE poly_q4_readonly)
++        add_test(NAME poly_readonly_probe_test COMMAND poly_readonly_probe_test)
++        set_tests_properties(poly_readonly_probe_test PROPERTIES SKIP_RETURN_CODE 77)
++      endif()
++    endif()
+   endif()
+   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
+   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 8bf68add968c49c574eceb1ff85972e1e065bffe..1b6d408e0ee9f4c602a3f76f2e4e4466ce3aa24d 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1,3 +1,6 @@
++#ifdef STRATA_Q4_READONLY
++#include "readonly/readonly.hpp"
++#endif
+ #include "kvmem.hpp"
+ #include "kvmem/query_quota.hpp"
+ #include "kvmem_prefill.hpp"
+@@ -1330,6 +1333,32 @@ void KvmemMemory::before(int n) {
+         catch (...) { invalidate(); throw; }
+         return;
+     }
++#ifdef STRATA_Q4_READONLY
++    if (auto* probe = q4_readonly::active) {
++        require(!replaying_ && stamp_.frontier <= 262144, "ReadOnly requires a single contiguous sequence");
++        const bool pressure = visible_ + uint64_t(n) > uint64_t(capacity());
++        const auto end = uint32_t(stamp_.frontier);
++        const auto target = probe->select(end, resident_, pressure);
++        if (!target.empty()) {
++            const auto before = resident_;
++            const auto bytes = restored_bytes_;
++            exchange(target);
++            require(target == resident_ && stamp_.frontier == end, "ReadOnly publication failed");
++            uint64_t cold = 0;
++            for (auto p : target) {
++                if (std::binary_search(before.begin(), before.end(), p)) continue;
++                require(archive_.at(p) && host_versions_.at(p) == versions_.at(p), "ReadOnly stale cold page");
++                ++cold;
++            }
++            require(restored_bytes_ - bytes >= cold * descriptor_.layout.record_bytes, "ReadOnly short restore");
++            if (std::getenv("KVMEM_POLY_PROFILE"))
++                std::fprintf(stderr, "KVMEM_READONLY frontier=%u pressure=%d pages=%zu cold=%llu\n",
++                             end, int(pressure), target.size(), (unsigned long long)cold);
++        }
++        require(visible_ + uint64_t(n) <= uint64_t(capacity()), "ReadOnly missed decode pressure");
++        return;
++    }
++#endif
+     if (visible_+uint64_t(n)>uint64_t(capacity())) {
+         require(!replaying_,"Query replay exceeded its admitted fixed working set");
+         const auto started=std::chrono::steady_clock::now();
+@@ -1595,6 +1624,9 @@ void KvmemMemory::commit(int n, const float* keys, size_t stride, const float* q
+                       (engine_.opt_.batch_mtp && !engine_.step_seqs_.empty());
+     if (!step || first / block_tokens != end / block_tokens)
+         capture_prefix(first, end, false, false);
++#ifdef STRATA_Q4_READONLY
++    if (auto* probe = q4_readonly::active) probe->commit(uint32_t(first), uint32_t(end));
++#endif
+ }
+ 
+ void KvmemMemory::clear_incomplete_idx_pool() {
+@@ -3227,6 +3259,15 @@ void KvmemMemory::prepare_capture(const int32_t* tokens,int n) {
+         capture_pages_.push_back(uint64_t(id)*block_tokens);
+     require(capture_pages_.size()==pages(visible_+uint64_t(n)),"native statistics physical page geometry differs");
+     if(!replaying_) {
++#ifdef STRATA_Q4_READONLY
++        if (auto* probe = q4_readonly::active) {
++            if (stamp_.frontier >= probe->prompt) {
++                require(n == 1, "ReadOnly requires one accepted token per step");
++                probe->control = tokens[0] == 248069; // Qwen4 closing thought delimiter
++                return;
++            }
++        }
++#endif
+         if(output_phase_)capture_samples_=kvmem::accepted_output_samples(output_samples_,tokens,uint32_t(n),think_open_,think_close_,16,options_.sample_thinking).rows;
+         else if (tool_packs_ && n==tool_packs_->prefix+tool_packs_->tail) {
+             const auto& p = *tool_packs_;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 8b07017e8ad4c0e3a8a4b5e4cc353a9efea8f53e..8b6b9f2fafa838dfb7c0086eebf5e1f0646cf154 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1,3 +1,6 @@
++#ifdef STRATA_Q4_READONLY
++#include "readonly/readonly.hpp"
++#endif
+ // src/poly/main.cpp - strata-poly: GLM 5.3 Flash from its GGUF.
+ //
+ //   strata-poly --model M.gguf --tokens 1,2,3 [--max-new N]   one prompt; prints the generated ids
+@@ -1929,6 +1932,9 @@ struct Session {
+                                               text ? engine.max_read() : engine.max_rows(), most});
+ #ifdef STRATA_KVMEM
+             if (managed) room = std::min<int64_t>(room, engine.memory().append_room());
++#ifdef STRATA_Q4_READONLY
++            if (q4_readonly::active) room = std::min<int64_t>({room, 128, engine.max_rows()});
++#endif
+ #endif
+             int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+ #ifdef STRATA_KVMEM
+@@ -8286,6 +8292,9 @@ void usage() {
+         "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q4/Q8/FP8/INT8/NVFP4 KV, native batch 1..8):\n"
+         "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
+         "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
++#ifdef STRATA_Q4_READONLY
++        "  --kvmem-readonly       experimental Qwen4 Legacy QKV recall (one-shot CUDA CLI only)\n"
++#endif
+         "  --kvmem-layerwise-query-scorer mean_k|qsa_indexer (default mean_k)\n"
+         "  --kvmem-layerwise-prefill-scorer attention|indexer_raw (default attention)\n"
+         "  --kvmem-layerwise-indexer-half-life N  decayed indexer mean in tokens (default 0, raw sum)\n"
+@@ -8938,6 +8947,9 @@ int main(int argc, char** argv) {
+     if (const char* v = std::getenv("STRATA_POLY_BATCH_MTP_CAP"); v && *v) batch_mtp_cap = std::max(0, std::atoi(v));
+     std::string images, pinned, pin_dir;
+     std::vector<int32_t> ids, eos, follow;
++#ifdef STRATA_Q4_READONLY
++    bool readonly_recall = false;
++#endif
+     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v) {
+         BatchMtpMode m = BatchMtpMode::kOff;
+         if (!parse_batch_mtp_mode(v, m)) {
+@@ -9079,6 +9091,9 @@ int main(int argc, char** argv) {
+         else if (a == "--kvmem-layerwise-sample-thinking") o.memory.sample_thinking = true;
+         else if (a == "--no-kvmem-layerwise-sample-thinking") o.memory.sample_thinking = false;
+         else if (a == "--kvmem-block-tokens") o.memory.block_tokens = uint32_t(integer(64));
++#ifdef STRATA_Q4_READONLY
++        else if (a == "--kvmem-readonly") readonly_recall = true;
++#endif
+         else if (a == "--kvmem-budget") o.memory.budget = uint32_t(integer(INT32_MAX));
+         else if (a == "--kvmem-gen-reserve") o.memory.reserve = uint32_t(integer(INT32_MAX));
+         else if (a == "--kvmem-history-reuse") o.memory.history_reuse = true;
+@@ -9839,6 +9854,22 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "strata-poly: options do not match --kvmem-recall-strategy\n");
+         return 2;
+     }
++#ifdef STRATA_Q4_READONLY
++    if (readonly_recall) {
++        const auto& m = o.memory;
++        if (want_serve || plan_budget || check || o.batch || o.draft || o.graphs || o.window != 1 || lookup ||
++            !images.empty() || !follow.empty() || !o.draft_model.empty() || !o.layer_split.empty() ||
++            o.kv_format != KvFmt::kQ8_0 || o.max_context > 262144 || o.max_context <= 0 ||
++            m.layerwise() || m.mtp || m.sessions != 1 || m.history_reuse || m.query_begin >= 0 || m.query_end >= 0 ||
++            m.block_tokens != 64 || m.sink != 64 || m.recent != 64 || m.budget < 256 || m.budget > 40960 ||
++            m.budget % 64 || m.reserve != 1024 || ids.empty() || ids.size() >= m.budget) {
++            std::fprintf(stderr, "ReadOnly requires one fresh text prompt below budget, Legacy Q8_0, "
++                         "--no-graphs --no-draft --window 1 --lookup 0, 64-token blocks/sink/recent, "
++                         "aligned budget 256..40960, reserve 1024 and context <= 262144\n");
++            return 2;
++        }
++    }
++#endif
+     if (o.memory.scorer==kvmem::QueryScorer::MeanQCosine) {
+         if (!agg_explicit) o.memory.aggregation=kvmem::GqaScoreAggregation::Max;
+         if (!lrfu_explicit) o.memory.lrfu=true;
+@@ -10116,7 +10147,19 @@ int main(int argc, char** argv) {
+                 std::fprintf(stderr, "strata-poly: compiled %s grammar in %.2f ms\n", kind.c_str(), compile_ms);
+                 cli_grammar = ss.grammar_engine->create_state("__cli__", cli_trig);
+             }
++#ifdef STRATA_Q4_READONLY
++            std::unique_ptr<q4_readonly::Session> probe;
++            if (readonly_recall) {
++                if (!engine.meta_u("qwen4exp.hyper_connection.count", 0) || engine.drafts() ||
++                    engine.max_context() > 262144)
++                    throw std::runtime_error("ReadOnly requires eager Qwen4 without drafting, up to 256K");
++                probe = std::make_unique<q4_readonly::Session>(ids, o.memory.budget, o.memory.reserve);
++            }
++#endif
+             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
++#ifdef STRATA_Q4_READONLY
++            if (probe) probe->finish();
++#endif
+         }
+         engine.save_profile();
+         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 72d677c65eb7573a9e756e5e852e873338b59723..bad3ec6d07a6105b0232d1c8b416b011cbfbb57e 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -1,3 +1,6 @@
++#ifdef STRATA_Q4_READONLY
++#include "readonly/readonly.hpp"
++#endif
+ // src/poly/qwen4.cpp - Qwen4 MoE (llama.cpp architecture "qwen4exp") forward pass, QSA indexer, PLE engram, and 4-stream MTP.
+ // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
+ #include "qwen4.hpp"
+@@ -5629,6 +5632,14 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+         }
+         head_norm_rope_capture(kraw_, head_dim_, fp(B.k_norm), k_, normalized, head_dim_, n_kv_, n_rot_,
+                                theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
++#ifdef STRATA_Q4_READONLY
++        if (q4_readonly::active) {
++            if (memory_drafting_ || recording_ || n_head_ != 16 || n_kv_ != 2 || head_dim_ != 256 ||
++                n_attn_ != 10 || attn_scale_ != 0.0625f)
++                throw std::logic_error("Unsupported ReadOnly attention geometry");
++            q4_readonly::capture(B.memory_layer, n, q_, k_, v_, cs(st_));
++        }
++#endif
+         if (memory_drafting_ && B.memory_layer == n_attn_ - 1 && pos == pos_)
+             ck(cudaMemcpyAsync(memory_first_draft_, memory_kpre_, size_t(n_kv_) * head_dim_ * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs(st_)), "KVMem reusable first draft key");
+@@ -7359,8 +7370,22 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+             }
+             q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
+                          idx_heads_, idx_dim_, B.idx_block, compact + off, m, st_, at_c);
+-            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+-                        top_blocks, B.idx_block, compact + off, m, st_, at_c);
++#ifdef STRATA_Q4_READONLY
++            if (auto* probe = q4_readonly::active; probe && pos >= probe->prompt && !probe->control &&
++                max_blocks >= q4_readonly::route::Blocks) {
++                namespace route = q4_readonly::route;
++                if (!q8 || top_blocks != route::Orig || B.idx_block != 4 || m != 1 || n != 1 || at_c || hk_rec)
++                    throw std::logic_error("Unsupported ReadOnly QSA geometry");
++                q4_qsa_topk(score_, max_blocks, route::ids, 4 * route::Blocks + 4, route::count,
++                            route::Blocks, B.idx_block, compact + off, m, st_, at_c);
++                route::refine(score_, q_, kq8.codes, kq8.scales, vq8.codes, vq8.scales, int(kv_rs_),
++                              qsa_sel_ids_, qsa_sel_count_, int(compact + off + 1), cs(st_));
++            } else
++#endif
++            {
++                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
++                            top_blocks, B.idx_block, compact + off, m, st_, at_c);
++            }
+             if (hk_rec) {
+                 hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
+                 continue;
+diff --git a/engine/src/poly/readonly/policy.hpp b/engine/src/poly/readonly/policy.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..17a5ba7d1af5bf5ba26c7bf4c37cd3de19ebb433
+--- /dev/null
++++ b/engine/src/poly/readonly/policy.hpp
+@@ -0,0 +1,153 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <numeric>
++#include <stdexcept>
++#include <vector>
++
++namespace q4_readonly {
++using U = std::uint32_t;
++using Pages = std::vector<std::uint64_t>;
++using Mask = std::vector<unsigned char>;
++constexpr unsigned char Current = 1, Local = 2, Global = 4;
++constexpr U PageSize = 64, MaxPages = 4096;
++
++inline void check(bool ok, const char* message) {
++    if (!ok)
++        throw std::logic_error(message);
++}
++
++// Compare against the previous 512 valid JS values. Require a quiet sample
++// and a cooldown before admitting another boundary.
++struct Detector {
++    double x[512] = {}, sum = 0, ss = 0;
++    U count = 0, quiet_until = 0;
++    bool armed = true;
++    bool observe(double v) {
++        U len = std::min(count, U(512)), i = count % 512;
++        double avg = len ? sum / len : 0;
++        double z = len >= 128 ? (v - avg) / std::sqrt(std::max(1.e-12, ss / len - avg * avg)) : 0.;
++        bool spike = z >= 3. && armed && count >= quiet_until;
++        if (z <= 1.5)
++            armed = true;
++        if (spike) {
++            quiet_until = count + 96;
++            armed = false;
++        }
++        sum += v - x[i];
++        ss += v * v - x[i] * x[i];
++        x[i] = v;
++        count++;
++        return spike;
++    }
++};
++
++// A page earns one log-compressed mean per stage in which it was sampled.
++// Score the unfinished stage exactly once. Eviction never resets this state.
++struct Evidence {
++    double closed = 0, sum = 0;
++    U samples = 0;
++    bool seen = false;
++    void add(double x) {
++        check(x >= 0 && std::isfinite(x), "ReadOnly invalid page influence");
++        sum += x;
++        ++samples;
++        seen = true;
++    }
++    double weight() const { return closed + (samples ? std::log1p(1000. * (sum / samples)) : 0.); }
++    void seal() {
++        closed = weight();
++        sum = 0;
++        samples = 0;
++    }
++};
++
++struct Policy {
++    std::vector<Evidence> history = std::vector<Evidence>(MaxPages);
++    double energy = 0;
++    void boundary(U end) {
++        for (U p = 0; p < end / PageSize; ++p)
++            history[p].seal();
++    }
++    static Mask current(const Pages& live, U n, U budget) {
++        check(n <= MaxPages && n > budget && budget >= 3 && live.size() >= budget && live.front() == 0 &&
++                  live.back() == n - 1 && std::is_sorted(live.begin(), live.end()) &&
++                  std::adjacent_find(live.begin(), live.end()) == live.end(),
++              "ReadOnly invalid Legacy view");
++        Mask mask(n);
++        for (auto p : live)
++            mask[p] = Current;
++        return mask;
++    }
++    // Control rows have no usable Q. Under pressure trim the existing view
++    // by frozen history only, preserving both endpoints and the tie order.
++    Pages trim(const Pages& live, U budget) const {
++        Pages out(live);
++        std::stable_sort(out.begin() + 1, out.end() - 1,
++                         [&](auto a, auto b) { return history[a].weight() > history[b].weight(); });
++        out.erase(out.begin() + budget - 1, out.end() - 1);
++        std::sort(out.begin(), out.end());
++        return out;
++    }
++
++    // The global top-k by current drop-one-page loss nominates cold pages.
++    // Re-rank only observed residents by historical influence, with current
++    // impact breaking ties. Unobserved residents keep their original slots.
++    U propose(Mask& mask, const std::vector<float>& impact, U budget) const {
++        check(impact.size() == mask.size(), "ReadOnly score count");
++        std::vector<U> order;
++        for (U p = 1; p + 1 < mask.size(); ++p) {
++            check(impact[p] >= 0 && std::isfinite(impact[p]), "ReadOnly non-finite impact");
++            order.push_back(p);
++        }
++        std::stable_sort(order.begin(), order.end(), [&](U a, U b) { return impact[a] > impact[b]; });
++        mask.front() |= Local | Global;
++        mask.back() |= Local | Global;
++        U slots = budget - 2, cold = 0;
++        std::vector<U> residents, observed;
++        for (U i = 0; i < order.size(); ++i) {
++            U p = order[i];
++            if (mask[p] & Current) {
++                residents.push_back(p);
++                if (history[p].seen)
++                    observed.push_back(p);
++            } else if (i < slots) {
++                mask[p] |= Global;
++                ++cold;
++            }
++        }
++        std::stable_sort(observed.begin(), observed.end(),
++                         [&](U a, U b) { return history[a].weight() > history[b].weight(); });
++        U next = 0;
++        for (U i = 0; i < slots; ++i) {
++            U p = residents[i];
++            if (history[p].seen)
++                p = observed[next++];
++            mask[p] |= Local;
++            if (i < slots - cold)
++                mask[p] |= Global;
++        }
++        return cold;
++    }
++    bool scan(bool pressure, bool alert, U checks, double proxy) {
++        if (pressure || alert || checks % 64 == 0 || energy + proxy >= .8 || proxy >= .005)
++            return true;
++        energy += proxy;
++        return false;
++    }
++    // All three errors are measured on the same Q. Under pressure the
++    // untrimmed view is infeasible, so choose the better budgeted view.
++    unsigned char accept(bool pressure, bool alert, U cold, double present, double local, double global) {
++        check(std::isfinite(present + local + global), "ReadOnly non-finite joint error");
++        const bool better = cold && global < local;
++        const double gain = std::max(0., present - global);
++        if (cold)
++            energy += gain;
++        if (!pressure && !(better && ((gain > 0 && energy >= 1.) || (alert && gain >= .001))))
++            return 0;
++        energy = 0;
++        return better ? Global : Local;
++    }
++};
++} // namespace q4_readonly
+diff --git a/engine/src/poly/readonly/policy_test.cpp b/engine/src/poly/readonly/policy_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fbf93a5821d0b352ab2fc6947bfc38a0c47e61c
+--- /dev/null
++++ b/engine/src/poly/readonly/policy_test.cpp
+@@ -0,0 +1,63 @@
++#include "policy.hpp"
++#include <limits>
++using namespace q4_readonly;
++
++static Pages selected(const Mask& mask, unsigned char bit) {
++    Pages result;
++    for (U p = 0; p < mask.size(); ++p)
++        if (mask[p] & bit)
++            result.push_back(p);
++    return result;
++}
++int main() {
++    Evidence page;
++    page.add(.002);
++    page.add(.004);
++    check(std::abs(page.weight() - std::log(4.)) < 1.e-12, "stage mean");
++    page.seal();
++    page.seal();
++    page.add(.001);
++    check(std::abs(page.weight() - std::log(8.)) < 1.e-12, "unfinished stage counted more than once");
++
++    Detector detector;
++    for (U i = 0; i < 128; ++i)
++        check(!detector.observe(.02), "warm up");
++    check(detector.observe(.5), "missed drift");
++    check(!detector.observe(.02) && !detector.observe(.5), "cooldown");
++    for (U i = 0; i < 94; ++i)
++        detector.observe(.02);
++    check(detector.observe(.5), "rearm");
++
++    Policy p;
++    const Pages live = {0, 1, 2, 3, 4, 6};
++    auto mask = Policy::current(live, 7, 5);
++    p.history[1].add(.001);
++    p.history[3].add(.009);
++    p.history[4].add(.005);
++    // 5 is cold. Unobserved 2 keeps its slot between two observed pages.
++    auto cold = p.propose(mask, {0, 7, 6, 4, 2, 8, 0}, 5);
++    check(cold == 1 && selected(mask, Current) == live, "wrong nomination");
++    check(selected(mask, Local) == Pages({0, 2, 3, 4, 6}), "local ranking");
++    check(selected(mask, Global) == Pages({0, 2, 3, 5, 6}), "global ranking");
++    check(p.trim(live, 5) == Pages({0, 1, 3, 4, 6}), "control trim");
++    check(p.accept(false, true, 1, .5, .1, .2) == 0, "global lost to local");
++    check(p.accept(false, true, 1, .2, .2, .1999) == 0, "drift threshold");
++    check(p.accept(false, true, 1, .2, .2, .198) == Global, "drift gain");
++    check(p.accept(true, false, 1, .1, .3, .4) == Local, "pressure local");
++    check(p.accept(true, false, 1, .1, .3, .2) == Global, "pressure global");
++    check(!p.scan(false, false, 1, .002) && p.scan(false, false, 64, .002), "screen cadence");
++    check(!p.accept(false, false, 1, .5, .5, .001) && p.accept(false, false, 1, .5, .5, .001) == Global,
++          "energy threshold");
++    check(p.energy == 0, "energy reset");
++    auto last = Policy::current({0, 1, 4095}, 4096, 3);
++    check(!p.propose(last, std::vector<float>(4096), 3) && selected(last, Global) == Pages({0, 1, 4095}),
++          "256K tie order");
++    bool threw = false;
++    try {
++        Policy::current({0, 1, 1, 4}, 5, 3);
++    } catch (const std::logic_error&) {
++        threw = true;
++    }
++    check(threw, "duplicate resident");
++    return 0;
++}
+diff --git a/engine/src/poly/readonly/probe.cu b/engine/src/poly/readonly/probe.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1691d88aaf7e6d625f3d4fa5c290846df6252b3
+--- /dev/null
++++ b/engine/src/poly/readonly/probe.cu
+@@ -0,0 +1,665 @@
++#include "probe.hpp"
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++namespace q4_readonly {
++namespace {
++constexpr int Layers = 10, Heads = 16, KVHeads = 2, Group = Heads / KVHeads;
++constexpr int D = 256, G = Layers * KVHeads, H = Layers * Heads, P = 4096, T = P * 64, R = P * 4 + 64;
++static_assert(G == 20 && H == 160 && Group == 8 && (H <= 256));
++using F = __half;
++struct Raw {
++    F k[D], v[D];
++};
++struct Pair {
++    signed char k[D], v[D];
++    float sk, sv;
++    int count;
++};
++constexpr int Tiles = 16;
++struct Partial {
++    float all[D], live[D], top, den, used;
++};
++struct Work {
++    Raw ring[G][256];
++    Pair means[G][4 * P];
++    F q[H][D];
++    float w[H][R], o[H][D], imp[H][P], rank[P + 1], err[H][4];
++    unsigned char mask[P], excluded[T];
++    Partial partial[G][Tiles];
++    float ring34[G][34][P], change[G][2];
++};
++struct State {
++    Work* w = nullptr;
++    F* promptq = nullptr;
++    cudaStream_t stream = nullptr;
++    U end = 0, prompt = 0, n = 0, staged = 0, queries = 0, qpos = T;
++    bool forced = false;
++    U screened = 0, screen_cycle = 0;
++};
++thread_local State s;
++void require(bool v, const char* msg) {
++    if (!v)
++        throw std::runtime_error(msg);
++}
++void ck(cudaError_t v) {
++    if (v != cudaSuccess)
++        throw std::runtime_error(cudaGetErrorString(v));
++}
++__device__ float sum32(float a) {
++    for (int j = 16; j; j >>= 1)
++        a += __shfl_down_sync(0xffffffff, a, j);
++    return a;
++}
++template <bool M> __device__ float block(float v, float* tmp) {
++    int i = threadIdx.x;
++    for (int j = 16; j; j /= 2) {
++        float x = __shfl_down_sync(0xffffffff, v, j);
++        v = M ? fmaxf(v, x) : v + x;
++    }
++    if (!(i & 31))
++        tmp[i / 32] = v;
++    __syncthreads();
++    if (i < 32) {
++        v = i < 8 ? tmp[i] : (M ? -1.e30f : 0.f);
++        for (int j = 16; j; j /= 2) {
++            float x = __shfl_down_sync(0xffffffff, v, j);
++            v = M ? fmaxf(v, x) : v + x;
++        }
++        if (i == 0)
++            tmp[0] = v;
++    }
++    __syncthreads();
++    float z = tmp[0];
++    __syncthreads();
++    return z;
++}
++// PolyStrata has already applied the model's rotary transform. No re-rotation.
++__global__ void save(Work* w, int l, int begin, const float* q, const float* k, const float* v, bool query) {
++    int t = blockIdx.x, p = begin + t, h = blockIdx.y, i = threadIdx.x;
++    if (h < KVHeads) {
++        auto& a = w->ring[KVHeads * l + h][p % 256];
++        int j = (t * KVHeads + h) * D + i;
++        a.k[i] = __float2half(k[j]);
++        a.v[i] = __float2half(v[j]);
++    }
++    if (query)
++        w->q[l * Heads + h][i] = __float2half(q[h * D + i]);
++}
++__global__ void save_prompt(F* buf, int l, const float* q) {
++    int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
++    buf[(t * H + l * Heads + h) * D + i] = __float2half(q[(t * Heads + h) * D + i]);
++}
++// Four deterministic farthest-first centers in actual rotated key space. Two Lloyd assignments.
++// Each representative V is the arithmetic mean over exactly the same members as its K.
++__global__ void cluster(Work* w, int p) {
++    int i = threadIdx.x, g = blockIdx.x, base = p * 64;
++    auto* x = w->ring[g] + (base % 256);
++    __shared__ float centers[4][D], best[64], tmp[8];
++    __shared__ int lab[64], counts[4], seed;
++    if (i < 64) {
++        best[i] = w->excluded[base + i] ? -1.f : 1.e30f;
++        lab[i] = -1;
++    }
++    __syncthreads();
++    for (int iteration = 0; iteration < 2; iteration++) {
++        if (iteration && i < 64 && best[i] >= 0)
++            best[i] = 1.e30f;
++        __syncthreads();
++        for (int c = 0; c < 4; c++) {
++            if (!iteration) {
++                if (i == 0) {
++                    int a = 0;
++                    for (int j = 1; j < 64; j++)
++                        if (best[j] > best[a])
++                            a = j;
++                    seed = a;
++                }
++                __syncthreads();
++                centers[c][i] = __half2float(x[seed].k[i]);
++                __syncthreads();
++            }
++            for (int j = i / 32; j < 64; j += 8) {
++                float dist = 0;
++#pragma unroll
++                for (int d = (i & 31); d < D; d += 32) {
++                    float v = __half2float(x[j].k[d]) - centers[c][d];
++                    dist += v * v;
++                }
++                dist = sum32(dist);
++                if (!(i & 31) && dist < best[j]) {
++                    best[j] = dist;
++                    lab[j] = c;
++                }
++            }
++            __syncthreads();
++        }
++        if (i < 4) {
++            int n = 0;
++            for (int t = 0; t < 64; t++)
++                n += lab[t] == i;
++            counts[i] = n;
++        }
++        __syncthreads();
++        for (int c = 0; c < 4; c++) {
++            float k = 0, v = 0;
++            int n = counts[c];
++            for (int t = 0; t < 64; t++)
++                if (lab[t] == c) {
++                    k += __half2float(x[t].k[i]);
++                    if (iteration)
++                        v += __half2float(x[t].v[i]);
++                }
++            if (n) {
++                k /= n;
++                v /= n;
++                centers[c][i] = k;
++            }
++            if (iteration) {
++                auto& out = w->means[g][p * 4 + c];
++                float sk = fmaxf(block<true>(fabsf(k), tmp) / 127.f, 1.e-10f);
++                float sv = fmaxf(block<true>(fabsf(v), tmp) / 127.f, 1.e-10f);
++                if (!i) {
++                    out.sk = sk;
++                    out.sv = sv;
++                    out.count = n;
++                }
++                out.k[i] = max(-127, min(127, __float2int_rn(k / sk)));
++                out.v[i] = max(-127, min(127, __float2int_rn(v / sv)));
++            }
++        }
++        __syncthreads();
++    }
++}
++__host__ __device__ inline int sample_head(int g, U cycle) {
++    return g * Group + (g + cycle) % Group;
++}
++template <bool Small = false> __global__ void logits(Work* w, int f, int n, U cycle) {
++    int h = Small ? sample_head(blockIdx.y, cycle) : blockIdx.y, i = threadIdx.x, r = blockIdx.x * 8 + i / 32,
++        g = h / Group;
++    if (r >= n)
++        return;
++    if constexpr (!Small) {
++        if (h == sample_head(g, 0) || h == sample_head(g, cycle))
++            return;
++    }
++    float a = 0;
++    int count = 1;
++    if (r < f) {
++        auto& y = w->means[g][r];
++        count = y.count;
++#pragma unroll
++        for (int d = i & 31; d < D; d += 32)
++            a = fmaf(float(y.k[d]), __half2float(w->q[h][d]), a);
++        a *= y.sk;
++    } else {
++        int pos = f * 16 + r - f;
++        if (w->excluded[pos])
++            count = 0;
++        auto& y = w->ring[g][pos % 256];
++#pragma unroll
++        for (int d = i & 31; d < D; d += 32)
++            a = fmaf(__half2float(y.k[d]), __half2float(w->q[h][d]), a);
++    }
++    a = sum32(a);
++    if (!(i & 31))
++        w->w[h][r] = count ? a / 16.f + logf(float(count)) : -1.e30f;
++}
++__device__ float value(Work* w, int g, int r, int f, int d) {
++    if (r < f) {
++        auto& y = w->means[g][r];
++        return float(y.v[d]) * y.sv;
++    }
++    return __half2float(w->ring[g][(f * 16 + r - f) % 256].v[d]);
++}
++// Mini-probe. One rotating Q per KV group. Compute only the difference between
++// current and unrestricted attention. Tile the same representatives as the full path.
++__global__ void pieces(Work* w, int f, int n, U cycle) {
++    constexpr int W = (R + Tiles - 1) / Tiles;
++    int i = threadIdx.x, g = blockIdx.y, t = blockIdx.x, h = sample_head(g, cycle);
++    int width = (n + Tiles - 1) / Tiles, start = t * width, k = min(width, n - start);
++    auto& dest = w->partial[g][t];
++    __shared__ float tmp[8], p[W], l[W];
++    float top = -1.e30f;
++    for (int j = i; j < k; j += 256)
++        top = fmaxf(top, w->w[h][start + j]);
++    top = block<true>(top, tmp);
++    float den = 0, used = 0;
++    for (int j = i; j < k; j += 256) {
++        int r = start + j;
++        float a = w->w[h][r];
++        float z = a <= -1.e29f ? 0.f : expf(a - top);
++        p[j] = z;
++        l[j] = w->mask[r < f ? r / 4 : f / 4] ? z : 0;
++        den += z;
++        used += l[j];
++    }
++    den = block<false>(den, tmp);
++    used = block<false>(used, tmp);
++    float x = 0, y = 0;
++    for (int j = 0; j < k; ++j) {
++        float v = value(w, g, start + j, f, i);
++        x = fmaf(p[j], v, x);
++        y = fmaf(l[j], v, y);
++    }
++    dest.all[i] = x;
++    dest.live[i] = y;
++    if (!i) {
++        dest.top = top;
++        dest.den = den;
++        dest.used = used;
++    }
++}
++__global__ void combine(Work* w) {
++    int g = blockIdx.x, i = threadIdx.x;
++    __shared__ float tmp[8], scale[Tiles];
++    auto* a = w->partial[g];
++    float top = -1.e30f;
++    if (i < Tiles)
++        top = a[i].top;
++    top = block<true>(top, tmp);
++    if (i < Tiles)
++        scale[i] = expf(a[i].top - top);
++    __syncthreads();
++    float x = 0, y = 0, den = 0, used = 0;
++    for (int t = 0; t < Tiles; t++) {
++        x += scale[t] * a[t].all[i];
++        y += scale[t] * a[t].live[i];
++        den += scale[t] * a[t].den;
++        used += scale[t] * a[t].used;
++    }
++    x /= den;
++    y /= fmaxf(used, 1.e-12f * den);
++    float err = block<false>((y - x) * (y - x), tmp);
++    float norm = block<false>(x * x, tmp);
++    if (i == 0) {
++        w->err[g][0] = err;
++        w->err[g][1] = norm;
++    }
++}
++// Real, accepted Qs. One fixed query head in each of the 20 KV groups.
++// Store the full logical page distribution (including the non-resident pages).
++__global__ void take_snapshot(Work* w, int f, int n, int pages, int slot) {
++    const int g = blockIdx.x, h = sample_head(g, 0), i = threadIdx.x;
++    __shared__ float tmp[8];
++    extern __shared__ float prob[];
++    auto* row = w->ring34[g][slot];
++    auto* z = w->w[h];
++    float peak = -1.e30f;
++    for (int r = i; r < n; r += 256)
++        peak = fmaxf(peak, z[r]);
++    peak = block<true>(peak, tmp);
++    float den = 0;
++    for (int r = i; r < n; r += 256) {
++        prob[r] = expf(z[r] - peak);
++        den += prob[r];
++    }
++    den = block<false>(den, tmp);
++    for (int p = i; p < pages; p += 256) {
++        float mass = 0;
++        if (4 * p < f) {
++            for (int r = 4 * p; r < 4 * p + 4; r++)
++                mass += prob[r];
++        } else {
++            for (int r = f; r < n; r++)
++                mass += prob[r];
++        }
++        row[p] = mass / den;
++    }
++}
++__device__ float js_term(float a, float b) {
++    float m = (a + b) * .5f;
++    return .5f * ((a > 0 ? a * logf(a / m) : 0.f) + (b > 0 ? b * logf(b / m) : 0.f));
++}
++__device__ void averages(Work* w, int g, int slot, int j, float& a, float& b) {
++    a = .5f * (w->ring34[g][slot][j] + w->ring34[g][(slot + 33) % 34][j]);
++    b = 0;
++#pragma unroll 4
++    for (int k = 1; k <= 32; k++)
++        b += w->ring34[g][(slot + k) % 34][j];
++    b *= .03125f;
++}
++__global__ void signals(Work* w, int slot, int pages, bool ready) {
++    int i = threadIdx.x, g = blockIdx.x;
++    __shared__ float tmp[8];
++    float js = 0, tail_a = 0, tail_b = 0, total = 0;
++    for (int p = i; p < pages; p += 256) {
++        float m = w->ring34[g][slot][p];
++        total += m;
++        if (ready) {
++            float a, b;
++            averages(w, g, slot, p, a, b);
++            // Same binning for both windows. Suppress address churn at the newest pages.
++            if (p >= pages - 3) {
++                tail_a += a;
++                tail_b += b;
++            } else
++                js += js_term(a, b);
++        }
++    }
++    tail_a = block<false>(tail_a, tmp);
++    tail_b = block<false>(tail_b, tmp);
++    js = block<false>(js, tmp) + js_term(tail_a, tail_b);
++    total = block<false>(total, tmp);
++    if (i == 0) {
++        w->change[g][0] = fmaxf(js, 0.f);
++        w->change[g][1] = total;
++    }
++}
++template <bool Sample> __global__ void attention(Work* w, int f, int n, U cycle) {
++    int h = Sample ? sample_head(blockIdx.x, cycle) : blockIdx.x, i = threadIdx.x;
++    auto* z = w->w[h];
++    __shared__ float tmp[8];
++    extern __shared__ float prob[];
++    float a = -1.e30f;
++    for (int j = i; j < n; j += 256)
++        a = fmaxf(a, z[j]);
++    a = block<true>(a, tmp);
++    float t = 0;
++    for (int j = i; j < n; j += 256) {
++        float v = expf(z[j] - a);
++        prob[j] = v;
++        t += v;
++    }
++    t = 1.f / block<false>(t, tmp);
++    for (int j = i; j < n; j += 256)
++        z[j] = prob[j] * t;
++    __syncthreads();
++    float out = 0;
++    for (int r = 0; r < n; r++)
++        out = fmaf(prob[r], value(w, h / Group, r, f, i), out);
++    w->o[h][i] = out * t;
++}
++// ||O_full - O_without_page||^2. A forced live tail remains mandatory.
++template <bool Sample> __global__ void impact(Work* w, int f, U cycle) {
++    int h = Sample ? sample_head(blockIdx.y, cycle) : blockIdx.y, p = blockIdx.x, i = threadIdx.x;
++    __shared__ float tmp[8];
++    float a = 0, t = 0;
++#pragma unroll
++    for (int r = p * 4; r < p * 4 + 4; r++) {
++        float z = w->w[h][r];
++        a += z;
++        t = fmaf(z, value(w, h / Group, r, f, i), t);
++    }
++    float d = (t - a * w->o[h][i]) / fmaxf(1.e-6f, 1.f - a);
++    float loss = block<false>(d * d, tmp);
++    if (!i)
++        w->imp[h][p] = loss;
++}
++__global__ void rank_pages(Work* w) {
++    int p = blockIdx.x, i = threadIdx.x;
++    __shared__ float tmp[8];
++    float a = i < H ? w->imp[i][p] : 0.f;
++    float score = block<false>(a, tmp);
++    if (!i)
++        w->rank[p] = score;
++}
++// Renormalize the live, resident-only and global proposals independently.
++// Individual page scores cannot account for interactions between evictions.
++__global__ void check_sets(Work* w, int f, int n) {
++    int h = blockIdx.x, i = threadIdx.x;
++    __shared__ float tmp[8];
++    extern __shared__ float prob[];
++    unsigned char* flags = reinterpret_cast<unsigned char*>(prob + n);
++    for (int r = i; r < n; r += 256) {
++        flags[r] = w->mask[r < f ? r / 4 : f / 4];
++        prob[r] = w->w[h][r];
++    }
++    __syncthreads();
++    float a = 0, b = 0, c = 0, wa = 0, wb = 0, wc = 0;
++    for (int r = 0; r < n; r++) {
++        float z = prob[r];
++        unsigned char m = flags[r];
++        if (!m)
++            continue;
++        float v = z * value(w, h / Group, r, f, i);
++        if (m & 1) {
++            a += v;
++            wa += z;
++        }
++        if (m & 2) {
++            b += v;
++            wb += z;
++        }
++        if (m & 4) {
++            c += v;
++            wc += z;
++        }
++    }
++    float o = w->o[h][i];
++    float d[] = {a / fmaxf(wa, 1.e-12f) - o, b / fmaxf(wb, 1.e-12f) - o, c / fmaxf(wc, 1.e-12f) - o, o};
++    for (int j = 0; j < 4; j++) {
++        float r = block<false>(d[j] * d[j], tmp);
++        if (i == 0)
++            w->err[h][j] = r;
++    }
++}
++} // namespace
++void release() noexcept {
++    if (s.promptq)
++        cudaFree(s.promptq);
++    if (s.w)
++        cudaFree(s.w);
++    s = {};
++}
++void reset(U prompt) {
++    require(prompt && prompt < 40960 && !s.staged, "ReadOnly: invalid prefill");
++    s.end = s.staged = s.n = s.queries = 0;
++    s.prompt = prompt;
++    s.qpos = T;
++    s.screened = 0;
++    s.forced = false;
++    if (!s.w) {
++        // Only the per-block probabilities and flags grow. Keep reductions in original order.
++        int dev = 0, cap = 0;
++        ck(cudaGetDevice(&dev));
++        ck(cudaDeviceGetAttribute(&cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
++        require(cap >= R * 5 + 64, "insufficient shared memory for 256K");
++        ck(cudaFuncSetAttribute(take_snapshot, cudaFuncAttributeMaxDynamicSharedMemorySize, R * 4));
++        ck(cudaFuncSetAttribute(attention<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, R * 4));
++        ck(cudaFuncSetAttribute(attention<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, R * 4));
++        ck(cudaFuncSetAttribute(check_sets, cudaFuncAttributeMaxDynamicSharedMemorySize, R * 5));
++        ck(cudaMalloc(reinterpret_cast<void**>(&s.w), sizeof(Work)));
++    }
++    ck(cudaMalloc(reinterpret_cast<void**>(&s.promptq), 128 * H * D * sizeof(F)));
++}
++void capture(int l, int n, const float* q, const float* k, const float* v, cudaStream_t stream) {
++    require(s.w && k && v && l >= 0 && l < Layers && n > 0 && n <= 128 && s.end + U(n) <= T,
++            "ReadOnly: bad capture");
++    require((!s.staged || s.n == U(n)) && !(s.staged & (1u << l)) &&
++                (!(s.end || s.staged) || stream == s.stream),
++            "ReadOnly: unexpected staging");
++    if (!s.end && !s.staged)
++        ck(cudaMemsetAsync(s.w->excluded, 0, sizeof(s.w->excluded), stream));
++    s.staged |= 1u << l;
++    s.n = U(n);
++    s.stream = stream;
++    const bool draw = q && n == 1 && s.end >= s.prompt;
++    if (draw)
++        s.queries |= 1u << l;
++    save<<<dim3(n, draw ? Heads : KVHeads), D, 0, stream>>>(s.w, l, s.end, q, k, v, draw);
++    if (s.promptq && s.end < s.prompt) {
++        require(q != nullptr, "missing prompt Q");
++        save_prompt<<<dim3(n, Heads), D, 0, stream>>>(s.promptq, l, q);
++    }
++    ck(cudaGetLastError());
++}
++void commit(U begin, U end, bool force) {
++    require(s.w && s.end == begin && end > begin && end - begin == s.n && s.staged == ((1u << Layers) - 1),
++            "ReadOnly: commit mismatch");
++    s.qpos = T;
++    s.forced = force;
++    if (force) {
++        // Exclude the generated closing delimiter from the probe only.
++        require(begin >= s.prompt, "ReadOnly: control inside prompt");
++        ck(cudaMemsetAsync(s.w->excluded + begin, 1, end - begin, s.stream));
++    } else if (begin >= s.prompt) {
++        require(end - begin == 1 && s.queries == s.staged, "ReadOnly: only eager non-draft accepted Q");
++        s.qpos = begin;
++    } else
++        require(end <= s.prompt, "ReadOnly: mixed prefill and decode");
++    for (U p = begin / 64; p < end / 64; p++)
++        cluster<<<G, D, 0, s.stream>>>(s.w, p);
++    ck(cudaGetLastError());
++    s.end = end;
++    s.n = s.staged = s.queries = 0;
++}
++U valid() {
++    return s.qpos < T ? s.qpos + 1 : 0;
++}
++void review(U begin, U through) {
++    require(s.promptq && !s.staged && s.end <= s.prompt && s.end > begin && s.end - begin <= 128,
++            "invalid prompt observation");
++    s.qpos = T;
++    if (!through)
++        return;
++    require(through > begin && through <= s.end, "non-causal prompt query");
++    ck(cudaMemcpyAsync(s.w->q, s.promptq + (through - 1 - begin) * H * D, sizeof(s.w->q),
++                       cudaMemcpyDeviceToDevice, s.stream));
++    s.qpos = through - 1;
++}
++bool control_at(U end) {
++    return s.end == end && !s.staged && s.forced;
++}
++// The pre-pressure detector has its own ring cursor, discarded on the first real screen.
++// Only the stage boundary signal is used. It cannot trigger recall.
++double pre_signal(U end, U steps) {
++    require(valid() == end && (s.end == end || (s.promptq && s.end <= s.prompt && s.end >= end)) && !s.staged,
++            "history: invalid Q");
++    int f = (end / 64) * 4, n = f + end % 64, slot = (steps - 1) % 34, pages = (end + 63) / 64;
++    if (steps == 1) {
++        ck(cudaMemsetAsync(s.w->ring34, 0, sizeof(s.w->ring34), s.stream));
++    }
++    logits<true><<<dim3((n + 7) / 8, G), 256, 0, s.stream>>>(s.w, f, n, 0);
++    take_snapshot<<<G, 256, n * 4, s.stream>>>(s.w, f, n, pages, slot);
++    signals<<<G, 256, 0, s.stream>>>(s.w, slot, pages, steps >= 34);
++    ck(cudaGetLastError());
++    float x[G][2];
++    ck(cudaMemcpyAsync(x, s.w->change, sizeof(x), cudaMemcpyDeviceToHost, s.stream));
++    ck(cudaStreamSynchronize(s.stream));
++    double js = 0;
++    for (auto& v : x) {
++        require(std::abs(v[1] - 1.f) < .00005f, "history: mass");
++        js += double(v[0]) / G;
++    }
++    return js;
++}
++namespace {
++__global__ void aggregate_history(Work* w, U cycle, int pages) {
++    int i = threadIdx.x, p = blockIdx.x;
++    __shared__ float tmp[8];
++    if (p < pages) {
++        float v = i < G ? w->imp[sample_head(i, cycle)][p] : 0.f;
++        float x = block<false>(v, tmp);
++        if (!i)
++            w->rank[p] = x;
++    } else {
++        float v = 0;
++        for (int g = 0; g < G; g++) {
++            float x = w->o[sample_head(g, cycle)][i];
++            v = fmaf(x, x, v);
++        }
++        float norm = block<false>(v, tmp);
++        if (!i)
++            w->rank[pages] = norm;
++    }
++}
++} // namespace
++double history_sample(U end, U cycle, float* out) {
++    require(end == valid() && (s.end == end || (s.promptq && s.end <= s.prompt && s.end >= end)) && !s.staged &&
++                end / 64 <= P,
++            "history: invalid sample");
++    int m = end / 64, f = m * 4, n = f + end % 64;
++    logits<true><<<dim3((n + 7) / 8, G), 256, 0, s.stream>>>(s.w, f, n, cycle);
++    attention<true><<<G, 256, n * 4, s.stream>>>(s.w, f, n, cycle);
++    impact<true><<<dim3(m, G), 256, 0, s.stream>>>(s.w, f, cycle);
++    aggregate_history<<<m + 1, 256, 0, s.stream>>>(s.w, cycle, m);
++    ck(cudaGetLastError());
++    ck(cudaMemcpyAsync(out, s.w->rank, (m + 1) * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
++    ck(cudaStreamSynchronize(s.stream));
++    float norm = out[m];
++
++    return std::max(1.e-12, double(norm));
++}
++
++void score(U end, float* out) {
++    require(valid() == end && s.end == end && !s.staged, "ReadOnly: stale query");
++    int f = (end / 64) * 4, n = f + end % 64;
++    require(s.screened == end && end > 0, "screen overlap requires same end");
++    s.screened = 0;
++    logits<false><<<dim3((n + 7) / 8, H), 256, 0, s.stream>>>(s.w, f, n, s.screen_cycle);
++    attention<false><<<H, 256, n * 4, s.stream>>>(s.w, f, n, 0);
++    impact<false><<<dim3(f / 4, H), 256, 0, s.stream>>>(s.w, f, 0);
++    rank_pages<<<f / 4, 256, 0, s.stream>>>(s.w);
++    ck(cudaGetLastError());
++    ck(cudaMemcpyAsync(out, s.w->rank, f / 4 * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
++    ck(cudaStreamSynchronize(s.stream));
++    if (end % 64)
++        out[f / 4] = 0;
++}
++double screen(U end, const unsigned char* live, U cycle, U steps, double& js) {
++    require(valid() == end && s.end == end && !s.staged, "ReadOnly: stale mini-probe");
++    int f = (end / 64) * 4, n = f + end % 64;
++    ck(cudaMemcpyAsync(s.w->mask, live, (end + 63) / 64, cudaMemcpyHostToDevice, s.stream));
++    int slot = (steps - 1) % 34, pages = (end + 63) / 64;
++    if (steps == 1)
++        ck(cudaMemsetAsync(s.w->ring34, 0, sizeof(s.w->ring34), s.stream));
++    logits<true><<<dim3((n + 7) / 8, G), 256, 0, s.stream>>>(s.w, f, n, 0);
++    take_snapshot<<<G, 256, n * 4, s.stream>>>(s.w, f, n, pages, slot);
++    signals<<<G, 256, 0, s.stream>>>(s.w, slot, pages, steps >= 34);
++    s.screened = end;
++    s.screen_cycle = cycle;
++    if (cycle)
++        logits<true><<<dim3((n + 7) / 8, G), 256, 0, s.stream>>>(s.w, f, n, cycle);
++    pieces<<<dim3(Tiles, G), 256, 0, s.stream>>>(s.w, f, n, cycle);
++    combine<<<G, 256, 0, s.stream>>>(s.w);
++    ck(cudaGetLastError());
++    float host[G][4];
++    float change[G][2];
++    ck(cudaMemcpyAsync(change, s.w->change, sizeof(change), cudaMemcpyDeviceToHost, s.stream));
++
++    ck(cudaMemcpyAsync(host, s.w->err, sizeof(host), cudaMemcpyDeviceToHost, s.stream));
++    ck(cudaStreamSynchronize(s.stream));
++
++    js = 0.;
++    for (auto& row : change) {
++        require(std::abs(row[1] - 1.f) < .00005f, "drift: mass sum");
++        js += double(row[0]) / G;
++    }
++    require(std::isfinite(js), "drift: non-finite");
++    double num = 0, den = 0;
++    for (auto& x : host) {
++        num += x[0];
++        den += x[1];
++    }
++    require(std::isfinite(num + den) && num >= 0 && den > 0, "ReadOnly: mini-probe invalid");
++    return num / den;
++}
++double loss(U end, const unsigned char* mask, double* out, U cycle) {
++    int f = (end / 64) * 4, n = f + end % 64;
++    ck(cudaMemcpyAsync(s.w->mask, mask, (end + 63) / 64, cudaMemcpyHostToDevice, s.stream));
++    check_sets<<<H, 256, n * 5, s.stream>>>(s.w, f, n);
++    ck(cudaGetLastError());
++    float host[H][4];
++    ck(cudaMemcpyAsync(host, s.w->err, sizeof(host), cudaMemcpyDeviceToHost, s.stream));
++    ck(cudaStreamSynchronize(s.stream));
++    for (int j = 0; j < 4; j++) {
++        out[j] = 0;
++        for (auto& row : host)
++            out[j] += row[j];
++        require(std::isfinite(out[j]) && out[j] >= 0, "ReadOnly: invalid set loss");
++    }
++    require(out[3] > 0, "ReadOnly: zero full output");
++    double num = 0, den = 0;
++    for (int g = 0; g < G; ++g) {
++        int h = sample_head(g, cycle);
++        num += host[h][0];
++        den += host[h][3];
++    }
++    require(den > 0, "ReadOnly: zero sample output");
++    return num / den;
++}
++
++} // namespace q4_readonly
+diff --git a/engine/src/poly/readonly/probe.hpp b/engine/src/poly/readonly/probe.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b984b66dcadf6024591718d5a68e43f83bf0a5e
+--- /dev/null
++++ b/engine/src/poly/readonly/probe.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include <cuda_runtime_api.h>
++#include <cstdint>
++namespace q4_readonly {
++using U = std::uint32_t;
++void release() noexcept;
++void reset(U prompt);
++void review(U begin, U through);
++double pre_signal(U end, U steps);
++double history_sample(U end, U cycle, float* out);
++// Contiguous post-RoPE Q [n,16,256], K and V [n,2,256] from the same CUDA stream.
++bool control_at(U end);
++void commit(U begin, U end, bool force);
++U valid();
++void score(U end, float* impact);
++double screen(U end, const unsigned char* live, U cycle, U steps, double& js);
++double loss(U end, const unsigned char* mask, double* out, U cycle);
++} // namespace q4_readonly
+diff --git a/engine/src/poly/readonly/probe_test.cpp b/engine/src/poly/readonly/probe_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9de8a8709b50efc332cce108d79fe4a20dce0797
+--- /dev/null
++++ b/engine/src/poly/readonly/probe_test.cpp
+@@ -0,0 +1,76 @@
++#include "readonly.hpp"
++#include "probe.hpp"
++#include <cuda_runtime.h>
++
++using namespace q4_readonly;
++static void cuda_check(cudaError_t err) {
++    if (err != cudaSuccess)
++        throw std::runtime_error(cudaGetErrorString(err));
++}
++int main() {
++    int device = 0, smem = 0;
++    if (cudaGetDevice(&device) != cudaSuccess)
++        return 77;
++    cuda_check(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
++    if (smem < 82304)
++        return 77;
++    // Every key is zero. A page of constant values is represented exactly,
++    // so every attention result is the arithmetic mean over causal rows.
++    float *q, *k, *v;
++    constexpr U size = 128 * 512;
++    cuda_check(cudaMalloc(&q, 8 * size * sizeof(float)));
++    cuda_check(cudaMalloc(&k, size * sizeof(float)));
++    cuda_check(cudaMalloc(&v, size * sizeof(float)));
++    cuda_check(cudaMemset(q, 0, 8 * size * sizeof(float)));
++    cuda_check(cudaMemset(k, 0, size * sizeof(float)));
++    auto stage = [&](U rows, float a, float b = 0.f) {
++        std::vector<float> values(rows * 512, a);
++        if (rows > 64)
++            std::fill(values.begin() + 64 * 512, values.end(), b);
++        cuda_check(cudaMemcpy(v, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice));
++        for (int l = 0; l < 10; ++l)
++            capture(l, rows, q, k, v, nullptr);
++    };
++    {
++        Session session(std::vector<std::int32_t>(192, 7), 256, 1024);
++        stage(64, 1.f);
++        session.commit(0, 64);
++        stage(128, 3.f, 6.f);
++        session.commit(64, 192);
++        // At t=128 the future third page must not affect the first sample.
++        // The first two pages have symmetric loss until the raw tail opens.
++        check(session.policy.history[0].seen && session.policy.history[2].seen, "missing prefill sample");
++        review(64, 128);
++        float influence[3];
++        const double norm = history_sample(128, 0, influence);
++        check(std::abs(influence[0] / norm - .25) < 1.e-5 && std::abs(influence[1] / norm - .25) < 1.e-5,
++              "non-causal prefill or incorrect normalized influence");
++        review(64, 0);
++        session.control = true;
++        stage(1, 200.f);
++        session.commit(192, 193);
++        check(control_at(193) && !valid(), "control row used as a query");
++        session.control = false;
++        stage(1, 4.f);
++        session.commit(193, 194);
++        // Only 193 rows are eligible. Drop the page with value 6 from
++        // the current set and the page with value 3 from the local set.
++        unsigned char mask[] = {7, 5, 6, 7};
++        double js = 0, err[4];
++        const unsigned char live[] = {1, 1, 0, 1};
++        double proxy = screen(194, live, 3, 1, js);
++        float scores[4];
++        score(194, scores);
++        const double subset = loss(194, mask, err, 3);
++        const double full = 644. / 193, expected = std::pow((260. / 129 - full) / full, 2);
++        check(std::abs(proxy - expected) < 1.e-5 && std::abs(proxy - subset) < 1.e-5, "sampled error");
++        check(std::abs(err[0] / err[3] - expected) < 1.e-5 && err[2] / err[3] < 1.e-8, "joint error");
++        check(scores[2] > scores[1] && scores[3] == 0, "drop-one ranking");
++        session.finish();
++    }
++    check(!active, "session leaked");
++    cuda_check(cudaFree(q));
++    cuda_check(cudaFree(k));
++    cuda_check(cudaFree(v));
++    return 0;
++}
+diff --git a/engine/src/poly/readonly/readonly.cpp b/engine/src/poly/readonly/readonly.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2a7700dc6e87c56dcafd66e14bf2aa4c0e397b9
+--- /dev/null
++++ b/engine/src/poly/readonly/readonly.cpp
+@@ -0,0 +1,112 @@
++#include "readonly.hpp"
++#include "probe.hpp"
++
++namespace q4_readonly {
++Session::Session(const std::vector<std::int32_t>& ids, U tokens, U reserve) {
++    check(!active && !ids.empty() && ids.size() < tokens,
++          "ReadOnly needs a fresh prompt below the resident budget");
++    prompt = review_end = U(ids.size());
++    budget = tokens / PageSize;
++    capacity = tokens + reserve;
++    // Exclude the Qwen4 end-of-message and assistant generation prefix
++    // from prompt observations. For raw token streams review the entire prompt.
++    constexpr int suffix[] = {248046, 198, 248045, 74455, 198, 248068};
++    if (prompt >= 6 && std::equal(suffix, suffix + 6, ids.end() - 6))
++        review_end -= 6;
++    try {
++        reset(prompt);
++        route::init();
++    } catch (...) {
++        route::release();
++        release();
++        throw;
++    }
++    active = this;
++}
++
++Session::~Session() {
++    active = nullptr;
++    route::release();
++    release();
++}
++void Session::finish() {
++    route::verify();
++}
++
++// Query only the sealed prefix plus its raw partial page. Prompt observations
++// update eviction history without changing the model's KV view or logits.
++void Session::observe(U end, bool prefill) {
++    bool boundary = false;
++    if (prefill || end < capacity) {
++        const double js = pre_signal(end, ++pre_steps);
++        boundary = pre_steps >= 34 && detector.observe(js);
++    }
++    const U n = end / PageSize;
++    if (end % 4 == 0 && n >= 2) {
++        std::vector<float> impact(n + 1);
++        double norm = history_sample(end, samples++ % 8, impact.data());
++        check(norm > 0 && std::isfinite(norm), "ReadOnly invalid sample norm");
++        for (U p = 0; p < n; ++p)
++            policy.history[p].add(double(impact[p]) / norm);
++    }
++    if (boundary)
++        policy.boundary(end);
++}
++void Session::commit(U begin, U end) {
++    check(end <= prompt || (begin >= prompt && end == begin + 1), "ReadOnly requires single-token decode");
++    q4_readonly::commit(begin, end, control);
++    if (end <= prompt) {
++        for (U t = std::max(128u, begin + 1); t <= std::min(end, review_end); ++t) {
++            review(begin, t);
++            observe(t, true);
++        }
++        review(begin, 0);
++        if (end == prompt) {
++            policy.boundary(end);
++            pre_steps = samples = 0;
++            detector = {};
++        }
++    } else if (!control)
++        observe(end, false);
++}
++
++Pages Session::select(U end, const Pages& live, bool pressure) {
++    if (end <= prompt)
++        return {};
++    const U n = (end + PageSize - 1) / PageSize;
++    if (!pressure && (live.size() >= n || control_at(end)))
++        return {};
++    auto mask = Policy::current(live, n, budget);
++    if (control_at(end)) {
++        policy.energy = 0;
++        return policy.trim(live, budget);
++    }
++    check(valid() == end, "ReadOnly stale query");
++    if (!checks)
++        detector = {};
++    const U cycle = checks % 8;
++    double js = 0;
++    const double proxy = screen(end, mask.data(), cycle, ++checks, js);
++    const bool alert = checks >= 34 && detector.observe(js);
++    if (alert)
++        policy.boundary(end);
++    if (!policy.scan(pressure, alert, checks, proxy))
++        return {};
++
++    std::vector<float> impact(n);
++    score(end, impact.data());
++    const U cold = policy.propose(mask, impact, budget);
++    double err[4];
++    double subset = loss(end, mask.data(), err, cycle);
++    check(std::abs(subset - proxy) < 1.e-7 + .002 * subset, "ReadOnly matched-head error mismatch");
++    const auto chosen = policy.accept(pressure, alert, cold, err[0] / err[3], err[1] / err[3], err[2] / err[3]);
++    Pages out;
++    if (chosen) {
++        for (U p = 0; p < n; ++p)
++            if (mask[p] & chosen)
++                out.push_back(p);
++        check(out.size() == budget && out.front() == 0 && out.back() == n - 1, "ReadOnly proposal invariant");
++    }
++    return out;
++}
++} // namespace q4_readonly
+diff --git a/engine/src/poly/readonly/readonly.hpp b/engine/src/poly/readonly/readonly.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6571ccace2e690f906194adcf79501e39c2103bb
+--- /dev/null
++++ b/engine/src/poly/readonly/readonly.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++#include "policy.hpp"
++#include <cuda_runtime_api.h>
++
++namespace q4_readonly {
++// Only the eager, one-shot CLI constructs a scope. The engine and its
++// memory manager call these hooks synchronously on that same thread.
++struct Session {
++    U prompt = 0, review_end = 0, budget = 0, capacity = 0;
++    U pre_steps = 0, samples = 0, checks = 0;
++    bool control = false;
++    Detector detector;
++    Policy policy;
++    Session(const std::vector<std::int32_t>& ids, U tokens, U reserve);
++    ~Session();
++    Session(const Session&) = delete;
++    Session& operator=(const Session&) = delete;
++    void finish();
++    void observe(U end, bool prefill);
++    void commit(U begin, U end);
++    Pages select(U end, const Pages& live, bool pressure);
++};
++inline thread_local Session* active = nullptr;
++
++void capture(int layer, int rows, const float* q, const float* k, const float* v, cudaStream_t stream);
++
++namespace route {
++constexpr int Blocks = 576, Orig = 512, Width = 32, Fixed = Orig - Width, Near = Blocks - Fixed, N = Near + 32;
++extern thread_local int *ids, *count;
++void init();
++void verify();
++void release() noexcept;
++void refine(const float* score, const float* q, const int8_t* k, const uint16_t* ks, const int8_t* v,
++            const uint16_t* vs, int pitch, int* out, int* oc, int valid, cudaStream_t stream);
++} // namespace route
++} // namespace q4_readonly
+diff --git a/engine/src/poly/readonly/route.cu b/engine/src/poly/readonly/route.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..d87c4aa763564703b3bdb2bf8706750c573fbe9f
+--- /dev/null
++++ b/engine/src/poly/readonly/route.cu
+@@ -0,0 +1,241 @@
++#include "readonly.hpp"
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include <cub/block/block_radix_sort.cuh>
++#include <stdexcept>
++namespace q4_readonly::route {
++static_assert(N == 128 && Near == 96 && Blocks == 576);
++struct Work {
++    int raw[4 * Blocks + 4], size;
++    int rank[Blocks]; // physical quartet in descending QSA order
++    alignas(16) float sub[16][N][256];
++    float mx[16][N], z[16][N], value[64][Near];
++    int bad;
++};
++static thread_local Work* p = nullptr;
++thread_local int *ids = nullptr, *count = nullptr;
++static void ck(cudaError_t e) {
++    if (e != cudaSuccess)
++        throw std::runtime_error(cudaGetErrorString(e));
++}
++void init() {
++    ck(cudaMalloc(reinterpret_cast<void**>(&p), sizeof(Work)));
++    ck(cudaMemset(&p->bad, 0, sizeof(int)));
++    ids = p->raw;
++    count = &p->size;
++}
++void release() noexcept {
++    if (p)
++        cudaFree(p);
++    p = nullptr;
++    ids = count = nullptr;
++}
++void verify() {
++    int bad = 0;
++    ck(cudaMemcpy(&bad, &p->bad, sizeof(int), cudaMemcpyDeviceToHost));
++    if (bad)
++        throw std::runtime_error("ReadOnly QSA shortlist invariant");
++}
++__device__ __forceinline__ float sum(float v) {
++#pragma unroll
++    for (int i = 16; i > 0; i >>= 1)
++        v += __shfl_xor_sync(0xffffffff, v, i);
++    return v;
++}
++__device__ __forceinline__ float high(float v) {
++#pragma unroll
++    for (int i = 16; i > 0; i >>= 1)
++        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, i));
++    return v;
++}
++// Sort only the learned shortlist. Preserve ties in the model's native order.
++__global__ void shortlist(Work* w, const float* sc, int valid) {
++    using Sort = cub::BlockRadixSort<unsigned, 192, 3, int>;
++    __shared__ typename Sort::TempStorage tmp;
++    unsigned key[3];
++    int id[3];
++#pragma unroll
++    for (int i = 0; i < 3; i++) {
++        int j = threadIdx.x * 3 + i, r = w->raw[4 * j];
++        if ((r & 3) || r < 0 || r / 4 >= valid / 4 || w->size != 4 * Blocks + valid % 4) {
++            atomicAdd(&w->bad, 1);
++            r = 0;
++            w->raw[4 * j] = 0;
++        }
++        id[i] = r >> 2;
++        key[i] = __float_as_uint(fmaxf(0.f, sc[id[i]]));
++    }
++    Sort(tmp).SortDescending(key, id);
++#pragma unroll
++    for (int i = 0; i < 3; i++)
++        w->rank[threadIdx.x * 3 + i] = id[i];
++}
++// One warp per (head,quartet), using the same rotated float Q and Q8_0 KV as attention.
++__global__ void partial(Work* w, const float* __restrict__ q, const int8_t* __restrict__ k,
++                        const uint16_t* __restrict__ ks, const int8_t* __restrict__ v,
++                        const uint16_t* __restrict__ vs, int pitch) {
++    int j = blockIdx.x, h = (threadIdx.x >> 5) + 8 * blockIdx.y, lane = threadIdx.x & 31;
++    int b = w->rank[j < Near ? Fixed + j : j - Near], col = (h >> 3) * 256 + lane * 8;
++    float a[4];
++    float m = -INFINITY;
++    const float* qq = q + h * 256 + lane * 8;
++    float4 x0 = *(const float4*)qq, x1 = *(const float4*)(qq + 4);
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++        int off = (b * 4 + i) * pitch + col;
++        uint2 t = *(const uint2*)(k + off);
++        const int8_t* c = (const int8_t*)&t;
++        float z = x0.x * c[0] + x0.y * c[1] + x0.z * c[2] + x0.w * c[3] + x1.x * c[4] + x1.y * c[5] +
++                  x1.z * c[6] + x1.w * c[7];
++        a[i] = sum(z * __half2float(__ushort_as_half(ks[off >> 5]))) * 0.0625f;
++        m = fmaxf(m, a[i]);
++    }
++    float r[8] = {}, z = 0;
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++        int off = (b * 4 + i) * pitch + col;
++        uint2 t = *(const uint2*)(v + off);
++        const int8_t* c = (const int8_t*)&t;
++        float f = __expf(a[i] - m);
++        z += f;
++        f *= __half2float(__ushort_as_half(vs[off >> 5]));
++#pragma unroll
++        for (int d = 0; d < 8; d++)
++            r[d] = fmaf(f, float(c[d]), r[d]);
++    }
++    float4* out = (float4*)w->sub[h][j];
++    out[2 * lane] = make_float4(r[0], r[1], r[2], r[3]);
++    out[2 * lane + 1] = make_float4(r[4], r[5], r[6], r[7]);
++    if (!lane) {
++        w->mx[h][j] = m;
++        w->z[h][j] = z;
++    }
++}
++// Estimate deletion error within 96 boundary quartets and 32 high-scoring anchors.
++// Four CTAs per head each reduce a disjoint stripe of the 256 output coordinates.
++__global__ void impact(Work* w) {
++    int h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    __shared__ float scale[N], mass[N], split[8][64], center[64];
++    float m = -INFINITY;
++#pragma unroll
++    for (int j = lane; j < N; j += 32)
++        m = fmaxf(m, w->mx[h][j]);
++    m = high(m);
++    float z = 0;
++#pragma unroll
++    for (int j = lane; j < N; j += 32)
++        z += __expf(w->mx[h][j] - m) * w->z[h][j];
++    z = sum(z);
++    if (tid < N) {
++        float s = __expf(w->mx[h][tid] - m) / z;
++        scale[tid] = s;
++        mass[tid] = s * w->z[h][tid];
++    }
++    __syncthreads();
++    int d = blockIdx.x * 64 + lane * 2;
++    {
++        float2 acc = {};
++#pragma unroll 4
++        for (int j = warp; j < N; j += 8) {
++            float2 x = *(float2*)(&w->sub[h][j][d]);
++            acc.x += scale[j] * x.x;
++            acc.y += scale[j] * x.y;
++        }
++        *(float2*)(split[warp] + lane * 2) = acc;
++        __syncthreads();
++        if (tid < 64) {
++            float y = 0;
++#pragma unroll
++            for (int l = 0; l < 8; l++)
++                y += split[l][tid];
++            center[tid] = y;
++        }
++        __syncthreads();
++    }
++    float2 O = {};
++    O = *(float2*)(center + lane * 2);
++#pragma unroll 3
++    for (int j = warp; j < Near; j += 8) {
++        float2 x = *(float2*)(&w->sub[h][j][d]);
++        float a = mass[j], f = scale[j], u = f * x.x - a * O.x, v = f * x.y - a * O.y;
++        float err = sum(u * u + v * v);
++        {
++            float z0 = fmaxf(1.f - a, 1.e-5f);
++            err /= z0 * z0;
++        }
++        if (lane == 0)
++            w->value[4 * h + blockIdx.x][j] = err;
++    }
++}
++// Stable rank inside the ambiguous band. Preserve native compact order, tail and count.
++__global__ void emit(Work* w, int* out, int* count, int valid) {
++    int i = threadIdx.x;
++    __shared__ float val[Near];
++    __shared__ int flags[328], offset[18];
++    if (i < Near) {
++        float v = 0;
++#pragma unroll
++        for (int h = 0; h < 64; h++)
++            v += w->value[h][i];
++        if (!isfinite(v))
++            atomicAdd(&w->bad, 1);
++        val[i] = v;
++    }
++    if (i < 328)
++        flags[i] = 0;
++    __syncthreads();
++    bool take = i < Fixed;
++    if (!take) {
++        int r = 0, t = i - Fixed;
++        float v = val[t];
++#pragma unroll 8
++        for (int j = 0; j < Near; j++)
++            r += int(val[j] > v || (val[j] == v && j < t));
++        take = r < Width;
++    }
++    if (take) {
++        int b = w->rank[i];
++        atomicOr((unsigned*)(flags + (b >> 5)), 1u << (b & 31));
++    }
++    int lane = i & 31, warp = i >> 5;
++    __syncthreads();
++    if (!i)
++        *count = 4 * Orig + valid % 4;
++    int b = w->raw[4 * i] >> 2;
++    unsigned mask = __ballot_sync(0xffffffff, (flags[b >> 5] >> (b & 31)) & 1);
++    if (!lane)
++        offset[warp] = __popc(mask);
++    __syncthreads();
++    if (!i) {
++        int n = 0;
++        for (int j = 0; j < 18; j++) {
++            int c = offset[j];
++            offset[j] = n;
++            n += c;
++        }
++        if (n != Orig) {
++            atomicAdd(&w->bad, 1);
++            *count = 0;
++        }
++    }
++    __syncthreads();
++    if ((mask >> lane) & 1) {
++        int r = offset[warp] + __popc(mask & ((1u << lane) - 1));
++        if (r < Orig)
++            reinterpret_cast<int4*>(out)[r] = make_int4(b * 4, b * 4 + 1, b * 4 + 2, b * 4 + 3);
++    }
++    if (i < valid % 4)
++        out[4 * Orig + i] = valid / 4 * 4 + i;
++}
++void refine(const float* score, const float* q, const int8_t* k, const uint16_t* ks, const int8_t* v,
++            const uint16_t* vs, int pitch, int* out, int* oc, int valid, cudaStream_t stream) {
++    if (!k || !ks || !v || !vs || valid > 41984 || valid / 4 < Blocks || (pitch && pitch % 32))
++        throw std::logic_error("route geometry");
++    shortlist<<<1, 192, 0, stream>>>(p, score, valid);
++    partial<<<dim3(N, 2), 256, 0, stream>>>(p, q, k, ks, v, vs, pitch ? pitch : 512);
++    impact<<<dim3(4, 16), 256, 0, stream>>>(p);
++
++    emit<<<1, 576, 0, stream>>>(p, out, oc, valid);
++    ck(cudaPeekAtLastError());
++}
++} // namespace q4_readonly::route
