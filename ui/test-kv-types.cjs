@@ -32,6 +32,7 @@ module.exports=async({browser,base,info})=>{
   await field('KvTypeK').selectOption('sk4v4');
   assert.deepEqual(await pair(),['sk4v4','sk4v4'],'selecting SealKV on K syncs V to the same SealKV mode');
   assert.equal(await page.locator('[data-llamacpp-sealkv-note]').isVisible(),true,'SealKV note is visible when SealKV is selected');
+  assert.match(await page.locator('[data-llamacpp-sealkv-note]').innerText(), /KVMem/);
   // Model health probe advertising MTP must not re-enable speculation while SealKV is active.
   await page.route('**/api/launcher/inspect-model',route=>route.fulfill({json:{schema_version:1,status:'ready',can_start:true,
    model:{architecture:'qwen35moe',mtp:'present'},features:{mtp:'present'},checks:[]}}));

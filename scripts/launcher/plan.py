@@ -299,6 +299,7 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             p['KvType'] = 'bf16'
     p['KvType'] = p.get('KvType') or ('int8' if backend == 'ninfer' else 'q8_0')
     argv = [p['Worker']]
+    is_sealkv = False
 
     def pair(flag, value):
         if value is not None:
@@ -392,21 +393,26 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
                 raise ValueError(f'Cannot mix floating-point and quantized K/V in llama.cpp (K={k}, V={v}). '
                                  'Choose q8_0, q5_0 or q4_0 for both caches, or use f16 or f32 for both.')
         for flag, value in [('-m', p['Model']), ('--host', p['ListenHost']), ('--port', p['Port']),
-            ('-c', p['Context']), ('-n', p['MaxTokens'] or -1), ('--kvmem-budget', p['Budget']),
-            ('--kvmem-gen-reserve', p['Reserve']), ('-b', p['Prefill']), ('-ub', physical_prefill)]:
+                            ('-c', p['Context']), ('-n', p['MaxTokens'] or -1)]:
             pair(flag, value)
-        for flag, key in [('--kvmem-sink-tokens', 'SinkTokens'), ('--kvmem-recent-tokens', 'RecentTokens')]:
-            if tokens['sources'][key] == 'explicit':
-                pair(flag, p[key])
+        if not is_sealkv:
+            pair('--kvmem-budget', p['Budget'])
+            pair('--kvmem-gen-reserve', p['Reserve'])
+        pair('-b', p['Prefill'])
+        pair('-ub', physical_prefill)
         if is_sealkv:
             pair('--sealkv', k)
-        elif {'KvTypeK', 'KvTypeV'} & supplied.keys():
-            pair('--cache-type-k', k)
-            pair('--cache-type-v', v)
         else:
-            pair('--kv-dtype', p['KvType'])
-        pair('--kvmem-host-mib', p['HostMiB'])
-        pair('--kvmem-sessions', p['RetainedSessions'])
+            for flag, key in [('--kvmem-sink-tokens', 'SinkTokens'), ('--kvmem-recent-tokens', 'RecentTokens')]:
+                if tokens['sources'][key] == 'explicit':
+                    pair(flag, p[key])
+            if {'KvTypeK', 'KvTypeV'} & supplied.keys():
+                pair('--cache-type-k', k)
+                pair('--cache-type-v', v)
+            else:
+                pair('--kv-dtype', p['KvType'])
+            pair('--kvmem-host-mib', p['HostMiB'])
+            pair('--kvmem-sessions', p['RetainedSessions'])
         if 'Concurrency' in supplied:
             pair('--parallel', p['Concurrency'])
         if 'ThinkingBudget' in supplied:
@@ -449,22 +455,25 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         argv.append('--no-thinking' if backend == 'ninfer' else '--no-think')
     if p['ThinkingMode'] == 'on':
         argv.append('--thinking' if backend == 'ninfer' else '--enable-thinking')
-    argv.append('--kvmem')
-    if p['CacheMinTokens']:
-        pair('--kvmem-cache-min-tokens', p['CacheMinTokens'])
-    if backend == 'llamacpp':
-        pair('--kvmem-block-tokens', tokens['block_tokens'])
-        if p['MtpDrafts']:
-            pair('--spec-type', 'draft-mtp' if p['SpeculativeMode'] == 'mtp' else 'draft-dflash')
-            pair('--spec-draft-n-max', p['MtpDrafts'])
-            if p.get('DraftModel'):
-                pair('--spec-draft-model', p['DraftModel'])
-    if p.get('DiskPath'):
-        pair('--kvmem-disk-path', p['DiskPath'])
-        pair('--kvmem-disk-mib', p['DiskMiB'])
-    argv += scoring_args(supplied)
-    if backend == 'llamacpp' and strategy(p) == 'layerwise' and p['SpeculativeMode'] == 'mtp':
-        pair('--kvmem-mtp-state', 'replay')
+    if is_sealkv:
+        argv.append('--no-kvmem')
+    else:
+        argv.append('--kvmem')
+        if p['CacheMinTokens']:
+            pair('--kvmem-cache-min-tokens', p['CacheMinTokens'])
+        if backend == 'llamacpp':
+            pair('--kvmem-block-tokens', tokens['block_tokens'])
+            if p['MtpDrafts']:
+                pair('--spec-type', 'draft-mtp' if p['SpeculativeMode'] == 'mtp' else 'draft-dflash')
+                pair('--spec-draft-n-max', p['MtpDrafts'])
+                if p.get('DraftModel'):
+                    pair('--spec-draft-model', p['DraftModel'])
+        if p.get('DiskPath'):
+            pair('--kvmem-disk-path', p['DiskPath'])
+            pair('--kvmem-disk-mib', p['DiskMiB'])
+        argv += scoring_args(supplied)
+        if backend == 'llamacpp' and strategy(p) == 'layerwise' and p['SpeculativeMode'] == 'mtp':
+            pair('--kvmem-mtp-state', 'replay')
     llama_gpu_backend = None
     llama_monitor_devices = []
     llama_rocm_root = None
@@ -510,6 +519,8 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             raise ValueError('This llama.cpp worker is an NVIDIA CUDA build; select an NVIDIA GPU.')
         use_hip = worker_is_hip or bool(p.get('RocmPath')) or gpu_is_hip_uuid or gpu_is_ordinal
         if use_hip:
+            if is_sealkv:
+                raise ValueError('llama.cpp SealKV requires CUDA SM80+ and is unavailable on AMD HIP.')
             if len(gpu_ids) != 1:
                 raise ValueError('llama.cpp AMD HIP currently supports a single GPU.')
             llama_gpu_backend = 'hip'

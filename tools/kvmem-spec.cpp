@@ -1,5 +1,6 @@
 #include "llama-kvmem-diag.h"
 #include "kvmem-spec.h"
+#include "ggml-sealkv.h"
 #include "kvmem/reasoning_loop.hpp"
 #include "../backends/llamacpp/src/llama-ext.h"
 #include "llama-kvmem-hooks.h"
@@ -53,6 +54,53 @@ ggml_type kvmem_parse_cache_type(const char * s, bool * ok) {
         *ok = false;
     }
     return GGML_TYPE_F16;
+}
+
+bool kvmem_cache_options::parse(const char * flag, const char * raw, ggml_type & k, ggml_type & v) {
+    const int mode = ggml_sealkv_mode_from_name(raw);
+    if (std::strcmp(flag, "--sealkv") == 0) {
+        if (mode < 0) {
+            fprintf(stderr, "unsupported --sealkv mode %s (want none|sk4v4|sk4v2|sk2v2)\n", raw);
+            return false;
+        }
+        seal = mode;
+        return true;
+    }
+    bool ok = true;
+    const auto type = mode > 0 ? GGML_TYPE_F16 : kvmem_parse_cache_type(raw, &ok);
+    if (!ok) {
+        fprintf(stderr, "unsupported cache type (want f16|f32|q8_0|q5_0|q4_0|sk4v4|sk4v2|sk2v2)\n");
+        return false;
+    }
+    const bool both = std::strcmp(flag, "--kv-dtype") == 0;
+    if (both || std::strcmp(flag, "-ctk") == 0 || std::strcmp(flag, "--cache-type-k") == 0) {
+        k = type;
+        key = mode > 0 ? mode : GGML_SEALKV_NONE;
+    }
+    if (both || std::strcmp(flag, "-ctv") == 0 || std::strcmp(flag, "--cache-type-v") == 0) {
+        v = type;
+        value = mode > 0 ? mode : GGML_SEALKV_NONE;
+    }
+    return true;
+}
+
+bool kvmem_cache_options::resolve(int32_t & mode, ggml_type & k, ggml_type & v) const {
+    mode = GGML_SEALKV_NONE;
+    for (int request : {seal, key, value}) {
+        if (request > 0) {
+            mode = request;
+        }
+    }
+    if (mode != GGML_SEALKV_NONE) {
+        for (int request : {seal, key, value}) {
+            if (request >= 0 && request != mode) {
+                fprintf(stderr, "incompatible SealKV options: choose one mode for both K and V\n");
+                return false;
+            }
+        }
+        k = v = GGML_TYPE_F16;
+    }
+    return true;
 }
 
 bool kvmem_cache_types_ok(ggml_type type_k, ggml_type type_v) {

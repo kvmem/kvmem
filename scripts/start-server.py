@@ -353,35 +353,40 @@ def main():
     env['LD_LIBRARY_PATH'] = library_path(binary, env)
     env['KVMEM_VISION_DEVICE'] = vision
     sealkv_modes = ('sk4v4', 'sk4v2', 'sk2v2')
-    seal_mode = args.sealkv if args.sealkv in sealkv_modes else None
+    seal_mode = args.kv if args.kv in sealkv_modes else None
+    if args.sealkv is not None:
+        if seal_mode and args.sealkv != seal_mode:
+            raise ValueError('conflicting --kv and --sealkv modes')
+        seal_mode = None if args.sealkv == 'none' else args.sealkv
     if args.cache_type_k in sealkv_modes or args.cache_type_v in sealkv_modes:
-        if args.cache_type_k != args.cache_type_v or args.cache_type_k not in sealkv_modes:
-            raise ValueError('SealKV requires identical --cache-type-k and --cache-type-v (sk4v4, sk4v2 or sk2v2)')
-        if seal_mode and seal_mode != args.cache_type_k:
-            raise ValueError(f'conflicting --sealkv {seal_mode} and --cache-type-k/v {args.cache_type_k}')
+        if args.cache_type_k != args.cache_type_v:
+            raise ValueError('SealKV requires identical --cache-type-k and --cache-type-v')
+        if args.sealkv == 'none' or (seal_mode and seal_mode != args.cache_type_k):
+            raise ValueError('conflicting SealKV modes')
         seal_mode = args.cache_type_k
-    if args.kv in sealkv_modes and seal_mode is None:
-        seal_mode = args.kv
+    elif seal_mode and (args.cache_type_k or args.cache_type_v):
+        raise ValueError('SealKV cannot be combined with ordinary K/V overrides')
 
     spec_type = 'none' if seal_mode else 'draft-mtp'
     argv = [str(binary), '-m', str(model), '--mmproj', str(mmproj),
             '--mmproj-offload' if vision == 'gpu' else '--no-mmproj-offload',
             '--image-max-tokens', str(image_tokens), '--host', host, '--port', str(port),
-            '-c', '262144', '-n', str(args.reserve),
-            '--kvmem-budget', str(args.budget), '--kvmem-gen-reserve', str(args.reserve),
-            '--kv-dtype', seal_mode or args.kv, '--spec-type', spec_type,
-            '--enable-thinking', '--reasoning-budget', '4096']
-    for flag, value in (
-        ('--kvmem-query-scorer', args.kvmem_query_scorer), ('--kvmem-score-agg', args.kvmem_score_agg),
-        ('--kvmem-graph-alpha', args.kvmem_graph_alpha), ('--kvmem-lrfu-lambda', args.kvmem_lrfu_lambda),
-        ('--kvmem-lrfu-top-frac', args.kvmem_lrfu_top_frac)):
-        if value is not None:
-            argv += [flag, str(value)]
-    if args.kvmem_lrfu is not None:
-        argv += ['--kvmem-lrfu' if args.kvmem_lrfu else '--no-kvmem-lrfu']
+            '-c', '262144', '-n', str(args.reserve)]
     if seal_mode:
-        argv += ['--sealkv', seal_mode]
+        argv += ['--no-kvmem', '--sealkv', seal_mode]
     else:
+        argv += ['--kvmem-budget', str(args.budget), '--kvmem-gen-reserve', str(args.reserve),
+                 '--kv-dtype', args.kv]
+    argv += ['--spec-type', spec_type, '--enable-thinking', '--reasoning-budget', '4096']
+    if not seal_mode:
+        for flag, value in (
+            ('--kvmem-query-scorer', args.kvmem_query_scorer), ('--kvmem-score-agg', args.kvmem_score_agg),
+            ('--kvmem-graph-alpha', args.kvmem_graph_alpha), ('--kvmem-lrfu-lambda', args.kvmem_lrfu_lambda),
+            ('--kvmem-lrfu-top-frac', args.kvmem_lrfu_top_frac)):
+            if value is not None:
+                argv += [flag, str(value)]
+        if args.kvmem_lrfu is not None:
+            argv += ['--kvmem-lrfu' if args.kvmem_lrfu else '--no-kvmem-lrfu']
         for flag, value in (('--cache-type-k', args.cache_type_k), ('--cache-type-v', args.cache_type_v)):
             if value is not None:
                 argv += [flag, value]
@@ -404,7 +409,7 @@ def main():
     if args.no_ui:
         argv += ['--no-ui']
     # These match server defaults; only emit caller overrides.
-    if args.kvmem_block_tokens is not None:
+    if not seal_mode and args.kvmem_block_tokens is not None:
         argv += ['--kvmem-block-tokens', str(args.kvmem_block_tokens)]
     for key, flag, value in (
         ('KVMEM_MTP_STATE', '--kvmem-mtp-state', mtp_state),
@@ -413,7 +418,7 @@ def main():
         ('SPEC_DRAFT_N_MAX', '--spec-draft-n-max', str(draft_max)),
         ('SPEC_KV_DTYPE', '--spec-kv-dtype', draft_kv),
     ):
-        if key in env:
+        if not seal_mode and key in env:
             argv += [flag, value]
     if args.chat_template_file is not None:
         template = args.chat_template_file.resolve()

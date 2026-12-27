@@ -30,7 +30,7 @@ def main():
         missing = pathlib.Path(directory) / 'missing.gguf'
         for argument in sys.argv[1:]:
             binary = pathlib.Path(argument).resolve(strict=True)
-            for kind in ['f16', 'f32', 'q8_0', 'q5_0', 'q4_0']:
+            for kind in ['f16', 'f32', 'q8_0', 'q5_0', 'q4_0', 'sk4v4', 'sk4v2', 'sk2v2']:
                 for args in [['--kv-dtype', kind], ['-ctk', kind, '-ctv', kind],
                              ['--cache-type-k', kind, '--cache-type-v', kind]]:
                     check(binary, args, 'failed to load model', missing)
@@ -40,6 +40,16 @@ def main():
                     check(binary, ['-ctk', k, '-ctv', v], 'failed to load model', missing)
                     count += 1
             cases = [
+                (['--sealkv', 'none', '--kv-dtype', 'q8_0'], 'failed to load model'),
+                (['--sealkv', 'sk4v4', '--kvmem'], 'failed to load model'),
+                (['--kvmem', '--sealkv', 'sk4v4'], 'failed to load model'),
+                (['--sealkv', 'none', '--kv-dtype', 'sk2v2'], 'incompatible SealKV'),
+                (['-ctk', 'sk4v4', '-ctv', 'sk4v2'], 'incompatible SealKV'),
+                (['--sealkv', 'sk2v2', '-ctk', 'f16'], 'incompatible SealKV'),
+                (['-ctk', 'sk4v4', '-ctv', 'q8_0'], 'incompatible SealKV'),
+                (['-ctv', 'q8_0', '-ctk', 'sk4v4'], 'incompatible SealKV'),
+                (['--sealkv', 'sk4v4', '--spec-type', 'draft-mtp'], 'SealKV does not support speculative'),
+
                 (['-ctk', 'f16', '-ctv', 'q4_0'], 'incompatible KV cache types'),
                 (['-ctk', 'q8_0', '-ctv', 'q4_0'], 'failed to load model'),
                 (['--cache-type-k', 'q8_0', '--cache-type-v', 'q4_0'], 'failed to load model'),

@@ -41,6 +41,14 @@ ggml_type kvmem_parse_cache_type(const char * s, bool * ok);
 // Quantized K/V may independently use q8_0, q5_0 or q4_0; no float/quantized mixing.
 bool kvmem_cache_types_ok(ggml_type type_k, ggml_type type_v);
 
+// Resolve both sides together so a SealKV option cannot silently replace the
+// opposite cache type. Unspecified sides retain the single-mode shorthand.
+struct kvmem_cache_options {
+    int seal = -1, key = -1, value = -1;
+    bool parse(const char * flag, const char * raw, ggml_type & k, ggml_type & v);
+    bool resolve(int32_t & mode, ggml_type & k, ggml_type & v) const;
+};
+
 struct kvmem_spec_session {
     kvmem::SpeculativeConfig config;
     std::shared_ptr<kvmem::SpeculativeTelemetry> telemetry = std::make_shared<kvmem::SpeculativeTelemetry>();

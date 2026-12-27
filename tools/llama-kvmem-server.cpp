@@ -1043,6 +1043,7 @@ int main(int argc, char ** argv) {
     const char * recent_source = "auto";
 
     json config_sources = json::object();
+    kvmem_cache_options cache_options;
     std::vector<std::pair<std::string, std::string>> config_inputs;
     std::string argument_source = "environment";
     try {
@@ -1211,53 +1212,14 @@ int main(int argc, char ** argv) {
                 : static_cast<uint64_t>(gb * 1024.0 * 1024.0 * 1024.0);
         } else if (eq(arg, "--kvmem-harvest-v")) {
             st.kparams.harvest_v = true;
-        } else if (eq(arg, "--sealkv")) {
-            const char * raw = need(arg);
-            const int mode = ggml_sealkv_mode_from_name(raw);
-            if (mode < 0) {
-                fprintf(stderr, "unsupported --sealkv mode %s (want none|sk4v4|sk4v2|sk2v2)\n", raw);
+        } else if (eq(arg, "--sealkv") || eq(arg, "--kv-dtype") || eq(arg, "-ctk") ||
+                   eq(arg, "--cache-type-k") || eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
+            if (!cache_options.parse(arg, need(arg), st.cache_type_k, st.cache_type_v)) {
                 return 1;
             }
-            st.sealkv_mode = mode;
-            if (mode != GGML_SEALKV_NONE) {
-                st.cache_type_k = GGML_TYPE_F16;
-                st.cache_type_v = GGML_TYPE_F16;
-            }
-        } else if (eq(arg, "--kv-dtype") || eq(arg, "-ctk") || eq(arg, "--cache-type-k")
-                   || eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
-            const char * raw = need(arg);
-            const int seal_mode = ggml_sealkv_mode_from_name(raw);
-            if (seal_mode > 0) {
-                if (st.sealkv_mode != GGML_SEALKV_NONE && st.sealkv_mode != seal_mode) {
-                    fprintf(stderr, "incompatible SealKV modes: %s vs %s\n",
-                            ggml_sealkv_mode_name(st.sealkv_mode), raw);
-                    return 1;
-                }
-                st.sealkv_mode = seal_mode;
-                st.cache_type_k = GGML_TYPE_F16;
-                st.cache_type_v = GGML_TYPE_F16;
-                if (eq(arg, "--kv-dtype")) {
-                    config_sources["--cache-type-k"] = argument_source;
-                    config_sources["--cache-type-v"] = argument_source;
-                }
-            } else {
-                bool ok = false;
-                const ggml_type t = kvmem_parse_cache_type(raw, &ok);
-                if (!ok) {
-                    fprintf(stderr, "unsupported cache type (want f16|f32|q8_0|q5_0|q4_0|sk4v4|sk4v2|sk2v2)\n");
-                    return 1;
-                }
-                if (eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
-                    st.cache_type_v = t;
-                } else if (eq(arg, "-ctk") || eq(arg, "--cache-type-k")) {
-                    st.cache_type_k = t;
-                } else {
-                    st.sealkv_mode = GGML_SEALKV_NONE;
-                    st.cache_type_k = t;
-                    st.cache_type_v = t;
-                    config_sources["--cache-type-k"] = argument_source;
-                    config_sources["--cache-type-v"] = argument_source;
-                }
+            if (eq(arg, "--kv-dtype")) {
+                config_sources["--cache-type-k"] = argument_source;
+                config_sources["--cache-type-v"] = argument_source;
             }
         } else if (eq(arg, "--spec-kv-dtype")) {
             bool ok = false;
@@ -1341,7 +1303,22 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+    if (!cache_options.resolve(st.sealkv_mode, st.cache_type_k, st.cache_type_v)) {
+        return 1;
+    }
     options.resolve();
+    if (st.sealkv_mode != GGML_SEALKV_NONE) {
+        if (options.parallel > 1) {
+            throw std::invalid_argument("SealKV requires --parallel 1");
+        }
+        if (st.spec_enabled) {
+            throw std::invalid_argument("SealKV does not support speculative decoding yet");
+        }
+        if (options.enabled) {
+            fprintf(stderr, "KVMEM_CONFIG SealKV uses the native KV cache, disabling KVMem retrieval\n");
+            options.enabled = false;
+        }
+    }
     if (!mcp_config.empty() && options.api_keys.empty() && host != "127.0.0.1" && host != "::1" && host != "localhost")
         throw std::invalid_argument("MCP on a non-loopback listener requires --api-key");
     sink_source = options.sink_tokens > 0 ? "explicit" : "auto";
@@ -1413,21 +1390,6 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) {
         fprintf(stderr, "invalid arguments (source=%s): %s\n", argument_source.c_str(), e.what());
         return 1;
-    }
-    // Validate before backend initialization and loading a potentially large model.
-    if (st.sealkv_mode != GGML_SEALKV_NONE) {
-        if (options.parallel > 1) {
-            fprintf(stderr, "KVMEM_STARTUP_ERROR SealKV (%s) requires --parallel 1\n",
-                    ggml_sealkv_mode_name(st.sealkv_mode));
-            return 1;
-        }
-        if (st.spec_enabled) {
-            fprintf(stderr, "KVMEM_STARTUP_ERROR SealKV (%s) does not support speculative decoding yet\n",
-                    ggml_sealkv_mode_name(st.sealkv_mode));
-            return 1;
-        }
-        st.kparams.enabled = false;
-        options.enabled    = false;
     }
     if (!kvmem_cache_types_ok(st.cache_type_k, st.cache_type_v)) {
         fprintf(stderr, "incompatible KV cache types: K=%s, V=%s; quantized K/V must both use q8_0, q5_0 or q4_0; "

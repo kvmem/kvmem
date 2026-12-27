@@ -1,0 +1,143 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index fd32c990318a2da5f4f808e6b12d61a54ae8f6bc..1ceeb2cb5694fb07c245439303a2ab36e4adcffc 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -516,11 +516,8 @@ std::vector<uint64_t> KvmemMemory::mandatory_at(uint64_t frontier, uint32_t rece
+     media.reserve(engine_.images_.size());
+     for (const auto& image : engine_.images_) media.push_back({image.at, int64_t(image.n)});
+     const uint32_t budget_blocks = selector_ ? selector_->budget_blocks() : options_.budget / block_tokens;
+-    // Pin only sink, recent, partial tail, and (if it fits remaining budget)
+-    // the latest image before `frontier`. Older images evict and recall as
+-    // normal blocks; selector_->media_ranges_ intentionally stays unset on
+-    // PolyStrata Legacy so query_fixed_blocks/constrain_media cannot re-expand
+-    // historical image groups or drop mandatory blocks on shared boundaries.
++    // Keep nearby images within budget. Leave selector media ranges unset
++    // so older images remain ordinary candidates at shared page boundaries.
+     return legacy_mandatory_pages(
+         frontier, block_tokens, budget_blocks, options_.sink / block_tokens, recent_pages, media);
+ }
+diff --git a/engine/src/poly/kvmem_media_policy.hpp b/engine/src/poly/kvmem_media_policy.hpp
+index eb10ddf4d406146d577b6d30e7695014aa2d727a..2a6b5db7d7398bcec443a83d0a4515502a2f6d66 100644
+--- a/engine/src/poly/kvmem_media_policy.hpp
++++ b/engine/src/poly/kvmem_media_policy.hpp
+@@ -17,13 +17,8 @@ struct LegacyMediaSpan {
+ 
+ // Compute the sorted, unique mandatory page IDs for PolyStrata Legacy at
+ // `frontier`. Reserves sink, any partial trailing page, and recent pages first
+-// (strictly capped at `budget_blocks`), then pins ONLY the latest image
+-// starting strictly before `frontier` if and only if all of its committed
+-// non-overlapping pages fit within the remaining block budget.
+-//
+-// Historical images older than the latest image are NOT pinned here; they
+-// remain ordinary recallable blocks so multi-turn vision sessions cannot
+-// exhaust `budget_blocks` or starve Query recall.
++// (strictly capped at budget_blocks), then considers committed image spans
++// newest first. The engine supplies images in row order.
+ inline std::vector<uint64_t> legacy_mandatory_pages(
+     uint64_t frontier,
+     uint32_t block_tokens,
+@@ -57,40 +52,37 @@ inline std::vector<uint64_t> legacy_mandatory_pages(
+     }
+     std::sort(required.begin(), required.end());
+ 
+-    // 4. Pin ONLY the latest image starting strictly before `frontier`, and
+-    //    only if its non-overlapping committed pages fit within remaining budget.
+-    const LegacyMediaSpan* latest = nullptr;
+-    for (const auto& image : images) {
+-        if (image.at < 0 || image.n <= 0 || uint64_t(image.at) >= frontier) continue;
+-        if (!latest || image.at >= latest->at) latest = &image;
+-    }
+-    if (latest && required.size() < budget_blocks) {
+-        const uint64_t img_begin = uint64_t(latest->at);
+-        const uint64_t img_n = uint64_t(latest->n);
+-        const uint64_t img_end = img_n > frontier - img_begin ? frontier : img_begin + img_n;
+-        const uint64_t first_page = img_begin / block_tokens;
+-        const uint64_t end_page = (img_end - 1) / block_tokens + 1;
+-        const uint64_t span_pages = end_page - first_page;
+-        if (span_pages <= budget_blocks) {
+-            const uint64_t remaining = uint64_t(budget_blocks) - uint64_t(required.size());
+-            uint64_t extra = 0;
+-            for (uint64_t page = first_page; page < end_page; ++page) {
+-                if (!std::binary_search(required.begin(), required.end(), page)) {
+-                    if (++extra > remaining) break;
+-                }
+-            }
+-            if (extra > 0 && extra <= remaining) {
+-                const size_t base_size = required.size();
+-                required.reserve(base_size + size_t(extra));
+-                for (uint64_t page = first_page; page < end_page; ++page) {
+-                    if (!std::binary_search(required.begin(),
+-                                            required.begin() + std::ptrdiff_t(base_size), page)) {
+-                        required.push_back(page);
+-                    }
+-                }
+-                std::sort(required.begin(), required.end());
+-            }
++    // Image spans carry no turn ID. Count intervening text, not image rows,
++    // against one recent window so a pair of adjacent screenshots stays together.
++    // Leave a recent window of space for scored recall before adding older images.
++    uint64_t gap_left = uint64_t(recent_pages) * block_tokens;
++    uint64_t next_start = frontier;
++    bool newest = true;
++    for (auto it = images.rbegin(); it != images.rend() && required.size() < budget_blocks; ++it) {
++        if (it->at < 0 || it->n <= 0 || uint64_t(it->at) >= frontier) continue;
++        const uint64_t start = uint64_t(it->at);
++        const uint64_t end = start + std::min<uint64_t>(uint64_t(it->n), frontier - start);
++        if (!newest) {
++            const uint64_t gap = next_start > end ? next_start - end : 0;
++            if (!recent_pages || gap > gap_left) break;
++            gap_left -= gap;
++        }
++
++        const uint64_t first = start / block_tokens;
++        const uint64_t last = (end - 1) / block_tokens + 1;
++        const auto lo = std::lower_bound(required.begin(), required.end(), first);
++        const auto hi = std::lower_bound(lo, required.end(), last);
++        const uint64_t extra = last - first - uint64_t(hi - lo);
++        const uint64_t free = budget_blocks - required.size();
++        if (extra > free || (!newest && extra && free - extra < recent_pages)) break;
++        if (extra) {
++            // Replace the existing intersection by the complete span, once.
++            const auto pos = required.erase(lo, hi);
++            auto dst = required.insert(pos, size_t(last - first), uint64_t(0));
++            for (uint64_t page = first; page < last; ++page) *dst++ = page;
+         }
++        newest = false;
++        next_start = start;
+     }
+     return required;
+ }
+diff --git a/engine/tools/poly_kvmem_legacy_media_test.cpp b/engine/tools/poly_kvmem_legacy_media_test.cpp
+index d358a5672f925b3b635428721086f1be3bd5b146..5f0752aa20c18264bb531964df78ba1adcd2d96e 100644
+--- a/engine/tools/poly_kvmem_legacy_media_test.cpp
++++ b/engine/tools/poly_kvmem_legacy_media_test.cpp
+@@ -568,6 +568,29 @@ void test_mandatory_invariants() {
+     CHECK(legacy_mandatory_pages(1000, 0, 512, 32, 32, {{0, 32}}).empty());
+     CHECK(legacy_mandatory_pages(1000, 32, 0, 32, 32, {{0, 32}}).empty());
+ 
++    // Two nearby images must survive low scores even when their rows
++    // account for more than the whole recent window.
++    for (unsigned peak : {0u, 50u, 100u}) {
++        auto backend = std::make_shared<MockLegacyBackend>(32, 16384, 1024, 1024, 1024, 524288);
++        backend->images_ = {{397888, 1024}, {398944, 1024}};
++        backend->append_tokens(400000);
++        const auto n = backend->selector_->block_count();
++        std::vector<double> scores(n, 1.0);
++        std::fill(scores.end() - 66, scores.end(), 0.0);
++        const auto chosen = backend->run_query_recall(peak, scores, scores);
++        for (const auto& img : backend->images_) CHECK(has_all_image_pages(chosen, img, 400000, 32));
++    }
++    {
++        // Images share page 4. Count it once, and leave space for scored text.
++        const std::vector<LegacyMediaSpan> spans{{65, 69}, {140, 60}};
++        const auto together = legacy_mandatory_pages(640, 32, 10, 1, 2, spans);
++        CHECK((together == std::vector<uint64_t>{0, 2, 3, 4, 5, 6, 18, 19}));
++        const auto limited = legacy_mandatory_pages(640, 32, 9, 1, 2, spans);
++        CHECK((limited == std::vector<uint64_t>{0, 4, 5, 6, 18, 19}));
++        const auto distant = legacy_mandatory_pages(640, 32, 10, 1, 2, {{32, 32}, {140, 60}});
++        CHECK(distant == limited);
++    }
++
+     // Partial tail preserved even when recent_pages == 0 (rewind_tool_tail path).
+     {
+         const auto pages = legacy_mandatory_pages(321, 64, 4, 1, 0, {});

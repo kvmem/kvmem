@@ -41,13 +41,27 @@ class KeyFileTest(unittest.TestCase):
         self.run = stack.enter_context(mock.patch.object(launcher.subprocess, 'run'))
         self.launch = stack.enter_context(mock.patch.object(launcher, 'launch'))
 
-    def invoke(self, path):
+    def invoke(self, path, *extra):
         argv = ['start-server.py', '--recipe', 'iq3', '--default-model', str(self.model),
                 '--default-mmproj', str(self.model), '--default-vision-device', 'cpu',
                 '--kv', 'q8_0', '--budget', '36864', '--reserve', '16384',
-                '--api-key-file', str(path), '--restart']
+                '--api-key-file', str(path), '--restart', *extra]
         with mock.patch('sys.argv', argv):
             launcher.main()
+
+    def test_sealkv_disables_retrieval_and_rejects_conflicting_overrides(self):
+        for extra in (('--kv', 'sk4v2', '--sealkv', 'none'),
+                      ('--sealkv', 'sk2v2', '-ctk', 'q8_0', '-ctv', 'q4_0'),
+                      ('--kv', 'sk4v4', '-ctk', 'sk4v2', '-ctv', 'sk4v2')):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.invoke(self.key, *extra)
+        self.launch.assert_not_called()
+        self.invoke(self.key, '--sealkv', 'sk4v4')
+        argv = self.launch.call_args.args[2]
+        self.assertIn('--no-kvmem', argv)
+        self.assertNotIn('--kvmem-budget', argv)
+        self.assertEqual(argv[argv.index('--spec-type') + 1], 'none')
+        self.assertEqual(argv[argv.index('--sealkv') + 1], 'sk4v4')
 
     def test_relative_key_survives_child_working_directory(self):
         self.invoke(self.key.name)

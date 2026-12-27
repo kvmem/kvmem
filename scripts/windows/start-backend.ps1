@@ -237,7 +237,7 @@ if (($activationDisk -or $PSBoundParameters.ContainsKey('DiskPath') -or ($PSBoun
 }
 if ($DiskPath -and $DiskMiB -eq 0 -and !$activationDisk) { throw 'Omit -DiskPath when both canonical and activation SSD are disabled' }
 if (@('KvType', 'KvTypeK', 'KvTypeV') | Where-Object { $PSBoundParameters.ContainsKey($_) }) {
-    if (@($WorkerArgs | Where-Object { $_ -match '^(--kv-dtype|--cache-type-[kv]|-ct[kv])(=|$)' }).Count) {
+    if (@($WorkerArgs | Where-Object { $_ -match '^(--kv-dtype|--sealkv|--cache-type-[kv]|-ct[kv])(=|$)' }).Count) {
         throw 'Use -KvType/-KvTypeK/-KvTypeV without conflicting KV options in WorkerArgs'
     }
 }
@@ -455,6 +455,7 @@ if ($Backend -eq 'ninfer') {
         throw 'Use -ThinkingBudget to configure the ninfer thinking budget'
     }
 }
+$isLlamaSeal = $false
 if (!$KvType) { $KvType = if ($Backend -eq 'ninfer') { 'int8' } else { 'q8_0' } }
 if ($Backend -eq 'ninfer') {
     if ($PSBoundParameters.ContainsKey('KvTypeK') -or $PSBoundParameters.ContainsKey('KvTypeV')) {
@@ -522,10 +523,16 @@ if ($Backend -eq 'ninfer') {
     if ($aliases.ContainsKey($effectiveV)) { $effectiveV = $aliases[$effectiveV] }
     $quantized = @('q8_0', 'q5_0', 'q4_0')
     $supported = $quantized + @('f16', 'f32')
-    if ($effectiveK -cnotin $supported -or $effectiveV -cnotin $supported) {
-        throw 'llama.cpp K/V types must use q8_0, q5_0, q4_0, f16 or f32'
-    }
-    if (($effectiveK -in $quantized) -ne ($effectiveV -in $quantized)) {
+    $sealModes = @('sk4v4', 'sk4v2', 'sk2v2')
+    $isLlamaSeal = $effectiveK -cin $sealModes -or $effectiveV -cin $sealModes
+    if ($isLlamaSeal) {
+        if ($effectiveK -cne $effectiveV) { throw 'SealKV requires identical K and V formats' }
+        if ($llamaUseHip) { throw 'llama.cpp SealKV requires CUDA SM80+ and is unavailable on AMD HIP' }
+        if ($Concurrency -ne 1) { throw 'SealKV requires Concurrency=1' }
+        if ($SpeculativeMode -ne 'none' -or $MtpDrafts -gt 0) { throw 'SealKV does not support speculative decoding' }
+    } elseif ($effectiveK -cnotin $supported -or $effectiveV -cnotin $supported) {
+        throw 'llama.cpp K/V types must use q8_0, q5_0, q4_0, f16, f32 or matching SealKV (sk4v4, sk4v2, sk2v2)'
+    } elseif (($effectiveK -in $quantized) -ne ($effectiveV -in $quantized)) {
         throw 'llama.cpp cannot mix floating-point and quantized K/V; choose q8_0/q5_0/q4_0 for both, or f16/f32 for both'
     }
     foreach ($name in @('StageLayers', 'TensorParallel', 'TensorSplit', 'FastPrefill', 'NgramDrafts', 'NgramMinMatch', 'DeviceProfile', 'CpuVisionIdleSeconds')) {
@@ -536,16 +543,21 @@ if ($Backend -eq 'ninfer') {
         if ($DraftModel) { $nativeArgsSpec += @('--spec-draft-model', $DraftModel) }
     } else { $nativeArgsSpec = @() }
     $nativeArgs = @('-m', $Model, '--host', $ListenHost, '--port', "$Port", '-c', "$resolvedContext",
-        '-n', $(if ($MaxTokens -eq 0) { '-1' } else { "$MaxTokens" }), '--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve",
-        '-b', "$Prefill", '-ub', "$llamaPhysicalPrefill")
+        '-n', $(if ($MaxTokens -eq 0) { '-1' } else { "$MaxTokens" }))
+    if (!$isLlamaSeal) { $nativeArgs += @('--kvmem-budget', "$Budget", '--kvmem-gen-reserve', "$Reserve") }
+    $nativeArgs += @('-b', "$Prefill", '-ub', "$llamaPhysicalPrefill")
     if ($llamaUseHip -and !(@($WorkerArgs | Where-Object { $_ -match '^(--device|-dev)(=|$)' }).Count)) {
         $nativeArgs += @('--device', 'ROCm0')
     }
-    if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
-    if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
-    if ($separateKv) { $nativeArgs += @('--cache-type-k', $effectiveK, '--cache-type-v', $effectiveV) }
-    else { $nativeArgs += @('--kv-dtype', $KvType) }
-    $nativeArgs += @('--kvmem-host-mib', "$HostMiB", '--kvmem-sessions', "$RetainedSessions")
+    if ($isLlamaSeal) {
+        $nativeArgs += @('--sealkv', $effectiveK)
+    } else {
+        if ($tokenPlan.sources.SinkTokens -eq 'explicit') { $nativeArgs += @('--kvmem-sink-tokens', "$SinkTokens") }
+        if ($tokenPlan.sources.RecentTokens -eq 'explicit') { $nativeArgs += @('--kvmem-recent-tokens', "$RecentTokens") }
+        if ($separateKv) { $nativeArgs += @('--cache-type-k', $effectiveK, '--cache-type-v', $effectiveV) }
+        else { $nativeArgs += @('--kv-dtype', $KvType) }
+        $nativeArgs += @('--kvmem-host-mib', "$HostMiB", '--kvmem-sessions', "$RetainedSessions")
+    }
     if ($PSBoundParameters.ContainsKey('Concurrency')) { $nativeArgs += @('--parallel', "$Concurrency") }
     if ($PSBoundParameters.ContainsKey('ThinkingBudget')) {
         $nativeArgs += @('--reasoning-budget', $(if ($ThinkingBudget -eq 0) { '-1' } else { "$ThinkingBudget" }))
@@ -580,23 +592,27 @@ if ($LogLevel) {
 }
 if ($ThinkingMode -eq 'off') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--no-thinking' } else { '--no-think' }) }
 if ($ThinkingMode -eq 'on') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--thinking' } else { '--enable-thinking' }) }
-$nativeArgs += '--kvmem'
-if ($CacheMinTokens -gt 0) { $nativeArgs += @('--kvmem-cache-min-tokens', "$CacheMinTokens") }
-if ($Backend -eq 'llamacpp') { $nativeArgs += @('--kvmem-block-tokens', "$resolvedBlock") }
-if ($Backend -eq 'llamacpp') { $nativeArgs += $nativeArgsSpec }
-if ($DiskPath) { $nativeArgs += @('--kvmem-disk-path', $DiskPath, '--kvmem-disk-mib', "$DiskMiB") }
-$scoringParameters = @{} + $PSBoundParameters
-if ($RecallStrategy -ne 'layerwise') {
-    foreach ($limitName in @('QueryMaxTokens','QueryReplayMaxTokens')) {
-        if ($Backend -eq 'ninfer' -and !$scoringParameters.ContainsKey($limitName)) {
-            $scoringParameters[$limitName] = 0
-        } elseif ($Backend -ne 'ninfer' -and $scoringParameters.ContainsKey($limitName) -and
-                  $scoringParameters[$limitName] -eq 0) {
-            throw "$limitName must be positive for $Backend"
+if ($isLlamaSeal) {
+    $nativeArgs += '--no-kvmem'
+} else {
+    $nativeArgs += '--kvmem'
+    if ($CacheMinTokens -gt 0) { $nativeArgs += @('--kvmem-cache-min-tokens', "$CacheMinTokens") }
+    if ($Backend -eq 'llamacpp') { $nativeArgs += @('--kvmem-block-tokens', "$resolvedBlock") }
+    if ($Backend -eq 'llamacpp') { $nativeArgs += $nativeArgsSpec }
+    if ($DiskPath) { $nativeArgs += @('--kvmem-disk-path', $DiskPath, '--kvmem-disk-mib', "$DiskMiB") }
+    $scoringParameters = @{} + $PSBoundParameters
+    if ($RecallStrategy -ne 'layerwise') {
+        foreach ($limitName in @('QueryMaxTokens','QueryReplayMaxTokens')) {
+            if ($Backend -eq 'ninfer' -and !$scoringParameters.ContainsKey($limitName)) {
+                $scoringParameters[$limitName] = 0
+            } elseif ($Backend -ne 'ninfer' -and $scoringParameters.ContainsKey($limitName) -and
+                      $scoringParameters[$limitName] -eq 0) {
+                throw "$limitName must be positive for $Backend"
+            }
         }
     }
+    $nativeArgs += @(Get-KVMemQueryScoringArgs $scoringParameters)
 }
-$nativeArgs += @(Get-KVMemQueryScoringArgs $scoringParameters)
 if($RecallStrategy -eq 'layerwise' -and @($WorkerArgs | Where-Object {$_ -match '^--(kvmem-mtp-state|spec[^=]*|draft[^=]*|mtp[^=]*|adaptive-mtp|ngram[^=]*)(=|$)'}).Count) {throw 'Use named layerwise speculative settings; WorkerArgs cannot override the qualified draft owner'}
 $workerArgsInsertAt = $nativeArgs.Count
 $nativeArgs += $WorkerArgs
@@ -646,7 +662,7 @@ Invoke-KVMemRecallWorkerCheck $Worker $effective $root
 $fullQueryReplay = $Backend -eq 'ninfer' -and $RecallStrategy -ne 'layerwise' -and
     ($scoringParameters.QueryMaxTokens -eq 0 -or $scoringParameters.QueryReplayMaxTokens -eq 0)
 $legacyOverlay = $VisionResidency -eq 'overlay' -and $RecallStrategy -eq 'legacy'
-$autoKeepBands = ($tokenPlan.sources.SinkTokens -eq 'auto') -or ($tokenPlan.sources.RecentTokens -eq 'auto')
+$autoKeepBands = !$isLlamaSeal -and ($tokenPlan.sources.SinkTokens -eq 'auto' -or $tokenPlan.sources.RecentTokens -eq 'auto')
 $strictProbe = $fullQueryReplay -or $legacyOverlay -or $Lora -or $TensorParallel -or $CheckpointExtraRecomputeTokens -gt 0 -or $CacheMinTokens -gt 0
 if ($strictProbe -or $autoKeepBands) {
     $probeInfo = New-KVMemProcessInfo $Worker @('--kvmem-capabilities')

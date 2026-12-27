@@ -49,7 +49,12 @@ Mean-K 和 QSA 共用下列选项，切换评分器时保留图像和草稿设�
 - 可关闭草稿，或选择 MTP（1–3 个候选）或 DMTP（1–7 个候选）。长度是自动调整的上限。两种方式的原生 MTP 历史均使用 `first-layer`。
 - MTP 默认使用主模型内置预测层。可填写同架构的外部 MTP GGUF 覆盖该层。DMTP 还需要配套权重目录，可选 `auto` 查找相邻目录。
 
-KV 支持 `q8_0` 和 `f16`，物理页为 32 或 64 token。建议从 4,096 的历史预算、2,048 的
+通用 KV 格式为 `q8_0` 和 `f16`，物理页为 32 或 64 token。Qwen4 在 CUDA SM80+ 上也支持
+`nvfp4`。选择 `sk4v4` 或 `sk4v2` 时需要单路、64 token 页、QSA 和 Indexer Raw，并关闭视觉、
+推测解码和 SSD 分页。详见 [PolyStrata 格式限制](polystrata-integration.md)。
+llama.cpp 的 SealKV 使用原生缓存，启用后会关闭 KVMem 召回。
+
+建议从 4,096 的历史预算、2,048 的
 Reserve 和 2,048 的 Prefill 起步。Reserve 至少留三页。控制台可单独设置思考期采样。
 PolyStrata 的保留会话数可以超过 1，这些会话轮流使用同一个 GPU 执行槽。
 分层模式使用固定 KV 分配和同步采集。请保持 `STRATA_KVMEM_LAZY_KV` 和
