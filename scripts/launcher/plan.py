@@ -243,6 +243,8 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     supplied = normalize(data, tuple(caps), path_root=root)['parameters']
     p = dict(LAUNCH_DEFAULTS, **supplied)
     backend = p['Backend']
+    if backend == 'llamacpp' and 'Prefill' not in supplied:
+        p['Prefill'] = 512
     if backend == 'radiance':
         from .radiance import build_radiance_plan
         plan = build_radiance_plan(supplied, root, platform, reveal_secrets, caps[backend])
@@ -372,12 +374,23 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         v = p.get('KvTypeV') or p['KvType']
         k, v = aliases.get(k, k), aliases.get(v, v)
         quantized = {'q8_0', 'q5_0', 'q4_0'}
-        if k not in quantized | {'f16', 'f32'} or v not in quantized | {'f16', 'f32'}:
-            raise ValueError(f'Unsupported llama.cpp K/V format K={k}, V={v}. '
-                             'Choose q8_0, q5_0 or q4_0 for both caches, or use f16 or f32 for both.')
-        if (k in quantized) != (v in quantized):
-            raise ValueError(f'Cannot mix floating-point and quantized K/V in llama.cpp (K={k}, V={v}). '
-                             'Choose q8_0, q5_0 or q4_0 for both caches, or use f16 or f32 for both.')
+        sealkv_formats = {'sk4v4', 'sk4v2', 'sk2v2'}
+        is_sealkv = k in sealkv_formats or v in sealkv_formats
+        if is_sealkv:
+            if k != v or k not in sealkv_formats:
+                raise ValueError(f'SealKV requires identical K and V format (K={k}, V={v}). '
+                                 'Choose sk4v4, sk4v2 or sk2v2 for both sides.')
+            if p.get('Concurrency', 1) != 1:
+                raise ValueError(f'SealKV ({k}) requires single-stream concurrency (Concurrency=1).')
+            if p.get('SpeculativeMode', 'none') != 'none' or p.get('MtpDrafts', 0) > 0:
+                raise ValueError(f'SealKV ({k}) does not support speculative decoding yet.')
+        else:
+            if k not in quantized | {'f16', 'f32'} or v not in quantized | {'f16', 'f32'}:
+                raise ValueError(f'Unsupported llama.cpp K/V format K={k}, V={v}. '
+                                 'Choose q8_0, q5_0 or q4_0 for both caches, f16/f32 for both, or SealKV (sk4v4/sk4v2/sk2v2).')
+            if (k in quantized) != (v in quantized):
+                raise ValueError(f'Cannot mix floating-point and quantized K/V in llama.cpp (K={k}, V={v}). '
+                                 'Choose q8_0, q5_0 or q4_0 for both caches, or use f16 or f32 for both.')
         for flag, value in [('-m', p['Model']), ('--host', p['ListenHost']), ('--port', p['Port']),
             ('-c', p['Context']), ('-n', p['MaxTokens'] or -1), ('--kvmem-budget', p['Budget']),
             ('--kvmem-gen-reserve', p['Reserve']), ('-b', p['Prefill']), ('-ub', physical_prefill)]:
@@ -385,7 +398,9 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         for flag, key in [('--kvmem-sink-tokens', 'SinkTokens'), ('--kvmem-recent-tokens', 'RecentTokens')]:
             if tokens['sources'][key] == 'explicit':
                 pair(flag, p[key])
-        if {'KvTypeK', 'KvTypeV'} & supplied.keys():
+        if is_sealkv:
+            pair('--sealkv', k)
+        elif {'KvTypeK', 'KvTypeV'} & supplied.keys():
             pair('--cache-type-k', k)
             pair('--cache-type-v', v)
         else:

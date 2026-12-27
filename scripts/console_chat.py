@@ -4,6 +4,7 @@ No prompts or responses are retained here. Only bounded request metadata lives
 in memory. Cancellation closes the upstream connection, including during prefill.
 """
 import copy
+import hashlib
 import http.client
 import json
 import math
@@ -72,6 +73,11 @@ def _normalize_numeric_poly_effort(value, allowed):
 def context_payload(state, props, settings=None, model_efforts=None):
     launch = (state.get('active_config') or {}).get('parameters', {})
     backend = launch.get('Backend')
+    # Distinguish identical API aliases and filenames without copying model
+    # paths into browser preferences. Only the running configuration counts.
+    path = launch.get('Model')
+    model_scope = (hashlib.sha256(path.encode('utf-8', 'surrogatepass')).hexdigest()
+                   if isinstance(path, str) and path else None)
     native = props.get('kvmem', {})
     generation = props.get('default_generation_settings', {})
     params = generation.get('params', {})
@@ -100,6 +106,8 @@ def context_payload(state, props, settings=None, model_efforts=None):
                     and (state.get('worker') or {}).get('explicit_thinking_switches') is not True):
                 value = None
             put(field, value, 'launch')
+    if backend == 'llamacpp' and effective.get('reasoning_budget_tokens') == -1:
+        put('reasoning_budget_tokens', 0, sources.get('reasoning_budget_tokens', 'engine'))
     if backend == 'radiance' and settings:
         for key,value in effective_settings(settings,state.get('radiance_template_effort')).items(): put(key,value)
     mode = launch.get('ThinkingMode')
@@ -181,6 +189,7 @@ def context_payload(state, props, settings=None, model_efforts=None):
         else:
             sampling_by_effort[k] = v
     return {'schema_version':1, 'state':state['state'], 'instance':state.get('instance'),
+            **({'model_scope':model_scope} if model_scope else {}),
             'backend':backend, 'model':props.get('model_name') or props.get('model_alias') or props.get('model'),
             'context':generation.get('n_ctx', launch.get('Context')),
             'limit':native.get('generation_limit') or generation.get('n_ctx') or launch.get('Context'),
@@ -301,6 +310,13 @@ class ChatBridge:
             if state.get('active_config', {}).get('parameters', {}).get('Backend') == 'polystrata':
                 payload['_kvmem_request_id'] = request_id
                 raw = json.dumps(payload, ensure_ascii=False).encode()
+            elif state.get('active_config', {}).get('parameters', {}).get('Backend') == 'llamacpp' and 'reasoning_budget_tokens' in payload:
+                budget = payload['reasoning_budget_tokens']
+                if type(budget) is not int or budget < -1:
+                    raise ValueError('llama.cpp thinking budget must be an integer >= 0')
+                if budget == 0:
+                    payload['reasoning_budget_tokens'] = -1
+                    raw = json.dumps(payload, ensure_ascii=False).encode()
             elif state.get('active_config', {}).get('parameters', {}).get('Backend') == 'ninfer' and 'reasoning_budget_tokens' in payload:
                 budget = payload.pop('reasoning_budget_tokens')
                 if type(budget) is not int or budget < 1:

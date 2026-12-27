@@ -4,6 +4,65 @@ Linux 入口使用 Python 和浏览器界面，不需要 PowerShell 或 Windows 
 
 当前控制台预览包面向 Linux x86_64，包含 UI 和固定版本的 psutil，不包含 Python、推理 worker 或模型。需要系统 Python 3.10+、Bash、coreutils、util-linux，以及与当前启动契约匹配的 Linux NInfer worker。Windows `.exe` 和不支持 `--kvmem-capabilities` 的历史 worker 不能用于此入口。其他后端尚未完成本轮 Linux GPU 验收，不在预览包中声明支持。
 
+<a id="polystrata-cuda"></a>
+
+## 在 Linux 上从源码编译 PolyStrata 与 KVMem
+
+以下步骤适用于 NVIDIA CUDA。AMD 构建请参见 [ROCm 指南](rocm.md)，NInfer 请参见 [Docker 镜像](docker-image.md)。只编译 PolyStrata 时，无需准备其他推理后端或启动控制台。
+
+### 1. 准备固定版本的源码
+
+使用带 Git 历史的工作区。需要 Git、Python 3.10+、CMake 3.24+、Ninja、C++ 编译器、CUDA 工具包和匹配的驱动。下列命令从克隆开始。已有工作区可从仓库根目录直接执行两条 Python 命令。
+
+```bash
+git clone https://github.com/kvmem/kvmem.git
+cd kvmem
+python3 scripts/prepare-backends.py --backend polystrata
+python3 scripts/prepare-backends.py --backend polystrata --check
+```
+
+第一条 Python 命令按照 [版本清单](../backends/versions.json) 获取子模块并依次应用补丁。第二条验证补丁和准备后的源码树。若检查失败，请先核对子模块版本和本地修改，避免重复手工打补丁。
+
+### 2. 编译并核对运行能力
+
+在有目标显卡的机器上使用 `native`。交叉编译时请将它改成目标架构，例如给 RTX 4090 使用 `89-real`。构建参数 `STRATA_KVMEM_SOURCE_DIR` 指向本次检出的 KVMem 核心。
+
+```bash
+cmake -S backends/polystrata/engine -B build-polystrata -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
+  -DSTRATA_KVMEM_SOURCE_DIR="$PWD/kvmem" \
+  -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build-polystrata --target strata-poly --parallel 4
+build-polystrata/strata-poly --kvmem-capabilities
+```
+
+最后一条命令应输出能力声明。它只检查程序能否启动并报告能力，不会加载模型。
+
+### 3. 启动本机接口
+
+下面以 Qwen4 文本模型的 Q8_0 缓存为例。将 `MODEL` 改成本机 GGUF 路径，分片模型需下载全部分片并指定第一片。用 `nvidia-smi -L` 查看设备 UUID。
+
+```bash
+MODEL=/path/to/model.gguf
+GPU_UUID="$(nvidia-smi --id=0 --query-gpu=uuid --format=csv,noheader)"
+python3 tools/polystrata/server.py --source backends/polystrata \
+  --worker build-polystrata/strata-poly --model "$MODEL" --gpu "$GPU_UUID" \
+  --host 127.0.0.1 --port 18200 --model-alias local --kv-type q8_0 --context 12288 \
+  --budget 4096 --reserve 2048 --host-mib 2048 --prefill 512
+```
+
+模型加载后在另一个终端运行以下命令。确认 `/props` 中的 KVMem 配置与启动参数一致，再检查聊天响应是否含 `choices`。
+
+```bash
+curl -fsS http://127.0.0.1:18200/props
+curl -fsS http://127.0.0.1:18200/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"stream":false}'
+```
+
+更多模型、显存和推测解码的适用条件见 [PolyStrata 集成说明](polystrata-integration.md)。
+
 ## 启动 UI
 
 解压后在目录中运行：

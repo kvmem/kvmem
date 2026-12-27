@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -46,14 +47,24 @@ def prepare(dest, meta, specs, patches):
 
         git('config', 'core.autocrlf', 'false')
         git('remote', 'add', 'origin', meta['repository'])
-        try:
-            git('fetch', '--depth=1', 'origin', meta['revision'])
-        except subprocess.CalledProcessError:
+        # A missing public repository can return a credential challenge. A
+        # noninteractive fetch lets the same pinned commit be tried elsewhere.
+        remotes = ['origin']
+        if meta.get('git_mirror'):
+            remotes.append(meta['git_mirror'])
+        for remote in remotes:
+            result = subprocess.run(
+                ['git', '-C', str(source), '-c', 'credential.interactive=false',
+                 'fetch', '--no-tags', '--depth=1', remote, meta['revision']],
+                env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+            if result.returncode == 0:
+                # Never let a mirror's default branch or FETCH_HEAD pick the tree.
+                git('checkout', '--detach', meta['revision'])
+                from_archive = False
+                break
+        else:
             unpack_archive(meta, work)
             from_archive = True
-        else:
-            git('checkout', '--detach', 'FETCH_HEAD')
-            from_archive = False
         for patch in patches:
             git('apply', '--check', str(patch))
             git('apply', str(patch))

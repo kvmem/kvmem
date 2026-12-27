@@ -27,3 +27,22 @@ Without an artifact, this model-dependent check returns skip code 77. The focuse
 executable also accepts `NINFER_HYBRID_REAL_SCENARIO=turns-device-only` to check
 ordinary follow-up reuse without Host pressure. Sliced artifacts validate native
 execution and state restoration; they are not a model-quality oracle.
+
+## KVMem window and checkpoint recovery
+
+A Legacy SSD window transfer belongs to its starting token position. When a
+scheduler retries at that position with a different append length, the original
+transfer publishes once. The current append still has to fit the logical and
+reserve limits, and the adapter checks the mapped window for the new end. A
+retry at a different position is rejected.
+
+During Layerwise MTP verification, the accepted tokens and their native
+feedback become checkpointable together. With `--kvmem-verify-transfers`,
+`KVMEM_REWRITE` reports `action=after_commit` when the requested reconstruction
+point coincides with the accepted end. If the point falls inside the pending
+span, `action=skip_interior_pending_layerwise` means there is no independently
+committed state at that point. A subsequent request may have to replay more
+of its prefix. The adapter never substitutes a checkpoint containing later
+tokens. If a capture still fails the boundary check, `reason=` identifies the
+first unmet condition and the log gives the text, ledger, statistics, accepted
+graph and MTP positions.

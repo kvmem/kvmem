@@ -4,6 +4,12 @@
 SHA-256 patch series. Build from a fresh directory using `prepare_native.py`;
 do not copy files over a newer Radiance tree or mix plugin DLLs from another ABI.
 
+The preparation script tries the upstream Git remote first, then the
+[Git mirror](https://github.com/asf0/radiance) at the same full commit ID.
+If neither fetch succeeds, it verifies the original archive against
+`upstream_archive_sha256`. A checkout, digest or patch error stops preparation.
+When updating the pin, verify that the mirror also contains the exact commit.
+
 | Patch | Ownership and replacement boundary |
 | --- | --- |
 | `radiance-v2.2-kvmem.patch` | ABI43 integration, KVMem observer and checkpoint hooks, platform portability, and RDNA4 kernels. Includes the remaining KVMem U2/width-class head policy on top of upstream MTP. |

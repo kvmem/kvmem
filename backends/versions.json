@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "84f23f55b66002b6ca83f57e51d8288fe29445e5",
+    "patched_tree": "47220ced5cb56264bdeece1ee9c351917938e185",
     "patches": [
       {
         "id": "kvmem",
@@ -203,11 +203,21 @@
         "source": "Split sched_reserve() for LLM_ARCH_DFLASH decoders so the 5-layer token-draft graph reserves at its true dflash_block_size bound while build_inject() reserves separately at n_ubatch (matching device embd_row input when available), cutting ~790 MiB VRAM at -b 512 and ~3.38 GiB at -b 2048 across CUDA and ROCm."
       },
       {
+        "id": "sealkv",
+        "path": "backends/patches/llamacpp-sealkv.patch",
+        "sha256": "9399f01a65fd25be0d3039188538bab9057c961e1f05ebe5d62d14f416cb40ec",
+        "requires": [
+          "glimmer-kvqsa"
+        ],
+        "after_tree": "6658795b1b6425c1fd30a8badfa7879459d5f64c",
+        "source": "Add CUDA SM80+ single-stream SealKV compressed KV cache (sk4v4, sk4v2, sk2v2) for head_dim 128/256 full-attention layers (including hybrid GDN+Attn models) with vendored Apache-2.0 SealKV CUDA kernels from iamwavecut/ninfer-all@474a055c, zero-double-allocation llama_kv_cache storage, graph-reuse safe positions input, and --sealkv / LLAMA_SEALKV CLI & env support."
+      },
+      {
         "id": "qwen4-tokenizer",
         "path": "backends/patches/llamacpp-qwen4-tokenizer.patch",
         "sha256": "03527dac3fd378c1c13d213f7d4956027201bc830e8938c35cbea0e12917ef1c",
         "requires": [],
-        "after_tree": "754bf08741ee4b0232373e34f1c8a813edeece62",
+        "after_tree": "f6f32ece1b69a0e6d0cf2a3e84b53f0048ada913",
         "source": "Backport the qwen4 pre-tokenizer mapping from ggml-org/llama.cpp 309dc3403ad7ce504ef0dec3d3cae079d08e0616 (Qwen3.5 split rules with ignore_merges)."
       },
       {
@@ -217,7 +227,7 @@
         "requires": [
           "qwen4-tokenizer"
         ],
-        "after_tree": "84f23f55b66002b6ca83f57e51d8288fe29445e5",
+        "after_tree": "47220ced5cb56264bdeece1ee9c351917938e185",
         "source": "Use native QSA slots, invalidate stale pools and resolve PLE across gaps. Retain query outputs across equal-shape graph rebuilds."
       }
     ]
@@ -228,7 +238,7 @@
     "base_commit": "474a055cb43a3327ef132fbf3a3e3333b9585fa7",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Rebased KVMem NInfer integration stack (18 patches consolidated) onto iamwavecut/ninfer-all 2026-12-19.11 (474a055c); verify patch and prepared tree.",
-    "patched_tree": "327df2c0b02ddcad02e399a1081476ba1f47b0e0",
+    "patched_tree": "f6d2f1ce46b5890a36fc73bb7d3f4f5a1e9bc7b6",
     "patches": [
       {
         "id": "kvmem-2026-12-19",
@@ -267,6 +277,26 @@
         ],
         "after_tree": "327df2c0b02ddcad02e399a1081476ba1f47b0e0",
         "source": "Fix CLI concurrent_prefill default under KVMem, VisionResidency::Auto validation, and gguf_blocks.py geom forwarding after 2026-12-19.11 upgrade."
+      },
+      {
+        "id": "ninfer-kvmem-window-resume",
+        "path": "backends/patches/ninfer-kvmem-window-resume.patch",
+        "sha256": "5ae014e7e14748d795194aa577fcb5991aa633aacc204b274f36c14679248510",
+        "requires": [
+          "kvmem-2026-12-19-fixes"
+        ],
+        "after_tree": "0a66a336be7c9c5451d035392feb3f0db59be19c",
+        "source": "Resume an asynchronous Legacy window at the same logical cursor before checking the next append (PR #362)."
+      },
+      {
+        "id": "ninfer-kvmem-window-policy",
+        "path": "backends/patches/ninfer-kvmem-window-policy.patch",
+        "sha256": "08ccd0df91c4b89fe63e6cbcfafc66780c95716e6cff6fdbd51e7c431bf53cfc",
+        "requires": [
+          "ninfer-kvmem-window-resume"
+        ],
+        "after_tree": "f6d2f1ce46b5890a36fc73bb7d3f4f5a1e9bc7b6",
+        "source": "Defer Layerwise MTP reconstruction to the accepted endpoint, diagnose incomplete boundaries, and cover window publication and checkpoint policy in host tests."
       }
     ]
   },
@@ -440,7 +470,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -528,7 +558,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",

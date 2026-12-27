@@ -26,8 +26,26 @@ module.exports=async({browser,base,info})=>{
   await page.locator('[data-language-select]').selectOption('zh-CN');
   assert.equal(await field('KvType').count(),0,'llama has two controls, no competing combined override');
   assert.deepEqual(await pair(),['q5_0','q5_0'],'legacy KvType initializes both sides');
-  for(const key of ['KvTypeK','KvTypeV'])assert.deepEqual(await field(key).locator('option').evaluateAll(items=>items.map(item=>item.value)),['q8_0','q5_0','q4_0','f16','f32']);
+  const pairHelp=await page.locator('.l-kv-field .l-help').getAttribute('aria-describedby');
+  assert.match(await page.locator('#'+pairHelp).textContent(),/8 位 K.*4 位 V.*q8_0.*q4_0.*NInfer.*k8v4/);
+  for(const key of ['KvTypeK','KvTypeV'])assert.deepEqual(await field(key).locator('option').evaluateAll(items=>items.map(item=>item.value)),['q8_0','q5_0','q4_0','f16','f32','sk4v4','sk4v2','sk2v2']);
+  await field('KvTypeK').selectOption('sk4v4');
+  assert.deepEqual(await pair(),['sk4v4','sk4v4'],'selecting SealKV on K syncs V to the same SealKV mode');
+  assert.equal(await page.locator('[data-llamacpp-sealkv-note]').isVisible(),true,'SealKV note is visible when SealKV is selected');
+  // Model health probe advertising MTP must not re-enable speculation while SealKV is active.
+  await page.route('**/api/launcher/inspect-model',route=>route.fulfill({json:{schema_version:1,status:'ready',can_start:true,
+   model:{architecture:'qwen35moe',mtp:'present'},features:{mtp:'present'},checks:[]}}));
+  await field('Model').fill('C:/models/qwen-mtp-test.gguf');
+  await page.waitForTimeout(350);
+  assert.equal(await field('SpeculativeMode').inputValue(),'none','SealKV keeps SpeculativeMode off after MTP model health probe');
+  await page.unroute('**/api/launcher/inspect-model');
+  await field('Model').fill('C:/models/kv-test.gguf');
+  // Switching back from SealKV clears any SealKV-only Concurrency validity error.
+  await field('Concurrency').evaluate(el=>{el.value='2';el.dispatchEvent(new Event('change',{bubbles:true}));});
+  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),false,'SealKV rejects Concurrency > 1');
   await field('KvTypeK').selectOption('q8_0');await field('KvTypeV').selectOption('q4_0');
+  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),true,'switching back to q8_0/q4_0 clears SealKV Concurrency validity');
+  await field('Concurrency').evaluate(el=>{el.value='1';el.dispatchEvent(new Event('change',{bubbles:true}));});
   const mixedBits=await check();assert.equal(mixedBits.KvTypeK,'q8_0');assert.equal(mixedBits.KvTypeV,'q4_0');assert.equal(Object.hasOwn(mixedBits,'KvType'),false);
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'llama-kv-types.png'),fullPage:true});
   await field('KvTypeK').selectOption('f16');
@@ -45,6 +63,15 @@ module.exports=async({browser,base,info})=>{
   await saved();await page.reload();await field('KvTypeK').waitFor();assert.deepEqual(await pair(),['q8_0','q4_0'],'the independent pair survives reload');
   await field('Backend').selectOption('ninfer');assert.equal(await field('KvTypeK').count(),0);assert.equal(await field('KvTypeV').count(),0);assert.equal(await field('KvType').inputValue(),'int8');
   await field('Model').fill('C:/models/kv-test.ninfer');const ninfer=await check();assert.equal(ninfer.KvType,'int8');assert.equal(Object.hasOwn(ninfer,'KvTypeK'),false);assert.equal(Object.hasOwn(ninfer,'KvTypeV'),false);
+  await page.route('**/api/launcher/inspect-model',route=>route.fulfill({json:{schema_version:1,status:'ready',can_start:true,
+   model:{architecture:'glimmer',architecture_id:'MuseGlimmerForCausalLM',kv_types:['bf16']},checks:[]}}));
+  await field('Model').fill('C:/models/custom.ninfer');
+  const guide=page.locator('[data-kv-guidance]');
+  await guide.waitFor();assert.match(await guide.textContent(),/Muse Glimmer.*单卡.*bf16.*快速预填充/);
+  assert.equal(await field('KvType').inputValue(),'bf16');
+  assert.equal(await field('FastPrefill').isDisabled(),true);
+  await field('Model').fill('');assert.equal(await guide.isVisible(),false);
+  await page.unroute('**/api/launcher/inspect-model');
   await field('Backend').selectOption('llamacpp');assert.deepEqual(await pair(),['q8_0','q4_0'],'backend switches retain each pair');
   await page.evaluate(p=>{const key='kvmem-launch-templates-v1',items=JSON.parse(localStorage.getItem(key));items.push({id:'legacy-kv',name:'旧 KV 模板',draft:{version:2,parameters:p}});localStorage.setItem(key,JSON.stringify(items));},parameters);
   await saved();await page.reload();await field('KvTypeK').waitFor();

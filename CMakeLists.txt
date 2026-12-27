@@ -74,6 +74,10 @@ target_include_directories(kvmem-lane-pool-test PRIVATE tools)
 target_link_libraries(kvmem-lane-pool-test PRIVATE Threads::Threads)
 add_test(NAME kvmem-lane-pool-test COMMAND kvmem-lane-pool-test)
 
+add_executable(kvmem-capture-staging-test tests/capture-staging-test.cpp)
+target_include_directories(kvmem-capture-staging-test PRIVATE src/adapter)
+add_test(NAME kvmem-capture-staging-test COMMAND kvmem-capture-staging-test)
+
 # Conversation selection and eviction policy: header-only and free of llama.cpp
 # and CUDA, so it stays testable in the portable KVMEM_BUILD_LLAMA=OFF build.
 add_executable(kvmem-conversation-store-test tests/conversation-store-test.cpp)

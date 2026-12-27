@@ -220,6 +220,7 @@ struct LlamaEngineState {
     kvmem_spec_session spec;
     ggml_type cache_type_k = GGML_TYPE_Q8_0;
     ggml_type cache_type_v = GGML_TYPE_Q8_0;
+    int32_t   sealkv_mode  = 0;
     ggml_type spec_cache_type = GGML_TYPE_F16;
     bool spec_enabled = false;
     kvmem::SpeculativeAlgorithm spec_algorithm = kvmem::SpeculativeAlgorithm::None;

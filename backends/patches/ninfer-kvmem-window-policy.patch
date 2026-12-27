@@ -1,0 +1,284 @@
+diff --git a/src/models/qwen3_5/program/prefill.cpp b/src/models/qwen3_5/program/prefill.cpp
+index f7e329c70f861b949eddd024ae1172568329a6a7..5c16e44cf090c86a532b62cc78276b450bffbc7d 100644
+--- a/src/models/qwen3_5/program/prefill.cpp
++++ b/src/models/qwen3_5/program/prefill.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime/contract/lookup_draft.h"
+ #include "models/qwen3_5/program/program_impl.h"
++#include "models/qwen3_5/program/storage/kvmem_window_policy.h"
+ #include "models/qwen3_5/program/storage/layerwise_admission.h"
+ #ifdef NINFER_KVMEM_QUERY_TEST_HOOKS
+ #include "models/qwen3_5/program/query_test_support.h"
+@@ -1105,6 +1106,17 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
+                     ? pending.base_S + *prefix_execution_splits[row]
+                     : sequence.window.reconstruction_frontier;
+                 if (!target || target <= pending.base_E || target > pending.base_E + committed) continue;
++                // A temporary replay fold cannot publish the pending Layerwise
++                // output transaction. The normal fold below commits it exactly once,
++                // then capture_memory_reconstruction_if_ready handles its endpoint.
++                const auto plan = mtp_reconstruction_plan(sequence.window, target, pending.base_E + committed);
++                if (plan != MtpReconstruction::TemporaryFold) {
++                    if (kvmem_options.verify_transfers)
++                        std::fprintf(stderr, "KVMEM_REWRITE purpose=reconstruction target=%u accepted_end=%u action=%s\n",
++                                     target, pending.base_E + committed,
++                                     plan == MtpReconstruction::AfterCommit ? "after_commit" : "skip_interior_pending_layerwise");
++                    continue;
++                }
+                 const auto columns = target - pending.base_E;
+                 const auto selectors = state_selectors(sequence);
+                 const auto bytes = state_images->host_layout().image_bytes;
+diff --git a/src/models/qwen3_5/program/storage/kvmem_window.cpp b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+index 04545df6c1bd3e22a80134a511ddbb6af3d3aa1d..357bdd67bf011acbe2cbf1840f5146723cf4b77d 100644
+--- a/src/models/qwen3_5/program/storage/kvmem_window.cpp
++++ b/src/models/qwen3_5/program/storage/kvmem_window.cpp
+@@ -7,6 +7,7 @@
+ #include "models/qwen3_5/program/storage/layerwise_statistics_admission.h"
+ #include "models/qwen3_5/program/context.h"
+ #include "models/qwen3_5/program/context_work.h"
++#include "models/qwen3_5/program/storage/kvmem_window_policy.h"
+ #include "models/qwen3_5/program/storage/kvmem_transfer_trace.h"
+ #include "models/qwen3_5/program/storage/kvmem_payload_budget.h"
+ #include "models/qwen3_5/program/storage/checkpoint_recompute_policy.h"
+@@ -2171,21 +2172,7 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
+     }
+     auto& pending = sequence.window.pending_window;
+     if (pending) {
+-        // The backend owns the original append bound. Resume the same prefix
+-        // before preparing the append chosen by this scheduling step.
+-        if (sequence.window.pending_window_begin != begin)
+-            throw std::logic_error("KVMem pending window no longer matches its request boundary");
+-        for (;;) {
+-            const auto epoch = memory_io->completion_epoch();
+-            const auto phase = pending->advance();
+-            if (phase == kvmem::MemoryPhase::Ready) break;
+-            if (phase == kvmem::MemoryPhase::Spilling) {
+-                if (allow_pending) { sequence.window.pending_io_epoch = epoch; return false; }
+-                memory_io->wait_for_completion(epoch, std::chrono::milliseconds(1));
+-            }
+-        }
+-        pending->publish();
+-        pending.reset();
++        if (!resume_pending_window(sequence.window, begin, *memory_io, allow_pending)) return false;
+         force_selection = false;
+     }
+     if (end == begin && !force_selection) { return true; }
+@@ -2864,12 +2851,12 @@ std::unique_ptr<KvmemPrefixCheckpoint> ProgramImpl::capture_memory_checkpoint(Se
+     NativeLayerwiseCheckpointRole role,bool optional) {
+     auto& window = sequence.window;
+     const auto frontier = sequence.text_kv_valid;
+-    if (window.layerwise_rewrite_pending || (window.layerwise_request && window.layerwise_request->pending_native()) ||
+-        !frontier || frontier > sequence.ledger.size() || frontier != window.statistics_frontier ||
+-        window.graph.accepted_through!=frontier ||
+-        !sequence.tail_hidden_valid || sequence.state.fork_pending ||
+-        (backend_kv_pages && sequence.mtp_kv_valid != frontier)) {
+-        throw std::logic_error("KVMem checkpoint is not a complete committed boundary");
++    if (const char* reason = checkpoint_blocker(sequence, backend_kv_pages != nullptr)) {
++        throw std::logic_error(std::string("KVMem checkpoint is not a complete committed boundary: reason=") +
++            reason + " text=" + std::to_string(frontier) + " ledger=" + std::to_string(sequence.ledger.size()) +
++            " statistics=" + std::to_string(window.statistics_frontier) +
++            " accepted=" + std::to_string(window.graph.accepted_through) +
++            " mtp=" + std::to_string(sequence.mtp_kv_valid));
+     }
+     WindowMemoryBackend backend(*this, sequence, frontier);
+     auto descriptor = backend.descriptor();
+diff --git a/src/models/qwen3_5/program/storage/kvmem_window_policy.h b/src/models/qwen3_5/program/storage/kvmem_window_policy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d327925b8ba004e7c0174c8fd955e00eb6f4a5f5
+--- /dev/null
++++ b/src/models/qwen3_5/program/storage/kvmem_window_policy.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include "kvmem/memory_contract.hpp"
++#include <chrono>
++#include <cstdint>
++#include <stdexcept>
++
++namespace ninfer::models::qwen3_5::detail {
++
++// The backend owns the original append bound. Finish that transaction
++// before checking capacity for the current (possibly resized) append.
++template<class Window, class Io>
++bool resume_pending_window(Window& window, std::uint32_t begin, Io& io, bool allow_pending) {
++    if (window.pending_window_begin != begin)
++        throw std::logic_error("KVMem pending window no longer matches its request boundary");
++    auto& pending = window.pending_window;
++    for (;;) {
++        const auto epoch = io.completion_epoch();
++        const auto phase = pending->advance();
++        if (phase == kvmem::MemoryPhase::Ready) break;
++        if (phase == kvmem::MemoryPhase::Spilling) {
++            if (allow_pending) {
++                window.pending_io_epoch = epoch;
++                return false;
++            }
++            io.wait_for_completion(epoch, std::chrono::milliseconds(1));
++        }
++    }
++    pending->publish();
++    pending.reset();
++    return true;
++}
++
++enum class MtpReconstruction { TemporaryFold, AfterCommit, SkipInterior };
++
++template<class Window>
++MtpReconstruction mtp_reconstruction_plan(const Window& window, std::uint32_t target,
++                                          std::uint32_t accepted_end) {
++    if (!window.layerwise_request || !window.layerwise_request->pending_native())
++        return MtpReconstruction::TemporaryFold;
++    // An interior split cannot be substituted with a later checkpoint.
++    return target == accepted_end ? MtpReconstruction::AfterCommit : MtpReconstruction::SkipInterior;
++}
++
++template<class Sequence>
++const char* checkpoint_blocker(const Sequence& sequence, bool has_backend_kv) {
++    const auto& window = sequence.window;
++    const auto frontier = sequence.text_kv_valid;
++    if (window.layerwise_rewrite_pending) return "layerwise_rewrite_pending";
++    if (window.layerwise_request && window.layerwise_request->pending_native()) return "layerwise_native_pending";
++    if (!frontier) return "empty_frontier";
++    if (frontier > sequence.ledger.size()) return "ledger_too_short";
++    if (frontier != window.statistics_frontier) return "statistics_frontier";
++    if (window.graph.accepted_through != frontier) return "accepted_graph_frontier";
++    if (!sequence.tail_hidden_valid) return "tail_hidden_invalid";
++    if (sequence.state.fork_pending) return "state_fork_pending";
++    if (has_backend_kv && sequence.mtp_kv_valid != frontier) return "mtp_kv_frontier";
++    return nullptr;
++}
++
++} // namespace ninfer::models::qwen3_5::detail
+diff --git a/tests/models/qwen3_5/test_kvmem_window_policy.cpp b/tests/models/qwen3_5/test_kvmem_window_policy.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9f294012b7d7b24c3fe89e0045c779db219b031
+--- /dev/null
++++ b/tests/models/qwen3_5/test_kvmem_window_policy.cpp
+@@ -0,0 +1,128 @@
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "models/qwen3_5/program/storage/kvmem_window_policy.h"
++
++#include <cassert>
++#include <memory>
++#include <string_view>
++#include <vector>
++
++namespace {
++using namespace ninfer::models::qwen3_5::detail;
++
++struct Io {
++    std::uint64_t epoch = 1;
++    std::uint64_t completion_epoch() const { return epoch; }
++    void wait_for_completion(std::uint64_t saved, std::chrono::milliseconds) {
++        assert(saved == epoch);
++        ++epoch;
++    }
++};
++struct Pending {
++    Io& io;
++    std::uint32_t bound;
++    std::uint32_t& published;
++    kvmem::MemoryPhase advance() const {
++        return io.epoch == 1 ? kvmem::MemoryPhase::Spilling : kvmem::MemoryPhase::Ready;
++    }
++    void publish() {
++        assert(!published && io.epoch == 2);
++        published = bound;
++    }
++};
++struct Legacy {
++    std::uint32_t pending_window_begin;
++    std::unique_ptr<Pending> pending_window;
++    std::uint64_t pending_io_epoch = 0;
++};
++
++void retry(std::uint32_t original_append, bool nonblocking) {
++    constexpr std::uint32_t begin = 4096;
++    Io io;
++    std::uint32_t published = 0;
++    Legacy window{begin, std::make_unique<Pending>(Pending{io, begin + original_append, published})};
++    assert(!resume_pending_window(window, begin, io, true));
++    assert(window.pending_io_epoch == 1 && !published);
++    try {
++        resume_pending_window(window, begin + 1, io, true);
++        assert(false);
++    } catch (const std::logic_error&) {}
++    assert(window.pending_window && !published);
++    if (nonblocking) ++io.epoch;
++    // Resuming takes only the logical cursor. The ticket always publishes
++    // its original bound, even if the next step has a different length.
++    assert(resume_pending_window(window, begin, io, nonblocking));
++    assert(!window.pending_window && published == begin + original_append);
++}
++
++struct Layerwise {
++    bool pending = true;
++    bool pending_native() const { return pending; }
++};
++struct Sequence {
++    struct {
++        Layerwise* layerwise_request = nullptr;
++        bool layerwise_rewrite_pending = false;
++        std::uint32_t statistics_frontier = 8;
++        struct { std::uint32_t accepted_through = 8; } graph;
++    } window;
++    std::vector<int> ledger = std::vector<int>(9);
++    std::uint32_t text_kv_valid = 8, mtp_kv_valid = 8;
++    bool tail_hidden_valid = true;
++    struct { bool fork_pending = false; } state;
++};
++
++void reconstruction() {
++    Sequence s;
++    auto& w = s.window;
++    assert(!checkpoint_blocker(s, true));
++    assert(mtp_reconstruction_plan(w, 7, 8) == MtpReconstruction::TemporaryFold);
++    Layerwise native;
++    w.layerwise_request = &native;
++    assert(mtp_reconstruction_plan(w, 8, 8) == MtpReconstruction::AfterCommit);
++    assert(mtp_reconstruction_plan(w, 7, 8) == MtpReconstruction::SkipInterior);
++    const auto* pending = checkpoint_blocker(s, true);
++    assert(pending && std::string_view(pending) == "layerwise_native_pending");
++    native.pending = false;
++    assert(!checkpoint_blocker(s, true));
++    assert(mtp_reconstruction_plan(w, 7, 8) == MtpReconstruction::TemporaryFold);
++
++    const auto reject = [](const Sequence& sample, std::string_view reason) {
++        const auto* blocker = checkpoint_blocker(sample, true);
++        assert(blocker && blocker == reason);
++    };
++    w.layerwise_rewrite_pending = true;
++    reject(s, "layerwise_rewrite_pending");
++    s = {};
++    s.text_kv_valid = 0;
++    reject(s, "empty_frontier");
++    s = {};
++    s.ledger.resize(7);
++    reject(s, "ledger_too_short");
++    s = {};
++    s.window.statistics_frontier = 7;
++    reject(s, "statistics_frontier");
++    s = {};
++    s.window.graph.accepted_through = 7;
++    reject(s, "accepted_graph_frontier");
++    s = {};
++    s.tail_hidden_valid = false;
++    reject(s, "tail_hidden_invalid");
++    s = {};
++    s.state.fork_pending = true;
++    reject(s, "state_fork_pending");
++    s = {};
++    s.mtp_kv_valid = 7;
++    reject(s, "mtp_kv_frontier");
++    assert(!checkpoint_blocker(s, false));
++}
++} // namespace
++
++int main() {
++    for (const auto append : {128u, 251u, 256u}) {
++        retry(append, true);
++        retry(append, false);
++    }
++    reconstruction();
++}

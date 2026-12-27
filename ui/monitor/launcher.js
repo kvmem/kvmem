@@ -6,7 +6,7 @@
   let info, busy=false, activeTab=0, runtime=null, startPending=false, launchFailure="";
   let budgetPending=false, budgetAdjustment=null;
   let health=null, healthKey='', healthTimer=null, healthRetryTimer=null, healthRetries=0, healthAbort=null, healthSequence=0, healthState='idle';
-  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoVision=false, polyVisionManuallySet=false, polyModelSwitched=false, healthModelKey='';
+  let modelKv=null, modelEffort=null, polyAdaptedModel='', polyAutoSpecMode='', polyAutoDraftModel='', polySpecManuallySet=false, polyAutoVision=false, polyVisionManuallySet=false, polyModelSwitched=false, healthModelKey='';
   let llamaAdaptedModel='', llamaAutoSpecMode='', llamaAutoDraftModel='', llamaVisionManuallySet=false, llamaSpecManuallySet=false;
   let effortManuallySet=false, effortApplyDefault=false;
   let lastModelPath='', activePolyDraftPaths=null, refreshGpuValidation=()=>{};
@@ -129,7 +129,10 @@
         EmbeddingPlacement:'ram',WorkerArgs:['--cuda-graph-allowance-mib','16']},
       note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
         'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
-    {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',ReasoningEffort:'medium',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
+    {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',ReasoningEffort:'medium',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:512,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false}},
+    {id:'llamacpp-glimmer-1m',title:['Glimmer 1.5 · 1M 上下文（12G+ · DFlash2）','Glimmer 1.5 · 1M Context (12GB+ · DFlash2)'],
+      note:['12G+ 通用 · 1M 上下文 · 96K 驻留 · DFlash2 (15) 加速（需另选草稿 GGUF；如显存紧张可适当调低预算）','12GB+ · 1M context · 96K budget · DFlash2 (15) (select draft GGUF; lower budget if VRAM is tight)'],
+      parameters:{...commonPreset,Backend:'llamacpp',Context:1048576,Budget:98304,Reserve:2048,HostMiB:12288,Prefill:512,KvTypeK:'q8_0',KvTypeV:'q8_0',SpeculativeMode:'dflash2',DraftTokens:15,DraftPolicy:'fixed',Vision:false,ThinkingMode:'on',ReasoningEffort:'medium',ThinkingBudget:0,PreserveThinking:true,MaxTokens:0,RetainedSessions:1}},
     {id:'polystrata-default',title:['PolyStrata · 极速档','PolyStrata · Speed'],parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,ThinkingBudget:8192,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用（Qwen4 等）· 16K 驻留 · 8K 思考上限 · 2K 预留，侧重速度','6 GB+ (Qwen4, etc.) · 16K budget · 8K thinking cap · 2K reserve, prioritizes speed']},
     {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:8192,RecentTokens:8192,CacheMinTokens:2048,ThinkingBudget:16384,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:4,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
@@ -225,6 +228,13 @@
     const gpuTier=`${vramTier}:${polyGpuIsHip(parameters.Gpu)?'hip':'cuda'}:${ids.length>1?'multi':'single'}`;
     return JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'',gpuTier]);
   }
+  function llamaAdaptationKey(parameters){
+    const ids=String(parameters.Gpu||'').split(',').map(s=>s.trim()).filter(Boolean);
+    const dflashCap=info?.speculative_capabilities?.llamacpp?.dflash2;
+    const dflashMaxDevices=Number.isInteger(dflashCap?.max_devices)?dflashCap.max_devices:1;
+    const gpuTier=ids.length>dflashMaxDevices?'multi':'single';
+    return JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'',gpuTier]);
+  }
   function healthBlocks(){
     if(health?.can_start===false)return true;
     if(healthState==='checking'&&info?.model_inspection_version===1){
@@ -234,7 +244,7 @@
         if(polyAdaptedModel!==key)return true;
       }
       if(p.Backend==='llamacpp'&&p.Model?.trim()){
-        const key=JSON.stringify([p.Backend,p.Model,p.Worker,p.RocmPath||'',p.ChatTemplateFile||'']);
+        const key=llamaAdaptationKey(p);
         if(llamaAdaptedModel!==key)return true;
       }
     }
@@ -359,7 +369,7 @@
       finally{clearTimeout(timeout);if(sequence===workerSequence&&!configurationLocked()){syncDependencies();if(typeof renderHealth==='function'&&typeof healthState!=='undefined'&&healthState!=='checking')renderHealth();updateStatus(runtime);}}
     },force?0:250);
   }
-  const isSealKv=value=>value==='sk4v4'||value==='sk4v2';
+  const isSealKv=value=>value==='sk4v4'||value==='sk4v2'||value==='sk2v2';
   const kvLabel=value=>isSealKv(value)?'SealKV · '+value:value;
   function selectSealKv(){
     const get=key=>root.querySelector(`[data-param=${key}]`);
@@ -372,7 +382,7 @@
       if(get(key)){get(key).value=String(value);if(key==='DmtpDir')get(key).title='';}
     }
     for(const key of ['Vision','DiskEnabled','DraftScreen','Leviathan'])if(get(key))get(key).checked=false;
-    polyAutoSpecMode='';polyAutoVision=false;
+    polyAutoSpecMode='';polyAutoDraftModel='';polyAutoVision=false;
     polyAdaptedModel=polyAdaptationKey(healthParameters());
   }
   function kvTypes(backend,current){
@@ -463,62 +473,114 @@
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     const dmtpDir=root.querySelector('[data-param=DmtpDir]');
-    const arch=result.model.architecture,hasDraftModel=Boolean(draftModel?.value?.trim());
+    const arch=result.model.architecture;
+    const mtpPath=typeof result.model.mtp_auto_path==='string'?result.model.mtp_auto_path.trim():'';
+    const dsparkPath=typeof result.model.dspark_auto_path==='string'?result.model.dspark_auto_path.trim():'';
+    const currentDraft=draftModel?.value?.trim()||'';
+    const isAutoDraft=Boolean(currentDraft&&(currentDraft===polyAutoDraftModel||currentDraft===mtpPath||currentDraft===dsparkPath));
+    if(isAutoDraft){
+      polyAutoDraftModel=currentDraft;
+      if(spec.value==='mtp'&&!polyAutoSpecMode)polyAutoSpecMode='mtp';
+    }
+    const hasDraftModel=Boolean(currentDraft&&!isAutoDraft);
     const concurrency=Number(root.querySelector('[data-param=Concurrency]')?.value||1);
-    const canAutoSpec=spec.value==='none'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode);
+    const canAutoSpec=!polySpecManuallySet&&(spec.value==='none'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode));
     let changed=false;
     if(!layerwise){
       if(arch==='qwen35moe'||arch==='qwen4exp'){
         const dmtpReady=arch==='qwen4exp'&&result.features?.dmtp==='present'&&result.features?.mtp==='present'&&!hasDraftModel&&concurrency===1;
-        if(dmtpReady&&canAutoSpec&&polyVramDmtpAllowed(parameters.Gpu)){
-          if(spec.value!=='dmtp'||draftTokens?.value!=='7'||draftPolicy?.value!=='adaptive'||(dmtpDir&&!dmtpDir.value.trim())){
+        if(dmtpReady&&(canAutoSpec||polyModelSwitched)&&polyVramDmtpAllowed(parameters.Gpu)){
+          if(spec.value!=='dmtp'||draftTokens?.value!=='7'||draftPolicy?.value!=='adaptive'||(dmtpDir&&!dmtpDir.value.trim())||(draftModel&&currentDraft)){
             spec.value='dmtp';
+            if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
             if(draftTokens)draftTokens.value='7';
             if(draftPolicy)draftPolicy.value='adaptive';
             if(dmtpDir&&!dmtpDir.value.trim()){dmtpDir.value='auto';dmtpDir.title='auto';}
             changed=true;
           }
-          polyAutoSpecMode='dmtp';
+          polyAutoSpecMode='dmtp';polyAutoDraftModel='';
         }else if(arch==='qwen35moe'&&spec.value==='dmtp'){
           if(result.features?.mtp==='present'||hasDraftModel){
             spec.value='mtp';
+            if(!hasDraftModel&&draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
             if(draftTokens)draftTokens.value='3';
             if(draftPolicy)draftPolicy.value='adaptive';
             if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
-            polyAutoSpecMode=hasDraftModel?'':'mtp';
+            polyAutoSpecMode=hasDraftModel?'':'mtp';polyAutoDraftModel='';
+          }else if(mtpPath&&result.features?.mtp!=='unsupported'){
+            spec.value='mtp';
+            if(draftModel){draftModel.value=mtpPath;draftModel.title=mtpPath;}
+            if(draftTokens)draftTokens.value='3';
+            if(draftPolicy)draftPolicy.value='adaptive';
+            if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
+            polyAutoSpecMode='mtp';polyAutoDraftModel=mtpPath;
           }else{
             spec.value='none';
+            if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
             if(draftTokens)draftTokens.value='0';
             if(draftPolicy)draftPolicy.value='fixed';
             if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
-            polyAutoSpecMode='';
+            polyAutoSpecMode='';polyAutoDraftModel='';
           }
           changed=true;
-        }else if(result.features?.mtp==='present'&&canAutoSpec&&!hasDraftModel){
-          if(spec.value!=='mtp'||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'){
+        }else if(result.features?.mtp==='present'&&(canAutoSpec||polyModelSwitched)&&!hasDraftModel){
+          if(spec.value!=='mtp'||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'||(draftModel&&currentDraft)||(dmtpDir&&dmtpDir.value.trim())){
             spec.value='mtp';
+            if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
             if(draftTokens)draftTokens.value='3';
             if(draftPolicy)draftPolicy.value='adaptive';
+            if(dmtpDir&&dmtpDir.value.trim()){dmtpDir.value='';dmtpDir.title='';}
             changed=true;
           }
-          polyAutoSpecMode='mtp';
-        }
-      }else if(arch==='gemma4'){
-        if((result.features?.mtp==='unsupported'||spec.value==='dmtp')&&spec.value!=='none'){
+          polyAutoSpecMode='mtp';polyAutoDraftModel='';
+        }else if(mtpPath&&result.features?.mtp!=='unsupported'&&(canAutoSpec||polyModelSwitched)&&!hasDraftModel){
+          if(spec.value!=='mtp'||currentDraft!==mtpPath||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'||(dmtpDir&&dmtpDir.value.trim())){
+            spec.value='mtp';
+            if(draftModel){draftModel.value=mtpPath;draftModel.title=mtpPath;}
+            if(draftTokens)draftTokens.value='3';
+            if(draftPolicy)draftPolicy.value='adaptive';
+            if(dmtpDir&&dmtpDir.value.trim()){dmtpDir.value='';dmtpDir.title='';}
+            changed=true;
+          }
+          polyAutoSpecMode='mtp';polyAutoDraftModel=mtpPath;
+        }else if(!hasDraftModel&&(canAutoSpec||polyModelSwitched)&&(spec.value==='dmtp'||(spec.value==='mtp'&&result.features?.mtp!=='present'&&!mtpPath))){
           spec.value='none';
+          if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
           if(draftTokens)draftTokens.value='0';
           if(draftPolicy)draftPolicy.value='fixed';
           if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
-          polyAutoSpecMode='';
+          polyAutoSpecMode='';polyAutoDraftModel='';
+          changed=true;
+        }
+      }else if(arch==='gemma4'){
+        if((result.features?.mtp==='unsupported'||spec.value==='dmtp'||(spec.value!=='none'&&(canAutoSpec||polyModelSwitched)&&!hasDraftModel))&&spec.value!=='none'){
+          spec.value='none';
+          if(draftModel&&isAutoDraft){draftModel.value='';draftModel.title='';}
+          if(draftTokens)draftTokens.value='0';
+          if(draftPolicy)draftPolicy.value='fixed';
+          if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
+          polyAutoSpecMode='';polyAutoDraftModel='';
           changed=true;
         }
       }else if(arch==='inkling2_loop'||arch==='inkling2'){
-        if((spec.value==='dmtp'||(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel))){
+        const canAutoInkling=canAutoSpec||polyModelSwitched||spec.value==='dmtp'||(selectedPreset==='polystrata-inkling2-16gb'&&spec.value==='mtp'&&!currentDraft);
+        if(dsparkPath&&result.features?.mtp!=='unsupported'&&!hasDraftModel&&canAutoInkling){
+          if(spec.value!=='mtp'||currentDraft!==dsparkPath||draftTokens?.value!=='3'||draftPolicy?.value!=='adaptive'||(dmtpDir&&dmtpDir.value.trim())){
+            spec.value='mtp';
+            if(draftModel){draftModel.value=dsparkPath;draftModel.title=dsparkPath;}
+            if(draftTokens)draftTokens.value='3';
+            if(draftPolicy)draftPolicy.value='adaptive';
+            if(dmtpDir&&dmtpDir.value.trim()){dmtpDir.value='';dmtpDir.title='';}
+            changed=true;
+          }
+          polyAutoSpecMode='mtp';polyAutoDraftModel=dsparkPath;
+        }else if(spec.value==='dmtp'||(selectedPreset!=='polystrata-inkling2-16gb'&&spec.value!=='none'&&!hasDraftModel)){
           spec.value='none';
+          if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
           if(draftTokens)draftTokens.value='0';
           if(draftPolicy)draftPolicy.value='fixed';
           if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
-          polyAutoSpecMode='';
+          polyAutoSpecMode='';polyAutoDraftModel='';
           changed=true;
         }
         if(result.checks?.some(c=>c.code==='inkling_multi_session_worker')){
@@ -529,10 +591,11 @@
       }else{
         if(spec.value==='dmtp'||(polyAutoSpecMode&&spec.value===polyAutoSpecMode)){
           spec.value='none';
+          if(draftModel&&isAutoDraft){draftModel.value='';draftModel.title='';}
           if(draftTokens)draftTokens.value='0';
           if(draftPolicy)draftPolicy.value='fixed';
           if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
-          polyAutoSpecMode='';
+          polyAutoSpecMode='';polyAutoDraftModel='';
           changed=true;
         }
       }
@@ -540,10 +603,11 @@
       const unsupportedArch=!['qwen35moe','qwen4exp','gemma4','inkling2_loop','inkling2'].includes(arch);
       if(spec.value==='dmtp'||(unsupportedArch&&polyAutoSpecMode&&spec.value===polyAutoSpecMode)){
         spec.value='none';
+        if(draftModel&&isAutoDraft){draftModel.value='';draftModel.title='';}
         if(draftTokens)draftTokens.value='0';
         if(draftPolicy)draftPolicy.value='fixed';
         if(dmtpDir){dmtpDir.value='';dmtpDir.title='';}
-        polyAutoSpecMode='';
+        polyAutoSpecMode='';polyAutoDraftModel='';
         changed=true;
       }
     }
@@ -587,9 +651,9 @@
     if(changed)syncDependencies();
     return changed;
   }
-  function adaptLlamaModelDefaults(parameters,modelKey,result){
-    if(parameters.Backend!=='llamacpp'||!result.model?.architecture||llamaAdaptedModel===modelKey)return false;
-    llamaAdaptedModel=modelKey;
+  function adaptLlamaModelDefaults(parameters,adaptKey,result){
+    if(parameters.Backend!=='llamacpp'||!result.model?.architecture||llamaAdaptedModel===adaptKey)return false;
+    llamaAdaptedModel=adaptKey;
     let changed=false;
     const visionInput=root.querySelector('[data-param=Vision]');
     const mmprojInput=root.querySelector('[data-param=Mmproj]');
@@ -602,38 +666,95 @@
     }
     const spec=root.querySelector('[data-param=SpeculativeMode]');
     const draftTokens=root.querySelector('[data-param=DraftTokens]');
+    const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     if(spec){
-      // The Qwen4 GGUF can contain MTP weights even though llama.cpp KVMem requires speculation off.
-      const supportsSpec=result.model.architecture!=='qwen4exp';
-      const mtpState=supportsSpec?(result.features?.mtp??result.model.mtp):'unsupported';
-      const dflashPath=supportsSpec&&typeof result.model.dflash_auto_path==='string'?result.model.dflash_auto_path.trim():'';
+      const llamaSealActive=isSealKv(root.querySelector('[data-param=KvTypeK]')?.value)||isSealKv(root.querySelector('[data-param=KvTypeV]')?.value);
+      if(llamaSealActive){
+        if(spec.value!=='none'){spec.value='none';changed=true;}
+        if(draftModel&&draftModel.value){draftModel.value='';draftModel.title='';changed=true;}
+        if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
+        if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';
+      }else{
+      const gpuEl=root.querySelector('[data-param=Gpu]');
+      const selectedGpuCount=gpuEl?.multiple?gpuEl.selectedOptions.length:(parameters.Gpu||'').split(',').filter(Boolean).length;
+      const mtpState=result.features?.mtp??result.model?.mtp;
+      const mtpPath=typeof result.model.mtp_auto_path==='string'?result.model.mtp_auto_path.trim():'';
+      const dflashPath=typeof result.model.dflash_auto_path==='string'?result.model.dflash_auto_path.trim():'';
       const currentDraft=draftModel?.value?.trim()||'';
-      const hasManualDraft=Boolean(currentDraft&&currentDraft!==llamaAutoDraftModel);
+      const isAutoDraft=Boolean(currentDraft&&(currentDraft===llamaAutoDraftModel||currentDraft===dflashPath||currentDraft===mtpPath));
+      if(isAutoDraft)llamaAutoDraftModel=currentDraft;
+      const hasManualDraft=Boolean(currentDraft&&!isAutoDraft);
       const canAutoSpec=!llamaSpecManuallySet||(llamaAutoSpecMode&&spec.value===llamaAutoSpecMode);
+      // Qwen4 may have an embedded MTP head, but llama.cpp KVMem requires speculation off.
+      const supportsSpec=result.model.architecture!=='qwen4exp';
+      const mtpOpt=spec.querySelector('option[value=mtp]');
+      const mtpCap=info?.speculative_capabilities?.llamacpp?.mtp;
+      const maxMtpTok=Number.isInteger(mtpCap?.max_draft_tokens)?mtpCap.max_draft_tokens:5;
+      const mtpMaxDevices=Number.isInteger(mtpCap?.max_devices)?mtpCap.max_devices:8;
+      const mtpAllowed=Boolean(supportsSpec&&mtpOpt&&!mtpOpt.disabled&&selectedGpuCount<=mtpMaxDevices);
       const dflashOpt=spec.querySelector('option[value=dflash2]');
       const dflashCap=info?.speculative_capabilities?.llamacpp?.dflash2;
-      if(mtpState==='present'){
-        if(spec.value==='mtp'&&!hasManualDraft){
-          llamaAutoSpecMode='mtp';
-        }else if(canAutoSpec&&!hasManualDraft&&(spec.value==='none'||(spec.value==='dflash2'&&!currentDraft))){
-          spec.value='mtp';
-          if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>3))draftTokens.value='3';
-          llamaAutoSpecMode='mtp';llamaAutoDraftModel='';changed=true;
+      const dflashMaxDevices=Number.isInteger(dflashCap?.max_devices)?dflashCap.max_devices:1;
+      const dflashReadyOpt=Boolean(supportsSpec&&dflashOpt&&!dflashOpt.disabled&&selectedGpuCount<=dflashMaxDevices);
+      const dflashAllowed=Boolean(dflashPath&&dflashReadyOpt);
+      if(mtpState==='present'&&mtpAllowed){
+        if(canAutoSpec&&!hasManualDraft){
+          const needMode=spec.value!=='mtp';
+          const needClearDraft=Boolean(currentDraft);
+          const needTok=Boolean(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxMtpTok||needMode));
+          if(needMode||needClearDraft||needTok){
+            spec.value='mtp';
+            if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';}
+            if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxMtpTok||needMode))draftTokens.value='3';
+            if(draftPolicy&&!mtpCap?.adaptive)draftPolicy.value='fixed';
+            changed=true;
+          }
+          llamaAutoSpecMode='mtp';llamaAutoDraftModel='';
         }
-      }else if(dflashPath&&dflashOpt&&!dflashOpt.disabled&&canAutoSpec&&!hasManualDraft){
+      }else if(mtpPath&&mtpAllowed&&canAutoSpec&&!hasManualDraft){
+        const needMode=spec.value!=='mtp';
+        const needDraft=currentDraft!==mtpPath;
+        const needTok=Boolean(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxMtpTok||needMode));
+        if(needMode||needDraft||needTok){
+          spec.value='mtp';
+          if(draftModel){draftModel.value=mtpPath;draftModel.title=mtpPath;}
+          if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxMtpTok||needMode))draftTokens.value='3';
+          if(draftPolicy&&!mtpCap?.adaptive)draftPolicy.value='fixed';
+          changed=true;
+        }
+        llamaAutoSpecMode='mtp';llamaAutoDraftModel=mtpPath;
+      }else if(dflashAllowed&&canAutoSpec&&!hasManualDraft){
         const maxTok=Number.isInteger(dflashCap?.max_draft_tokens)?dflashCap.max_draft_tokens:15;
-        const targetTok=String(Math.min(5,maxTok));
-        if(spec.value!=='dflash2'||currentDraft!==dflashPath){
+        const targetTok=String(Math.min(selectedPreset==='llamacpp-glimmer-1m'?15:5,maxTok));
+        const needMode=spec.value!=='dflash2';
+        const needDraft=currentDraft!==dflashPath;
+        const needTok=Boolean(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxTok||needMode));
+        if(needMode||needDraft||needTok){
           spec.value='dflash2';
           if(draftModel){draftModel.value=dflashPath;draftModel.title=dflashPath;}
-          if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxTok||Number(draftTokens.value)===3))draftTokens.value=targetTok;
-          llamaAutoSpecMode='dflash2';llamaAutoDraftModel=dflashPath;changed=true;
+          if(draftTokens&&(Number(draftTokens.value)<=0||Number(draftTokens.value)>maxTok||needMode))draftTokens.value=targetTok;
+          if(draftPolicy&&!dflashCap?.adaptive)draftPolicy.value='fixed';
+          changed=true;
         }
-      }else if(!hasManualDraft&&canAutoSpec&&((spec.value==='mtp'&&mtpState&&mtpState!=='present')||(spec.value==='dflash2'&&!currentDraft))){
-        spec.value='none';
-        if(draftTokens)draftTokens.value='0';
-        llamaAutoSpecMode='none';llamaAutoDraftModel='';changed=true;
+        llamaAutoSpecMode='dflash2';llamaAutoDraftModel=dflashPath;
+      }else if(!hasManualDraft&&canAutoSpec){
+        const preserveGlimmerPreset=selectedPreset==='llamacpp-glimmer-1m'&&dflashReadyOpt&&spec.value==='dflash2';
+        if(preserveGlimmerPreset){
+          if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';changed=true;}
+          llamaAutoSpecMode='dflash2';llamaAutoDraftModel='';
+        }else{
+          const needFallback=(spec.value==='mtp'&&((mtpState&&mtpState!=='present')||!mtpAllowed))||(spec.value==='dflash2'&&(!dflashAllowed||!currentDraft));
+          if(needFallback||currentDraft){
+            if(spec.value!=='none'){spec.value='none';changed=true;}
+            if(draftModel&&currentDraft){draftModel.value='';draftModel.title='';changed=true;}
+            if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
+            if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
+          }
+          llamaAutoSpecMode='none';llamaAutoDraftModel='';
+        }
+      }
       }
     }
     if(changed)syncDependencies();
@@ -656,19 +777,19 @@
         dmtpDir.title=dmtpDir.value;
       }
       activePolyDraftPaths?.clear();
-      polyVisionManuallySet=false;polyModelSwitched=true;
+      polyAutoDraftModel='';polySpecManuallySet=false;polyVisionManuallySet=false;polyModelSwitched=true;
       llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;
     }
     lastModelPath=trimmed;
   }
   function scheduleHealth(force=false){
     if(!info||configurationLocked())return;
-    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']),adaptKey=polyAdaptationKey(parameters);
+    const parameters=healthParameters(),modelKey=JSON.stringify([parameters.Backend,parameters.Model,parameters.Worker,parameters.RocmPath||'',parameters.ChatTemplateFile||'']),adaptKey=polyAdaptationKey(parameters),llamaAdaptKey=llamaAdaptationKey(parameters);
     if(healthModelKey!==modelKey){
       if(healthModelKey){
         let prevBackend='';try{prevBackend=JSON.parse(healthModelKey)[0]||'';}catch{}
         if(prevBackend===parameters.Backend){
-          polyVisionManuallySet=false;llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=true;
+          polyVisionManuallySet=false;polySpecManuallySet=false;llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=true;
         }
       }
       healthModelKey=modelKey;healthRetries=0;
@@ -680,7 +801,7 @@
       autoHistory.checked=true;
       autoHistory.dataset.uiOnly='true';
     }
-    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;}
+    if(!parameters.Model?.trim()){polyAdaptedModel='';polyAutoSpecMode='';polyAutoDraftModel='';polySpecManuallySet=false;polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;}
     const kv=syncKvTypes(parameters.Backend,modelKey);
     if(kv!==null){
       parameters.KvType=kv;
@@ -733,7 +854,7 @@
           }
           const kvChanged=syncKvTypes(parameters.Backend,modelKey)!==null;
           const specChanged=parameters.Backend==='llamacpp'
-            ?adaptLlamaModelDefaults(parameters,modelKey,result)
+            ?adaptLlamaModelDefaults(parameters,llamaAdaptKey,result)
             :adaptPolyModelDefaults(parameters,adaptKey,result);
           if((parameters.Backend==='polystrata'&&!specChanged)||(parameters.Backend==='ninfer'&&kvChanged))syncDependencies();
           if(kvChanged||specChanged||effortChanged){
@@ -787,8 +908,36 @@
     }
     hint.hidden=false;
   }
+  function renderKvGuidance(){
+    const note=root.querySelector('[data-kv-guidance]');
+    if(!note)return;
+    const model=health?.model,format=root.querySelector('[data-param=KvType]')?.value;
+    const {Backend,Gpu,RocmPath}=workerSelection();
+    let text='';
+    if(Backend==='ninfer'&&model?.architecture_id==='MuseGlimmerForCausalLM'){
+      text=tr('Muse Glimmer 的 KVMem 模式仅支持单卡。请选择 bf16 并关闭快速预填充。',
+        'Muse Glimmer with KVMem requires one GPU. Select bf16 and turn off fast prefill.');
+    }else if(Backend==='polystrata'&&model?.architecture==='qwen4exp'&&!isSealKv(format)){
+      const hip=polyGpuIsHip(Gpu)||RocmPath?.trim()||workerContract?.worker?.gpu_backend==='hip';
+      if(hip){
+        text=tr('Qwen4 在 HIP 上不支持 NVFP4 KV。建议使用 q8_0 和经典召回。',
+          'Qwen4 on HIP does not support NVFP4 KV. Use q8_0 with Legacy recall.');
+      }else if(format==='nvfp4'&&root.querySelector('[data-param=SpeculativeMode]')?.value==='dflash2'){
+        text=tr('Qwen4 使用 NVFP4 KV 时请关闭 DFlash2。','Turn off DFlash2 to use NVFP4 KV with Qwen4.');
+      }else if(format==='nvfp4'||(Array.isArray(model.kv_types)&&!model.kv_types.includes('nvfp4'))){
+        text=tr('Qwen4 的 NVFP4 KV 需要 CUDA SM80+ 和声明支持该格式的 worker。',
+          'Qwen4 NVFP4 KV requires CUDA SM80+ and a worker that advertises NVFP4 KV.');
+      }
+      if(text&&!hip&&info.platform==='linux'){
+        text+=tr(' Linux 控制台请选分层召回和单张 NVIDIA 显卡。',' In the Linux console, select Layerwise recall and one NVIDIA GPU.');
+      }
+    }
+    if(note.textContent!==text)note.textContent=text;
+    note.hidden=!text;
+  }
   function renderHealth(){
     const box=root.querySelector('[data-model-health]');if(!box)return;
+    renderKvGuidance();
     const expanded=box.querySelector('details')?.open||false;
     box.replaceChildren();box.dataset.state=healthState;
     box.setAttribute('aria-busy',String(healthState==='checking'));
@@ -1008,7 +1157,7 @@
   }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
-    polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;
+    polyAutoSpecMode='';polyAutoDraftModel='';polySpecManuallySet=false;polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;
     llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;
     effortManuallySet=false;effortApplyDefault=false;
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
@@ -1037,6 +1186,61 @@
     return values.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&validDraft(x.draft)).slice(0,100).map(x=>{delete x.draft.parameters.ApiKey;return x;});
   }
   function writeTemplates(values){if(values.length>100)throw Error(tr('最多保存 100 个模板','Up to 100 templates can be saved'));localStorage.setItem(TEMPLATE_KEY,JSON.stringify(values));}
+  function portableDraft(draft){
+    const invalid=Error(tr('模板参数无效，请检查原生参数和显卡分配。','Invalid template settings. Check native arguments and GPU assignments.'));
+    if(!usableDraft(draft))throw invalid;
+    const {version,parameters,raw}=draft;
+    const clean={...parameters};
+    for(const key of Object.keys(clean)){
+      if(/^api[-_]?key$/i.test(key)){delete clean[key];continue;}
+      if(['__proto__','prototype','constructor'].includes(key))throw invalid;
+      if(['WorkerArgs','StageLayers','TensorSplit'].includes(key))continue;
+      const value=clean[key];
+      if(typeof value!=='string'&&typeof value!=='boolean'&&!Number.isFinite(value))throw invalid;
+    }
+    if(typeof clean.Model!=='string'||(Object.hasOwn(clean,'Gpu')&&typeof clean.Gpu!=='string')||
+       !raw||!['TensorSplit','StageLayers','WorkerArgs'].every(key=>typeof raw[key]==='string'))throw invalid;
+    // The editor restores raw values over the parsed fields. Never accept a
+    // second, different set of arguments hidden in the editable text.
+    let args;
+    try{args=JSON.parse(raw.WorkerArgs);}catch{throw invalid;}
+    const options=info.native_options[clean.Backend];
+    if(!Array.isArray(args)||args.length>20||JSON.stringify(args)!==JSON.stringify(clean.WorkerArgs)||
+       args.some(arg=>typeof arg!=='string'||/[\0\r\n]/.test(arg)||
+         (/^-{1,2}[a-z]/i.test(arg)&&!options.includes(arg)&&!(clean.Backend==='ninfer'&&arg==='--embedding-residency'))))throw invalid;
+    for(const key of ['TensorSplit','StageLayers']){
+      const values=raw[key].trim()?raw[key].split(',').map(Number):[];
+      if(values.length>8||values.some(x=>!Number.isFinite(x)||x<=0||(key==='StageLayers'&&!Number.isInteger(x)))||
+         JSON.stringify(values)!==JSON.stringify(clean[key]))throw invalid;
+    }
+    return {version,parameters:clean,raw:{TensorSplit:raw.TensorSplit,StageLayers:raw.StageLayers,WorkerArgs:raw.WorkerArgs}};
+  }
+  function exportTemplate({name,description,draft}){
+    const data={format:'kvmem-template-v1',name,description,draft:portableDraft(draft)};
+    const file=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    if(file.size>1024*1024)throw Error(tr('模板文件不能超过 1 MiB','Template file exceeds 1 MiB'));
+    const url=URL.createObjectURL(file);
+    const link=make('a',{href:url,download:'kvmem-'+name.replace(/[^a-zA-Z0-9一-龥_-]/g,'_')+'.json'});
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  async function importTemplate(file){
+    if(!file||configurationLocked())return;
+    try{
+      if(file.size>1024*1024)throw Error(tr('模板文件不能超过 1 MiB','Template file exceeds 1 MiB'));
+      const invalid=Error(tr('请选择有效的单个 KVMem 模板 JSON 文件','Select a valid single KVMem template JSON file'));
+      const text=await file.text();
+      if(configurationLocked())return;
+      let data;
+      try{data=JSON.parse(text);}catch{throw invalid;}
+      const {name,description='',draft}=data||{};
+      if(data?.format!=='kvmem-template-v1'||typeof name!=='string'||!name.trim()||name.length>80||
+         typeof description!=='string'||description.length>240||!validDraft(draft))throw invalid;
+      if(draft.parameters.Backend!==root.querySelector('[data-param=Backend]').value)
+        throw Error(tr('请先切换到模板对应的引擎','Switch to the matching backend before importing'));
+      templateEditor('import',{name,description,draft:portableDraft(draft)});
+    }catch(error){showError(error);}
+  }
   function dialog(title,kind){
     closeHelp();closeRecent();
     const el=make('dialog',{class:'l-dialog','data-dialog':kind,'aria-label':title});
@@ -1045,21 +1249,22 @@
     close.onclick=()=>el.close();el.addEventListener('close',()=>el.remove());el.showModal();return el;
   }
   function showError(error){const el=dialog(tr('操作未完成','Action could not complete'),'error');el.append(make('p',{class:'l-error',role:'alert'},error.message||String(error)));}
-  function refreshTemplates(){const current=root.querySelector('.l-presets');if(current){const side=current.parentElement;current.querySelectorAll('.l-help').forEach(button=>{if(openHelp?.button===button)closeHelp();document.getElementById(button.getAttribute('aria-describedby'))?.remove();});current.remove();
-    presetPanel(side);}}
+  function refreshTemplates(sharedItems){const current=root.querySelector('.l-presets');if(current){const side=current.parentElement;current.querySelectorAll('.l-help').forEach(button=>{if(openHelp?.button===button)closeHelp();document.getElementById(button.getAttribute('aria-describedby'))?.remove();});current.remove();
+    presetPanel(side,sharedItems);}}
   function templateEditor(mode='create',item=null){
-    const snapshot=captureDraft(),title=mode==='delete'?tr('删除模板','Delete template'):mode==='rename'?tr('重命名模板','Rename template'):mode==='update'?tr('更新模板','Update template'):tr('另存为模板','Save as template');
+    const importing=mode==='import',snapshot=importing?item.draft:captureDraft();
+    const title=importing?tr('导入模板','Import template'):mode==='delete'?tr('删除模板','Delete template'):mode==='rename'?tr('重命名模板','Rename template'):mode==='update'?tr('更新模板','Update template'):tr('另存为模板','Save as template');
     const el=dialog(title,'template'),form=make('form'),error=make('p',{class:'l-error',role:'alert'});
     const label=make('label',{class:'l-field'},tr('模板名称','Template name')),name=make('input',{required:'',maxlength:'80','data-template-name':''});
     name.value=item?.name||'';label.append(name);
     const descLabel=make('label',{class:'l-field'},tr('说明（可选）','Description (optional)')),description=make('textarea',{maxlength:'240',rows:'2','data-template-description':''});description.value=item?.description||'';descLabel.append(description);
     if(mode==='delete')form.append(make('p',{},tr(`删除“${item.name}”？已填入编辑区的配置不受影响。`,`Delete “${item.name}”? The current draft will remain unchanged.`)));
-    else form.append(label,descLabel,make('p',{class:'l-muted'},mode==='rename'?tr('仅修改名称和说明。','Only the name and description change.'):tr('保存当前模型路径、显卡顺序和参数；不保存 API 密钥。模板保存在当前浏览器，保存不会启动服务。','Save the current model path, GPU order and settings, excluding the API key. Templates stay in this browser; saving does not start a service.')));
+    else form.append(label,descLabel,make('p',{class:'l-muted'},importing?tr('仅导入可信来源的模板。使用前请检查模型路径和启动参数。保存不会启动服务。','Only import trusted templates. Review paths and worker arguments before use. Saving does not start a service.'):mode==='rename'?tr('仅修改名称和说明。','Only the name and description change.'):tr('保存当前模型路径、显卡顺序和参数；不保存 API 密钥。模板保存在当前浏览器，保存不会启动服务。','Save the current model path, GPU order and settings, excluding the API key. Templates stay in this browser; saving does not start a service.')));
     const submit=make('button',{type:'submit',class:'s-button l-primary','data-template-confirm':''},mode==='delete'?tr('删除模板','Delete template'):mode==='update'?tr('确认更新','Update template'):tr('保存模板','Save template'));
     form.append(error,submit);el.append(form);if(mode!=='delete')name.focus();
     form.onsubmit=event=>{event.preventDefault();try{
-      const list=readTemplates(),index=item?list.findIndex(x=>x.id===item.id):-1;
-      if(item&&index<0)throw Error(tr('模板已不存在，请重新打开列表','Template no longer exists. Reopen the list.'));
+      const list=readTemplates(),index=item&&!importing?list.findIndex(x=>x.id===item.id):-1;
+      if(item&&!importing&&index<0)throw Error(tr('模板已不存在，请重新打开列表','Template no longer exists. Reopen the list.'));
       const trimmed=name.value.trim();if(mode!=='delete'&&!trimmed)throw Error(tr('请填写模板名称','Enter a template name'));
       if(mode!=='delete'&&list.some(x=>x.id!==item?.id&&x.draft.parameters.Backend===snapshot.parameters.Backend&&x.name.toLocaleLowerCase()===trimmed.toLocaleLowerCase()))throw Error(tr('已有同名模板，请使用其他名称','A template with this name already exists'));
       if(mode==='delete')list.splice(index,1);
@@ -1133,7 +1338,7 @@
                 `⚠ Fits ${cap.max_retained_tokens.toLocaleString()} tokens but lacks full-context prefill headroom; 1 full session needs at least ${cap.recommended_host_mib.toLocaleString()} MiB (${pageMiB} MiB/page)`);
         row(tr('历史池容量核算','History pool capacity'),text,'HostMiB',true);
       }
-      row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`:p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
+      row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?(isSealKv(p.KvTypeK)&&p.KvTypeK===p.KvTypeV?kvLabel(p.KvTypeK):`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`):p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
       const specExtras=[];
       if(p.SpeculativeMode==='dmtp'){
         specExtras.push(p.DmtpDir?`DMTP: ${p.DmtpDir}`:'DMTP: auto');
@@ -1761,11 +1966,33 @@
     const weights=get('TensorSplit');
     if(weights){const parts=weights.value.split(',');weights.setCustomValidity(heads&&weights.value.trim()&&(parts.length!==gpuCount||parts.some(x=>!x.trim()||!Number.isFinite(Number(x))||Number(x)<=0)||!Number.isFinite(parts.reduce((total,x)=>total+Number(x),0)))?tr('请按显卡顺序填写等量的正数权重，或留空自动分配。','Enter one positive weight per GPU in order, or leave empty for automatic allocation.'):'');}
     const keyType=get('KvTypeK'),valueType=get('KvTypeV'),pairStatus=root.querySelector('[data-kv-pair-status]');
+    const llamaSealNote=root.querySelector('[data-llamacpp-sealkv-note]');
     if(keyType&&valueType){
-      const quantized=['q8_0','q5_0','q4_0'],mixed=keyType.value&&valueType.value&&quantized.includes(keyType.value)!==quantized.includes(valueType.value);
-      const reason=mixed?tr('当前后端不能混用浮点与量化 K/V。请两边都选 q8_0、q5_0 或 q4_0，或两边都选 f16、f32。','This backend cannot mix floating-point and quantized K/V. Use q8_0, q5_0 or q4_0 for both sides, or f16/f32 for both.'):'';
+      const quantized=['q8_0','q5_0','q4_0'];
+      const sealK=isSealKv(keyType.value),sealV=isSealKv(valueType.value),anySeal=sealK||sealV;
+      const badSeal=anySeal&&keyType.value!==valueType.value;
+      const mixed=!anySeal&&keyType.value&&valueType.value&&quantized.includes(keyType.value)!==quantized.includes(valueType.value);
+      const reason=badSeal
+        ?tr('SealKV 需要 K 和 V 同时选择相同模式（sk4v4、sk4v2 或 sk2v2）。','SealKV requires identical K and V modes (sk4v4, sk4v2 or sk2v2).')
+        :mixed
+        ?tr('当前后端不能混用浮点与量化 K/V。请两边都选 q8_0、q5_0 或 q4_0，或两边都选 f16、f32。','This backend cannot mix floating-point and quantized K/V. Use q8_0, q5_0 or q4_0 for both sides, or f16/f32 for both.')
+        :'';
       keyType.setCustomValidity(reason);valueType.setCustomValidity(reason);
-      if(pairStatus){pairStatus.textContent=reason;pairStatus.hidden=!mixed;}
+      if(pairStatus){pairStatus.textContent=reason;pairStatus.hidden=!reason;}
+      const sealReady=sealK&&sealV&&!badSeal;
+      if(llamaSealNote){llamaSealNote.hidden=!sealReady;}
+      const specEl=get('SpeculativeMode'),concEl=get('Concurrency');
+      if(specEl){
+        const sealSpecReason=sealReady&&specEl.value&&specEl.value!=='none'
+          ?tr('llama.cpp SealKV 暂不支持推测解码，请先将推测解码设为关闭。','llama.cpp SealKV does not support speculative decoding yet; set speculation to off.')
+          :'';
+        specEl.setCustomValidity(specReason||sealSpecReason);
+      }
+      if(concEl){
+        concEl.setCustomValidity(sealReady&&Number(concEl.value)>1
+          ?tr('llama.cpp SealKV 仅支持单路并发（Concurrency = 1）。','llama.cpp SealKV requires single-stream concurrency (Concurrency = 1).')
+          :'');
+      }
     }
     if(openHelp)showHelp(openHelp);
   }
@@ -2345,7 +2572,7 @@
         }
       }
       for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DmtpDir','DiskPath']) {
-        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality')) continue;
+        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality' || preset.id === 'llamacpp-default' || preset.id === 'llamacpp-glimmer-1m')) continue;
         if (key === 'DmtpDir' && preset.parameters.SpeculativeMode !== 'dmtp') continue;
         if (assets[key]) next[key] = assets[key];
       }
@@ -2357,6 +2584,8 @@
       selectedPreset = preset.id;
       polyAdaptedModel = '';
       polyAutoSpecMode = '';
+      polyAutoDraftModel = '';
+      polySpecManuallySet = false;
       polyAutoVision = false;
       polyVisionManuallySet = false;
       polyModelSwitched = false;
@@ -2375,13 +2604,106 @@
       root.querySelector(`[data-preset="${preset.id}"]`).focus();
     } catch (error) { message(error.message, true); }
   }
-  function presetPanel(side) {
+  function confirmSharedTemplate(item,deleting=false){
+    if(configurationLocked()||busy||info.shared_templates!==true)return;
+    const title=deleting?tr('删除共享模板','Delete shared template'):tr('保存到控制台','Save to console');
+    const el=dialog(title,'shared-template'),form=make('form');
+    const name=make('input',{required:'',maxlength:'80','data-share-name':''});
+    if(deleting){
+      form.append(make('p',{},tr('删除共享模板“'+item.name+'”？所有访问者都将无法再使用这份共享副本。浏览器中的个人模板不受影响。',
+        'Delete “'+item.name+'” for everyone using this console? Personal browser copies will be kept.')));
+    }else{
+      const label=make('label',{class:'l-field'},tr('共享模板名称','Shared template name'));
+      name.value=item.name;label.append(name);
+      form.append(label,make('p',{},tr(
+        '所有能访问此控制台的人都可以查看和删除共享副本。模板包含说明、模型路径和启动参数，不含 API 密钥。请先检查是否包含其他敏感信息。',
+        'Anyone with access to this console can view or delete this copy. It includes the description, model paths and launch settings. The API key is excluded. Check for other sensitive information before sharing.')));
+    }
+    const error=make('p',{class:'l-error',role:'alert'});
+    const submit=make('button',{type:'submit',class:'s-button l-primary','data-share-confirm':''},title);
+    form.append(error,submit);el.append(form);
+    if(!deleting)name.focus();
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if(configurationLocked()||busy||submit.disabled)return;
+      submit.disabled=true;
+      try{
+        const data=deleting?{action:'delete',id:item.id}:
+          {action:'save',name:name.value.trim(),description:item.description||'',draft:portableDraft(item.draft)};
+        const result=await api('templates',data);
+        if(!el.open)return;
+        el.close();templateTab='shared';refreshTemplates(result.templates);
+        message(deleting?tr('共享模板已删除。','Shared template deleted.'):tr('模板已保存到控制台。','Template saved to console.'));
+      }catch(e){error.textContent=e.message;submit.disabled=false;}
+    };
+  }
+  function savedTemplateButton(item,shared=false){
+    const id=shared?'shared-'+item.id:item.id;
+    const button=make('button',{type:'button',class:'l-preset','data-apply-template':id,'aria-pressed':String(selectedPreset===id)});
+    button.append(make('span',{},item.name),make('small',{},item.description||names[item.draft.parameters.Backend]));
+    if(shared)button.append(make('small',{},item.draft.parameters.Model));
+    button.onclick=()=>{
+      if(busy||configurationLocked())return;
+      try{
+        const draft=shared?portableDraft(item.draft):item.draft;
+        presetUndo={draft:captureDraft(),selected:selectedPreset,tab:activeTab};selectedPreset=id;
+        restoreDraft(structuredClone(draft));
+        const hasExplicitSpec=Boolean(draft.parameters&&(typeof draft.parameters.SpeculativeMode==='string'||typeof draft.parameters.MtpEnabled==='boolean'||Number.isFinite(draft.parameters.MtpDrafts)));
+        if(hasExplicitSpec){
+          if(draft.parameters.Backend==='llamacpp'){llamaSpecManuallySet=true;llamaAutoSpecMode='';}
+          else if(draft.parameters.Backend==='polystrata'){polySpecManuallySet=true;polyAutoSpecMode='';}
+        }
+        scheduleSave();
+        message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
+      }catch(e){showError(e);}
+    };
+    return button;
+  }
+  async function sharedTemplateList(list,templates){
+    const refresh=make('button',{type:'button',class:'s-button','data-share-refresh':''},tr('刷新共享模板','Refresh shared templates'));
+    refresh.onclick=()=>refreshTemplates();
+    list.append(refresh);
+    const pending=make('p',{class:'l-muted',role:'status'},tr('正在读取共享模板…','Loading shared templates…'));
+    try{
+      if(!templates){
+        list.append(pending);
+        templates=(await api('templates')).templates;
+        // Refresh, language and backend changes replace the entire panel.
+        if(!list.isConnected)return;
+      }
+      const backend=root.querySelector('[data-param=Backend]').value;
+      const visible=templates.filter(item=>item.draft.parameters.Backend===backend);
+      list.append(make('p',{class:'l-muted'},visible.length
+        ?tr('仅套用可信模板。请先核对模型、程序路径和启动参数。','Only apply trusted templates. Check the model, worker paths and launch settings.')
+        :tr('当前引擎暂无共享模板。打开“我的模板”，在“管理”中选择“保存到控制台”。','No shared templates for this backend. In My templates, choose Manage and then Save to console.')));
+      for(const item of visible){
+        const row=make('div',{class:'l-user-template','data-shared-template':item.id});
+        const menu=make('details',{class:'l-template-menu'});
+        const copy=make('button',{type:'button',class:'s-button','data-share-copy':''},tr('复制到我的模板','Copy to My templates'));
+        copy.onclick=()=>{
+          try{templateEditor('import',{name:item.name,description:item.description,draft:portableDraft(item.draft)});}
+          catch(e){showError(e);}
+        };
+        const remove=make('button',{type:'button',class:'s-button','data-share-delete':''},tr('删除共享模板','Delete shared template'));
+        remove.onclick=()=>confirmSharedTemplate(item,true);
+        menu.append(make('summary',{},tr('管理','Manage')),copy,remove);
+        row.append(savedTemplateButton(item,true),menu);list.append(row);
+      }
+    }catch(e){list.append(make('p',{class:'l-error',role:'alert'},e.message));}
+    finally{
+      pending.remove();
+      if(list.isConnected&&configurationLocked())applyConfigurationLock();
+    }
+  }
+  function presetPanel(side,sharedItems) {
     const panel = make('section', {class:'s-card l-presets'});
     const title=make('h2',{class:'s-title'},tr('启动模板','Launch templates'));panel.append(title);
     help(title,tr('启动模板','Launch templates'),tr('套用参数后再点击启动，模型路径按引擎保留。草稿与个人模板保存在当前浏览器，不包含 API 密钥；清除网站数据会删除这些设置。','Apply a recipe, then start. Model paths are retained per backend. Drafts and templates stay in this browser without API keys; clearing site data removes them.'));
     const list = make('div', {class:'l-preset-list'});
     const switcher=make('div',{class:'l-template-tabs'});
-    for(const [id,zh,en] of [['builtin','内置模板','Built-in'],['mine','我的模板','My templates']]){const tab=make('button',{type:'button',class:'s-button','data-template-tab':id,'aria-pressed':String(templateTab===id)},tr(zh,en));tab.onclick=()=>{templateTab=id;refreshTemplates();};switcher.append(tab);}panel.append(switcher);
+    const tabs=[['builtin','内置模板','Built-in'],['mine','我的模板','My templates']];
+    if(info.shared_templates===true)tabs.push(['shared','共享模板','Shared']);
+    for(const [id,zh,en] of tabs){const tab=make('button',{type:'button',class:'s-button','data-template-tab':id,'aria-pressed':String(templateTab===id)},tr(zh,en));tab.onclick=()=>{templateTab=id;refreshTemplates();};switcher.append(tab);}panel.append(switcher);
     for (const preset of templateTab==='builtin'?presets.filter(p=>p.parameters.Backend===root.querySelector('[data-param=Backend]').value):[]) {
       const available = info.backends.includes(preset.parameters.Backend);
       const button = make('button', {type:'button', class:'l-preset', 'data-preset':preset.id,
@@ -2392,16 +2714,28 @@
       button.onclick = () => applyPreset(preset);
       list.append(button);
     }
+    if(templateTab==='shared'&&info.shared_templates===true)sharedTemplateList(list,sharedItems);
     if(templateTab==='mine'){
       try{
+        const picker=make('input',{type:'file',accept:'.json,application/json',hidden:'','data-template-file':''});
+        const load=make('button',{type:'button',class:'s-button','data-template-import':''},tr('导入 JSON','Import JSON'));
+        load.onclick=()=>picker.click();
+        picker.onchange=()=>{const file=picker.files[0];picker.value='';importTemplate(file);};
+        list.append(load,picker);
         const saved=readTemplates().filter(item=>item.draft.parameters.Backend===root.querySelector('[data-param=Backend]').value);
         if(!saved.length)list.append(make('p',{class:'l-muted'},tr('还没有个人模板。点击页面顶部“另存为模板”保存当前设置。','No templates yet. Use Save as template above to keep these settings.')));
         for(const item of saved){
-          const wrapper=make('div',{class:'l-user-template','data-user-template':item.id}),button=make('button',{type:'button',class:'l-preset','data-apply-template':item.id,'aria-pressed':String(selectedPreset===item.id)});
-          button.append(make('span',{},item.name),make('small',{},item.description||names[item.draft.parameters.Backend]));
-          button.onclick=()=>{if(busy)return;presetUndo={draft:captureDraft(),selected:selectedPreset,tab:activeTab};selectedPreset=item.id;restoreDraft(structuredClone(item.draft));scheduleSave();message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));};
+          const wrapper=make('div',{class:'l-user-template','data-user-template':item.id}),button=savedTemplateButton(item);
           const menu=make('details',{class:'l-template-menu'});menu.append(make('summary',{},tr('管理','Manage')));
           for(const [mode,zh,en] of [['update','用当前设置更新','Update from current settings'],['rename','重命名','Rename'],['delete','删除','Delete']]){const action=make('button',{type:'button',class:'s-button','data-template-edit':mode},tr(zh,en));action.onclick=()=>templateEditor(mode,item);menu.append(action);}
+          const download=make('button',{type:'button',class:'s-button','data-template-export':item.id},tr('导出 JSON','Export JSON'));
+          download.onclick=()=>{try{exportTemplate(item);}catch(error){showError(error);}};
+          menu.append(download);
+          if(info.shared_templates===true){
+            const share=make('button',{type:'button',class:'s-button','data-template-share':''},tr('保存到控制台','Save to console'));
+            share.onclick=()=>confirmSharedTemplate(item);
+            menu.append(share);
+          }
           wrapper.append(button,menu);list.append(wrapper);
         }
       }catch(error){list.append(make('p',{class:'l-error'},error.message));}
@@ -2425,6 +2759,7 @@
   const DISMISSED_UPDATE_KEY = 'kvmem-dismissed-update-v1';
   const ALLOWED_RELEASE_HOSTS = new Set(['github.com', 'kvmem.ai', 'www.kvmem.ai', 'updates.kvmem.ai']);
   let updatePollTimer = null;
+  let pendingUpdateRequests = 0;
   function safeReleaseUrl(url) {
     if (typeof url !== 'string' || !url) return '';
     try {
@@ -2447,16 +2782,33 @@
     const banner = root.querySelector('[data-update-banner]');
     if (banner) banner._syncUpdate?.(state);
   }
-  function scheduleUpdateRefresh(attempts = 0) {
+  async function requestUpdateStatus(path, data, timeout, attempts = 0) {
     clearTimeout(updatePollTimer);
-    if (!info?.update_check?.checking || attempts >= 4) return;
-    updatePollTimer = setTimeout(async () => {
-      try {
-        const updated = await api('update-check', undefined, 5000);
-        syncAllUpdateViews(updated);
-        if (updated.checking) scheduleUpdateRefresh(attempts + 1);
-      } catch {}
-    }, 1200);
+    const previous = info.update_check;
+    pendingUpdateRequests++;
+    try {
+      const updated = await api(path, data, timeout);
+      if (data === undefined) {
+        // Never overwrite a pending or completed user action with an older read.
+        if (pendingUpdateRequests > 1 || info.update_check !== previous) return;
+        // Avoid repeating unchanged announcements in the live regions.
+        if (JSON.stringify(updated) === JSON.stringify(previous)) return;
+      }
+      syncAllUpdateViews(updated);
+    } finally {
+      pendingUpdateRequests--;
+      if (!pendingUpdateRequests) scheduleUpdateRefresh(previous?.checking ? attempts + 1 : 0);
+    }
+  }
+  function scheduleUpdateRefresh(attempts = 0) {
+    const state = info?.update_check;
+    if (!state?.supported || (!state.enabled && !state.checking)) return;
+    // Read only the console's cached status. Back off after four quick reads.
+    const idleDelay = 60_000;
+    const delay = state.checking ? Math.min(idleDelay, 1200 * 2 ** Math.max(0, attempts - 3)) : idleDelay;
+    updatePollTimer = setTimeout(() => {
+      requestUpdateStatus('update-check', undefined, 5000, attempts).catch(() => {});
+    }, delay);
   }
   function updateBanner() {
     const box = make('section', {class:'l-notice', 'data-update-banner':'', role:'status', hidden:'',
@@ -2592,8 +2944,7 @@
       const desired = toggle.checked;
       toggle.disabled = true;
       try {
-        const updated = await api('update-check', {enabled: desired});
-        syncAllUpdateViews(updated);
+        await requestUpdateStatus('update-check', {enabled: desired});
       } catch (error) {
         toggle.checked = !desired;
         sync(info.update_check || initial);
@@ -2604,8 +2955,7 @@
       checkBtn.disabled = true;
       checkBtn.textContent = tr('正在检查…','Checking…');
       try {
-        const updated = await api('update-check/run', {}, 10000);
-        syncAllUpdateViews(updated);
+        await requestUpdateStatus('update-check/run', {}, 10000);
       } catch (error) {
         sync(info.update_check || initial);
         statusEl.textContent = error.message || String(error);
@@ -2645,7 +2995,7 @@
     if(n)p.CheckpointExtraRecomputeTokens??=0;
     p.CacheMinTokens??=0;
     // Resolve the launcher's omitted values before rendering; keep explicit 0/false.
-    const concreteDefaults={Prefill:rad?256:poly?1024:defaults.Prefill,ThinkingBudget:0,Concurrency:1,VisionTokens:1024,NgramDrafts:0,NgramMinMatch:12,
+    const concreteDefaults={Prefill:rad?256:poly?1024:l?512:defaults.Prefill,ThinkingBudget:0,Concurrency:1,VisionTokens:1024,NgramDrafts:0,NgramMinMatch:12,
       DeviceProfile:'off',LogLevel:'info',QueryMaxTokens:n?0:512,ReplayMaxTokens:2048};
     for(const [key,value] of Object.entries(concreteDefaults))if(p[key]===undefined||p[key]===null||p[key]==='')p[key]=value;
     if(p.RetainedSessions===undefined||p.RetainedSessions===null||p.RetainedSessions==='')p.RetainedSessions=poly?Math.max(4,Number(p.Concurrency)+1):4;
@@ -2789,17 +3139,32 @@
     const hostMibInput=field(panels[0],p,'HostMiB','RAM 历史缓存 · MiB','RAM history cache · MiB','number',null,['活动与空闲历史共享的原生 KV 数据硬预算；不含模型、统计索引等其他内存；1024 MiB = 1 GiB','Shared hard budget for active and idle native KV data; excludes model weights, statistics and other memory; 1024 MiB = 1 GiB']);
     if(n)hostMibInput.closest('label').append(make('small',{class:'l-host-capacity-hint','data-host-capacity-hint':'',hidden:''}));
     if(l){
-      const kv=['q8_0','q5_0','q4_0','f16','f32'],aliases={fp16:'f16',fp32:'f32',q8:'q8_0',q5:'q5_0',q4:'q4_0'};
+      const kv=['q8_0','q5_0','q4_0','f16','f32','sk4v4','sk4v2','sk2v2'],aliases={fp16:'f16',fp32:'f32',q8:'q8_0',q5:'q5_0',q4:'q4_0'};
       const canonical=value=>aliases[value]||value;
       const types={KvTypeK:canonical(p.KvTypeK||p.KvType||'q8_0'),KvTypeV:canonical(p.KvTypeV||p.KvType||'q8_0')};
       const kvField=make('div',{class:'l-field l-row l-kv-field',role:'group','aria-label':tr('KV 格式','KV format')});
       const kvTitle=make('span',{},tr('KV 格式','KV format')),pair=make('div',{class:'l-kv-pair'});
-      const keyType=field(pair,types,'KvTypeK','K 缓存格式','K cache format','text',kv.map(v=>[v,v]));
-      const valueType=field(pair,types,'KvTypeV','V 缓存格式','V cache format','text',kv.map(v=>[v,v]));
+      const keyType=field(pair,types,'KvTypeK','K 缓存格式','K cache format','text',kv.map(v=>[v,kvLabel(v)]));
+      const valueType=field(pair,types,'KvTypeV','V 缓存格式','V cache format','text',kv.map(v=>[v,kvLabel(v)]));
       for(const [input,side] of [[keyType,'K'],[valueType,'V']]){const label=input.closest('label');label.className='l-kv-side';label.firstChild.textContent=side;}
       keyType.required=true;valueType.required=true;
-      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择：q8_0、q5_0、q4_0 可互配；f16、f32 可互配。浮点与量化不能混搭。','Choose K and V independently: q8_0, q5_0 and q4_0 can be combined; f16 and f32 can be combined. Floating-point and quantized types cannot be mixed.'));
+      const syncLlamaSealKv=src=>{
+        if(!isSealKv(src.value))return;
+        const other=src===keyType?valueType:keyType;
+        other.value=src.value;
+        const get=key=>root.querySelector(`[data-param=${key}]`);
+        for(const [key,val] of Object.entries({Concurrency:1,SpeculativeMode:'none',DraftTokens:0})){
+          if(get(key))get(key).value=String(val);
+        }
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';
+      };
+      keyType.addEventListener('change',()=>syncLlamaSealKv(keyType));
+      valueType.addEventListener('change',()=>syncLlamaSealKv(valueType));
+      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配；SealKV（sk4v4、sk4v2、sk2v2）需 K/V 一致且仅支持 CUDA SM80+ 单路并发。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32); SealKV (sk4v4, sk4v2, sk2v2) requires matching K/V on CUDA SM80+ with concurrency 1. For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
+      panels[0].append(make('p',{class:'l-wide l-muted','data-llamacpp-sealkv-note':'',hidden:''},tr(
+        'SealKV 压缩 KV 缓存（CUDA SM80+，单路并发，head_dim 128/256）。已自动切换为单并发并关闭投机解码；SK4V4 精度接近 Q8_0 且省显存约 48%，SK4V2/SK2V2 进一步压缩显存。',
+        'SealKV compressed KV cache (CUDA SM80+, concurrency 1, head_dim 128/256). Automatically sets concurrency to 1 and disables speculation; SK4V4 matches Q8_0 perplexity while saving ~48% KV VRAM.')));
     }else{
       const kv=kvTypes(b,p.KvType);
       const kvHelp=poly?[
@@ -2813,7 +3178,7 @@
       if(poly||n){
         const notice=make('p',{class:'l-wide l-muted','data-kv-change':'','aria-live':'polite',hidden:''});
         format.addEventListener('change',()=>{notice.hidden=true;});
-        panels[0].append(notice);
+        panels[0].append(notice,make('p',{class:'l-wide l-muted','data-kv-guidance':'','aria-live':'polite',hidden:''}));
       }
       if(poly){
         format.addEventListener('change',selectSealKv);
@@ -2935,7 +3300,8 @@
     if(poly)activePolyDraftPaths=polyDraftPaths;
     let lastPolyDraftKind=specMode.value==='dflash2'?'safetensors':'gguf';
     specMode.addEventListener('change',()=>{
-      polyAutoSpecMode='';
+      polyAutoSpecMode='';polyAutoDraftModel='';
+      if(poly)polySpecManuallySet=true;
       if(l){llamaSpecManuallySet=true;llamaAutoSpecMode='';}
       if(poly){
         const file=root.querySelector('[data-param=DraftModel]');
@@ -2986,6 +3352,7 @@
       l?['llama.cpp DFlash2 需要配套的 DFlash2 草稿 GGUF；若同目录存在唯一匹配的 dflash*.gguf 会自动发现并填入。使用外部 MTP GGUF 时也可在此指定。','llama.cpp DFlash2 requires a matching DFlash2 draft GGUF (auto-detected when a unique compatible dflash*.gguf sits beside the model). You may also specify an external MTP draft GGUF here.']:
       ['此后端使用模型内置草稿组件，无需外部草稿 GGUF。','This backend uses embedded draft weights and does not require an external draft GGUF.'],n||rad);
     if(l)draftModel.addEventListener('input',()=>{if(draftModel.value!==llamaAutoDraftModel)llamaAutoDraftModel='';});
+    if(poly)draftModel.addEventListener('input',()=>{if(draftModel.value!==polyAutoDraftModel)polyAutoDraftModel='';});
     if(!n&&!rad&&hasPickerButton()){
       const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary','data-browse-draft':''},tr('选择文件','Choose file'));row.append(choose);
       choose.onclick=async()=>{
@@ -3263,7 +3630,7 @@
           if(weights.length===oldOrder.length&&weights.every(x=>Number.isFinite(x)&&x>0)&&Number.isFinite(weights.reduce((total,x)=>total+x,0))&&oldOrder.length===newOrder.length&&newOrder.every(id=>oldOrder.includes(id))){draft.parameters.TensorSplit=newOrder.map(id=>weights[oldOrder.indexOf(id)]);if(draft.raw)draft.raw.TensorSplit=draft.parameters.TensorSplit.join(',');}
           else{draft.parameters.TensorSplit=[];if(draft.raw)draft.raw.TensorSplit='';}
         }
-        polyAdaptedModel='';polyAutoSpecMode='';polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
+        polyAdaptedModel='';polyAutoSpecMode='';polyAutoDraftModel='';polySpecManuallySet=false;polyAutoVision=false;polyVisionManuallySet=false;polyModelSwitched=false;llamaAdaptedModel='';llamaAutoSpecMode='';llamaAutoDraftModel='';llamaVisionManuallySet=false;llamaSpecManuallySet=false;effortManuallySet=false;effortApplyDefault=false;selectedPreset=perBackend[target]?'':presets.find(p=>p.parameters.Backend===target).id;restoreDraft(draft);scheduleSave();
         if(layersCleared)message(tr('显卡选择已改变，原层数分配已清空，请重新设置。','GPU selection changed. Previous layer allocation cleared; configure it again.'));
       }catch(e){backend.value=b;message(e.message,true);}
     };

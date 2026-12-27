@@ -1,5 +1,6 @@
 #include "kvmem/query_policy.hpp"
 #include "llama.h"
+#include "ggml-sealkv.h"
 #include "../backends/llamacpp/src/llama-ext.h"
 #include "llama-kvmem-hooks.h"
 #include "kvmem/retrieval_options.hpp"
@@ -118,6 +119,7 @@ int main(int argc, char ** argv) {
     bool dump_kv = false;
     ggml_type cache_type_k = GGML_TYPE_Q8_0;
     ggml_type cache_type_v = GGML_TYPE_Q8_0;
+    int32_t   sealkv_mode  = 0;
     ggml_type spec_cache_type = GGML_TYPE_COUNT;
     uint32_t seed = 0;
     bool seed_set = false;
@@ -222,21 +224,44 @@ int main(int argc, char ** argv) {
             force_substr = need(arg);
         } else if (eq(arg, "--kvmem-dump-kv")) {
             dump_kv = true;
-        } else if (eq(arg, "--kv-dtype") || eq(arg, "-ctk") || eq(arg, "--cache-type-k")
-                   || eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
-            bool ok = false;
-            const ggml_type t = kvmem_parse_cache_type(need(arg), &ok);
-            if (!ok) {
-                fprintf(stderr, "unsupported cache type (want f16|f32|q8_0|q5_0|q4_0)\n");
+        } else if (eq(arg, "--sealkv")) {
+            const char * raw = need(arg);
+            const int mode = ggml_sealkv_mode_from_name(raw);
+            if (mode < 0) {
+                fprintf(stderr, "unsupported --sealkv mode %s (want none|sk4v4|sk4v2|sk2v2)\n", raw);
                 return 1;
             }
-            if (eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
-                cache_type_v = t;
-            } else if (eq(arg, "-ctk") || eq(arg, "--cache-type-k")) {
-                cache_type_k = t;
+            sealkv_mode = mode;
+            if (mode != GGML_SEALKV_NONE) {
+                cache_type_k = GGML_TYPE_F16;
+                cache_type_v = GGML_TYPE_F16;
+                kparams.enabled = false;
+            }
+        } else if (eq(arg, "--kv-dtype") || eq(arg, "-ctk") || eq(arg, "--cache-type-k")
+                   || eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
+            const char * raw = need(arg);
+            const int seal_mode = ggml_sealkv_mode_from_name(raw);
+            if (seal_mode > 0) {
+                sealkv_mode = seal_mode;
+                cache_type_k = GGML_TYPE_F16;
+                cache_type_v = GGML_TYPE_F16;
+                kparams.enabled = false;
             } else {
-                cache_type_k = t;
-                cache_type_v = t;
+                bool ok = false;
+                const ggml_type t = kvmem_parse_cache_type(raw, &ok);
+                if (!ok) {
+                    fprintf(stderr, "unsupported cache type (want f16|f32|q8_0|q5_0|q4_0|sk4v4|sk4v2|sk2v2)\n");
+                    return 1;
+                }
+                if (eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
+                    cache_type_v = t;
+                } else if (eq(arg, "-ctk") || eq(arg, "--cache-type-k")) {
+                    cache_type_k = t;
+                } else {
+                    sealkv_mode = GGML_SEALKV_NONE;
+                    cache_type_k = t;
+                    cache_type_v = t;
+                }
             }
         } else if (eq(arg, "--kvmem-gpu-ratio")) {
             kparams.gpu_memory_ratio = std::strtof(need(arg), nullptr);
@@ -503,6 +528,10 @@ int main(int argc, char ** argv) {
     ctx_params.no_perf = false;
     ctx_params.type_k = cache_type_k;
     ctx_params.type_v = cache_type_v;
+    ctx_params.sealkv_mode = sealkv_mode;
+    if (sealkv_mode != GGML_SEALKV_NONE) {
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
     if (spec_enabled) {
         const uint32_t n_out = (uint32_t) (1 + std::max(0, spec_n_max));
         ctx_params.n_outputs_max = n_out;

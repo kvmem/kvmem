@@ -12,6 +12,23 @@ int main() {
     kvmem_lane_pool pool(2);
     auto available = [] { return false; };
     {
+        kvmem_lane_pool lanes(2);
+        const std::chrono::steady_clock::time_point none{};
+        assert(lanes.idle_since() == none);
+        auto a = lanes.acquire(available);
+        auto b = lanes.acquire(available);
+        a->release();
+        assert(lanes.idle_since() == none); // An active stream still owns b.
+        auto queued = lanes.enqueue();
+        b->release();
+        assert(lanes.idle_since() == none);
+        queued.reset();
+        const auto idle = lanes.idle_since();
+        assert(idle != none);
+        b->release();
+        assert(lanes.idle_since() == idle); // No new work since the last poll.
+    }
+    {
         auto rejected_before_admission = pool.enqueue("invalid");
     } // Removing an unprepared ticket must still notify through its old owner.
     auto first = pool.acquire(available);

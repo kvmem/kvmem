@@ -5,7 +5,7 @@
 "所选请求 MTP · 接受 {0} / 提议 {1}":"Selected request MTP · Accepted {0} / proposed {1}",
 "所选请求推测 · 接受 {0} / 提议 {1}":"Selected request speculation · Accepted {0} / proposed {1}",
 " · N-gram 接受 {0} / 提议 {1}":" · N-gram accepted {0} / proposed {1}",
-"解码耗时 {0}s":"Decode time {0}s",
+"解码耗时 {0}":"Decode time {0}",
 "推测解码：提议 {0} / 接受 {1} · 接受率 {2}%":"Speculative decoding: proposed {0} / accepted {1} · acceptance {2}%",
 "所选请求专家命中率 {0}%":"Selected request expert hit rate {0}%",
 "是":"Yes",
@@ -41,7 +41,7 @@
 "执行槽 {0} · 会话":"Slot {0} · Conversations",
     "外观设置": "Appearance", "配置": "Config",
     "聊天":"Chat",
-"未提供":"Unavailable","正常结束":"Finished normally","达到输出上限":"Output limit reached","思考阶段达到输出上限":"Output limit reached during reasoning","已停止":"Stopped","连接中断":"Connection interrupted","生成失败":"Generation failed","工具调用":"Tool call","思考中":"Thinking","输出正文":"Writing answer","新算 {0} · 复用 {1} tokens":"New {0} \u00b7 Reused {1} tokens","预填充 {0}s · 首 token {1}s":"Prefill {0}s \u00b7 First token {1}s","首 token 从进入执行开始计时，不含排队":"First token time excludes queueing","活动 {0} · 排队 {1}":"Active {0} \u00b7 Queued {1}","MTP 状态未提供":"MTP state unavailable","MTP 未配置":"MTP not configured","MTP 已配置 · 本轮提议 {0} / 接受 {1}":"MTP configured \u00b7 Proposed {0} / accepted {1}","MTP 已配置 · 本轮使用待确认":"MTP configured \u00b7 Usage pending","显存预留 {0} MiB":"VRAM reserve {0} MiB","服务默认：输出 {0} · 思考 {1} · 思考预算 {2}":"Service defaults: output {0} \u00b7 reasoning {1} \u00b7 reasoning budget {2}","可用 RAM":"Available RAM","系统磁盘读取":"System disk reads","系统磁盘写入":"System disk writes","系统磁盘包含模型读取、换页和其他进程。":"System disk includes model reads, paging and other processes.","空闲保留会话":"Idle retained sessions","停放会话恢复 / 淘汰":"Parked restores / evictions","请求结束时更新 · 读取于 {0}":"Updated at request completion \u00b7 Read at {0}","等待首个请求完成后的缓存统计":"Waiting for completed-request cache counters","缓存累计读取 · MiB":"Total cache reads \u00b7 MiB","缓存读取 · MiB/s":"Cache reads \u00b7 MiB/s",
+"未提供":"Unavailable","正常结束":"Finished normally","达到输出上限":"Output limit reached","思考阶段达到输出上限":"Output limit reached during reasoning","已停止":"Stopped","连接中断":"Connection interrupted","生成失败":"Generation failed","工具调用":"Tool call","思考中":"Thinking","输出正文":"Writing answer","新算 {0} · 复用 {1} tokens":"New {0} \u00b7 Reused {1} tokens","预填充 {0} · 首 token {1}":"Prefill {0} \u00b7 First token {1}","首 token 从进入执行开始计时，不含排队":"First token time excludes queueing","活动 {0} · 排队 {1}":"Active {0} \u00b7 Queued {1}","MTP 状态未提供":"MTP state unavailable","MTP 未配置":"MTP not configured","MTP 已配置 · 本轮提议 {0} / 接受 {1}":"MTP configured \u00b7 Proposed {0} / accepted {1}","MTP 已配置 · 本轮使用待确认":"MTP configured \u00b7 Usage pending","显存预留 {0} MiB":"VRAM reserve {0} MiB","服务默认：输出 {0} · 思考 {1} · 思考预算 {2}":"Service defaults: output {0} \u00b7 reasoning {1} \u00b7 reasoning budget {2}","可用 RAM":"Available RAM","系统磁盘读取":"System disk reads","系统磁盘写入":"System disk writes","系统磁盘包含模型读取、换页和其他进程。":"System disk includes model reads, paging and other processes.","空闲保留会话":"Idle retained sessions","停放会话恢复 / 淘汰":"Parked restores / evictions","请求结束时更新 · 读取于 {0}":"Updated at request completion \u00b7 Read at {0}","等待首个请求完成后的缓存统计":"Waiting for completed-request cache counters","缓存累计读取 · MiB":"Total cache reads \u00b7 MiB","缓存读取 · MiB/s":"Cache reads \u00b7 MiB/s",
 
     "KVMem · 运行监控": "KVMem · Runtime Monitor",
     "主导航": "Main navigation", "聊天 ↗": "Chat ↗", "监控": "Monitor", "关于": "About",
@@ -56,8 +56,8 @@
     "输出 token 预算使用，非完成百分比": "Output token budget used, not completion progress",
     "所选请求统计": "Selected request metrics", "生成速度": "Decode speed",
     "实时速度": "Live speed", "本轮平均": "Request mean",
-    "实时 · {0}s": "Live · {0}s",
-    "预填充中 · 累计平均 · {0}s": "Prefilling · Cumulative mean · {0}s",
+    "实时 · {0}": "Live · {0}",
+    "预填充中 · 累计平均 · {0}": "Prefilling · Cumulative mean · {0}",
     "平均生成 tok/s": "Mean decode tok/s",
     "平均速度不含预填充，包含思考 token": "Mean excludes prefill and includes reasoning tokens",
     "生成速度，尚无采样": "Decode speed, no samples yet", "预填充速度": "Prefill speed",
@@ -93,7 +93,7 @@
     "处理中": "Processing", "已完成": "Completed", "已断开": "Disconnected", "失败": "Failed",
     "未设上限": "Unlimited", "{0} GiB / 未设上限": "{0} GiB / Unlimited", "暂无请求，发送一条消息后会显示统计。": "No requests yet. Send a message to see metrics.",
     "请求 #{0} · {1}": "Request #{0} · {1}",
-    "入口：{0}\n输入 {1} tokens · 复用 {2} · 输出 {3}\n预填充 {4} tok/s · 输入复用率 {5}%\n输出上限 {6} · 耗时 {7} 秒": "Endpoint: {0}\nInput {1} tokens · Reused {2} · Output {3}\nPrefill {4} tok/s · Input reuse {5}%\nOutput limit {6} · Duration {7} s",
+    "入口：{0}\n输入 {1} tokens · 复用 {2} · 输出 {3}\n预填充 {4} tok/s · 输入复用率 {5}%\n输出上限 {6} · 耗时 {7}": "Endpoint: {0}\nInput {1} tokens · Reused {2} · Output {3}\nPrefill {4} tok/s · Input reuse {5}%\nOutput limit {6} · Duration {7}",
     "占比 {0}%": "{0}% used", "比例未采集": "Usage unavailable", "等待更多真实采样": "Waiting for more samples",
     "最近 {0} 次真实采样，当前 {1}": "Latest {0} samples, current {1}",
     "层分片": "Layer split", "张量并行": "Tensor parallel", "多卡推理": "Multi-GPU inference",
@@ -128,7 +128,7 @@
   Object.assign(en, {"MTP 设置未提供": "MTP settings unavailable", "MTP 未开启": "MTP disabled", "MTP 已开启": "MTP enabled", "草稿上限 {0} token": "Draft limit: {0} token(s)", "自适应": "Adaptive", "固定长度": "Fixed length", "所选请求：提议 {0} / 接受 {1}": "Selected request: proposed {0} / accepted {1}"});
   Object.assign(en, {"本次运行配置":"Current runtime configuration","详情 ▾":"Details ▾","收起 ▴":"Collapse ▴"});
   Object.assign(en, {
-    "约剩 {0}s": "~{0}s left",
+    "约剩 {0}": "~{0} left",
     "约剩 {0}m {1}s": "~{0}m {1}s left",
     "进度 {0}% · {1} / {2} 新算 · {3}": "Progress {0}% · {1} / {2} new · {3}",
     "进度 {0}% · {1} / {2} 新算": "Progress {0}% · {1} / {2} new",
@@ -144,11 +144,11 @@
     "预填充 tok/s": "Prefill tok/s",
     "KV耗时": "KV time",
     "开启 KVMem 时，预填充速度仅计模型纯前向计算；KVMem 耗时包含历史恢复、换页/驱逐、检查点与召回刷新。": "With KVMem enabled, prefill speed measures pure forward compute; KVMem time covers history restore, paging/eviction, checkpoints, and recall/tool refresh.",
-    "预填充 {0}s · KVMem {1}s · 首 token {2}s": "Prefill {0}s · KVMem {1}s · First token {2}s",
-    "预填充中 · 纯计算 {0}s · KVMem {1}s": "Prefilling · Compute {0}s · KVMem {1}s",
-    "纯预填充 {0} tok/s（{1}s） · 端到端有效 {2} tok/s": "Pure prefill {0} tok/s ({1}s) · Effective end-to-end {2} tok/s",
-    "KVMem 处理 {0}s（恢复 {1}s · 换页/驱逐 {2}s · 检查点 {3}s · 召回/刷新 {4}s）": "KVMem overhead {0}s (restore {1}s · paging/eviction {2}s · checkpoints {3}s · recall/refresh {4}s)",
-    "KVMem 处理 {0}s": "KVMem overhead {0}s"
+    "预填充 {0} · KVMem {1} · 首 token {2}": "Prefill {0} · KVMem {1} · First token {2}",
+    "预填充中 · 纯计算 {0} · KVMem {1}": "Prefilling · Compute {0} · KVMem {1}",
+    "纯预填充 {0} tok/s（{1}） · 端到端有效 {2} tok/s": "Pure prefill {0} tok/s ({1}) · Effective end-to-end {2} tok/s",
+    "KVMem 处理 {0}（恢复 {1} · 换页/驱逐 {2} · 检查点 {3} · 召回/刷新 {4}）": "KVMem overhead {0} (restore {1} · paging/eviction {2} · checkpoints {3} · recall/refresh {4})",
+    "KVMem 处理 {0}": "KVMem overhead {0}"
   });
   let language = "zh-CN";
   try { if (localStorage.getItem("kvmem-monitor-language") === "en") language = "en"; } catch {}

@@ -33,7 +33,7 @@ class PrepareNativeTests(unittest.TestCase):
         self.assertEqual(manifest['revision'], self.meta['revision'])
         self.assertEqual(manifest['patches'], [self.specs[0]['sha256']])
 
-    def test_git_checkout_preserves_head_without_downloading_archive(self):
+    def make_origin(self):
         def git(*args):
             return subprocess.check_output(['git', '-C', str(self.origin), *args], text=True).strip()
 
@@ -45,10 +45,28 @@ class PrepareNativeTests(unittest.TestCase):
         git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
         self.meta['revision'] = git('rev-parse', 'HEAD')
+
+    def test_git_checkout_preserves_head_without_downloading_archive(self):
+        self.make_origin()
+        self.meta['git_mirror'] = str(self.root/'unused')
         with patch.object(prepare_native, 'urlopen') as download:
             self.prepare()
             download.assert_not_called()
         self.assertTrue((self.dest/'.git').is_dir())
+
+    def test_unavailable_origin_uses_pinned_commit_not_mirror_tip(self):
+        self.make_origin()
+        (self.origin/'unit.cpp').write_bytes(b'unrelated later change\n')
+        subprocess.run(['git', '-C', str(self.origin), '-c', 'user.name=Test',
+                        '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+                        'commit', '-qam', 'later'], check=True)
+        self.meta.update(repository=str(self.root/'missing'), git_mirror=str(self.origin))
+        with patch.object(prepare_native, 'urlopen') as download:
+            self.prepare()
+            download.assert_not_called()
+        head = subprocess.check_output(['git', '-C', str(self.dest), 'rev-parse', 'HEAD'],
+                                       text=True).strip()
+        self.assertEqual(head, self.meta['revision'])
 
     def archive(self, name='radiance/unit.cpp'):
         buf = io.BytesIO()
@@ -61,6 +79,7 @@ class PrepareNativeTests(unittest.TestCase):
         return buf
 
     def test_failed_fetch_uses_verified_archive_and_applies_patch(self):
+        self.meta['git_mirror'] = str(self.root/'missing-mirror')
         with patch.object(prepare_native, 'urlopen', return_value=self.archive()):
             self.prepare()
         self.assertFalse((self.dest/'.git').exists())

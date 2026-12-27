@@ -240,6 +240,23 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Worker changed'):
                 probe_worker(self.worker, 'ninfer')
 
+    def test_llamacpp_sealkv_options(self):
+        for mode in ('sk4v4', 'sk4v2', 'sk2v2'):
+            with self.subTest(mode=mode):
+                argv = self.plan('llamacpp', KvTypeK=mode, KvTypeV=mode)['argv']
+                self.assertEqual(argv[argv.index('--sealkv') + 1], mode)
+                self.assertNotIn('--cache-type-k', argv)
+                self.assertNotIn('--cache-type-v', argv)
+        for bad in (
+            dict(KvTypeK='sk4v4', KvTypeV='q8_0'),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v2'),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', Concurrency=2),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', SpeculativeMode='dflash2', DraftTokens=5,
+                 DraftModel=str(self.models['llamacpp'])),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.plan('llamacpp', **bad)
+
     def test_llamacpp_draft_gpu_layers(self):
         draft = dict(SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(self.models['llamacpp']))
         flags = ('--spec-draft-ngl', '-ngld', '--n-gpu-layers-draft')
@@ -344,6 +361,39 @@ class PlanTest(unittest.TestCase):
                                 ('ninfer', dict(MtpDrafts=4, DraftTokens=3))]:
             with self.subTest(backend=backend, values=values), self.assertRaises(ValueError):
                 self.plan(backend, **values)
+
+    def test_llamacpp_default_prefill_is_512(self):
+        from launcher.config import ENGINE_DEFAULTS
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['Prefill'], 512)
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['SpeculativeMode'], 'none')
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['DraftTokens'], 0)
+        self.assertEqual(ENGINE_DEFAULTS['llamacpp']['DraftPolicy'], 'fixed')
+        self.assertIs(ENGINE_DEFAULTS['llamacpp']['Vision'], False)
+        plan = self.plan('llamacpp')
+        argv = plan['argv']
+        self.assertEqual(plan['token_settings']['effective']['Prefill'], 512)
+        self.assertEqual(argv[argv.index('-b') + 1], '512')
+        self.assertEqual(argv[argv.index('-ub') + 1], '512')
+        override = self.plan('llamacpp', Prefill=256)
+        self.assertEqual(override['argv'][override['argv'].index('-b') + 1], '256')
+        self.assertEqual(override['argv'][override['argv'].index('-ub') + 1], '256')
+
+    def test_llamacpp_dflash2_launch_contract_rejects_inkling_dspark(self):
+        from launcher.worker import require_launch_features
+        from test_model_health import gguf
+        target = self.directory / 'glimmer-target.gguf'
+        dspark = self.directory / 'inkling-dspark.gguf'
+        gguf(target, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 2048})
+        gguf(dspark, meta={'general.architecture': 'dflash', 'dflash.embedding_length': 2048},
+             tensor='markov_w1.weight')
+        with self.assertRaisesRegex(ValueError, 'Inkling dSpark'):
+            require_launch_features({'backend': 'llamacpp'}, {
+                'Backend': 'llamacpp',
+                'Model': str(target),
+                'SpeculativeMode': 'dflash2',
+                'DraftTokens': 5,
+                'DraftModel': str(dspark),
+            })
 
     def test_llamacpp_dflash2_allows_up_to_15_draft_tokens(self):
         draft = self.models['llamacpp']

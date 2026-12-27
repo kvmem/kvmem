@@ -224,6 +224,8 @@ python scripts/prepare-backends.py --check
 
 使用固定子模块与补丁清单（[backends/versions.json](backends/versions.json)，Source ZIP 不含子模块）。详见 [源码构建](docs/multi-backend-repository.md) · [ROCm 指南](docs/rocm.md) · [Docker 镜像](docs/docker-image.md)。
 
+在 Linux 上单独编译 PolyStrata，参见 [CUDA 构建与接口验证](docs/linux-launcher.md#polystrata-cuda)。
+
 ---
 
 <a id="documentation"></a>

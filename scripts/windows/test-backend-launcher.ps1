@@ -502,7 +502,7 @@ try {
             $opaqueArgs=@($nameFlag,$value,'--chat-template',$value,$messageFlag,$value)
             $opaque = & $launcher @common -Backend $backend -Model $model -WorkerArgs $opaqueArgs | ConvertFrom-Json
             if ($opaque.token_settings.effective.Context -ne 262144 -or
-                $opaque.token_settings.effective.Prefill -ne 128 -or
+                $opaque.token_settings.effective.Prefill -ne $(if ($backend -eq 'ninfer') { 128 } else { 512 }) -or
                 $opaque.token_settings.block_tokens -ne $(if ($backend -eq 'ninfer') { 64 } else { 32 })) {
                 throw 'An opaque native string value changed token settings'
             }

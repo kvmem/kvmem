@@ -278,10 +278,12 @@ def main():
     ap.add_argument('--default-mmproj', required=True)
     ap.add_argument('--default-vision-device', choices=('cpu', 'gpu'), required=True)
     ap.add_argument('--kv', required=True)
-    ap.add_argument('--cache-type-k', '-ctk', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0'),
+    ap.add_argument('--cache-type-k', '-ctk', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0', 'sk4v4', 'sk4v2', 'sk2v2'),
                     help='override the recipe K cache type')
-    ap.add_argument('--cache-type-v', '-ctv', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0'),
+    ap.add_argument('--cache-type-v', '-ctv', choices=('f16', 'f32', 'q8_0', 'q5_0', 'q4_0', 'sk4v4', 'sk4v2', 'sk2v2'),
                     help='override the recipe V cache type')
+    ap.add_argument('--sealkv', choices=('none', 'sk4v4', 'sk4v2', 'sk2v2'),
+                    help='enable SealKV compressed CUDA KV cache (CUDA SM80+ single-stream)')
     ap.add_argument('--budget', type=int, required=True)
     ap.add_argument('--reserve', type=int, required=True)
     ap.add_argument('--kvmem-block-tokens', type=int, help='override retrieval block size (server default 32)')
@@ -350,12 +352,24 @@ def main():
     env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
     env['LD_LIBRARY_PATH'] = library_path(binary, env)
     env['KVMEM_VISION_DEVICE'] = vision
+    sealkv_modes = ('sk4v4', 'sk4v2', 'sk2v2')
+    seal_mode = args.sealkv if args.sealkv in sealkv_modes else None
+    if args.cache_type_k in sealkv_modes or args.cache_type_v in sealkv_modes:
+        if args.cache_type_k != args.cache_type_v or args.cache_type_k not in sealkv_modes:
+            raise ValueError('SealKV requires identical --cache-type-k and --cache-type-v (sk4v4, sk4v2 or sk2v2)')
+        if seal_mode and seal_mode != args.cache_type_k:
+            raise ValueError(f'conflicting --sealkv {seal_mode} and --cache-type-k/v {args.cache_type_k}')
+        seal_mode = args.cache_type_k
+    if args.kv in sealkv_modes and seal_mode is None:
+        seal_mode = args.kv
+
+    spec_type = 'none' if seal_mode else 'draft-mtp'
     argv = [str(binary), '-m', str(model), '--mmproj', str(mmproj),
             '--mmproj-offload' if vision == 'gpu' else '--no-mmproj-offload',
             '--image-max-tokens', str(image_tokens), '--host', host, '--port', str(port),
             '-c', '262144', '-n', str(args.reserve),
             '--kvmem-budget', str(args.budget), '--kvmem-gen-reserve', str(args.reserve),
-            '--kv-dtype', args.kv, '--spec-type', 'draft-mtp',
+            '--kv-dtype', seal_mode or args.kv, '--spec-type', spec_type,
             '--enable-thinking', '--reasoning-budget', '4096']
     for flag, value in (
         ('--kvmem-query-scorer', args.kvmem_query_scorer), ('--kvmem-score-agg', args.kvmem_score_agg),
@@ -365,9 +379,14 @@ def main():
             argv += [flag, str(value)]
     if args.kvmem_lrfu is not None:
         argv += ['--kvmem-lrfu' if args.kvmem_lrfu else '--no-kvmem-lrfu']
-    for flag, value in (('--cache-type-k', args.cache_type_k), ('--cache-type-v', args.cache_type_v)):
-        if value is not None:
-            argv += [flag, value]
+    if seal_mode:
+        argv += ['--sealkv', seal_mode]
+    else:
+        for flag, value in (('--cache-type-k', args.cache_type_k), ('--cache-type-v', args.cache_type_v)):
+            if value is not None:
+                argv += [flag, value]
+        if args.sealkv == 'none':
+            argv += ['--sealkv', 'none']
     if args.api_key is not None:
         argv += ['--api-key', args.api_key]
     if args.api_key_file is not None:

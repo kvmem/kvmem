@@ -9,7 +9,8 @@ module.exports=async({browser,base,info})=>{
   const gpus=[
    {uuid:parameters.Gpu,name:'Fixture GPU 8GB',memory_mib:'8151',vendor:'nvidia'},
    {uuid:'GPU-gemma-fixture-16gb',name:'Fixture GPU 16GB',memory_mib:'16384',vendor:'nvidia'},
-   {uuid:'GPU-gemma-fixture-6gb',name:'Fixture GPU 6GB',memory_mib:'6144',vendor:'nvidia'}
+   {uuid:'GPU-gemma-fixture-6gb',name:'Fixture GPU 6GB',memory_mib:'6144',vendor:'nvidia'},
+   {uuid:'GPU-hip-fixture',name:'Fixture HIP GPU',memory_mib:'8192',vendor:'amd'}
   ];
   await page.route('**/api/launcher/info',r=>r.fulfill({json:{...info,model_inspection_version:1,gpus,status:{state:'stopped'},draft:{schema_version:1,parameters}}}));
   await page.route('**/api/launcher/status',r=>r.fulfill({json:{state:'stopped'}}));
@@ -67,6 +68,12 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await f('PreserveThinking').isChecked(),false);
   await f('KvType').selectOption('nvfp4');
   await health('ready');assert.equal(inspections.at(-1).KvType,'nvfp4');
+  const guidance=page.locator('[data-kv-guidance]');
+  assert.equal(await guidance.isVisible(),true);
+  assert.match(await guidance.textContent(),/Qwen4.*NVFP4.*CUDA SM80\+.*worker/);
+  await f('KvType').selectOption('q8_0');await health('ready');
+  assert.equal(await guidance.isVisible(),false,'clears once another supported format is selected');
+  await f('KvType').selectOption('nvfp4');await health('ready');
   assert.equal(await f('PreserveThinking').isChecked(),false);
   await page.locator('#launch-tab-1').click();
   await f('DraftVocabFile').selectOption('en-cjk');
@@ -82,6 +89,7 @@ module.exports=async({browser,base,info})=>{
   await page.locator('#launch-tab-0').click();
   await f('Model').fill('C:/fixture/inkling.gguf');
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='none'&&document.querySelector('[data-model-health]')?.dataset.state==='ready');
+  assert.equal(await guidance.isVisible(),false,'switching architectures clears NVFP4 guidance');
   assert.equal(await f('PreserveThinking').isChecked(),true);
   assert.equal(await f('KvType').inputValue(),'q8_0');assert.equal(await f('DraftTokens').inputValue(),'0');
   assert.equal(await f('DraftVocabFile').isDisabled(),true);
@@ -130,6 +138,7 @@ module.exports=async({browser,base,info})=>{
   await f('Model').fill('C:/fixture/qwen4-dmtp.gguf');
   await page.locator('[data-preset=polystrata-quality]').click();
   await page.waitForFunction(()=>document.querySelector('[data-param=SpeculativeMode]')?.value==='mtp'&&document.querySelector('[data-model-health]')?.dataset.state==='ready',{timeout:8000});
+  assert.match(await guidance.textContent(),/NVFP4.*CUDA SM80\+.*worker/,'explain missing NVFP4 even after fallback');
   assert.equal(await f('DraftTokens').inputValue(),'3','8 GB GPU prefers embedded MTP-3 over DMTP');
   await page.locator('[data-gpu-choice="GPU-gemma-fixture"]').uncheck();
   await page.locator('[data-gpu-choice="GPU-gemma-fixture-16gb"]').check();
@@ -171,6 +180,18 @@ module.exports=async({browser,base,info})=>{
   await health('ready');
   assert.equal(await f('Vision').isChecked(),false,'manual Vision uncheck is never overridden on GPU switch');
   assert.equal(await f('PreserveThinking').isChecked(),true,'manual history opt-in survives model inspection');
+  await page.locator('[data-language-select]').selectOption('en');
+  await page.route('**/api/launcher/info',r=>r.fulfill({json:{...info,platform:'linux',model_inspection_version:1,gpus,status:{state:'stopped'},draft:{schema_version:1,parameters}}}));
+  await page.reload();
+  await page.locator('[data-preset=polystrata-default]').click();
+  await f('Model').fill('C:/fixture/qwen4.gguf');
+  await health('ready');
+  await f('KvType').selectOption('nvfp4');await health('ready');
+  assert.match(await guidance.textContent(),/Linux.*Layerwise.*NVIDIA/);
+  await page.locator('[data-gpu-choice]:checked').uncheck();
+  await page.locator('[data-gpu-choice="GPU-hip-fixture"]').check();
+  await health('ready');
+  assert.match(await guidance.textContent(),/HIP does not support NVFP4 KV.*q8_0.*Legacy/);
   assert.deepEqual(errors,[]);
   console.log('PASS: PolyStrata unified preset auto-adapts KV/MTP/DMTP/Vision across Qwen4, Qwen3.5/3.6, Gemma 4 and Inkling 2');
  }finally{await context.close();}
