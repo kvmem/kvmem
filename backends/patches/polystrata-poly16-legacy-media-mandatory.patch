@@ -1,0 +1,865 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 0d3170f72b05424f6fea0150c34788011d7dd82c..2f5aafc632eb273ba761801fdb6e74292202e0bc 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -568,6 +568,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     endif()
+     add_executable(poly_kvmem_layerwise_test tools/poly_kvmem_layerwise_test.cpp)
+     target_link_libraries(poly_kvmem_layerwise_test PRIVATE kvmem)
++    add_executable(poly_kvmem_legacy_media_test tools/poly_kvmem_legacy_media_test.cpp)
++    target_link_libraries(poly_kvmem_legacy_media_test PRIVATE kvmem)
+     add_executable(poly_kvmem_history_test tools/poly_kvmem_history_test.cpp)
+     target_link_libraries(poly_kvmem_history_test PRIVATE kvmem)
+     add_executable(poly_kvmem_sessions_test tools/poly_kvmem_sessions_test.cpp)
+@@ -582,6 +584,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     target_link_libraries(poly_kvmem_kernel_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+     enable_testing()
+     add_test(NAME poly_kvmem_layerwise_test COMMAND poly_kvmem_layerwise_test)
++    add_test(NAME poly_kvmem_legacy_media_test COMMAND poly_kvmem_legacy_media_test)
+     add_test(NAME poly_kvmem_kernel_test COMMAND poly_kvmem_kernel_test)
+     add_test(NAME poly_kvmem_history_test COMMAND poly_kvmem_history_test)
+     add_test(NAME poly_kvmem_sessions_test COMMAND poly_kvmem_sessions_test)
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 8bf68add968c49c574eceb1ff85972e1e065bffe..fd32c990318a2da5f4f808e6b12d61a54ae8f6bc 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -1,4 +1,5 @@
+ #include "kvmem.hpp"
++#include "kvmem_media_policy.hpp"
+ #include "kvmem/query_quota.hpp"
+ #include "kvmem_prefill.hpp"
+ #include "kvmem_tool_packs.hpp"
+@@ -511,15 +512,17 @@ std::vector<uint64_t> KvmemMemory::mandatory() const {
+     return mandatory_at(stamp_.frontier, options_.recent / block_tokens);
+ }
+ std::vector<uint64_t> KvmemMemory::mandatory_at(uint64_t frontier, uint32_t recent_pages) const {
+-    std::vector<uint32_t> media;
+-    for(const auto& image:engine_.images_) {
+-        const uint64_t end=std::min<uint64_t>(frontier,uint64_t(image.at)+uint64_t(image.n));
+-        if(image.at<0 || uint64_t(image.at)>=end)continue;
+-        for(uint64_t page=uint64_t(image.at)/block_tokens;page<pages(end);++page)media.push_back(uint32_t(page));
+-    }
+-    const auto required=kvmem::query_prefix_required(frontier,block_tokens,
+-        options_.sink/block_tokens,recent_pages,media);
+-    return {required.begin(),required.end()};
++    std::vector<LegacyMediaSpan> media;
++    media.reserve(engine_.images_.size());
++    for (const auto& image : engine_.images_) media.push_back({image.at, int64_t(image.n)});
++    const uint32_t budget_blocks = selector_ ? selector_->budget_blocks() : options_.budget / block_tokens;
++    // Pin only sink, recent, partial tail, and (if it fits remaining budget)
++    // the latest image before `frontier`. Older images evict and recall as
++    // normal blocks; selector_->media_ranges_ intentionally stays unset on
++    // PolyStrata Legacy so query_fixed_blocks/constrain_media cannot re-expand
++    // historical image groups or drop mandatory blocks on shared boundaries.
++    return legacy_mandatory_pages(
++        frontier, block_tokens, budget_blocks, options_.sink / block_tokens, recent_pages, media);
+ }
+ std::vector<double> KvmemMemory::score_query_tensor(const StoredQueryTensor& qt, const kvmem::QueryScoreFrame& frame) const {
+     if (publication_) publication_->drain();
+diff --git a/engine/src/poly/kvmem_media_policy.hpp b/engine/src/poly/kvmem_media_policy.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb10ddf4d406146d577b6d30e7695014aa2d727a
+--- /dev/null
++++ b/engine/src/poly/kvmem_media_policy.hpp
+@@ -0,0 +1,98 @@
++// Bounded mandatory-page selection for PolyStrata Legacy multimodal history.
++// Separated from kvmem.hpp so host-only tests can exercise the exact policy
++// without pulling Engine/CUDA dependencies.
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace strata::poly {
++
++struct LegacyMediaSpan {
++    int64_t at = 0;
++    int64_t n = 0;
++};
++
++// Compute the sorted, unique mandatory page IDs for PolyStrata Legacy at
++// `frontier`. Reserves sink, any partial trailing page, and recent pages first
++// (strictly capped at `budget_blocks`), then pins ONLY the latest image
++// starting strictly before `frontier` if and only if all of its committed
++// non-overlapping pages fit within the remaining block budget.
++//
++// Historical images older than the latest image are NOT pinned here; they
++// remain ordinary recallable blocks so multi-turn vision sessions cannot
++// exhaust `budget_blocks` or starve Query recall.
++inline std::vector<uint64_t> legacy_mandatory_pages(
++    uint64_t frontier,
++    uint32_t block_tokens,
++    uint32_t budget_blocks,
++    uint32_t sink_pages,
++    uint32_t recent_pages,
++    const std::vector<LegacyMediaSpan>& images) {
++    if (!frontier || !block_tokens || !budget_blocks) return {};
++    const uint64_t total_pages = frontier / block_tokens + (frontier % block_tokens != 0);
++    const bool has_partial = (frontier % block_tokens) != 0;
++    std::vector<uint64_t> required;
++    required.reserve(size_t(std::min<uint64_t>(total_pages, budget_blocks)));
++
++    // 1. Sink prefix (always pinned first by KvMemStore::query_fixed_blocks).
++    const uint64_t sink_end = std::min<uint64_t>({total_pages, uint64_t(sink_pages), uint64_t(budget_blocks)});
++    for (uint64_t id = 0; id < sink_end; ++id) required.push_back(id);
++
++    // 2. Partial trailing page into which replay appends (even when recent_pages == 0).
++    if (has_partial && total_pages - 1 >= sink_end && required.size() < budget_blocks) {
++        required.push_back(total_pages - 1);
++    }
++
++    // 3. Recent suffix, newest-first so any degenerate sink+recent>budget
++    //    configuration stays strictly within budget_blocks.
++    const uint64_t recent_count = std::min<uint64_t>(total_pages, uint64_t(recent_pages));
++    for (uint64_t i = 0; i < recent_count && required.size() < budget_blocks; ++i) {
++        const uint64_t id = total_pages - 1 - i;
++        if (id < sink_end) break;
++        if (has_partial && id == total_pages - 1) continue;
++        required.push_back(id);
++    }
++    std::sort(required.begin(), required.end());
++
++    // 4. Pin ONLY the latest image starting strictly before `frontier`, and
++    //    only if its non-overlapping committed pages fit within remaining budget.
++    const LegacyMediaSpan* latest = nullptr;
++    for (const auto& image : images) {
++        if (image.at < 0 || image.n <= 0 || uint64_t(image.at) >= frontier) continue;
++        if (!latest || image.at >= latest->at) latest = &image;
++    }
++    if (latest && required.size() < budget_blocks) {
++        const uint64_t img_begin = uint64_t(latest->at);
++        const uint64_t img_n = uint64_t(latest->n);
++        const uint64_t img_end = img_n > frontier - img_begin ? frontier : img_begin + img_n;
++        const uint64_t first_page = img_begin / block_tokens;
++        const uint64_t end_page = (img_end - 1) / block_tokens + 1;
++        const uint64_t span_pages = end_page - first_page;
++        if (span_pages <= budget_blocks) {
++            const uint64_t remaining = uint64_t(budget_blocks) - uint64_t(required.size());
++            uint64_t extra = 0;
++            for (uint64_t page = first_page; page < end_page; ++page) {
++                if (!std::binary_search(required.begin(), required.end(), page)) {
++                    if (++extra > remaining) break;
++                }
++            }
++            if (extra > 0 && extra <= remaining) {
++                const size_t base_size = required.size();
++                required.reserve(base_size + size_t(extra));
++                for (uint64_t page = first_page; page < end_page; ++page) {
++                    if (!std::binary_search(required.begin(),
++                                            required.begin() + std::ptrdiff_t(base_size), page)) {
++                        required.push_back(page);
++                    }
++                }
++                std::sort(required.begin(), required.end());
++            }
++        }
++    }
++    return required;
++}
++
++} // namespace strata::poly
+diff --git a/engine/tools/poly_kvmem_legacy_media_test.cpp b/engine/tools/poly_kvmem_legacy_media_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d358a5672f925b3b635428721086f1be3bd5b146
+--- /dev/null
++++ b/engine/tools/poly_kvmem_legacy_media_test.cpp
+@@ -0,0 +1,697 @@
++// Host-only regression tests for PolyStrata Legacy multimodal mandatory-page
++// budgeting, Query recall (peak_percent=50 and 0), resident-only pressure,
++// MemorySession working-set exchange, and checkpoint restore invariants.
++#include "../src/poly/kvmem_media_policy.hpp"
++#include "kvmem/graph_recall.hpp"
++#include "kvmem/kvmem_store.hpp"
++#include "kvmem/memory_contract.hpp"
++#include "kvmem/query_quota.hpp"
++#include "kvmem/tool_refresh_policy.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <memory>
++#include <numeric>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using namespace strata::poly;
++using namespace kvmem;
++
++namespace {
++
++#define CHECK(cond) do { if (!(cond)) throw std::runtime_error(std::string("CHECK failed: ") + #cond); } while (false)
++
++uint64_t page_count(uint64_t tokens, uint32_t block_tokens) {
++    return tokens / block_tokens + (tokens % block_tokens != 0);
++}
++
++std::vector<uint32_t> to_u32(const std::vector<uint64_t>& ids) {
++    std::vector<uint32_t> out;
++    out.reserve(ids.size());
++    for (uint64_t id : ids) out.push_back(uint32_t(id));
++    return out;
++}
++
++// Minimal in-memory MemoryBackend that enforces the exact MemorySession /
++// plan_working_set contract used by KvmemMemory::exchange().
++class MockLegacyBackend final : public MemoryBackend,
++                                public std::enable_shared_from_this<MockLegacyBackend> {
++public:
++    MockLegacyBackend(uint32_t block_tokens, uint32_t budget_tokens, uint32_t reserve_tokens,
++                      uint32_t sink_tokens, uint32_t recent_tokens, uint64_t max_context = 262144)
++        : block_tokens_(block_tokens),
++          budget_tokens_(budget_tokens),
++          reserve_tokens_(reserve_tokens),
++          sink_tokens_(sink_tokens),
++          recent_tokens_(recent_tokens) {
++        descriptor_.identity = {"polystrata", "legacy-media-test", "mock-vlm", "qwen35-gdn-f32-v1"};
++        descriptor_.layout.format = "polystrata-qwen35-native-f16-v1";
++        descriptor_.layout.version = 1;
++        descriptor_.layout.block_tokens = block_tokens;
++        descriptor_.layout.alignment = 2;
++        descriptor_.layout.planes.push_back({0, PayloadPlaneKind::Key, 0, uint64_t(block_tokens) * 2, 2, 2});
++        descriptor_.layout.planes.push_back(
++            {0, PayloadPlaneKind::Value, uint64_t(block_tokens) * 2, uint64_t(block_tokens) * 2, 2, 2});
++        descriptor_.layout.record_bytes = uint64_t(block_tokens) * 4;
++        descriptor_.capabilities = {block_tokens, max_context, true, true, true, true, true, false};
++        descriptor_.validate();
++
++        KvMemStoreConfig cfg;
++        cfg.block_tokens = block_tokens;
++        cfg.select_budget = budget_tokens;
++        cfg.prefill_budget = budget_tokens;
++        cfg.gen_budget = reserve_tokens;
++        cfg.sink_blocks = sink_tokens / block_tokens;
++        cfg.recent_blocks = recent_tokens / block_tokens;
++        selector_ = std::make_unique<KvMemStore>(cfg);
++
++        stamp_ = {true, {1, 1}, 1, 0, 0, 1};
++    }
++
++    MemoryDescriptor descriptor() const override { return descriptor_; }
++    MemoryStamp stamp() const noexcept override { return stamp_; }
++
++    MemorySnapshot snapshot() const override {
++        MemorySnapshot snap;
++        snap.stamp = stamp_;
++        snap.resident = resident_;
++        for (uint32_t id = 0; id < versions_.size(); ++id) {
++            const uint32_t valid = uint32_t(
++                std::min<uint64_t>(block_tokens_, stamp_.frontier - uint64_t(id) * block_tokens_));
++            snap.blocks.push_back(
++                {{stamp_.session, id, uint64_t(id) * block_tokens_, valid, versions_[id], versions_[id]},
++                 host_versions_[id]});
++        }
++        return snap;
++    }
++
++    struct Transfer final : public MemoryTransfer {
++        MockLegacyBackend& owner;
++        WorkingSetPlan plan;
++        int phase = 0;
++        bool finished = false;
++        Transfer(MockLegacyBackend& o, const WorkingSetPlan& p) : owner(o), plan(p) {}
++        void start_spill() override {
++            for (const auto& b : plan.spill) owner.host_versions_[size_t(b.id)] = b.content_version;
++            phase = 1;
++        }
++        TransferPoll poll() override {
++            return {phase ? TransferStatus::Complete : TransferStatus::Pending, {}};
++        }
++        void start_restore() override { phase = 3; }
++        void publish(const ExecutionView& view) override {
++            for (auto id : owner.resident_) {
++                owner.selector_->set_block_gpu_slot(uint32_t(id), -1);
++                owner.selector_->set_block_tier(uint32_t(id), KvTier::CPU, int32_t(id));
++            }
++            owner.resident_.clear();
++            for (const auto& b : view.blocks) owner.resident_.push_back(b.block.id);
++            owner.visible_ = view.visible_tokens;
++            owner.stamp_ = view.stamp;
++            const auto ids = to_u32(owner.resident_);
++            for (size_t slot = 0; slot < ids.size(); ++slot) {
++                owner.selector_->set_block_tier(ids[slot], KvTier::GPU);
++                owner.selector_->set_block_gpu_slot(ids[slot], int32_t(slot));
++            }
++            CHECK(owner.selector_->commit_resident_selection(ids));
++            owner.last_restore_count_ = plan.restore.size();
++            finished = true;
++        }
++        AbortResult abort() noexcept override {
++            if (finished) return AbortResult::PreviousViewPreserved;
++            finished = true;
++            return AbortResult::PreviousViewPreserved;
++        }
++    };
++
++    std::unique_ptr<MemoryTransfer> prepare(const WorkingSetPlan& plan) override {
++        return std::make_unique<Transfer>(*this, plan);
++    }
++
++    void invalidate() noexcept override {
++        stamp_.valid = false;
++        invalidated_ = true;
++    }
++
++    std::vector<uint64_t> mandatory_at(uint64_t frontier, uint32_t recent_pages) const {
++        return legacy_mandatory_pages(
++            frontier, block_tokens_, selector_->budget_blocks(),
++            sink_tokens_ / block_tokens_, recent_pages, images_);
++    }
++
++    std::vector<uint64_t> mandatory() const {
++        return mandatory_at(stamp_.frontier, recent_tokens_ / block_tokens_);
++    }
++
++    void exchange(const std::vector<uint64_t>& selected, const std::vector<uint64_t>& required,
++                  bool restoring_view = false) {
++        if (selected == resident_) return;
++        const uint64_t capacity = uint64_t(budget_tokens_) + reserve_tokens_;
++        MemoryBudget budget{
++            restoring_view ? capacity : uint64_t(budget_tokens_),
++            restoring_view ? uint64_t(0) : uint64_t(reserve_tokens_),
++            capacity,
++            uint64_t(1) << 40};
++        MemorySession session(shared_from_this());
++        session.prepare(stamp_, selected, required, budget);
++        while (session.advance() != MemoryPhase::Ready) {}
++        session.publish();
++    }
++
++    void archive_resident() {
++        for (auto id : resident_) host_versions_[size_t(id)] = versions_[size_t(id)];
++    }
++
++    // Exact mirror of KvmemMemory::select(false) + KvmemMemory::before() pressure.
++    void run_pressure(bool output_phase = false, int64_t active_q_begin = -1, int64_t active_q_end = -1) {
++        const auto candidates = to_u32(resident_);
++        std::vector<uint32_t> base_required;
++        for (auto id : mandatory()) {
++            if (std::binary_search(resident_.begin(), resident_.end(), id))
++                base_required.push_back(uint32_t(id));
++        }
++        const uint32_t budget_blocks = budget_tokens_ / block_tokens_;
++        const auto required = pressure_protected_blocks(
++            candidates, base_required, budget_blocks, block_tokens_,
++            active_q_begin, active_q_end, output_phase);
++        std::vector<double> scores(candidates.size(), 0.01);
++        const auto chosen_u32 = pressure_selection(candidates, scores, required, budget_blocks);
++        const std::vector<uint64_t> chosen(chosen_u32.begin(), chosen_u32.end());
++        exchange(chosen, mandatory());
++    }
++
++    // Append tokens, triggering resident-only pressure whenever visible_ + chunk > B + R.
++    void append_tokens(uint32_t total_tokens) {
++        const uint64_t capacity = uint64_t(budget_tokens_) + reserve_tokens_;
++        uint32_t left = total_tokens;
++        while (left > 0) {
++            const uint32_t chunk = std::min(left, reserve_tokens_);
++            if (visible_ + chunk > capacity) run_pressure();
++            CHECK(visible_ + chunk <= capacity);
++            const uint64_t first = stamp_.frontier;
++            const uint64_t end = first + chunk;
++            const uint32_t old_count = uint32_t(versions_.size());
++            const uint32_t count = uint32_t(page_count(end, block_tokens_));
++            versions_.resize(count, 0);
++            host_versions_.resize(count, 0);
++            selector_->register_append(chunk);
++            for (uint32_t id = uint32_t(first / block_tokens_); id < count; ++id) ++versions_[id];
++            for (uint32_t id = old_count; id < count; ++id) {
++                resident_.push_back(id);
++                selector_->set_block_tier(id, KvTier::GPU);
++                selector_->set_block_gpu_slot(id, int32_t(resident_.size() - 1));
++            }
++            visible_ += chunk;
++            stamp_.frontier = end;
++            ++stamp_.history_revision;
++            ++stamp_.view_version;
++            ++stamp_.execution_history;
++            left -= chunk;
++        }
++    }
++
++    // Exact mirror of KvmemMemory::select(true) + freeze_and_rewind() exchange.
++    std::vector<uint64_t> run_query_recall(unsigned peak_percent,
++                                           std::vector<double> native_scores,
++                                           std::vector<double> peak_scores) {
++        const uint32_t count = selector_->block_count();
++        const uint32_t budget_blocks = selector_->budget_blocks();
++        CHECK(native_scores.size() == count && peak_scores.size() == count);
++        const auto required = mandatory();
++        CHECK(required.size() <= budget_blocks);
++        const auto small = to_u32(required);
++        if (peak_percent == 100) native_scores.swap(peak_scores);
++        if (peak_percent > 0 && peak_percent < 100 && count > budget_blocks) {
++            native_scores = query_page_quota(
++                native_scores, peak_scores, selector_->query_fixed_blocks(small),
++                budget_blocks, peak_percent);
++        }
++        selector_->set_retrieval_scores(native_scores);
++        const auto chosen_u32 = selector_->pick_topk_blocks(small);
++        const std::vector<uint64_t> chosen(chosen_u32.begin(), chosen_u32.end());
++        archive_resident();
++        exchange(chosen, required);
++        return chosen;
++    }
++
++    struct Checkpoint {
++        uint64_t frontier = 0;
++        std::vector<uint64_t> resident;
++        std::vector<uint64_t> versions;
++    };
++
++    Checkpoint take_checkpoint() {
++        archive_resident();
++        return {stamp_.frontier, resident_, versions_};
++    }
++
++    // Exact mirror of KvmemMemory::restore_prefix() using cp.resident + mandatory().
++    void restore_checkpoint(const Checkpoint& cp) {
++        const uint32_t count = uint32_t(page_count(cp.frontier, block_tokens_));
++        versions_ = cp.versions;
++        host_versions_ = cp.versions;
++        resident_.clear();
++        visible_ = 0;
++        stamp_.frontier = cp.frontier;
++        selector_->truncate_to(uint32_t(cp.frontier));
++        for (uint32_t id = 0; id < count; ++id) {
++            selector_->set_block_gpu_slot(id, -1);
++            selector_->set_block_tier(id, KvTier::CPU, int32_t(id));
++        }
++        ++stamp_.history_revision;
++        ++stamp_.view_version;
++        ++stamp_.execution_history;
++        std::vector<uint64_t> chosen;
++        for (auto id : cp.resident) if (id < versions_.size()) chosen.push_back(id);
++        exchange(chosen, mandatory(), /*restoring_view=*/true);
++    }
++
++    const uint32_t block_tokens_;
++    const uint32_t budget_tokens_;
++    const uint32_t reserve_tokens_;
++    const uint32_t sink_tokens_;
++    const uint32_t recent_tokens_;
++    MemoryDescriptor descriptor_;
++    MemoryStamp stamp_;
++    std::unique_ptr<KvMemStore> selector_;
++    std::vector<uint64_t> versions_, host_versions_, resident_;
++    std::vector<LegacyMediaSpan> images_;
++    uint64_t visible_ = 0;
++    size_t last_restore_count_ = 0;
++    bool invalidated_ = false;
++};
++
++bool has_all_image_pages(const std::vector<uint64_t>& pages, const LegacyMediaSpan& img,
++                         uint64_t frontier, uint32_t block_tokens) {
++    const uint64_t end = std::min<uint64_t>(frontier, uint64_t(img.at) + uint64_t(img.n));
++    const uint64_t first = uint64_t(img.at) / block_tokens;
++    const uint64_t last_excl = page_count(end, block_tokens);
++    for (uint64_t p = first; p < last_excl; ++p) {
++        if (!std::binary_search(pages.begin(), pages.end(), p)) return false;
++    }
++    return true;
++}
++
++bool has_any_image_pages(const std::vector<uint64_t>& pages, const LegacyMediaSpan& img,
++                         uint64_t frontier, uint32_t block_tokens) {
++    const uint64_t end = std::min<uint64_t>(frontier, uint64_t(img.at) + uint64_t(img.n));
++    const uint64_t first = uint64_t(img.at) / block_tokens;
++    const uint64_t last_excl = page_count(end, block_tokens);
++    for (uint64_t p = first; p < last_excl; ++p) {
++        if (std::binary_search(pages.begin(), pages.end(), p)) return true;
++    }
++    return false;
++}
++
++// Reproduces the RTX 3080 Ti Skydive multi-turn vision workload:
++// budget=16384 (512 blocks), reserve=1024, sink=1024 (32), recent=1024 (32),
++// block_tokens=32, >15 cumulative screenshots totaling >15k image tokens and
++// >116k total context tokens. Tested for peak_percent=50, 0, and 100.
++void test_multi_turn_vision_exceeds_budget(unsigned peak_percent) {
++    constexpr uint32_t block = 32;
++    constexpr uint32_t budget = 16384;   // 512 blocks
++    constexpr uint32_t reserve = 1024;   // 32 blocks
++    constexpr uint32_t sink = 1024;      // 32 blocks
++    constexpr uint32_t recent = 1024;    // 32 blocks
++    constexpr uint32_t budget_blocks = budget / block;
++
++    auto backend = std::make_shared<MockLegacyBackend>(block, budget, reserve, sink, recent);
++    // Initial system prompt (1200 tokens, non-aligned).
++    backend->append_tokens(1200);
++
++    MockLegacyBackend::Checkpoint turn5_cp;
++    uint64_t cumulative_image_pages = 0;
++
++    for (int turn = 0; turn < 20; ++turn) {
++        // Pre-image text + screenshot (~1216 tokens = 38-39 pages, non-aligned) + post-image text.
++        backend->append_tokens(1813);
++        const int64_t img_at = int64_t(backend->stamp_.frontier);
++        const int64_t img_n = 1219; // ~38-39 blocks, intentionally unaligned
++        backend->images_.push_back({img_at, img_n});
++        backend->append_tokens(uint32_t(img_n));
++        cumulative_image_pages +=
++            page_count(uint64_t(img_at + img_n), block) - uint64_t(img_at) / block;
++        // Post-image user text / tool output so the latest image sits outside `recent`.
++        backend->append_tokens(2807);
++
++        const uint32_t n = backend->selector_->block_count();
++        const auto mand = backend->mandatory();
++        CHECK(mand.size() <= budget_blocks);
++        CHECK(has_all_image_pages(mand, backend->images_.back(), backend->stamp_.frontier, block));
++        if (turn > 0) {
++            // Older image from turn 0 must NOT be forced into mandatory.
++            CHECK(!has_all_image_pages(mand, backend->images_.front(), backend->stamp_.frontier, block));
++        }
++
++        // Run Query recall with low scores on all image pages so only pinned pages survive.
++        std::vector<double> native_scores(n, 0.001);
++        std::vector<double> peak_scores(n, 0.001);
++        for (const auto& img : backend->images_) {
++            const uint64_t first = uint64_t(img.at) / block;
++            const uint64_t end = page_count(uint64_t(img.at + img.n), block);
++            for (uint64_t p = first; p < end && p < n; ++p) {
++                native_scores[size_t(p)] = 0.0;
++                peak_scores[size_t(p)] = 0.0;
++            }
++        }
++        // Favor ordinary text blocks right after sink so old images are definitely displaced.
++        for (uint32_t p = 32; p < std::min<uint32_t>(n, 480); ++p) {
++            if (native_scores[p] > 0.0) {
++                native_scores[p] = 10.0;
++                peak_scores[p] = 10.0;
++            }
++        }
++        const auto chosen = backend->run_query_recall(peak_percent, native_scores, peak_scores);
++        CHECK(!backend->invalidated_);
++        CHECK(chosen.size() == std::min<size_t>(n, budget_blocks));
++        // Latest image must stay pinned even with score 0.
++        CHECK(has_all_image_pages(chosen, backend->images_.back(), backend->stamp_.frontier, block));
++
++        // Simulate output-phase generation + decode pressure.
++        backend->append_tokens(513);
++        CHECK(!backend->invalidated_);
++        CHECK(has_all_image_pages(backend->resident_, backend->images_.back(), backend->stamp_.frontier, block));
++
++        if (turn == 5) turn5_cp = backend->take_checkpoint();
++    }
++
++    // Confirm we actually exceeded both the 116k total context and the 512-block image sum.
++    CHECK(backend->stamp_.frontier > 116065);
++    CHECK(cumulative_image_pages > budget_blocks + 200);
++    // Early historical images (e.g. turn 2 and turn 4) must have been evicted cleanly.
++    CHECK(!has_any_image_pages(backend->resident_, backend->images_[2], backend->stamp_.frontier, block));
++    CHECK(!has_any_image_pages(backend->resident_, backend->images_[4], backend->stamp_.frontier, block));
++    // Latest image (turn 19) is still pinned.
++    CHECK(has_all_image_pages(backend->resident_, backend->images_.back(), backend->stamp_.frontier, block));
++
++    // On-demand recall: boost evicted image #2 in native scores and evicted image #4 in peak scores.
++    const uint32_t n = backend->selector_->block_count();
++    std::vector<double> native_scores(n, 0.001);
++    std::vector<double> peak_scores(n, 0.001);
++    const auto boost_image = [&](const LegacyMediaSpan& img, std::vector<double>& target, double v) {
++        const uint64_t first = uint64_t(img.at) / block;
++        const uint64_t end = page_count(uint64_t(img.at + img.n), block);
++        for (uint64_t p = first; p < end && p < n; ++p) target[size_t(p)] = v;
++    };
++    boost_image(backend->images_[2], native_scores, 100.0);
++    boost_image(backend->images_[4], peak_scores, 100.0);
++    const auto recalled = backend->run_query_recall(peak_percent, native_scores, peak_scores);
++    CHECK(!backend->invalidated_);
++    CHECK(recalled.size() == budget_blocks);
++    CHECK(backend->last_restore_count_ > 0);
++    // Latest image stays pinned even during historical image recall.
++    CHECK(has_all_image_pages(recalled, backend->images_.back(), backend->stamp_.frontier, block));
++    if (peak_percent == 0) {
++        CHECK(has_all_image_pages(recalled, backend->images_[2], backend->stamp_.frontier, block));
++    } else if (peak_percent == 50) {
++        CHECK(has_all_image_pages(recalled, backend->images_[2], backend->stamp_.frontier, block));
++        CHECK(has_all_image_pages(recalled, backend->images_[4], backend->stamp_.frontier, block));
++    } else if (peak_percent == 100) {
++        CHECK(has_all_image_pages(recalled, backend->images_[4], backend->stamp_.frontier, block));
++    }
++
++    // Checkpoint restore to turn 5 while engine_.images_ still holds all 20 images (including future ones):
++    // mandatory_at(turn5_cp.frontier) must pin turn 5's image (ignoring turns 6..19) and restore cleanly.
++    backend->restore_checkpoint(turn5_cp);
++    CHECK(!backend->invalidated_);
++    CHECK(backend->stamp_.frontier == turn5_cp.frontier);
++    const auto mand5 = backend->mandatory();
++    CHECK(has_all_image_pages(mand5, backend->images_[5], turn5_cp.frontier, block));
++    CHECK(!has_any_image_pages(mand5, backend->images_[6], backend->images_[6].at + backend->images_[6].n, block));
++}
++
++// Single ultra-high-res image exceeding remaining budget (and exact-fit / overlap transitions).
++void test_single_oversized_image_and_overlap() {
++    constexpr uint32_t block = 32;
++    constexpr uint32_t budget = 16384;   // 512 blocks
++    constexpr uint32_t reserve = 1024;   // 32 blocks
++    constexpr uint32_t sink = 1024;      // 32 blocks
++    constexpr uint32_t recent = 1024;    // 32 blocks
++    constexpr uint32_t budget_blocks = budget / block; // 512; remaining after sink+recent = 448
++
++    // Case 1: 449 non-overlapping blocks (1 block over remaining 448) -> gracefully skipped.
++    for (unsigned peak_percent : {0u, 50u}) {
++        auto backend = std::make_shared<MockLegacyBackend>(block, budget, reserve, sink, recent);
++        backend->append_tokens(2048); // pages 0..63
++        const int64_t img_at = int64_t(backend->stamp_.frontier); // page 64
++        const int64_t img_n = 449 * block; // pages 64..512 (449 pages)
++        backend->images_.push_back({img_at, img_n});
++        backend->append_tokens(uint32_t(img_n));
++        // Right after image prefill, recent overlaps the last 32 pages of the image,
++        // so extra = 449 - 32 = 417 <= 448 -> FITS!
++        const auto mand_overlap = backend->mandatory();
++        CHECK(mand_overlap.size() == 32 + 449);
++        CHECK(has_all_image_pages(mand_overlap, backend->images_.back(), backend->stamp_.frontier, block));
++
++        // Append 1024 tokens of text so recent (32 pages) no longer overlaps the image.
++        backend->append_tokens(1024);
++        // Now sink(32) + recent(32) + img(449) = 513 > 512 -> image gracefully yields!
++        const auto mand_after = backend->mandatory();
++        CHECK(mand_after.size() == 64);
++        CHECK(!has_any_image_pages(mand_after, backend->images_.back(), backend->stamp_.frontier, block));
++
++        // Both Query recall and pressure succeed with zero errors; high-scoring patches of the
++        // oversized image can still be recalled as ordinary candidates.
++        const uint32_t n = backend->selector_->block_count();
++        std::vector<double> scores(n, 0.01);
++        for (uint32_t p = 100; p < 140; ++p) scores[p] = 50.0;
++        const auto chosen = backend->run_query_recall(peak_percent, scores, scores);
++        CHECK(!backend->invalidated_);
++        CHECK(chosen.size() == budget_blocks);
++        for (uint32_t p = 100; p < 140; ++p) CHECK(std::binary_search(chosen.begin(), chosen.end(), p));
++        backend->append_tokens(1024); // triggers pressure
++        CHECK(!backend->invalidated_);
++    }
++
++    // Case 2: Single image larger than budget_blocks itself (600 > 512).
++    for (unsigned peak_percent : {0u, 50u}) {
++        auto backend = std::make_shared<MockLegacyBackend>(block, budget, reserve, sink, recent);
++        backend->append_tokens(1024);
++        const int64_t img_at = int64_t(backend->stamp_.frontier);
++        const int64_t img_n = 600 * block;
++        backend->images_.push_back({img_at, img_n});
++        backend->append_tokens(uint32_t(img_n));
++        backend->append_tokens(512);
++        const auto mand = backend->mandatory();
++        CHECK(mand.size() == 64);
++        const uint32_t n = backend->selector_->block_count();
++        const auto chosen = backend->run_query_recall(
++            peak_percent, std::vector<double>(n, 1.0), std::vector<double>(n, 1.0));
++        CHECK(!backend->invalidated_);
++        CHECK(chosen.size() == budget_blocks);
++    }
++
++    // Case 3: Exact fit (sink 32 + recent 32 + image 448 == 512 == budget_blocks, 0 free slots).
++    for (unsigned peak_percent : {0u, 50u}) {
++        auto backend = std::make_shared<MockLegacyBackend>(block, budget, reserve, sink, recent);
++        backend->append_tokens(1024);
++        const int64_t img_at = int64_t(backend->stamp_.frontier);
++        const int64_t img_n = 448 * block;
++        backend->images_.push_back({img_at, img_n});
++        backend->append_tokens(uint32_t(img_n));
++        backend->append_tokens(2048);
++        const auto mand = backend->mandatory();
++        CHECK(mand.size() == budget_blocks);
++        CHECK(has_all_image_pages(mand, backend->images_.back(), backend->stamp_.frontier, block));
++        const uint32_t n = backend->selector_->block_count();
++        const auto chosen = backend->run_query_recall(
++            peak_percent, std::vector<double>(n, 1.0), std::vector<double>(n, 1.0));
++        CHECK(!backend->invalidated_);
++        CHECK(chosen == mand);
++    }
++}
++
++// Boundary block shared between `recent` and a large older image.
++void test_recent_shares_boundary_with_older_image() {
++    constexpr uint32_t block = 32;
++    constexpr uint32_t budget = 128 * block; // 128 blocks
++    constexpr uint32_t reserve = 32 * block;
++    constexpr uint32_t sink = 16 * block;    // 16 blocks
++    constexpr uint32_t recent = 16 * block;  // 16 blocks
++    constexpr uint32_t budget_blocks = 128;
++
++    for (unsigned peak_percent : {0u, 50u}) {
++        auto backend = std::make_shared<MockLegacyBackend>(block, budget, reserve, sink, recent);
++        // Total frontier = 200*32 + 7 (201 pages, partial tail at page 200).
++        // recent = pages 185..200.
++        // Older image I_old spans pages 60..185 (126 pages! shares boundary page 185 with recent).
++        // Latest image I_latest spans pages 192..198 (inside recent).
++        backend->images_.push_back({60 * block, 125 * block + 12}); // ends at 185*32 + 12 (page 185)
++        backend->images_.push_back({192 * block + 5, 6 * block});   // pages 192..198
++        backend->append_tokens(200 * block + 7);
++
++        const auto mand = backend->mandatory();
++        CHECK(mand.size() == 32); // sink (0..15) + recent (185..200); I_old (60..184) NOT pulled in!
++        CHECK(std::binary_search(mand.begin(), mand.end(), 185u));
++        CHECK(!std::binary_search(mand.begin(), mand.end(), 184u));
++
++        const uint32_t n = backend->selector_->block_count();
++        const auto chosen = backend->run_query_recall(
++            peak_percent, std::vector<double>(n, 0.5), std::vector<double>(n, 0.5));
++        CHECK(!backend->invalidated_);
++        CHECK(chosen.size() == budget_blocks);
++        CHECK(std::binary_search(chosen.begin(), chosen.end(), 185u));
++    }
++
++    // Contrast check proving WHY PolyStrata Legacy must NOT sync media_ranges_ to selector_:
++    // With media_ranges_ populated for the same I_old + I_latest, query_fixed_blocks throws on
++    // boundary expansion and pick_topk_blocks (constrain_media recency=false) drops mandatory block 185.
++    {
++        KvMemStoreConfig cfg;
++        cfg.block_tokens = block;
++        cfg.select_budget = budget;
++        cfg.prefill_budget = budget;
++        cfg.sink_blocks = 16;
++        cfg.recent_blocks = 16;
++        KvMemStore synced(cfg);
++        synced.register_append(200 * block + 7);
++        synced.set_media_ranges({{60 * block, 185 * block + 12}, {192 * block + 5, 198 * block + 5}});
++        const auto mand = legacy_mandatory_pages(
++            200 * block + 7, block, budget_blocks, 16, 16,
++            {{60 * block, 125 * block + 12}, {192 * block + 5, 6 * block}});
++        const auto small = to_u32(mand);
++        bool fixed_threw = false;
++        try { (void)synced.query_fixed_blocks(small); } catch (const std::runtime_error&) { fixed_threw = true; }
++        CHECK(fixed_threw);
++        synced.set_retrieval_scores(std::vector<double>(synced.block_count(), 0.5));
++        const auto picked = synced.pick_topk_blocks(small);
++        CHECK(!std::binary_search(picked.begin(), picked.end(), 185u));
++    }
++}
++
++// Pure boundary / invariant checks for legacy_mandatory_pages().
++void test_mandatory_invariants() {
++    // Empty / zero inputs.
++    CHECK(legacy_mandatory_pages(0, 32, 512, 32, 32, {{0, 32}}).empty());
++    CHECK(legacy_mandatory_pages(1000, 0, 512, 32, 32, {{0, 32}}).empty());
++    CHECK(legacy_mandatory_pages(1000, 32, 0, 32, 32, {{0, 32}}).empty());
++
++    // Partial tail preserved even when recent_pages == 0 (rewind_tool_tail path).
++    {
++        const auto pages = legacy_mandatory_pages(321, 64, 4, 1, 0, {});
++        CHECK((pages == std::vector<uint64_t>{0, 5}));
++    }
++
++    // Partial tail + latest image when recent_pages == 0 and budget is exact.
++    {
++        // frontier = 321 => 6 pages (0..5), sink = 1 ({0}), partial = {5}, budget = 4 -> 2 slots left.
++        // Latest image at [128, 256) => pages {2, 3} -> exact fit: {0, 2, 3, 5}.
++        const auto pages = legacy_mandatory_pages(321, 64, 4, 1, 0, {{64, 64}, {128, 128}});
++        CHECK((pages == std::vector<uint64_t>{0, 2, 3, 5}));
++        // If latest image is 3 pages ({1, 2, 3}), 2 + 3 = 5 > 4 -> skipped, returns {0, 5}.
++        const auto skipped = legacy_mandatory_pages(321, 64, 4, 1, 0, {{64, 192}});
++        CHECK((skipped == std::vector<uint64_t>{0, 5}));
++    }
++
++    // Degenerate sink + recent > budget_blocks must NEVER exceed budget_blocks.
++    {
++        const auto pages = legacy_mandatory_pages(50 * 32 + 5, 32, 10, 6, 6, {{20 * 32, 64}});
++        CHECK(pages.size() == 10);
++        // Keeps all 6 sink pages (0..5) + 4 newest pages (47..50), sorted and unique.
++        CHECK((pages == std::vector<uint64_t>{0, 1, 2, 3, 4, 5, 47, 48, 49, 50}));
++    }
++    // Degenerate sink == budget_blocks with partial tail must NOT exceed budget_blocks.
++    {
++        const auto pages = legacy_mandatory_pages(50 * 32 + 5, 32, 4, 4, 0, {{10 * 32, 32}});
++        CHECK((pages == std::vector<uint64_t>{0, 1, 2, 3}));
++    }
++    // Degenerate sink > budget_blocks clamped to budget_blocks.
++    {
++        const auto pages = legacy_mandatory_pages(50 * 32, 32, 3, 8, 4, {{10 * 32, 32}});
++        CHECK((pages == std::vector<uint64_t>{0, 1, 2}));
++    }
++
++    // Partially committed streaming image (image.at < frontier < image.at + image.n).
++    {
++        // frontier = 10*32 + 10 = 330 (pages 0..10), sink=1, recent=1 (page 10), budget=6.
++        // Image starts at 7*32 (page 7), length 10*32 (extends past frontier).
++        // Committed pages = 7..10; page 10 already in recent -> extra = 3 ({7,8,9}), total = 5 <= 6.
++        const auto pages = legacy_mandatory_pages(330, 32, 6, 1, 1, {{7 * 32, 10 * 32}});
++        CHECK((pages == std::vector<uint64_t>{0, 7, 8, 9, 10}));
++    }
++
++    // Invalid/negative/future media entries are ignored cleanly.
++    {
++        const auto pages = legacy_mandatory_pages(
++            100 * 32, 32, 16, 2, 2,
++            {{-10, 64}, {32, 0}, {32, -5}, {10 * 32, 64}, {100 * 32, 64}, {120 * 32, 64}});
++        CHECK((pages == std::vector<uint64_t>{0, 1, 10, 11, 98, 99}));
++    }
++}
++
++// Tool refresh + rewind_tool_tail contract with accumulated images.
++void test_tool_refresh_and_rewind_with_images() {
++    constexpr uint32_t block = 32;
++    constexpr uint32_t budget = 256 * block; // 256 blocks
++    constexpr uint32_t reserve = 32 * block;
++    constexpr uint32_t sink = 16 * block;    // 16 blocks
++    constexpr uint32_t recent = 16 * block;  // 16 blocks
++    constexpr uint32_t budget_blocks = 256;
++
++    auto backend = std::make_shared<MockLegacyBackend>(block, budget, reserve, sink, recent);
++    backend->append_tokens(600);
++    // 12 images x 30 blocks = 360 image blocks > 256 budget_blocks.
++    for (int i = 0; i < 12; ++i) {
++        backend->append_tokens(640);
++        const int64_t at = int64_t(backend->stamp_.frontier);
++        backend->images_.push_back({at, 30 * block});
++        backend->append_tokens(30 * block);
++        backend->append_tokens(320);
++    }
++    // Capture a tool-replay checkpoint 96 tokens before end, then append 96 tokens of tool tail.
++    const auto tool_cp = backend->take_checkpoint();
++    const uint64_t begin = tool_cp.frontier;
++    backend->append_tokens(96);
++    const uint64_t end = backend->stamp_.frontier;
++
++    // Simulate refresh_for_tool_turn: pick_topk_blocks(mandatory()) + exchange(chosen, mandatory()).
++    const uint32_t n = backend->selector_->block_count();
++    std::vector<double> scores(n, 0.01);
++    for (uint32_t p = 16; p < 120; ++p) scores[p] = 5.0;
++    const auto required_end = backend->mandatory();
++    CHECK(required_end.size() <= budget_blocks);
++    backend->selector_->set_retrieval_scores(scores);
++    const auto chosen_u32 = backend->selector_->pick_topk_blocks(to_u32(required_end));
++    const std::vector<uint64_t> chosen(chosen_u32.begin(), chosen_u32.end());
++    backend->archive_resident();
++    backend->exchange(chosen, required_end);
++    CHECK(!backend->invalidated_);
++    CHECK(has_all_image_pages(backend->resident_, backend->images_.back(), end, block));
++
++    // Simulate rewind_tool_tail: tool_replay_recent_pages + mandatory_at(begin, recent_begin) +
++    // tool_replay_gap + restore prefix + exchange(prefix, required_begin).
++    const uint32_t recent_begin = tool_replay_recent_pages(
++        uint32_t(page_count(begin, block)), uint32_t(page_count(end, block)), recent / block);
++    const auto required_begin = backend->mandatory_at(begin, recent_begin);
++    CHECK(required_begin.size() <= budget_blocks);
++    CHECK(has_all_image_pages(required_begin, backend->images_.back(), begin, block));
++    CHECK(tool_replay_gap(backend->resident_, required_begin, begin / block, page_count(end, block)) == nullptr);
++    const std::vector<uint64_t> prefix(
++        backend->resident_.begin(),
++        std::lower_bound(backend->resident_.begin(), backend->resident_.end(), page_count(begin, block)));
++    backend->restore_checkpoint(tool_cp);
++    backend->exchange(prefix, required_begin);
++    CHECK(!backend->invalidated_);
++    CHECK(backend->resident_ == prefix);
++}
++
++} // namespace
++
++int main() {
++    try {
++        test_mandatory_invariants();
++        test_multi_turn_vision_exceeds_budget(50);
++        test_multi_turn_vision_exceeds_budget(0);
++        test_multi_turn_vision_exceeds_budget(100);
++        test_single_oversized_image_and_overlap();
++        test_recent_shares_boundary_with_older_image();
++        test_tool_refresh_and_rewind_with_images();
++        std::puts("PolyStrata Legacy media mandatory tests passed");
++        return 0;
++    } catch (const std::exception& e) {
++        std::fprintf(stderr, "PolyStrata Legacy media mandatory failure: %s\n", e.what());
++        return 1;
++    }
++}
