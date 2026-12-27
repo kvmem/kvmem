@@ -30,6 +30,7 @@ inline const std::vector<kvmem_env_option> & kvmem_env_options() {
         {"LLAMA_ARG_BATCH", "--batch-size"}, {"LLAMA_ARG_UBATCH", "--ubatch-size"},
         {"LLAMA_ARG_FLASH_ATTN", "--flash-attn"}, {"LLAMA_ARG_TOP_K", "--top-k"},
         {"LLAMA_ARG_CACHE_TYPE_K", "--cache-type-k"}, {"LLAMA_ARG_CACHE_TYPE_V", "--cache-type-v"},
+        {"LLAMA_ARG_SEALKV", "--sealkv"},
         {"LLAMA_ARG_N_PARALLEL", "--parallel"}, {"LLAMA_ARG_MMPROJ", "--mmproj"},
         {"LLAMA_ARG_MMPROJ_OFFLOAD", "--mmproj-offload", "--no-mmproj-offload"},
         {"MTMD_BACKEND_DEVICE", "--mmproj-device"},

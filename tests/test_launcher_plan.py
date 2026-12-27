@@ -240,6 +240,23 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Worker changed'):
                 probe_worker(self.worker, 'ninfer')
 
+    def test_llamacpp_sealkv_options(self):
+        for mode in ('sk4v4', 'sk4v2', 'sk2v2'):
+            with self.subTest(mode=mode):
+                argv = self.plan('llamacpp', KvTypeK=mode, KvTypeV=mode)['argv']
+                self.assertEqual(argv[argv.index('--sealkv') + 1], mode)
+                self.assertNotIn('--cache-type-k', argv)
+                self.assertNotIn('--cache-type-v', argv)
+        for bad in (
+            dict(KvTypeK='sk4v4', KvTypeV='q8_0'),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v2'),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', Concurrency=2),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', SpeculativeMode='dflash2', DraftTokens=5,
+                 DraftModel=str(self.models['llamacpp'])),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.plan('llamacpp', **bad)
+
     def test_llamacpp_draft_gpu_layers(self):
         draft = dict(SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(self.models['llamacpp']))
         flags = ('--spec-draft-ngl', '-ngld', '--n-gpu-layers-draft')

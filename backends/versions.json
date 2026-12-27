@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "175b3a36ab7a7942f8a73e2763cc05b61e93a46f",
+    "patched_tree": "6658795b1b6425c1fd30a8badfa7879459d5f64c",
     "patches": [
       {
         "id": "kvmem",
@@ -201,6 +201,16 @@
         ],
         "after_tree": "175b3a36ab7a7942f8a73e2763cc05b61e93a46f",
         "source": "Split sched_reserve() for LLM_ARCH_DFLASH decoders so the 5-layer token-draft graph reserves at its true dflash_block_size bound while build_inject() reserves separately at n_ubatch (matching device embd_row input when available), cutting ~790 MiB VRAM at -b 512 and ~3.38 GiB at -b 2048 across CUDA and ROCm."
+      },
+      {
+        "id": "sealkv",
+        "path": "backends/patches/llamacpp-sealkv.patch",
+        "sha256": "9399f01a65fd25be0d3039188538bab9057c961e1f05ebe5d62d14f416cb40ec",
+        "requires": [
+          "glimmer-kvqsa"
+        ],
+        "after_tree": "6658795b1b6425c1fd30a8badfa7879459d5f64c",
+        "source": "Add CUDA SM80+ single-stream SealKV compressed KV cache (sk4v4, sk4v2, sk2v2) for head_dim 128/256 full-attention layers (including hybrid GDN+Attn models) with vendored Apache-2.0 SealKV CUDA kernels from iamwavecut/ninfer-all@474a055c, zero-double-allocation llama_kv_cache storage, graph-reuse safe positions input, and --sealkv / LLAMA_SEALKV CLI & env support."
       }
     ]
   },
@@ -442,7 +452,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -530,7 +540,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",

@@ -369,7 +369,7 @@
       finally{clearTimeout(timeout);if(sequence===workerSequence&&!configurationLocked()){syncDependencies();if(typeof renderHealth==='function'&&typeof healthState!=='undefined'&&healthState!=='checking')renderHealth();updateStatus(runtime);}}
     },force?0:250);
   }
-  const isSealKv=value=>value==='sk4v4'||value==='sk4v2';
+  const isSealKv=value=>value==='sk4v4'||value==='sk4v2'||value==='sk2v2';
   const kvLabel=value=>isSealKv(value)?'SealKV · '+value:value;
   function selectSealKv(){
     const get=key=>root.querySelector(`[data-param=${key}]`);
@@ -669,6 +669,14 @@
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     if(spec){
+      const llamaSealActive=isSealKv(root.querySelector('[data-param=KvTypeK]')?.value)||isSealKv(root.querySelector('[data-param=KvTypeV]')?.value);
+      if(llamaSealActive){
+        if(spec.value!=='none'){spec.value='none';changed=true;}
+        if(draftModel&&draftModel.value){draftModel.value='';draftModel.title='';changed=true;}
+        if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
+        if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';
+      }else{
       const gpuEl=root.querySelector('[data-param=Gpu]');
       const selectedGpuCount=gpuEl?.multiple?gpuEl.selectedOptions.length:(parameters.Gpu||'').split(',').filter(Boolean).length;
       const mtpState=result.features?.mtp??result.model?.mtp;
@@ -744,6 +752,7 @@
           }
           llamaAutoSpecMode='none';llamaAutoDraftModel='';
         }
+      }
       }
     }
     if(changed)syncDependencies();
@@ -1327,7 +1336,7 @@
                 `⚠ Fits ${cap.max_retained_tokens.toLocaleString()} tokens but lacks full-context prefill headroom; 1 full session needs at least ${cap.recommended_host_mib.toLocaleString()} MiB (${pageMiB} MiB/page)`);
         row(tr('历史池容量核算','History pool capacity'),text,'HostMiB',true);
       }
-      row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`:p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
+      row(tr('KV 缓存格式','KV cache format'),p.Backend==='llamacpp'?(isSealKv(p.KvTypeK)&&p.KvTypeK===p.KvTypeV?kvLabel(p.KvTypeK):`K: ${p.KvTypeK||'—'} / V: ${p.KvTypeV||'—'}`):p.KvType||'—',p.Backend==='llamacpp'?'KvTypeK':'KvType');
       const specExtras=[];
       if(p.SpeculativeMode==='dmtp'){
         specExtras.push(p.DmtpDir?`DMTP: ${p.DmtpDir}`:'DMTP: auto');
@@ -1955,11 +1964,33 @@
     const weights=get('TensorSplit');
     if(weights){const parts=weights.value.split(',');weights.setCustomValidity(heads&&weights.value.trim()&&(parts.length!==gpuCount||parts.some(x=>!x.trim()||!Number.isFinite(Number(x))||Number(x)<=0)||!Number.isFinite(parts.reduce((total,x)=>total+Number(x),0)))?tr('请按显卡顺序填写等量的正数权重，或留空自动分配。','Enter one positive weight per GPU in order, or leave empty for automatic allocation.'):'');}
     const keyType=get('KvTypeK'),valueType=get('KvTypeV'),pairStatus=root.querySelector('[data-kv-pair-status]');
+    const llamaSealNote=root.querySelector('[data-llamacpp-sealkv-note]');
     if(keyType&&valueType){
-      const quantized=['q8_0','q5_0','q4_0'],mixed=keyType.value&&valueType.value&&quantized.includes(keyType.value)!==quantized.includes(valueType.value);
-      const reason=mixed?tr('当前后端不能混用浮点与量化 K/V。请两边都选 q8_0、q5_0 或 q4_0，或两边都选 f16、f32。','This backend cannot mix floating-point and quantized K/V. Use q8_0, q5_0 or q4_0 for both sides, or f16/f32 for both.'):'';
+      const quantized=['q8_0','q5_0','q4_0'];
+      const sealK=isSealKv(keyType.value),sealV=isSealKv(valueType.value),anySeal=sealK||sealV;
+      const badSeal=anySeal&&keyType.value!==valueType.value;
+      const mixed=!anySeal&&keyType.value&&valueType.value&&quantized.includes(keyType.value)!==quantized.includes(valueType.value);
+      const reason=badSeal
+        ?tr('SealKV 需要 K 和 V 同时选择相同模式（sk4v4、sk4v2 或 sk2v2）。','SealKV requires identical K and V modes (sk4v4, sk4v2 or sk2v2).')
+        :mixed
+        ?tr('当前后端不能混用浮点与量化 K/V。请两边都选 q8_0、q5_0 或 q4_0，或两边都选 f16、f32。','This backend cannot mix floating-point and quantized K/V. Use q8_0, q5_0 or q4_0 for both sides, or f16/f32 for both.')
+        :'';
       keyType.setCustomValidity(reason);valueType.setCustomValidity(reason);
-      if(pairStatus){pairStatus.textContent=reason;pairStatus.hidden=!mixed;}
+      if(pairStatus){pairStatus.textContent=reason;pairStatus.hidden=!reason;}
+      const sealReady=sealK&&sealV&&!badSeal;
+      if(llamaSealNote){llamaSealNote.hidden=!sealReady;}
+      const specEl=get('SpeculativeMode'),concEl=get('Concurrency');
+      if(specEl){
+        const sealSpecReason=sealReady&&specEl.value&&specEl.value!=='none'
+          ?tr('llama.cpp SealKV 暂不支持推测解码，请先将推测解码设为关闭。','llama.cpp SealKV does not support speculative decoding yet; set speculation to off.')
+          :'';
+        specEl.setCustomValidity(specReason||sealSpecReason);
+      }
+      if(concEl){
+        concEl.setCustomValidity(sealReady&&Number(concEl.value)>1
+          ?tr('llama.cpp SealKV 仅支持单路并发（Concurrency = 1）。','llama.cpp SealKV requires single-stream concurrency (Concurrency = 1).')
+          :'');
+      }
     }
     if(openHelp)showHelp(openHelp);
   }
@@ -3106,17 +3137,32 @@
     const hostMibInput=field(panels[0],p,'HostMiB','RAM 历史缓存 · MiB','RAM history cache · MiB','number',null,['活动与空闲历史共享的原生 KV 数据硬预算；不含模型、统计索引等其他内存；1024 MiB = 1 GiB','Shared hard budget for active and idle native KV data; excludes model weights, statistics and other memory; 1024 MiB = 1 GiB']);
     if(n)hostMibInput.closest('label').append(make('small',{class:'l-host-capacity-hint','data-host-capacity-hint':'',hidden:''}));
     if(l){
-      const kv=['q8_0','q5_0','q4_0','f16','f32'],aliases={fp16:'f16',fp32:'f32',q8:'q8_0',q5:'q5_0',q4:'q4_0'};
+      const kv=['q8_0','q5_0','q4_0','f16','f32','sk4v4','sk4v2','sk2v2'],aliases={fp16:'f16',fp32:'f32',q8:'q8_0',q5:'q5_0',q4:'q4_0'};
       const canonical=value=>aliases[value]||value;
       const types={KvTypeK:canonical(p.KvTypeK||p.KvType||'q8_0'),KvTypeV:canonical(p.KvTypeV||p.KvType||'q8_0')};
       const kvField=make('div',{class:'l-field l-row l-kv-field',role:'group','aria-label':tr('KV 格式','KV format')});
       const kvTitle=make('span',{},tr('KV 格式','KV format')),pair=make('div',{class:'l-kv-pair'});
-      const keyType=field(pair,types,'KvTypeK','K 缓存格式','K cache format','text',kv.map(v=>[v,v]));
-      const valueType=field(pair,types,'KvTypeV','V 缓存格式','V cache format','text',kv.map(v=>[v,v]));
+      const keyType=field(pair,types,'KvTypeK','K 缓存格式','K cache format','text',kv.map(v=>[v,kvLabel(v)]));
+      const valueType=field(pair,types,'KvTypeV','V 缓存格式','V cache format','text',kv.map(v=>[v,kvLabel(v)]));
       for(const [input,side] of [[keyType,'K'],[valueType,'V']]){const label=input.closest('label');label.className='l-kv-side';label.firstChild.textContent=side;}
       keyType.required=true;valueType.required=true;
-      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32). For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
+      const syncLlamaSealKv=src=>{
+        if(!isSealKv(src.value))return;
+        const other=src===keyType?valueType:keyType;
+        other.value=src.value;
+        const get=key=>root.querySelector(`[data-param=${key}]`);
+        for(const [key,val] of Object.entries({Concurrency:1,SpeculativeMode:'none',DraftTokens:0})){
+          if(get(key))get(key).value=String(val);
+        }
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';
+      };
+      keyType.addEventListener('change',()=>syncLlamaSealKv(keyType));
+      valueType.addEventListener('change',()=>syncLlamaSealKv(valueType));
+      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配；SealKV（sk4v4、sk4v2、sk2v2）需 K/V 一致且仅支持 CUDA SM80+ 单路并发。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32); SealKV (sk4v4, sk4v2, sk2v2) requires matching K/V on CUDA SM80+ with concurrency 1. For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
+      panels[0].append(make('p',{class:'l-wide l-muted','data-llamacpp-sealkv-note':'',hidden:''},tr(
+        'SealKV 压缩 KV 缓存（CUDA SM80+，单路并发，head_dim 128/256）。已自动切换为单并发并关闭投机解码；SK4V4 精度接近 Q8_0 且省显存约 48%，SK4V2/SK2V2 进一步压缩显存。',
+        'SealKV compressed KV cache (CUDA SM80+, concurrency 1, head_dim 128/256). Automatically sets concurrency to 1 and disables speculation; SK4V4 matches Q8_0 perplexity while saving ~48% KV VRAM.')));
     }else{
       const kv=kvTypes(b,p.KvType);
       const kvHelp=poly?[
