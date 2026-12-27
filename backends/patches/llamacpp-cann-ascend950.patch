@@ -1,0 +1,68 @@
+diff --git a/ggml/src/ggml-cann/aclnn_ops.cpp b/ggml/src/ggml-cann/aclnn_ops.cpp
+index e602e4b..f355e40 100644
+--- a/ggml/src/ggml-cann/aclnn_ops.cpp
++++ b/ggml/src/ggml-cann/aclnn_ops.cpp
+@@ -43,7 +43,18 @@
+ #include <aclnnop/aclnn_eq_tensor.h>
+ #include <aclnnop/aclnn_exp.h>
+ #include <aclnnop/aclnn_fill_scalar.h>
+-#include <aclnnop/aclnn_fused_infer_attention_score_v2.h>
++#if defined(__has_include)
++#    if __has_include(<aclnnop/aclnn_fused_infer_attention_score_v5.h>)
++#        include <aclnnop/aclnn_fused_infer_attention_score_v5.h>
++#        define GGML_CANN_FA_USES_V5 1
++#    else
++#        include <aclnnop/aclnn_fused_infer_attention_score_v2.h>
++#        define GGML_CANN_FA_USES_V5 0
++#    endif
++#else
++#    include <aclnnop/aclnn_fused_infer_attention_score_v2.h>
++#    define GGML_CANN_FA_USES_V5 0
++#endif
+ #include <aclnnop/aclnn_ger.h>
+ #include <aclnnop/aclnn_group_norm.h>
+ #include <aclnnop/aclnn_gather_v2.h>
+@@ -4095,6 +4106,35 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
+             fa_dst_tensor = ggml_cann_create_tensor(dst);
+         }
+ 
++#if GGML_CANN_FA_USES_V5
++        GGML_CANN_CALL_ACLNN_OP(ctx, FusedInferAttentionScoreV5, acl_q_tensor.get(), acl_k_tensor_list.get(),
++                                acl_v_tensor_list.get(),               // q, k, v
++                                bcast_pse_tensor.get(), nullptr,       // pse, mask
++                                nullptr, nullptr,                      // actSeqLen, actSeqLenkv
++                                nullptr, nullptr,                      // deqScale1, quantScale1
++                                nullptr, nullptr, nullptr,             // deqScale2, quantScale2, quantOffset2
++                                nullptr, nullptr,                      // antiquantScale, antiquantOffset
++                                nullptr,                               // blockTable
++                                nullptr, nullptr,                      // qPadSize, kvPadSize
++                                nullptr, nullptr,                      // kAntiquantScale, kAntiQuantOffset
++                                nullptr, nullptr,                      // vAntiquantScale, vAntiQuantOffset
++                                nullptr, nullptr, nullptr,             // kSharedPrefix, vSharedPrefix, actSharedLen
++                                nullptr, nullptr, nullptr,             // queryRope, keyRope, keyRopeAntiquantScale
++                                nullptr, nullptr, nullptr,             // dequantScaleQuery, learnableSink, qStartIdx
++                                nullptr,                                // kvStartIdx
++                                numHeads, scaleValue,                  // heads, scaleValue
++                                preTokens, nextTokens,                 // preTokens, nextTokens
++                                layout,                                // inputLayout
++                                numKeyValueHeads,                      // numKVHeads
++                                sparseMode, innerPrecise,              // sparseMode, innerPrecise
++                                blockSize, antiquantMode,              // blockSize, antiquantMode
++                                softmaxLseFlag,                        // softmaxLseFlag
++                                keyAntiquantMode, valueAntiquantMode,  // keyAntiqMode, valueAntiqMode
++                                0, 0,                                  // queryQuantMode, pseType
++                                fa_dst_tensor.get(),                   // attentionOut
++                                nullptr                                // softmaxLse
++        );
++#else
+         GGML_CANN_CALL_ACLNN_OP(ctx, FusedInferAttentionScoreV2, acl_q_tensor.get(), acl_k_tensor_list.get(),
+                                 acl_v_tensor_list.get(),               // q, k, v
+                                 bcast_pse_tensor.get(), nullptr,       // pse, mask
+@@ -4118,6 +4158,7 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
+                                 fa_dst_tensor.get(),                   // attentionOut
+                                 nullptr                                // softmaxLse
+         );
++#endif
+ 
+         // Step 6: post-processing — slice padded output and/or cast to f32
+         if (needs_padding) {
