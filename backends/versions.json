@@ -297,8 +297,8 @@
     "upstream": "v0.2.20-poly.16",
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 47-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks.",
-    "patched_tree": "289fe3954b2bd54f70db0df3fc4b5c6a858e279e",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 48-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages with nearby-image retention for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks.",
+    "patched_tree": "aa77d979037dd5ccd5e4e32748213f646be004fa",
     "patches": [
       {
         "id": "kvmem-core",
@@ -798,6 +798,16 @@
         ],
         "after_tree": "289fe3954b2bd54f70db0df3fc4b5c6a858e279e",
         "source": "Add Skydive-mode full-duplex Co-Design v2 serving layer (terminal/serve/codesign.py, 6 hooks in terminal/serve/server.py, and terminal/serve/test_codesign.py): PriorityFifoLock, tenant-isolated preemption, zero-decode prefill_only, scoped POST /v1/kv/interrupt, CPU/GPU POST /v1/vision/preencode, and Co-Design v2 GET /v1/kv/capabilities (codesign_version=2, max_context, kvmem_budget, kvmem_sparse_paging, sparse_context_paging)."
+      },
+      {
+        "id": "legacy-nearby-media",
+        "path": "backends/patches/polystrata-poly16-legacy-nearby-media.patch",
+        "sha256": "170e3fb10d935aaae7301389192742df297ef1f3ab340f584977627d79e692dd",
+        "requires": [
+          "legacy-media-mandatory"
+        ],
+        "after_tree": "aa77d979037dd5ccd5e4e32748213f646be004fa",
+        "source": "Keep nearby images together within the Legacy page budget. Count only intervening text against one recent window and reserve space for scored recall before adding earlier images."
       }
     ]
   }
