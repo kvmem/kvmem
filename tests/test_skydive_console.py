@@ -504,6 +504,7 @@ class TestVoiceInstaller(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    @unittest.skipUnless(os.name == "nt", "Windows sherpa-onnx wheel runtime repair")
     def test_runtime_wheel_and_vad_auto_repair_with_failover(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -777,9 +778,11 @@ class TestSkydiveManager(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sherpa-onnx|Voice runtime"):
                     mgr.start({"mode": "mic", "port": mock_kv.port})
 
-                # Add voice runtime DLLs + VAD, still missing SenseVoice -> blocked with ASR error
-                (audio_dir / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
-                (audio_dir / "onnxruntime.dll").write_bytes(b"ort")
+                # Add voice runtime libs + VAD, still missing SenseVoice -> blocked with ASR error
+                sherpa_name = "sherpa-onnx-c-api.dll" if os.name == "nt" else "libsherpa-onnx-c-api.so"
+                ort_name = "onnxruntime.dll" if os.name == "nt" else "libonnxruntime.so"
+                (audio_dir / sherpa_name).write_bytes(b"dll")
+                (audio_dir / ort_name).write_bytes(b"ort")
                 (audio_dir / "silero_vad.onnx").write_bytes(b"vad")
                 with self.assertRaisesRegex(ValueError, "SenseVoice"):
                     mgr.start({"mode": "mic", "port": mock_kv.port})
@@ -916,8 +919,10 @@ class TestSkydiveManager(unittest.TestCase):
             self.assertEqual(res_asr["voice_download"]["state"], "done")
 
             # Seed runtime files -> both component="runtime" and default component="all" are idempotent
-            (audio_dir / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
-            (audio_dir / "onnxruntime.dll").write_bytes(b"ort")
+            sherpa_name = "sherpa-onnx-c-api.dll" if os.name == "nt" else "libsherpa-onnx-c-api.so"
+            ort_name = "onnxruntime.dll" if os.name == "nt" else "libonnxruntime.so"
+            (audio_dir / sherpa_name).write_bytes(b"dll")
+            (audio_dir / ort_name).write_bytes(b"ort")
             (audio_dir / "silero_vad.onnx").write_bytes(b"vad")
 
             res_rt = mgr.install_voice({"component": "runtime"})

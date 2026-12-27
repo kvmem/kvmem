@@ -514,7 +514,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  await page.unroute('**/api/launcher/inspect-model',lifecycleInspection);
  await page.reload();await page.locator('[data-param=Context]').waitFor();
  await page.locator('[data-template-tab=builtin]').click();
- assert.deepEqual(await page.locator('.s-nav [data-page]').evaluateAll(items=>items.map(el=>el.dataset.page)),['config','chat','monitor','logs','about']);
+ assert.deepEqual(await page.locator('.s-nav [data-page]').evaluateAll(items=>items.map(el=>el.dataset.page)),['config','chat','skydive','monitor','logs','about']);
  const beforeDensity={model:await page.locator('[data-param=Model]').inputValue(),context:await page.locator('[data-param=Context]').inputValue()};
  // Do not compare different asynchronous inspection cards as a density change.
  await page.waitForFunction(()=>document.querySelector('[data-model-health]')?.dataset.state!=='checking');

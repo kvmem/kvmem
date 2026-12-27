@@ -8,7 +8,6 @@ capability probing (Co-Design v1/v2).
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import ipaddress
 import json
 import os
@@ -21,6 +20,9 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 
 CONSENT_ALLOWED_KEYS = frozenset({"allowDesktopApps", "allowSystemInput", "confirmGate", "appendOnlyHistory"})
