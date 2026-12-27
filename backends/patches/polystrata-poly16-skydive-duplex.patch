@@ -1,0 +1,1984 @@
+diff --git a/terminal/serve/codesign.py b/terminal/serve/codesign.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8ea4f5c8939e906801a875b7e4d2b16d9f15d16
+--- /dev/null
++++ b/terminal/serve/codesign.py
+@@ -0,0 +1,758 @@
++"""KVMem Full-Duplex Co-Design Coordinator (Co-Design v2) for Skydive Mode.
++
++Provides four thin, backwards-compatible serving-layer primitives on top of
++KVMem's PolyStrata server without modifying the underlying inference binary:
++
++1. Multi-Tenant Isolation & Preemptible Priority Admission (`kv_priority`: "interrupt" | "interactive" | "background", optional `kv_tenant`: "fast" | "external" | "background"):
++   - Requests are isolated into 3 tenants: `fast` (explicit latency-sensitive interactive/interrupt turns),
++     `background` (disposable speculative `prefill_only`), and `external` (unlabelled slow-brain
++     workers or Web UI sessions sharing the same GPU).
++   - `background` speculative prefills yield immediately if any `fast` or `external` tenant is
++     active (`skipped_busy`) and abort in milliseconds when higher-priority work arrives.
++   - `interrupt` cancels ONLY active `fast` and `background` turns before acquiring the worker
++     lock -- it NEVER aborts in-flight `external` slow-brain turns.
++2. Zero-Decode Speculative Prefill (`prefill_only: true`):
++   - Runs `engine.generate(ids, 0, {}, cancel, prefill_only=True)` (`GEN 0 prefill=1`)
++     on a full `kvmem.Prompt` (preserving `prompt_cache_key` owner & query span)
++     so screen/UIA observations can be prefilled while the user is speaking.
++3. Anchor Slot Pin Registry & Explicit Eviction Telemetry (`kv_pin: true`):
++   - Tracks pinned anchor lanes, counts cache hits vs unexpected `cached_tokens == 0`
++     evictions, and exposes live Co-Design v2 diagnostics via `GET /v1/kv/capabilities`
++     (including `max_context`, `kvmem_budget`, and `kvmem_sparse_paging`).
++4. Millisecond Scoped Server-Side Interrupt Endpoint (`POST /v1/kv/interrupt`):
++   - Immediately aborts in-flight generation (`scope`: "background" | "fast" | "all")
++     without waiting for TCP socket teardown; `scope="fast"` cancels fast-brain +
++     background turns while protecting concurrent `external` slow-brain sessions.
++"""
++from __future__ import annotations
++
++from contextlib import contextmanager
++from dataclasses import dataclass
++import hashlib
++import heapq
++import json
++import threading
++import time
++from typing import Any
++
++
++VALID_PRIORITIES = ("interrupt", "interactive", "background")
++VALID_TENANTS = ("fast", "external", "background")
++
++
++def apply_header_cache_key(req: Any, headers: Any) -> str:
++    """Populate `req["prompt_cache_key"]` from `X-KV-Cache-Key` or a content-addressed
++    fingerprint of `(model, tools, system_prompt)` when omitted by an external client.
++
++    Allows unlabelled external clients (e.g. stock slow-brain workers or Web UIs that
++    do not send `prompt_cache_key`) to reuse their shared system+tools KV prefix across
++    invocations without modifying client code, while staying isolated in `tenant="external"`.
++    """
++    if not isinstance(req, dict):
++        return ""
++    if req.get("prompt_cache_key") or req.get("promptCacheKey"):
++        return str(req.get("prompt_cache_key") or req.get("promptCacheKey"))
++    kv_obj = req.get("kvmem")
++    if isinstance(kv_obj, dict) and kv_obj.get("conversation_id"):
++        return str(kv_obj["conversation_id"])
++    raw = None
++    if headers is not None:
++        getter = getattr(headers, "get", None)
++        if callable(getter):
++            raw = getter("X-KV-Cache-Key") or getter("x-kv-cache-key")
++    if isinstance(raw, str):
++        key = raw.strip()
++        if key and len(key.encode("utf-8")) <= 128:
++            req["prompt_cache_key"] = key
++            return key
++    # Content-addressed fallback for anonymous external clients with a substantial static
++    # system prompt or tool schema: lets repeated worker invocations reuse the warm KV prefix.
++    msgs = req.get("messages")
++    tools = req.get("tools")
++    sys_text = ""
++    if isinstance(msgs, list) and msgs:
++        first = msgs[0]
++        if isinstance(first, dict) and first.get("role") in ("system", "developer"):
++            c = first.get("content")
++            if isinstance(c, str):
++                sys_text = c
++            elif isinstance(c, list):
++                sys_text = json.dumps(c, ensure_ascii=False, sort_keys=True)
++    has_tools = isinstance(tools, list) and len(tools) > 0
++    if has_tools or len(sys_text) >= 512:
++        h = hashlib.sha256()
++        h.update(str(req.get("model") or "").encode("utf-8"))
++        h.update(b"\0")
++        h.update(sys_text.encode("utf-8"))
++        if has_tools:
++            h.update(b"\0")
++            h.update(json.dumps(tools, ensure_ascii=False, sort_keys=True).encode("utf-8"))
++        key = f"ext-{h.hexdigest()[:12]}"
++        req["prompt_cache_key"] = key
++        return key
++    return ""
++
++
++# Queue ordering tiers for PriorityFifoLock (lower number = higher priority):
++#   0 = interrupt (explicit barge-in)
++#   1 = explicit interactive (fast-brain / pinned latency-sensitive lane)
++#   2 = default external callers (unlabelled slow-brain workers sharing the GPU)
++#   3 = background (speculative prefill_only)
++PRIO_INTERRUPT = 0
++PRIO_FAST_INTERACTIVE = 1
++PRIO_EXTERNAL_DEFAULT = 2
++PRIO_BACKGROUND = 3
++
++
++class PriorityFifoLock:
++    """Drop-in replacement for `threading.Lock` with priority-ordered queue wakeup.
++
++    Never aborts an in-flight holder; simply lets latency-sensitive fast-brain
++    waiters (`prio <= 1`) jump ahead of queued external slow-brain turns (`prio == 2`)
++    when the current GPU turn finishes.
++    """
++
++    def __init__(self) -> None:
++        self._cond = threading.Condition(threading.Lock())
++        self._locked = False
++        self._seq = 0
++        self._waiters: list[tuple[int, int]] = []
++        self._live: set[int] = set()
++        self._local = threading.local()
++        self.fastlane_jumps = 0
++
++    def get_thread_priority(self) -> int:
++        return int(getattr(self._local, "priority", PRIO_EXTERNAL_DEFAULT))
++
++    def set_thread_priority(self, prio: int) -> int:
++        prev = self.get_thread_priority()
++        self._local.priority = int(prio)
++        return prev
++
++    def _prune_head(self) -> None:
++        while self._waiters and self._waiters[0][1] not in self._live:
++            heapq.heappop(self._waiters)
++
++    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
++        prio = self.get_thread_priority()
++        with self._cond:
++            self._prune_head()
++            if not self._locked and (not self._waiters or prio < self._waiters[0][0]):
++                self._locked = True
++                return True
++            if not blocking:
++                return False
++            # Count fast-brain jumps whenever an explicit interactive/interrupt turn
++            # queues ahead of at least one waiting default/background worker turn.
++            if prio <= PRIO_FAST_INTERACTIVE and any(
++                w_prio >= PRIO_EXTERNAL_DEFAULT and w_seq in self._live
++                for w_prio, w_seq in self._waiters
++            ):
++                self.fastlane_jumps += 1
++            self._seq += 1
++            my_seq = self._seq
++            self._live.add(my_seq)
++            heapq.heappush(self._waiters, (prio, my_seq))
++            deadline = None if timeout is None or timeout < 0 else (time.monotonic() + timeout)
++            try:
++                while True:
++                    self._prune_head()
++                    if not self._locked and self._waiters and self._waiters[0][1] == my_seq:
++                        heapq.heappop(self._waiters)
++                        self._live.discard(my_seq)
++                        self._locked = True
++                        return True
++                    if deadline is not None:
++                        rem = deadline - time.monotonic()
++                        if rem <= 0:
++                            return False
++                        self._cond.wait(rem)
++                    else:
++                        self._cond.wait()
++            finally:
++                if my_seq in self._live:
++                    self._live.discard(my_seq)
++                    self._prune_head()
++                    if not self._locked and self._waiters:
++                        self._cond.notify_all()
++
++    def locked(self) -> bool:
++        with self._cond:
++            return self._locked
++
++    def release(self) -> None:
++        with self._cond:
++            if not self._locked:
++                raise RuntimeError("release unlocked PriorityFifoLock")
++            self._locked = False
++            self._prune_head()
++            self._cond.notify_all()
++
++    def __enter__(self) -> bool:
++        return self.acquire(True)
++
++    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
++        self.release()
++
++
++@dataclass(frozen=True)
++class DuplexOptions:
++    priority: str = "interactive"
++    prefill_only: bool = False
++    kv_pin: bool = False
++    slot_key: str = ""
++    reason: str = ""
++    explicit: bool = False
++    tenant: str = "external"
++
++
++class CombinedEvent:
++    """Thread-safe logical OR over multiple threading.Event cancel tokens."""
++
++    def __init__(self, *events: Any):
++        self._events = [e for e in events if e is not None]
++
++    def is_set(self) -> bool:
++        return any(e.is_set() for e in self._events)
++
++    def set(self) -> None:
++        if self._events:
++            self._events[0].set()
++
++    def wait(self, timeout: float | None = None) -> bool:
++        if self.is_set():
++            return True
++        if not self._events:
++            return False
++        if len(self._events) == 1:
++            return self._events[0].wait(timeout)
++        deadline = None if timeout is None else (time.monotonic() + timeout)
++        while True:
++            if self.is_set():
++                return True
++            if deadline is not None:
++                rem = deadline - time.monotonic()
++                if rem <= 0:
++                    return False
++                step = min(0.01, rem)
++            else:
++                step = 0.01
++            time.sleep(step)
++
++
++class DuplexCoordinator:
++    """Thread-safe scheduler & Co-Design v2 telemetry registry for full-duplex sessions."""
++
++    CODESIGN_VERSION = 2
++    FEATURES = [
++        "priority_preempt",
++        "priority_queue",
++        "tenant_isolation",
++        "prefill_only",
++        "server_interrupt",
++        "pin_registry",
++        "duplex_telemetry",
++    ]
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._vision_lock = threading.Lock()
++        self._fifo_lock: PriorityFifoLock | None = None
++        self.bg_preempt = threading.Event()
++        self._bg_cancels: set[threading.Event] = set()
++        self._fast_cancels: set[threading.Event] = set()
++        self._external_cancels: set[threading.Event] = set()
++        self._pinned_slots: dict[str, dict[str, Any]] = {}
++        self._stats: dict[str, int] = {
++            "bg_prefills": 0,
++            "bg_skipped_busy": 0,
++            "bg_preempted": 0,
++            "interactive_prefills": 0,
++            "interrupts": 0,
++            "interrupt_cancelled_reqs": 0,
++            "external_protected_interrupts": 0,
++            "pinned_hits": 0,
++            "pinned_evictions": 0,
++            "vision_preencodes": 0,
++            "priority_fastlane_jumps": 0,
++        }
++
++    def attach_fifo_lock(self, fifo_lock: PriorityFifoLock) -> None:
++        self._fifo_lock = fifo_lock
++
++    @staticmethod
++    def queue_priority_for(opts: DuplexOptions) -> int:
++        if opts.priority == "interrupt":
++            return PRIO_INTERRUPT
++        if opts.priority == "background" or opts.tenant == "background":
++            return PRIO_BACKGROUND
++        return PRIO_FAST_INTERACTIVE if opts.tenant == "fast" else PRIO_EXTERNAL_DEFAULT
++
++    @staticmethod
++    def parse_options(req: dict[str, Any], slot_key: str = "") -> DuplexOptions:
++        if not isinstance(req, dict):
++            return DuplexOptions(slot_key=slot_key, tenant="external")
++        raw_prio = req.get("kv_priority")
++        explicit = any(
++            k in req
++            for k in ("kv_priority", "prefill_only", "kv_pin", "kv_reason", "kv_tenant")
++        )
++        if raw_prio is None:
++            priority = "interactive"
++        else:
++            if not isinstance(raw_prio, str) or raw_prio.lower() not in VALID_PRIORITIES:
++                raise ValueError(
++                    f"kv_priority must be one of {', '.join(VALID_PRIORITIES)}"
++                )
++            priority = raw_prio.lower()
++        prefill_only = req.get("prefill_only", False)
++        if not isinstance(prefill_only, bool):
++            raise ValueError("prefill_only must be a boolean")
++        kv_pin = req.get("kv_pin", False)
++        if not isinstance(kv_pin, bool):
++            raise ValueError("kv_pin must be a boolean")
++        raw_tenant = req.get("kv_tenant")
++        if raw_tenant is None:
++            if priority == "background":
++                tenant = "background"
++            elif explicit:
++                tenant = "fast"
++            else:
++                tenant = "external"
++        else:
++            if not isinstance(raw_tenant, str) or raw_tenant.lower() not in VALID_TENANTS:
++                raise ValueError(
++                    f"kv_tenant must be one of {', '.join(VALID_TENANTS)}"
++                )
++            tenant = raw_tenant.lower()
++        reason = str(req.get("kv_reason") or "")[:64]
++        return DuplexOptions(
++            priority=priority,
++            prefill_only=prefill_only,
++            kv_pin=kv_pin,
++            slot_key=slot_key or str(req.get("prompt_cache_key") or ""),
++            reason=reason,
++            explicit=explicit,
++            tenant=tenant,
++        )
++
++    def has_interactive(self) -> bool:
++        with self._lock:
++            return bool(self._fast_cancels or self._external_cancels)
++
++    def interrupt(self, scope: str = "all", reason: str = "api") -> dict[str, Any]:
++        """Cancel active in-flight requests scoped by tenant.
++
++        - `scope="background"`: cancels only speculative `background` prefills.
++        - `scope="fast"`: cancels `fast` + `background` requests while protecting
++          concurrent `external` slow-brain / Web UI requests sharing the GPU.
++        - `scope="all"`: emergency global stop across all tenants.
++        """
++        t0 = time.perf_counter()
++        raw_scope = str(scope or "all").lower()
++        if raw_scope == "background":
++            scope_norm = "background"
++        elif raw_scope == "fast":
++            scope_norm = "fast"
++        else:
++            scope_norm = "all"
++        to_cancel: list[threading.Event] = []
++        protected_external = 0
++        with self._lock:
++            self.bg_preempt.set()
++            to_cancel.extend(self._bg_cancels)
++            if scope_norm == "fast":
++                to_cancel.extend(self._fast_cancels)
++                protected_external = len(self._external_cancels)
++                if protected_external:
++                    self._stats["external_protected_interrupts"] += 1
++            elif scope_norm == "all":
++                to_cancel.extend(self._fast_cancels)
++                to_cancel.extend(self._external_cancels)
++            self._stats["interrupts"] += 1
++            self._stats["interrupt_cancelled_reqs"] += len(to_cancel)
++        for ev in to_cancel:
++            ev.set()
++        if not self.has_interactive():
++            # Allow subsequent speculative prefills after a brief settle window.
++            self.bg_preempt.clear()
++        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
++        return {
++            "ok": True,
++            "scope": scope_norm,
++            "reason": str(reason or "api")[:64],
++            "cancelled": len(to_cancel),
++            "protected_external": protected_external,
++            "elapsed_ms": elapsed_ms,
++        }
++
++    @contextmanager
++    def admit(self, opts: DuplexOptions, cancel: threading.Event):
++        """Register request tenant & priority and preempt only lower/same-tenant work."""
++        preempted_bg = 0
++        preempted_fast = 0
++        protected_external = 0
++        with self._lock:
++            if opts.priority == "interrupt":
++                self.bg_preempt.set()
++                bg_list = [e for e in self._bg_cancels if e is not cancel]
++                fast_list = [e for e in self._fast_cancels if e is not cancel]
++                preempted_bg = len(bg_list)
++                preempted_fast = len(fast_list)
++                protected_external = len(self._external_cancels)
++                self._stats["interrupts"] += 1
++                self._stats["interrupt_cancelled_reqs"] += preempted_bg + preempted_fast
++                if preempted_bg:
++                    self._stats["bg_preempted"] += preempted_bg
++                if protected_external:
++                    self._stats["external_protected_interrupts"] += 1
++                if opts.tenant == "external":
++                    self._external_cancels.add(cancel)
++                else:
++                    self._fast_cancels.add(cancel)
++            elif opts.priority == "interactive":
++                self.bg_preempt.set()
++                bg_list = [e for e in self._bg_cancels if e is not cancel]
++                fast_list = []
++                preempted_bg = len(bg_list)
++                if preempted_bg:
++                    self._stats["bg_preempted"] += preempted_bg
++                if opts.tenant == "fast":
++                    self._fast_cancels.add(cancel)
++                else:
++                    self._external_cancels.add(cancel)
++            else:
++                bg_list = []
++                fast_list = []
++                self._bg_cancels.add(cancel)
++        for ev in bg_list:
++            ev.set()
++        for ev in fast_list:
++            ev.set()
++        meta = {
++            "priority": opts.priority,
++            "tenant": opts.tenant,
++            "slot_key": opts.slot_key,
++            "preempted_bg": preempted_bg,
++            "preempted_fast": preempted_fast,
++            "preempted_interactive": preempted_fast,
++            "protected_external": protected_external,
++        }
++        prev_q_prio = None
++        if self._fifo_lock is not None:
++            prev_q_prio = self._fifo_lock.set_thread_priority(self.queue_priority_for(opts))
++        try:
++            yield meta
++        finally:
++            if self._fifo_lock is not None and prev_q_prio is not None:
++                self._fifo_lock.set_thread_priority(prev_q_prio)
++            with self._lock:
++                self._bg_cancels.discard(cancel)
++                self._fast_cancels.discard(cancel)
++                self._external_cancels.discard(cancel)
++                if not self._fast_cancels and not self._external_cancels:
++                    self.bg_preempt.clear()
++
++    def record_slot_usage(
++        self,
++        opts: DuplexOptions,
++        prompt_tokens: int,
++        cached_tokens: int,
++    ) -> dict[str, Any]:
++        evicted = False
++        pinned = False
++        with self._lock:
++            key = opts.slot_key
++            if key and (opts.kv_pin or key in self._pinned_slots):
++                pinned = True
++                entry = self._pinned_slots.get(key)
++                if entry is None:
++                    self._pinned_slots[key] = {
++                        "prompt_tokens": prompt_tokens,
++                        "cached_tokens": cached_tokens,
++                        "hits": 1 if cached_tokens > 0 else 0,
++                        "evictions": 0,
++                        "updated_at": round(time.time(), 3),
++                    }
++                else:
++                    was_warm = entry.get("prompt_tokens", 0) >= 64
++                    if cached_tokens > 0:
++                        entry["hits"] = entry.get("hits", 0) + 1
++                        self._stats["pinned_hits"] += 1
++                    elif was_warm and prompt_tokens >= 64:
++                        evicted = True
++                        entry["evictions"] = entry.get("evictions", 0) + 1
++                        self._stats["pinned_evictions"] += 1
++                    entry["prompt_tokens"] = prompt_tokens
++                    entry["cached_tokens"] = cached_tokens
++                    entry["updated_at"] = round(time.time(), 3)
++        return {
++            "pinned": pinned,
++            "evicted": evicted,
++            "slot_key": opts.slot_key,
++        }
++
++    def note_bg_skipped(self) -> None:
++        with self._lock:
++            self._stats["bg_skipped_busy"] += 1
++
++    def note_bg_preempted(self) -> None:
++        with self._lock:
++            self._stats["bg_preempted"] += 1
++
++    def note_prefill_done(self, priority: str) -> None:
++        with self._lock:
++            if priority == "background":
++                self._stats["bg_prefills"] += 1
++            else:
++                self._stats["interactive_prefills"] += 1
++
++    def note_vision_preencode(self) -> None:
++        with self._lock:
++            self._stats["vision_preencodes"] += 1
++
++    def capabilities_payload(
++        self,
++        *,
++        vision_preencode: bool = False,
++        max_context: int | None = None,
++        kvmem_budget: int | None = None,
++        kvmem_sparse_paging: bool | None = None,
++    ) -> dict[str, Any]:
++        with self._lock:
++            feats = list(self.FEATURES)
++            if vision_preencode and "vision_preencode" not in feats:
++                feats.append("vision_preencode")
++            mc = (
++                max(0, int(max_context))
++                if isinstance(max_context, (int, float)) and not isinstance(max_context, bool)
++                else 0
++            )
++            kb = (
++                max(0, int(kvmem_budget))
++                if isinstance(kvmem_budget, (int, float)) and not isinstance(kvmem_budget, bool)
++                else 0
++            )
++            if kvmem_sparse_paging is None:
++                sp = bool(kb > 0 and mc > kb)
++            else:
++                sp = bool(kvmem_sparse_paging)
++            if sp and "sparse_context_paging" not in feats:
++                feats.append("sparse_context_paging")
++            stats = dict(self._stats)
++            if self._fifo_lock is not None:
++                stats["priority_fastlane_jumps"] = int(self._fifo_lock.fastlane_jumps)
++            return {
++                "codesign_version": self.CODESIGN_VERSION,
++                "features": feats,
++                "max_context": mc,
++                "kvmem_budget": kb,
++                "kvmem_sparse_paging": sp,
++                "pinned_slots": sorted(self._pinned_slots.keys()),
++                "active": {
++                    "fast": len(self._fast_cancels),
++                    "external": len(self._external_cancels),
++                    "background": len(self._bg_cancels),
++                    "interactive": len(self._fast_cancels) + len(self._external_cancels),
++                },
++                "stats": stats,
++                "slots": {k: dict(v) for k, v in self._pinned_slots.items()},
++            }
++
++
++def capabilities_for_service(svc: Any) -> dict[str, Any]:
++    """Build the live Co-Design v2 `/v1/kv/capabilities` payload from a PolyStrata `Service`."""
++    has_vis = getattr(svc, "vision", None) is not None
++    eng = getattr(svc, "engine", None)
++
++    reported_ctx = getattr(svc, "reported_ctx", None)
++    if callable(reported_ctx):
++        raw_ctx = reported_ctx()
++    else:
++        raw_ctx = getattr(eng, "max_context", 0) or getattr(eng, "known_ctx", 0) or 0
++    try:
++        max_context = max(0, int(raw_ctx or 0))
++    except (TypeError, ValueError):
++        max_context = 0
++
++    raw_info = getattr(eng, "info", None)
++    info = raw_info if isinstance(raw_info, dict) else {}
++    raw_budget = info.get("kvmem_budget")
++    if raw_budget is None:
++        try:
++            spawn = getattr(eng, "spawn", None)
++            args = spawn[1] if isinstance(spawn, (list, tuple)) and len(spawn) >= 2 else ()
++            if isinstance(args, (list, tuple)) and "--kvmem-budget" in args:
++                raw_budget = args[args.index("--kvmem-budget") + 1]
++        except (ValueError, IndexError, TypeError):
++            raw_budget = None
++    try:
++        kvmem_budget = max(0, int(raw_budget)) if raw_budget is not None else 0
++    except (TypeError, ValueError):
++        kvmem_budget = 0
++
++    kvmem_on = info.get("kvmem") in (1, "1", True) or kvmem_budget > 0
++    kvmem_sparse_paging = bool(kvmem_on and kvmem_budget > 0 and max_context > kvmem_budget)
++    return svc.duplex.capabilities_payload(
++        vision_preencode=has_vis,
++        max_context=max_context,
++        kvmem_budget=kvmem_budget,
++        kvmem_sparse_paging=kvmem_sparse_paging,
++    )
++
++
++def run_duplex_prefill(
++    svc: Any,
++    ids: Any,
++    opts: DuplexOptions,
++    cancel: threading.Event,
++) -> dict[str, Any]:
++    """Execute zero-decode `prefill_only` on a prepared `kvmem.Prompt`.
++
++    For `background` priority, never blocks an interactive turn: returns
++    `skipped_busy` immediately if the engine lock is held, and aborts via
++    `CombinedEvent(cancel, svc.duplex.bg_preempt)` if an interactive turn
++    arrives mid-prefill.
++    """
++    t0 = time.perf_counter()
++    duplex: DuplexCoordinator = svc.duplex
++    is_bg = opts.priority == "background"
++
++    if is_bg and (getattr(svc, "real_requests_pending", 0) > 0 or duplex.has_interactive()):
++        duplex.note_bg_skipped()
++        return {
++            "status": "skipped_busy",
++            "priority": opts.priority,
++            "slot_key": opts.slot_key,
++            "prompt_tokens": len(ids),
++            "cached_tokens": 0,
++            "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 1),
++            "preempted": False,
++        }
++
++    bg_preempt_ev = threading.Event() if is_bg else cancel
++    with duplex.admit(opts, bg_preempt_ev) as admit_meta:
++        acquired = svc.fifo.acquire(blocking=not is_bg)
++        if not acquired:
++            duplex.note_bg_skipped()
++            return {
++                "status": "skipped_busy",
++                "priority": opts.priority,
++                "slot_key": opts.slot_key,
++                "prompt_tokens": len(ids),
++                "cached_tokens": 0,
++                "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 1),
++                "preempted": False,
++            }
++        try:
++            if is_bg and (bg_preempt_ev.is_set() or duplex.bg_preempt.is_set() or cancel.is_set()):
++                duplex.note_bg_preempted()
++                return {
++                    "status": "preempted",
++                    "priority": opts.priority,
++                    "slot_key": opts.slot_key,
++                    "prompt_tokens": len(ids),
++                    "cached_tokens": 0,
++                    "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 1),
++                    "preempted": True,
++                }
++            warm_cancel = (
++                CombinedEvent(cancel, bg_preempt_ev, duplex.bg_preempt, getattr(svc, "pin_preempt", None))
++                if is_bg
++                else cancel
++            )
++            gen = svc.engine.generate(ids, 0, {}, warm_cancel, prefill_only=True)
++            try:
++                for _ in gen:
++                    if warm_cancel.is_set():
++                        break
++            finally:
++                gen.close()
++
++            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
++            if is_bg and (bg_preempt_ev.is_set() or duplex.bg_preempt.is_set()) and not cancel.is_set():
++                duplex.note_bg_preempted()
++                return {
++                    "status": "preempted",
++                    "priority": opts.priority,
++                    "slot_key": opts.slot_key,
++                    "prompt_tokens": len(ids),
++                    "cached_tokens": 0,
++                    "prefill_ms": elapsed_ms,
++                    "preempted": True,
++                }
++
++            last = dict(getattr(svc.engine, "last", None) or {})
++            reused = int(last.get("reused") or 0)
++            prompt_ms = float(last.get("prompt_ms") or elapsed_ms)
++            duplex.note_prefill_done(opts.priority)
++            slot_info = duplex.record_slot_usage(opts, len(ids), reused)
++            return {
++                "status": "prefilled",
++                "priority": opts.priority,
++                "slot_key": opts.slot_key,
++                "prompt_tokens": len(ids),
++                "cached_tokens": reused,
++                "prefill_ms": round(prompt_ms, 1),
++                "preempted": False,
++                "preempted_bg": admit_meta["preempted_bg"],
++                "preempted_interactive": admit_meta["preempted_interactive"],
++                **slot_info,
++            }
++        finally:
++            svc.fifo.release()
++
++
++def run_vision_preencode(
++    svc: Any,
++    image_url: str,
++    cancel: threading.Event | None = None,
++) -> dict[str, Any]:
++    """Speculatively encode an image into VisionShm during SpeechStart.
++
++    When the vision encoder runs on CPU (`cpu_only` or `on_cpu`), this executes
++    without acquiring `svc.fifo` so image encoding overlaps with GPU text work.
++    On GPU-resident vision encoders, it acquires `svc.fifo` non-blockingly and
++    yields immediately if an interactive turn is active or waiting.
++    """
++    v = getattr(svc, "vision", None)
++    if v is None or not isinstance(image_url, str) or not image_url.strip():
++        return {"ok": False, "error": "vision unavailable or empty image_url"}
++    t0 = time.perf_counter()
++    duplex: DuplexCoordinator = svc.duplex
++    on_cpu = bool(getattr(v, "cpu_only", False) or getattr(v, "on_cpu", False))
++    vision_up = getattr(svc, "_vision_up", None)
++    with duplex._vision_lock:
++        if on_cpu:
++            if callable(vision_up):
++                vision_up()
++            res = v.encode(image_url)
++            if hasattr(svc, "last_image_at"):
++                svc.last_image_at = time.time()
++        else:
++            if (
++                duplex.bg_preempt.is_set()
++                or duplex.has_interactive()
++                or (cancel is not None and cancel.is_set())
++            ):
++                return {"ok": True, "preempted": True, "elapsed_ms": 0.0, "on_cpu": False}
++            if not svc.fifo.acquire(blocking=False):
++                return {"ok": True, "preempted": True, "elapsed_ms": 0.0, "on_cpu": False}
++            try:
++                if callable(vision_up):
++                    vision_up()
++                res = v.encode(image_url)
++                if hasattr(svc, "last_image_at"):
++                    svc.last_image_at = time.time()
++            finally:
++                svc.fifo.release()
++    duplex.note_vision_preencode()
++    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
++    n_tok = int(res[1]) if isinstance(res, tuple) and len(res) >= 2 else 0
++    return {
++        "ok": True,
++        "preempted": False,
++        "tokens": n_tok,
++        "elapsed_ms": elapsed_ms,
++        "on_cpu": on_cpu,
++    }
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 5e2605d9f412b2cfbece62b2023a83b02c4207f0..7abb706eab2f9988cad4fc95ffd41e310ecf9ca7 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8341,6 +8341,12 @@ class Service:
+         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
+         self._pin_lock = threading.Lock()
+         self.real_requests_pending = 0
++        # BEGIN KVMEM_DUPLEX_INIT
++        from serve.codesign import DuplexCoordinator, PriorityFifoLock
++        self.fifo = PriorityFifoLock()
++        self.duplex = DuplexCoordinator()
++        self.duplex.attach_fifo_lock(self.fifo)
++        # END KVMEM_DUPLEX_INIT
+         self.models_root = ROOT                          # where the installation's run configs are (serve/models.py)
+         # "memory_debug": true in the config (or $STRATA_MEMORY_DEBUG): a switch prints the free VRAM around it
+         self.memory_debug = bool(os.environ.get("STRATA_MEMORY_DEBUG"))
+@@ -14954,6 +14960,13 @@ def make_handler(svc: Service):
+                     self.end_headers()
+                     self.wfile.write(body)
+                 return
++            # BEGIN KVMEM_DUPLEX_GET
++            if path == "/v1/kv/capabilities":
++                if self._authorized():
++                    from serve.codesign import capabilities_for_service
++                    self._json(200, capabilities_for_service(svc))
++                return
++            # END KVMEM_DUPLEX_GET
+             if path == "/metrics":
+                 from serve import prometheus
+                 if prometheus.wants_prometheus(self.headers.get("Accept", ""), urlsplit(self.path).query):
+@@ -15324,6 +15337,45 @@ def make_handler(svc: Service):
+             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
+             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
+                 return
++            # BEGIN KVMEM_DUPLEX_POST
++            if path == "/v1/kv/interrupt":
++                if self._authorized():
++                    raw_body = self._body()
++                    try:
++                        body_obj = json.loads(raw_body or b"{}") if raw_body else {}
++                    except ValueError:
++                        self._json(400, {"error": {"type": "invalid_request_error", "message": "bad JSON"}})
++                        return
++                    scope = body_obj.get("scope", "all") if isinstance(body_obj, dict) else "all"
++                    reason = body_obj.get("reason", "api") if isinstance(body_obj, dict) else "api"
++                    self._json(200, svc.duplex.interrupt(scope=scope, reason=reason))
++                return
++            if path == "/v1/vision/preencode":
++                if self._authorized():
++                    from serve.codesign import run_vision_preencode
++                    raw_body = self._body()
++                    try:
++                        body_obj = json.loads(raw_body or b"{}") if raw_body else {}
++                    except ValueError:
++                        self._json(400, {"error": {"type": "invalid_request_error", "message": "bad JSON"}})
++                        return
++                    img = body_obj.get("image_url", "") if isinstance(body_obj, dict) else ""
++                    if (isinstance(img, str) and img.strip() and self._foreign_origin()
++                            and not img.startswith(("data:", "http://", "https://"))):
++                        self._json(400, {"error": {"type": "invalid_request_error",
++                                                   "message": "a web page of another origin cannot preencode a local file"}})
++                        return
++                    try:
++                        res = run_vision_preencode(svc, img)
++                    except ValueError as e:
++                        self._json(400, {"ok": False, "error": str(e)})
++                        return
++                    except EngineDied as e:
++                        self._json(503, {"ok": False, "error": str(e)})
++                        return
++                    self._json(200 if res.get("ok") else 400, res)
++                return
++            # END KVMEM_DUPLEX_POST
+             if path == "/unload":                            # give the GPU back now (between requests)
+                 try:
+                     wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
+@@ -15926,6 +15978,29 @@ def make_handler(svc: Service):
+             if isinstance(req, dict) and any(k in req for k in _GRAMMAR_KEYS):
+                 req = {k: v for k, v in req.items() if k not in _GRAMMAR_KEYS}
+             pin_spec = parse_strata_pin(req)
++            # BEGIN KVMEM_DUPLEX_PARSE
++            from serve.codesign import apply_header_cache_key, run_duplex_prefill
++            apply_header_cache_key(req, getattr(self, "headers", None))
++            duplex_opts = svc.duplex.parse_options(req)
++            _base_openai_collect = globals()["openai_collect"]
++            def openai_collect(src, _base=_base_openai_collect):
++                dp = None
++                def _peek(it):
++                    nonlocal dp
++                    try:
++                        for item in it:
++                            if isinstance(item, dict) and item.get("kv_duplex") is not None:
++                                dp = item["kv_duplex"]
++                            yield item
++                    finally:
++                        close = getattr(it, "close", None)
++                        if callable(close):
++                            close()
++                out = _base(_peek(src))
++                if dp is not None:
++                    out["kv_duplex"] = dp
++                return out
++            # END KVMEM_DUPLEX_PARSE
+             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+             messages, tools, kw = openai_to_messages(req)
+             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
+@@ -16036,6 +16111,50 @@ def make_handler(svc: Service):
+                 ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                 pin_resolved = req.pop("_strata_pin_resolved", None)
+                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
++                # BEGIN KVMEM_DUPLEX_PREFILL
++                if duplex_opts.prefill_only:
++                    dp_info = run_duplex_prefill(svc, ids, duplex_opts, cancel)
++                    cid = "chatcmpl-" + uuid.uuid4().hex[:24]
++                    created = int(time.time())
++                    model = svc.model_for(req)
++                    usage = {
++                        "prompt_tokens": dp_info["prompt_tokens"],
++                        "completion_tokens": 0,
++                        "total_tokens": dp_info["prompt_tokens"],
++                        "prompt_tokens_details": {"cached_tokens": dp_info["cached_tokens"]},
++                    }
++                    if not req.get("stream"):
++                        return self._json(200, {
++                            "id": cid,
++                            "object": "chat.completion",
++                            "created": created,
++                            "model": model,
++                            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
++                            "usage": usage,
++                            "kv_duplex": dp_info,
++                        })
++                    self._sse()
++                    c1 = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
++                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
++                    c2 = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
++                          "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
++                          "usage": usage, "kv_duplex": dp_info}
++                    try:
++                        self._sse_write(f"data: {json.dumps(c1, separators=(',', ':'))}\n\n".encode())
++                        self._sse_write(f"data: {json.dumps(c2, separators=(',', ':'))}\n\n".encode())
++                        self._sse_write(b"data: [DONE]\n\n")
++                        self.wfile.flush()
++                        self._sse_end()
++                    except OSError:
++                        self.close_connection = True
++                        self._note(outcome="disconnected")
++                    return
++                if duplex_opts.explicit:
++                    cancel._fast_poll = True
++                duplex_admit_meta = None
++                if pin_resolved is None and self.held is not None:
++                    duplex_admit_meta = self.held.enter_context(svc.duplex.admit(duplex_opts, cancel))
++                # END KVMEM_DUPLEX_PREFILL
+                 if pin_resolved is not None and pin_resolved["prefill_only"]:
+                     pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
+                                               resident=pin_resolved["resident"], cancel=cancel)
+@@ -16065,6 +16184,26 @@ def make_handler(svc: Service):
+                         cancel._strata_progress = _StrataProgressTracker()
+                     base_chunks = openai_chunks(svc, req, ids, thinking, active_tools, max_new, cancel, run=run, force=force,
+                                                 suppress_tools=no_tools)
++                    # BEGIN KVMEM_DUPLEX_ADMIT
++                    def with_duplex(src, _opts=duplex_opts, _cancel=cancel, _pre_meta=duplex_admit_meta):
++                        ctx = contextlib.nullcontext(_pre_meta) if _pre_meta is not None else svc.duplex.admit(_opts, _cancel)
++                        with ctx as admit_meta:
++                            try:
++                                for c in src:
++                                    if isinstance(c, dict) and c.get("usage") is not None:
++                                        u = c["usage"]
++                                        pt = int(u.get("prompt_tokens") or 0)
++                                        ct = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
++                                        slot_info = svc.duplex.record_slot_usage(_opts, pt, ct)
++                                        if _opts.explicit or slot_info["pinned"]:
++                                            c = {**c, "kv_duplex": {**admit_meta, **slot_info}}
++                                    yield c
++                            finally:
++                                close = getattr(src, "close", None)
++                                if callable(close):
++                                    close()
++                    base_chunks = with_duplex(base_chunks)
++                    # END KVMEM_DUPLEX_ADMIT
+                     if pin_info is not None:
+                         def with_pin(src):
+                             for c in src:
+diff --git a/terminal/serve/test_codesign.py b/terminal/serve/test_codesign.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d7f3054cf6f6fd69921f0416d73eb0005496c5b
+--- /dev/null
++++ b/terminal/serve/test_codesign.py
+@@ -0,0 +1,1029 @@
++"""Unit and HTTP integration tests for KVMem PolyStrata full-duplex Co-Design v2 serving layer."""
++from __future__ import annotations
++
++import http.client
++import json
++from pathlib import Path
++import sys
++import tempfile
++import threading
++import time
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from serve import codesign, server  # noqa: E402
++
++
++class FakeUnitEngine:
++    def __init__(self, delay_s: float = 0.05, reused: int = 0):
++        self.delay_s = delay_s
++        self.reused = reused
++        self.last: dict = {}
++        self.calls: list[tuple[int, int, bool]] = []
++        self.aborted = False
++
++    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
++        self.calls.append((len(ids), max_new, prefill_only))
++        t0 = time.perf_counter()
++        deadline = t0 + self.delay_s
++        done = False
++        try:
++            while time.perf_counter() < deadline:
++                if cancel.is_set():
++                    self.aborted = True
++                    return
++                time.sleep(0.005)
++                yield None
++            done = True
++            self.last = {
++                "reused": self.reused,
++                "prompt_ms": (time.perf_counter() - t0) * 1000.0,
++            }
++        finally:
++            if not done:
++                self.aborted = True
++
++
++class FakeUnitService:
++    def __init__(self, engine: FakeUnitEngine):
++        self.engine = engine
++        self.fifo = codesign.PriorityFifoLock()
++        self.duplex = codesign.DuplexCoordinator()
++        self.duplex.attach_fifo_lock(self.fifo)
++        self.pin_preempt = threading.Event()
++        self.real_requests_pending = 0
++
++
++class DuplexCodesignUnitTests(unittest.TestCase):
++    def test_background_prefill_skips_immediately_when_busy(self):
++        svc = FakeUnitService(FakeUnitEngine(delay_s=0.1))
++        svc.fifo.acquire()
++        try:
++            opts = svc.duplex.parse_options(
++                {"kv_priority": "background", "prefill_only": True, "prompt_cache_key": "lane-compact"}
++            )
++            res = codesign.run_duplex_prefill(svc, [1] * 256, opts, threading.Event())
++            self.assertEqual(res["status"], "skipped_busy")
++            self.assertEqual(svc.engine.calls, [])
++            self.assertEqual(svc.duplex.capabilities_payload()["stats"]["bg_skipped_busy"], 1)
++        finally:
++            svc.fifo.release()
++
++    def test_interactive_preempts_in_flight_background_prefill(self):
++        eng = FakeUnitEngine(delay_s=0.4)
++        svc = FakeUnitService(eng)
++        bg_opts = svc.duplex.parse_options(
++            {"kv_priority": "background", "prefill_only": True, "prompt_cache_key": "lane-compact"}
++        )
++        bg_res: dict = {}
++
++        def run_bg():
++            bg_res.update(codesign.run_duplex_prefill(svc, [1] * 300, bg_opts, threading.Event()))
++
++        t = threading.Thread(target=run_bg)
++        t.start()
++        time.sleep(0.04)
++        inter_opts = svc.duplex.parse_options({"kv_priority": "interactive", "prompt_cache_key": "lane-fast"})
++        with svc.duplex.admit(inter_opts, threading.Event()) as meta:
++            self.assertEqual(meta["preempted_bg"], 1)
++        t.join(timeout=1.0)
++        self.assertTrue(eng.aborted)
++        self.assertEqual(bg_res["status"], "preempted")
++
++    def test_interrupt_cancels_active_interactive_in_milliseconds(self):
++        coord = codesign.DuplexCoordinator()
++        inter_ev = threading.Event()
++        opts = coord.parse_options({"kv_priority": "interactive", "prompt_cache_key": "lane-compact"})
++        with coord.admit(opts, inter_ev):
++            res = coord.interrupt(scope="all", reason="barge_in")
++            self.assertTrue(res["ok"])
++            self.assertEqual(res["cancelled"], 1)
++            self.assertLess(res["elapsed_ms"], 50.0)
++            self.assertTrue(inter_ev.is_set())
++
++    def test_pin_registry_tracks_hits_and_evictions(self):
++        eng = FakeUnitEngine(delay_s=0.01, reused=0)
++        svc = FakeUnitService(eng)
++        opts = svc.duplex.parse_options(
++            {"kv_priority": "background", "prefill_only": True, "kv_pin": True, "prompt_cache_key": "lane-fast"}
++        )
++        r1 = codesign.run_duplex_prefill(svc, [7] * 128, opts, threading.Event())
++        self.assertEqual(r1["status"], "prefilled")
++        self.assertTrue(r1["pinned"])
++        self.assertFalse(r1["evicted"])
++
++        eng.reused = 120
++        r2 = codesign.run_duplex_prefill(svc, [7] * 128, opts, threading.Event())
++        self.assertEqual(r2["cached_tokens"], 120)
++        self.assertFalse(r2["evicted"])
++
++        eng.reused = 0
++        r3 = codesign.run_duplex_prefill(svc, [7] * 128, opts, threading.Event())
++        self.assertTrue(r3["evicted"])
++        caps = svc.duplex.capabilities_payload()
++        self.assertEqual(caps["stats"]["pinned_hits"], 1)
++        self.assertEqual(caps["stats"]["pinned_evictions"], 1)
++
++    def test_vision_preencode_runs_lock_free_on_cpu(self):
++        class FakeVision:
++            cpu_only = True
++
++            def __init__(self):
++                self.calls = []
++
++            def encode(self, url):
++                self.calls.append(url)
++                return ("shm", 512)
++
++        svc = FakeUnitService(FakeUnitEngine())
++        svc.vision = FakeVision()
++        svc.fifo.acquire()
++        try:
++            res = codesign.run_vision_preencode(svc, "data:image/png;base64,AAA")
++            self.assertTrue(res["ok"])
++            self.assertFalse(res["preempted"])
++            self.assertTrue(res["on_cpu"])
++            self.assertEqual(res["tokens"], 512)
++            caps = svc.duplex.capabilities_payload(vision_preencode=True)
++            self.assertIn("vision_preencode", caps["features"])
++            self.assertEqual(caps["stats"]["vision_preencodes"], 1)
++        finally:
++            svc.fifo.release()
++
++    def test_vision_preencode_yields_when_gpu_busy(self):
++        class FakeGpuVision:
++            cpu_only = False
++            on_cpu = False
++
++            def encode(self, url):
++                raise AssertionError("GPU vision should not run while fifo is held")
++
++        svc = FakeUnitService(FakeUnitEngine())
++        svc.vision = FakeGpuVision()
++        svc.fifo.acquire()
++        try:
++            res = codesign.run_vision_preencode(svc, "data:image/png;base64,AAA")
++            self.assertTrue(res["ok"])
++            self.assertTrue(res["preempted"])
++            self.assertFalse(res["on_cpu"])
++        finally:
++            svc.fifo.release()
++
++    def test_priority_fifo_lock_interactive_jumps_ahead_of_default_waiter(self):
++        lock = codesign.PriorityFifoLock()
++        coord = codesign.DuplexCoordinator()
++        coord.attach_fifo_lock(lock)
++        order: list[str] = []
++        started = threading.Event()
++
++        lock.acquire()
++
++        def external_worker():
++            opts = coord.parse_options({})
++            with coord.admit(opts, threading.Event()):
++                started.set()
++                with lock:
++                    order.append("external")
++
++        def fast_brain():
++            started.wait(timeout=1.0)
++            time.sleep(0.03)
++            opts = coord.parse_options({"kv_priority": "interactive", "kv_pin": True})
++            with coord.admit(opts, threading.Event()):
++                with lock:
++                    order.append("fast_brain")
++
++        t_ext = threading.Thread(target=external_worker)
++        t_fast = threading.Thread(target=fast_brain)
++        t_ext.start()
++        t_fast.start()
++        time.sleep(0.09)
++        lock.release()
++        t_ext.join(timeout=2.0)
++        t_fast.join(timeout=2.0)
++
++        self.assertEqual(order, ["fast_brain", "external"])
++        self.assertGreaterEqual(coord.capabilities_payload()["stats"]["priority_fastlane_jumps"], 1)
++
++    def test_priority_fifo_lock_timeout_nonblocking_and_locked_method(self):
++        lock = codesign.PriorityFifoLock()
++        self.assertFalse(lock.locked())
++        self.assertTrue(lock.acquire(blocking=False))
++        self.assertTrue(lock.locked())
++        self.assertFalse(lock.acquire(blocking=False))
++        t0 = time.perf_counter()
++        self.assertFalse(lock.acquire(timeout=0.04))
++        self.assertGreaterEqual(time.perf_counter() - t0, 0.03)
++        lock.release()
++        self.assertFalse(lock.locked())
++        self.assertTrue(lock.acquire(blocking=False))
++        lock.release()
++
++    def test_fast_interrupt_preserves_external_tenant_while_cancelling_fast_and_bg(self):
++        coord = codesign.DuplexCoordinator()
++        ext_ev = threading.Event()
++        fast_ev = threading.Event()
++        bg_ev = threading.Event()
++        ext_opts = coord.parse_options({})
++        fast_opts = coord.parse_options({"kv_priority": "interactive", "prompt_cache_key": "lane-agent"})
++        bg_opts = coord.parse_options({"kv_priority": "background", "prefill_only": True})
++        self.assertEqual(ext_opts.tenant, "external")
++        self.assertEqual(fast_opts.tenant, "fast")
++        self.assertEqual(bg_opts.tenant, "background")
++
++        with coord.admit(ext_opts, ext_ev), coord.admit(fast_opts, fast_ev), coord.admit(bg_opts, bg_ev):
++            caps_mid = coord.capabilities_payload()
++            self.assertIn("tenant_isolation", caps_mid["features"])
++            self.assertEqual(caps_mid["active"]["external"], 1)
++            self.assertEqual(caps_mid["active"]["fast"], 1)
++            self.assertEqual(caps_mid["active"]["background"], 1)
++            self.assertEqual(caps_mid["active"]["interactive"], 2)
++
++            res = coord.interrupt(scope="fast", reason="steer_override")
++            self.assertTrue(res["ok"])
++            self.assertEqual(res["scope"], "fast")
++            self.assertEqual(res["cancelled"], 2)
++            self.assertEqual(res["protected_external"], 1)
++            self.assertTrue(fast_ev.is_set())
++            self.assertTrue(bg_ev.is_set())
++            self.assertFalse(ext_ev.is_set())
++            self.assertTrue(coord.bg_preempt.is_set())
++
++        caps_end = coord.capabilities_payload()
++        self.assertEqual(caps_end["stats"]["external_protected_interrupts"], 1)
++        self.assertFalse(coord.bg_preempt.is_set())
++
++    def test_priority_interrupt_preempts_fast_without_killing_external_tenant(self):
++        coord = codesign.DuplexCoordinator()
++        ext_ev = threading.Event()
++        fast_ev = threading.Event()
++        steer_ev = threading.Event()
++        ext_opts = coord.parse_options({})
++        fast_opts = coord.parse_options({"kv_priority": "interactive", "prompt_cache_key": "lane-fast"})
++        steer_opts = coord.parse_options({"kv_priority": "interrupt", "prompt_cache_key": "lane-agent"})
++
++        with coord.admit(ext_opts, ext_ev), coord.admit(fast_opts, fast_ev):
++            with coord.admit(steer_opts, steer_ev) as meta:
++                self.assertEqual(meta["tenant"], "fast")
++                self.assertEqual(meta["preempted_fast"], 1)
++                self.assertEqual(meta["protected_external"], 1)
++                self.assertTrue(fast_ev.is_set())
++                self.assertFalse(ext_ev.is_set())
++                self.assertFalse(steer_ev.is_set())
++
++    def test_scope_all_interrupt_cancels_all_tenants(self):
++        coord = codesign.DuplexCoordinator()
++        ext_ev = threading.Event()
++        fast_ev = threading.Event()
++        with coord.admit(coord.parse_options({}), ext_ev), coord.admit(
++            coord.parse_options({"kv_priority": "interactive"}), fast_ev
++        ):
++            res = coord.interrupt(scope="all", reason="emergency_stop")
++            self.assertEqual(res["scope"], "all")
++            self.assertEqual(res["cancelled"], 2)
++            self.assertTrue(ext_ev.is_set())
++            self.assertTrue(fast_ev.is_set())
++
++    def test_background_prefill_skips_when_external_tenant_active(self):
++        svc = FakeUnitService(FakeUnitEngine(delay_s=0.1))
++        ext_ev = threading.Event()
++        with svc.duplex.admit(svc.duplex.parse_options({}), ext_ev):
++            bg_opts = svc.duplex.parse_options(
++                {"kv_priority": "background", "prefill_only": True, "prompt_cache_key": "lane-live"}
++            )
++            res = codesign.run_duplex_prefill(svc, [1] * 256, bg_opts, threading.Event())
++            self.assertEqual(res["status"], "skipped_busy")
++            self.assertEqual(svc.engine.calls, [])
++
++    def test_header_cache_key_injects_only_when_missing_and_keeps_external_tenant(self):
++        req = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}]}
++        applied = codesign.apply_header_cache_key(req, {"X-KV-Cache-Key": "ext-worker"})
++        self.assertEqual(applied, "ext-worker")
++        self.assertEqual(req["prompt_cache_key"], "ext-worker")
++        opts = codesign.DuplexCoordinator.parse_options(req)
++        self.assertEqual(opts.tenant, "external")
++        self.assertEqual(opts.slot_key, "ext-worker")
++        self.assertFalse(opts.explicit)
++
++        req2 = {"prompt_cache_key": "lane-agent"}
++        applied2 = codesign.apply_header_cache_key(req2, {"X-KV-Cache-Key": "ext-worker"})
++        self.assertEqual(applied2, "lane-agent")
++        self.assertEqual(req2["prompt_cache_key"], "lane-agent")
++
++        req3 = {
++            "model": "qwen4-35b-a3b",
++            "tools": [{"type": "function", "function": {"name": "bash"}}],
++            "messages": [
++                {"role": "system", "content": "You are a coding worker."},
++                {"role": "user", "content": "task 1"},
++            ],
++        }
++        req4 = {
++            "model": "qwen4-35b-a3b",
++            "tools": [{"type": "function", "function": {"name": "bash"}}],
++            "messages": [
++                {"role": "system", "content": "You are a coding worker."},
++                {"role": "user", "content": "task 2"},
++            ],
++        }
++        k3 = codesign.apply_header_cache_key(req3, {})
++        k4 = codesign.apply_header_cache_key(req4, {})
++        self.assertTrue(k3.startswith("ext-"))
++        self.assertEqual(k3, k4)
++        self.assertEqual(codesign.DuplexCoordinator.parse_options(req3).tenant, "external")
++
++    def test_codesign_v2_capabilities_payload_and_sparse_paging_logic(self):
++        coord = codesign.DuplexCoordinator()
++        # Sparse paging active (max_context > kvmem_budget > 0)
++        p1 = coord.capabilities_payload(vision_preencode=True, max_context=262144, kvmem_budget=16384)
++        self.assertEqual(p1["codesign_version"], 2)
++        self.assertEqual(p1["max_context"], 262144)
++        self.assertEqual(p1["kvmem_budget"], 16384)
++        self.assertTrue(p1["kvmem_sparse_paging"])
++        self.assertIn("sparse_context_paging", p1["features"])
++        self.assertIn("vision_preencode", p1["features"])
++
++        # Budget >= max_context -> sparse paging False
++        p2 = coord.capabilities_payload(vision_preencode=False, max_context=16384, kvmem_budget=16384)
++        self.assertEqual(p2["codesign_version"], 2)
++        self.assertEqual(p2["max_context"], 16384)
++        self.assertEqual(p2["kvmem_budget"], 16384)
++        self.assertFalse(p2["kvmem_sparse_paging"])
++        self.assertNotIn("sparse_context_paging", p2["features"])
++        self.assertNotIn("vision_preencode", p2["features"])
++
++        # Plain PolyStrata (no KVMem budget)
++        p3 = coord.capabilities_payload(max_context=32768, kvmem_budget=0)
++        self.assertEqual(p3["codesign_version"], 2)
++        self.assertEqual(p3["max_context"], 32768)
++        self.assertEqual(p3["kvmem_budget"], 0)
++        self.assertFalse(p3["kvmem_sparse_paging"])
++        self.assertNotIn("sparse_context_paging", p3["features"])
++
++        # capabilities_for_service reads live engine info and spawn CLI fallback
++        svc = FakeUnitService(FakeUnitEngine())
++        svc.engine.max_context = 0
++        svc.engine.known_ctx = 131072
++        svc.engine.info = {"kvmem": 1}
++        svc.engine.spawn = ("strata-poly", ["--kvmem-budget", "24576"])
++        p4 = codesign.capabilities_for_service(svc)
++        self.assertEqual(p4["codesign_version"], 2)
++        self.assertEqual(p4["max_context"], 131072)
++        self.assertEqual(p4["kvmem_budget"], 24576)
++        self.assertTrue(p4["kvmem_sparse_paging"])
++        self.assertIn("sparse_context_paging", p4["features"])
++
++
++class DuplexHttpTestEngine:
++    """Fake engine matching StrataEngine.generate + pin_cur for end-to-end HTTP tests."""
++
++    def __init__(
++        self,
++        tok,
++        reply_text: str = "hello duplex",
++        max_context: int = 65536,
++        kvmem_budget: int = 16384,
++        kvmem_enabled: bool = True,
++    ):
++        self.tok = tok
++        self.reply_text = reply_text
++        self.max_context = max_context
++        self.known_ctx = max_context
++        self.info: dict = {"ephemeral_prefill": 1, "version": 1, "disk_pins": 1}
++        if kvmem_enabled:
++            self.info["kvmem"] = 1
++            if kvmem_budget > 0:
++                self.info["kvmem_budget"] = kvmem_budget
++        self.reused = 0
++        self.last: dict = {}
++        self.calls: list[dict] = []
++        self.pin_calls: list[dict] = []
++        self.lock = threading.Lock()
++        self.next_gate: threading.Event | None = None
++        self.next_entered: threading.Event | None = None
++        self.enter_hook = None
++        self._end_ids = tok.encode("<|im_end|>", parse_special=True)
++
++    def alive(self) -> bool:
++        return True
++
++    def generate(
++        self,
++        ids,
++        max_new,
++        sampling,
++        cancel,
++        embeddings=None,
++        prefill_only: bool = False,
++        ephemeral: bool = False,
++    ):
++        t0 = time.perf_counter()
++        call_info = {
++            "prompt_tokens": len(ids),
++            "max_new": max_new,
++            "prefill_only": prefill_only,
++            "ephemeral": ephemeral,
++            "owner": getattr(ids, "kvmem_owner", ""),
++            "prompt_cache_key": (sampling or {}).get("prompt_cache_key", ""),
++        }
++        with self.lock:
++            self.calls.append(call_info)
++            gate = self.next_gate
++            entered = self.next_entered
++            self.next_gate = None
++            self.next_entered = None
++            enter_hook = self.enter_hook
++            reused = self.reused
++
++        if enter_hook is not None:
++            enter_hook(call_info)
++        if entered is not None:
++            entered.set()
++
++        if gate is not None:
++            while not gate.is_set():
++                if cancel is not None and cancel.is_set():
++                    self.last = {
++                        "reused": 0,
++                        "prompt_ms": round((time.perf_counter() - t0) * 1000.0, 2),
++                        "finish": "cancel",
++                    }
++                    return
++                time.sleep(0.005)
++                if prefill_only:
++                    yield None
++
++        if cancel is not None and cancel.is_set():
++            self.last = {
++                "reused": 0,
++                "prompt_ms": round((time.perf_counter() - t0) * 1000.0, 2),
++                "finish": "cancel",
++            }
++            return
++
++        if prefill_only:
++            self.last = {
++                "reused": reused,
++                "prompt_read": max(0, len(ids) - reused),
++                "prompt_ms": max(1.0, round((time.perf_counter() - t0) * 1000.0, 2)),
++                "finish": "stop",
++            }
++            return
++
++        out_ids = self.tok.encode(f"</think>\n{self.reply_text}", parse_special=True) + self._end_ids
++        emitted = 0
++        cancelled = False
++        try:
++            for tid in out_ids[: max_new if max_new and max_new > 0 else len(out_ids)]:
++                if cancel is not None and cancel.is_set():
++                    cancelled = True
++                    return
++                emitted += 1
++                yield tid
++        finally:
++            self.last = {
++                "reused": 0 if cancelled else reused,
++                "prompt_read": max(0, len(ids) - (0 if cancelled else reused)),
++                "prompt_ms": max(1.0, round((time.perf_counter() - t0) * 1000.0, 2)),
++                "decode_ms": 1.0,
++                "finish": "cancel" if cancelled else "stop",
++                "completion_tokens": emitted,
++            }
++
++    def pin_cur(self, name: str, resident: str = "ram", path: str | None = None) -> dict:
++        with self.lock:
++            self.pin_calls.append({"name": name, "resident": resident, "path": path})
++        return {"name": name, "tokens": 16, "bytes": 4096, "resident": resident}
++
++
++class MockHttpVision:
++    def __init__(self, *, cpu_only: bool = True, on_cpu: bool = True, tokens: int = 256):
++        self.cpu_only = cpu_only
++        self.on_cpu = on_cpu
++        self.elastic = False
++        self.tokens = tokens
++        self.calls: list[str] = []
++
++    def alive(self) -> bool:
++        return True
++
++    def encode(self, image_url: str):
++        self.calls.append(image_url)
++        return ("shm://mock", self.tokens)
++
++
++def _http_req(
++    host: str,
++    port: int,
++    method: str,
++    path: str,
++    body: bytes | dict | None = None,
++    headers: dict[str, str] | None = None,
++    timeout: float = 15.0,
++) -> tuple[int, dict[str, str], bytes]:
++    conn = http.client.HTTPConnection(host, port, timeout=timeout)
++    try:
++        hdrs = dict(headers or {})
++        payload: bytes | None = None
++        if isinstance(body, dict):
++            payload = json.dumps(body).encode("utf-8")
++            hdrs.setdefault("Content-Type", "application/json")
++        elif isinstance(body, bytes):
++            payload = body
++            hdrs.setdefault("Content-Type", "application/json")
++        conn.request(method, path, body=payload, headers=hdrs)
++        resp = conn.getresponse()
++        raw = resp.read()
++        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw
++    finally:
++        conn.close()
++
++
++def _parse_sse(raw: bytes) -> tuple[list[dict], bool]:
++    events: list[dict] = []
++    saw_done = False
++    for line in raw.decode("utf-8").splitlines():
++        if line == "data: [DONE]":
++            saw_done = True
++        elif line.startswith("data: "):
++            events.append(json.loads(line[6:]))
++    return events, saw_done
++
++
++class DuplexServerHttpTests(unittest.TestCase):
++    TEMPLATE = Path(__file__).resolve().parent / "chat_template.jinja"
++
++    def _start_server(
++        self,
++        *,
++        vision=None,
++        api_key: str = "",
++        reply_text: str = "hello duplex",
++        max_context: int = 65536,
++        kvmem_budget: int = 16384,
++        kvmem_enabled: bool = True,
++    ):
++        tok = server.ByteTokenizer()
++        eng = DuplexHttpTestEngine(
++            tok,
++            reply_text=reply_text,
++            max_context=max_context,
++            kvmem_budget=kvmem_budget,
++            kvmem_enabled=kvmem_enabled,
++        )
++        svc = server.Service(eng, tok, server.ChatTemplate(self.TEMPLATE), model_name="test-qwen4", vision=vision)
++        svc.api_key = api_key
++        httpd = server.serve(svc, host="127.0.0.1", port=0)
++        self.addCleanup(httpd.server_close)
++        self.addCleanup(httpd.shutdown)
++        host, port = httpd.server_address
++        return svc, eng, host, port
++
++    def test_capabilities_v2_dynamic_fields_vision_and_auth(self):
++        # 1. KVMem sparse paging active (65536 > 16384)
++        svc, eng, host, port = self._start_server(vision=None, max_context=65536, kvmem_budget=16384)
++        st, _, raw = _http_req(host, port, "GET", "/v1/kv/capabilities")
++        self.assertEqual(st, 200)
++        caps = json.loads(raw)
++        self.assertEqual(caps["codesign_version"], 2)
++        self.assertEqual(caps["max_context"], 65536)
++        self.assertEqual(caps["kvmem_budget"], 16384)
++        self.assertTrue(caps["kvmem_sparse_paging"])
++        self.assertIn("sparse_context_paging", caps["features"])
++        self.assertNotIn("vision_preencode", caps["features"])
++
++        # 2. Live state change: attach vision & set budget == max_context -> sparse paging turns off
++        svc.vision = MockHttpVision(cpu_only=True, on_cpu=True)
++        eng.info["kvmem_budget"] = 65536
++        st2, _, raw2 = _http_req(host, port, "GET", "/v1/kv/capabilities")
++        self.assertEqual(st2, 200)
++        caps2 = json.loads(raw2)
++        self.assertTrue("vision_preencode" in caps2["features"])
++        self.assertEqual(caps2["kvmem_budget"], 65536)
++        self.assertFalse(caps2["kvmem_sparse_paging"])
++        self.assertNotIn("sparse_context_paging", caps2["features"])
++
++        # 3. Plain non-KVMem engine -> kvmem_budget=0, kvmem_sparse_paging=False
++        _, _, h2, p2 = self._start_server(vision=None, max_context=32768, kvmem_budget=0, kvmem_enabled=False)
++        st3, _, raw3 = _http_req(h2, p2, "GET", "/v1/kv/capabilities")
++        self.assertEqual(st3, 200)
++        caps3 = json.loads(raw3)
++        self.assertEqual(caps3["codesign_version"], 2)
++        self.assertEqual(caps3["max_context"], 32768)
++        self.assertEqual(caps3["kvmem_budget"], 0)
++        self.assertFalse(caps3["kvmem_sparse_paging"])
++        self.assertNotIn("sparse_context_paging", caps3["features"])
++
++        # 4. API key guard
++        svc.api_key = "secret-duplex"
++        st_u, _, _ = _http_req(host, port, "GET", "/v1/kv/capabilities")
++        self.assertEqual(st_u, 401)
++        st_a, _, _ = _http_req(
++            host, port, "GET", "/v1/kv/capabilities", headers={"Authorization": "Bearer secret-duplex"}
++        )
++        self.assertEqual(st_a, 200)
++
++    def test_interrupt_scopes_tenant_isolation_and_bad_json(self):
++        svc, eng, host, port = self._start_server()
++
++        # scope="fast" cancels active fast turn while protecting queued external turn
++        gate_fast = threading.Event()
++        entered_fast = threading.Event()
++        eng.next_gate = gate_fast
++        eng.next_entered = entered_fast
++        fast_out: dict = {}
++        ext_out: dict = {}
++
++        def run_fast():
++            st, _, raw = _http_req(
++                host,
++                port,
++                "POST",
++                "/v1/chat/completions",
++                {
++                    "model": "test-qwen4",
++                    "messages": [{"role": "user", "content": "fast turn"}],
++                    "kv_priority": "interactive",
++                    "prompt_cache_key": "lane-fast",
++                },
++            )
++            fast_out.update(status=st, body=json.loads(raw))
++
++        def run_ext():
++            st, _, raw = _http_req(
++                host,
++                port,
++                "POST",
++                "/v1/chat/completions",
++                {"model": "test-qwen4", "messages": [{"role": "user", "content": "external worker"}]},
++            )
++            ext_out.update(status=st, body=json.loads(raw))
++
++        t_fast = threading.Thread(target=run_fast)
++        t_fast.start()
++        self.assertTrue(entered_fast.wait(timeout=5.0))
++        t_ext = threading.Thread(target=run_ext)
++        t_ext.start()
++        deadline = time.monotonic() + 5.0
++        while time.monotonic() < deadline and svc.duplex.capabilities_payload()["active"]["external"] < 1:
++            time.sleep(0.01)
++        self.assertGreaterEqual(svc.duplex.capabilities_payload()["active"]["external"], 1)
++
++        st_i, _, raw_i = _http_req(host, port, "POST", "/v1/kv/interrupt", {"scope": "fast", "reason": "barge_in"})
++        self.assertEqual(st_i, 200)
++        ib = json.loads(raw_i)
++        self.assertEqual(ib["scope"], "fast")
++        self.assertEqual(ib["cancelled"], 1)
++        self.assertEqual(ib["protected_external"], 1)
++
++        t_fast.join(timeout=5.0)
++        t_ext.join(timeout=5.0)
++        self.assertEqual(ext_out["status"], 200)
++        self.assertEqual(ext_out["body"]["choices"][0]["message"]["content"], "hello duplex")
++        self.assertNotIn("kv_duplex", ext_out["body"])
++
++        st_bad, _, _ = _http_req(host, port, "POST", "/v1/kv/interrupt", b"{bad")
++        self.assertEqual(st_bad, 400)
++
++    def test_vision_preencode_cpu_gpu_and_errors(self):
++        cpu_vis = MockHttpVision(cpu_only=True, on_cpu=True, tokens=320)
++        svc, _, host, port = self._start_server(vision=cpu_vis)
++        svc.fifo.acquire()
++        try:
++            st, _, raw = _http_req(
++                host, port, "POST", "/v1/vision/preencode", {"image_url": "data:image/png;base64,AAA"}
++            )
++            self.assertEqual(st, 200)
++            b = json.loads(raw)
++            self.assertTrue(b["ok"])
++            self.assertFalse(b["preempted"])
++            self.assertTrue(b["on_cpu"])
++            self.assertEqual(b["tokens"], 320)
++        finally:
++            svc.fifo.release()
++
++        gpu_vis = MockHttpVision(cpu_only=False, on_cpu=False, tokens=512)
++        svc.vision = gpu_vis
++        svc.fifo.acquire()
++        try:
++            st_b, _, raw_b = _http_req(
++                host, port, "POST", "/v1/vision/preencode", {"image_url": "data:image/png;base64,BBB"}
++            )
++            self.assertEqual(st_b, 200)
++            self.assertTrue(json.loads(raw_b)["preempted"])
++            self.assertEqual(gpu_vis.calls, [])
++        finally:
++            svc.fifo.release()
++
++        st_ok, _, raw_ok = _http_req(
++            host, port, "POST", "/v1/vision/preencode", {"image_url": "data:image/png;base64,CCC"}
++        )
++        self.assertEqual(st_ok, 200)
++        self.assertEqual(json.loads(raw_ok)["tokens"], 512)
++
++        st_e, _, _ = _http_req(host, port, "POST", "/v1/vision/preencode", {"image_url": ""})
++        self.assertEqual(st_e, 400)
++        st_j, _, _ = _http_req(host, port, "POST", "/v1/vision/preencode", b"not-json")
++        self.assertEqual(st_j, 400)
++
++    def test_prefill_only_non_stream_and_http11_chunked_keepalive_sse(self):
++        _, eng, host, port = self._start_server()
++        eng.reused = 12
++
++        st, _, raw = _http_req(
++            host,
++            port,
++            "POST",
++            "/v1/chat/completions",
++            {
++                "model": "test-qwen4",
++                "messages": [{"role": "user", "content": "speculative context"}],
++                "stream": False,
++                "prefill_only": True,
++                "kv_priority": "background",
++                "kv_pin": True,
++                "prompt_cache_key": "lane-compact",
++            },
++        )
++        self.assertEqual(st, 200)
++        body = json.loads(raw)
++        self.assertEqual(body["usage"]["completion_tokens"], 0)
++        self.assertEqual(body["usage"]["prompt_tokens_details"]["cached_tokens"], 12)
++        self.assertEqual(body["kv_duplex"]["status"], "prefilled")
++        self.assertTrue(body["kv_duplex"]["pinned"])
++
++        # Streaming SSE over HTTP/1.1 persistent connection verifies clean _sse_end() termination
++        eng.reused = 24
++        conn = http.client.HTTPConnection(host, port, timeout=10.0)
++        try:
++            payload = json.dumps(
++                {
++                    "model": "test-qwen4",
++                    "messages": [{"role": "user", "content": "streamed prefill"}],
++                    "stream": True,
++                    "prefill_only": True,
++                    "kv_priority": "interactive",
++                    "prompt_cache_key": "lane-fast",
++                }
++            ).encode("utf-8")
++            conn.request(
++                "POST",
++                "/v1/chat/completions",
++                body=payload,
++                headers={"Content-Type": "application/json", "Connection": "keep-alive"},
++            )
++            r1 = conn.getresponse()
++            self.assertEqual(r1.status, 200)
++            self.assertEqual(r1.getheader("Transfer-Encoding"), "chunked")
++            events, saw_done = _parse_sse(r1.read())
++            self.assertTrue(saw_done)
++            self.assertEqual(len(events), 2)
++            self.assertEqual(events[1]["kv_duplex"]["status"], "prefilled")
++            self.assertEqual(events[1]["kv_duplex"]["cached_tokens"], 24)
++
++            # Second request on the same HTTP/1.1 socket verifies clean chunked framing
++            conn.request("GET", "/v1/kv/capabilities")
++            r2 = conn.getresponse()
++            self.assertEqual(r2.status, 200)
++            caps = json.loads(r2.read())
++            self.assertEqual(caps["stats"]["bg_prefills"], 1)
++            self.assertEqual(caps["stats"]["interactive_prefills"], 1)
++        finally:
++            conn.close()
++
++    def test_kv_duplex_telemetry_priority_jump_and_strata_pin_compat(self):
++        svc, eng, host, port = self._start_server(reply_text="plain ok")
++
++        # 1. Non-streaming kv_duplex telemetry preserved via openai_collect wrapper
++        st, _, raw = _http_req(
++            host,
++            port,
++            "POST",
++            "/v1/chat/completions",
++            {
++                "model": "test-qwen4",
++                "messages": [{"role": "user", "content": " ".join(["ctx"] * 80)}],
++                "stream": False,
++                "kv_priority": "interactive",
++                "kv_pin": True,
++                "prompt_cache_key": "lane-pin",
++            },
++        )
++        self.assertEqual(st, 200)
++        b = json.loads(raw)
++        self.assertEqual(b["choices"][0]["message"]["content"], "plain ok")
++        self.assertTrue(b["kv_duplex"]["pinned"])
++        self.assertEqual(b["kv_duplex"]["slot_key"], "lane-pin")
++
++        # 2. Standard OpenAI request has NO kv_duplex field
++        st_std, _, raw_std = _http_req(
++            host,
++            port,
++            "POST",
++            "/v1/chat/completions",
++            {"model": "test-qwen4", "messages": [{"role": "user", "content": "hi"}], "stream": False},
++        )
++        self.assertEqual(st_std, 200)
++        b_std = json.loads(raw_std)
++        self.assertEqual(b_std["choices"][0]["message"]["content"], "plain ok")
++        self.assertNotIn("kv_duplex", b_std)
++
++        # 3. strata_pin inline (ram) completes without deadlock and without kv_duplex
++        st_pin, _, raw_pin = _http_req(
++            host,
++            port,
++            "POST",
++            "/v1/chat/completions",
++            {
++                "model": "test-qwen4",
++                "messages": [
++                    {"role": "system", "content": "Shared static system prompt for inline ram pin."},
++                    {"role": "user", "content": "answer"},
++                ],
++                "strata_pin": {"name": "sys-ram", "resident": "ram", "prefill_only": False},
++            },
++        )
++        self.assertEqual(st_pin, 200)
++        b_pin = json.loads(raw_pin)
++        self.assertEqual(b_pin["choices"][0]["message"]["content"], "plain ok")
++        self.assertEqual(b_pin["strata_pin"]["name"], "sys-ram")
++        self.assertNotIn("kv_duplex", b_pin)
++
++        # 4. Priority queue fast-lane jump over HTTP
++        order: list[str] = []
++        order_lock = threading.Lock()
++        first_entered = threading.Event()
++        first_gate = threading.Event()
++        eng.next_entered = first_entered
++        eng.next_gate = first_gate
++        eng.enter_hook = lambda info: (order_lock.acquire(), order.append(info["owner"]), order_lock.release())
++
++        def send(body):
++            s, _, _ = _http_req(host, port, "POST", "/v1/chat/completions", body)
++            self.assertEqual(s, 200)
++
++        t1 = threading.Thread(
++            target=send,
++            args=({"model": "test-qwen4", "messages": [{"role": "user", "content": "1"}], "prompt_cache_key": "h"},),
++        )
++        t1.start()
++        self.assertTrue(first_entered.wait(timeout=5.0))
++        t_ext = threading.Thread(
++            target=send,
++            args=({"model": "test-qwen4", "messages": [{"role": "user", "content": "2"}], "prompt_cache_key": "ext"},),
++        )
++        t_ext.start()
++        deadline = time.monotonic() + 5.0
++        while time.monotonic() < deadline and svc.status.get("queued", 0) < 1:
++            time.sleep(0.01)
++        t_fast = threading.Thread(
++            target=send,
++            args=(
++                {
++                    "model": "test-qwen4",
++                    "messages": [{"role": "user", "content": "3"}],
++                    "kv_priority": "interactive",
++                    "prompt_cache_key": "fast",
++                },
++            ),
++        )
++        t_fast.start()
++        deadline = time.monotonic() + 5.0
++        while time.monotonic() < deadline and svc.status.get("queued", 0) < 2:
++            time.sleep(0.01)
++        first_gate.set()
++        for t in (t1, t_ext, t_fast):
++            t.join(timeout=10.0)
++        self.assertEqual(order, ["h", "fast", "ext"])
++        self.assertEqual(svc.real_requests_pending, 0)
++        self.assertFalse(svc.pin_preempt.is_set())
++        self.assertFalse(svc.duplex.bg_preempt.is_set())
++
++    def test_strata_engine_wire_protocol_prefill_and_fast_interrupt(self):
++        wire_stub = r'''import queue, sys, threading
++from pathlib import Path
++
++args = sys.argv[1:]
++log_path = args[args.index("--log") + 1]
++started_path = args[args.index("--started") + 1]
++
++def record(msg):
++    with open(log_path, "a", encoding="utf-8") as fh:
++        fh.write(msg + "\n")
++        fh.flush()
++
++cmds, stop = queue.Queue(), threading.Event()
++def reader():
++    for raw in sys.stdin:
++        line = raw.strip()
++        if not line:
++            continue
++        record(line)
++        if line == "STOP":
++            stop.set()
++        else:
++            cmds.put(line)
++    cmds.put("QUIT")
++
++threading.Thread(target=reader, daemon=True).start()
++print("INFO kvmem=1 kvmem_budget=16384 ephemeral_prefill=1 engine=0.21.0", flush=True)
++print("READY 65536 stop", flush=True)
++
++while True:
++    line = cmds.get()
++    if line == "QUIT":
++        break
++    if not line.startswith("GEN "):
++        continue
++    stop.clear()
++    parts = line.split()
++    if "prefill=1" in parts:
++        print("RESUME 9", flush=True)
++        print("DONE 0 12 4 1 stop 0 0 9", flush=True)
++        continue
++    Path(started_path).write_text("gen", encoding="utf-8")
++    got_stop = stop.wait(5.0)
++    print(f"DONE 0 12 2 1 {'cancel' if got_stop else 'stop'} 0 0 0", flush=True)
++'''
++        tmp_dir = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp_dir.cleanup)
++        stub = Path(tmp_dir.name) / "wire_stub.py"
++        log_file = Path(tmp_dir.name) / "wire.log"
++        started_file = Path(tmp_dir.name) / "started.txt"
++        stub.write_text(wire_stub, encoding="utf-8")
++
++        real_popen = server.subprocess.Popen
++        server.subprocess.Popen = lambda cmd, **kw: real_popen([sys.executable, str(stub), *cmd[1:]], **kw)
++        try:
++            eng = server.StrataEngine("strata-poly", ["--log", str(log_file), "--started", str(started_file)])
++        finally:
++            server.subprocess.Popen = real_popen
++        self.addCleanup(eng.close)
++
++        svc = server.Service(eng, server.ByteTokenizer(), server.ChatTemplate(self.TEMPLATE), model_name="wire-qwen4")
++        httpd = server.serve(svc, host="127.0.0.1", port=0)
++        self.addCleanup(httpd.server_close)
++        self.addCleanup(httpd.shutdown)
++        host, port = httpd.server_address
++
++        # Capabilities v2 reads live READY 65536 + INFO kvmem_budget=16384
++        st_c, _, raw_c = _http_req(host, port, "GET", "/v1/kv/capabilities")
++        self.assertEqual(st_c, 200)
++        caps = json.loads(raw_c)
++        self.assertEqual(caps["codesign_version"], 2)
++        self.assertEqual(caps["max_context"], 65536)
++        self.assertEqual(caps["kvmem_budget"], 16384)
++        self.assertTrue(caps["kvmem_sparse_paging"])
++        self.assertIn("sparse_context_paging", caps["features"])
++
++        # prefill_only emits GEN 0 prefill=1 and returns cached_tokens=9
++        st_p, _, raw_p = _http_req(
++            host,
++            port,
++            "POST",
++            "/v1/chat/completions",
++            {
++                "model": "wire-qwen4",
++                "messages": [{"role": "user", "content": "wire prefill"}],
++                "prefill_only": True,
++                "kv_priority": "background",
++                "prompt_cache_key": "wire-slot",
++            },
++        )
++        self.assertEqual(st_p, 200)
++        self.assertEqual(json.loads(raw_p)["kv_duplex"]["cached_tokens"], 9)
++        wire_lines = log_file.read_text(encoding="utf-8").splitlines()
++        self.assertTrue(any(l.startswith("GEN 0 ") and "prefill=1" in l for l in wire_lines))
++
++        # Server-side interrupt sends STOP promptly
++        t = threading.Thread(
++            target=_http_req,
++            args=(
++                host,
++                port,
++                "POST",
++                "/v1/chat/completions",
++                {
++                    "model": "wire-qwen4",
++                    "messages": [{"role": "user", "content": "interrupt me"}],
++                    "kv_priority": "interactive",
++                },
++            ),
++        )
++        t.start()
++        deadline = time.monotonic() + 5.0
++        while time.monotonic() < deadline and not started_file.exists():
++            time.sleep(0.01)
++        self.assertTrue(started_file.exists())
++        t0 = time.perf_counter()
++        st_i, _, raw_i = _http_req(host, port, "POST", "/v1/kv/interrupt", {"scope": "fast"})
++        t.join(timeout=5.0)
++        self.assertEqual(st_i, 200)
++        self.assertEqual(json.loads(raw_i)["cancelled"], 1)
++        self.assertLess((time.perf_counter() - t0) * 1000.0, 500.0)
++        self.assertIn("STOP", log_file.read_text(encoding="utf-8").splitlines())
++
++
++if __name__ == "__main__":
++    unittest.main()
