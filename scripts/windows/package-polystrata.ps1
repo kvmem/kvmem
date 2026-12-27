@@ -275,8 +275,9 @@ foreach($module in $modules) {
 $consoleInspection = @('scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/requirements-console.txt')
 $consoleInspection += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $consoleFiles = @('scripts/console_state.py', 'scripts/console_radiance.py', 'scripts/launcher-capabilities.json',
-                  'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1')
-foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
+                  'scripts/install-skydive-voice.py',
+                  'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1', 'scripts/windows/start-skydive.ps1')
+foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'skydive.py', 'working_set_pins.py', 'update_check.py') {
     $consoleFiles += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
@@ -285,7 +286,7 @@ foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'format
 foreach($relative in (@('tools/polystrata/server.py','tools/polystrata/assets.py','scripts/local-console.py','scripts/console_chat.py','scripts/speculative-capabilities.json',
  'scripts/windows/start-backend.ps1','scripts/windows/start-polystrata.ps1','scripts/windows/native-process.ps1',
  'scripts/windows/query-scoring.ps1', 'scripts/windows/token-settings.ps1','scripts/windows/start-ui.ps1','scripts/windows/describe-launch-json.ps1',
- 'scripts/windows/select-model.ps1','START-HERE-CN.bat','START-HERE-EN.bat','backends/versions.json') + $consoleInspection + $consoleFiles)) {
+ 'scripts/windows/select-model.ps1','START-HERE-CN.bat','START-HERE-EN.bat','START-SKYDIVE-CN.bat','START-SKYDIVE-EN.bat','backends/versions.json') + $consoleInspection + $consoleFiles)) {
     $dest=Join-Path $out $relative;New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
     if((Test-Path -LiteralPath $dest) -and (Get-FileHash -LiteralPath $dest).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root $relative)).Hash) {throw "Conflicting common package file: $relative"}
     Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $dest

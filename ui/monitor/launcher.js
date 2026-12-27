@@ -137,6 +137,15 @@
       note:['6 GB+ 通用（Qwen4 等）· 16K 驻留 · 8K 思考上限 · 2K 预留，侧重速度','6 GB+ (Qwen4, etc.) · 16K budget · 8K thinking cap · 2K reserve, prioritizes speed']},
     {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:8192,RecentTokens:8192,CacheMinTokens:2048,ThinkingBudget:16384,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:4,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用 · 32K 驻留 · 16K 思考上限 · 8K+8K 首尾保留 · 3 空闲会话，侧重长思考与 Agent 多轮','6 GB+ · 32K budget · 16K thinking cap · 8K sink + 8K recent · 3 idle sessions, better for Agents & long thinking']},
+    {id:'polystrata-skydive',title:['PolyStrata · Skydive 语音桌面','PolyStrata · Skydive Voice Desktop'],
+      parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,
+        ThinkingBudget:4096,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,
+        SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',
+        Vision:true,VisionResidency:'cpu',VisionTokens:1024,
+        RetainedSessions:8,VramReserveMiB:256,
+        WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512','--shared-prefix-mib','512']},
+      note:['Skydive 语音桌面推荐 · 8 会话保留 · 512 MiB 全局静态前缀锚点 · CPU 视觉 · 全双工预填（需多模态 GGUF 与配套 mmproj；未选 mmproj 时可在模板与图像页指定或关闭视觉）',
+        'Skydive Voice Desktop · 8 retained sessions · 512 MiB shared prefix anchor · CPU vision · full-duplex prefill (multimodal GGUF + mmproj; pick mmproj in Templates & vision or disable vision for text-only)']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:16384,Reserve:2048,HostMiB:12288,
         KvType:'q8_0',Prefill:1024,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
@@ -992,6 +1001,18 @@
       };
       box.append(action);
     }
+    if(issues.some(c=>c.code==='projector_missing')){
+      const openMmproj=make('button',{type:'button',class:'s-button','data-health-fix':'open_mmproj'},
+        tr('前往选择图像投影文件 (mmproj)','Select vision projector (mmproj)'));
+      openMmproj.onclick=()=>{
+        root.querySelector('#launch-tab-4')?.click();
+        const assets=root.querySelector('[data-vision-assets]');
+        if(assets)assets.open=true;
+        const mm=root.querySelector('[data-param=Mmproj]');
+        if(mm){mm.scrollIntoView({block:'nearest',behavior:'smooth'});mm.focus();}
+      };
+      box.append(openMmproj);
+    }
     for(const fix of ['disable_vision','disable_speculative','clear_tokenizer']){
       if(!fixes.has(fix))continue;
       const label=fix==='disable_vision'?tr('关闭图像，重新检查','Disable vision and recheck'):fix==='disable_speculative'?tr('关闭推测解码，重新检查','Disable speculation and recheck'):tr('改用模型自带分词器，重新检查','Use model built-in tokenizer and recheck');
@@ -1777,6 +1798,11 @@
     dependency('DiskMiB',disk,tr('先开启 canonical SSD 缓存。','Enable canonical SSD cache first.'));
     if(get('DiskPath'))get('DiskPath').required=disk||activationDisk;
     for(const key of ['VisionTokens','VisionResidency'])dependency(key,vision,tr('先开启图像输入。','Enable vision input first.'));
+    const mmprojGuide=root.querySelector('[data-mmproj-guidance]');
+    if(mmprojGuide){
+      const missingManualMmproj=vision&&!get('Mmproj')?.value?.trim();
+      mmprojGuide.hidden=!missingManualMmproj;
+    }
     const thinking=get('ThinkingMode')?.value==='on';
     dependency('ThinkingBudget',thinking,tr('先开启思考。','Enable thinking first.'));
     const effortUnsupported=get('ReasoningEffort')?.dataset.effortUnsupported==='true';
@@ -2570,7 +2596,7 @@
         }
       }
       for (const key of ['Model','Worker','ChatTemplateFile','Mmproj','Lora','VisionWorker','Tokenizer','PolystrataSource','RocmPath','Python','DraftModel','DmtpDir','DiskPath']) {
-        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality' || preset.id === 'llamacpp-default' || preset.id === 'llamacpp-glimmer-1m')) continue;
+        if (key === 'DraftModel' && (preset.id === 'polystrata-default' || preset.id === 'polystrata-quality' || preset.id === 'polystrata-skydive' || preset.id === 'llamacpp-default' || preset.id === 'llamacpp-glimmer-1m')) continue;
         if (key === 'DmtpDir' && preset.parameters.SpeculativeMode !== 'dmtp') continue;
         if (assets[key]) next[key] = assets[key];
       }
@@ -2598,7 +2624,16 @@
       const normalized = preferBundledWorker({version: 2, parameters: next, raw: {}}).parameters;
       render(normalized);
       scheduleSave();
-      message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
+      if(preset.id==='polystrata-skydive'&&!normalized.Mmproj){
+        const assetsBox=root.querySelector('[data-vision-assets]');
+        if(assetsBox)assetsBox.open=true;
+        message(tr(
+          '已套用 Skydive 语音桌面模板（8 会话保留 + CPU 视觉）。留空 mmproj 时将自动匹配模型同目录唯一的 mmproj GGUF；如未配套或需手动指定，请前往「模板与图像 → 图像配套文件」选择，或关闭视觉先以纯文本启动。',
+          'Applied Skydive Voice Desktop preset (8 retained sessions + CPU vision). An adjacent unique mmproj GGUF will be auto-detected; otherwise pick Mmproj under Templates & vision > Vision assets, or disable Vision for text-only startup.'
+        ));
+      }else{
+        message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
+      }
       root.querySelector(`[data-preset="${preset.id}"]`).focus();
     } catch (error) { message(error.message, true); }
   }
@@ -3499,7 +3534,13 @@
 
     }
     if(poly||l){
+      const mmprojGuide=make('p',{class:'l-muted l-wide','data-mmproj-guidance':'',hidden:''},tr(
+        '提示：已启用图像输入且未手动指定图像投影文件（mmproj）。启动时将自动查找模型同目录唯一的 mmproj GGUF；若模型同目录没有配套 mmproj，请在下方「图像配套文件」中选择，或取消勾选「启用图像输入」以纯文本模式启动。',
+        'Note: Vision is enabled with no explicit Mmproj selected. A unique adjacent mmproj GGUF will be auto-detected; if none is adjacent, select one in Vision assets below or disable Vision for text-only startup.'
+      ));
+      panels[4].append(mmprojGuide);
       const assets=make('details',{class:'l-advanced l-wide','data-vision-assets':''});assets.append(make('summary',{},tr('图像配套文件','Vision assets')));
+      if(selectedPreset==='polystrata-skydive'&&!p.Mmproj)assets.open=true;
       const grid=make('div',{class:'l-fields l-vision-assets'});assets.append(grid);panels[4].append(assets);
       for(const [key,zh,en] of [...(poly?[['VisionWorker','图像编码程序','Vision encoder executable']]:[]),['Mmproj','图像投影 GGUF','Vision projection GGUF']]){
         const input=field(grid,p,key,zh,en,'text',null,key==='Mmproj'?['选择与主模型配套的 GGUF，文件名不限。留空时优先查找同名配套文件，否则使用同目录唯一的 mmproj GGUF；多个候选时请手动选择。','Choose a GGUF matching the model; any filename is accepted. If empty, prefer a model-named projector, then the only adjacent mmproj GGUF. Select explicitly when ambiguous.']:['留空时自动检测同目录视觉程序：CUDA 使用 strata-vision.exe；AMD HIP 的 GPU 模式优先使用 strata-vision-hip.exe 并以 strata-vision.exe 作为 CPU 回退，CPU 模式优先使用 strata-vision.exe。','Leave empty to auto-detect beside the worker: CUDA uses strata-vision.exe; AMD HIP GPU mode prefers strata-vision-hip.exe with strata-vision.exe CPU fallback, and CPU mode prefers strata-vision.exe.']);input.placeholder=tr('自动检测','Auto-detect');input.closest('label').classList.remove('l-row');input.title=input.value;

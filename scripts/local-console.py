@@ -68,6 +68,7 @@ from launcher.plan import build_plan, capabilities as launcher_capabilities, sco
 from launcher.export import export_profile, read_revision
 from launcher.worker import (pe_gpu_backend, require_launch_features, strategy_profile,
     supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_qwen4_sealkv, supports_vision_overlay)
+from launcher.skydive import SkydiveManager
 
 
 # Templates are editable UI drafts, not launch plans. Keep disabled resource
@@ -304,6 +305,7 @@ class Controller:
         self.observed_pending = ''
         self.instance = secrets.token_hex(12)
         self.chat = ChatBridge(self)
+        self.skydive = SkydiveManager(self, console_root=ROOT)
         self.redactions = set()
         self.exit_code = None
         self.memory_trial = None
@@ -1412,6 +1414,7 @@ class Controller:
 
     def close(self):
         self.stop_auto_update_check()
+        self.skydive.close()
         # Persistent services belong to systemd and survive closing the UI.
         with self.lock:
             self.chat.cancel_all()
@@ -2357,6 +2360,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/launcher/logs':
                 revision = parse_qs(urlsplit(self.path).query).get('revision', [''])[0]
                 self.reply(200, self.control.log_snapshot(revision))
+            elif path == '/api/skydive/status':
+                self.reply(200, self.control.skydive.status())
             elif path in ('/api/monitor/snapshot', '/props', '/slots', '/stats', '/server_info'):
                 state = self.control.status(probe_health=False)
                 if not state['url']:
@@ -2453,7 +2458,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def asset(self, name):
         allowed = {'index.html', 'monitor.css', 'monitor.js', 'i18n.js', 'launcher.css', 'launcher.js',
-                   'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css', 'history-export.html', 'logs.js', 'logs.css'}
+                   'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css',
+                   'history-export.html', 'logs.js', 'logs.css', 'skydive.js', 'skydive.css'}
         if name not in allowed:
             self.reply(404, {'error': 'Not found'}); return
         file = ROOT / 'ui/monitor' / name
@@ -2505,7 +2511,11 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/update-check': self.control.set_update_check,
                        '/api/launcher/update-check/run': self.control.run_update_check,
                        '/api/launcher/start': self.control.start, '/api/launcher/retry-memory': self.control.retry_memory,
-                       '/api/launcher/stop': lambda _: self.control.stop()}
+                       '/api/launcher/stop': lambda _: self.control.stop(),
+                       '/api/skydive/consent': self.control.skydive.update_consent,
+                       '/api/skydive/install-voice': self.control.skydive.install_voice,
+                       '/api/skydive/start': self.control.skydive.start,
+                       '/api/skydive/stop': lambda _: self.control.skydive.stop()}
             action = actions.get(self.path)
             if action is None:
                 self.reply(404, {'error': 'Not found'}); return
