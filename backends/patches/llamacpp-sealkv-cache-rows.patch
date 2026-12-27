@@ -1,0 +1,75 @@
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f3f08876cfb59bbcd95d9a0abf858c63f07b8467..5ec0444487247e0cbc0b275b710407f497fb0dd5 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -650,11 +650,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+         mctx->set_input_v_idxs(self_v_idxs, ubatch);
+     }
+     if (self_sealkv_pos && self_sealkv_pos->buffer) {
+-        GGML_ASSERT(ubatch->pos != nullptr);
+-        ggml_backend_tensor_set(self_sealkv_pos, ubatch->pos, 0, ubatch->n_tokens * sizeof(int32_t));
+-        if (auto * skv = mctx->get_sealkv_ctx()) {
+-            ggml_sealkv_set_pos_start(skv, ubatch->n_tokens > 0 ? (int32_t) ubatch->pos[0] : 0);
+-        }
++        mctx->set_input_sealkv_pos(self_sealkv_pos, ubatch);
+     }
+ 
+     // the mask is left unallocated when the graph only stores K/V without attending
+@@ -802,11 +798,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+         }
+     }
+     if (self_sealkv_pos && self_sealkv_pos->buffer) {
+-        GGML_ASSERT(ubatch->pos != nullptr);
+-        ggml_backend_tensor_set(self_sealkv_pos, ubatch->pos, 0, ubatch->n_tokens * sizeof(int32_t));
+-        if (auto * skv = mctx->get_base()->get_sealkv_ctx()) {
+-            ggml_sealkv_set_pos_start(skv, ubatch->n_tokens > 0 ? (int32_t) ubatch->pos[0] : 0);
+-        }
++        mctx->get_base()->set_input_sealkv_pos(self_sealkv_pos, ubatch);
+     }
+ 
+     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
+@@ -1243,11 +1235,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+         mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+     }
+     if (inp_attn->self_sealkv_pos && inp_attn->self_sealkv_pos->buffer) {
+-        GGML_ASSERT(ubatch->pos != nullptr);
+-        ggml_backend_tensor_set(inp_attn->self_sealkv_pos, ubatch->pos, 0, ubatch->n_tokens * sizeof(int32_t));
+-        if (auto * skv = mctx->get_attn()->get_sealkv_ctx()) {
+-            ggml_sealkv_set_pos_start(skv, ubatch->n_tokens > 0 ? (int32_t) ubatch->pos[0] : 0);
+-        }
++        mctx->get_attn()->set_input_sealkv_pos(inp_attn->self_sealkv_pos, ubatch);
+     }
+ 
+     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA / SealKV)
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 568e48e377999f29cfa411d82b20a4d3ca5a4af8..55ad64eaf557d2fb8ae927cdceaee37453fd5729 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3370,6 +3370,15 @@ ggml_sealkv_ctx * llama_kv_cache_context::get_sealkv_ctx() const {
+     return kv ? kv->get_sealkv_ctx() : nullptr;
+ }
+ 
++void llama_kv_cache_context::set_input_sealkv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
++    // M-RoPE can give every patch of an image the same temporal position.
++    // SealKV addresses cache rows, so use the slots assigned to this ubatch.
++    const auto & slot = sinfos.at(i_cur);
++    GGML_ASSERT(slot.n_stream() == 1 && slot.size() == ubatch->n_tokens);
++    ggml_backend_tensor_set(dst, slot.idxs[0].data(), 0, slot.size() * sizeof(uint32_t));
++    ggml_sealkv_set_pos_start(get_sealkv_ctx(), slot.head());
++}
++
+ void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
+     kv->set_input_k_shift(dst);
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 42f27ab90953b5c79684bded31efd383834b5bc1..94258c7d022c503180dd104218af5834ad721833 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -472,6 +472,7 @@ public:
+     bool has_sealkv() const;
+     bool is_sealkv_layer(int32_t il) const;
+     ggml_sealkv_ctx * get_sealkv_ctx() const;
++    void set_input_sealkv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

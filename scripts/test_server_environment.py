@@ -36,7 +36,7 @@ def run(values, args=()):
 try:
     for name, value in [('LLAMA_ARG_PORT', 'abc'), ('LLAMA_ARG_CTX_SIZE', '-1'),
                         ('LLAMA_ARG_UI', 'maybe'), ('LLAMA_ARG_JINJA', 'false'),
-                        ('LLAMA_ARG_N_PARALLEL', '2'), ('LLAMA_ARG_DEVICE', 'CUDA0,CUDA1'),
+                        ('LLAMA_ARG_N_PARALLEL', '9'), ('LLAMA_ARG_DEVICE', 'CUDA0,CUDA1'),
                         ('LLAMA_API_KEY', ''), ('LLAMA_ARG_API_KEY_FILE', ''),
                         ('LLAMA_API_KEY', ','), ('LLAMA_API_KEY', 'private\ninvalid'),
                         ('LLAMA_ARG_API_KEY_FILE', '__missing-key-file__'),
@@ -47,6 +47,12 @@ try:
               ('invalid' in text or 'unsupported' in text))
         if 'KEY' in name and value:
             check('no key value disclosure ' + name, value not in text)
+    code, text = run({'LLAMA_ARG_N_PARALLEL': '2'})
+    check('parallel requires KVMem', code != 0 and '--parallel 2 requires KVMem' in text)
+    code, text = run({'LLAMA_ARG_SEALKV': 'sk4v4', 'LLAMA_ARG_N_PARALLEL': '2'})
+    check('SealKV single stream', code != 0 and 'SealKV requires --parallel 1' in text)
+    code, text = run({'LLAMA_ARG_SEALKV': 'sk4v4'}, ['--sealkv', 'none', '-ctk', 'q8_0'])
+    check('explicit SealKV disable', code != 0 and 'failed to load model' in text)
     code, text = run({'LLAMA_ARG_FIT': 'on', 'LLAMA_ARG_UNKNOWN_TEST': 'hidden-value'})
     check('unsupported environment diagnostics', code != 0 and 'failed to load model' in text and
           'unsupported environment variable LLAMA_ARG_FIT' in text and

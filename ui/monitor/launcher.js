@@ -3161,8 +3161,8 @@
       help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配；SealKV（sk4v4、sk4v2、sk2v2）需 K/V 一致且仅支持 CUDA SM80+ 单路并发。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32); SealKV (sk4v4, sk4v2, sk2v2) requires matching K/V on CUDA SM80+ with concurrency 1. For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
       panels[0].append(make('p',{class:'l-wide l-muted','data-llamacpp-sealkv-note':'',hidden:''},tr(
-        'SealKV 压缩 KV 缓存（CUDA SM80+，单路并发，head_dim 128/256）。已自动切换为单并发并关闭投机解码；SK4V4 精度接近 Q8_0 且省显存约 48%，SK4V2/SK2V2 进一步压缩显存。',
-        'SealKV compressed KV cache (CUDA SM80+, concurrency 1, head_dim 128/256). Automatically sets concurrency to 1 and disables speculation; SK4V4 matches Q8_0 perplexity while saving ~48% KV VRAM.')));
+        'SealKV 需要 CUDA SM80+、单路并发和 128 或 256 维注意力头。llama.cpp 使用原生压缩缓存，关闭 KVMem 召回和推测解码。请按完整上下文预留显存。',
+        'SealKV requires CUDA SM80+, one stream and head dimension 128 or 256. llama.cpp disables KVMem retrieval and speculation. Allow VRAM for the full context.')));
     }else{
       const kv=kvTypes(b,p.KvType);
       const kvHelp=poly?[

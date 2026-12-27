@@ -67,6 +67,7 @@ static void print_usage(const char * argv0) {
             "  --kvmem-harvest-v          optional prefill D2H V capture (default off)\n"
             "  --kvmem-dump-kv            after prefill, compare raw-rebuild KV vs GPU KV\n"
             "  --kv-dtype NAME            GPU KV cache type for K and V: f16 | f32 | q8_0 | q5_0 | q4_0 (default q8_0)\n"
+            "  --sealkv MODE              native CUDA SM80+ KV (none|sk4v4|sk4v2|sk2v2), disables KVMem\n"
             "  -ctk, --cache-type-k TYPE  GPU K cache type (llama.cpp name; default q8_0)\n"
             "  -ctv, --cache-type-v TYPE  GPU V cache type (quantized: independently q8_0 | q5_0 | q4_0)\n"
             "  --seed N                   RNG seed; -1=random (ordinary default 0, MTP random)\n"
@@ -120,6 +121,7 @@ int main(int argc, char ** argv) {
     ggml_type cache_type_k = GGML_TYPE_Q8_0;
     ggml_type cache_type_v = GGML_TYPE_Q8_0;
     int32_t   sealkv_mode  = 0;
+    kvmem_cache_options cache_options;
     ggml_type spec_cache_type = GGML_TYPE_COUNT;
     uint32_t seed = 0;
     bool seed_set = false;
@@ -224,44 +226,10 @@ int main(int argc, char ** argv) {
             force_substr = need(arg);
         } else if (eq(arg, "--kvmem-dump-kv")) {
             dump_kv = true;
-        } else if (eq(arg, "--sealkv")) {
-            const char * raw = need(arg);
-            const int mode = ggml_sealkv_mode_from_name(raw);
-            if (mode < 0) {
-                fprintf(stderr, "unsupported --sealkv mode %s (want none|sk4v4|sk4v2|sk2v2)\n", raw);
+        } else if (eq(arg, "--sealkv") || eq(arg, "--kv-dtype") || eq(arg, "-ctk") ||
+                   eq(arg, "--cache-type-k") || eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
+            if (!cache_options.parse(arg, need(arg), cache_type_k, cache_type_v)) {
                 return 1;
-            }
-            sealkv_mode = mode;
-            if (mode != GGML_SEALKV_NONE) {
-                cache_type_k = GGML_TYPE_F16;
-                cache_type_v = GGML_TYPE_F16;
-                kparams.enabled = false;
-            }
-        } else if (eq(arg, "--kv-dtype") || eq(arg, "-ctk") || eq(arg, "--cache-type-k")
-                   || eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
-            const char * raw = need(arg);
-            const int seal_mode = ggml_sealkv_mode_from_name(raw);
-            if (seal_mode > 0) {
-                sealkv_mode = seal_mode;
-                cache_type_k = GGML_TYPE_F16;
-                cache_type_v = GGML_TYPE_F16;
-                kparams.enabled = false;
-            } else {
-                bool ok = false;
-                const ggml_type t = kvmem_parse_cache_type(raw, &ok);
-                if (!ok) {
-                    fprintf(stderr, "unsupported cache type (want f16|f32|q8_0|q5_0|q4_0|sk4v4|sk4v2|sk2v2)\n");
-                    return 1;
-                }
-                if (eq(arg, "-ctv") || eq(arg, "--cache-type-v")) {
-                    cache_type_v = t;
-                } else if (eq(arg, "-ctk") || eq(arg, "--cache-type-k")) {
-                    cache_type_k = t;
-                } else {
-                    sealkv_mode = GGML_SEALKV_NONE;
-                    cache_type_k = t;
-                    cache_type_v = t;
-                }
             }
         } else if (eq(arg, "--kvmem-gpu-ratio")) {
             kparams.gpu_memory_ratio = std::strtof(need(arg), nullptr);
@@ -325,6 +293,19 @@ int main(int argc, char ** argv) {
             return 1;
         } else {
             break;
+        }
+    }
+    if (!cache_options.resolve(sealkv_mode, cache_type_k, cache_type_v)) {
+        return 1;
+    }
+    if (sealkv_mode != GGML_SEALKV_NONE) {
+        if (spec_enabled) {
+            fprintf(stderr, "SealKV does not support speculative decoding yet\n");
+            return 1;
+        }
+        if (kparams.enabled) {
+            fprintf(stderr, "KVMEM_CONFIG SealKV uses the native KV cache, disabling KVMem retrieval\n");
+            kparams.enabled = false;
         }
     }
     if (storage_options.payload_disk_dir.empty() != (storage_options.payload_disk_bytes == 0)) {

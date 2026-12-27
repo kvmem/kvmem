@@ -247,6 +247,12 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(argv[argv.index('--sealkv') + 1], mode)
                 self.assertNotIn('--cache-type-k', argv)
                 self.assertNotIn('--cache-type-v', argv)
+                self.assertIn('--no-kvmem', argv)
+                self.assertFalse(any(x.startswith('--kvmem') for x in argv))
+        with self.assertRaisesRegex(ValueError, 'CUDA SM80'):
+            data = self.config('llamacpp', KvType='sk4v4')
+            data['parameters']['Gpu'] = 'GPU-0123456789abcdef0123456789abcdef'
+            build_plan(data, platform='windows')
         for bad in (
             dict(KvTypeK='sk4v4', KvTypeV='q8_0'),
             dict(KvTypeK='sk4v4', KvTypeV='sk4v2'),
@@ -694,6 +700,10 @@ class PlanTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'PowerShell regression comparison')
     def test_windows_canonical_cli_equivalence(self):
         cases = [('ninfer', {}), ('llamacpp', {}),
+                 ('llamacpp', dict(KvType='sk4v4')),
+                 ('llamacpp', dict(KvTypeK='sk4v2', KvTypeV='sk4v2')),
+                 ('llamacpp', dict(KvTypeK='sk2v2', KvTypeV='sk2v2', Concurrency=1,
+                                   Vision=True, Mmproj=str(self.models['llamacpp']))),
                  ('ninfer', dict(EmbeddingPlacement='vram')),
                  ('ninfer', dict(EmbeddingPlacement='ram', Vision=True, VisionResidency='cpu')),
                  ('llamacpp', dict(Lora=str(self.models['llamacpp']), LoraScale=-0.5)),
