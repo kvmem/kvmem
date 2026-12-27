@@ -9,7 +9,7 @@
 #include "kvmem/raw_kv_store.hpp"
 #include "kvmem/rope.hpp"
 #include "kvmem/graph_recall.hpp"
-#ifdef KVMEM_PAGE_SOFTMAX_CUDA
+#if defined(KVMEM_PAGE_SOFTMAX_CUDA) || defined(KVMEM_PAGE_SOFTMAX_HIP)
 #include "kvmem/page_softmax_cuda.hpp"
 #endif
 
@@ -27,6 +27,7 @@ struct llama_cparams;
 struct llama_memory_params;
 struct ggml_tensor;
 class llama_memory_recurrent;
+class llama_memory_hybrid_idx;
 class llama_memory_kvmem_mtp;
 
 // Bounded block-slot pool over a llama_kv_cache.
@@ -41,7 +42,10 @@ public:
             const llama_model & model,
             const llama_memory_params & params,
             const llama_cparams & cparams,
-            llama_kv_cache * ext_kv = nullptr);
+            llama_kv_cache * ext_kv = nullptr,
+            llama_memory_hybrid_idx * indexed = nullptr);
+
+    bool ple_prev_tokens(const llama_ubatch & ub, uint32_t n, std::vector<llama_token> & prev) const;
 
     ~llama_memory_kvmem() override;
 
@@ -317,12 +321,14 @@ private:
         uint32_t n = 0;
         uint32_t il = 0;
         bool is_k = false;
+        bool index_staged = false;
         const uint8_t * gpu_src = nullptr;
         size_t nbytes = 0;
         size_t pin_off = 0;
         ggml_tensor * vt = nullptr;
         size_t tensor_off = 0;
     };
+    void harvest_write(const HarvestVJob & job, const uint8_t * data, const uint8_t * index = nullptr);
     struct HarvestVBatch {
         int slot = -1;
         std::vector<HarvestVJob> jobs;
@@ -429,6 +435,10 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_owned_;
     llama_kv_cache * kv_ = nullptr;
+    llama_memory_hybrid_idx * indexed_ = nullptr; // borrowed QSA owner
+    bool erase_rows(llama_seq_id seq, llama_pos begin, llama_pos end, bool logical);
+    bool read_packed_key(uint32_t id, uint32_t il, uint32_t n,
+                         std::vector<uint8_t> & keys, std::vector<uint8_t> & index) const;
     llama_memory_recurrent * recr_ = nullptr;
     struct GdnReplay;
     std::unique_ptr<GdnReplay> gdn_replay_;
@@ -564,7 +574,7 @@ private:
     kvmem::OutputSampleState attention_scope_;
     uint64_t attention_output_begin_=UINT64_MAX;
     int32_t attention_think_open_=-1,attention_think_close_=-1;
-#ifdef KVMEM_PAGE_SOFTMAX_CUDA
+#if defined(KVMEM_PAGE_SOFTMAX_CUDA) || defined(KVMEM_PAGE_SOFTMAX_HIP)
     std::unique_ptr<kvmem::PageSoftmaxCuda> query_scorer_;
 #endif
 };

@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "6658795b1b6425c1fd30a8badfa7879459d5f64c",
+    "patched_tree": "47220ced5cb56264bdeece1ee9c351917938e185",
     "patches": [
       {
         "id": "kvmem",
@@ -211,6 +211,24 @@
         ],
         "after_tree": "6658795b1b6425c1fd30a8badfa7879459d5f64c",
         "source": "Add CUDA SM80+ single-stream SealKV compressed KV cache (sk4v4, sk4v2, sk2v2) for head_dim 128/256 full-attention layers (including hybrid GDN+Attn models) with vendored Apache-2.0 SealKV CUDA kernels from iamwavecut/ninfer-all@474a055c, zero-double-allocation llama_kv_cache storage, graph-reuse safe positions input, and --sealkv / LLAMA_SEALKV CLI & env support."
+      },
+      {
+        "id": "qwen4-tokenizer",
+        "path": "backends/patches/llamacpp-qwen4-tokenizer.patch",
+        "sha256": "03527dac3fd378c1c13d213f7d4956027201bc830e8938c35cbea0e12917ef1c",
+        "requires": [],
+        "after_tree": "f6f32ece1b69a0e6d0cf2a3e84b53f0048ada913",
+        "source": "Backport the qwen4 pre-tokenizer mapping from ggml-org/llama.cpp 309dc3403ad7ce504ef0dec3d3cae079d08e0616 (Qwen3.5 split rules with ignore_merges)."
+      },
+      {
+        "id": "qwen4-kvmem",
+        "path": "backends/patches/llamacpp-qwen4-kvmem.patch",
+        "sha256": "8eceb5403870f5d96f6957101edcac140f68f669a0ff70b501e460d43aadf906",
+        "requires": [
+          "qwen4-tokenizer"
+        ],
+        "after_tree": "47220ced5cb56264bdeece1ee9c351917938e185",
+        "source": "Use native QSA slots, invalidate stale pools and resolve PLE across gaps. Retain query outputs across equal-shape graph rebuilds."
       }
     ]
   },

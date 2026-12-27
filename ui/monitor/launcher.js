@@ -687,15 +687,17 @@
       if(isAutoDraft)llamaAutoDraftModel=currentDraft;
       const hasManualDraft=Boolean(currentDraft&&!isAutoDraft);
       const canAutoSpec=!llamaSpecManuallySet||(llamaAutoSpecMode&&spec.value===llamaAutoSpecMode);
+      // Qwen4 may have an embedded MTP head, but llama.cpp KVMem requires speculation off.
+      const supportsSpec=result.model.architecture!=='qwen4exp';
       const mtpOpt=spec.querySelector('option[value=mtp]');
       const mtpCap=info?.speculative_capabilities?.llamacpp?.mtp;
       const maxMtpTok=Number.isInteger(mtpCap?.max_draft_tokens)?mtpCap.max_draft_tokens:5;
       const mtpMaxDevices=Number.isInteger(mtpCap?.max_devices)?mtpCap.max_devices:8;
-      const mtpAllowed=Boolean(mtpOpt&&!mtpOpt.disabled&&selectedGpuCount<=mtpMaxDevices);
+      const mtpAllowed=Boolean(supportsSpec&&mtpOpt&&!mtpOpt.disabled&&selectedGpuCount<=mtpMaxDevices);
       const dflashOpt=spec.querySelector('option[value=dflash2]');
       const dflashCap=info?.speculative_capabilities?.llamacpp?.dflash2;
       const dflashMaxDevices=Number.isInteger(dflashCap?.max_devices)?dflashCap.max_devices:1;
-      const dflashReadyOpt=Boolean(dflashOpt&&!dflashOpt.disabled&&selectedGpuCount<=dflashMaxDevices);
+      const dflashReadyOpt=Boolean(supportsSpec&&dflashOpt&&!dflashOpt.disabled&&selectedGpuCount<=dflashMaxDevices);
       const dflashAllowed=Boolean(dflashPath&&dflashReadyOpt);
       if(mtpState==='present'&&mtpAllowed){
         if(canAutoSpec&&!hasManualDraft){
