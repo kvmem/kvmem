@@ -253,12 +253,25 @@ class PlanTest(unittest.TestCase):
             data = self.config('llamacpp', KvType='sk4v4')
             data['parameters']['Gpu'] = 'GPU-0123456789abcdef0123456789abcdef'
             build_plan(data, platform='windows')
+        for good in (
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', Concurrency=2),
+            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', SpeculativeMode='mtp', DraftTokens=3),
+            dict(KvTypeK='sk4v2', KvTypeV='sk4v2', SpeculativeMode='dflash2', DraftTokens=5,
+                 DraftModel=str(self.models['llamacpp'])),
+        ):
+            with self.subTest(good=good):
+                argv = self.plan('llamacpp', **good)['argv']
+                self.assertIn('--sealkv', argv)
+                self.assertIn('--no-kvmem', argv)
+                if 'Concurrency' in good:
+                    self.assertEqual(argv[argv.index('--parallel') + 1], '2')
+                if good.get('SpeculativeMode') == 'mtp':
+                    self.assertEqual(argv[argv.index('--spec-type') + 1], 'draft-mtp')
+                if good.get('SpeculativeMode') == 'dflash2':
+                    self.assertEqual(argv[argv.index('--spec-type') + 1], 'draft-dflash')
         for bad in (
             dict(KvTypeK='sk4v4', KvTypeV='q8_0'),
             dict(KvTypeK='sk4v4', KvTypeV='sk4v2'),
-            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', Concurrency=2),
-            dict(KvTypeK='sk4v4', KvTypeV='sk4v4', SpeculativeMode='dflash2', DraftTokens=5,
-                 DraftModel=str(self.models['llamacpp'])),
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.plan('llamacpp', **bad)

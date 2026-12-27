@@ -299,10 +299,6 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (sealkv_mode != GGML_SEALKV_NONE) {
-        if (spec_enabled) {
-            fprintf(stderr, "SealKV does not support speculative decoding yet\n");
-            return 1;
-        }
         if (kparams.enabled) {
             fprintf(stderr, "KVMEM_CONFIG SealKV uses the native KV cache, disabling KVMem retrieval\n");
             kparams.enabled = false;

@@ -678,14 +678,6 @@
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     if(spec){
-      const llamaSealActive=isSealKv(root.querySelector('[data-param=KvTypeK]')?.value)||isSealKv(root.querySelector('[data-param=KvTypeV]')?.value);
-      if(llamaSealActive){
-        if(spec.value!=='none'){spec.value='none';changed=true;}
-        if(draftModel&&draftModel.value){draftModel.value='';draftModel.title='';changed=true;}
-        if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
-        if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
-        llamaAutoSpecMode='none';llamaAutoDraftModel='';
-      }else{
       const gpuEl=root.querySelector('[data-param=Gpu]');
       const selectedGpuCount=gpuEl?.multiple?gpuEl.selectedOptions.length:(parameters.Gpu||'').split(',').filter(Boolean).length;
       const mtpState=result.features?.mtp??result.model?.mtp;
@@ -761,7 +753,6 @@
           }
           llamaAutoSpecMode='none';llamaAutoDraftModel='';
         }
-      }
       }
     }
     if(changed)syncDependencies();
@@ -2005,18 +1996,6 @@
       if(pairStatus){pairStatus.textContent=reason;pairStatus.hidden=!reason;}
       const sealReady=sealK&&sealV&&!badSeal;
       if(llamaSealNote){llamaSealNote.hidden=!sealReady;}
-      const specEl=get('SpeculativeMode'),concEl=get('Concurrency');
-      if(specEl){
-        const sealSpecReason=sealReady&&specEl.value&&specEl.value!=='none'
-          ?tr('llama.cpp SealKV 暂不支持推测解码，请先将推测解码设为关闭。','llama.cpp SealKV does not support speculative decoding yet; set speculation to off.')
-          :'';
-        specEl.setCustomValidity(specReason||sealSpecReason);
-      }
-      if(concEl){
-        concEl.setCustomValidity(sealReady&&Number(concEl.value)>1
-          ?tr('llama.cpp SealKV 仅支持单路并发（Concurrency = 1）。','llama.cpp SealKV requires single-stream concurrency (Concurrency = 1).')
-          :'');
-      }
     }
     if(openHelp)showHelp(openHelp);
   }
@@ -3185,19 +3164,14 @@
         if(!isSealKv(src.value))return;
         const other=src===keyType?valueType:keyType;
         other.value=src.value;
-        const get=key=>root.querySelector(`[data-param=${key}]`);
-        for(const [key,val] of Object.entries({Concurrency:1,SpeculativeMode:'none',DraftTokens:0})){
-          if(get(key))get(key).value=String(val);
-        }
-        llamaAutoSpecMode='none';llamaAutoDraftModel='';
       };
       keyType.addEventListener('change',()=>syncLlamaSealKv(keyType));
       valueType.addEventListener('change',()=>syncLlamaSealKv(valueType));
-      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配；SealKV（sk4v4、sk4v2、sk2v2）需 K/V 一致且仅支持 CUDA SM80+ 单路并发。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32); SealKV (sk4v4, sk4v2, sk2v2) requires matching K/V on CUDA SM80+ with concurrency 1. For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
+      help(kvTitle,tr('KV 格式','KV format'),tr('K 和 V 可分别选择。q8_0、q5_0、q4_0 可互配，f16、f32 可互配；SealKV（sk4v4、sk4v2、sk2v2）需 K/V 一致且仅支持 CUDA SM80+，兼容多并发、MTP/DFlash2 推测解码与视觉输入。浮点与量化不能混搭。需要 8 位 K 和 4 位 V 时分别选 q8_0 和 q4_0。NInfer 另有 k8v4 格式。','Choose K and V independently within the quantized group (q8_0, q5_0, q4_0) or the floating-point group (f16, f32); SealKV (sk4v4, sk4v2, sk2v2) requires matching K/V on CUDA SM80+ and supports multi-concurrency, MTP/DFlash2 speculation, and vision input. For 8-bit K and 4-bit V, select q8_0 and q4_0 respectively. NInfer uses its own k8v4 format.'));
       kvField.append(kvTitle,pair,make('p',{class:'l-muted l-error l-kv-status','data-kv-pair-status':'','aria-live':'polite',hidden:''}));panels[0].append(kvField);
       panels[0].append(make('p',{class:'l-wide l-muted','data-llamacpp-sealkv-note':'',hidden:''},tr(
-        'SealKV 需要 CUDA SM80+、单路并发和 128 或 256 维注意力头。llama.cpp 使用原生压缩缓存，关闭 KVMem 召回和推测解码。请按完整上下文预留显存。',
-        'SealKV requires CUDA SM80+, one stream and head dimension 128 or 256. llama.cpp disables KVMem retrieval and speculation. Allow VRAM for the full context.')));
+        'SealKV 需要 CUDA SM80+ 和 128 或 256 维注意力头。llama.cpp 使用原生压缩缓存，关闭 KVMem 召回，支持多路并发、MTP/DFlash2 推测解码、状态序列化与视觉输入。请按完整上下文预留显存。',
+        'SealKV requires CUDA SM80+ and head dimension 128 or 256. llama.cpp uses native compressed KV cache (KVMem retrieval off) and supports multi-concurrency, MTP/DFlash2 speculation, KV state IO, and vision input. Allow VRAM for the full context.')));
     }else{
       const kv=kvTypes(b,p.KvType);
       const kvHelp=poly?[

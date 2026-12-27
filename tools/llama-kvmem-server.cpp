@@ -1308,12 +1308,6 @@ int main(int argc, char ** argv) {
     }
     options.resolve();
     if (st.sealkv_mode != GGML_SEALKV_NONE) {
-        if (options.parallel > 1) {
-            throw std::invalid_argument("SealKV requires --parallel 1");
-        }
-        if (st.spec_enabled) {
-            throw std::invalid_argument("SealKV does not support speculative decoding yet");
-        }
         if (options.enabled) {
             fprintf(stderr, "KVMEM_CONFIG SealKV uses the native KV cache, disabling KVMem retrieval\n");
             options.enabled = false;
@@ -1501,11 +1495,11 @@ int main(int argc, char ** argv) {
         LOG_INF("srv    KVMEM conversations adjusted requested=%d effective=%d parallel=%d\n",
                 requested_conversations, options.conversations, options.parallel);
     }
-    if (options.parallel > 1 && (!st.kparams.enabled ||
+    if (options.parallel > 1 && ((!st.kparams.enabled && st.sealkv_mode == GGML_SEALKV_NONE) ||
             options.device_names == "none" || mparams.n_gpu_layers == 0 ||
             device_config.devices.size() > 2 || mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR ||
             (options.threads_http > 0 && options.threads_http < 2 * options.parallel))) {
-        fprintf(stderr, "KVMEM_STARTUP_ERROR --parallel %d requires KVMem, one target GPU, "
+        fprintf(stderr, "KVMEM_STARTUP_ERROR --parallel %d requires KVMem or SealKV, one target GPU, "
                 "and at least %d HTTP workers\n",
                 options.parallel, 2 * options.parallel);
         return 1;
@@ -1732,6 +1726,7 @@ int main(int argc, char ** argv) {
             st.vision = std::make_shared<kvmem_vision>(
                     st.model, mmproj_path, mmproj_gpu, mmproj_device,
                     image_min_tokens, image_max_tokens, options.threads, video_fps);
+            for (auto * lane : lanes) lane->vision = st.vision;
         } catch (const std::exception & e) {
             fprintf(stderr, "%s\n", e.what());
             return 1;
@@ -1773,7 +1768,7 @@ int main(int argc, char ** argv) {
     }
 
     std::unique_ptr<kvmem_lane_conversations> lane_conversations;
-    if (options.parallel > 1 || (options.enabled && (!options.legacy_conversations || options.conversations > 1))) {
+    if (options.enabled && (options.parallel > 1 || !options.legacy_conversations || options.conversations > 1)) {
         for (auto * lane : lanes) {
             kvmem_execution_scope execution(lane->execution.get());
             if (!llama_kvmem_store_swap_supported()) {
@@ -1798,7 +1793,7 @@ int main(int argc, char ** argv) {
     svr.set_read_timeout(options.timeout, 0);
     svr.set_write_timeout(options.timeout, 0);
     const int http_workers = kvmem_configure_http_pool(svr, options.parallel, options.threads_http,
-                                                       st.kparams.enabled ? &lane_pool : nullptr);
+                                                       (st.kparams.enabled || options.parallel > 1) ? &lane_pool : nullptr);
     kvmem_diag("KVMEM_HTTP threads=%d max_threads=%d timeout=%d\n", http_workers, http_workers, options.timeout);
     svr.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},

@@ -137,6 +137,8 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
         return false;
     }
     p.speculative.types = { dflash2 ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH : COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    p.sealkv_mode = 0;
+    p.speculative.draft.sealkv_mode = 0;
     p.speculative.draft.n_max = opts.n_max;
     p.speculative.draft.n_min = opts.n_min;
     p.speculative.draft.p_min = opts.p_min;

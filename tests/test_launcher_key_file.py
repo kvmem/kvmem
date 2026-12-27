@@ -60,7 +60,7 @@ class KeyFileTest(unittest.TestCase):
         argv = self.launch.call_args.args[2]
         self.assertIn('--no-kvmem', argv)
         self.assertNotIn('--kvmem-budget', argv)
-        self.assertEqual(argv[argv.index('--spec-type') + 1], 'none')
+        self.assertEqual(argv[argv.index('--spec-type') + 1], 'draft-mtp')
         self.assertEqual(argv[argv.index('--sealkv') + 1], 'sk4v4')
 
     def test_relative_key_survives_child_working_directory(self):

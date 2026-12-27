@@ -48,7 +48,7 @@ def main():
                 (['--sealkv', 'sk2v2', '-ctk', 'f16'], 'incompatible SealKV'),
                 (['-ctk', 'sk4v4', '-ctv', 'q8_0'], 'incompatible SealKV'),
                 (['-ctv', 'q8_0', '-ctk', 'sk4v4'], 'incompatible SealKV'),
-                (['--sealkv', 'sk4v4', '--spec-type', 'draft-mtp'], 'SealKV does not support speculative'),
+                (['--sealkv', 'sk4v4', '--spec-type', 'draft-mtp'], 'failed to load model'),
 
                 (['-ctk', 'f16', '-ctv', 'q4_0'], 'incompatible KV cache types'),
                 (['-ctk', 'q8_0', '-ctv', 'q4_0'], 'failed to load model'),

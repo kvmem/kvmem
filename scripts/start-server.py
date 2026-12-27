@@ -367,7 +367,7 @@ def main():
     elif seal_mode and (args.cache_type_k or args.cache_type_v):
         raise ValueError('SealKV cannot be combined with ordinary K/V overrides')
 
-    spec_type = 'none' if seal_mode else 'draft-mtp'
+    spec_type = 'draft-mtp'
     argv = [str(binary), '-m', str(model), '--mmproj', str(mmproj),
             '--mmproj-offload' if vision == 'gpu' else '--no-mmproj-offload',
             '--image-max-tokens', str(image_tokens), '--host', host, '--port', str(port),
@@ -415,10 +415,14 @@ def main():
         ('KVMEM_MTP_STATE', '--kvmem-mtp-state', mtp_state),
         ('KVMEM_QUERY_REPLAY', '--kvmem-query-replay', replay),
         ('KVMEM_QUERY_POLICY', '--kvmem-query-policy', policy),
+    ):
+        if not seal_mode and key in env:
+            argv += [flag, value]
+    for key, flag, value in (
         ('SPEC_DRAFT_N_MAX', '--spec-draft-n-max', str(draft_max)),
         ('SPEC_KV_DTYPE', '--spec-kv-dtype', draft_kv),
     ):
-        if not seal_mode and key in env:
+        if key in env:
             argv += [flag, value]
     if args.chat_template_file is not None:
         template = args.chat_template_file.resolve()
