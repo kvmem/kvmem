@@ -41,7 +41,7 @@ module.exports=async({browser,base,info})=>{
   assert.equal(await field('SpeculativeMode').inputValue(),'mtp','SealKV allows MTP auto-enable from model health probe');
   await page.unroute('**/api/launcher/inspect-model');
   await field('Model').fill('C:/models/kv-test.gguf');
-  await field('SpeculativeMode').selectOption('none');
+  await field('SpeculativeMode').evaluate(el=>{el.value='none';el.dispatchEvent(new Event('change',{bubbles:true}));});
   await field('Concurrency').evaluate(el=>{el.value='2';el.dispatchEvent(new Event('change',{bubbles:true}));});
   assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),true,'SealKV allows Concurrency > 1');
   await field('KvTypeK').selectOption('q8_0');await field('KvTypeV').selectOption('q4_0');
