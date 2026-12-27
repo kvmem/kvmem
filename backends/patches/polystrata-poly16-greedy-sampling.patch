@@ -1,0 +1,135 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 626dfce5b1541342a1cbb0083ab673c27ddc4565..5e2605d9f412b2cfbece62b2023a83b02c4207f0 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -2936,18 +2936,21 @@ class StrataEngine:
+     def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False) -> str:
+         keys = ""
+         t = sampling.get("temperature")
+-        if isinstance(t, (int, float)) and float(t) > 0.0:
++        has_temp = isinstance(t, (int, float)) and not isinstance(t, bool)
++        explicit_greedy = has_temp and float(t) <= 0.0
++        if has_temp and float(t) > 0.0:
+             keys += f" temperature={float(t)!r}"
+-        tp = sampling.get("top_p")
+-        if isinstance(tp, (int, float)) and float(tp) < 1.0:
+-            keys += f" top_p={float(tp)!r}"
+-        tk = sampling.get("top_k")
+-        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
+-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
+-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+-        mp = sampling.get("min_p")
+-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+-            keys += f" min_p={float(mp)!r}"
++        if not explicit_greedy:
++            tp = sampling.get("top_p")
++            if isinstance(tp, (int, float)) and not isinstance(tp, bool) and float(tp) < 1.0:
++                keys += f" top_p={float(tp)!r}"
++            tk = sampling.get("top_k")
++            if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
++                # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
++                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
++            mp = sampling.get("min_p")
++            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 < float(mp) <= 1.0:
++                keys += f" min_p={float(mp)!r}"
+         rp = sampling.get("repetition_penalty")
+         rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
+         pf = sampling.get("frequency_penalty")
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index e0fbd1ad882b2f18dc08cb5cde7379886cbacdd1..36c26b6d54a0e956c8e8219281f3c66f8bcafe8c 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -672,17 +672,14 @@ def request_asks_sampling(*layers) -> bool:
+ 
+ def model_card_sampling(arch, thinking, greedy=False) -> dict:
+     """The model card's sampling for the family `arch` and the thinking state ({} for an unknown or unset family).
+-    `greedy` (temperature 0 asked for, see asks_greedy): without the card's penalties, so a greedy request stays greedy.
+-    A penalty makes the engine sample from its logits: the answer is no longer the greedy one, and the MTP drafts
+-    (greedy requests only) never run - with Qwen3.6's presence_penalty 1.5, 0 drafts on every temperature-0 request."""
++    `greedy` (temperature <= 0 asked for, see asks_greedy): returns {} so greedy requests do not inherit any
++    model-card sampling or penalty parameters (`temperature`, `top_p`, `top_k`, `min_p`, penalties)."""
++    if greedy:
++        return {}
+     if arch == "inkling2":
+         arch = "inkling2_loop"
+     sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
+-    card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
+-    if greedy:
+-        for k in CARD_PENALTIES:
+-            card.pop(k, None)
+-    return card
++    return dict(sets["thinking" if thinking else "instruct"]) if sets else {}
+ 
+ 
+ def asks_greedy(*layers) -> bool:
+diff --git a/terminal/serve/test_model_card_sampling.py b/terminal/serve/test_model_card_sampling.py
+index 978a46d4b54cb1d9c28cf929fad849b2aaeda896..02323852dbddf9c9fb2ea65d88f8a3f6ffe1df5d 100644
+--- a/terminal/serve/test_model_card_sampling.py
++++ b/terminal/serve/test_model_card_sampling.py
+@@ -95,12 +95,18 @@ class ModelCardSampling(unittest.TestCase):
+         self.assertIn("penalty_present=1.5", k)
+ 
+     def test_request_wins_and_zero_is_greedy(self):
+-        k = self.keys(temperature=0)
+-        self.assertNotIn("temperature", k)
+-        self.assertIn("top_k=20", k)
++        self.assertEqual(self.keys(temperature=0), "")
++        self.assertEqual(self.keys(temperature=0.0, reasoning_effort="none"), "")
++        self.assertEqual(self.keys(temperature=0.0, top_p=0.8, top_k=20, min_p=0.05), "")
+         k = self.keys(temperature=0.3, top_p=0.5)
+         self.assertIn("temperature=0.3", k)
+         self.assertIn("top_p=0.5", k)
++        self.assertIn("top_k=20", k)
++        k = self.keys(temperature=0.7, reasoning_effort="none")
++        self.assertIn("temperature=0.7", k)
++        self.assertIn("top_p=0.8", k)
++        self.assertIn("top_k=20", k)
++        self.assertIn("penalty_present=1.5", k)
+ 
+     def test_config_block_and_shared_settings_win_over_the_card(self):
+         self.svc.sampling_defaults = {"temperature": 0.6, "top_k": 40}
+@@ -138,7 +144,20 @@ class ModelCardSampling(unittest.TestCase):
+         self.assertFalse(asks_greedy({"temperature": 0.5}, {"temperature": 0}))   # the first that says one wins
+         self.assertFalse(asks_greedy({"temperature": None}, {}))
+         self.assertFalse(asks_greedy())
+-        self.assertEqual(model_card_sampling("qwen35moe", True, greedy=True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
++        for arch in ("qwen4exp", "qwen35moe", "hy4flash", "inkling2_loop", "inkling2"):
++            for thinking in (True, False):
++                self.assertEqual(model_card_sampling(arch, thinking, greedy=True), {}, (arch, thinking))
++
++    def test_greedy_omits_inherited_config_and_card_sampling_filters(self):
++        self.svc.sampling_defaults = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.05}
++        self.assertEqual(self.keys(temperature=0.0), "")
++        self.assertEqual(self.keys(temperature=0.0, reasoning_effort="none"), "")
++        self.assertEqual(self.keys(temperature=0.0, top_p=0.8, top_k=20, min_p=0.05), "")
++        k = self.keys(temperature=0.7)
++        self.assertIn("temperature=0.7", k)
++        self.assertIn("top_p=0.8", k)
++        self.assertIn("top_k=20", k)
++        self.assertIn("min_p=0.05", k)
+ 
+     def test_no_family_no_defaults(self):
+         self.svc.model_arch = None
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index 64a6ead43ebf6b3c0df2fccf8c75e454293937b4..d1d35d8979ea824039ae5d9f288999349a5c2417 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -1882,6 +1882,18 @@ class SamplingKeys(unittest.TestCase):
+         self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))
+         self.assertFalse([k for k in self.keys(temperature=0.7) if k.startswith("penalty")])
+ 
++    def test_explicit_greedy_omits_sampling_filters(self):
++        self.assertEqual(self.keys(temperature=0), [])
++        self.assertEqual(self.keys(temperature=0.0, top_p=0.8, top_k=20, min_p=0.05), [])
++        self.assertEqual(self.keys(temperature=-0.5, top_p=0.8, top_k=20, min_p=0.05), [])
++        self.assertEqual(self.keys(temperature=0.0, top_p=1.0, top_k=1), [])
++        pen = self.keys(temperature=0.0, top_p=0.8, top_k=20, presence_penalty=1.2)
++        self.assertEqual(pen, ["penalty_present=1.2", "penalty_last_n=64"])
++        sampled = self.keys(temperature=0.7, top_p=0.8, top_k=20, min_p=0.05)
++        self.assertEqual(sampled, ["temperature=0.7", "top_p=0.8", "top_k=20", "min_p=0.05"])
++        omitted_temp = self.keys(top_p=0.8, top_k=20)
++        self.assertEqual(omitted_temp, ["top_p=0.8", "top_k=20"])
++
+ 
+ class SharedPrefix(unittest.TestCase):
+     """R1: "strata_prefix" marks the first messages as a shared prefix; the engine gets pin=N."""
