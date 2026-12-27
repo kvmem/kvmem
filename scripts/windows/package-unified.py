@@ -31,25 +31,28 @@ METADATA = {'BUILD-INFO.json', 'console-build.json', 'SHA256SUMS',
 UPDATE_CHECK = 'scripts/launcher/update_check.py'
 COMMON_OVERLAYS = (
     'START-HERE-CN.bat', 'START-HERE-EN.bat',
+    'START-SKYDIVE-CN.bat', 'START-SKYDIVE-EN.bat',
     'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_hardware.py',
     'scripts/console_memory.py', 'scripts/console_radiance.py', 'scripts/console_state.py',
     'scripts/model_health.py', 'scripts/check-recall-worker.py',
+    'scripts/install-skydive-voice.py',
     'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py',
     'scripts/launcher-capabilities.json', 'scripts/speculative-capabilities.json',
     'scripts/launcher/__init__.py', 'scripts/launcher/config.py', 'scripts/launcher/export.py',
     'scripts/launcher/keep_bands.py', 'scripts/launcher/plan.py', 'scripts/launcher/polystrata.py',
     'scripts/launcher/radiance.py', 'scripts/launcher/recall.py', 'scripts/launcher/services.py',
-    'scripts/launcher/systemd.py', UPDATE_CHECK, 'scripts/launcher/worker.py',
+    'scripts/launcher/skydive.py', 'scripts/launcher/systemd.py', UPDATE_CHECK, 'scripts/launcher/worker.py',
     'scripts/launcher/working_set_pins.py',
     'scripts/windows/describe-launch-json.ps1', 'scripts/windows/native-process.ps1',
     'scripts/windows/query-scoring.ps1', 'scripts/windows/recall-strategy.ps1',
     'scripts/windows/select-model.ps1', 'scripts/windows/start-backend.ps1',
     'scripts/windows/start-dflash2.ps1', 'scripts/windows/start-polystrata.ps1',
-    'scripts/windows/start-ui.ps1', 'scripts/windows/token-settings.ps1',
+    'scripts/windows/start-skydive.ps1', 'scripts/windows/start-ui.ps1', 'scripts/windows/token-settings.ps1',
     'ui/monitor/index.html', 'ui/monitor/monitor.css', 'ui/monitor/monitor.js',
     'ui/monitor/i18n.js', 'ui/monitor/launcher.css', 'ui/monitor/launcher.js',
     'ui/monitor/console-shell.js', 'ui/monitor/console-shell.css',
     'ui/monitor/logs.js', 'ui/monitor/logs.css',
+    'ui/monitor/skydive.js', 'ui/monitor/skydive.css',
     'ui/monitor/history-export.html', 'ui/monitor/Strata-LICENSE.txt',
     'ui/monitor/Outfit-OFL.txt', 'ui/monitor/outfit-latin-wght.woff2',
 )
@@ -58,8 +61,11 @@ OVERLAYS = COMMON_OVERLAYS + NINFER_OVERLAYS
 
 
 def sha(path):
+    digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def write_json(path, data):
@@ -245,7 +251,63 @@ def _resolve_target(args, primary_backend, gpu_backend, primary, poly):
     return 'windows-x64-amd-unified' if gpu_backend == 'hip' else 'windows-x64-nvidia-unified'
 
 
-def _render_readme(version, primary_backend, gpu_backend, primary, poly, target, shared_rocm_dir, hip_archs, cuda_archs, rocm_version):
+def _render_skydive_readme_sections(kvdive_info, duplex_info, gpu_backend, native_duplex=False):
+    if not kvdive_info:
+        return '', ''
+    kv_ver = kvdive_info.get('version')
+    ver_tag = f' v{kv_ver}' if kv_ver else ''
+    has_duplex = bool(duplex_info or native_duplex)
+    duplex_cn = (
+        'PolyStrata 后端内置全双工协同服务层（SpeechStart 零解码屏幕预填、优先级抢占、视觉预编码、稀疏上下文动态扩展与 <1 ms `/v1/kv/interrupt` 急停）；'
+        '使用 llama.cpp 后端时自动以标准 OpenAI 兼容多模态模式回退运行。'
+        if has_duplex else
+        '支持连接本地 OpenAI 兼容多模态服务（推荐使用 PolyStrata 后端并启用视觉与 8 会话保留）。'
+    )
+    duplex_en = (
+        'PolyStrata includes the full-duplex co-design serving layer (speculative SpeechStart zero-decode screen prefill, priority preemption, vision pre-encoding, sparse-context dynamic scaling, and <1 ms `/v1/kv/interrupt`); '
+        'llama.cpp runs cleanly in stock OpenAI-compatible multimodal fallback mode.'
+        if has_duplex else
+        'Connects to any local OpenAI-compatible multimodal endpoint (PolyStrata with vision and 8 retained sessions recommended).'
+    )
+    longpath_cn = (
+        '\n- AMD RX 7000 / RX 9000 用户请将压缩包解压到较短目录（如 `C:\\KVMem`），避免触发 Windows 260 字符路径限制。'
+        if gpu_backend == 'hip' else ''
+    )
+    longpath_en = (
+        '\n- AMD RX 7000 / RX 9000 users should extract to a short path (e.g. `C:\\KVMem`) unless Windows LongPathsEnabled is active.'
+        if gpu_backend == 'hip' else ''
+    )
+    cn = f'''
+## Skydive 模式（本地免费语音桌面操控{ver_tag}）
+
+本合包内置 KVMem 的 **Skydive 模式** 桌面代理（`tools/kvdive/kv-dive.exe`）及离线语音底座（`sherpa-onnx`、`ONNX Runtime`、`Silero VAD`），提供类似 Skydive 的本地免费语音桌面操控体验。
+
+1. **启动推理服务**：双击 `START-HERE-CN.bat`，在「启动配置」中选择 PolyStrata 后端与内置 **Skydive 语音桌面** 模板（8 会话保留 + 512 MiB 静态前缀锚点 + CPU 视觉），选择本地多模态 GGUF 模型及配套 `mmproj` 并启动服务。
+2. **下载语音识别模型（按需一键下载）**：为控制安装包体积，SenseVoice-Small INT8 语音模型（下载约 156 MB，解压约 228 MB，纯 CPU 运行、0 显存占用）未内置。可在控制台 **Skydive 模式** 页签点击一键下载（自动测速择优镜像，并在运行库缺失时自动修复），或运行 `scripts/install-skydive-voice.py`。
+3. **安全授权与启动**：在控制台 **Skydive 模式** 页签开启 `allowDesktopApps` 与 `allowSystemInput` 授权（高危操作确认门 `DIVE_CONFIRM_GATE=1` 默认开启），一键启动语音模式 (`--mic`) 或文字浮窗模式 (`--chat`)；也可直接双击 `START-SKYDIVE-CN.bat`。
+4. **运行热键**：`Alt+Space` 居中指令栏 · `Alt+Shift+S` 紧急停止 · `Alt+Shift+M` 麦克风静音；手动移动/点击鼠标或滚动滚轮自动暂停当前动作。
+5. **后端协同与回退**：{duplex_cn}
+6. **系统要求**：Windows 10 / 11 x64 已解锁交互桌面（无需 `dsh`）；自备本地多模态 GGUF 模型与配套 `mmproj`；语音模式 (`--mic`) 需要本地麦克风。{longpath_cn}
+7. **开源致谢**：Skydive 模式的早期探索与本地安全桌面操控理念（物理接管、本地确认门、HUD 避让）受开源项目 **DeskDive** (`https://github.com/lymvista/DeskDive`) 启发，后续为与 KVMem 全双工本地推理深度协同已采用独立架构重新实现；语音链路基于 `sherpa-onnx`、`ONNX Runtime`、`Silero VAD` 与 `SenseVoice-Small`。
+'''
+    en = f'''
+## Skydive Mode (Local Voice Desktop Control{ver_tag})
+
+This unified package bundles KVMem's **Skydive Mode** desktop agent (`tools/kvdive/kv-dive.exe`) and offline voice runtime foundation (`sherpa-onnx`, `ONNX Runtime`, `Silero VAD`) for a Skydive-style local free voice desktop experience.
+
+1. **Start the inference service**: Run `START-HERE-EN.bat`, choose PolyStrata with the built-in **Skydive Voice Desktop** preset (8 retained sessions + 512 MiB shared prefix anchor + CPU vision), pick your local multimodal GGUF model and matching `mmproj`, and start the service.
+2. **One-click ASR model download (on demand)**: To keep the release archive compact, SenseVoice-Small INT8 (~156 MB download, ~228 MB unpacked, CPU-only, 0 VRAM) is downloaded on demand via the Console **Skydive Mode** tab or `scripts/install-skydive-voice.py` (with automatic fastest-mirror selection, failover, and voice runtime auto-repair).
+3. **Consent & launch**: In the Console **Skydive Mode** tab, enable `allowDesktopApps` and `allowSystemInput` (`DIVE_CONFIRM_GATE=1` destructive-action confirmation gate is enabled by default) and start Voice Mode (`--mic`) or Text HUD Mode (`--chat`), or run `START-SKYDIVE-EN.bat`.
+4. **Hotkeys**: `Alt+Space` Spotlight command bar · `Alt+Shift+S` emergency stop · `Alt+Shift+M` mute microphone; manual mouse click/wheel pauses active turns automatically.
+5. **Backend co-design & fallback**: {duplex_en}
+6. **Requirements**: Windows 10 / 11 x64 unlocked desktop session (no `dsh` required), user-supplied multimodal GGUF + `mmproj`, and a local microphone for `--mic` mode.{longpath_en}
+7. **Open-source credits**: Early exploration and local desktop safety concepts (physical takeover, confirmation gate, HUD avoidance) were inspired by **DeskDive** (`https://github.com/lymvista/DeskDive`) and later re-implemented independently for deep KVMem full-duplex local inference synergy; the voice pipeline uses `sherpa-onnx`, `ONNX Runtime`, `Silero VAD`, and `SenseVoice-Small`.
+'''
+    return cn, en
+
+
+def _render_readme(version, primary_backend, gpu_backend, primary, poly, target, shared_rocm_dir, hip_archs, cuda_archs, rocm_version, kvdive_info=None, duplex_info=None, native_duplex=False):
+    skydive_cn, skydive_en = _render_skydive_readme_sections(kvdive_info, duplex_info, gpu_backend, native_duplex=native_duplex)
     if primary_backend == 'ninfer':
         return f'''# KVMem {version} · Windows RTX 50 · 双后端统一版
 
@@ -264,7 +326,7 @@ Python、聊天界面及 CUDA 运行库离线随包提供；不含模型，无�
 两份完全相同的 cuBLAS 合为 runtime/cuda 中的一份，由控制台/启动脚本为子进程加载。
 请使用随包启动器；直接运行 worker 时需自行将本包 runtime/cuda 加入该进程的 PATH。
 普通启动脚本仍可使用 scripts/windows/start-backend.ps1 -Backend ninfer 或 -Backend polystrata。
-
+{skydive_cn}
 ## English
 
 Extract into a new directory and run START-HERE-EN.bat. Confirm the console IP and
@@ -278,7 +340,7 @@ Windows x64, RTX 50 (sm_120a), a CUDA 13.2-compatible driver and the Microsoft V
 C++ x64 Runtime are required; PolyStrata requires AVX2 and supports a single GPU.
 See BUILD-INFO.json for component identities and provenance/validation.json for
 unified-package acceptance. Original component reports are preserved separately.
-'''
+{skydive_en}'''
 
     if gpu_backend == 'hip':
         arch_note = ', '.join(hip_archs) if hip_archs else target
@@ -297,7 +359,7 @@ unified-package acceptance. Original component reports are preserved separately.
 模型、显卡能力和 KV 缓存按后端独立；合包不会扩大各后端支持的模型范围，也不跨后端转移 KV。
 请使用随包启动器；直接运行 worker 时需自行将本包 {shared_rocm_dir}/bin 加入该进程的 PATH 并设置 ROCM_PATH/HIP_PATH。
 命令行启动可使用 scripts/windows/start-backend.ps1 -Backend llamacpp 或 -Backend polystrata。
-
+{skydive_cn}
 ## English
 
 Extract into a new ASCII directory and run START-HERE-EN.bat. Confirm the console IP
@@ -312,7 +374,7 @@ Target: {target} (HIP architectures: {arch_note}; compatible AMD driver and AVX2
 Use the included launchers, which configure the private ROCm path automatically.
 CLI launchers: scripts/windows/start-backend.ps1 -Backend llamacpp or -Backend polystrata.
 See BUILD-INFO.json for component identities and provenance/validation.json for acceptance evidence.
-'''
+{skydive_en}'''
 
     arch_note = ', '.join(cuda_archs) if cuda_archs else target
     return f'''# KVMem {version} · Windows NVIDIA CUDA · 双后端统一版
@@ -330,7 +392,7 @@ See BUILD-INFO.json for component identities and provenance/validation.json for 
 两份完全相同的 CUDA 运行库 DLL 合为 runtime/cuda 中的一份，由控制台/启动脚本为子进程加载。
 请使用随包启动器；直接运行 worker 时需自行将本包 runtime/cuda 加入该进程的 PATH。
 命令行启动可使用 scripts/windows/start-backend.ps1 -Backend llamacpp 或 -Backend polystrata。
-
+{skydive_cn}
 ## English
 
 Extract into a new ASCII directory and run START-HERE-EN.bat. Confirm the console IP
@@ -345,7 +407,143 @@ Target: {target} (CUDA architectures: {arch_note}; compatible NVIDIA driver and 
 Use the included launchers, which configure the private runtime path automatically.
 CLI launchers: scripts/windows/start-backend.ps1 -Backend llamacpp or -Backend polystrata.
 See BUILD-INFO.json for component identities and provenance/validation.json for acceptance evidence.
-'''
+{skydive_en}'''
+
+
+def _apply_polystrata_duplex(out, duplex_dir):
+    """Apply an optional external PolyStrata full-duplex overlay (backward-compatible for legacy bundles)."""
+    duplex_root = Path(duplex_dir).resolve()
+    src_server = duplex_root / 'server.py'
+    src_codesign = duplex_root / 'codesign.py'
+    if not src_server.is_file() or not src_codesign.is_file():
+        raise ValueError(f'--polystrata-duplex requires server.py and codesign.py under {duplex_root}')
+    dst_server = out / 'backends/polystrata/serve/server.py'
+    dst_codesign = out / 'backends/polystrata/serve/codesign.py'
+    if not dst_server.is_file():
+        raise ValueError('Base package is missing backends/polystrata/serve/server.py')
+
+    manifest = {}
+    manifest_path = duplex_root / 'duplex-manifest.json'
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+    artifacts = manifest.get('artifacts') if isinstance(manifest.get('artifacts'), dict) else {}
+
+    expected_base = (
+        (artifacts.get('base_server_py') or {}).get('sha256')
+        or manifest.get('base_server_sha256')
+        or manifest.get('original_server_sha256')
+        or (manifest.get('base_server') or {}).get('sha256')
+    )
+    actual_base = sha(dst_server)
+    if expected_base and actual_base != str(expected_base).strip().lower():
+        raise ValueError(
+            f'Base PolyStrata serve/server.py SHA-256 mismatch before duplex overlay: '
+            f'expected {expected_base}, got {actual_base}'
+        )
+
+    shutil.copyfile(src_server, dst_server)
+    shutil.copyfile(src_codesign, dst_codesign)
+
+    patched_server_sha = sha(dst_server)
+    codesign_sha = sha(dst_codesign)
+    expected_patched = (
+        (artifacts.get('patched_server_py') or {}).get('sha256')
+        or manifest.get('patched_server_sha256')
+        or (manifest.get('patched_server') or {}).get('sha256')
+    )
+    if expected_patched and patched_server_sha != str(expected_patched).strip().lower():
+        raise ValueError('Patched PolyStrata server.py SHA-256 mismatch against duplex-manifest.json')
+    expected_codesign = (
+        (artifacts.get('codesign_py') or {}).get('sha256')
+        or manifest.get('codesign_sha256')
+        or manifest.get('codesign_py_sha256')
+        or (manifest.get('codesign') or {}).get('sha256')
+    )
+    if expected_codesign and codesign_sha != str(expected_codesign).strip().lower():
+        raise ValueError('PolyStrata codesign.py SHA-256 mismatch against duplex-manifest.json')
+
+    if manifest_path.is_file():
+        prov_dest = out / 'provenance/polystrata-duplex-manifest.json'
+        prov_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(manifest_path, prov_dest)
+
+    result = {
+        'codesign_version': int(manifest.get('codesign_version') or 2),
+        'base_server_sha256': actual_base,
+        'server_py_sha256': patched_server_sha,
+        'codesign_py_sha256': codesign_sha,
+        'files': {
+            'backends/polystrata/serve/server.py': patched_server_sha,
+            'backends/polystrata/serve/codesign.py': codesign_sha,
+        },
+    }
+    commit_sha = manifest.get('kvdive_commit_sha') or manifest.get('kvdive_commit') or manifest.get('commit')
+    if commit_sha:
+        result['source_commit'] = str(commit_sha)
+    return result
+
+
+def _apply_kvdive_bundle(out, bundle_dir):
+    """Copy a staged Skydive desktop agent bundle (tools/kvdive/** and licenses/**) into the package."""
+    bundle_root = Path(bundle_dir).resolve()
+    src_tools = bundle_root / 'tools/kvdive'
+    if not (src_tools / 'kv-dive.exe').is_file():
+        raise ValueError(f'--kvdive-bundle is missing tools/kvdive/kv-dive.exe under {bundle_root}')
+
+    manifest = {}
+    manifest_path = bundle_root / 'kvdive-bundle-manifest.json'
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+
+    for sub in ('tools/kvdive', 'licenses'):
+        src_sub = bundle_root / sub
+        if not src_sub.is_dir():
+            continue
+        for item in sorted(src_sub.rglob('*')):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(bundle_root).as_posix()
+            if '__pycache__' in item.parts or item.name.endswith('.tmp'):
+                continue
+            dst = out / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(item, dst)
+
+    exe_dst = out / 'tools/kvdive/kv-dive.exe'
+    exe_sha = sha(exe_dst)
+    kv_meta = manifest.get('kvdive') if isinstance(manifest.get('kvdive'), dict) else {}
+    expected_exe_sha = kv_meta.get('exe_sha256') or manifest.get('exe_sha256')
+    if expected_exe_sha and exe_sha != str(expected_exe_sha).strip().lower():
+        raise ValueError(
+            f'kv-dive.exe SHA-256 mismatch against kvdive-bundle-manifest.json: '
+            f'expected {expected_exe_sha}, got {exe_sha}'
+        )
+
+    if manifest_path.is_file():
+        prov_dest = out / 'provenance/kvdive-bundle-manifest.json'
+        prov_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(manifest_path, prov_dest)
+
+    voice_rt = (
+        (out / 'tools/kvdive/audio/sherpa-onnx-c-api.dll').is_file()
+        and (out / 'tools/kvdive/audio/onnxruntime.dll').is_file()
+        and (out / 'tools/kvdive/audio/silero_vad.onnx').is_file()
+    )
+    asr_bundled = (
+        (out / 'tools/kvdive/audio/sense-voice/model.int8.onnx').is_file()
+        and (out / 'tools/kvdive/audio/sense-voice/tokens.txt').is_file()
+    )
+    result = {
+        'version': str(kv_meta.get('version') or manifest.get('version') or ''),
+        'executable': 'tools/kvdive/kv-dive.exe',
+        'executable_sha256': exe_sha,
+        'voice_runtime_bundled': bool(voice_rt),
+        'asr_model_bundled': bool(asr_bundled),
+    }
+    commit_sha = kv_meta.get('commit') or manifest.get('commit')
+    if commit_sha:
+        result['commit'] = str(commit_sha)
+    return result
 
 
 def _validate_args(args):
@@ -560,10 +758,21 @@ def prepare(args):
             shutil.copyfile(source / name, dst)
         # Keep the monitor embedded in Chat in sync with the console monitor when present.
         if (out / 'ui/dist/monitor').is_dir():
-            for name in ('launcher.js', 'launcher.css', 'monitor.js', 'i18n.js'):
+            for name in (
+                'index.html', 'console-shell.js', 'console-shell.css',
+                'launcher.js', 'launcher.css', 'monitor.js', 'monitor.css',
+                'logs.js', 'logs.css', 'i18n.js', 'skydive.js', 'skydive.css',
+            ):
                 src_asset = out / 'ui/monitor' / name
                 if src_asset.is_file():
                     shutil.copyfile(src_asset, out / 'ui/dist/monitor' / name)
+        polystrata_duplex_info = None
+        if getattr(args, 'polystrata_duplex', None):
+            polystrata_duplex_info = _apply_polystrata_duplex(out, args.polystrata_duplex)
+        native_duplex = (out / 'backends/polystrata/serve/codesign.py').is_file()
+        kvdive_info = None
+        if getattr(args, 'kvdive_bundle', None):
+            kvdive_info = _apply_kvdive_bundle(out, args.kvdive_bundle)
         if primary_backend == 'ninfer':
             launcher_text = (out / 'ui/monitor/launcher.js').read_text(encoding='utf-8-sig')
             preset = re.search(r'const ninferDefaultPreset=\{([^}]+)\}', launcher_text)
@@ -630,6 +839,10 @@ def prepare(args):
                 info['hip_archs'] = hip_archs
             if rocm_version:
                 info['rocm_version'] = rocm_version
+        if polystrata_duplex_info is not None:
+            info['polystrata_duplex'] = polystrata_duplex_info
+        if kvdive_info is not None:
+            info['kvdive'] = kvdive_info
 
         write_json(out / 'BUILD-INFO.json', info)
 
@@ -653,11 +866,16 @@ def prepare(args):
             python_version=python_version,
             controller_files={name: sha(out / name) for name in sorted(controllers)},
         )
+        if polystrata_duplex_info is not None:
+            console['polystrata_duplex'] = polystrata_duplex_info
+        if kvdive_info is not None:
+            console['kvdive'] = kvdive_info
         write_json(out / 'console-build.json', console)
 
         readme = _render_readme(
             args.version, primary_backend, gpu_backend, primary, poly,
             resolved_target, shared_rocm_dir, hip_archs, cuda_archs, rocm_version,
+            kvdive_info=kvdive_info, duplex_info=polystrata_duplex_info, native_duplex=native_duplex,
         )
         (out / 'README.md').write_text(readme, encoding='utf-8')
         (out / 'START-HERE.txt').write_text(readme, encoding='utf-8')
@@ -687,6 +905,8 @@ def build_parser():
     parser.add_argument('--target', help='Optional target identifier override for BUILD-INFO.json')
     parser.add_argument('--rocm-layout', choices=('polystrata', 'runtime'), default='polystrata',
                         help='Shared ROCm tree location for AMD HIP unified packages')
+    parser.add_argument('--kvdive-bundle', help='Optional staged Skydive desktop agent bundle directory (tools/kvdive/** and licenses/**)')
+    parser.add_argument('--polystrata-duplex', help='Optional external PolyStrata full-duplex overlay directory (server.py and codesign.py)')
     return parser
 
 

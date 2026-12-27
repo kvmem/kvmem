@@ -52,8 +52,9 @@ try {
                           'scripts/windows_gpu_hardware.py', 'scripts/windows_amd_hardware.py',
                           'scripts/launcher/__init__.py', 'scripts/launcher/config.py', 'scripts/launcher/keep_bands.py', 'scripts/launcher/plan.py',
                           'scripts/launcher/export.py', 'scripts/launcher/systemd.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json',
-                          'scripts/launcher/recall.py', 'scripts/launcher/update_check.py',
-                          'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1',
+                          'scripts/launcher/recall.py', 'scripts/launcher/skydive.py', 'scripts/launcher/update_check.py',
+                          'scripts/install-skydive-voice.py',
+                          'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1', 'scripts/windows/start-skydive.ps1',
                           'scripts/model_health_ninfer/__init__.py', 'scripts/model_health_ninfer/reader.py',
                           'scripts/model_health_ninfer/schema.py', 'scripts/model_health_ninfer/layouts.py',
                           'scripts/model_health_ninfer/formats.py', 'scripts/model_health_ninfer/framing.py',
@@ -61,7 +62,8 @@ try {
                           'scripts/windows/describe-launch-json.ps1', 'scripts/windows/native-process.ps1', 'scripts/windows/query-scoring.ps1', 'scripts/windows/token-settings.ps1',
                           'scripts/windows/select-model.ps1',
                           'ui/monitor/index.html', 'ui/monitor/launcher.js', 'ui/monitor/monitor.js',
-                          'ui/monitor/console-shell.js', 'ui/monitor/console-shell.css') {
+                          'ui/monitor/console-shell.js', 'ui/monitor/console-shell.css',
+                          'ui/monitor/skydive.js', 'ui/monitor/skydive.css') {
         if (!(Test-Path -LiteralPath (Join-Path $root $relative) -PathType Leaf)) {
             throw "Incomplete KVMem package: missing $relative. Extract the complete ZIP first."
         }
