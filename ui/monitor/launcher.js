@@ -669,6 +669,14 @@
     const draftPolicy=root.querySelector('[data-param=DraftPolicy]');
     const draftModel=root.querySelector('[data-param=DraftModel]');
     if(spec){
+      const llamaSealActive=isSealKv(root.querySelector('[data-param=KvTypeK]')?.value)||isSealKv(root.querySelector('[data-param=KvTypeV]')?.value);
+      if(llamaSealActive){
+        if(spec.value!=='none'){spec.value='none';changed=true;}
+        if(draftModel&&draftModel.value){draftModel.value='';draftModel.title='';changed=true;}
+        if(draftTokens&&draftTokens.value!=='0'){draftTokens.value='0';changed=true;}
+        if(draftPolicy&&draftPolicy.value!=='fixed'){draftPolicy.value='fixed';changed=true;}
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';
+      }else{
       const gpuEl=root.querySelector('[data-param=Gpu]');
       const selectedGpuCount=gpuEl?.multiple?gpuEl.selectedOptions.length:(parameters.Gpu||'').split(',').filter(Boolean).length;
       const mtpState=result.features?.mtp??result.model?.mtp;
@@ -744,6 +752,7 @@
           }
           llamaAutoSpecMode='none';llamaAutoDraftModel='';
         }
+      }
       }
     }
     if(changed)syncDependencies();
@@ -1968,7 +1977,19 @@
         :'';
       keyType.setCustomValidity(reason);valueType.setCustomValidity(reason);
       if(pairStatus){pairStatus.textContent=reason;pairStatus.hidden=!reason;}
-      if(llamaSealNote){llamaSealNote.hidden=!(sealK&&sealV&&!badSeal);}
+      const sealReady=sealK&&sealV&&!badSeal;
+      if(llamaSealNote){llamaSealNote.hidden=!sealReady;}
+      const specEl=get('SpeculativeMode'),concEl=get('Concurrency');
+      if(specEl){
+        specEl.setCustomValidity(sealReady&&specEl.value&&specEl.value!=='none'
+          ?tr('llama.cpp SealKV 暂不支持推测解码，请先将推测解码设为关闭。','llama.cpp SealKV does not support speculative decoding yet; set speculation to off.')
+          :'');
+      }
+      if(concEl){
+        concEl.setCustomValidity(sealReady&&Number(concEl.value)>1
+          ?tr('llama.cpp SealKV 仅支持单路并发（Concurrency = 1）。','llama.cpp SealKV requires single-stream concurrency (Concurrency = 1).')
+          :'');
+      }
     }
     if(openHelp)showHelp(openHelp);
   }
@@ -3132,6 +3153,7 @@
         for(const [key,val] of Object.entries({Concurrency:1,SpeculativeMode:'none',DraftTokens:0})){
           if(get(key))get(key).value=String(val);
         }
+        llamaAutoSpecMode='none';llamaAutoDraftModel='';
       };
       keyType.addEventListener('change',()=>syncLlamaSealKv(keyType));
       valueType.addEventListener('change',()=>syncLlamaSealKv(valueType));

@@ -32,6 +32,14 @@ module.exports=async({browser,base,info})=>{
   await field('KvTypeK').selectOption('sk4v4');
   assert.deepEqual(await pair(),['sk4v4','sk4v4'],'selecting SealKV on K syncs V to the same SealKV mode');
   assert.equal(await page.locator('[data-llamacpp-sealkv-note]').isVisible(),true,'SealKV note is visible when SealKV is selected');
+  // Model health probe advertising MTP must not re-enable speculation while SealKV is active.
+  await page.route('**/api/launcher/inspect-model',route=>route.fulfill({json:{schema_version:1,status:'ready',can_start:true,
+   model:{architecture:'qwen35moe',mtp:'present'},features:{mtp:'present'},checks:[]}}));
+  await field('Model').fill('C:/models/qwen-mtp-test.gguf');
+  await page.waitForTimeout(350);
+  assert.equal(await field('SpeculativeMode').inputValue(),'none','SealKV keeps SpeculativeMode off after MTP model health probe');
+  await page.unroute('**/api/launcher/inspect-model');
+  await field('Model').fill('C:/models/kv-test.gguf');
   await field('KvTypeK').selectOption('q8_0');await field('KvTypeV').selectOption('q4_0');
   const mixedBits=await check();assert.equal(mixedBits.KvTypeK,'q8_0');assert.equal(mixedBits.KvTypeV,'q4_0');assert.equal(Object.hasOwn(mixedBits,'KvType'),false);
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'llama-kv-types.png'),fullPage:true});
