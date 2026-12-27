@@ -12,6 +12,11 @@
 #include <stdexcept>
 
 static bool use_gdn_replay(const llama_model & model, const llama_cparams & cp) {
+#if defined(KVMEM_CANN)
+    (void) model;
+    (void) cp;
+    return false;
+#else
     const int mode = llama_kvmem_get_params()->mtp_state;
     if (mode == 0) return false;
     const auto & h = model.hparams;
@@ -37,6 +42,7 @@ static bool use_gdn_replay(const llama_model & model, const llama_cparams & cp) 
     if (!supported && mode == 2) throw std::runtime_error("GDN replay requires single-sequence GPU dense Qwen3.5 (128-wide GDN heads, conv width 4) with MTP 1-5 and CUDA recurrent layers, or ROCm recurrent layers on one GPU");
     // Keep automatic selection on snapshots until the replay regression suite passes.
     return supported && mode == 2;
+#endif
 }
 
 llama_memory_kvmem_hybrid::llama_memory_kvmem_hybrid(

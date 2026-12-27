@@ -117,8 +117,26 @@ endif()
 option(KVMEM_BUILD_LLAMA "Build llama.cpp with the KVMem adapter" ON)
 option(KVMEM_BUILD_SERVER_TESTS "Build model-free server compatibility tests" ${KVMEM_BUILD_LLAMA})
 option(KVMEM_ROCM "Build KVMem with the HIP/ROCm backend" OFF)
+option(KVMEM_CANN "Build KVMem with the Ascend CANN backend" OFF)
+if (KVMEM_CANN AND KVMEM_ROCM)
+    message(FATAL_ERROR "KVMEM_CANN and KVMEM_ROCM are mutually exclusive")
+endif()
 if (KVMEM_ROCM)
     set(GGML_HIP ON CACHE BOOL "ggml: use HIP" FORCE)
+endif()
+if (KVMEM_CANN)
+    set(GGML_CUDA OFF CACHE BOOL "ggml: use CUDA" FORCE)
+    set(GGML_HIP OFF CACHE BOOL "ggml: use HIP" FORCE)
+    set(GGML_CANN ON CACHE BOOL "ggml: use CANN" FORCE)
+    if (NOT CANN_INSTALL_DIR)
+        if (DEFINED ENV{ASCEND_TOOLKIT_HOME})
+            set(CANN_INSTALL_DIR "$ENV{ASCEND_TOOLKIT_HOME}" CACHE PATH "CANN installation directory")
+        elseif (DEFINED ENV{ASCEND_HOME_PATH})
+            set(CANN_INSTALL_DIR "$ENV{ASCEND_HOME_PATH}" CACHE PATH "CANN installation directory")
+        else()
+            message(FATAL_ERROR "KVMEM_CANN=ON requires CANN_INSTALL_DIR or ASCEND_TOOLKIT_HOME")
+        endif()
+    endif()
 endif()
 
 # GPU backend selection.
@@ -129,7 +147,9 @@ endif()
 # ggml-cuda/llama.cpp carries over unchanged. Only the adapter's own runtime
 # shim (src/adapter/llama-kvmem-gpu.h) and the stage-in kernel need a backend
 # switch, which is what the KVMEM_GPU_BACKEND block below wires up.
-if (KVMEM_BUILD_LLAMA AND GGML_HIP)
+if (KVMEM_BUILD_LLAMA AND KVMEM_CANN)
+    set(KVMEM_GPU_BACKEND "CANN")
+elseif (KVMEM_BUILD_LLAMA AND GGML_HIP)
     set(KVMEM_GPU_BACKEND "HIP")
 else()
     set(KVMEM_GPU_BACKEND "CUDA")
@@ -165,7 +185,7 @@ if (KVMEM_BUILD_LLAMA)
         if (GGML_CUDA)
             enable_language(CUDA)
         endif()
-    else()
+    elseif (KVMEM_GPU_BACKEND STREQUAL "HIP")
         # ROCm: the CUDA backend must stay off and no CUDA arch may be forced.
         set(GGML_CUDA OFF CACHE BOOL "ggml: use CUDA" FORCE)
         if (NOT ROCM_PATH)
@@ -260,6 +280,13 @@ if (KVMEM_BUILD_LLAMA)
         find_package(hip REQUIRED)
 
         message(STATUS "KVMem: ROCm/HIP backend, GPU_TARGETS=${GPU_TARGETS}, ROCM_PATH=${ROCM_PATH}")
+    elseif (KVMEM_GPU_BACKEND STREQUAL "CANN")
+        # The ggml-cann backend owns device discovery and ACL initialization.
+        # The adapter's CANN shim is host-side and uses backend tensor callbacks
+        # for page movement.
+        set(GGML_CUDA OFF CACHE BOOL "ggml: use CUDA" FORCE)
+        set(GGML_HIP OFF CACHE BOOL "ggml: use HIP" FORCE)
+        message(STATUS "KVMem: Ascend CANN backend, CANN_INSTALL_DIR=${CANN_INSTALL_DIR}")
     endif()
     # Default llama.cpp FA vec kernels are only F16/Q4_0/Q8_0/BF16. q5_0 KV
     # (and q4_1/q5_1) need this or FlashAttention refuses those types and
@@ -269,6 +296,10 @@ if (KVMEM_BUILD_LLAMA)
     set(LLAMA_KVMEM ON CACHE BOOL "" FORCE)
     set(LLAMA_KVMEM_ROOT "${CMAKE_SOURCE_DIR}" CACHE PATH "" FORCE)
     add_subdirectory(backends/llamacpp)
+    if (KVMEM_GPU_BACKEND STREQUAL "CANN")
+        target_sources(llama PRIVATE
+            "${CMAKE_SOURCE_DIR}/src/adapter/llama-kvmem-stagein-cann.cpp")
+    endif()
     if (GGML_CUDA AND NOT KVMEM_ROCM)
         enable_language(CUDA)
         kvmem_enable_cuda_recall()
@@ -336,6 +367,16 @@ if (KVMEM_BUILD_LLAMA)
             ${CMAKE_SOURCE_DIR}/src/adapter/llama-memory-kvmem-mtp.cpp
             TARGET_DIRECTORY llama
             PROPERTIES COMPILE_OPTIONS "-Wno-unused-result;-Wno-unused-value")
+    elseif (KVMEM_GPU_BACKEND STREQUAL "CANN")
+        if (NOT TARGET ggml-cann)
+            message(FATAL_ERROR "KVMEM_CANN=ON requires the ggml-cann backend")
+        endif()
+        target_compile_definitions(llama PRIVATE KVMEM_CANN=1)
+        target_include_directories(llama PRIVATE
+            "${CANN_INSTALL_DIR}/include"
+            "${CANN_INSTALL_DIR}/include/aclnn"
+            "${CANN_INSTALL_DIR}/acllib/include")
+        target_link_libraries(llama PRIVATE ggml-cann)
     endif()
 
     add_executable(llama-kvmem-cli tools/llama-kvmem-cli.cpp tools/kvmem-spec.cpp)

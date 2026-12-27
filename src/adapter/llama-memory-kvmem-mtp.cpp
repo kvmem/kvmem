@@ -29,6 +29,10 @@
 #include <vector>
 
 static uint8_t * kvmem_mtp_cuda_ptr(ggml_tensor * t) {
+#if defined(KVMEM_CANN)
+    (void) t;
+    return nullptr;
+#else
     if (!t || !t->data) {
         return nullptr;
     }
@@ -37,6 +41,7 @@ static uint8_t * kvmem_mtp_cuda_ptr(ggml_tensor * t) {
         return nullptr;
     }
     return static_cast<uint8_t *>(t->data);
+#endif
 }
 
 llama_memory_kvmem_mtp::llama_memory_kvmem_mtp(
