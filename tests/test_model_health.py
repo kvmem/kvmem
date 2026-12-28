@@ -795,6 +795,38 @@ class RadianceHealthTest(unittest.TestCase):
                     self.assertEqual(report['features']['dflash2'], 'present')
                     self.assertEqual(report['features']['mtp'], 'absent')
 
+    def test_muse_rad_weights_do_not_imply_usable_vision_or_dflash(self):
+        self.container(self.model, ['v.patch.weight', 'dflash.fc.weight'], [
+            ('vision_config.patch_size', '14'), ('vision_config.merge_size', '2'),
+            ('draft.architectures', 'DFlash2DraftModel'), ('draft.dflash_config.block_size', 16),
+        ], arch='museglimmer')
+        text = self.inspect(Vision=False)
+        self.assertTrue(text['can_start'])
+        self.assertEqual(text['features']['vision'], 'unknown')
+        report = self.inspect(Vision=True, SpeculativeMode='dflash2', DraftTokens=15)
+        self.assertFalse(report['can_start'])
+        errors = {c['code']: c for c in report['checks'] if c['status'] == 'error'}
+        for code, fix in [('rad_vision_config', 'disable_vision'), ('rad_draft_config', 'disable_speculative')]:
+            self.assertEqual(errors[code]['fix'], fix)
+            self.assertIn('museglimmer', errors[code]['detail'])
+            self.assertIn('qwen35', errors[code]['detail'])
+
+    def test_rad_vision_requires_usable_geometry_and_tower(self):
+        for patch, merge, valid in [('14', 2, True), (128, '16', True), (0, 1, False),
+                                    (129, 1, False), (16, 17, False), (16, 'bad', False), (16, None, False)]:
+            with self.subTest(patch=patch, merge=merge):
+                meta = [('vision_config.patch_size', patch)]
+                if merge is not None:
+                    meta.append(('vision_config.spatial_merge_size', merge))
+                self.container(self.model, ['v.patch.weight'], meta)
+                report = self.inspect(Vision=True)
+                self.assertEqual(report['can_start'], valid)
+                self.assertEqual(report['features']['vision'], 'present' if valid else 'unknown')
+                self.assertTrue(self.inspect(Vision=False)['can_start'])
+        self.container(self.model, ['blk.0.weight'])
+        self.assertEqual(self.inspect()['features']['vision'], 'absent')
+        self.assertFalse(self.inspect(Vision=True)['can_start'])
+
     def test_selected_depth_uses_the_container_training_block(self):
         self.dflash()
         report = self.inspect(SpeculativeMode='dflash2', DraftTokens=3)
@@ -1708,7 +1740,8 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         glim_dir = self.root / 'glim_poly'
         glim_dir.mkdir()
         glim = glim_dir / 'glimmer.gguf'
-        gguf(glim, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656})
+        gguf(glim, meta={'general.architecture': 'muse-glimmer', 'muse-glimmer.embedding_length': 6656,
+                         'tokenizer.ggml.pre': 'llama4'})
         proj = glim_dir / 'mmproj-glimmer.gguf'
         gguf(proj, meta={'general.architecture': 'clip', 'clip.has_vision_encoder': 1,
                          'clip.vision.projector_type': 'muse-glimmer-1.5', 'clip.vision.projection_dim': 6656})
@@ -1719,6 +1752,10 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         res = self.inspect(glim, 'polystrata', Worker=str(worker), Vision=False)
         self.assertFalse(res['model'].get('vision_auto_ready'))
         self.assertEqual(res['features']['vision'], 'external')
+        warning = next(c for c in res['checks'] if c['code'] == 'poly_arch')
+        self.assertEqual(warning['status'], 'warning')
+        self.assertIn('llama.cpp', warning['zh'])
+        self.assertIn('tokenizer.ggml.pre=llama4', warning['detail'])
         # DMTP on unsupported arch outside poly_kv must emit poly_dmtp_arch_unsupported
         dmtp_res = self.inspect(glim, 'polystrata', SpeculativeMode='dmtp', DmtpDir='auto')
         self.assertFalse(dmtp_res['can_start'])

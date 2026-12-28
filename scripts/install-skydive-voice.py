@@ -366,6 +366,15 @@ def build_ssl_context() -> ssl.SSLContext:
 
     ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
 
+    # Some Linux Python builds point OpenSSL at a private prefix, or only
+    # load the hashed certificate directory lazily. Respect explicit CA paths.
+    if (sys.platform.startswith("linux") and not cafile
+            and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ
+            and not ctx.cert_store_stats().get("x509_ca")):
+        bundle = Path("/etc/ssl/certs/ca-certificates.crt")
+        if bundle.is_file():
+            ctx.load_verify_locations(cafile=str(bundle))
+
     if os.name == "nt" and hasattr(ssl, "enum_certificates"):
         server_auth_oid = "1.3.6.1.5.5.7.3.1"
         for store in ("ROOT", "CA"):

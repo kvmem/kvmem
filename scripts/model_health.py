@@ -1010,7 +1010,13 @@ class Inspection:
                 self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
         poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0', 'nvfp4', 'sk4v4', 'sk4v2'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0', 'q4_0'), 'inkling2': ('f16', 'fp8', 'q8_0', 'q4_0')}
         if self.p['Backend'] == 'polystrata' and companion_kind is None and arch not in poly_kv:
-            self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
+            if arch == 'muse-glimmer':
+                self.check('poly_arch', 'warning',
+                           '内置 PolyStrata 不支持 Muse Glimmer 推理，更换分词器无法解决。请用 llama.cpp 加载兼容的 GGUF',
+                           'The bundled PolyStrata worker lacks Muse Glimmer inference support. Use llama.cpp with a compatible GGUF.',
+                           f'architecture={arch}, tokenizer.ggml.pre={pre_tok or "unknown"}', 'worker')
+            else:
+                self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and companion_kind is None and arch != 'qwen4exp' and (
                 self.p.get('SpeculativeMode') == 'dmtp' or self.p.get('DmtpDir')):
             self.check(
@@ -1882,10 +1888,21 @@ class Inspection:
             else:
                 self.check('rad_draft_config','pass','所选草稿组件与长度检查通过','Selected drafter and depth checked',
                            f"{draft['expected_native']}; draft tokens: {draft['depth']}",'config')
-        vision=bool(info['entries_by_name_prefix'].get('v') and info.get('vision_metadata'))
-        self.report['features']['vision']='present' if vision else 'absent'
-        if self.p.get('Vision') and not vision:
-            raise Invalid('Image input is enabled but this RAD container has no native vision tower/geometry')
+        has_tower = bool(info['entries_by_name_prefix'].get('v'))
+        self.report['features']['vision'] = 'absent'
+        if has_tower or self.p.get('Vision'):
+            try:
+                module.vision_geometry(info)
+            except ValueError as error:
+                if has_tower:
+                    self.report['features']['vision'] = 'unknown'
+                enabled = self.p.get('Vision')
+                self.check('rad_vision_config', 'error' if enabled else 'warning',
+                           '当前 Radiance 读图需要带原生视觉塔和有效图像参数的 qwen35 模型',
+                           'Radiance image input requires qwen35 with a native vision tower and valid geometry',
+                           str(error), 'config', 'disable_vision' if enabled else None)
+            else:
+                self.report['features']['vision'] = 'present'
         self.check('rad_directory','pass','RAD 目录与文件范围检查通过','RAD directory and file ranges checked',
                    str(info['entries'])+' entries; not a weight checksum or runtime compatibility check')
 

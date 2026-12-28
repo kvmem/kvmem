@@ -6,30 +6,22 @@ import json
 import re
 
 
-def draft_selection(model, mode, depth):
+def _container_checks():
     import importlib.util
-    tools=Path(__file__).resolve().parents[2]/'backends/radiance/tools'
-    # Use the same container checks as the standalone Radiance launch tools.
-    spec=importlib.util.spec_from_file_location('radiance_draft_control',tools/'draft_control.py')
-    reader=importlib.util.module_from_spec(spec);spec.loader.exec_module(reader)
-    return reader.resolve(Path(model), 'dflash' if mode=='dflash2' else mode, depth)
+    tools = Path(__file__).resolve().parents[2] / 'backends/radiance/tools'
+    spec = importlib.util.spec_from_file_location('radiance_draft_control', tools / 'draft_control.py')
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    return reader
+
+
+def draft_selection(model, mode, depth):
+    return _container_checks().resolve(Path(model), 'dflash' if mode == 'dflash2' else mode, depth)
 
 
 def vision_geometry(model):
-    import importlib.util
-    source=Path(__file__).resolve().parents[2]/'backends/radiance/tools/inspect_rad.py'
-    spec=importlib.util.spec_from_file_location('radiance_vision_inspection',source)
-    reader=importlib.util.module_from_spec(spec);spec.loader.exec_module(reader)
-    info=reader.inspect(Path(model))
-    if info['arch_id']!='qwen35' or not info['entries_by_name_prefix'].get('v'):
-        raise ValueError('Radiance image input currently requires a qwen35 .rad with its native vision tower')
-    meta=info.get('vision_metadata',{})
-    try:
-        patch=int(meta['vision_config.patch_size']);merge=int(meta['vision_config.spatial_merge_size'])
-    except (KeyError,TypeError,ValueError) as error:
-        raise ValueError('RAD model is missing native vision patch/merge geometry') from error
-    if not 1<=patch<=128 or not 1<=merge<=16:raise ValueError('Invalid native vision geometry')
-    return patch,merge
+    reader = _container_checks()
+    return reader.vision_geometry(reader.inspect(Path(model)))
 
 
 def build_radiance_plan(supplied, root, platform, reveal_secrets, capability):

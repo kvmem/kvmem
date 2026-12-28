@@ -1,0 +1,40 @@
+diff --git a/terminal/serve/test_inkling.py b/terminal/serve/test_inkling.py
+index 0ccd0c64b6209378d330c6d60f7de292b1a221df..404ecb76e22aace8f585548f369e78e2ddbb1048 100644
+--- a/terminal/serve/test_inkling.py
++++ b/terminal/serve/test_inkling.py
+@@ -317,6 +317,12 @@ class GoldenIds(unittest.TestCase):
+         self.assertEqual((ids[:2], ids[-2:]), ([200000, 200004], [200010, 200001]))
+         self.assertNotIn(200010, tok.encode("<|end_message|>"))     # text unless parse_special
+ 
++    def test_llama4_splits_like_inkling_but_applies_merge_ranks(self):
++        tok = ST.Tokenizer(["a", "b", "c", "ab", "abc"], ["a b"], pre="llama4")
++        text = "I'm HELLO12345!\n你好"
++        self.assertEqual(tok._pieces(text), ["I'm", " HELLO", "123", "45", "!\n", "你好"])
++        self.assertEqual(tok.encode("abc"), [3, 2])  # no merge from "ab" and "c" to "abc"
++
+     def test_where_llama_cpp_differs(self):
+         # "kwargs" is one token that no chain of merges reaches: Hugging Face (ignore_merges) gives it whole,
+         # llama.cpp 29b52d398b as three
+diff --git a/terminal/tools/strata_tokenizer.py b/terminal/tools/strata_tokenizer.py
+index e13fb3ef6d45d5240fd30d7a7c9b62f1eaca3587..2b3061fe1b711b9688bbeb1c3e03ccf575e93951 100644
+--- a/terminal/tools/strata_tokenizer.py
++++ b/terminal/tools/strata_tokenizer.py
+@@ -196,7 +196,9 @@ GPT4O_PATTERN = (
+ 
+ PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
+                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
+-                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN}
++                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN,
++                # llama4 shares Inkling's split pattern but uses ranked BPE merges.
++                "llama4": GPT4O_PATTERN}
+ PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
+                  "laguna": LAGUNA_SEQUENCE}
+ # Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
+@@ -882,6 +884,7 @@ def extract(gguf_path, out_dir) -> dict:
+         "pre_pattern_source": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.raw
+                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM)"
+                               if tk.pre_sequence
++                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O)" if tk.pre == "llama4"
+                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O), with tokenizer.json's "
+                               "ignore_merges" if tk.pre_pattern == GPT4O_PATTERN
+                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges)"
