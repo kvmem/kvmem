@@ -513,6 +513,15 @@ elseif (KVMEM_BUILD_SERVER_TESTS)
 endif()
 
 if (KVMEM_BUILD_SERVER_TESTS)
+    # Uses internal llama.cpp classes and a test-only SealKV backend, without model weights.
+    if (NOT GGML_CUDA AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+        add_executable(kvmem-sealkv-copy-test tests/sealkv-copy-test.cpp)
+        target_include_directories(kvmem-sealkv-copy-test PRIVATE
+            backends/llamacpp/src backends/llamacpp/ggml/src/ggml-cuda/sealkv)
+        target_link_libraries(kvmem-sealkv-copy-test PRIVATE llama)
+        add_test(NAME kvmem-sealkv-copy-test COMMAND kvmem-sealkv-copy-test)
+    endif()
+
     add_executable(kvmem-http-pool-test tests/http-pool-test.cpp)
     target_include_directories(kvmem-http-pool-test PRIVATE tools backends/llamacpp/vendor/cpp-httplib)
     target_link_libraries(kvmem-http-pool-test PRIVATE cpp-httplib Threads::Threads)

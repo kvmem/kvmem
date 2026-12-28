@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "e0afe0afef8853b5634e6cceb960f8da5bb8cea6",
+    "patched_tree": "bfabb28a486a52e127d82422e7a0759798c2939e",
     "patches": [
       {
         "id": "kvmem",
@@ -231,6 +231,16 @@
         "after_tree": "e0afe0afef8853b5634e6cceb960f8da5bb8cea6",
         "path": "backends/patches/llamacpp-sealkv-full.patch",
         "summary": "Extend CUDA SM80+ SealKV with multi-slot CoW paged pool, batched decode, KV state IO, speculative decoding (MTP/DFlash2), M-RoPE linear positions, and rollback hardening"
+      },
+      {
+        "id": "sealkv-copy-consistency",
+        "requires": [
+          "sealkv-full"
+        ],
+        "sha256": "37f206b66c3a59f1e881fea3e62383b21f58abece85fc6ef58031bb661b97a42",
+        "after_tree": "bfabb28a486a52e127d82422e7a0759798c2939e",
+        "path": "backends/patches/llamacpp-sealkv-copy-consistency.patch",
+        "summary": "Keep SealKV stream, recurrent and edge-ring state consistent across rejected copies, prefix rollback and regrowth"
       }
     ]
   },

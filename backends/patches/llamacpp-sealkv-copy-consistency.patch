@@ -1,0 +1,446 @@
+diff --git a/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h b/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
+index 8403d234111165d6f0799cf4198239f46ac96883..cb63ea549278aceaf487f310ab990ffeb81b2d0e 100644
+--- a/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
++++ b/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
+@@ -48,6 +48,18 @@ sealed_kv_row_bytes(int bits, std::int32_t head_dim) {
+ inline constexpr int kSealedKVEdgeRing  = 3;
+ inline constexpr int kSealedKVEdgePages = 1 + kSealedKVEdgeRing;
+ 
++// Page zero is permanent. Once only that page remains, the next write starts a new
++// ring history. For longer prefixes keep the high watermark to detect overwritten pages.
++// A negative length denotes an unrestricted copy.
++[[nodiscard]] constexpr int sealed_kv_retained_edge_high(int high, int keep_tokens) {
++    return keep_tokens >= 0 && keep_tokens <= kPagedKVPageSize ? 0 : high;
++}
++
++[[nodiscard]] constexpr bool sealed_kv_can_truncate(int high, int keep_tokens) {
++    return keep_tokens <= kPagedKVPageSize ||
++           high - (kSealedKVEdgeRing - 1) <= sealed_kv_window_page(keep_tokens);
++}
++
+ [[nodiscard]] NINFER_SEALED_KV_HD constexpr int sealed_kv_edge_index(int page) {
+     return page == 0 ? 0 : 1 + (page - 1) % kSealedKVEdgeRing;
+ }
+diff --git a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
+index 1240b6b064864c13fe1b1d8c2844c18b9e408068..3ad7ca715b04bfc9beeb42e2b9bc93387dbbebe8 100644
+--- a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
++++ b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
+@@ -149,7 +149,7 @@ struct LayerState {
+     size_t               k_bytes     = 0;
+     size_t               v_bytes     = 0;
+     std::vector<int32_t> sealed_upto;   // [n_slots]: highest sealed page index (page 0 never sealed)
+-    std::vector<int32_t> max_edge_page; // [n_slots]: highest page ever written to 3-page edge ring since clear
++    std::vector<int32_t> max_edge_page; // [n_slots]: highest page written in the current edge ring history
+ 
+     void free_all() {
+         if (key_pages)   { cudaFree(key_pages);   key_pages   = nullptr; }
+@@ -307,7 +307,7 @@ void replicate_slot_state_on_stream_locked(
+             }
+         }
+         layer.sealed_upto[static_cast<size_t>(dst)]   = std::max(layer.sealed_upto[static_cast<size_t>(dst)], src_sealed);
+-        layer.max_edge_page[static_cast<size_t>(dst)] = std::max(layer.max_edge_page[static_cast<size_t>(dst)], src_edge);
++        layer.max_edge_page[static_cast<size_t>(dst)] = src_edge;
+         launch_store_copy(call, src_slot, dst);
+     }
+     flush_dirty_tables_locked(ctx, call.stream);
+@@ -851,13 +851,12 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
+ }
+ 
+ static bool can_truncate_locked(const ggml_sealkv_ctx * ctx, int slot, int32_t keep_tokens) {
+-    if (!ctx || keep_tokens <= 64) {
++    if (!ctx || keep_tokens <= kPagedKVPageSize) {
+         return true;
+     }
+     const int s_begin = slot < 0 ? 0 : slot;
+     const int s_end   = slot < 0 ? ctx->n_slots : slot + 1;
+     if (s_begin < 0 || s_end > ctx->n_slots) { return false; }
+-    const int32_t needed_edge_min = std::max<int32_t>(1, (keep_tokens / kPagedKVPageSize) - 1);
+     for (int s = s_begin; s < s_end; ++s) {
+         int32_t high_edge_page = 0;
+         for (const auto & l : ctx->layers) {
+@@ -865,18 +864,15 @@ static bool can_truncate_locked(const ggml_sealkv_ctx * ctx, int slot, int32_t k
+                 high_edge_page = std::max(high_edge_page, l.max_edge_page[static_cast<size_t>(s)]);
+             }
+         }
+-        if (high_edge_page > 0) {
+-            const int32_t ring_min_live = std::max<int32_t>(1, high_edge_page - (kSealedKVEdgeRing - 1));
+-            if (needed_edge_min < ring_min_live) {
+-                return false;
+-            }
++        if (!sealed_kv_can_truncate(high_edge_page, keep_tokens)) {
++            return false;
+         }
+     }
+     return true;
+ }
+ 
+ static bool cuda_sealkv_can_truncate(const ggml_sealkv_ctx * ctx, int slot, int32_t keep_tokens) {
+-    if (!ctx || keep_tokens <= 64) {
++    if (!ctx || keep_tokens <= kPagedKVPageSize) {
+         return true;
+     }
+     std::lock_guard<std::mutex> lock(ctx->mu);
+@@ -903,8 +899,9 @@ static void cuda_sealkv_reset_slot(ggml_sealkv_ctx * ctx, int slot, int32_t keep
+         for (auto & l : ctx->layers) {
+             if (!l.registered) { continue; }
+             l.sealed_upto[static_cast<size_t>(s)] = std::min(l.sealed_upto[static_cast<size_t>(s)], new_sealed_upto);
++            auto & high = l.max_edge_page[static_cast<size_t>(s)];
++            high = sealed_kv_retained_edge_high(high, full_clear ? 0 : keep_tokens);
+             if (full_clear) {
+-                l.max_edge_page[static_cast<size_t>(s)] = 0;
+                 const size_t role_bytes = static_cast<size_t>(sealed_kv_edge_role_bytes(l.head_dim, l.kv_heads));
+                 const size_t off        = static_cast<size_t>(s) * role_bytes;
+                 if (l.key_edges)   { cudaMemset(l.key_edges   + off, 0, role_bytes); }
+@@ -951,7 +948,8 @@ static bool cuda_sealkv_copy_slot(ggml_sealkv_ctx * ctx, int src_slot, int dst_s
+         for (auto & l : ctx->layers) {
+             if (!l.registered) { continue; }
+             l.sealed_upto[static_cast<size_t>(dst_slot)]   = std::min(l.sealed_upto[static_cast<size_t>(src_slot)], limit_pages);
+-            l.max_edge_page[static_cast<size_t>(dst_slot)] = l.max_edge_page[static_cast<size_t>(src_slot)];
++            l.max_edge_page[static_cast<size_t>(dst_slot)] = sealed_kv_retained_edge_high(
++                    l.max_edge_page[static_cast<size_t>(src_slot)], keep_tokens);
+             const int64_t edge_role_bytes = sealed_kv_edge_role_bytes(l.head_dim, l.kv_heads);
+             Call call;
+             call.head_dim    = l.head_dim;
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 82be52487e9e6b153ce5ce098fa1590636280d2d..bc80cdb540497ab4ca400e03f77b3d77888f5fa5 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -156,6 +156,9 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+     bool res = true;
+ 
+     res = res & kv_base->seq_rm(seq_id, p0, p1);
++    if (!res && kv_base->has_sealkv()) {
++        return false;
++    }
+     res = res & kv_swa ->seq_rm(seq_id, p0, p1);
+     if (kv_idx) { res = res & kv_idx->seq_rm(seq_id, p0, p1); }
+     if (kv_blk) {
+@@ -171,7 +174,14 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+ }
+ 
+ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+-    kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++    if (!kv_base->seq_cp_checked(seq_id_src, seq_id_dst, p0, p1, false)) {
++        return;
++    }
++    if (kv_base->has_sealkv() && kv_base->get_n_stream() > 1) {
++        // The base verified a full live copy. Other streams expect the full-buffer sentinel.
++        p0 = 0;
++        p1 = -1;
++    }
+     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+     if (kv_idx) { kv_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1); }
+     if (kv_blk) { blk_valid = false; }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ca6e7bfd525cd641bcd3e26c08f21a664b9c9ae0..e3141cbfaaee3f3103fe0852d5cdeee5b6e24476 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -638,9 +638,16 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
+ }
+ 
+ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
++    return seq_rm_with_peer(seq_id, p0, p1, nullptr);
++}
++
++bool llama_kv_cache::seq_rm_with_peer(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_memory_i * peer) {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+-        return true;
++        return !peer || peer->seq_rm(seq_id, p0, p1);
++    }
++    if (sealkv_ctx && (seq_id < -1 || seq_id >= (int64_t) n_seq_max)) {
++        return false;
+     }
+ 
+     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
+@@ -659,6 +666,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         return false;
+     }
+ 
++    // SealKV preflight is read-only. Let the recurrent cache veto before committing either KV change.
++    if (peer && !peer->seq_rm(seq_id, p0, p1)) {
++        return false;
++    }
++
+     if (seq_id >= 0) {
+         auto & cells = v_cells[seq_to_stream[seq_id]];
+         auto & head  = v_heads[seq_to_stream[seq_id]];
+@@ -716,129 +728,94 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+ }
+ 
+ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
++    seq_cp_checked(seq_id_src, seq_id_dst, p0, p1, false);
++}
++
++bool llama_kv_cache::seq_cp_checked(llama_seq_id seq_id_src, llama_seq_id seq_id_dst,
++                                    llama_pos p0, llama_pos p1, bool require_full) {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+-        return;
++        return !sealkv_ctx;
+     }
+ 
++    if (sealkv_ctx && (seq_id_src == seq_id_dst || (size_t) seq_id_src >= sealkv_seq_len.size() ||
++                       (size_t) seq_id_dst >= sealkv_seq_len.size())) {
++        return false;
++    }
+     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
+     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
+ 
+     const auto s0 = seq_to_stream[seq_id_src];
+     const auto s1 = seq_to_stream[seq_id_dst];
+ 
+-    if (s0 == s1) {
+-        // since both sequences are in the same stream, no data copy is necessary
+-        // we just have to update the cells meta data
+-
+-        auto & cells = v_cells[s0];
++    if (sealkv_ctx || s0 == s1) {
++        if (p0 < 0) { p0 = 0; }
++        if (p1 < 0) { p1 = std::numeric_limits<llama_pos>::max(); }
++    }
+ 
+-        if (seq_id_src == seq_id_dst) {
+-            return;
++    auto & cells = v_cells[s0];
++    if (sealkv_ctx) {
++        // Filter by model position but check the prefix in linear KV order (M-RoPE).
++        // A stream copy replaces the whole buffer. A recurrent tail also cannot be sliced.
++        int32_t count = 0;
++        int32_t copy_len = 0;
++        bool has_first = false;
++        bool dst_has_extra = false;
++        bool skipped_src = false;
++        for (uint32_t i = 0; i < cells.size(); ++i) {
++            if (cells.is_empty(i)) {
++                continue;
++            }
++            const bool src = cells.seq_has(i, seq_id_src);
++            if (src && cells.pos_in(i, p0, p1)) {
++                const int32_t lp = sealkv_cell_pos[s0][i] >= 0 ? sealkv_cell_pos[s0][i] : (int32_t) i;
++                has_first |= lp == 0;
++                copy_len = std::max(copy_len, lp + 1);
++                ++count;
++            } else {
++                skipped_src |= src;
++                dst_has_extra |= s0 == s1 && cells.seq_has(i, seq_id_dst);
++            }
+         }
+-
+-        if (p0 < 0) {
+-            p0 = 0;
++        if (!count) {
++            return false;
+         }
+-
+-        if (p1 < 0) {
+-            p1 = std::numeric_limits<llama_pos>::max();
++        const bool incomplete = skipped_src || copy_len != sealkv_seq_len[seq_id_src];
++        if (!has_first || count != copy_len || dst_has_extra || ((require_full || s0 != s1) && incomplete) ||
++            !ggml_sealkv_can_truncate(sealkv_ctx, seq_id_src, copy_len) ||
++            !ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len)) {
++            LLAMA_LOG_ERROR("%s: SealKV rejected seq_cp(%d -> %d, [%d, %d)): count=%d, len=%d, dst_extra=%d, incomplete=%d\n",
++                    __func__, seq_id_src, seq_id_dst, p0, p1, count, copy_len, (int) dst_has_extra, (int) incomplete);
++            return false;
+         }
++        sealkv_seq_len[seq_id_dst] = copy_len;
++    }
+ 
+-        if (sealkv_ctx) {
+-            int32_t n_copied    = 0;
+-            int32_t min_cp_lpos = std::numeric_limits<int32_t>::max();
+-            int32_t max_cp_lpos = -1;
+-            for (uint32_t i = 0; i < cells.size(); ++i) {
+-                if (!cells.is_empty(i) && cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id_src)) {
+-                    const int32_t lp = sealkv_cell_pos[s0][i] >= 0 ? sealkv_cell_pos[s0][i] : (int32_t) i;
+-                    min_cp_lpos = std::min(min_cp_lpos, lp);
+-                    max_cp_lpos = std::max(max_cp_lpos, lp);
+-                    ++n_copied;
+-                }
+-            }
+-            if (n_copied == 0) {
+-                // Empty copy range: leave destination cells and SealKV slot completely untouched.
+-                return;
+-            }
+-            const int32_t copy_len = max_cp_lpos + 1;
+-            bool dst_has_extra = false;
+-            for (uint32_t i = 0; i < cells.size(); ++i) {
+-                if (!cells.is_empty(i) && cells.seq_has(i, seq_id_dst) &&
+-                    !(cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id_src))) {
+-                    dst_has_extra = true;
+-                    break;
+-                }
+-            }
+-            if (min_cp_lpos != 0 || copy_len != n_copied || dst_has_extra ||
+-                !ggml_sealkv_can_truncate(sealkv_ctx, seq_id_src, copy_len) ||
+-                !ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len)) {
+-                LLAMA_LOG_ERROR("%s: SealKV rejected unsafe seq_cp(%d -> %d, [%d, %d)): copied=%d, range=[%d,%d], dst_extra=%d\n",
+-                        __func__, seq_id_src, seq_id_dst, p0, p1, n_copied, min_cp_lpos, max_cp_lpos, (int) dst_has_extra);
+-                return;
+-            }
+-            for (uint32_t i = 0; i < cells.size(); ++i) {
+-                if (!cells.pos_in(i, p0, p1)) {
+-                    continue;
+-                }
+-                if (cells.seq_has(i, seq_id_src)) {
+-                    cells.seq_add(i, seq_id_dst);
+-                }
+-            }
+-            sealkv_seq_len[seq_id_dst] = copy_len;
+-            return;
++    if (s0 == s1) {
++        if (seq_id_src == seq_id_dst) {
++            return true;
+         }
+-
+         for (uint32_t i = 0; i < cells.size(); ++i) {
+-            if (!cells.pos_in(i, p0, p1)) {
+-                continue;
+-            }
+-
+-            if (cells.seq_has(i, seq_id_src)) {
++            if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id_src)) {
+                 cells.seq_add(i, seq_id_dst);
+             }
+         }
+-
+-        return;
+-    }
+-
+-    // cross-stream sequence copies require to copy the actual buffer data
+-
+-    bool is_full = true;
+-
+-    if (p0 > 0 && p0 + 1 < (int) get_size()) {
+-        is_full = false;
+-    }
+-
+-    if (p1 > 0 && p1 + 1 < (int) get_size()) {
+-        is_full = false;
++        return true;
+     }
+ 
+-    GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
++    // SealKV already verified full coverage against the live source cells above.
++    if (!sealkv_ctx) {
++        bool is_full = true;
+ 
+-    if (sealkv_ctx) {
+-        int32_t n_copied    = 0;
+-        int32_t min_cp_lpos = std::numeric_limits<int32_t>::max();
+-        int32_t max_cp_lpos = -1;
+-        for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
+-            if (!v_cells[s0].is_empty(i) && v_cells[s0].seq_has(i, seq_id_src)) {
+-                const int32_t lp = sealkv_cell_pos[s0][i] >= 0 ? sealkv_cell_pos[s0][i] : (int32_t) i;
+-                min_cp_lpos = std::min(min_cp_lpos, lp);
+-                max_cp_lpos = std::max(max_cp_lpos, lp);
+-                ++n_copied;
+-            }
++        if (p0 > 0 && p0 + 1 < (int) get_size()) {
++            is_full = false;
+         }
+-        if (n_copied == 0) {
+-            return;
+-        }
+-        const int32_t copy_len = max_cp_lpos + 1;
+-        if (min_cp_lpos != 0 || copy_len != n_copied ||
+-            !ggml_sealkv_can_truncate(sealkv_ctx, seq_id_src, copy_len) ||
+-            !ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len)) {
+-            LLAMA_LOG_ERROR("%s: SealKV rejected unsafe cross-stream seq_cp(%d -> %d): copied=%d, range=[%d,%d]\n",
+-                    __func__, seq_id_src, seq_id_dst, n_copied, min_cp_lpos, max_cp_lpos);
+-            return;
++
++        if (p1 > 0 && p1 + 1 < (int) get_size()) {
++            is_full = false;
+         }
++
++        GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
+     }
+ 
+     // enqueue the copy operation - the buffer copy will be performed during the next update
+@@ -873,21 +850,13 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+ 
+     if (sealkv_ctx) {
+         sealkv_cell_pos[s1].assign(v_cells[s1].size(), -1);
+-        int32_t copy_len = 0;
+-        for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
+-            if (v_cells[s0].seq_has(i, seq_id_src)) {
++        for (uint32_t i = 0; i < cells.size(); ++i) {
++            if (cells.seq_has(i, seq_id_src)) {
+                 sealkv_cell_pos[s1][i] = sealkv_cell_pos[s0][i];
+-                if (sealkv_cell_pos[s1][i] >= 0) {
+-                    copy_len = std::max(copy_len, sealkv_cell_pos[s1][i] + 1);
+-                }
+             }
+         }
+-        sealkv_seq_len[seq_id_dst] = copy_len;
+     }
+-
+-    //for (uint32_t s = 0; s < n_stream; ++s) {
+-    //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
+-    //}
++    return true;
+ }
+ 
+ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 0b99be42119c58bae58e0110a8841fe779661109..4e3a548e0e94a072edd88a59f12c3f31461b0eb7 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -246,6 +246,9 @@ public:
+     std::vector<ggml_tensor *> get_k_rot() const;
+     std::vector<ggml_tensor *> get_v_rot() const;
+ 
++    // Compound caches must not advance other memories if SealKV rejects the operation.
++    bool seq_rm_with_peer(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_memory_i * peer);
++    bool seq_cp_checked(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1, bool require_full);
+     bool has_sealkv() const { return sealkv_ctx != nullptr; }
+     bool is_sealkv_layer(int32_t il) const {
+         return sealkv_ctx != nullptr && il >= 0 && (size_t) il < sealkv_layers.size() && sealkv_layers[il];
+@@ -353,6 +356,8 @@ private:
+     // model layer id -> KV cache layer id
+     std::unordered_map<int32_t, int32_t> map_layer_ids;
+ 
++    friend struct sealkv_test_access;
++
+     // SealKV compressed CUDA KV cache (optional, CUDA SM80+)
+     int32_t                           sealkv_mode = 0;
+     ggml_sealkv_ctx *                 sealkv_ctx  = nullptr;
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index e6f3d306fb6075bf6b726c2f9c14f30dcf791faf..f8b38f139f5faf7b82f70343a87bc96a5f04d7c0 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -148,6 +148,9 @@ void llama_memory_hybrid::clear(bool data) {
+ }
+ 
+ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
++    if (mem_attn->has_sealkv()) {
++        return mem_attn->seq_rm_with_peer(seq_id, p0, p1, mem_recr.get());
++    }
+     // Try removing from the recurrent cache first since it may fail. If it does
+     // fail, the cache will not have been mutated.
+     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
+@@ -157,8 +160,22 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+ }
+ 
+ void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+-    mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++    // A recurrent copy aliases the final state, irrespective of the requested range.
++    if (mem_attn->has_sealkv()) {
++        if ((size_t) seq_id_src >= mem_recr->cells.size() || (size_t) seq_id_dst >= mem_recr->cells.size() ||
++            (size_t) seq_id_src >= mem_recr->rs_idx.size() || (size_t) seq_id_dst >= mem_recr->rs_idx.size() ||
++            mem_recr->cells[seq_id_src].tail < 0 ||
++            mem_recr->seq_pos_max(seq_id_src) != mem_attn->seq_pos_max(seq_id_src)) {
++            return;
++        }
++    }
++    if (!mem_attn->seq_cp_checked(seq_id_src, seq_id_dst, p0, p1, true)) {
++        return;
++    }
+     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++    if (mem_attn->has_sealkv()) {
++        mem_recr->set_rs_idx(seq_id_dst, mem_recr->rs_idx[seq_id_src]);
++    }
+ }
+ 
+ void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
