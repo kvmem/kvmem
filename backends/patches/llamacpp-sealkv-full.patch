@@ -11,7 +11,7 @@ index b6fa2a7..e130550 100644
      if (has_draft) {
          // default to global devices value
 diff --git a/ggml/include/ggml-sealkv.h b/ggml/include/ggml-sealkv.h
-index 592f85b..6be0dce 100644
+index 592f85b..9861360 100644
 --- a/ggml/include/ggml-sealkv.h
 +++ b/ggml/include/ggml-sealkv.h
 @@ -10,7 +10,7 @@
@@ -23,7 +23,7 @@ index 592f85b..6be0dce 100644
  enum ggml_sealkv_mode {
      GGML_SEALKV_NONE  = 0,
      GGML_SEALKV_SK4V4 = 1, // 4-bit sealed K, 4-bit sealed V
-@@ -25,13 +25,33 @@ struct ggml_sealkv_ctx;
+@@ -25,13 +25,36 @@ struct ggml_sealkv_ctx;
  
  struct ggml_sealkv_backend_ops {
      bool (*is_available)(int device);
@@ -56,10 +56,13 @@ index 592f85b..6be0dce 100644
 +    size_t (*layer_state_size)(const struct ggml_sealkv_ctx * ctx, int il, int slot, bool is_v);
 +    bool (*layer_state_write)(const struct ggml_sealkv_ctx * ctx, int il, int slot, bool is_v, void * dst, size_t size);
 +    bool (*layer_state_read)(struct ggml_sealkv_ctx * ctx, int il, int slot, bool is_v, const void * src, size_t size);
++    size_t (*layer_state_size_slots)(const struct ggml_sealkv_ctx * ctx, int il, int n_slots, const int32_t * slots, bool is_v);
++    bool (*layer_state_write_slots)(const struct ggml_sealkv_ctx * ctx, int il, int n_slots, const int32_t * slots, bool is_v, void * dst, size_t size);
++    bool (*layer_state_read_slots)(struct ggml_sealkv_ctx * ctx, int il, int override_slot, bool is_v, const void * src, size_t size);
      bool (*forward_cuda)(
              struct ggml_sealkv_ctx * ctx,
              int                      il,
-@@ -63,25 +83,71 @@ GGML_API const char * ggml_sealkv_mode_name(int mode);
+@@ -63,25 +86,94 @@ GGML_API const char * ggml_sealkv_mode_name(int mode);
  // Parses "sk4v4" / "sk4v2" / "sk2v2" / "none" (returns -1 on unknown).
  GGML_API int ggml_sealkv_mode_from_name(const char * name);
  
@@ -131,6 +134,29 @@ index 592f85b..6be0dce 100644
 +        const void *             src,
 +        size_t                   size);
 +
++// Multi-slot CoW-preserving per-layer state serialization (deduplicates shared physical pages).
++GGML_API size_t ggml_sealkv_layer_state_size_slots(
++        const struct ggml_sealkv_ctx * ctx,
++        int                            il,
++        int                            n_slots,
++        const int32_t *                slots,
++        bool                           is_v);
++GGML_API bool   ggml_sealkv_layer_state_write_slots(
++        const struct ggml_sealkv_ctx * ctx,
++        int                            il,
++        int                            n_slots,
++        const int32_t *                slots,
++        bool                           is_v,
++        void *                         dst,
++        size_t                         size);
++GGML_API bool   ggml_sealkv_layer_state_read_slots(
++        struct ggml_sealkv_ctx * ctx,
++        int                      il,
++        int                      override_slot,
++        bool                     is_v,
++        const void *             src,
++        size_t                   size);
++
  // Attaches SealKV metadata and device positions tensor to a GGML_OP_FLASH_ATTN_EXT node.
  GGML_API void ggml_flash_attn_ext_set_sealkv(
          struct ggml_tensor     * a,
@@ -152,7 +178,7 @@ index 552a8c8..6051ec8 100644
      const ggml_tensor * K   = dst->src[1];
      const ggml_tensor * V   = dst->src[2];
 diff --git a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
-index cad3fd5..81cba34 100644
+index cad3fd5..1240b6b 100644
 --- a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 +++ b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 @@ -1,5 +1,6 @@
@@ -162,7 +188,7 @@ index cad3fd5..81cba34 100644
  
  #include "ggml-sealkv.h"
  
-@@ -26,10 +27,25 @@ namespace {
+@@ -26,10 +27,46 @@ namespace {
  using namespace ninfer;
  using namespace ninfer::ops::sealed;
  
@@ -176,6 +202,8 @@ index cad3fd5..81cba34 100644
 +constexpr int32_t  kPromptMaximumSplits = 8;
 +constexpr uint32_t kStateMagic          = 0x53564B53u; // "SKVS"
 +constexpr uint32_t kStateVersion        = 1u;
++constexpr uint32_t kMultiStateMagic     = 0x32564B53u; // "SKV2"
++constexpr uint32_t kMultiStateVersion   = 2u;
 +
 +struct SealKvLayerStateHeader {
 +    uint32_t magic;
@@ -188,11 +216,30 @@ index cad3fd5..81cba34 100644
 +    int32_t  is_v;
 +};
 +
++struct SealKvMultiLayerHeader {
++    uint32_t magic;
++    uint32_t version;
++    int32_t  mode;
++    int32_t  head_dim;
++    int32_t  kv_heads;
++    int32_t  is_v;
++    int32_t  n_slots;
++    int32_t  n_unique_pages;
++};
++
++struct SealKvSlotStateDesc {
++    int32_t slot_id;
++    int32_t sealed_upto;
++    int32_t max_edge_page;
++};
++
 +static_assert(sizeof(SealKvLayerStateHeader) == 32, "SealKvLayerStateHeader size mismatch");
++static_assert(sizeof(SealKvMultiLayerHeader) == 32, "SealKvMultiLayerHeader size mismatch");
++static_assert(sizeof(SealKvSlotStateDesc)    == 12, "SealKvSlotStateDesc size mismatch");
  
  KvCacheStorage mode_to_storage(int mode) {
      switch (mode) {
-@@ -49,6 +65,15 @@ RowType to_row_type(int t) {
+@@ -49,6 +86,15 @@ RowType to_row_type(int t) {
      }
  }
  
@@ -208,7 +255,7 @@ index cad3fd5..81cba34 100644
  __global__ void bf16_to_f32_kernel(const __nv_bfloat16 * __restrict__ src,
                                     float * __restrict__ dst,
                                     int64_t n) {
-@@ -72,7 +97,6 @@ struct BumpWorkspace {
+@@ -72,7 +118,6 @@ struct BumpWorkspace {
              ptr = nullptr;
              cap = 0;
          }
@@ -216,7 +263,7 @@ index cad3fd5..81cba34 100644
          const size_t alloc_bytes = ((needed + needed / 4 + 255) / 256) * 256;
          CUDA_CHECK(cudaMalloc(&ptr, alloc_bytes));
          cap = alloc_bytes;
-@@ -94,53 +118,604 @@ struct BumpWorkspace {
+@@ -94,53 +139,604 @@ struct BumpWorkspace {
  };
  
  struct LayerState {
@@ -847,7 +894,7 @@ index cad3fd5..81cba34 100644
  static bool cuda_sealkv_is_available(int device) {
      int count = 0;
      if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) { return false; }
-@@ -152,23 +727,33 @@ static bool cuda_sealkv_is_available(int device) {
+@@ -152,23 +748,33 @@ static bool cuda_sealkv_is_available(int device) {
      return major >= 8;
  }
  
@@ -890,7 +937,7 @@ index cad3fd5..81cba34 100644
          ctx->layers.resize(static_cast<size_t>(n_layers));
  
          int sms = 0;
-@@ -176,14 +761,21 @@ static ggml_sealkv_ctx * cuda_sealkv_create(int device, int mode, int n_layers,
+@@ -176,14 +782,21 @@ static ggml_sealkv_ctx * cuda_sealkv_create(int device, int mode, int n_layers,
              ctx->sm_count = sms;
          }
  
@@ -918,7 +965,7 @@ index cad3fd5..81cba34 100644
          return nullptr;
      }
  }
-@@ -192,6 +784,14 @@ static void cuda_sealkv_destroy(ggml_sealkv_ctx * ctx) {
+@@ -192,6 +805,14 @@ static void cuda_sealkv_destroy(ggml_sealkv_ctx * ctx) {
      delete ctx;
  }
  
@@ -933,7 +980,7 @@ index cad3fd5..81cba34 100644
  static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_dim, int n_kv_heads) {
      if (!ctx || il < 0 || il >= ctx->n_layers) { return false; }
      if (head_dim != 128 && head_dim != 256) { return false; }
-@@ -203,23 +803,25 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
+@@ -203,23 +824,25 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
  
          const size_t k_page_bytes = static_cast<size_t>(sealed_kv_row_bytes(ctx->format.key_bits, head_dim)) * kPagedKVPageSize * n_kv_heads;
          const size_t v_page_bytes = static_cast<size_t>(sealed_kv_row_bytes(ctx->format.value_bits, head_dim)) * kPagedKVPageSize * n_kv_heads;
@@ -972,16 +1019,15 @@ index cad3fd5..81cba34 100644
          return true;
      } catch (const std::exception & e) {
          std::fprintf(stderr, "ggml_sealkv_register_layer(il=%d) failed: %s\n", il, e.what());
-@@ -227,27 +829,155 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
+@@ -227,27 +850,167 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
      }
  }
  
 -static void cuda_sealkv_reset(ggml_sealkv_ctx * ctx, int32_t keep_tokens) {
-+static bool cuda_sealkv_can_truncate(const ggml_sealkv_ctx * ctx, int slot, int32_t keep_tokens) {
++static bool can_truncate_locked(const ggml_sealkv_ctx * ctx, int slot, int32_t keep_tokens) {
 +    if (!ctx || keep_tokens <= 64) {
 +        return true;
 +    }
-+    std::lock_guard<std::mutex> lock(ctx->mu);
 +    const int s_begin = slot < 0 ? 0 : slot;
 +    const int s_end   = slot < 0 ? ctx->n_slots : slot + 1;
 +    if (s_begin < 0 || s_end > ctx->n_slots) { return false; }
@@ -1001,6 +1047,14 @@ index cad3fd5..81cba34 100644
 +        }
 +    }
 +    return true;
++}
++
++static bool cuda_sealkv_can_truncate(const ggml_sealkv_ctx * ctx, int slot, int32_t keep_tokens) {
++    if (!ctx || keep_tokens <= 64) {
++        return true;
++    }
++    std::lock_guard<std::mutex> lock(ctx->mu);
++    return can_truncate_locked(ctx, slot, keep_tokens);
 +}
 +
 +static void cuda_sealkv_reset_slot(ggml_sealkv_ctx * ctx, int slot, int32_t keep_tokens) {
@@ -1036,15 +1090,6 @@ index cad3fd5..81cba34 100644
 +    }
 +    if (full_clear) {
 +        cudaStreamSynchronize(nullptr);
-+    }
-+}
-+
-+static bool cuda_sealkv_copy_slot(ggml_sealkv_ctx * ctx, int src_slot, int dst_slot, int32_t keep_tokens) {
-+    if (!ctx || src_slot < 0 || src_slot >= ctx->n_slots || dst_slot < 0 || dst_slot >= ctx->n_slots) {
-+        return false;
-+    }
-+    if (src_slot == dst_slot) {
-+        return true;
      }
 -    for (auto & l : ctx->layers) {
 -        if (!l.registered) { continue; }
@@ -1053,7 +1098,21 @@ index cad3fd5..81cba34 100644
 -            const size_t edge_bytes = static_cast<size_t>(sealed_kv_edge_role_bytes(l.head_dim, l.kv_heads));
 -            if (l.key_edges)   { cudaMemsetAsync(l.key_edges,   0, edge_bytes, nullptr); }
 -            if (l.value_edges) { cudaMemsetAsync(l.value_edges, 0, edge_bytes, nullptr); }
++}
++
++static bool cuda_sealkv_copy_slot(ggml_sealkv_ctx * ctx, int src_slot, int dst_slot, int32_t keep_tokens) {
++    if (!ctx || src_slot < 0 || src_slot >= ctx->n_slots || dst_slot < 0 || dst_slot >= ctx->n_slots) {
++        return false;
++    }
++    if (src_slot == dst_slot) {
++        return true;
++    }
 +    std::lock_guard<std::mutex> lock(ctx->mu);
++    if (keep_tokens >= 0 && !can_truncate_locked(ctx, src_slot, keep_tokens)) {
++        std::fprintf(stderr, "ggml_sealkv_copy_slot(%d -> %d, keep=%d): required edge pages overwritten in ring\n",
++                     src_slot, dst_slot, keep_tokens);
++        return false;
++    }
 +    try {
 +        CUDA_CHECK(cudaSetDevice(ctx->device));
 +        CUDA_CHECK(cudaDeviceSynchronize());
@@ -1138,7 +1197,7 @@ index cad3fd5..81cba34 100644
  }
  
  static size_t cuda_sealkv_layer_k_bytes(const ggml_sealkv_ctx * ctx, int il) {
-@@ -260,6 +990,127 @@ static size_t cuda_sealkv_layer_v_bytes(const ggml_sealkv_ctx * ctx, int il) {
+@@ -260,6 +1023,401 @@ static size_t cuda_sealkv_layer_v_bytes(const ggml_sealkv_ctx * ctx, int il) {
      return ctx->layers[static_cast<size_t>(il)].v_bytes;
  }
  
@@ -1263,10 +1322,284 @@ index cad3fd5..81cba34 100644
 +    }
 +}
 +
++static size_t cuda_sealkv_layer_state_size_slots(
++        const ggml_sealkv_ctx * ctx,
++        int                     il,
++        int                     n_slots,
++        const int32_t *         slots,
++        bool                    is_v) {
++    if (!ctx || il < 0 || il >= ctx->n_layers || n_slots < 0 || (n_slots > 0 && !slots)) { return 0; }
++    std::lock_guard<std::mutex> lock(ctx->mu);
++    const auto & l = ctx->layers[static_cast<size_t>(il)];
++    if (!l.registered) { return 0; }
++
++    std::vector<uint8_t> phys_seen(static_cast<size_t>(ctx->total_pages), 0);
++    size_t total_uid_entries = 0;
++    size_t unique_pages      = 0;
++    for (int i = 0; i < n_slots; ++i) {
++        const int32_t s = slots[i];
++        if (s < 0 || s >= ctx->n_slots) { return 0; }
++        const int32_t n_sealed = std::max<int32_t>(0, l.sealed_upto[static_cast<size_t>(s)]);
++        total_uid_entries += static_cast<size_t>(n_sealed);
++        for (int32_t p = 1; p <= n_sealed; ++p) {
++            const int32_t phys = table_entry_const(ctx, s, p);
++            if (phys < 0 || phys >= ctx->total_pages) { return 0; }
++            if (!phys_seen[static_cast<size_t>(phys)]) {
++                phys_seen[static_cast<size_t>(phys)] = 1;
++                ++unique_pages;
++            }
++        }
++    }
++    const int    bits       = is_v ? ctx->format.value_bits : ctx->format.key_bits;
++    const size_t page_bytes = static_cast<size_t>(sealed_kv_row_bytes(bits, l.head_dim)) * kPagedKVPageSize * l.kv_heads;
++    const size_t edge_bytes = static_cast<size_t>(sealed_kv_edge_role_bytes(l.head_dim, l.kv_heads));
++    return sizeof(SealKvMultiLayerHeader) +
++           static_cast<size_t>(n_slots) * sizeof(SealKvSlotStateDesc) +
++           total_uid_entries * sizeof(int32_t) +
++           unique_pages * page_bytes +
++           static_cast<size_t>(n_slots) * edge_bytes;
++}
++
++static bool cuda_sealkv_layer_state_write_slots(
++        const ggml_sealkv_ctx * ctx,
++        int                     il,
++        int                     n_slots,
++        const int32_t *         slots,
++        bool                    is_v,
++        void *                  dst,
++        size_t                  size) {
++    if (!ctx || !dst || il < 0 || il >= ctx->n_layers || n_slots < 0 || (n_slots > 0 && !slots)) { return false; }
++    std::lock_guard<std::mutex> lock(ctx->mu);
++    const auto & l = ctx->layers[static_cast<size_t>(il)];
++    if (!l.registered) { return false; }
++
++    std::vector<int32_t>             phys_to_uid(static_cast<size_t>(ctx->total_pages), -1);
++    std::vector<int32_t>             unique_phys;
++    std::vector<SealKvSlotStateDesc> descs;
++    std::vector<int32_t>             all_uids;
++    descs.reserve(static_cast<size_t>(n_slots));
++
++    for (int i = 0; i < n_slots; ++i) {
++        const int32_t s = slots[i];
++        if (s < 0 || s >= ctx->n_slots) { return false; }
++        const int32_t n_sealed = std::max<int32_t>(0, l.sealed_upto[static_cast<size_t>(s)]);
++        descs.push_back({s, n_sealed, l.max_edge_page[static_cast<size_t>(s)]});
++        for (int32_t p = 1; p <= n_sealed; ++p) {
++            const int32_t phys = table_entry_const(ctx, s, p);
++            if (phys < 0 || phys >= ctx->total_pages) { return false; }
++            int32_t uid = phys_to_uid[static_cast<size_t>(phys)];
++            if (uid < 0) {
++                uid = static_cast<int32_t>(unique_phys.size());
++                phys_to_uid[static_cast<size_t>(phys)] = uid;
++                unique_phys.push_back(phys);
++            }
++            all_uids.push_back(uid);
++        }
++    }
++
++    const int    bits       = is_v ? ctx->format.value_bits : ctx->format.key_bits;
++    const size_t page_bytes = static_cast<size_t>(sealed_kv_row_bytes(bits, l.head_dim)) * kPagedKVPageSize * l.kv_heads;
++    const size_t edge_bytes = static_cast<size_t>(sealed_kv_edge_role_bytes(l.head_dim, l.kv_heads));
++    const size_t needed     = sizeof(SealKvMultiLayerHeader) +
++                              descs.size() * sizeof(SealKvSlotStateDesc) +
++                              all_uids.size() * sizeof(int32_t) +
++                              unique_phys.size() * page_bytes +
++                              static_cast<size_t>(n_slots) * edge_bytes;
++    if (size < needed) { return false; }
++
++    try {
++        CUDA_CHECK(cudaSetDevice(ctx->device));
++        SealKvMultiLayerHeader hdr{};
++        hdr.magic          = kMultiStateMagic;
++        hdr.version        = kMultiStateVersion;
++        hdr.mode           = ctx->mode;
++        hdr.head_dim       = l.head_dim;
++        hdr.kv_heads       = l.kv_heads;
++        hdr.is_v           = is_v ? 1 : 0;
++        hdr.n_slots        = n_slots;
++        hdr.n_unique_pages = static_cast<int32_t>(unique_phys.size());
++
++        auto * out = static_cast<uint8_t *>(dst);
++        std::memcpy(out, &hdr, sizeof(hdr));
++        out += sizeof(hdr);
++        if (!descs.empty()) {
++            std::memcpy(out, descs.data(), descs.size() * sizeof(SealKvSlotStateDesc));
++            out += descs.size() * sizeof(SealKvSlotStateDesc);
++        }
++        if (!all_uids.empty()) {
++            std::memcpy(out, all_uids.data(), all_uids.size() * sizeof(int32_t));
++            out += all_uids.size() * sizeof(int32_t);
++        }
++
++        const uint8_t * page_pool = is_v ? l.value_pages : l.key_pages;
++        const uint8_t * edge_pool = is_v ? l.value_edges : l.key_edges;
++        for (int32_t phys : unique_phys) {
++            CUDA_CHECK(cudaMemcpy(out, page_pool + static_cast<size_t>(phys) * page_bytes, page_bytes, cudaMemcpyDeviceToHost));
++            out += page_bytes;
++        }
++        for (const auto & d : descs) {
++            CUDA_CHECK(cudaMemcpy(out, edge_pool + static_cast<size_t>(d.slot_id) * edge_bytes, edge_bytes, cudaMemcpyDeviceToHost));
++            out += edge_bytes;
++        }
++        return true;
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "ggml_sealkv_layer_state_write_slots(il=%d, is_v=%d) failed: %s\n",
++                     il, (int) is_v, e.what());
++        return false;
++    }
++}
++
++static bool cuda_sealkv_layer_state_read_slots(
++        ggml_sealkv_ctx * ctx,
++        int               il,
++        int               override_slot,
++        bool              is_v,
++        const void *      src,
++        size_t            size) {
++    if (!ctx || !src || il < 0 || il >= ctx->n_layers || size < sizeof(SealKvMultiLayerHeader)) { return false; }
++    std::lock_guard<std::mutex> lock(ctx->mu);
++    auto & l = ctx->layers[static_cast<size_t>(il)];
++    if (!l.registered) { return false; }
++
++    SealKvMultiLayerHeader hdr{};
++    std::memcpy(&hdr, src, sizeof(hdr));
++    if (hdr.magic != kMultiStateMagic || hdr.version != kMultiStateVersion ||
++        hdr.mode != ctx->mode || hdr.head_dim != l.head_dim || hdr.kv_heads != l.kv_heads ||
++        hdr.is_v != (is_v ? 1 : 0) ||
++        hdr.n_slots < 0 || hdr.n_slots > ctx->n_slots ||
++        hdr.n_unique_pages < 0 || hdr.n_unique_pages > ctx->total_pages) {
++        std::fprintf(stderr, "ggml_sealkv_layer_state_read_slots: invalid header (il=%d, mode=%d vs %d, slots=%d, uniq=%d)\n",
++                     il, hdr.mode, ctx->mode, hdr.n_slots, hdr.n_unique_pages);
++        return false;
++    }
++    if (override_slot >= 0 && (override_slot >= ctx->n_slots || hdr.n_slots > 1)) {
++        return false;
++    }
++
++    const size_t desc_bytes = static_cast<size_t>(hdr.n_slots) * sizeof(SealKvSlotStateDesc);
++    if (size < sizeof(hdr) + desc_bytes) { return false; }
++    const auto * in = static_cast<const uint8_t *>(src) + sizeof(hdr);
++
++    std::vector<SealKvSlotStateDesc> descs(static_cast<size_t>(hdr.n_slots));
++    if (desc_bytes > 0) {
++        std::memcpy(descs.data(), in, desc_bytes);
++        in += desc_bytes;
++    }
++
++    std::vector<int32_t> dst_slots(static_cast<size_t>(hdr.n_slots));
++    std::vector<uint8_t> slot_seen(static_cast<size_t>(ctx->n_slots), 0);
++    size_t total_uid_entries = 0;
++    for (int i = 0; i < hdr.n_slots; ++i) {
++        const int32_t ds = override_slot >= 0 ? override_slot : descs[static_cast<size_t>(i)].slot_id;
++        if (ds < 0 || ds >= ctx->n_slots || slot_seen[static_cast<size_t>(ds)] ||
++            descs[static_cast<size_t>(i)].sealed_upto < 0 ||
++            descs[static_cast<size_t>(i)].sealed_upto >= ctx->pages_per_slot) {
++            return false;
++        }
++        slot_seen[static_cast<size_t>(ds)] = 1;
++        dst_slots[static_cast<size_t>(i)]  = ds;
++        total_uid_entries += static_cast<size_t>(descs[static_cast<size_t>(i)].sealed_upto);
++    }
++
++    const int    bits       = is_v ? ctx->format.value_bits : ctx->format.key_bits;
++    const size_t page_bytes = static_cast<size_t>(sealed_kv_row_bytes(bits, l.head_dim)) * kPagedKVPageSize * l.kv_heads;
++    const size_t edge_bytes = static_cast<size_t>(sealed_kv_edge_role_bytes(l.head_dim, l.kv_heads));
++    const size_t uid_bytes  = total_uid_entries * sizeof(int32_t);
++    const size_t expected   = sizeof(hdr) + desc_bytes + uid_bytes +
++                              static_cast<size_t>(hdr.n_unique_pages) * page_bytes +
++                              static_cast<size_t>(hdr.n_slots) * edge_bytes;
++    if (size != expected) {
++        std::fprintf(stderr, "ggml_sealkv_layer_state_read_slots: size mismatch (%zu != %zu)\n", size, expected);
++        return false;
++    }
++
++    std::vector<int32_t> all_uids(total_uid_entries);
++    if (uid_bytes > 0) {
++        std::memcpy(all_uids.data(), in, uid_bytes);
++        in += uid_bytes;
++    }
++
++    // Group (dst_slot, logical_page) references by unique page ID so CoW sharing & refcounts are reconstructed identically.
++    std::vector<std::vector<std::pair<int32_t, int32_t>>> uid_owners(static_cast<size_t>(hdr.n_unique_pages));
++    size_t uid_cursor = 0;
++    for (int i = 0; i < hdr.n_slots; ++i) {
++        const int32_t ds       = dst_slots[static_cast<size_t>(i)];
++        const int32_t n_sealed = descs[static_cast<size_t>(i)].sealed_upto;
++        for (int32_t p = 1; p <= n_sealed; ++p) {
++            const int32_t uid = all_uids[uid_cursor++];
++            if (uid < 0 || uid >= hdr.n_unique_pages) { return false; }
++            uid_owners[static_cast<size_t>(uid)].emplace_back(ds, p);
++        }
++    }
++
++    try {
++        CUDA_CHECK(cudaSetDevice(ctx->device));
++        uint8_t * page_pool = is_v ? l.value_pages : l.key_pages;
++        uint8_t * edge_pool = is_v ? l.value_edges : l.key_edges;
++
++        for (int32_t uid = 0; uid < hdr.n_unique_pages; ++uid) {
++            const auto & owners = uid_owners[static_cast<size_t>(uid)];
++            if (owners.empty()) { return false; }
++
++            // Check whether an earlier layer/role already allocated the shared physical page for this exact group.
++            const int32_t first_phys = table_entry_const(ctx, owners[0].first, owners[0].second);
++            bool already_mapped = first_phys >= 0 && first_phys < ctx->total_pages;
++            if (already_mapped) {
++                for (const auto & [ds, p] : owners) {
++                    if (table_entry_const(ctx, ds, p) != first_phys) {
++                        already_mapped = false;
++                        break;
++                    }
++                }
++                if (already_mapped && ctx->page_refcnt[static_cast<size_t>(first_phys)] != static_cast<int32_t>(owners.size())) {
++                    already_mapped = false;
++                }
++            }
++
++            int32_t target_phys = first_phys;
++            if (!already_mapped) {
++                if (ctx->free_pages.empty()) {
++                    std::fprintf(stderr, "ggml_sealkv_layer_state_read_slots: physical page pool exhausted (total_pages=%d, uid=%d/%d)\n",
++                                 ctx->total_pages, uid, hdr.n_unique_pages);
++                    return false;
++                }
++                target_phys = ctx->free_pages.back();
++                ctx->free_pages.pop_back();
++                ctx->page_refcnt[static_cast<size_t>(target_phys)] = 0;
++                for (const auto & [ds, p] : owners) {
++                    int32_t & e = table_entry(ctx, ds, p);
++                    if (e >= 0 && --ctx->page_refcnt[static_cast<size_t>(e)] == 0) {
++                        ctx->free_pages.push_back(e);
++                    }
++                    e = target_phys;
++                    ctx->page_refcnt[static_cast<size_t>(target_phys)]++;
++                    ctx->slot_table_dirty[static_cast<size_t>(ds)] = 1;
++                }
++            }
++
++            CUDA_CHECK(cudaMemcpy(page_pool + static_cast<size_t>(target_phys) * page_bytes, in, page_bytes, cudaMemcpyHostToDevice));
++            in += page_bytes;
++        }
++
++        for (int i = 0; i < hdr.n_slots; ++i) {
++            const int32_t ds = dst_slots[static_cast<size_t>(i)];
++            CUDA_CHECK(cudaMemcpy(edge_pool + static_cast<size_t>(ds) * edge_bytes, in, edge_bytes, cudaMemcpyHostToDevice));
++            in += edge_bytes;
++            l.sealed_upto[static_cast<size_t>(ds)]   = descs[static_cast<size_t>(i)].sealed_upto;
++            l.max_edge_page[static_cast<size_t>(ds)] = descs[static_cast<size_t>(i)].max_edge_page;
++        }
++        return true;
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "ggml_sealkv_layer_state_read_slots(il=%d, is_v=%d) failed: %s\n",
++                     il, (int) is_v, e.what());
++        return false;
++    }
++}
++
  static bool cuda_sealkv_forward_cuda(
          ggml_sealkv_ctx * ctx,
          int               il,
-@@ -284,177 +1135,92 @@ static bool cuda_sealkv_forward_cuda(
+@@ -284,177 +1442,92 @@ static bool cuda_sealkv_forward_cuda(
      std::lock_guard<std::mutex> lock(ctx->mu);
      try {
          const cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
@@ -1521,7 +1854,7 @@ index cad3fd5..81cba34 100644
          return true;
      } catch (const std::exception & e) {
          std::fprintf(stderr, "ggml_sealkv_forward_cuda(il=%d, w=%d, pos=%d) failed: %s\n",
-@@ -500,15 +1266,25 @@ int current_device_compute_capability() {
+@@ -500,15 +1573,28 @@ int current_device_compute_capability() {
  
  extern "C" const struct ggml_sealkv_backend_ops * ggml_sealkv_cuda_get_ops(void) {
      static const struct ggml_sealkv_backend_ops ops = {
@@ -1549,15 +1882,18 @@ index cad3fd5..81cba34 100644
 +        /* .sync               = */ cuda_sealkv_sync,
 +        /* .layer_k_bytes     = */ cuda_sealkv_layer_k_bytes,
 +        /* .layer_v_bytes     = */ cuda_sealkv_layer_v_bytes,
-+        /* .layer_state_size  = */ cuda_sealkv_layer_state_size,
-+        /* .layer_state_write = */ cuda_sealkv_layer_state_write,
-+        /* .layer_state_read  = */ cuda_sealkv_layer_state_read,
-+        /* .forward_cuda      = */ cuda_sealkv_forward_cuda,
++        /* .layer_state_size        = */ cuda_sealkv_layer_state_size,
++        /* .layer_state_write       = */ cuda_sealkv_layer_state_write,
++        /* .layer_state_read        = */ cuda_sealkv_layer_state_read,
++        /* .layer_state_size_slots  = */ cuda_sealkv_layer_state_size_slots,
++        /* .layer_state_write_slots = */ cuda_sealkv_layer_state_write_slots,
++        /* .layer_state_read_slots  = */ cuda_sealkv_layer_state_read_slots,
++        /* .forward_cuda            = */ cuda_sealkv_forward_cuda,
      };
      return &ops;
  }
 diff --git a/ggml/src/ggml-sealkv.c b/ggml/src/ggml-sealkv.c
-index 32f1aeb..d8cf64e 100644
+index 32f1aeb..c760d22 100644
 --- a/ggml/src/ggml-sealkv.c
 +++ b/ggml/src/ggml-sealkv.c
 @@ -33,7 +33,19 @@ int ggml_sealkv_mode_from_name(const char * name) {
@@ -1652,7 +1988,7 @@ index 32f1aeb..d8cf64e 100644
  size_t ggml_sealkv_layer_k_bytes(const struct ggml_sealkv_ctx * ctx, int il) {
      return (ctx && g_sealkv_ops.layer_k_bytes) ? g_sealkv_ops.layer_k_bytes(ctx, il) : 0;
  }
-@@ -66,6 +124,34 @@ size_t ggml_sealkv_layer_v_bytes(const struct ggml_sealkv_ctx * ctx, int il) {
+@@ -66,6 +124,70 @@ size_t ggml_sealkv_layer_v_bytes(const struct ggml_sealkv_ctx * ctx, int il) {
      return (ctx && g_sealkv_ops.layer_v_bytes) ? g_sealkv_ops.layer_v_bytes(ctx, il) : 0;
  }
  
@@ -1681,6 +2017,42 @@ index 32f1aeb..d8cf64e 100644
 +        size_t                   size) {
 +    return (ctx && g_sealkv_ops.layer_state_read)
 +        ? g_sealkv_ops.layer_state_read(ctx, il, slot, is_v, src, size)
++        : false;
++}
++
++size_t ggml_sealkv_layer_state_size_slots(
++        const struct ggml_sealkv_ctx * ctx,
++        int                            il,
++        int                            n_slots,
++        const int32_t *                slots,
++        bool                           is_v) {
++    return (ctx && g_sealkv_ops.layer_state_size_slots)
++        ? g_sealkv_ops.layer_state_size_slots(ctx, il, n_slots, slots, is_v)
++        : 0;
++}
++
++bool ggml_sealkv_layer_state_write_slots(
++        const struct ggml_sealkv_ctx * ctx,
++        int                            il,
++        int                            n_slots,
++        const int32_t *                slots,
++        bool                           is_v,
++        void *                         dst,
++        size_t                         size) {
++    return (ctx && g_sealkv_ops.layer_state_write_slots)
++        ? g_sealkv_ops.layer_state_write_slots(ctx, il, n_slots, slots, is_v, dst, size)
++        : false;
++}
++
++bool ggml_sealkv_layer_state_read_slots(
++        struct ggml_sealkv_ctx * ctx,
++        int                      il,
++        int                      override_slot,
++        bool                     is_v,
++        const void *             src,
++        size_t                   size) {
++    return (ctx && g_sealkv_ops.layer_state_read_slots)
++        ? g_sealkv_ops.layer_state_read_slots(ctx, il, override_slot, is_v, src, size)
 +        : false;
 +}
 +
@@ -1748,7 +2120,7 @@ index 0aca733..50de8b1 100644
  };
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 55ad64e..defdfd4 100644
+index 55ad64e..ca6e7bf 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -170,8 +170,8 @@ llama_kv_cache::llama_kv_cache(
@@ -1801,16 +2173,8 @@ index 55ad64e..defdfd4 100644
  
 -bool llama_kv_cache::sealkv_can_truncate(llama_pos cur_max, llama_pos p0, llama_pos p1) const {
 -    if (!sealkv_ctx || cur_max < 0 || p0 <= 0) {
-+bool llama_kv_cache::sealkv_prepare_seq_rm(
-+        llama_seq_id           seq_id,
-+        llama_pos              p0,
-+        llama_pos              p1,
-+        bool                   logical,
-+        std::vector<int32_t> & out_keep_tokens) const {
-+    out_keep_tokens.assign(n_seq_max, -1);
-+    if (!sealkv_ctx) {
-         return true;
-     }
+-        return true;
+-    }
 -    // Reject mid-sequence deletions: SealKV requires contiguous positions [0 .. p0 - 1].
 -    if (p1 <= cur_max) {
 -        return false;
@@ -1821,8 +2185,16 @@ index 55ad64e..defdfd4 100644
 -    // raw edge window starting at max(1, p0 / 64 - 1). Reject truncation if any required raw edge
 -    // page was already overwritten by the 3-page ring so callers fall back to a clean recompute.
 -    if (p0 <= 64) {
--        return true;
--    }
++bool llama_kv_cache::sealkv_prepare_seq_rm(
++        llama_seq_id           seq_id,
++        llama_pos              p0,
++        llama_pos              p1,
++        bool                   logical,
++        std::vector<int32_t> & out_keep_tokens) const {
++    out_keep_tokens.assign(n_seq_max, -1);
++    if (!sealkv_ctx) {
+         return true;
+     }
 -    const int32_t cur_page        = (int32_t) cur_max / 64;
 -    const int32_t ring_min_live   = std::max<int32_t>(1, cur_page - 2);
 -    const int32_t needed_edge_min = std::max<int32_t>(1, (int32_t) (p0 / 64) - 1);
@@ -1879,12 +2251,12 @@ index 55ad64e..defdfd4 100644
 +        }
 +        // Reject prefix or mid-sequence deletions: SealKV requires contiguous [0 .. keep_tokens - 1].
 +        if (max_kept_lpos > min_rm_lpos) {
-+            return false;
-+        }
-+        const int32_t keep_tokens = max_kept_lpos + 1;
-+        if (!ggml_sealkv_can_truncate(sealkv_ctx, (int) s, keep_tokens)) {
              return false;
          }
++        const int32_t keep_tokens = max_kept_lpos + 1;
++        if (!ggml_sealkv_can_truncate(sealkv_ctx, (int) s, keep_tokens)) {
++            return false;
++        }
 +        out_keep_tokens[s] = keep_tokens;
 +    }
 +    return true;
@@ -1954,25 +2326,90 @@ index 55ad64e..defdfd4 100644
      }
  
      return true;
-@@ -710,6 +755,17 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
-             }
+@@ -700,6 +745,50 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+             p1 = std::numeric_limits<llama_pos>::max();
          }
  
 +        if (sealkv_ctx) {
-+            int32_t copy_len = 0;
++            int32_t n_copied    = 0;
++            int32_t min_cp_lpos = std::numeric_limits<int32_t>::max();
++            int32_t max_cp_lpos = -1;
 +            for (uint32_t i = 0; i < cells.size(); ++i) {
-+                if (!cells.is_empty(i) && cells.seq_has(i, seq_id_dst) && sealkv_cell_pos[s0][i] >= 0) {
-+                    copy_len = std::max(copy_len, sealkv_cell_pos[s0][i] + 1);
++                if (!cells.is_empty(i) && cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id_src)) {
++                    const int32_t lp = sealkv_cell_pos[s0][i] >= 0 ? sealkv_cell_pos[s0][i] : (int32_t) i;
++                    min_cp_lpos = std::min(min_cp_lpos, lp);
++                    max_cp_lpos = std::max(max_cp_lpos, lp);
++                    ++n_copied;
++                }
++            }
++            if (n_copied == 0) {
++                // Empty copy range: leave destination cells and SealKV slot completely untouched.
++                return;
++            }
++            const int32_t copy_len = max_cp_lpos + 1;
++            bool dst_has_extra = false;
++            for (uint32_t i = 0; i < cells.size(); ++i) {
++                if (!cells.is_empty(i) && cells.seq_has(i, seq_id_dst) &&
++                    !(cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id_src))) {
++                    dst_has_extra = true;
++                    break;
++                }
++            }
++            if (min_cp_lpos != 0 || copy_len != n_copied || dst_has_extra ||
++                !ggml_sealkv_can_truncate(sealkv_ctx, seq_id_src, copy_len) ||
++                !ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len)) {
++                LLAMA_LOG_ERROR("%s: SealKV rejected unsafe seq_cp(%d -> %d, [%d, %d)): copied=%d, range=[%d,%d], dst_extra=%d\n",
++                        __func__, seq_id_src, seq_id_dst, p0, p1, n_copied, min_cp_lpos, max_cp_lpos, (int) dst_has_extra);
++                return;
++            }
++            for (uint32_t i = 0; i < cells.size(); ++i) {
++                if (!cells.pos_in(i, p0, p1)) {
++                    continue;
++                }
++                if (cells.seq_has(i, seq_id_src)) {
++                    cells.seq_add(i, seq_id_dst);
 +                }
 +            }
 +            sealkv_seq_len[seq_id_dst] = copy_len;
-+            ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len);
++            return;
 +        }
 +
-         return;
-     }
+         for (uint32_t i = 0; i < cells.size(); ++i) {
+             if (!cells.pos_in(i, p0, p1)) {
+                 continue;
+@@ -727,6 +816,31 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
  
-@@ -757,6 +813,21 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+     GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
+ 
++    if (sealkv_ctx) {
++        int32_t n_copied    = 0;
++        int32_t min_cp_lpos = std::numeric_limits<int32_t>::max();
++        int32_t max_cp_lpos = -1;
++        for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
++            if (!v_cells[s0].is_empty(i) && v_cells[s0].seq_has(i, seq_id_src)) {
++                const int32_t lp = sealkv_cell_pos[s0][i] >= 0 ? sealkv_cell_pos[s0][i] : (int32_t) i;
++                min_cp_lpos = std::min(min_cp_lpos, lp);
++                max_cp_lpos = std::max(max_cp_lpos, lp);
++                ++n_copied;
++            }
++        }
++        if (n_copied == 0) {
++            return;
++        }
++        const int32_t copy_len = max_cp_lpos + 1;
++        if (min_cp_lpos != 0 || copy_len != n_copied ||
++            !ggml_sealkv_can_truncate(sealkv_ctx, seq_id_src, copy_len) ||
++            !ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len)) {
++            LLAMA_LOG_ERROR("%s: SealKV rejected unsafe cross-stream seq_cp(%d -> %d): copied=%d, range=[%d,%d]\n",
++                    __func__, seq_id_src, seq_id_dst, n_copied, min_cp_lpos, max_cp_lpos);
++            return;
++        }
++    }
++
+     // enqueue the copy operation - the buffer copy will be performed during the next update
+     sc_info.ssrc.push_back(s0);
+     sc_info.sdst.push_back(s1);
+@@ -757,6 +871,20 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
  
      v_heads[s1] = v_heads[s0];
  
@@ -1988,17 +2425,63 @@ index 55ad64e..defdfd4 100644
 +            }
 +        }
 +        sealkv_seq_len[seq_id_dst] = copy_len;
-+        ggml_sealkv_copy_slot(sealkv_ctx, seq_id_src, seq_id_dst, copy_len);
 +    }
 +
      //for (uint32_t s = 0; s < n_stream; ++s) {
      //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
      //}
-@@ -787,6 +858,21 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
-     if (new_head != cells.size() && new_head < head) {
-         head = new_head;
-     }
+@@ -770,22 +898,51 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+ 
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+ 
+-    auto & cells = v_cells[seq_to_stream[seq_id]];
+-    auto & head  = v_heads[seq_to_stream[seq_id]];
++    const uint32_t keep_strm = seq_to_stream[seq_id];
++    for (uint32_t strm = 0; strm < n_stream; ++strm) {
++        auto & cells = v_cells[strm];
++        auto & head  = v_heads[strm];
+ 
+-    uint32_t new_head = cells.size();
++        if (strm == keep_strm) {
++            uint32_t new_head = cells.size();
+ 
+-    for (uint32_t i = 0; i < cells.size(); ++i) {
+-        if (cells.seq_keep(i, seq_id)) {
+-            if (new_head == cells.size()) {
+-                new_head = i;
++            for (uint32_t i = 0; i < cells.size(); ++i) {
++                if (cells.seq_keep(i, seq_id)) {
++                    if (new_head == cells.size()) {
++                        new_head = i;
++                    }
++                }
++            }
 +
++            // If we freed up a slot, set head to it so searching can start there.
++            if (new_head != cells.size() && new_head < head) {
++                head = new_head;
++            }
++
++            if (sealkv_ctx && strm < sealkv_cell_pos.size()) {
++                auto & cpos = sealkv_cell_pos[strm];
++                for (uint32_t i = 0; i < cells.size(); ++i) {
++                    if (cells.is_empty(i)) {
++                        cpos[i] = -1;
++                    }
++                }
++            }
++        } else if (sealkv_ctx) {
++            cells.reset();
++            head = 0;
++            if (strm < sealkv_cell_pos.size()) {
++                std::fill(sealkv_cell_pos[strm].begin(), sealkv_cell_pos[strm].end(), -1);
+             }
+         }
+     }
+ 
+-    // If we freed up a slot, set head to it so searching can start there.
+-    if (new_head != cells.size() && new_head < head) {
+-        head = new_head;
 +    if (sealkv_ctx) {
 +        for (uint32_t s = 0; s < n_seq_max; ++s) {
 +            if ((llama_seq_id) s != seq_id) {
@@ -2006,17 +2489,10 @@ index 55ad64e..defdfd4 100644
 +                ggml_sealkv_reset_slot(sealkv_ctx, (int) s, 0);
 +            }
 +        }
-+        auto & cpos = sealkv_cell_pos[seq_to_stream[seq_id]];
-+        for (uint32_t i = 0; i < cells.size(); ++i) {
-+            if (cells.is_empty(i)) {
-+                cpos[i] = -1;
-+            }
-+        }
-+    }
+     }
  }
  
- void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
-@@ -983,14 +1069,84 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
+@@ -983,14 +1140,84 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
          std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
  
          std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
@@ -2101,7 +2577,7 @@ index 55ad64e..defdfd4 100644
          // only find a suitable slot for the ubatch. don't modify the cells yet
          const auto sinfo_new = find_slot(ubatch, false);
          if (sinfo_new.empty()) {
-@@ -1003,12 +1159,24 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
+@@ -1003,12 +1230,24 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
  
          // store the old state of the cells in the recovery stack
          {
@@ -2128,7 +2604,7 @@ index 55ad64e..defdfd4 100644
              }
  
              states.push_back(std::move(state));
-@@ -1025,14 +1193,28 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
+@@ -1025,14 +1264,28 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
          const auto & sinfo = it->sinfo;
  
          for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -2159,7 +2635,7 @@ index 55ad64e..defdfd4 100644
      if (!success) {
          return {};
      }
-@@ -1384,6 +1566,21 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1384,6 +1637,21 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
              for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                  cells.seq_add(idx, ubatch.seq_id[i][s]);
              }
@@ -2181,7 +2657,7 @@ index 55ad64e..defdfd4 100644
          }
      }
  
-@@ -1823,6 +2020,59 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
+@@ -1823,6 +2091,59 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
      return res;
  }
  
@@ -2241,7 +2717,7 @@ index 55ad64e..defdfd4 100644
  void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
      const uint32_t n_tokens = ubatch->n_tokens;
      GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
-@@ -2485,10 +2735,6 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2485,10 +2806,6 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -2252,7 +2728,7 @@ index 55ad64e..defdfd4 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2547,7 +2793,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2547,7 +2864,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          }
  
          state_write_meta(io, cr, seq_id);
@@ -2261,7 +2737,7 @@ index 55ad64e..defdfd4 100644
      }
  }
  
-@@ -2570,10 +2816,6 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2570,10 +2887,6 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -2272,7 +2748,7 @@ index 55ad64e..defdfd4 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -2617,13 +2859,25 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2617,13 +2930,25 @@ const slot_info_vec_t *   sinfos_in) {
          res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
  
          try {
@@ -2299,7 +2775,7 @@ index 55ad64e..defdfd4 100644
              throw std::runtime_error("failed to restore kv cache");
          }
  
-@@ -2666,7 +2920,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+@@ -2666,7 +2991,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
      }
  }
  
@@ -2308,11 +2784,11 @@ index 55ad64e..defdfd4 100644
      const auto & cells = v_cells[cr.strm];
  
      const uint32_t v_trans = this->v_trans ? 1 : 0;
-@@ -2677,11 +2931,92 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2677,11 +3002,89 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
      io.write(&n_rot_k, sizeof(n_rot_k));
      io.write(&n_rot_v, sizeof(n_rot_v));
  
-+    std::vector<int> sealkv_slots;
++    std::vector<int32_t> sealkv_slots;
 +    if (sealkv_ctx) {
 +        if (!io.is_sizing()) {
 +            ggml_sealkv_sync(sealkv_ctx);
@@ -2367,24 +2843,21 @@ index 55ad64e..defdfd4 100644
 +    }
 +
 +    auto write_sealkv_layer = [&](uint32_t il, bool is_v) {
-+        const int32_t tag = -(100 + sealkv_mode);
-+        const uint64_t n_blobs = (uint64_t) sealkv_slots.size();
++        const int32_t tag = -(200 + sealkv_mode);
++        const int32_t * slots_ptr = sealkv_slots.empty() ? nullptr : sealkv_slots.data();
++        const uint64_t blob_sz = (uint64_t) ggml_sealkv_layer_state_size_slots(
++                sealkv_ctx, (int) il, (int) sealkv_slots.size(), slots_ptr, is_v);
 +        io.write(&tag, sizeof(tag));
-+        io.write(&n_blobs, sizeof(n_blobs));
-+        for (int sl : sealkv_slots) {
-+            const uint32_t sl_u32 = (uint32_t) sl;
-+            const uint64_t blob_sz = (uint64_t) ggml_sealkv_layer_state_size(sealkv_ctx, (int) il, sl, is_v);
-+            io.write(&sl_u32, sizeof(sl_u32));
-+            io.write(&blob_sz, sizeof(blob_sz));
-+            if (io.is_sizing()) {
-+                io.write(nullptr, (size_t) blob_sz);
-+            } else {
-+                std::vector<uint8_t> buf((size_t) blob_sz);
-+                if (!ggml_sealkv_layer_state_write(sealkv_ctx, (int) il, sl, is_v, buf.data(), buf.size())) {
-+                    throw std::runtime_error("failed to serialize SealKV layer state");
-+                }
-+                io.write(buf.data(), buf.size());
++        io.write(&blob_sz, sizeof(blob_sz));
++        if (io.is_sizing()) {
++            io.write(nullptr, (size_t) blob_sz);
++        } else {
++            std::vector<uint8_t> buf((size_t) blob_sz);
++            if (!ggml_sealkv_layer_state_write_slots(
++                    sealkv_ctx, (int) il, (int) sealkv_slots.size(), slots_ptr, is_v, buf.data(), buf.size())) {
++                throw std::runtime_error("failed to serialize SealKV layer state");
 +            }
++            io.write(buf.data(), buf.size());
 +        }
 +    };
 +
@@ -2401,7 +2874,7 @@ index 55ad64e..defdfd4 100644
          const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
  
          auto * k = layer.k_stream[cr.strm];
-@@ -2706,13 +3041,18 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2706,13 +3109,18 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
          for (const auto & layer : layers) {
              const uint32_t il = layer.il;
  
@@ -2422,7 +2895,7 @@ index 55ad64e..defdfd4 100644
              // Write value type
              const int32_t v_type_i = (int32_t) v->type;
              io.write(&v_type_i, sizeof(v_type_i));
-@@ -2945,7 +3285,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2945,7 +3353,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
      return true;
  }
  
@@ -2431,7 +2904,7 @@ index 55ad64e..defdfd4 100644
      auto & cells = v_cells[strm];
  
      // batch the scatter reads per contiguous run of destination indices
-@@ -3001,10 +3341,124 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3001,10 +3409,109 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
          return false;
      }
  
@@ -2509,37 +2982,22 @@ index 55ad64e..defdfd4 100644
 +    auto read_sealkv_layer = [&](uint32_t il, bool is_v) -> bool {
 +        int32_t tag_ref = 0;
 +        io.read(&tag_ref, sizeof(tag_ref));
-+        const int32_t expected_tag = -(100 + sealkv_mode);
++        const int32_t expected_tag = -(200 + sealkv_mode);
 +        if (tag_ref != expected_tag) {
 +            LLAMA_LOG_ERROR("%s: mismatched SealKV %s type tag (%d != %d, layer %d)\n",
 +                    __func__, is_v ? "value" : "key", tag_ref, expected_tag, il);
 +            return false;
 +        }
-+        uint64_t n_blobs = 0;
-+        io.read(&n_blobs, sizeof(n_blobs));
-+        if ((n_blobs == 0 && cell_count > 0) || n_blobs > (uint64_t) n_seq_max) {
-+            LLAMA_LOG_ERROR("%s: invalid SealKV slot blob count (%llu, layer %d)\n",
-+                    __func__, (unsigned long long) n_blobs, il);
++        uint64_t blob_sz = 0;
++        io.read(&blob_sz, sizeof(blob_sz));
++        if (blob_sz == 0) {
++            LLAMA_LOG_ERROR("%s: empty SealKV layer state blob (layer %d)\n", __func__, il);
 +            return false;
 +        }
-+        for (uint64_t b = 0; b < n_blobs; ++b) {
-+            uint32_t sl_u32 = 0;
-+            uint64_t blob_sz = 0;
-+            io.read(&sl_u32, sizeof(sl_u32));
-+            io.read(&blob_sz, sizeof(blob_sz));
-+            const int dst_slot = dest_seq_id >= 0 ? (int) dest_seq_id : (int) sl_u32;
-+            if (dst_slot < 0 || dst_slot >= (int) n_seq_max || blob_sz == 0) {
-+                LLAMA_LOG_ERROR("%s: invalid SealKV slot %d or blob size %llu\n",
-+                        __func__, dst_slot, (unsigned long long) blob_sz);
-+                return false;
-+            }
-+            std::vector<uint8_t> buf((size_t) blob_sz);
-+            io.read(buf.data(), buf.size());
-+            if (!ggml_sealkv_layer_state_read(sealkv_ctx, (int) il, dst_slot, is_v, buf.data(), buf.size())) {
-+                return false;
-+            }
-+        }
-+        return true;
++        std::vector<uint8_t> buf((size_t) blob_sz);
++        io.read(buf.data(), buf.size());
++        const int override_slot = dest_seq_id >= 0 ? (int) dest_seq_id : -1;
++        return ggml_sealkv_layer_state_read_slots(sealkv_ctx, (int) il, override_slot, is_v, buf.data(), buf.size());
 +    };
 +
      // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
@@ -2556,7 +3014,7 @@ index 55ad64e..defdfd4 100644
          const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
  
          auto * k = layer.k_stream[strm];
-@@ -3036,13 +3490,20 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3036,13 +3543,20 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
          for (const auto & layer : layers) {
              const uint32_t il = layer.il;
  
@@ -2579,7 +3037,7 @@ index 55ad64e..defdfd4 100644
              // Read type of value
              int32_t v_type_i_ref;
              io.read(&v_type_i_ref, sizeof(v_type_i_ref));
-@@ -3065,6 +3526,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3065,6 +3579,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                  io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
              }
          }
@@ -2589,7 +3047,7 @@ index 55ad64e..defdfd4 100644
      } else {
          // For each layer, read the values for each cell (transposed)
          for (const auto & layer : layers) {
-@@ -3370,15 +3834,6 @@ ggml_sealkv_ctx * llama_kv_cache_context::get_sealkv_ctx() const {
+@@ -3370,15 +3887,6 @@ ggml_sealkv_ctx * llama_kv_cache_context::get_sealkv_ctx() const {
      return kv ? kv->get_sealkv_ctx() : nullptr;
  }
  
@@ -2605,7 +3063,7 @@ index 55ad64e..defdfd4 100644
  void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
      kv->set_input_k_shift(dst);
  }
-@@ -3391,6 +3846,10 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
+@@ -3391,6 +3899,10 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
      kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
  }
  
