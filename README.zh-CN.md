@@ -236,6 +236,7 @@ python scripts/prepare-backends.py --check
 | --- | --- |
 | 启动与控制台 | [Windows](docs/windows-one-click.md) · [Linux](docs/linux-launcher.md) · [控制台](docs/unified-console.md) |
 | 后端与调优 | [运行指南](docs/multi-backend.md) · [后端差异](docs/multi-backend-differences.md) · [PolyStrata](docs/polystrata-integration.md) · [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [ROCm](docs/rocm.md) |
+| 社区集成 | [Basalt / Basalt-Ada Ada 16 GB 移植](docs/basalt-kvmem-ada.md) |
 | AMD Radiance | [接入指南](docs/radiance-integration.md) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) · [执行开销](docs/radiance-execution-overhead-20261107.md) |
 | KV 内存架构 | [系统架构](docs/architecture.md) · [图召回](docs/graph-recall.md) · [RAM / SSD 分层](docs/active-kv-tiering.md) · [内存契约](docs/memory-backend-contract.md) |
 | 构建与测试数据 | [开发流程](docs/multi-backend-repository.md) · [版本清单](backends/versions.json) · [Docker](docs/docker-image.md) · [Qwen4 256K](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md) · [256K 对比](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [验证记录](docs/multi-backend-validation.md) · [性能报告](docs/recommended-config-performance.md) · [测试数据](docs/benchmarks/) |
