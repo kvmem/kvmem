@@ -41,6 +41,17 @@ class RadiancePlanTest(unittest.TestCase):
                 args=plan['argv']
                 self.assertEqual(args[args.index('--max-num-batched-tokens')+1],str(expected))
 
+    def test_vision_checks_architecture_before_using_patch_geometry(self):
+        meta = [('vision_config.patch_size', '14'), ('vision_config.spatial_merge_size', 2)]
+        container(self.model, ['v.patch.weight'], meta, arch='museglimmer')
+        with self.assertRaisesRegex(ValueError, 'qwen35.*museglimmer'):
+            self.plan(Vision=True)
+        container(self.model, ['v.patch.weight'], meta)
+        plan = self.plan(Vision=True)
+        args = plan['argv']
+        self.assertEqual(int(args[args.index('--image-max-pixels') + 1]),
+                         plan['effective_parameters']['VisionTokens'] * (14 * 2) ** 2)
+
     def test_explicit_thinking_has_one_native_setting(self):
         args = self.plan(ThinkingMode='on', ReasoningEffort='low', PreserveThinking=False)['argv']
         self.assertEqual(args[args.index('--reasoning-effort') + 1], 'low')

@@ -23,6 +23,24 @@ def declared_integer(value):
     raise ValueError(f"invalid integer in native drafter metadata: {value!r}")
 
 
+def vision_geometry(info):
+    """Validate the same bounded directory for model health and image launch."""
+    if info["arch_id"] != "qwen35":
+        raise ValueError(f"Radiance image input requires qwen35, got {info['arch_id']!r}. "
+                         "Choose a qwen35 .rad with a native vision tower or turn off image input.")
+    if not info["entries_by_name_prefix"].get("v"):
+        raise ValueError("Radiance image input requires a native vision tower (v.* weights)")
+    meta = info.get("vision_metadata", {})
+    try:
+        patch = int(meta["vision_config.patch_size"])
+        merge = int(meta["vision_config.spatial_merge_size"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("RAD model is missing native vision patch/merge geometry") from error
+    if not 1 <= patch <= 128 or not 1 <= merge <= 16:
+        raise ValueError("Invalid native vision geometry")
+    return patch, merge
+
+
 def resolve(model, mode, depth=None, *, inspected=None):
     """Reuse a bounded inspect_rad result when the caller already read the directory."""
     if mode not in ("auto", "off", "mtp", "dflash"):
@@ -40,7 +58,8 @@ def resolve(model, mode, depth=None, *, inspected=None):
         raise ValueError("explicit drafter preflight currently requires a complete .rad container")
     container = inspect(model) if inspected is None else inspected
     if container["arch_id"] not in ("qwen35", "qwen35moe"):
-        raise ValueError("explicit drafter selection is validated only for the pinned qwen35 plugin")
+        raise ValueError(f"Explicit {mode} selection requires qwen35 or qwen35moe, got {container['arch_id']!r}. "
+                         "Choose a compatible .rad or turn off speculative decoding.")
     meta = container["draft_metadata"]
     groups = container["entries_by_name_prefix"]
     has_dflash = "DFlash" in str(meta.get("draft.architectures", ""))
