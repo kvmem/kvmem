@@ -381,10 +381,6 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             if k != v or k not in sealkv_formats:
                 raise ValueError(f'SealKV requires identical K and V format (K={k}, V={v}). '
                                  'Choose sk4v4, sk4v2 or sk2v2 for both sides.')
-            if p.get('Concurrency', 1) != 1:
-                raise ValueError(f'SealKV ({k}) requires single-stream concurrency (Concurrency=1).')
-            if p.get('SpeculativeMode', 'none') != 'none' or p.get('MtpDrafts', 0) > 0:
-                raise ValueError(f'SealKV ({k}) does not support speculative decoding yet.')
         else:
             if k not in quantized | {'f16', 'f32'} or v not in quantized | {'f16', 'f32'}:
                 raise ValueError(f'Unsupported llama.cpp K/V format K={k}, V={v}. '
@@ -457,6 +453,11 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
         argv.append('--thinking' if backend == 'ninfer' else '--enable-thinking')
     if is_sealkv:
         argv.append('--no-kvmem')
+        if backend == 'llamacpp' and p['MtpDrafts']:
+            pair('--spec-type', 'draft-mtp' if p['SpeculativeMode'] == 'mtp' else 'draft-dflash')
+            pair('--spec-draft-n-max', p['MtpDrafts'])
+            if p.get('DraftModel'):
+                pair('--spec-draft-model', p['DraftModel'])
     else:
         argv.append('--kvmem')
         if p['CacheMinTokens']:

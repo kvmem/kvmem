@@ -33,19 +33,18 @@ module.exports=async({browser,base,info})=>{
   assert.deepEqual(await pair(),['sk4v4','sk4v4'],'selecting SealKV on K syncs V to the same SealKV mode');
   assert.equal(await page.locator('[data-llamacpp-sealkv-note]').isVisible(),true,'SealKV note is visible when SealKV is selected');
   assert.match(await page.locator('[data-llamacpp-sealkv-note]').innerText(), /KVMem/);
-  // Model health probe advertising MTP must not re-enable speculation while SealKV is active.
+  // SealKV supports MTP speculation and multi-concurrency without blocking validity.
   await page.route('**/api/launcher/inspect-model',route=>route.fulfill({json:{schema_version:1,status:'ready',can_start:true,
    model:{architecture:'qwen35moe',mtp:'present'},features:{mtp:'present'},checks:[]}}));
   await field('Model').fill('C:/models/qwen-mtp-test.gguf');
   await page.waitForTimeout(350);
-  assert.equal(await field('SpeculativeMode').inputValue(),'none','SealKV keeps SpeculativeMode off after MTP model health probe');
+  assert.equal(await field('SpeculativeMode').inputValue(),'mtp','SealKV allows MTP auto-enable from model health probe');
   await page.unroute('**/api/launcher/inspect-model');
   await field('Model').fill('C:/models/kv-test.gguf');
-  // Switching back from SealKV clears any SealKV-only Concurrency validity error.
+  await field('SpeculativeMode').evaluate(el=>{el.value='none';el.dispatchEvent(new Event('change',{bubbles:true}));});
   await field('Concurrency').evaluate(el=>{el.value='2';el.dispatchEvent(new Event('change',{bubbles:true}));});
-  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),false,'SealKV rejects Concurrency > 1');
+  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),true,'SealKV allows Concurrency > 1');
   await field('KvTypeK').selectOption('q8_0');await field('KvTypeV').selectOption('q4_0');
-  assert.equal(await field('Concurrency').evaluate(el=>el.checkValidity()),true,'switching back to q8_0/q4_0 clears SealKV Concurrency validity');
   await field('Concurrency').evaluate(el=>{el.value='1';el.dispatchEvent(new Event('change',{bubbles:true}));});
   const mixedBits=await check();assert.equal(mixedBits.KvTypeK,'q8_0');assert.equal(mixedBits.KvTypeV,'q4_0');assert.equal(Object.hasOwn(mixedBits,'KvType'),false);
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'llama-kv-types.png'),fullPage:true});

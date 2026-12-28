@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "e5d3445a64bf317340bed25cd62430a1167404f2",
+    "patched_tree": "e0afe0afef8853b5634e6cceb960f8da5bb8cea6",
     "patches": [
       {
         "id": "kvmem",
@@ -221,6 +221,16 @@
         ],
         "after_tree": "e5d3445a64bf317340bed25cd62430a1167404f2",
         "source": "Use assigned KV slots for SealKV writes and visible lengths, independent of repeated M-RoPE image positions."
+      },
+      {
+        "id": "sealkv-full",
+        "requires": [
+          "sealkv-cache-rows"
+        ],
+        "sha256": "abd19fdbdc90b55765c75a3b99a268c05c034668b49a889dd83edb845ad4d00c",
+        "after_tree": "e0afe0afef8853b5634e6cceb960f8da5bb8cea6",
+        "path": "backends/patches/llamacpp-sealkv-full.patch",
+        "summary": "Extend CUDA SM80+ SealKV with multi-slot CoW paged pool, batched decode, KV state IO, speculative decoding (MTP/DFlash2), M-RoPE linear positions, and rollback hardening"
       }
     ]
   },
@@ -462,7 +472,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -550,7 +560,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",

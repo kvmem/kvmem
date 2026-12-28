@@ -528,8 +528,6 @@ if ($Backend -eq 'ninfer') {
     if ($isLlamaSeal) {
         if ($effectiveK -cne $effectiveV) { throw 'SealKV requires identical K and V formats' }
         if ($llamaUseHip) { throw 'llama.cpp SealKV requires CUDA SM80+ and is unavailable on AMD HIP' }
-        if ($Concurrency -ne 1) { throw 'SealKV requires Concurrency=1' }
-        if ($SpeculativeMode -ne 'none' -or $MtpDrafts -gt 0) { throw 'SealKV does not support speculative decoding' }
     } elseif ($effectiveK -cnotin $supported -or $effectiveV -cnotin $supported) {
         throw 'llama.cpp K/V types must use q8_0, q5_0, q4_0, f16, f32 or matching SealKV (sk4v4, sk4v2, sk2v2)'
     } elseif (($effectiveK -in $quantized) -ne ($effectiveV -in $quantized)) {
@@ -594,6 +592,7 @@ if ($ThinkingMode -eq 'off') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--
 if ($ThinkingMode -eq 'on') { $nativeArgs += $(if ($Backend -eq 'ninfer') { '--thinking' } else { '--enable-thinking' }) }
 if ($isLlamaSeal) {
     $nativeArgs += '--no-kvmem'
+    if ($Backend -eq 'llamacpp') { $nativeArgs += $nativeArgsSpec }
 } else {
     $nativeArgs += '--kvmem'
     if ($CacheMinTokens -gt 0) { $nativeArgs += @('--kvmem-cache-min-tokens', "$CacheMinTokens") }
