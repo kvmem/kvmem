@@ -1141,7 +1141,12 @@ class UpdateCheckTests(unittest.TestCase):
             self.addCleanup(controller._release)
             try:
                 self.assertTrue(controller.start_auto_update_check())  # default 3600s
-                self._wait_for(lambda: len(sent) == 1, message='initial check did not run')
+                # fake_urlopen records the request before the first check commits and
+                # releases its lock. Advance the clock only once that check has finished.
+                self._wait_for(
+                    lambda: len(sent) == 1 and not controller._update_check_lock.locked(),
+                    message='initial check did not finish',
+                )
                 old_thread = controller._update_thread
                 self.assertIsNotNone(old_thread)
 
