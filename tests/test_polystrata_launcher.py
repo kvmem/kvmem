@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -272,6 +273,70 @@ class PolyStrataPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CUDA'):
             build_plan(dict(schema_version=1, parameters=dict(params, Gpu='GPU-b3daa19c59249446')),
                        self.root, platform='linux')
+
+    def test_skydive_preset_shared_prefix_mib_contract(self):
+        from launcher.config import normalize
+
+        launcher_js = (ROOT / 'ui/monitor/launcher.js').read_text(encoding='utf-8')
+        m = re.search(
+            r"id:'polystrata-skydive'.*?WorkerArgs:\[([^\]]+)\]",
+            launcher_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(m, 'polystrata-skydive preset WorkerArgs missing from launcher.js')
+        preset_worker_args = re.findall(r"'([^']+)'", m.group(1))
+        self.assertIn('--shared-prefix-mib', preset_worker_args)
+        self.assertEqual(preset_worker_args[preset_worker_args.index('--shared-prefix-mib') + 1], '512')
+
+        # Validate the built-in polystrata-skydive WorkerArgs through config.normalize() and polystrata plan
+        for mib in ('0', '512', '65536'):
+            args_in = (
+                list(preset_worker_args)
+                if mib == '512'
+                else ['--elastic-experts-headroom', '--elastic-headroom-mib', 'auto',
+                      '--elastic-physical-reserve-mib', '512', '--shared-prefix-mib', mib]
+            )
+            cfg = dict(
+                schema_version=1,
+                parameters=dict(
+                    Backend='polystrata',
+                    Model='model.gguf',
+                    Gpu='GPU-b3daa19c59249446',
+                    Budget=16384,
+                    Reserve=2048,
+                    RetainedSessions=8,
+                    VramReserveMiB=256,
+                    WorkerArgs=args_in,
+                ),
+            )
+            normalized = normalize(cfg, {'polystrata', 'llamacpp'}, path_root=self.root)
+            self.assertEqual(normalized['parameters']['WorkerArgs'], args_in)
+            plan = build_plan(normalized, self.root, platform='linux')
+            tail = plan['argv'][plan['argv'].index('--') + 1:]
+            self.assertEqual(tail, args_in)
+            self.assertEqual(tail[tail.index('--shared-prefix-mib') + 1], mib)
+
+        # Reject out-of-range, negative, non-numeric, incomplete, duplicate, and wrong-backend forms
+        for bad_args, pattern in (
+            (['--shared-prefix-mib', '65537'], r'Shared prefix cache must be 0\.\.65536 MiB'),
+            (['--shared-prefix-mib', '-1'], r'Unsupported or incomplete native option'),
+            (['--shared-prefix-mib', 'abc'], r'Unsupported or incomplete native option'),
+            (['--shared-prefix-mib'], r'Unsupported or incomplete native option'),
+            (['--shared-prefix-mib', '512', '--shared-prefix-mib', '512'], r'duplicate native option'),
+        ):
+            with self.assertRaisesRegex(ValueError, pattern):
+                normalize(
+                    dict(schema_version=1, parameters=dict(Backend='polystrata', WorkerArgs=bad_args)),
+                    {'polystrata'},
+                    path_root=self.root,
+                )
+
+        with self.assertRaisesRegex(ValueError, r'Unsupported or incomplete native option'):
+            normalize(
+                dict(schema_version=1, parameters=dict(Backend='llamacpp', WorkerArgs=['--shared-prefix-mib', '512'])),
+                {'llamacpp'},
+                path_root=self.root,
+            )
 
     def test_windows_plan_is_rejected(self):
         with self.assertRaises(ValueError):

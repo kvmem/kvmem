@@ -137,8 +137,8 @@ NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', '--reas
                        MCP_OPTIONS['llamacpp'], *DRAFT_GPU_LAYER_FLAGS},
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
-                        '--attn-requant', '--expert-swaps', '--ram-experts-mib', '--expert-profile',
-                        MCP_OPTIONS['polystrata']}}
+                        '--shared-prefix-mib', '--attn-requant', '--expert-swaps', '--ram-experts-mib',
+                        '--expert-profile', MCP_OPTIONS['polystrata']}}
 NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16', '--batch-mtp'}}
 
 
@@ -478,4 +478,6 @@ def normalize_worker_args(p, path_root, *, resolve_files=True):
             raise ValueError('Elastic headroom must be 0..1024 MiB or auto')
         if flag == '--elastic-physical-reserve-mib' and not 256 <= int(args[index]) <= 4096:
             raise ValueError('Elastic physical reserve must be 256..4096 MiB')
+        if flag == '--shared-prefix-mib' and not 0 <= int(args[index]) <= 65536:
+            raise ValueError('Shared prefix cache must be 0..65536 MiB')
         index += 1
