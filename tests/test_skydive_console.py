@@ -158,8 +158,39 @@ class TestVoiceInstaller(unittest.TestCase):
 
         ctx = install_voice_mod.build_ssl_context()
         self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         stats = ctx.cert_store_stats()
         self.assertGreater(stats.get("x509_ca", 0), 0, f"Expected loaded CA certs, got {stats}")
+
+    def test_linux_ca_bundle_only_fills_empty_default_trust_store(self):
+        import ssl
+
+        for count, overrides, exists, expected in (
+            (0, {}, True, True),
+            (1, {}, True, False),
+            (0, {}, False, False),
+            (0, {"SSL_CERT_FILE": "/custom.pem"}, True, False),
+            (0, {"SSL_CERT_DIR": "/custom"}, True, False),
+        ):
+            with (
+                self.subTest(count=count, overrides=overrides, exists=exists),
+                mock.patch.dict(sys.modules, certifi=None),
+                mock.patch.dict(os.environ, overrides, clear=True),
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(Path, "is_file", return_value=exists),
+                mock.patch.object(ssl, "create_default_context") as factory,
+                mock.patch.object(ssl, "enum_certificates", return_value=[], create=True),
+            ):
+                ctx = factory.return_value
+                ctx.cert_store_stats.return_value = {"x509_ca": count}
+                self.assertIs(install_voice_mod.build_ssl_context(), ctx)
+                factory.assert_called_once_with()
+                if expected:
+                    bundle = Path("/etc/ssl/certs/ca-certificates.crt")
+                    ctx.load_verify_locations.assert_called_once_with(cafile=str(bundle))
+                else:
+                    ctx.load_verify_locations.assert_not_called()
 
     def test_https_download_passes_ssl_context_while_http_omits_it(self):
         with tempfile.TemporaryDirectory() as td:
