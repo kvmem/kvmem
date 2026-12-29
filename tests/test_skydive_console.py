@@ -698,12 +698,13 @@ class TestSkydiveManager(unittest.TestCase):
             )
             mgr = SkydiveManager(backend_root=pkg, state_dir=state, console_root=ROOT)
 
-            # Strict boolean checks
+            # Strict boolean and allowed-key checks (obsolete appendOnlyHistory must be rejected)
             for bad in (
                 {"allowDesktopApps": "true"},
                 {"allowSystemInput": 1},
                 {"confirmGate": 0},
-                {"appendOnlyHistory": "false"},
+                {"appendOnlyHistory": True},
+                {"appendOnlyHistory": False},
                 {"unknownKey": True},
                 {},
             ):
@@ -716,13 +717,12 @@ class TestSkydiveManager(unittest.TestCase):
                     "allowDesktopApps": True,
                     "allowSystemInput": True,
                     "confirmGate": False,
-                    "appendOnlyHistory": False,
                 }
             )
             self.assertTrue(st["settings"]["allowDesktopApps"])
             self.assertTrue(st["settings"]["allowSystemInput"])
             self.assertFalse(st["settings"]["confirmGate"])
-            self.assertFalse(st["settings"]["appendOnlyHistory"])
+            self.assertNotIn("appendOnlyHistory", st["settings"])
             self.assertTrue(st["settings"]["consent_ready"])
 
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -737,6 +737,48 @@ class TestSkydiveManager(unittest.TestCase):
             self.assertEqual(saved["apiKey"], "local-key")
             self.assertNotIn("confirmGate", saved)
             self.assertNotIn("appendOnlyHistory", saved)
+
+            saved_prefs = json.loads((state / "skydive-prefs.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_prefs["confirmGate"], False)
+            self.assertNotIn("appendOnlyHistory", saved_prefs)
+
+    def test_legacy_prefs_append_only_history_ignored_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "pkg"
+            state = Path(td) / "state"
+            state.mkdir(parents=True)
+            prefs_path = state / "skydive-prefs.json"
+
+            # Legacy on-disk skydive-prefs.json with obsolete appendOnlyHistory key must load cleanly
+            for legacy_payload, expected_gate in (
+                ({"schema_version": 1, "confirmGate": False, "appendOnlyHistory": True}, False),
+                ({"schema_version": 1, "appendOnlyHistory": True}, True),
+                ({"schema_version": 1, "confirmGate": True, "appendOnlyHistory": False}, True),
+                ({"schema_version": 1, "appendOnlyHistory": "legacy-invalid"}, True),
+            ):
+                with self.subTest(legacy_payload=legacy_payload):
+                    prefs_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+                    mgr = SkydiveManager(backend_root=pkg, state_dir=state, console_root=ROOT)
+                    st = mgr.status()
+                    self.assertEqual(st["settings"]["confirmGate"], expected_gate)
+                    self.assertNotIn("appendOnlyHistory", st["settings"])
+
+            # Writing confirmGate rewrites prefs cleanly without preserving obsolete appendOnlyHistory
+            prefs_path.write_text(
+                json.dumps({"schema_version": 1, "confirmGate": False, "appendOnlyHistory": True}),
+                encoding="utf-8",
+            )
+            mgr = SkydiveManager(backend_root=pkg, state_dir=state, console_root=ROOT)
+            updated = mgr.update_consent({"confirmGate": True})
+            self.assertTrue(updated["settings"]["confirmGate"])
+            self.assertNotIn("appendOnlyHistory", updated["settings"])
+            rewritten = json.loads(prefs_path.read_text(encoding="utf-8"))
+            self.assertEqual(rewritten["confirmGate"], True)
+            self.assertNotIn("appendOnlyHistory", rewritten)
+
+            # Obsolete appendOnlyHistory is also rejected in start() payloads
+            with self.assertRaisesRegex(ValueError, "appendOnlyHistory"):
+                mgr.start({"mode": "chat", "appendOnlyHistory": True})
 
     def test_live_kvmem_probes_duplex_and_fallback(self):
         with tempfile.TemporaryDirectory() as td:
@@ -860,6 +902,7 @@ class TestSkydiveManager(unittest.TestCase):
                 "        'DIVE_PYTHON': os.environ.get('DIVE_PYTHON'),\n"
                 "        'DIVE_CONFIRM_GATE': os.environ.get('DIVE_CONFIRM_GATE'),\n"
                 "        'DIVE_APPEND_ONLY_HISTORY': os.environ.get('DIVE_APPEND_ONLY_HISTORY'),\n"
+                "        'DIVE_APPEND_ONLY_HISTORY_PRESENT': 'DIVE_APPEND_ONLY_HISTORY' in os.environ,\n"
                 "        'KVDIVE_SETTINGS': os.environ.get('KVDIVE_SETTINGS'),\n"
                 "    }, f)\n"
                 "print('stub skydive agent started', flush=True)\n"
@@ -868,8 +911,11 @@ class TestSkydiveManager(unittest.TestCase):
             )
 
             mgr = SkydiveManager(backend_root=pkg, state_dir=state, console_root=ROOT)
-            mgr.update_consent(
-                {"allowDesktopApps": True, "allowSystemInput": True, "confirmGate": True, "appendOnlyHistory": False}
+            mgr.update_consent({"allowDesktopApps": True, "allowSystemInput": True, "confirmGate": True})
+            # Even if a legacy skydive-prefs.json contains appendOnlyHistory, launch must not inject it.
+            (state / "skydive-prefs.json").write_text(
+                json.dumps({"schema_version": 1, "confirmGate": True, "appendOnlyHistory": True}),
+                encoding="utf-8",
             )
 
             real_popen = subprocess.Popen
@@ -885,9 +931,12 @@ class TestSkydiveManager(unittest.TestCase):
                     argv = [sys.executable, "-X", "utf8", "-I", str(stub_py)] + list(argv[1:])
                 return real_run(argv, *args, **kwargs)
 
+            clean_env = {k: v for k, v in os.environ.items() if k != "DIVE_APPEND_ONLY_HISTORY"}
             with _MockKVMemServer(duplex=True, vision_images=True) as mock_kv:
-                with mock.patch("launcher.skydive.subprocess.Popen", side_effect=fake_popen), mock.patch(
-                    "launcher.skydive.subprocess.run", side_effect=fake_run
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch("launcher.skydive.subprocess.Popen", side_effect=fake_popen),
+                    mock.patch("launcher.skydive.subprocess.run", side_effect=fake_run),
                 ):
                     st = mgr.start({"mode": "chat", "port": mock_kv.port})
                 try:
@@ -898,6 +947,7 @@ class TestSkydiveManager(unittest.TestCase):
                     self.assertIsNotNone(st["process"]["pid"])
                     self.assertEqual(st["process"]["mode"], "chat")
                     self.assertIsNotNone(st["process"]["started_at"])
+                    self.assertNotIn("appendOnlyHistory", st["settings"])
 
                     # Duplicate start while running must be refused
                     with self.assertRaisesRegex(ValueError, "already running"):
@@ -914,7 +964,8 @@ class TestSkydiveManager(unittest.TestCase):
                     self.assertEqual(Path(captured["DIVE_AUDIO_DIR"]), audio_dir.resolve())
                     self.assertTrue(captured["DIVE_PYTHON"])
                     self.assertEqual(captured["DIVE_CONFIRM_GATE"], "1")
-                    self.assertEqual(captured["DIVE_APPEND_ONLY_HISTORY"], "0")
+                    self.assertFalse(captured["DIVE_APPEND_ONLY_HISTORY_PRESENT"])
+                    self.assertIsNone(captured["DIVE_APPEND_ONLY_HISTORY"])
                     self.assertEqual(Path(captured["KVDIVE_SETTINGS"]), (pkg / "data/KV-Dive.settings.json").resolve())
 
                     # Recent logs should include stdout line
@@ -996,6 +1047,8 @@ class TestSkydiveManager(unittest.TestCase):
         self.assertIn("DeskDive", code_only)
         scrubbed_paths = code_only.replace("KV-Dive.settings.json", "")
         self.assertNotIn("KV-Dive", scrubbed_paths)
+        for obsolete in ("appendOnlyHistory", "DIVE_APPEND_ONLY_HISTORY", "togAppendOnly"):
+            self.assertNotIn(obsolete, js_text, f"Obsolete toggle reference still in skydive.js: {obsolete}")
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher test")
     def test_start_skydive_ps1_dry_run_modes(self):
@@ -1007,10 +1060,10 @@ class TestSkydiveManager(unittest.TestCase):
             "powershell.exe",
         )
         script = str(ROOT / "scripts/windows/start-skydive.ps1")
-        for extra_args, want_arg, want_gate, want_append in (
-            (["-Mode", "mic"], "--mic", "1", "1"),
-            (["-Mode", "doctor"], "doctor", "1", "1"),
-            (["-Mode", "chat", "-NoConfirmGate", "-NoAppendOnlyHistory", "-Language", "en"], "--chat", "0", "0"),
+        for extra_args, want_arg, want_gate in (
+            (["-Mode", "mic"], "--mic", "1"),
+            (["-Mode", "doctor"], "doctor", "1"),
+            (["-Mode", "chat", "-NoConfirmGate", "-Language", "en"], "--chat", "0"),
         ):
             proc = subprocess.run(
                 [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *extra_args, "-DryRun"],
@@ -1023,7 +1076,8 @@ class TestSkydiveManager(unittest.TestCase):
             plan = json.loads(proc.stdout)
             self.assertEqual(plan["args"], [want_arg])
             self.assertEqual(plan["environment"]["DIVE_CONFIRM_GATE"], want_gate)
-            self.assertEqual(plan["environment"]["DIVE_APPEND_ONLY_HISTORY"], want_append)
+            self.assertNotIn("DIVE_APPEND_ONLY_HISTORY", plan["environment"])
+            self.assertNotIn("appendOnlyHistory", plan["consent"])
 
 
 class TestPackageUnifiedHelpers(unittest.TestCase):

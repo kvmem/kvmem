@@ -293,7 +293,6 @@
     ui.togApps = makeToggle("allowDesktopApps");
     ui.togInput = makeToggle("allowSystemInput");
     ui.togGate = makeToggle("confirmGate");
-    ui.togAppendOnly = makeToggle("appendOnlyHistory");
 
     ui.settingsPathEl = make("p", { class: "s-skydive-path", "data-skydive-settings-path": "" });
 
@@ -379,14 +378,6 @@
     ui.togGate.desc.textContent = tr(
       "删除、覆盖、发送或高风险操作前弹出物理指针确认门，强烈建议保持开启。",
       "Requires explicit physical pointer confirmation before destructive or high-risk actions."
-    );
-    ui.togAppendOnly.title.textContent = tr(
-      "KV 缓存严格只追加历史（兼容旧版 / 自定义构建）",
-      "Strict append-only history for KV cache (legacy / custom builds)"
-    );
-    ui.togAppendOnly.desc.textContent = tr(
-      "传递 DIVE_APPEND_ONLY_HISTORY=1 避免原地改写旧消息与旧截图；v0.2.0 起已由 Co-Design v2 按 max_context / 稀疏换页自动扩展历史窗口（该参数对 v0.2.0 无副作用）。修改后重启 Skydive 生效。",
-      "Sets DIVE_APPEND_ONLY_HISTORY=1 to preserve KV prefix continuity on custom/legacy builds; v0.2.0 automatically scales history windows via Co-Design v2 (max_context / sparse paging) and safely ignores this flag. Restart Skydive to apply."
     );
     ui.hotkeysTitle.textContent = tr("全局热键与接管控制", "Global Hotkeys & Takeover");
 
@@ -686,11 +677,9 @@
     ui.togApps.input.checked = Boolean(settings.allowDesktopApps);
     ui.togInput.input.checked = Boolean(settings.allowSystemInput);
     ui.togGate.input.checked = Boolean(settings.confirmGate);
-    ui.togAppendOnly.input.checked = Boolean(settings.appendOnlyHistory ?? true);
     ui.togApps.input.disabled = consentBusy;
     ui.togInput.input.disabled = consentBusy;
     ui.togGate.input.disabled = consentBusy;
-    ui.togAppendOnly.input.disabled = consentBusy;
     setBadge(
       ui.consentBadge,
       settings.consent_ready ? "generating" : "queued",
@@ -769,13 +758,7 @@
     try {
       const updated = await postSkydive("consent", { [key]: Boolean(value) });
       state = updated;
-      const needsRestart = key === "appendOnlyHistory" && Boolean(updated?.process?.running);
-      setNotice(
-        "ok",
-        needsRestart
-          ? tr("历史模式配置已保存，请重启 Skydive 生效。", "History mode saved; restart Skydive to apply.")
-          : tr("安全授权配置已保存。", "Safety consent settings saved.")
-      );
+      setNotice("ok", tr("安全授权配置已保存。", "Safety consent settings saved."));
     } catch (err) {
       setNotice("error", err.message || String(err));
       await fetchStatus(true);
@@ -826,7 +809,6 @@
       const updated = await postSkydive("start", {
         mode,
         confirmGate: Boolean(state?.settings?.confirmGate ?? true),
-        appendOnlyHistory: Boolean(state?.settings?.appendOnlyHistory ?? true),
       });
       state = updated;
       setNotice(
