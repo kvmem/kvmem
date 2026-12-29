@@ -1,0 +1,1037 @@
+diff --git a/engine/src/poly/kvmem_history.hpp b/engine/src/poly/kvmem_history.hpp
+index 70c5c6852a03cb32dce9225f1fea7c9f0d4e9890..f3adb0b7f2ea8eb4f5c9b2676814fd4b4fd6002a 100644
+--- a/engine/src/poly/kvmem_history.hpp
++++ b/engine/src/poly/kvmem_history.hpp
+@@ -102,7 +102,7 @@ public:
+         int64_t at = 0;
+         std::shared_ptr<const KvmemCheckpoint> checkpoint;
+     };
+-    void clear() { tokens_.clear(); marks_.clear(); session_ = {}; owner.clear(); cache_group=0; input_frontier=0; canonical_.reset(); media_.reset(); canonical_accepted_=false; }
++    void clear() { tokens_.clear(); marks_.clear(); session_ = {}; owner.clear(); pinned = false; cache_group=0; input_frontier=0; canonical_.reset(); media_.reset(); canonical_accepted_=false; }
+     // Reclaim oldest unshared images only when that can satisfy the allocation.
+     // Removing a mark held by an in-flight Query would free no RAM and would
+     // unnecessarily discard the next request's prefix restore point.
+@@ -162,6 +162,7 @@ public:
+         return true;
+     }
+     std::string owner;
++    bool pinned = false;
+     uint64_t input_frontier=0; // External native input, before any generated output or internal wrap-up.
+     // Called after prefix selection. The caller supplies the original native
+     // length only for a continuation, never as evidence for selecting a prefix.
+@@ -180,6 +181,7 @@ public:
+         if (!stamp.valid || stamp.frontier != tokens_.size()) throw std::logic_error("invalid history fork frontier");
+         KvmemHistory result;
+         result.session_ = stamp.session;
++        result.pinned = false; // Forked interactive children never inherit pin protection.
+         result.cache_group=cache_group;
+         result.input_frontier=input_frontier;
+         result.canonical_=canonical_;result.canonical_accepted_=canonical_accepted_;result.media_=media_;
+diff --git a/engine/src/poly/kvmem_sessions.cpp b/engine/src/poly/kvmem_sessions.cpp
+index 99ff9ab27a0b24f0d0f5bab79295e490f0ca35a9..b2557b3b8d1966284b3763b99b652ba4221c90de 100644
+--- a/engine/src/poly/kvmem_sessions.cpp
++++ b/engine/src/poly/kvmem_sessions.cpp
+@@ -30,6 +30,9 @@ bool KvmemSessions::make_state_room(const KvmemMemory& memory, KvmemHistory& his
+     while (!fits() && evict_one()) {}
+     if (!fits() && extra <= memory.payload_limit())
+         history.reclaim_state(memory.payload_bytes() - (memory.payload_limit() - extra), purpose);
++    if (!fits() && purpose == kvmem::CheckpointPurpose::None) {
++        while (!fits() && evict_one(true)) {}
++    }
+     return fits();
+ }
+ std::shared_ptr<KvmemCheckpoint> KvmemSessions::checkpoint(KvmemMemory& memory, KvmemHistory& history,
+@@ -57,6 +60,9 @@ std::shared_ptr<KvmemCheckpoint> KvmemSessions::checkpoint(KvmemMemory& memory,
+                 while (evict_one()) {}
+                 const auto free = memory.host_limit() - memory.host_bytes();
+                 if (free < memory.checkpoint_ram_required()) history.reclaim_state(memory.checkpoint_ram_required() - free, purpose, true);
++                if (required) {
++                    while (memory.host_limit() - memory.host_bytes() < memory.checkpoint_ram_required() && evict_one(true)) {}
++                }
+             }
+         }
+     }
+@@ -78,23 +84,28 @@ void KvmemSessions::admit_active(const KvmemMemory& memory, uint64_t total_token
+     const auto own = memory.active_host_bytes();
+     const auto extra = required > own ? required-own : 0;
+     while (memory.payload_bytes() > memory.payload_limit()-extra)
+-        if (!evict_one()) throw std::logic_error("KVMem active admission did not fit after clearing idle histories");
++        if (!evict_one(true)) throw std::logic_error("KVMem active admission did not fit after clearing idle histories");
+ }
+ int64_t KvmemSessions::resume(Engine& engine, KvmemHistory& current, const std::vector<int32_t>& ids,
+                               int64_t query_begin, uint64_t total_tokens, const std::string& owner, bool shared,
+-                              const std::vector<KvmemCanonicalImage>& images) {
++                              const std::vector<KvmemCanonicalImage>& images, bool preserve_pinned) {
+     auto& memory = engine.memory();
+     last_reuse = {};
+     configure(engine.memory_options().sessions-1,engine.memory_options().cache_min_tokens);
+     memory.admit(total_tokens);
+     auto live = current.choose(ids, query_begin, memory.stamp(),images);
+     const bool live_continuation=current.size()>0 && ids.size()>current.size() && current.observed_prefix(ids,images)==current.size();
+-    if (!live.checkpoint && live.at > 0 && !live_continuation) {
++    // When the live history is a pinned anchor, park and fork it on the first
++    // extending turn so the pinned snapshot is retained in entries_ instead of
++    // being overwritten in place by unpinned interactive turns.
++    const bool preserve_pinned_live = preserve_pinned && current.pinned && !current.owner.empty() &&
++        max_pinned() > 0 && current.latest() != nullptr;
++    const bool live_owner = live_continuation && !preserve_pinned_live;
++    if (!live.checkpoint && live.at > 0 && !live_owner) {
+         live = current.choose(ids, query_begin, memory.stamp(),images,true);
+     }
+-    const bool live_owner=live_continuation;
+     const auto idle = choose(ids, query_begin, owner, shared,images);
+-    const bool selected_live = prefer_live(live, live_owner || current.continues_input(ids,images), idle, shared);
++    const bool selected_live = prefer_live(live, live_continuation || current.continues_input(ids,images), idle, shared);
+     if (live_owner && selected_live) {
+         last_reuse.planned = live.at;
+         admit_active(memory, total_tokens);
+@@ -174,10 +185,10 @@ void KvmemSessions::metrics(const KvmemMemory& memory, const KvmemHistory* activ
+     std::fprintf(stderr,"KVMEM_CACHE_ADMISSION cache_min_tokens=%u cache_candidate_tokens=%llu cache_below_minimum=%llu history_retention_evictions=%llu history_capacity_evictions=%llu\n",
+         minimum_tokens_,(unsigned long long)candidate_tokens_,(unsigned long long)below_minimum_,
+         (unsigned long long)retention_evictions_,(unsigned long long)(evictions_-retention_evictions_));
+-    std::fprintf(stderr, "KVMEM_SESSIONS parked=%zu parked_groups=%zu evictions=%zu restores=%zu skipped=%zu host_bytes=%llu host_limit=%llu session=%llu incarnation=%llu\n",
++    std::fprintf(stderr, "KVMEM_SESSIONS parked=%zu parked_groups=%zu evictions=%zu restores=%zu skipped=%zu host_bytes=%llu host_limit=%llu session=%llu incarnation=%llu pinned=%zu\n",
+         parked(), groups(), evictions(), restores(), skipped(), (unsigned long long)memory.host_bytes(),
+         (unsigned long long)memory.host_limit(), (unsigned long long)memory.stamp().session.id,
+-        (unsigned long long)memory.stamp().session.incarnation);
++        (unsigned long long)memory.stamp().session.incarnation, pinned());
+     std::vector<const KvmemCheckpoint*> states;
+     for (const auto& entry : entries_) entry.value->history.state_records(states);
+     if (active) active->state_records(states);
+diff --git a/engine/src/poly/kvmem_sessions.hpp b/engine/src/poly/kvmem_sessions.hpp
+index 1942c9251a1dce8179e0b365880ff61f23d4a1c1..da620afd7181551d4ce3479d0f451147833764ed 100644
+--- a/engine/src/poly/kvmem_sessions.hpp
++++ b/engine/src/poly/kvmem_sessions.hpp
+@@ -3,6 +3,7 @@
+ #pragma once
+ #include "kvmem_history.hpp"
+ #include "kvmem/content_cache.hpp"
++#include <cstdio>
+ #include <limits>
+ #include <map>
+ 
+@@ -33,14 +34,16 @@ public:
+         slots_ = idle_slots;
+         minimum_tokens_ = minimum_tokens;
+         entries_.reserve(15);
+-        if(!slots_)entries_.clear();
+-        else if(groups()>slots_) {
+-            std::vector<kvmem::ContentCacheSlot> slots;
+-            for(const auto& value:entries_)slots.push_back({true,false,value.used,value.value.get(),value.group});
+-            const auto plan=kvmem::plan_content_group_publication(slots,16,slots_,entries_.back().group);
+-            if(plan) {
+-                auto retired=plan.retired_slots;std::sort(retired.rbegin(),retired.rend());
+-                for(auto i:retired){entries_.erase(entries_.begin()+std::ptrdiff_t(i));++evictions_;}
++        if (!slots_) { entries_.clear(); return; }
++        while (pinned() > max_pinned() && unpin_oldest_pinned()) {}
++        if (groups() > slots_) {
++            auto plan = kvmem::plan_content_group_publication(cache_slots(), 16, slots_, entries_.back().group);
++            while (!plan && plan.reason == kvmem::ContentPublicationReason::AllPinned && unpin_oldest_pinned()) {
++                plan = kvmem::plan_content_group_publication(cache_slots(), 16, slots_, entries_.back().group);
++            }
++            if (plan) {
++                auto retired = plan.retired_slots; std::sort(retired.rbegin(), retired.rend());
++                for (auto i : retired) { entries_.erase(entries_.begin() + std::ptrdiff_t(i)); ++evictions_; }
+             }
+         }
+     }
+@@ -86,21 +89,40 @@ public:
+             std::min<uint64_t>(entry->history.size(),cp ? cp->identity.stamp.frontier : 0));
+         if(!admit_history(frontier))return;
+         const auto incoming_group=publication_group(*entry);
+-        std::vector<kvmem::ContentCacheSlot> slots;
+-        for(const auto& value:entries_)slots.push_back({true,false,value.used,value.value.get(),value.group});
+-        const auto plan=kvmem::plan_content_group_publication(slots,15,slots_,incoming_group);
++        const size_t pin_cap=max_pinned();
++        const std::string pin_key=(entry->history.pinned && pin_cap>0) ? entry->history.owner : std::string{};
++        const bool want_pin=!pin_key.empty();
++        if(want_pin) {
++            // Same-key atomic replacement: re-warming an updated anchor cleanly replaces its prior pin.
++            for(auto& slot:entries_)if(slot.pinned && slot.pin_key==pin_key) {
++                slot.pinned=false;slot.pin_key.clear();
++            }
++            while(pinned()>=pin_cap && unpin_oldest_pinned()) {}
++        }
++        auto plan=kvmem::plan_content_group_publication(cache_slots(),15,slots_,incoming_group);
++        if(!plan && plan.reason==kvmem::ContentPublicationReason::AllPinned && unpin_oldest_pinned()) {
++            plan=kvmem::plan_content_group_publication(cache_slots(),15,slots_,incoming_group);
++        }
+         if(!plan)return;
+         // Remove in descending order: the selected native source may still be
+         // held by another reader, independently of its directory membership.
+         auto retired=plan.retired_slots;std::sort(retired.rbegin(),retired.rend());
+         for(auto i:retired){entries_.erase(entries_.begin()+std::ptrdiff_t(i));++evictions_;++retention_evictions_;}
+-        entries_.push_back({std::move(entry),++clock_,incoming_group});
++        entries_.push_back({std::move(entry),++clock_,incoming_group,want_pin,pin_key});
+     }
+-    bool evict_one() {
++    bool evict_one(bool allow_pinned = false) {
+         if(entries_.empty())return false;
+-        std::vector<kvmem::ContentCacheSlot> slots;
+-        for(const auto& value:entries_)slots.push_back({true,false,value.used,value.value.get(),value.group});
+-        const auto victim=kvmem::select_content_eviction(slots);
++        auto victim=kvmem::select_content_eviction(cache_slots());
++        if(!victim && allow_pinned) {
++            for(size_t i=0;i<entries_.size();++i) {
++                if(!entries_[i].pinned)continue;
++                if(!victim || entries_[i].used<entries_[*victim].used)victim=i;
++            }
++            if(victim) {
++                std::fprintf(stderr,"KVMEM_PIN_EVICT reason=oom_fallback used=%llu parked=%zu pinned=%zu\n",
++                    (unsigned long long)entries_[*victim].used,entries_.size(),pinned());
++            }
++        }
+         if(!victim)return false;
+         entries_.erase(entries_.begin()+std::ptrdiff_t(*victim));++evictions_;return true;
+     }
+@@ -110,6 +132,16 @@ public:
+         return bytes;
+     }
+     size_t parked() const noexcept { return entries_.size(); }
++    size_t max_pinned() const noexcept {
++        if (slots_ < 2) return 0;
++        return std::min<size_t>(4, std::max<size_t>(1, slots_ / 2));
++    }
++    size_t pinned() const noexcept {
++        size_t count = 0;
++        for (const auto& slot : entries_) if (slot.pinned) ++count;
++        return count;
++    }
++    bool is_pinned(size_t slot) const { return entries_.at(slot).pinned; }
+     uint64_t resource_group(size_t slot) const {return entries_.at(slot).group;}
+     size_t groups() const {
+         std::vector<uint64_t> origins;
+@@ -127,7 +159,7 @@ public:
+     uint64_t below_minimum() const noexcept {return below_minimum_;}
+     void complete(KvmemMemory&, KvmemHistory&);
+     int64_t resume(Engine&, KvmemHistory&, const std::vector<int32_t>&, int64_t query_begin, uint64_t total_tokens, const std::string& owner = {}, bool shared = true,
+-                   const std::vector<KvmemCanonicalImage>& images = {});
++                   const std::vector<KvmemCanonicalImage>& images = {}, bool preserve_pinned = true);
+     void metrics(const KvmemMemory&, const KvmemHistory* active = nullptr,
+                  const std::vector<const KvmemHistory*>& others = {}, uint64_t logical_active = UINT64_MAX) const;
+     bool make_archive_room(const KvmemMemory&);
+@@ -160,7 +192,25 @@ private:
+         for(const auto& slot:entries_)if(slot.value==source)return slot.group;
+         return source->history.cache_group;
+     }
+-    struct Slot {std::shared_ptr<const Entry> value;uint64_t used=0,group=0;};
++    std::vector<kvmem::ContentCacheSlot> cache_slots() const {
++        std::vector<kvmem::ContentCacheSlot> slots;
++        slots.reserve(entries_.size());
++        for (const auto& value : entries_)
++            slots.push_back({true, value.pinned, value.used, value.value.get(), value.group});
++        return slots;
++    }
++    bool unpin_oldest_pinned() noexcept {
++        std::optional<size_t> oldest;
++        for (size_t i = 0; i < entries_.size(); ++i) {
++            if (!entries_[i].pinned) continue;
++            if (!oldest || entries_[i].used < entries_[*oldest].used) oldest = i;
++        }
++        if (!oldest) return false;
++        entries_[*oldest].pinned = false;
++        entries_[*oldest].pin_key.clear();
++        return true;
++    }
++    struct Slot {std::shared_ptr<const Entry> value;uint64_t used=0,group=0;bool pinned=false;std::string pin_key;};
+     std::vector<Slot> entries_;
+ };
+ } // namespace strata::poly
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 8b07017e8ad4c0e3a8a4b5e4cc353a9efea8f53e..a02fbf95782873162b194d4e3b15a1612cf629e2 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1311,7 +1311,7 @@ struct Session {
+                     int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
+                     bool allow_user_anchor = true,
+                     const std::vector<std::pair<int64_t, int64_t>>& user_anchors = {},
+-                    const FilePinInput& working_set = {}, int64_t input_end = 0) {
++                    const FilePinInput& working_set = {}, int64_t input_end = 0, bool kv_pin = false) {
+         Result r;
+         const int64_t n = (int64_t) ids.size();
+         if (canonical_end > n || canonical_end < -1)
+@@ -1487,7 +1487,7 @@ struct Session {
+                 const auto observed = std::max(managed_history.observed_prefix(ids, pictures.identity),
+                     managed_sessions.observed_prefix(ids, pictures.identity));
+                 if (engine.memory_options().sessions > 1) {
+-                    r.resume = managed_sessions.resume(engine, managed_history, ids, history_bound, uint64_t(n) + uint64_t(max_new), cache_owner, has_query && !follow_up, pictures.identity);
++                    r.resume = managed_sessions.resume(engine, managed_history, ids, history_bound, uint64_t(n) + uint64_t(max_new), cache_owner, has_query && !follow_up, pictures.identity, !follow_up);
+                     r.planned_cache = managed_sessions.last_reuse.planned;
+                     r.cache_source = managed_sessions.last_reuse.source;
+                 } else {
+@@ -1508,6 +1508,7 @@ struct Session {
+                     }
+                     managed_history.owner = cache_owner;
+                 }
++                managed_history.pinned = kv_pin && !cache_owner.empty();
+                 std::vector<kvmem::PrefixRange> groups;
+                 for (const auto& image : pictures.at)
+                     groups.push_back({uint64_t(image.at), uint64_t(image.at + image.n)});
+@@ -2069,6 +2070,7 @@ struct Session {
+                 query_checkpoint.reset();
+                 if (history_reuse) managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
+                 if (r.gave_way < 0) {
++                    if (history_reuse) managed_history.pinned = false;
+                     prev_query_tokens = 0;
+                     if (!history_reuse) {
+                         engine.reset();
+@@ -3379,11 +3381,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+                int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
+                std::vector<std::pair<int64_t, int64_t>>& user_anchors,
+                const std::vector<int32_t>* bin_ids = nullptr,
+-               FilePinInput* working_set = nullptr) {
++               FilePinInput* working_set = nullptr,
++               bool* kv_pin = nullptr) {
+     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
+     const bool geni = line.rfind("GENI ", 0) == 0;
+     prefill_only = false;
+     ephemeral = false;
++    if (kv_pin) *kv_pin = false;
+     img_keys.clear();
+     extra_marks.clear();
+     s.logit_bias.clear();
+@@ -3505,6 +3509,11 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
+             canonical_end = std::strtoll(v, &end, 10);
+             if (errno || end == v || *end || canonical_end < -1) return false;
+         }
++        else if (key == "kv_pin") {
++            if (std::strcmp(v, "0") == 0) { if (kv_pin) *kv_pin = false; }
++            else if (std::strcmp(v, "1") == 0) { if (kv_pin) *kv_pin = true; }
++            else return false;
++        }
+         else if (key == "cache_owner") {
+             const std::string hex(v);
+             if (hex.empty() || hex.size() > 512 || hex.size() % 2) return false;
+@@ -4669,7 +4678,7 @@ int serve(Session& ss) {
+                           kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens);
+         std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+                     "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
+-                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d dflash2=%d batch_dflash2=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
++                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d dflash2=%d batch_dflash2=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single kv_pin=%d\n",
+                     m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                     m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                     engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+@@ -4685,7 +4694,8 @@ int serve(Session& ss) {
+                         engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0), int(engine.batch_df2_active()),
+                     int(engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+                     scoring,
+-                    int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
++                    int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()),
++                    int(m.history_reuse && m.sessions >= 3));
+     }
+ #endif
+     std::printf("READY %d stop hold holdb kvmem_input_end\n", engine.max_context());
+@@ -7249,6 +7259,7 @@ int serve(Session& ss) {
+         }
+         bool req_prefill_only = false;
+         bool req_ephemeral = false;
++        bool req_kv_pin = false;
+         std::vector<uint64_t> img_keys;
+         int req_cvec = 1;
+         std::vector<int64_t> extra_marks;
+@@ -7259,7 +7270,7 @@ int serve(Session& ss) {
+         int32_t hold_end = -1;
+         FilePinInput working_set;
+         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
+-                       img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, input_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set) ||
++                       img_keys, req_cvec, extra_marks, gen_gram, query_begin, query_end, cache_owner, canonical_end, input_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids, &working_set, &req_kv_pin) ||
+             (input_end && (input_end > int64_t(ids.size()) || canonical_end > input_end ||
+                 (input_end < int64_t(ids.size()) && (query_begin != 0 || query_end != 0)))) ||
+             std::any_of(working_set.spans.begin(),working_set.spans.end(),
+@@ -7585,7 +7596,7 @@ int serve(Session& ss) {
+                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(),
+                     query_begin, query_end, cache_owner, canonical_end,
+                     hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
+-                    user_anchors, working_set, input_end);
++                    user_anchors, working_set, input_end, req_kv_pin);
+ #ifdef STRATA_KVMEM
+                 running_primary = false;
+ #endif
+diff --git a/engine/tools/poly_kvmem_history_test.cpp b/engine/tools/poly_kvmem_history_test.cpp
+index e742067b766032bb6eb26fa98add7093faa29bd1..3e8e9e7e8135be470dc8555199ba939a72dde10c 100644
+--- a/engine/tools/poly_kvmem_history_test.cpp
++++ b/engine/tools/poly_kvmem_history_test.cpp
+@@ -502,6 +502,29 @@ int main() {
+             check(acp.last_recall_frontier == 96, "fork lost ReuseAnchor last_recall_frontier");
+             check(acp.skipped_tool_turns == 1, "fork lost ReuseAnchor skipped_tool_turns");
+         }
++        {
++            // Native kv_pin: KvmemHistory::fork() MUST ALWAYS reset pinned=false on
++            // the forked child so interactive turns forked from a pinned anchor never
++            // inherit pin protection, and clear() must also reset pinned=false.
++            KvmemHistory anchor;
++            kvmem::MemoryStamp anchor_stamp{true, {810, 1}, 1, 1, 64, 1};
++            anchor.bind(anchor_stamp);
++            anchor.owner = "skydive-anchor";
++            anchor.pinned = true;
++            anchor.append(ids.data(), 64);
++            anchor.remember(mark(anchor_stamp, 64));
++            check(anchor.pinned, "anchor pinned flag did not stick");
++
++            kvmem::MemoryStamp child_stamp = anchor_stamp;
++            child_stamp.session = {811, 1};
++            KvmemHistory child = anchor.fork(child_stamp);
++            check(!child.pinned, "forked child unexpectedly inherited pinned=true from anchor");
++            check(child.owner.empty(), "forked child unexpectedly inherited owner from anchor");
++            check(anchor.pinned, "forking mutated parent anchor pinned flag");
++
++            anchor.clear();
++            check(!anchor.pinned && anchor.owner.empty(), "clear() did not reset pinned or owner");
++        }
+         history.clear();
+         check(history.size() == 0 && history.marks() == 0, "failed request retained history");
+         std::cout << "KVMem history planner PASS\n";
+diff --git a/engine/tools/poly_kvmem_sessions_test.cpp b/engine/tools/poly_kvmem_sessions_test.cpp
+index 47d8cad965fcb7d137cac60b7e1baa2a0fa72421..79f2aa4a4e7ab4bfebf4e1e1d6a4fc03a7ebc1db 100644
+--- a/engine/tools/poly_kvmem_sessions_test.cpp
++++ b/engine/tools/poly_kvmem_sessions_test.cpp
+@@ -593,6 +593,202 @@ int main() {
+             pool.configure(0);
+             check(account.charged_bytes() == 0, "ToolRefresh session fork test leaked storage");
+         }
++        {
++            // Native kv_pin=1 snapshot pinning tests:
++            // 1. Pinned anchor survives 20+ same-group extensions (directory full at 15 entries)
++            //    and 20+ unrelated new groups while unpinned older entries are evicted first.
++            kvmem::HostKvStorage account(4096);
++            KvmemSessions pool;
++            pool.configure(2); // slots_=2 => max_pinned=1, max_groups=2
++            check(pool.max_pinned() == 1, "max_pinned mismatch for slots_=2");
++
++            // Anchor with 128 tokens, pinned under owner "skydive-anchor".
++            auto anchor = entry(account, 1001, 400000);
++            anchor->history.owner = "skydive-anchor";
++            anchor->history.pinned = true;
++            const auto anchor_tokens = anchor->history.tokens();
++            pool.save(std::move(anchor));
++            check(pool.pinned() == 1 && pool.parked() == 1, "pinned anchor was not stored as pinned");
++
++            // 24 same-group unpinned extensions sharing anchor_tokens as canonical prefix
++            // fill the 15-entry directory and trigger repeated retention evictions.
++            for (uint64_t i = 0; i < 24; ++i) {
++                auto ext = std::make_unique<KvmemSessions::Entry>();
++                const size_t ext_len = 132 + size_t(i);
++                kvmem::MemoryStamp ext_stamp{true, {1010 + i, 1}, 1, 1, ext_len, 1};
++                ext->history.bind(ext_stamp);
++                std::vector<int32_t> ext_ids = anchor_tokens;
++                for (size_t k = 0; k < 4 + size_t(i); ++k) ext_ids.push_back(450000 + int32_t(k));
++                ext->history.append(ext_ids.data(), ext_ids.size());
++                auto canonical = std::make_shared<KvmemCanonicalInput>();
++                canonical->tokens = ext_ids;
++                ext->history.canonical_input(std::move(canonical));
++                auto cp = std::make_shared<KvmemCheckpoint>();
++                cp->state.assign(16, 3);
++                cp->identity.stamp = ext_stamp;
++                ext->history.remember(cp);
++                ext->memory.identity.stamp = ext_stamp;
++                ext->memory.archive.push_back(account.allocate(64));
++                ext->memory.archive.back().seal();
++                pool.save(std::move(ext));
++            }
++            check(pool.parked() <= 15, "directory exceeded 15 entries during same-group churn");
++            check(pool.pinned() == 1, "pinned anchor lost pin status during same-group churn");
++            auto anchor_probe = anchor_tokens;
++            anchor_probe.push_back(999999);
++            const auto after_same_group = pool.choose(anchor_probe, 128);
++            check(after_same_group.slot != SIZE_MAX && after_same_group.resume.at == 128 &&
++                  pool.is_pinned(after_same_group.slot),
++                  "pinned anchor was evicted by 24 same-group extensions");
++
++            // 24 unrelated new groups also cannot displace the pinned anchor group.
++            for (uint64_t i = 0; i < 24; ++i) {
++                auto other = entry(account, 1100 + i, 500000 + int(i) * 500);
++                pool.save(std::move(other));
++            }
++            check(pool.pinned() == 1, "pinned anchor lost pin status during unrelated group churn");
++            const auto after_groups = pool.choose(anchor_probe, 128);
++            check(after_groups.slot != SIZE_MAX && after_groups.resume.at == 128 &&
++                  pool.is_pinned(after_groups.slot),
++                  "pinned anchor was evicted by unrelated groups");
++
++            // 2. Forking from a pinned anchor creates an unpinned child (child.pinned == false)
++            //    and saving the forked child does not consume pin quota or unpin the anchor.
++            auto leased_anchor = pool.lease(after_groups.slot);
++            kvmem::MemoryStamp fork_stamp = leased_anchor->memory.identity.stamp;
++            fork_stamp.session = {1200, 1};
++            KvmemHistory child = leased_anchor->history.fork(fork_stamp);
++            check(!child.pinned, "forking a pinned anchor produced a pinned child");
++            auto child_entry = std::make_unique<KvmemSessions::Entry>();
++            child_entry->history = std::move(child);
++            child_entry->history.owner = "skydive-anchor";
++            child_entry->memory.identity.stamp = fork_stamp;
++            child_entry->memory.archive.push_back(account.allocate(64));
++            child_entry->memory.archive.back().seal();
++            leased_anchor.reset();
++            pool.save(std::move(child_entry));
++            check(pool.pinned() == 1, "saving an unpinned forked child disturbed pin count");
++
++            // 3. Re-saving a new pinned snapshot with the same pin_key atomically unpins the old one.
++            auto updated_anchor = entry(account, 1300, 410000);
++            updated_anchor->history.owner = "skydive-anchor";
++            updated_anchor->history.pinned = true;
++            pool.save(std::move(updated_anchor));
++            check(pool.pinned() == 1, "same-key pin replacement leaked pinned slots");
++            const auto new_anchor_hit = pool.choose(prompt(410000), 128);
++            check(new_anchor_hit.slot != SIZE_MAX && pool.is_pinned(new_anchor_hit.slot),
++                  "updated same-key anchor was not pinned");
++            const auto old_anchor_hit = pool.choose(anchor_probe, 128);
++            check(old_anchor_hit.slot == SIZE_MAX || !pool.is_pinned(old_anchor_hit.slot),
++                  "old same-key anchor remained pinned after atomic replacement");
++            // Evicting all unpinned slots leaves only the updated pinned anchor.
++            while (pool.evict_one(false)) {}
++            check(pool.parked() == 1 && pool.pinned() == 1,
++                  "evict_one(false) evicted the updated pinned anchor or left unpinned entries");
++            check(pool.choose(prompt(410000), 128).resume.at == 128,
++                  "wrong anchor survived evict_one(false) after atomic replacement");
++
++            pool.configure(0);
++            check(account.charged_bytes() == 0, "pinned anchor retention test leaked storage");
++        }
++        {
++            // 4. Quota cap enforcement (max_pinned formula, anonymous refusal, single-slot refusal,
++            //    and automatic oldest-pin unpinning when quota is exceeded).
++            kvmem::HostKvStorage account(4096);
++            KvmemSessions quota;
++            quota.configure(0); check(quota.max_pinned() == 0, "max_pinned(0) != 0");
++            quota.configure(1); check(quota.max_pinned() == 0, "max_pinned(1) != 0");
++            // Single-slot catalog (slots_ < 2) must never pin.
++            auto single_pin = entry(account, 2001, 600000);
++            single_pin->history.owner = "solo-anchor";
++            single_pin->history.pinned = true;
++            quota.save(std::move(single_pin));
++            check(quota.parked() == 1 && quota.pinned() == 0, "slots_ < 2 unexpectedly pinned a slot");
++            quota.configure(0);
++
++            quota.configure(2); check(quota.max_pinned() == 1, "max_pinned(2) != 1");
++            quota.configure(3); check(quota.max_pinned() == 1, "max_pinned(3) != 1");
++            quota.configure(4); check(quota.max_pinned() == 2, "max_pinned(4) != 2");
++            quota.configure(6); check(quota.max_pinned() == 3, "max_pinned(6) != 3");
++            quota.configure(8); check(quota.max_pinned() == 4, "max_pinned(8) != 4");
++            quota.configure(15); check(quota.max_pinned() == 4, "max_pinned(15) != 4");
++
++            // With slots_=4 (max_pinned=2): anonymous pinned entry must NOT pin.
++            quota.configure(4);
++            auto anon = entry(account, 2002, 601000);
++            anon->history.owner.clear();
++            anon->history.pinned = true;
++            quota.save(std::move(anon));
++            check(quota.pinned() == 0, "anonymous request without cache_owner was pinned");
++
++            // Pin A, B (at cap=2), then pin C -> A (oldest) automatically unpinned, B & C pinned.
++            auto pin_a = entry(account, 2010, 610000);
++            pin_a->history.owner = "anchor-A"; pin_a->history.pinned = true;
++            quota.save(std::move(pin_a));
++            auto pin_b = entry(account, 2011, 620000);
++            pin_b->history.owner = "anchor-B"; pin_b->history.pinned = true;
++            quota.save(std::move(pin_b));
++            check(quota.pinned() == 2, "failed to pin two distinct anchors within quota");
++
++            auto pin_c = entry(account, 2012, 630000);
++            pin_c->history.owner = "anchor-C"; pin_c->history.pinned = true;
++            quota.save(std::move(pin_c));
++            check(quota.pinned() == 2, "exceeding max_pinned did not cap pinned count");
++            const auto hit_a = quota.choose(prompt(610000), 128);
++            const auto hit_b = quota.choose(prompt(620000), 128);
++            const auto hit_c = quota.choose(prompt(630000), 128);
++            check(hit_a.slot == SIZE_MAX || !quota.is_pinned(hit_a.slot),
++                  "oldest pinned anchor A was not unpinned when quota exceeded");
++            check(hit_b.slot != SIZE_MAX && quota.is_pinned(hit_b.slot),
++                  "newer pinned anchor B lost pin when quota exceeded");
++            check(hit_c.slot != SIZE_MAX && quota.is_pinned(hit_c.slot),
++                  "incoming pinned anchor C was not pinned");
++
++            // Shrinking configure(2) enforces new max_pinned=1 by unpinning oldest (B).
++            quota.configure(2);
++            check(quota.pinned() == 1, "shrinking configure() did not enforce reduced max_pinned");
++            const auto hit_c2 = quota.choose(prompt(630000), 128);
++            check(hit_c2.slot != SIZE_MAX && quota.is_pinned(hit_c2.slot),
++                  "shrinking configure() unpinned newest anchor instead of oldest");
++
++            // 5. Severe RAM exhaustion OOM fallback: evict_one(false) never evicts pinned slots,
++            //    while evict_one(true) evicts unpinned first and then falls back to oldest pinned
++            //    without crashing, releasing all HostKvStorage bytes cleanly.
++            quota.configure(4);
++            auto pin_d = entry(account, 2020, 640000);
++            pin_d->history.owner = "anchor-D"; pin_d->history.pinned = true;
++            quota.save(std::move(pin_d));
++            auto unpinned_u = entry(account, 2021, 650000);
++            quota.save(std::move(unpinned_u));
++            check(quota.pinned() == 2 && quota.parked() >= 3, "OOM fixture setup mismatch");
++
++            // evict_one(true) MUST still evict all unpinned slots before touching any pinned slot.
++            while (quota.parked() > quota.pinned()) {
++                check(quota.evict_one(true), "evict_one(true) failed while unpinned slots remained");
++            }
++            check(quota.parked() == 2 && quota.pinned() == 2,
++                  "evict_one(true) evicted a pinned slot while unpinned slots were available");
++
++            // Now ONLY pinned slots remain (C older than D).
++            // evict_one(false) must refuse; evict_one(true) must gracefully evict oldest (C), then D.
++            check(!quota.evict_one(false), "evict_one(false) unexpectedly evicted a pinned slot");
++            check(quota.parked() == 2 && quota.pinned() == 2, "failed evict_one(false) mutated state");
++            const uint64_t bytes_before_oom = account.charged_bytes();
++            check(bytes_before_oom == 128, "unexpected storage charge before OOM fallback");
++
++            check(quota.evict_one(true), "evict_one(true) failed OOM fallback on oldest pinned slot");
++            check(quota.parked() == 1 && quota.pinned() == 1 && account.charged_bytes() == 64,
++                  "OOM fallback did not release oldest pinned slot storage");
++            check(quota.choose(prompt(630000), 128).resume.at == 0,
++                  "OOM fallback did not evict oldest pinned slot C first");
++            check(quota.choose(prompt(640000), 128).resume.at == 128,
++                  "OOM fallback evicted newer pinned slot D before older C");
++
++            check(quota.evict_one(true), "evict_one(true) failed OOM fallback on final pinned slot");
++            check(quota.parked() == 0 && quota.pinned() == 0 && account.charged_bytes() == 0,
++                  "OOM fallback leaked storage after draining all pinned slots");
++            check(!quota.evict_one(true), "evict_one(true) succeeded on empty catalog");
++        }
+         std::cout << "KVMem retained-session planner and shared quota PASS\n";
+     } catch (const std::exception& e) {
+         std::cerr << e.what() << '\n';
+diff --git a/terminal/serve/codesign.py b/terminal/serve/codesign.py
+index e8ea4f5c8939e906801a875b7e4d2b16d9f15d16..b1da16042cd712db71a4146fd8d7fd16fb4e74d1 100644
+--- a/terminal/serve/codesign.py
++++ b/terminal/serve/codesign.py
+@@ -518,6 +518,7 @@ class DuplexCoordinator:
+         max_context: int | None = None,
+         kvmem_budget: int | None = None,
+         kvmem_sparse_paging: bool | None = None,
++        kv_pin_native: bool = False,
+     ) -> dict[str, Any]:
+         with self._lock:
+             feats = list(self.FEATURES)
+@@ -539,6 +540,9 @@ class DuplexCoordinator:
+                 sp = bool(kvmem_sparse_paging)
+             if sp and "sparse_context_paging" not in feats:
+                 feats.append("sparse_context_paging")
++            pin_native = bool(kv_pin_native)
++            if pin_native and "native_kv_pin" not in feats:
++                feats.append("native_kv_pin")
+             stats = dict(self._stats)
+             if self._fifo_lock is not None:
+                 stats["priority_fastlane_jumps"] = int(self._fifo_lock.fastlane_jumps)
+@@ -548,6 +552,7 @@ class DuplexCoordinator:
+                 "max_context": mc,
+                 "kvmem_budget": kb,
+                 "kvmem_sparse_paging": sp,
++                "kv_pin_native": pin_native,
+                 "pinned_slots": sorted(self._pinned_slots.keys()),
+                 "active": {
+                     "fast": len(self._fast_cancels),
+@@ -593,14 +598,27 @@ def capabilities_for_service(svc: Any) -> dict[str, Any]:
+ 
+     kvmem_on = info.get("kvmem") in (1, "1", True) or kvmem_budget > 0
+     kvmem_sparse_paging = bool(kvmem_on and kvmem_budget > 0 and max_context > kvmem_budget)
++    kv_pin_native = bool(info.get("kv_pin") in (1, "1", True))
+     return svc.duplex.capabilities_payload(
+         vision_preencode=has_vis,
+         max_context=max_context,
+         kvmem_budget=kvmem_budget,
+         kvmem_sparse_paging=kvmem_sparse_paging,
++        kv_pin_native=kv_pin_native,
+     )
+ 
+ 
++def apply_native_kv_pin(svc: Any, ids: Any, opts: DuplexOptions) -> bool:
++    """Attach `ids.kvmem_pin = True` iff request opts in, owner is non-empty, and engine supports `kv_pin=1`."""
++    eng = getattr(svc, "engine", None)
++    raw_info = getattr(eng, "info", None)
++    info = raw_info if isinstance(raw_info, dict) else {}
++    if opts.kv_pin and getattr(ids, "kvmem_owner", "") and info.get("kv_pin") in (1, "1", True):
++        ids.kvmem_pin = True
++        return True
++    return False
++
++
+ def run_duplex_prefill(
+     svc: Any,
+     ids: Any,
+@@ -661,6 +679,7 @@ def run_duplex_prefill(
+                 if is_bg
+                 else cancel
+             )
++            apply_native_kv_pin(svc, ids, opts)
+             gen = svc.engine.generate(ids, 0, {}, warm_cancel, prefill_only=True)
+             try:
+                 for _ in gen:
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index 9b184a70b6539460954b4944ca8298b31cb0aca4..1325f7e4a71c5a1f85dc74a599de4451a4723fcd 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -214,7 +214,7 @@ class WorkingSet:
+ class Prompt(list):
+     """Request-local metadata survives appended generation-control tokens."""
+     def __init__(self, ids, query, owner="", canonical_end=-1, user_anchor=True, user_anchor_spans=(),
+-                 working_set=(), pin_limits=(200000, None), pin_repair=False):
++                 working_set=(), pin_limits=(200000, None), pin_repair=False, kv_pin=False):
+         super().__init__(ids)
+         self.kvmem_query = tuple(query)
+         self.kvmem_owner = owner
+@@ -224,6 +224,7 @@ class Prompt(list):
+         self.kvmem_pin_limits = pin_limits
+         self.kvmem_pin_repair = pin_repair
+         self.kvmem_user_anchor_spans = _normalize_anchor_spans(user_anchor_spans)
++        self.kvmem_pin = bool(kv_pin)
+ 
+     @property
+     def kvmem_user_anchor_span(self) -> tuple[int, int]:
+@@ -235,7 +236,7 @@ class Prompt(list):
+     def __add__(self, tail):
+         result = Prompt(super().__add__(tail), self.kvmem_query, self.kvmem_owner, self.kvmem_canonical_end,
+                         self.kvmem_user_anchor, self.kvmem_user_anchor_spans, self.kvmem_working_set,
+-                        self.kvmem_pin_limits, self.kvmem_pin_repair)
++                        self.kvmem_pin_limits, self.kvmem_pin_repair, self.kvmem_pin)
+         if self.kvmem_query_limit is not None:
+             # A reasoning wrap appends generated tokens. Once the original
+             # projection no longer fits, this pass is an assistant continuation.
+@@ -261,10 +262,11 @@ class Prompt(list):
+             if step == 1 and begin == end == 0:
+                 return Prompt(result, (0, 0), self.kvmem_owner, canonical, self.kvmem_user_anchor,
+                               anchor_spans, working_set, self.kvmem_pin_limits,
+-                              self.kvmem_pin_repair and last == len(self))
++                              self.kvmem_pin_repair and last == len(self), self.kvmem_pin)
+             if step == 1 and first <= begin < end <= last:
+                 return Prompt(result, (begin - first, end - first), self.kvmem_owner, canonical,
+-                              self.kvmem_user_anchor, anchor_spans, working_set, self.kvmem_pin_limits)
++                              self.kvmem_user_anchor, anchor_spans, working_set, self.kvmem_pin_limits,
++                              kv_pin=self.kvmem_pin)
+         return result
+ 
+ 
+@@ -533,7 +535,8 @@ def resolve_query(service, messages, tools, kwargs, ids, spec):
+         if not first <= span[0] < span[1] <= last:
+             raise ValueError("kvmem_query.tokens must be nonempty and within the last user message")
+         return Prompt(ids, span, getattr(ids, 'kvmem_owner', ''), getattr(ids, 'kvmem_canonical_end', -1),
+-                      getattr(ids, 'kvmem_user_anchor', True), getattr(ids, 'kvmem_user_anchor_spans', ()))
++                      getattr(ids, 'kvmem_user_anchor', True), getattr(ids, 'kvmem_user_anchor_spans', ()),
++                      kv_pin=getattr(ids, 'kvmem_pin', False))
+     if set(spec) != {"message", "start", "end"} or any(type(spec[k]) is not int for k in spec):
+         raise ValueError("kvmem_query requires integer message/start/end, or a tokens range")
+     user = next((i for i in range(len(messages)-1, -1, -1) if messages[i].get("role") == "user"), None)
+@@ -567,7 +570,7 @@ def resolve_query(service, messages, tools, kwargs, ids, spec):
+             continue
+         return Prompt(ids, _bounds(service, original, first, last, ids), getattr(ids, 'kvmem_owner', ''),
+                       getattr(ids, 'kvmem_canonical_end', -1), getattr(ids, 'kvmem_user_anchor', True),
+-                      getattr(ids, 'kvmem_user_anchor_spans', ()))
++                      getattr(ids, 'kvmem_user_anchor_spans', ()), kv_pin=getattr(ids, 'kvmem_pin', False))
+     raise ValueError("the template cannot prove an unchanged explicit KVMem query; do not split literal control tags")
+ 
+ 
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 0a0455024e20a6b0df71337794521311b9cbd1b2..853cdd6aef21e2f7aad4c06596f0769733721e8a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -3077,6 +3077,9 @@ class StrataEngine:
+             at = next((i for i in range(input_end-1,0,-1) if ids[i] in self.turn_ids),None)
+             owner = getattr(ids, "kvmem_owner", "")
+             key = " cache_owner=" + owner.encode().hex() if owner else ""
++            if (getattr(ids, "kvmem_pin", False) and owner
++                    and (getattr(self, "info", None) or {}).get("kv_pin") in (1, "1", True)):
++                key += " kv_pin=1"
+             if (continuation or prefill_resume) and getattr(self, "can_kvmem_input_end", False):
+                 key += f" kvmem_input_end={input_end}"
+             canonical = getattr(ids, "kvmem_canonical_end", -1)
+@@ -16162,7 +16165,7 @@ def make_handler(svc: Service):
+                 req = {k: v for k, v in req.items() if k not in _GRAMMAR_KEYS}
+             pin_spec = parse_strata_pin(req)
+             # BEGIN KVMEM_DUPLEX_PARSE
+-            from serve.codesign import apply_header_cache_key, run_duplex_prefill
++            from serve.codesign import apply_header_cache_key, apply_native_kv_pin, run_duplex_prefill
+             apply_header_cache_key(req, getattr(self, "headers", None))
+             duplex_opts = svc.duplex.parse_options(req)
+             _base_openai_collect = globals()["openai_collect"]
+@@ -16295,6 +16298,7 @@ def make_handler(svc: Service):
+                 pin_resolved = req.pop("_strata_pin_resolved", None)
+                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
+                 # BEGIN KVMEM_DUPLEX_PREFILL
++                apply_native_kv_pin(svc, ids, duplex_opts)
+                 if duplex_opts.prefill_only:
+                     dp_info = run_duplex_prefill(svc, ids, duplex_opts, cancel)
+                     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+diff --git a/terminal/serve/test_codesign.py b/terminal/serve/test_codesign.py
+index 2d7f3054cf6f6fd69921f0416d73eb0005496c5b..e679ee5e855b4bbe258515d8c4d94c6590cac96f 100644
+--- a/terminal/serve/test_codesign.py
++++ b/terminal/serve/test_codesign.py
+@@ -1024,6 +1024,135 @@ while True:
+         self.assertLess((time.perf_counter() - t0) * 1000.0, 500.0)
+         self.assertIn("STOP", log_file.read_text(encoding="utf-8").splitlines())
+ 
++    def test_native_kv_pin_wire_protocol_and_capabilities(self):
++        def run_wire_case(info_line: str):
++            wire_stub = f'''import queue, sys, threading
++
++args = sys.argv[1:]
++log_path = args[args.index("--log") + 1]
++
++def record(msg):
++    with open(log_path, "a", encoding="utf-8") as fh:
++        fh.write(msg + "\\n")
++        fh.flush()
++
++cmds = queue.Queue()
++def reader():
++    for raw in sys.stdin:
++        line = raw.strip()
++        if not line:
++            continue
++        record(line)
++        cmds.put(line)
++    cmds.put("QUIT")
++
++threading.Thread(target=reader, daemon=True).start()
++print({info_line!r}, flush=True)
++print("READY 65536 stop", flush=True)
++
++while True:
++    line = cmds.get()
++    if line == "QUIT":
++        break
++    if not line.startswith("GEN "):
++        continue
++    parts = line.split()
++    if "prefill=1" in parts:
++        print("RESUME 0", flush=True)
++        print("DONE 0 12 4 1 stop 0 0 0", flush=True)
++    else:
++        print("RESUME 0", flush=True)
++        print("T 65", flush=True)
++        print("DONE 1 12 4 1 stop 0 0 0", flush=True)
++'''
++            tmp_dir = tempfile.TemporaryDirectory()
++            self.addCleanup(tmp_dir.cleanup)
++            stub = Path(tmp_dir.name) / "wire_pin_stub.py"
++            log_file = Path(tmp_dir.name) / "wire.log"
++            stub.write_text(wire_stub, encoding="utf-8")
++
++            real_popen = server.subprocess.Popen
++            server.subprocess.Popen = lambda cmd, **kw: real_popen([sys.executable, str(stub), *cmd[1:]], **kw)
++            try:
++                eng = server.StrataEngine("strata-poly", ["--log", str(log_file)])
++            finally:
++                server.subprocess.Popen = real_popen
++            self.addCleanup(eng.close)
++
++            svc = server.Service(eng, server.ByteTokenizer(), server.ChatTemplate(self.TEMPLATE), model_name="wire-qwen4")
++            httpd = server.serve(svc, host="127.0.0.1", port=0)
++            self.addCleanup(httpd.server_close)
++            self.addCleanup(httpd.shutdown)
++            host, port = httpd.server_address
++
++            st_c, _, raw_c = _http_req(host, port, "GET", "/v1/kv/capabilities")
++            self.assertEqual(st_c, 200)
++            caps = json.loads(raw_c)
++
++            # 1. Pinned warmup with explicit cache owner
++            st1, _, _ = _http_req(
++                host, port, "POST", "/v1/chat/completions",
++                {
++                    "model": "wire-qwen4",
++                    "messages": [{"role": "user", "content": "anchor warmup"}],
++                    "prefill_only": True,
++                    "kv_pin": True,
++                    "prompt_cache_key": "skydive-anchor",
++                },
++            )
++            self.assertEqual(st1, 200)
++            # 2. Pinned request WITHOUT owner (short anonymous prompt)
++            st2, _, _ = _http_req(
++                host, port, "POST", "/v1/chat/completions",
++                {
++                    "model": "wire-qwen4",
++                    "messages": [{"role": "user", "content": "anon"}],
++                    "prefill_only": True,
++                    "kv_pin": True,
++                },
++            )
++            self.assertEqual(st2, 200)
++            # 3. Unpinned interactive turn with owner
++            st3, _, _ = _http_req(
++                host, port, "POST", "/v1/chat/completions",
++                {
++                    "model": "wire-qwen4",
++                    "messages": [{"role": "user", "content": "normal turn"}],
++                    "max_tokens": 4,
++                    "kv_pin": False,
++                    "prompt_cache_key": "skydive-anchor",
++                },
++            )
++            self.assertEqual(st3, 200)
++            gen_lines = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.startswith("GEN ")]
++            return caps, gen_lines
++
++        # Native kv_pin=1 engine: advertises kv_pin_native + native_kv_pin, emits kv_pin=1 iff kv_pin + owner.
++        caps_native, lines_native = run_wire_case("INFO kvmem=1 kvmem_budget=16384 kv_pin=1 engine=0.21.0")
++        self.assertTrue(caps_native["kv_pin_native"])
++        self.assertIn("native_kv_pin", caps_native["features"])
++        self.assertEqual(len(lines_native), 3)
++        self.assertIn(" kv_pin=1", lines_native[0])
++        self.assertIn("cache_owner=" + "skydive-anchor".encode().hex(), lines_native[0])
++        self.assertNotIn("kv_pin=", lines_native[1])
++        self.assertNotIn("kv_pin=", lines_native[2])
++
++        # Older engine without kv_pin in INFO: kv_pin_native=False, omits kv_pin=1 completely.
++        caps_legacy, lines_legacy = run_wire_case("INFO kvmem=1 kvmem_budget=16384 engine=0.21.0")
++        self.assertFalse(caps_legacy["kv_pin_native"])
++        self.assertNotIn("native_kv_pin", caps_legacy["features"])
++        self.assertEqual(len(lines_legacy), 3)
++        for line in lines_legacy:
++            self.assertNotIn("kv_pin=", line)
++
++        # Engine explicitly reporting kv_pin=0 (e.g. sessions < 3): kv_pin_native=False, omits kv_pin=1.
++        caps_off, lines_off = run_wire_case("INFO kvmem=1 kvmem_budget=16384 kv_pin=0 engine=0.21.0")
++        self.assertFalse(caps_off["kv_pin_native"])
++        self.assertNotIn("native_kv_pin", caps_off["features"])
++        self.assertEqual(len(lines_off), 3)
++        for line in lines_off:
++            self.assertNotIn("kv_pin=", line)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
+index 0ae6bf8e636fa26653a412af3344b8a0b6065873..0beb1cf936d26b8490b86e9f35999f1ccf279774 100644
+--- a/terminal/serve/test_kvmem.py
++++ b/terminal/serve/test_kvmem.py
+@@ -1463,6 +1463,142 @@ class KvmemThinkingHoldGeneratedHistory(unittest.TestCase):
+             self.assertTrue(all(v is None for v in svc.generated_history.entries.values()))
+ 
+ 
++class KvmemNativePinTests(unittest.TestCase):
++    def test_prompt_kvmem_pin_metadata_survives_append_and_slice(self):
++        base = Prompt([10, 20, 30, 40], (1, 3), owner="anchor-1", kv_pin=True)
++        self.assertTrue(base.kvmem_pin)
++        self.assertTrue((base + [50]).kvmem_pin)
++        self.assertTrue(base[:].kvmem_pin)
++        self.assertTrue(base[1:].kvmem_pin)
++        unpinned = Prompt([10, 20, 30], (0, 0), owner="anchor-1")
++        self.assertFalse(unpinned.kvmem_pin)
++        self.assertFalse((unpinned + [40]).kvmem_pin)
++        self.assertFalse(unpinned[1:].kvmem_pin)
++
++    def test_turn_key_emits_kv_pin_only_when_supported_pinned_and_owned(self):
++        from serve.server import StrataEngine
++
++        engine = StrataEngine("missing-executable", ["--kvmem-budget", "2048"], lazy=True)
++        engine.turn_ids = set()
++
++        pinned_owned = Prompt([1, 2, 3, 4], (1, 3), owner="skydive-anchor", kv_pin=True)
++        pinned_anon = Prompt([1, 2, 3, 4], (1, 3), owner="", kv_pin=True)
++        unpinned_owned = Prompt([1, 2, 3, 4], (1, 3), owner="skydive-anchor", kv_pin=False)
++
++        # Older engine (no kv_pin in INFO): never emit kv_pin=1.
++        engine.info = {"kvmem": 1}
++        self.assertNotIn("kv_pin=", engine.turn_key(pinned_owned))
++        self.assertNotIn("kv_pin=", engine.turn_key(pinned_anon))
++        self.assertNotIn("kv_pin=", engine.turn_key(unpinned_owned))
++
++        # Engine advertising kv_pin=0: never emit kv_pin=1.
++        engine.info = {"kvmem": 1, "kv_pin": 0}
++        self.assertNotIn("kv_pin=", engine.turn_key(pinned_owned))
++
++        # Engine advertising kv_pin=1 (int or str): emit iff kvmem_pin=True and non-empty owner.
++        for val in (1, "1"):
++            engine.info = {"kvmem": 1, "kv_pin": val}
++            tk = engine.turn_key(pinned_owned)
++            self.assertIn(" kv_pin=1", tk)
++            self.assertIn(" cache_owner=" + "skydive-anchor".encode().hex(), tk)
++            self.assertNotIn("kv_pin=", engine.turn_key(pinned_anon))
++            self.assertNotIn("kv_pin=", engine.turn_key(unpinned_owned))
++
++    def test_capabilities_and_openai_handler_native_kv_pin_contract(self):
++        import json
++        import urllib.request
++        from serve import codesign
++        from serve.server import serve
++
++        tok = ByteTokenizer()
++        recorded = []
++
++        class PinCaptureEngine(MockEngine):
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
++                recorded.append({
++                    "kvmem_pin": getattr(ids, "kvmem_pin", False),
++                    "kvmem_owner": getattr(ids, "kvmem_owner", ""),
++                    "prefill_only": prefill_only,
++                })
++                if prefill_only:
++                    self.last = {"reused": 0, "prompt_ms": 1.0, "finish": "stop"}
++                    return
++                yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
++
++        eng = PinCaptureEngine(tok, "ok", max_context=8192)
++        eng.info = {"kvmem": 1, "kvmem_budget": 4096, "kv_pin": 1}
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="pin-test")
++        httpd = serve(svc, port=0)
++        try:
++            base = f"http://127.0.0.1:{httpd.server_address[1]}"
++
++            # 1. /v1/kv/capabilities reports kv_pin_native=True and native_kv_pin feature.
++            with urllib.request.urlopen(f"{base}/v1/kv/capabilities", timeout=10) as r:
++                caps = json.loads(r.read().decode())
++            self.assertTrue(caps["kv_pin_native"])
++            self.assertIn("native_kv_pin", caps["features"])
++
++            # 2. prefill_only + kv_pin + prompt_cache_key attaches ids.kvmem_pin=True.
++            def post(body):
++                req = urllib.request.Request(
++                    f"{base}/v1/chat/completions",
++                    data=json.dumps(body).encode(),
++                    headers={"Content-Type": "application/json"},
++                )
++                with urllib.request.urlopen(req, timeout=10) as r:
++                    return json.loads(r.read().decode())
++
++            post({
++                "model": "pin-test",
++                "messages": [{"role": "user", "content": "warm anchor"}],
++                "prefill_only": True,
++                "kv_pin": True,
++                "prompt_cache_key": "skydive-anchor",
++            })
++            # 3. Normal decode turn with kv_pin=True + owner also attaches ids.kvmem_pin=True.
++            post({
++                "model": "pin-test",
++                "messages": [{"role": "user", "content": "pinned decode"}],
++                "max_tokens": 4,
++                "kv_pin": True,
++                "prompt_cache_key": "skydive-anchor",
++            })
++            # 4. Anonymous kv_pin=True (no owner) does NOT attach ids.kvmem_pin.
++            post({
++                "model": "pin-test",
++                "messages": [{"role": "user", "content": "short"}],
++                "prefill_only": True,
++                "kv_pin": True,
++            })
++            self.assertEqual(recorded, [
++                {"kvmem_pin": True, "kvmem_owner": "skydive-anchor", "prefill_only": True},
++                {"kvmem_pin": True, "kvmem_owner": "skydive-anchor", "prefill_only": False},
++                {"kvmem_pin": False, "kvmem_owner": "", "prefill_only": True},
++            ])
++
++            # 5. Older engine without kv_pin in info -> kv_pin_native=False, no native_kv_pin, no ids.kvmem_pin.
++            eng.info = {"kvmem": 1, "kvmem_budget": 4096}
++            recorded.clear()
++            with urllib.request.urlopen(f"{base}/v1/kv/capabilities", timeout=10) as r:
++                legacy_caps = json.loads(r.read().decode())
++            self.assertFalse(legacy_caps["kv_pin_native"])
++            self.assertNotIn("native_kv_pin", legacy_caps["features"])
++            self.assertFalse(codesign.capabilities_for_service(svc)["kv_pin_native"])
++
++            post({
++                "model": "pin-test",
++                "messages": [{"role": "user", "content": "warm anchor legacy"}],
++                "prefill_only": True,
++                "kv_pin": True,
++                "prompt_cache_key": "skydive-anchor",
++            })
++            self.assertEqual(recorded, [
++                {"kvmem_pin": False, "kvmem_owner": "skydive-anchor", "prefill_only": True},
++            ])
++        finally:
++            httpd.shutdown()
++            httpd.server_close()
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
