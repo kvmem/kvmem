@@ -71,6 +71,7 @@ inline ggml_type kvmem_server_resolve_spec_cache_type(
 #include "kvmem-server-devices.h"
 #include "kvmem-server-env.h"
 #include "kvmem-vision.h"
+#include "kvmem-vision-preencode.h"
 #include "llama-kvmem-driver.h"
 #include "kvmem-conversation-store.h"
 #include "kvmem-session-files.h"
@@ -2102,16 +2103,74 @@ int main(int argc, char ** argv) {
         res.set_content(j.dump(), "application/json");
     });
     svr.Get("/v1/kv/capabilities", [&](const httplib::Request &, httplib::Response & res) {
-        json j = {
-            {"codesign_version", 0},
-            {"kv_pin_native", bool(lane_conversations)},
-            {"features", lane_conversations ? json::array({"kv_pin_native"}) : json::array()},
-            {"max_context", llama_n_ctx(st.ctx)},
-            {"kvmem_budget", st.kparams.budget},
-            {"kvmem_sparse_paging", st.kparams.enabled},
-            {"vision_available", st.vision != nullptr},
-        };
+        res.set_header("Cache-Control", "no-store");
+        const auto j = kvmem_vision_capabilities_json(
+            bool(lane_conversations),
+            st.vision != nullptr,
+            llama_n_ctx(st.ctx),
+            st.kparams.budget,
+            st.kparams.enabled,
+            kvmem_vision_residency_name(options.vision_residency),
+            st.vision ? st.vision->cache_bytes() : 0);
         res.set_content(j.dump(), "application/json");
+    });
+    svr.Post("/v1/vision/preencode", [&](const httplib::Request & req, httplib::Response & res) {
+        res.set_header("Cache-Control", "no-store");
+        if (!st.vision) {
+            res.status = 503;
+            res.set_content(json{{"ok", false}, {"error", "vision projector not loaded"}}.dump(), "application/json");
+            return;
+        }
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception & e) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+            return;
+        }
+        std::string data_url, err;
+        if (!kvmem_parse_preencode_request(body, data_url, err)) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", err}}.dump(), "application/json");
+            return;
+        }
+        std::vector<std::vector<uint8_t>> media_files;
+        try {
+            const std::string synthetic = kvmem_build_preencode_media_body(data_url);
+            (void) kvmem_parse_media_messages(synthetic, /* allow_images */ true, /* allow_video */ false, media_files);
+        } catch (const std::exception & e) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+            return;
+        }
+        if (media_files.size() != 1 || media_files[0].empty()) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", "decoded image payload is empty"}}.dump(), "application/json");
+            return;
+        }
+        const auto should_preempt = [&]() -> bool {
+            return lane_pool.has_active_or_waiting() ||
+                (req.is_connection_closed && req.is_connection_closed());
+        };
+        try {
+            const auto out = st.vision->preencode_image(media_files[0], should_preempt);
+            json payload = {
+                {"ok", !out.preempted},
+                {"preempted", out.preempted},
+                {"cached", out.cached},
+                {"tokens", out.tokens},
+                {"encode_ms", out.encode_ms},
+                {"cache_bytes", st.vision->cache_bytes()},
+            };
+            res.set_content(payload.dump(), "application/json");
+        } catch (const std::invalid_argument & e) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+        } catch (const std::exception & e) {
+            res.status = 500;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+        }
     });
 
     // Diagnostic: dump each /v1/responses request, and the Chat Completions body
