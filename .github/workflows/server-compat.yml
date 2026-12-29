@@ -43,6 +43,7 @@ jobs:
       - name: Test CI change detection and APT bootstrap
         if: steps.classify.outputs.run_ci == 'true'
         run: |
+          python3 scripts/patch-stack.py --audit
           python3 tests/test_ci_changes.py
           python3 tests/test_ci_apt.py
       - name: Check portable validation and public evidence

@@ -49,6 +49,7 @@ EVIDENCE_ONLY_PATHS = {
     'tests/test_multi_needle.py',
     'scripts/native_stats.py',
     'scripts/test_native_stats.py',
+    'scripts/patch-stack.py',
 }
 
 # Handled by docker-worker.yml, never consumed by server-compat builds.
@@ -303,6 +304,8 @@ def _classify_versions_change(paths, before, after, cwd=None):
             affected.update(('run_polystrata_native', 'run_polystrata_py'))
         elif key == 'ninfer':
             affected.add('run_ninfer')
+        elif key == 'schema_version':
+            continue
         else:
             return None
     return affected
