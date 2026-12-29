@@ -114,6 +114,9 @@ public:
 
     // Normalize the stored sum by mean_tokens; absent statistics return zeros.
     void mean_k(uint32_t block_id, uint32_t il, float * out) const;
+    // Monotonic epoch incremented on non-append historical Mean-K mutations
+    // (clear / truncate / restore_mean_checkpoint / snapshot_read).
+    uint64_t mean_epoch() const noexcept { return mean_epoch_.load(std::memory_order_acquire); }
 
     size_t bytes_k() const;
     size_t bytes_v() const;
@@ -181,6 +184,7 @@ private:
     RawKvStoreConfig cfg_;
     std::shared_ptr<HostKvStorage> payload_storage_;
     std::vector<BlockRaw> blocks_;
+    std::atomic<uint64_t> mean_epoch_{1};
     mutable std::mutex mu_;
 
 };
