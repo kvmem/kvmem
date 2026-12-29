@@ -6,8 +6,6 @@ param(
     [Alias('Host')][string]$ListenHost = '127.0.0.1',
     [switch]$ConfirmGate,
     [switch]$NoConfirmGate,
-    [switch]$AppendOnlyHistory,
-    [switch]$NoAppendOnlyHistory,
     [ValidateSet('zh-CN', 'en')][string]$Language = 'zh-CN',
     [switch]$DryRun,
     [switch]$NonInteractive
@@ -39,26 +37,6 @@ if ($NoConfirmGate) {
     $effectiveConfirmGate = $false
 } elseif ($PSBoundParameters.ContainsKey('ConfirmGate')) {
     $effectiveConfirmGate = [bool]$ConfirmGate
-}
-
-# Default AppendOnlyHistory = true (honors skydive-prefs.json / DIVE_APPEND_ONLY_HISTORY env / CLI flags; safely ignored by v0.2.0+ Co-Design v2 auto-scaling).
-$effectiveAppendOnly = $true
-$prefsPath = Join-Path $root 'build\local-console\skydive-prefs.json'
-if (Test-Path -LiteralPath $prefsPath -PathType Leaf) {
-    try {
-        $prefsObj = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($prefsObj.PSObject.Properties['appendOnlyHistory'] -and $prefsObj.appendOnlyHistory -is [bool]) {
-            $effectiveAppendOnly = [bool]$prefsObj.appendOnlyHistory
-        }
-    } catch { }
-}
-if ($env:DIVE_APPEND_ONLY_HISTORY -and -not [string]::IsNullOrWhiteSpace($env:DIVE_APPEND_ONLY_HISTORY)) {
-    $effectiveAppendOnly = $env:DIVE_APPEND_ONLY_HISTORY.Trim() -notin @('0', 'false', 'off', 'no')
-}
-if ($NoAppendOnlyHistory) {
-    $effectiveAppendOnly = $false
-} elseif ($PSBoundParameters.ContainsKey('AppendOnlyHistory')) {
-    $effectiveAppendOnly = [bool]$AppendOnlyHistory
 }
 
 # Resolve settings path: env override -> <pkg>\data\KV-Dive.settings.json -> existing %LOCALAPPDATA%\KV-Dive.settings.json -> <pkg>\data\KV-Dive.settings.json
@@ -130,12 +108,11 @@ $modeArg = switch ($Mode) {
 }
 
 $launchEnv = [ordered]@{
-    KVMEM_URL                = $kvmemUrl
-    DIVE_AUDIO_DIR           = $audioDir
-    DIVE_PYTHON              = $pythonExe
-    DIVE_CONFIRM_GATE        = if ($effectiveConfirmGate) { '1' } else { '0' }
-    DIVE_APPEND_ONLY_HISTORY = if ($effectiveAppendOnly) { '1' } else { '0' }
-    KVDIVE_SETTINGS          = $settingsPath
+    KVMEM_URL         = $kvmemUrl
+    DIVE_AUDIO_DIR    = $audioDir
+    DIVE_PYTHON       = $pythonExe
+    DIVE_CONFIRM_GATE = if ($effectiveConfirmGate) { '1' } else { '0' }
+    KVDIVE_SETTINGS   = $settingsPath
 }
 
 if ($DryRun) {
@@ -150,10 +127,9 @@ if ($DryRun) {
         qwen3_ready         = $qwen3Ready
         settings_path       = $settingsPath
         consent             = [ordered]@{
-            allowDesktopApps  = $allowApps
-            allowSystemInput  = $allowInput
-            confirmGate       = $effectiveConfirmGate
-            appendOnlyHistory = $effectiveAppendOnly
+            allowDesktopApps = $allowApps
+            allowSystemInput = $allowInput
+            confirmGate      = $effectiveConfirmGate
         }
     }
     $json = $plan | ConvertTo-Json -Depth 6
@@ -184,7 +160,6 @@ try {
     Write-Host ("  KVMEM_URL        : $kvmemUrl")
     Write-Host ("  DIVE_AUDIO_DIR   : $audioDir")
     Write-Host ("  DIVE_CONFIRM_GATE: $($launchEnv.DIVE_CONFIRM_GATE)")
-    Write-Host ("  DIVE_APPEND_ONLY : $($launchEnv.DIVE_APPEND_ONLY_HISTORY)")
     Write-Host ("  KVDIVE_SETTINGS  : $settingsPath")
     Write-Host (Msg '  热键：Alt+Space 指令栏 · Alt+Shift+S 紧急停止 · Alt+Shift+M 静音' `
                     '  Hotkeys: Alt+Space Spotlight · Alt+Shift+S Emergency Stop · Alt+Shift+M Mute')
