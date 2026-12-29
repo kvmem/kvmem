@@ -11,6 +11,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 BACKEND_SPECS = {
+    'llamacpp-track-a': {
+        'versions': ('llamacpp',),
+        'track_a_only': True,
+        'files': (
+            'CMakeLists.txt',
+            'kvmem/CMakeLists.txt',
+        ),
+    },
     'llamacpp-cuda': {
         'versions': ('llamacpp',),
         'files': (
@@ -56,7 +64,14 @@ def compute_key(target, root=ROOT):
     if spec['versions'] and versions_path.is_file():
         versions = json.loads(versions_path.read_text(encoding='utf-8'))
         for name in spec['versions']:
-            payload = json.dumps(versions.get(name), sort_keys=True, separators=(',', ':'))
+            entry = versions.get(name)
+            if spec.get('track_a_only') and isinstance(entry, dict):
+                entry = {
+                    'base_commit': entry.get('base_commit'),
+                    'track_a_tree': entry.get('track_a_tree'),
+                    'patches': [p for p in entry.get('patches', []) if p.get('track') == 'A'],
+                }
+            payload = json.dumps(entry, sort_keys=True, separators=(',', ':'))
             digest.update(f'version:{name}:{payload}\n'.encode('utf-8'))
 
     seen = set()

@@ -130,6 +130,8 @@ static void print_usage(const char * argv0) {
             "  --mmproj PATH              vision projector GGUF\n"
             "  --mmproj-offload           place vision encoder on GPU (default)\n"
             "  --no-mmproj-offload        place vision encoder on CPU\n"
+            "  --mmproj-dynamic           load vision encoder onto GPU on demand and offload immediately after encoding (0 GiB idle VRAM)\n"
+            "  --vision MODE              vision residency: gpu, cpu, or dynamic (alias: --vision-residency)\n"
             "  -mmdev, --mmproj-device DEVICE  select vision device, e.g. CUDA1 or Vulkan0 (none = CPU)\n"
             "  --image-min-tokens N       native minimum image token count\n"
             "  --image-max-tokens N       native maximum image token count\n"
@@ -1015,7 +1017,7 @@ int main(int argc, char ** argv) {
     bool template_set = false;
     std::string template_source;
     json template_defaults = json::object();
-    bool mmproj_gpu = true;
+    bool mmproj_device_explicit = false;
     int image_min_tokens = -1, image_max_tokens = -1;
     float video_fps = 2.0f;
     std::string host = "127.0.0.1";
@@ -1096,19 +1098,19 @@ int main(int argc, char ** argv) {
             lora_scale_set = true;
         } else if (eq(arg, "--mmproj")) {
             mmproj_path = need(arg);
-        } else if (eq(arg, "--mmproj-offload")) {
-            mmproj_gpu = true;
-        } else if (eq(arg, "--no-mmproj-offload")) {
-            mmproj_gpu = false;
         } else if (eq(arg, "--mmproj-device") || eq(arg, "-mmdev")) {
             mmproj_device_name = need(arg);
             if (mmproj_device_name == "none") {
                 mmproj_device_name.clear();
-                mmproj_gpu = false;
+                options.vision_residency = kvmem_vision_residency::cpu;
+                mmproj_device_explicit = false;
             } else if (mmproj_device_name.empty()) {
                 throw std::invalid_argument("--mmproj-device requires a device name or none");
             } else {
-                mmproj_gpu = true;
+                mmproj_device_explicit = true;
+                if (options.vision_residency == kvmem_vision_residency::cpu) {
+                    options.vision_residency = kvmem_vision_residency::gpu;
+                }
             }
         } else if (eq(arg, "--image-min-tokens") || eq(arg, "--image-max-tokens")) {
             const std::string value = need(arg);
@@ -1448,8 +1450,10 @@ int main(int argc, char ** argv) {
     common_init();
     mtmd_helper_log_set(common_log_default_callback, nullptr);
     ggml_backend_load_all();
+    const bool mmproj_dynamic = options.vision_residency == kvmem_vision_residency::dynamic;
+    const bool mmproj_gpu = options.vision_residency != kvmem_vision_residency::cpu;
     ggml_backend_dev_t mmproj_device = nullptr;
-    if (mmproj_gpu && !mmproj_device_name.empty()) {
+    if (mmproj_gpu && mmproj_device_explicit && !mmproj_device_name.empty()) {
         mmproj_device = ggml_backend_dev_by_name(mmproj_device_name.c_str());
         const auto type = mmproj_device ? ggml_backend_dev_type(mmproj_device) : GGML_BACKEND_DEVICE_TYPE_CPU;
         if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1547,6 +1551,8 @@ int main(int argc, char ** argv) {
                    {"block_tokens", st.kparams.block_tokens}}},
         {"spec_type", kvmem::speculative_name(st.spec_algorithm)},
         {"vision", {{"enabled", !mmproj_path.empty()}, {"projector", mmproj_path}, {"gpu", mmproj_gpu},
+                    {"dynamic", mmproj_dynamic},
+                    {"residency", kvmem_vision_residency_name(options.vision_residency)},
                     {"device", mmproj_gpu ? (mmproj_device_name.empty() ? "auto" : mmproj_device_name) : "CPU"},
                     {"video_fps", video_fps}}},
         {"http", {{"host", host}, {"port", port}, {"timeout", options.timeout}, {"slots", options.parallel}}},
@@ -1725,7 +1731,7 @@ int main(int argc, char ** argv) {
                 throw std::invalid_argument("image-min-tokens exceeds image-max-tokens");
             st.vision = std::make_shared<kvmem_vision>(
                     st.model, mmproj_path, mmproj_gpu, mmproj_device,
-                    image_min_tokens, image_max_tokens, options.threads, video_fps);
+                    image_min_tokens, image_max_tokens, options.threads, video_fps, mmproj_dynamic);
             for (auto * lane : lanes) lane->vision = st.vision;
         } catch (const std::exception & e) {
             fprintf(stderr, "%s\n", e.what());

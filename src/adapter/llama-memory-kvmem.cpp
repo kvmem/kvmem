@@ -3022,7 +3022,7 @@ bool llama_memory_kvmem::capture_can_reuse(uint32_t n_tokens, uint32_t n_pos,
     // overlaps the query span — Q nodes are off after pin. T5 recapture
     // (want_q_capture, including replay) still requires a Q graph.
     const bool need_q = want_q_capture() &&
-            llama_kvmem_ubatch_needs_q_capture(n_tokens, n_pos, pos);
+            kvmem_ubatch_needs_q_capture(n_tokens, n_pos, pos);
     return need_q == graph_has_q_;
 }
 
@@ -5422,12 +5422,6 @@ void llama_kvmem_dump_kv_writeback(struct llama_context * /*ctx*/, int32_t block
     }
 }
 
-void llama_kvmem_apply_retrieval(struct llama_context * /*ctx*/) {
-    if (llama_memory_kvmem * mem = kvmem_capture_active()) {
-        mem->apply_retrieval();
-    }
-}
-
 bool llama_memory_kvmem::query_replay_fits(uint32_t query_begin, uint32_t prompt_end) const {
     if (!runtime_ || query_begin >= prompt_end) {
         return true;
@@ -5450,13 +5444,6 @@ bool llama_memory_kvmem::query_replay_fits(uint32_t query_begin, uint32_t prompt
     const uint64_t required =
             boundary_block < sink ? total_blocks : sink + suffix;
     return required <= static_cast<uint64_t>(budget);
-}
-
-bool llama_kvmem_query_replay_fits(uint32_t query_begin, uint32_t prompt_end) {
-    if (llama_memory_kvmem * mem = kvmem_capture_active()) {
-        return mem->query_replay_fits(query_begin, prompt_end);
-    }
-    return true;
 }
 
 void llama_kvmem_set_replay(bool replay) {
@@ -5505,12 +5492,6 @@ bool llama_kvmem_commit_speculative(llama_context * ctx, uint32_t n_keep) {
     return true;
 }
 
-void llama_kvmem_decode_mean_commit(uint32_t n_keep) {
-    if (llama_memory_kvmem * mem = kvmem_capture_active()) {
-        mem->decode_mean_commit(n_keep);
-    }
-}
-
 void llama_kvmem_decode_mean_discard(void) {
     if (llama_memory_kvmem * mem = kvmem_capture_active()) {
         mem->decode_mean_discard();
@@ -5543,13 +5524,7 @@ bool llama_kvmem_want_q_capture(uint32_t n_tokens, uint32_t n_pos, const llama_p
     if (!mem || !mem->want_q_capture()) {
         return false;
     }
-    return llama_kvmem_ubatch_needs_q_capture(n_tokens, n_pos, pos);
-}
-
-void llama_kvmem_reset_query(void) {
-    if (llama_memory_kvmem * mem = kvmem_capture_active()) {
-        mem->reset_query_acc();
-    }
+    return kvmem_ubatch_needs_q_capture(n_tokens, n_pos, pos);
 }
 
 void llama_kvmem_end_prefill_capture(void) {
@@ -5590,13 +5565,6 @@ void llama_kvmem_pin_working_set(void) {
     }
 }
 
-uint32_t llama_kvmem_free_slots(void) {
-    if (llama_memory_kvmem * mem = kvmem_capture_active()) {
-        return (uint32_t) mem->free_slot_count();
-    }
-    return 0;
-}
-
 uint32_t llama_kvmem_store_n_tokens(void) {
     if (llama_memory_kvmem * mem = kvmem_capture_active()) {
         return mem->store_n_tokens();
@@ -5613,13 +5581,6 @@ void llama_kvmem_truncate_cached(uint32_t n_past) {
 bool llama_kvmem_restore_checkpoint_tail() {
     if (auto * mem = kvmem_capture_active()) return mem->restore_checkpoint_tail();
     return true;
-}
-
-llama_pos llama_kvmem_recr_pos_max(void) {
-    if (llama_memory_kvmem * mem = kvmem_capture_active()) {
-        return mem->recr_pos_max();
-    }
-    return -1;
 }
 
 void llama_kvmem_set_request_span(int32_t query_begin, int32_t query_end, int32_t force_pos) {
@@ -5683,11 +5644,6 @@ bool llama_kvmem_set_query(const llama_kvmem_query_state & state) {
 
 void llama_kvmem_freeze_query(bool frozen) {
     if (auto * mem = kvmem_capture_active()) mem->freeze_query(frozen);
-}
-
-llama_pos llama_kvmem_model_pos(uint32_t logical) {
-    auto * mem = kvmem_capture_active();
-    return mem ? mem->model_pos(logical) : (llama_pos) logical;
 }
 
 bool llama_kvmem_remove_logical(llama_context * ctx, llama_pos begin, llama_pos end) {
@@ -5836,9 +5792,6 @@ bool llama_kvmem_checkpoint_restore(const llama_kvmem_checkpoint_snapshot & snap
 }
 uint64_t llama_kvmem_checkpoint_metadata_bytes(const llama_kvmem_checkpoint_snapshot & snapshot) {
     return snapshot.metadata_bytes;
-}
-uint64_t llama_kvmem_checkpoint_payload_bytes(const llama_kvmem_checkpoint_snapshot & snapshot) {
-    return snapshot.image ? snapshot.image->size() : 0;
 }
 
 const kvmem::KvSnapshot * llama_kvmem_checkpoint_image(const llama_kvmem_checkpoint_snapshot & snapshot) {

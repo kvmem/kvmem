@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import threading
 import json
 import math
@@ -66,17 +67,64 @@ def batch_optimization_env(args, model_arch, *, windows):
     return {**defaults, **overrides}
 
 
-def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
+_READER_ROOM_CACHE = {}
+
+
+def _load_reader_room(source: Path | None = None):
+    """Load PolyStrata's header-only GGUF VRAM estimator without requiring PYTHONPATH setup."""
+    cache_key = str(source) if source is not None else ""
+    if cache_key in _READER_ROOM_CACHE:
+        return _READER_ROOM_CACHE[cache_key]
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = []
+    if source is not None:
+        src = Path(source)
+        candidates.append(src / "strata_control" / "reader_room.py")
+        candidates.append(src / "terminal" / "strata_control" / "reader_room.py")
+    candidates.append(repo_root / "backends" / "polystrata" / "terminal" / "strata_control" / "reader_room.py")
+    candidates.append(repo_root / "backends" / "polystrata" / "strata_control" / "reader_room.py")
+    mod = None
+    for path in candidates:
+        if not os.path.isfile(str(path)):
+            continue
+        mod_name = "_kvmem_polystrata_reader_room"
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, str(path))
+            if spec is not None and spec.loader is not None:
+                loaded = importlib.util.module_from_spec(spec)
+                # Register in sys.modules before exec_module so @dataclass with
+                # `from __future__ import annotations` resolves cls.__module__ cleanly.
+                sys.modules[mod_name] = loaded
+                try:
+                    spec.loader.exec_module(loaded)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                if hasattr(loaded, "estimate_mmproj_vram_mib"):
+                    mod = loaded
+                    break
+        except Exception:
+            continue
+    _READER_ROOM_CACHE[cache_key] = mod
+    return mod
+
+
+def default_vision_elastic_mib(mmproj: Path, vision_tokens: int, *, source: Path | None = None) -> int:
     """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
 
-    Measured strata-vision (Qwen4 mmproj-F16.gguf, 858 MiB) holds a flat 1,284 MiB at
-    1,024 image tokens (1,054 MiB weights/buffers + ~230 MiB CUDA context). PolyStrata's
-    reader_room formula estimates 1,536 MiB at 1,024 tokens and scales linearly to
-    3,674 MiB at 16,384 tokens (0 = unlimited). Using that curve alongside mmproj file
-    size + 640 MiB safety margin (64 MiB aligned) avoids the hardcoded 2,048 MiB floor
-    over-shrinking MoE expert caches on 6-8 GB GPUs while staying safe for larger
-    projectors or higher --vision-tokens limits.
+    Layer 1 parses the mmproj GGUF v2/v3 header (<2 ms, zero weight I/O) to compute exact
+    VitGpu weight + work-buffer bytes plus CUDA context and margin (64 MiB aligned). When
+    the file is missing, unreadable, or not a recognized vision GGUF, falls back cleanly
+    to PolyStrata's linear token curve alongside file size + 640 MiB.
     """
+    rr = _load_reader_room(source)
+    if rr is not None:
+        try:
+            est = rr.estimate_mmproj_vram_mib(mmproj, vision_tokens)
+            if isinstance(est, int) and est > 0:
+                return est
+        except Exception:
+            pass
     limit = 16384 if vision_tokens <= 0 else min(max(vision_tokens, 1024), 16384)
     tokens_need = 1536.0 + (limit - 1024) * (3674.0 - 1536.0) / (16384.0 - 1024.0)
     try:
@@ -953,11 +1001,13 @@ def main():
             config["vision"]["cuda_device"] = indices[0]
             config["vision"]["elastic"] = bool(args.vision_elastic)
             if args.vision_elastic:
-                config["vision"]["elastic_mib"] = (
-                    args.vision_elastic_mib
-                    if args.vision_elastic_mib is not None
-                    else default_vision_elastic_mib(args.mmproj, args.vision_tokens)
-                )
+                if args.vision_elastic_mib is not None:
+                    config["vision"]["elastic_mib"] = args.vision_elastic_mib
+                else:
+                    config["vision"]["elastic_mib"] = default_vision_elastic_mib(
+                        args.mmproj, args.vision_tokens, source=args.source
+                    )
+                    config["vision"]["elastic_mib_auto"] = True
         if args.vision_idle_s is not None:
             config["vision"]["elastic_idle_s"] = args.vision_idle_s
     if args.dry_run:
