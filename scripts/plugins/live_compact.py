@@ -750,10 +750,17 @@ class LiveCompactL1Plugin:
         if tokens <= floor:
             return False, tokens
         if self.kvmem_budget_guard and self.kvmem_budget > 0:
-            # While well inside KVMem's lossless working set B, still offload genuinely huge
-            # tool dumps (>= always_offload_tokens), while leaving moderate outputs inline.
+            # While well inside KVMem's lossless working set B, scale the low-pressure
+            # offload threshold with kvmem_budget so moderate code/tool payloads that fit
+            # cleanly inside B stay inline (avoiding unnecessary re-reads on fast-prefill
+            # engines like PolyStrata/Qwen4), while genuinely huge dumps (>= 65% of B) or
+            # trajectories approaching 75% of B still offload immediately.
             current_tokens = self._session_tokens(session)
-            if current_tokens + tokens < int(self.kvmem_budget * 0.75) and tokens < self.always_offload_tokens:
+            effective_always_offload = max(
+                self.always_offload_tokens,
+                int(self.kvmem_budget * 0.65),
+            )
+            if current_tokens + tokens < int(self.kvmem_budget * 0.75) and tokens < effective_always_offload:
                 return False, tokens
         return True, tokens
 
@@ -935,6 +942,24 @@ class LiveCompactL1Plugin:
                 )
             )
             msg_copy = copy.deepcopy(assistant_msg)
+            # Do not persist model thinking traces in cross-turn history:
+            # Qwen/thinking Jinja templates strip earlier <think> blocks once a
+            # later user message arrives, mutating the prefix and invalidating
+            # KVMem's Append-Only prefix cache. The client response still keeps
+            # the original reasoning_content untouched.
+            msg_copy.pop("reasoning_content", None)
+            msg_copy.pop("reasoning", None)
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = tc.get("id")
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    if tc_id:
+                        session.tool_call_index[str(tc_id)] = {
+                            "name": str(fn.get("name") or tc.get("name") or "shell"),
+                            "arguments": fn.get("arguments", "{}"),
+                        }
             session.messages.append(msg_copy)
             if is_internal_lc:
                 ctx["state"]["last_assistant_index"] = len(session.messages) - 1

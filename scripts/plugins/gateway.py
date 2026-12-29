@@ -28,7 +28,7 @@ from .live_compact import LiveCompactL1Plugin, derive_session_id
 from .usage import summarize_usage
 
 
-MAX_INTERNAL_TOOL_ROUNDS = 6
+MAX_INTERNAL_TOOL_ROUNDS = 3
 MAX_BODY_BYTES = 64 * 1024 * 1024
 _HOP_BY_HOP = frozenset({
     "connection",

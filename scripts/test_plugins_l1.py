@@ -217,7 +217,7 @@ class TestKVMemPluginsL1(unittest.TestCase):
             upstream.close()
 
     def test_l1_offload_highlights_shadow_recall_and_isolation(self):
-        big_lines = [f"INFO 2026-12-29 12:00:{i % 60:02d} worker={i % 4} status=ok latency_ms=12" for i in range(1, 520)]
+        big_lines = [f"INFO 2026-12-29 12:00:{i % 60:02d} worker={i % 4} status=ok latency_ms=12 payload=chunk-{i:04d}" for i in range(1, 1050)]
         big_lines[249] = "CRITICAL payment_gateway timeout_ms=9800 SECRET_NEEDLE=TOKEN-99421"
         big_lines[255] = "FAILED tests/test_cli.py::test_env_flags"
         big_lines[256] = "E   AssertionError: assert '--strict' == '--relaxed'"
@@ -387,6 +387,136 @@ class TestKVMemPluginsL1(unittest.TestCase):
             self.assertTrue(res_fold["handled"])
             self.assertTrue(res_fold["is_error"])
             self.assertIn("Unsupported L1 action", res_fold["content"])
+        finally:
+            gateway.stop()
+            upstream.close()
+
+    def test_after_response_indexes_tool_calls_and_strips_reasoning(self):
+        # Huge initial scan (>= 65% of 32K budget) triggers L1 offload, while a subsequent
+        # focused read_file (<= 12 KB) must stay verbatim and reasoning_content must be stripped.
+        big_scan = "\n".join(f"line {i}: {'x' * 110}" for i in range(720))
+        focused_read = "\n".join(f"{i:03d} def fn_{i}(a, b): return a + b  # focused code" for i in range(1, 180))
+        self.assertGreater(len(focused_read), 5000)
+        self.assertLessEqual(len(focused_read), 12000)
+
+        seen_turn2_msgs: list[dict] = []
+
+        def handler(body):
+            msgs = body["messages"]
+            if len(msgs) <= 4:
+                return {
+                    "id": "cmpl-t1",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning_content": "Internal chain-of-thought that must NOT pollute persisted history.",
+                            "tool_calls": [{
+                                "id": "call_read_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": "{\"path\":\"app.py\",\"start\":1}"},
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {"prompt_tokens": 1200, "completion_tokens": 60, "prompt_cache_hit_tokens": 0},
+                }
+            seen_turn2_msgs.extend(msgs)
+            return {
+                "id": "cmpl-t2",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Applied fix cleanly."},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 2600, "completion_tokens": 12, "prompt_cache_hit_tokens": 1200},
+            }
+
+        upstream = _MockUpstreamServer(handler)
+        plugin = LiveCompactL1Plugin(kvmem_budget=32768, kvmem_reserve=4096, kvmem_budget_guard=True)
+        gateway = PluginGateway(
+            listen_host="127.0.0.1",
+            listen_port=find_free_loopback_port(),
+            upstream_url=upstream.url,
+            runner=PluginRunner([plugin]),
+        )
+        gateway.start()
+        try:
+            base = f"http://127.0.0.1:{gateway.listen_port}"
+            msgs = [
+                {"role": "system", "content": "Fix bug."},
+                {"role": "user", "content": "Repair app.py"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "scan_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "scan_1", "name": "bash", "content": big_scan},
+            ]
+            # Turn 1: client still receives reasoning_content intact
+            code, _, resp1 = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={"model": "qwen4", "messages": msgs},
+                headers={"X-Session-Id": "sess-q4"},
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("chain-of-thought", resp1["choices"][0]["message"]["reasoning_content"])
+
+            # Turn 2: client appends assistant + tool result WITHOUT explicit "name" field (OpenAI standard)
+            msgs.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": resp1["choices"][0]["message"]["tool_calls"],
+            })
+            msgs.append({"role": "tool", "tool_call_id": "call_read_1", "content": focused_read})
+            code, _, resp2 = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={"model": "qwen4", "messages": msgs},
+                headers={"X-Session-Id": "sess-q4"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(resp2["choices"][0]["message"]["content"], "Applied fix cleanly.")
+
+            # 1) Persisted assistant history must NOT carry reasoning_content across turns
+            assistant_msgs = [m for m in seen_turn2_msgs if m.get("role") == "assistant"]
+            for am in assistant_msgs:
+                self.assertNotIn("reasoning_content", am)
+                self.assertNotIn("reasoning", am)
+
+            # 2) Focused read_file output (<= 12 KB) must be preserved verbatim, NOT offloaded as "shell"
+            read_tool_msg = next(m for m in seen_turn2_msgs if m.get("tool_call_id") == "call_read_1")
+            self.assertEqual(read_tool_msg["content"], focused_read)
+            self.assertEqual(resp2["kvmem_live_compact"]["ingress_offloads"], 0)
+
+            # 3) Moderate payload (~10K tokens, < 65% of 32K budget) stays inline via adaptive deferred passthrough
+            moderate_scan = "\n".join(f"code line {i}: value = {i} * 2" for i in range(1100))
+            code, hdrs, _ = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "qwen4",
+                    "messages": [
+                        {"role": "system", "content": "Fix bug."},
+                        {"role": "user", "content": "Repair mod.py"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "mod_scan", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+                        },
+                        {"role": "tool", "tool_call_id": "mod_scan", "name": "bash", "content": moderate_scan},
+                    ],
+                },
+                headers={"X-Session-Id": "sess-q4-moderate"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("X-KVMem-Plugin-Mode"), "adaptive-deferred-passthrough")
         finally:
             gateway.stop()
             upstream.close()
