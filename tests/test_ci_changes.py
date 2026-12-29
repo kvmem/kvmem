@@ -174,8 +174,23 @@ class ChangeRouterTest(unittest.TestCase):
         self.assertEqual(
             _enabled(domains),
             {'run_ci', 'run_host_core', 'run_host_server_tests', 'run_llamacpp_cuda',
-             'run_polystrata_native', 'run_polystrata_py', 'run_radiance', 'run_ninfer'},
+             'run_polystrata_native', 'run_polystrata_py'},
         )
+        # Tier-1 LTS backends (Radiance / NInfer) stay frozen on core edits.
+        self.assertFalse(domains['run_radiance'])
+        self.assertFalse(domains['run_ninfer'])
+
+    def test_tier1_lts_frozen_in_daily_schedule_but_enabled_on_dispatch(self):
+        sched, _, _ = changes.classify_event('schedule', {})
+        self.assertFalse(sched['run_radiance'])
+        self.assertFalse(sched['run_ninfer'])
+        self.assertTrue(sched['run_llamacpp_cuda'])
+        self.assertTrue(sched['run_polystrata_native'])
+        disp, _, _ = changes.classify_event('workflow_dispatch', {})
+        self.assertTrue(disp['run_radiance'])
+        self.assertTrue(disp['run_ninfer'])
+        # Editing the separate monthly LTS workflow does not fan out server-compat.yml.
+        self.assertEqual(_enabled(changes.classify_domains(['.github/workflows/tier1-lts-monthly.yml'])), {'run_ci'})
 
     def test_host_packaging_change_skips_llama_server_tests(self):
         domains = changes.classify_domains(['scripts/windows/package.ps1', 'scripts/windows/test-package.ps1'])
@@ -246,7 +261,7 @@ class ChangeRouterTest(unittest.TestCase):
             ('push', {'before': '0' * 40, 'after': '1' * 40}),
         ):
             domains, _, _ = changes.classify_event(event_name, payload)
-            self.assertEqual(domains, changes.full_domains())
+            self.assertEqual(domains, changes.full_domains(include_tier1_lts=(event_name == 'workflow_dispatch')))
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

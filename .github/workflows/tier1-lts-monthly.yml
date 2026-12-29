@@ -1,0 +1,37 @@
+name: Tier-1 LTS Monthly Check (NInfer & Radiance)
+
+on:
+  schedule:
+    # Monthly read-only LTS verification on the 1st of each month at 04:00 UTC.
+    - cron: '0 4 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ninfer-lts-pinned:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned NInfer LTS patch chain
+        run: |
+          python scripts/prepare-backends.py --backend ninfer
+          python scripts/prepare-backends.py --backend ninfer --check
+
+  radiance-lts-pinned:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned Radiance LTS patch chain & tests
+        run: |
+          python backends/radiance/tools/prepare_native.py --destination "$RUNNER_TEMP/radiance-native"
+          python -m unittest discover -s backends/radiance/tests -p "*test.py"

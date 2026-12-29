@@ -152,6 +152,24 @@ class PatchSeriesTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'differs from manifest'):
             prepare.prepare('test', self.entry, True)
 
+    def test_track_ab_isolation_and_partial_track_a_prepare(self):
+        self.entry['patches'][0]['track'] = 'A'
+        self.entry['patches'][1]['track'] = 'B'
+        self.entry['track_a_tree'] = self.entry['patches'][0]['after_tree']
+        # Preparing only Track A stops cleanly at track_a_tree.
+        prepare.prepare('test', self.entry, False, track='A')
+        self.assertEqual(self.source.read_text(), 'format\n')
+        prepare.prepare('test', self.entry, True, track='A')
+        # Upgrading to Track all applies Track B on top.
+        prepare.prepare('test', self.entry, False, track='all')
+        self.assertEqual(self.source.read_text(), 'kernel\n')
+        # Track A after Track B must fail validation.
+        bad_order = json.loads(json.dumps(self.entry))
+        bad_order['patches'][0]['track'] = 'B'
+        bad_order['patches'][1]['track'] = 'A'
+        with self.assertRaisesRegex(RuntimeError, 'Track A patch must precede'):
+            prepare.patch_series('test', bad_order)
+
 
 if __name__ == '__main__':
     unittest.main()
