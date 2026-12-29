@@ -1,0 +1,2982 @@
+diff --git a/engine/include/strata/poly/vram_budget.hpp b/engine/include/strata/poly/vram_budget.hpp
+index 2d0987acd2850cb7adbd8fc67f4605778f36dc45..fe8d658f1cbff6ceabf3eeca1f7eb61683600351 100644
+--- a/engine/include/strata/poly/vram_budget.hpp
++++ b/engine/include/strata/poly/vram_budget.hpp
+@@ -99,6 +99,18 @@ inline uint64_t vram_saturating_mul(uint64_t a, uint64_t b) {
+     return a > std::numeric_limits<uint64_t>::max() / b ? std::numeric_limits<uint64_t>::max() : a * b;
+ }
+ 
++inline uint64_t vram_align_down(uint64_t value, uint64_t unit) {
++    if (unit <= 1) return value;
++    return (value / unit) * unit;
++}
++
++inline uint64_t vram_align_up(uint64_t value, uint64_t unit) {
++    if (unit <= 1 || value == 0) return value;
++    const uint64_t rem = value % unit;
++    if (rem == 0) return value;
++    return vram_saturating_add(value, unit - rem);
++}
++
+ struct VramBudgetConfig {
+     uint64_t reserve_bytes = 0;       // ShrinkAndFree / cover() minimum margin
+     uint64_t grow_reserve_bytes = 0;  // GrowCache target margin (0 => falls back to reserve_bytes)
+@@ -385,6 +397,158 @@ inline VpoolResizePlan plan_vpool_resize(const VramBudgetSnapshot& pre_unmap_sna
+     return p;
+ }
+ 
++enum class IncrementalVramResizeAction {
++    Noop,
++    Shrink,
++    Grow,
++    FullRebuild,
++};
++
++struct IncrementalVramResizeInput {
++    // Eligibility guards (any failure forces FullRebuild):
++    bool cuda_vmm_supported = false;      // CUDA VMM only (!Metal && !HIP && !SYCL && vmm_)
++    bool has_arena = false;               // exp_ != nullptr && arena_.base != 0 && n_trade_ > 0
++    bool mxfp8_active_or_enabled = false; // mxfp8_experts_on_ || moe_mxfp8::enabled()
++    bool stage_trims_expand = false;      // stage_trims_ && stage_ && stage_full_ > stage_bytes_
++    bool split_active = false;            // multi-GPU --layer-split
++    bool all_cached = false;              // every cacheable routed expert is already resident
++
++    // Live VRAM telemetry (sampled after draining swaps/async loan return, before any unmap):
++    VramBudgetSnapshot snap{};
++    uint64_t dxgi_shared_bytes = 0;       // Windows WDDM non-local/shared DXGI usage (VramBudget::shared)
++    bool ignore_dxgi_budget = false;      // --vram-physical or STRATA_WDDM_BUDGET=0
++    bool pool_on = false;                 // --vram-pool with claimed handles
++
++    // Target reserve and geometry bounds (bytes):
++    uint64_t target_reserve_bytes = 0;    // effective reserve_mib_ << 20
++    uint64_t max_vram_bytes = 0;          // opt-in --max-vram-mib ceiling (0 = disabled)
++    uint64_t arena_mapped_bytes = 0;      // arena_.mapped
++    uint64_t arena_reserved_bytes = 0;    // arena_.reserved
++    uint64_t exp_at_bytes = 0;            // exp_at_
++    uint64_t full_cache_bytes = 0;        // total arena bytes for all cacheable experts (0 = bound only by arena_reserved)
++    uint64_t arena_piece_bytes = kDefaultArenaHysteresisBytes; // kArenaPiece (64 MiB)
++    uint64_t page_bytes = 0;              // allocation grain: pool_on ? pg_ : grain_ (e.g. 2 MiB)
++    uint64_t pool_room_cap_bytes = 0;     // pool_on: max new pool bytes claimable under cap_total
++    uint64_t kv_slack_bytes = 0;          // pool_on: 2 * kv_step_bytes() kept in vpool_ when remapping to arena_
++    uint64_t tail_bytes = 256;            // kTail padding past last slot
++};
++
++struct IncrementalVramResizePlan {
++    IncrementalVramResizeAction action = IncrementalVramResizeAction::Noop;
++    uint64_t shrink_total_bytes = 0;      // total physical VRAM deficit to free
++    uint64_t vpool_release_bytes = 0;     // pool_on: idle vpool_ bytes to release before shrinking arena_
++    uint64_t arena_shrink_bytes = 0;      // bytes to evict from arena_ via shrink_cache()
++    uint64_t vpool_claim_bytes = 0;       // pool_on: new vpool_ bytes to claim via vpool_claim_to_budget()
++    uint64_t arena_grow_bytes = 0;        // bytes to map/refill via grow_cache(..., later)
++};
++
++// Pure policy for incremental CUDA VMM `VRAM <reserve_mib>` resizing (Engine::resize_card_cache()).
++// Avoids wiping and re-uploading the entire expert arena when only a delta shrink, delta grow, or no-op is needed.
++// Shrink credits pending_dxgi_reclaim_bytes so lagging WDDM DXGI CurrentUsage does not cause double-shrinking;
++// Grow strictly uses raw DXGI headroom so stale reclaim credit can never overshoot the WDDM budget.
++inline IncrementalVramResizePlan plan_incremental_vram_resize(const IncrementalVramResizeInput& in) {
++    IncrementalVramResizePlan p{};
++    if (!in.cuda_vmm_supported || !in.has_arena || in.mxfp8_active_or_enabled || in.stage_trims_expand ||
++        in.split_active || (in.pool_on && in.page_bytes == 0)) {
++        p.action = IncrementalVramResizeAction::FullRebuild;
++        return p;
++    }
++
++    const bool use_dxgi = !in.ignore_dxgi_budget && in.snap.dxgi_valid;
++    const uint64_t page = in.page_bytes > 0 ? in.page_bytes : 1;
++    const uint64_t piece = std::max<uint64_t>(in.arena_piece_bytes, page);
++
++    // 1. Check shrink deficit first (reserve shortfall against CUDA & WDDM local+shared DXGI, or --max-vram-mib overrun).
++    const uint64_t cuda_over = vram_saturating_sub(in.target_reserve_bytes, in.snap.cuda_free_bytes);
++    uint64_t dxgi_over = 0;
++    if (use_dxgi) {
++        const uint64_t eff_dxgi_local =
++            vram_saturating_sub(in.snap.dxgi_usage_bytes, in.snap.pending_dxgi_reclaim_bytes);
++        const uint64_t eff_dxgi_total = vram_saturating_add(eff_dxgi_local, in.dxgi_shared_bytes);
++        const uint64_t dxgi_req = vram_saturating_add(eff_dxgi_total, in.target_reserve_bytes);
++        dxgi_over = vram_saturating_sub(dxgi_req, in.snap.dxgi_budget_bytes);
++    }
++    const uint64_t cap_over =
++        in.max_vram_bytes > 0 ? vram_saturating_sub(in.snap.engine_used_bytes, in.max_vram_bytes) : 0;
++    const uint64_t deficit = std::max({dxgi_over, cuda_over, cap_over});
++
++    if (deficit > 0) {
++        p.shrink_total_bytes = deficit;
++        if (in.pool_on) {
++            p.vpool_release_bytes = std::min(in.snap.vpool_bytes, deficit);
++            const uint64_t need_arena = vram_saturating_sub(deficit, p.vpool_release_bytes);
++            p.arena_shrink_bytes = std::min(need_arena, in.arena_mapped_bytes);
++            if (p.vpool_release_bytes > 0 || p.arena_shrink_bytes > 0) {
++                p.action = IncrementalVramResizeAction::Shrink;
++            }
++        } else {
++            p.arena_shrink_bytes = std::min(deficit, in.arena_mapped_bytes);
++            if (p.arena_shrink_bytes > 0) {
++                p.action = IncrementalVramResizeAction::Shrink;
++            }
++        }
++        return p;
++    }
++
++    // 2. Compute raw grow headroom above target_reserve_bytes (never credits pending_dxgi_reclaim_bytes;
++    //    includes WDDM shared usage so grow cannot overshoot budget - (local + shared)).
++    uint64_t grow_avail_free = in.snap.cuda_free_bytes;
++    if (use_dxgi) {
++        const uint64_t raw_dxgi_total = vram_saturating_add(in.snap.dxgi_usage_bytes, in.dxgi_shared_bytes);
++        const uint64_t dxgi_raw_free = vram_saturating_sub(in.snap.dxgi_budget_bytes, raw_dxgi_total);
++        grow_avail_free = std::min(grow_avail_free, dxgi_raw_free);
++    }
++    uint64_t avail_grow = vram_saturating_sub(grow_avail_free, in.target_reserve_bytes);
++    if (in.max_vram_bytes > 0) {
++        const uint64_t raw_used =
++            use_dxgi ? std::max(in.snap.engine_used_bytes, in.snap.dxgi_usage_bytes) : in.snap.engine_used_bytes;
++        const uint64_t cap_grow = vram_saturating_sub(in.max_vram_bytes, raw_used);
++        avail_grow = std::min(avail_grow, cap_grow);
++    }
++
++    const uint64_t arena_room = vram_saturating_sub(in.arena_reserved_bytes, in.arena_mapped_bytes);
++    uint64_t need_for_full = 0;
++    if (!in.all_cached && arena_room > 0) {
++        if (in.full_cache_bytes > 0) {
++            const uint64_t target_mapped = vram_saturating_add(in.full_cache_bytes, in.tail_bytes);
++            need_for_full = vram_align_up(vram_saturating_sub(target_mapped, in.arena_mapped_bytes), page);
++        } else {
++            need_for_full = arena_room;
++        }
++        need_for_full = std::min(need_for_full, arena_room);
++    }
++
++    if (in.pool_on) {
++        uint64_t claim_bytes = 0;
++        if (in.pool_room_cap_bytes >= page && avail_grow >= piece && avail_grow > page) {
++            const uint64_t raw_claim = std::min(in.pool_room_cap_bytes, avail_grow);
++            claim_bytes = vram_align_down(raw_claim, page);
++        }
++        const uint64_t total_vpool = vram_saturating_add(in.snap.vpool_bytes, claim_bytes);
++        const uint64_t remap_avail = vram_align_down(vram_saturating_sub(total_vpool, in.kv_slack_bytes), page);
++        uint64_t arena_grow = 0;
++        if (need_for_full > 0 && (remap_avail >= piece || (claim_bytes > 0 && remap_avail >= page))) {
++            arena_grow = vram_align_down(std::min(remap_avail, need_for_full), page);
++        }
++        if (claim_bytes >= page || arena_grow >= page) {
++            p.action = IncrementalVramResizeAction::Grow;
++            p.vpool_claim_bytes = claim_bytes;
++            p.arena_grow_bytes = arena_grow;
++        }
++        return p;
++    }
++
++    if (need_for_full > 0 && avail_grow >= piece) {
++        const uint64_t avail_aligned = vram_align_down(avail_grow, page);
++        const uint64_t grow_bytes = std::min(avail_aligned, need_for_full);
++        if (grow_bytes >= page) {
++            p.action = IncrementalVramResizeAction::Grow;
++            p.arena_grow_bytes = grow_bytes;
++        }
++    }
++    return p;
++}
++
+ class VramBudgetRateLimiter {
+ public:
+     explicit VramBudgetRateLimiter(int64_t poll_interval_ms = kDefaultVramPollIntervalMs)
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index a289b0b86c67e46479a8bcc27f1ffd6005252c81..9dc1a96673a4561e8bfa5a61767240630d517a46 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2552,6 +2552,16 @@ size_t Engine::wddm_clamp_free_bytes(size_t free_b) const {
+     return free_b;
+ }
+ 
++#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
++static bool wddm_budget_disabled() {
++    static const bool off = [] {
++        const char* v = std::getenv("STRATA_WDDM_BUDGET");
++        return v != nullptr && std::atoi(v) == 0;
++    }();
++    return off;
++}
++#endif
++
+ // Piecewise Windows WDDM VMM mapping with immediate VidMm commit + cliff backoff.
+ // Under Windows WDDM with shared GPU contention (desktop/other CUDA processes), DXGI CurrentBudget stays flat
+ // until total GPU usage crosses a fair-share threshold, then abruptly collapses (e.g. 7,131 -> 3,688 MiB,
+@@ -2565,20 +2575,32 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
+     if (aligned_target <= start_mapped) return 0;
+     const size_t cliff_margin =
+         cliff_margin_bytes > 0 ? std::min(margin_bytes, cliff_margin_bytes) : margin_bytes;
++    const auto sample_wddm_dxgi = [&](uint64_t& out_b, uint64_t& out_u, uint64_t& out_s) -> bool {
++        if (!wddm_budget_disabled()) {
++            const VramBudget wb = windows_vram(device_);
++            if (wb.dxgi_valid && wb.budget > 0) {
++                out_b = (uint64_t) wb.budget;
++                out_u = wb.local > 0 ? (uint64_t) wb.local : 0;
++                out_s = wb.shared > 0 ? (uint64_t) wb.shared : 0;
++                return true;
++            }
++        }
++        std::string why;
++        out_s = 0;
++        return luid_valid_ && strata::platform::gpu_local_memory_budget(luid_, out_b, out_u, why) && out_b > 0;
++    };
+     uint64_t peak_dxgi_b = 0;
+     {
+-        uint64_t b0 = 0, u0 = 0;
+-        std::string why;
+-        if (strata::platform::gpu_local_memory_budget(luid_, b0, u0, why)) peak_dxgi_b = b0;
++        uint64_t b0 = 0, u0 = 0, s0 = 0;
++        if (sample_wddm_dxgi(b0, u0, s0)) peak_dxgi_b = b0;
+     }
+     const size_t step_unit = std::max(grain_, piece / grain_ * grain_);
+     constexpr uint64_t kCliffDropBytes = uint64_t(256) << 20;
+     while (m.mapped < aligned_target) {
+         const size_t n = std::min(aligned_target - m.mapped, step_unit);
+         if (n == 0) break;
+-        uint64_t dxgi_b = 0, dxgi_u = 0;
+-        std::string why;
+-        const bool dxgi_ok = strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why) && dxgi_b > 0;
++        uint64_t dxgi_b = 0, dxgi_u = 0, dxgi_s = 0;
++        const bool dxgi_ok = sample_wddm_dxgi(dxgi_b, dxgi_u, dxgi_s);
+         size_t cf = 0, ct = 0;
+         if (cudaMemGetInfo(&cf, &ct) != cudaSuccess) {
+             (void) cudaGetLastError();
+@@ -2586,7 +2608,8 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
+         }
+         if (dxgi_ok) {
+             peak_dxgi_b = std::max(peak_dxgi_b, dxgi_b);
+-            const uint64_t raw_room = dxgi_b > dxgi_u ? dxgi_b - dxgi_u : 0;
++            const uint64_t total_u = vram_saturating_add(dxgi_u, dxgi_s);
++            const uint64_t raw_room = dxgi_b > total_u ? dxgi_b - total_u : 0;
+             if (std::min<uint64_t>(cf, raw_room) < (uint64_t) n + (uint64_t) margin_bytes) break;
+             if (wddm_cliff_cap_ > 0) {
+                 const uint64_t cap_room = wddm_cliff_cap_ > dxgi_u ? wddm_cliff_cap_ - dxgi_u : 0;
+@@ -2611,23 +2634,24 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
+         }
+         sync_st(what);
+ 
+-        uint64_t dxgi_b2 = 0, dxgi_u2 = 0;
+-        const bool dxgi_ok2 = strata::platform::gpu_local_memory_budget(luid_, dxgi_b2, dxgi_u2, why) && dxgi_b2 > 0;
++        uint64_t dxgi_b2 = 0, dxgi_u2 = 0, dxgi_s2 = 0;
++        const bool dxgi_ok2 = sample_wddm_dxgi(dxgi_b2, dxgi_u2, dxgi_s2);
+         size_t cf2 = 0, ct2 = 0;
+         if (cudaMemGetInfo(&cf2, &ct2) != cudaSuccess) {
+             (void) cudaGetLastError();
+             break;
+         }
++        const uint64_t total_u2 = vram_saturating_add(dxgi_u2, dxgi_s2);
+         const bool budget_collapsed =
+             dxgi_ok2 && peak_dxgi_b >= kCliffDropBytes && (dxgi_b2 + kCliffDropBytes <= peak_dxgi_b);
+         const bool over_margin =
+-            (cf2 < margin_bytes) || (dxgi_ok2 && (dxgi_u2 + (uint64_t) margin_bytes > dxgi_b2));
++            (cf2 < margin_bytes) || (dxgi_ok2 && (vram_saturating_add(total_u2, (uint64_t) margin_bytes) > dxgi_b2));
+         if (!budget_collapsed && !over_margin) continue;
+ #ifdef STRATA_KVMEM
+         // A smaller DXGI grant with ample headroom is still usable. The next
+         // iteration rechecks the live grant, CUDA free bytes and any learned cap.
+         if (budget_collapsed && opt_.memory.budget && wddm_cliff_cap_ == 0 &&
+-            kvmem_wddm_can_rebase(ct2, cf2, dxgi_b2, dxgi_u2, margin_bytes, step_unit, kCliffDropBytes)) {
++            kvmem_wddm_can_rebase(ct2, cf2, dxgi_b2, total_u2, margin_bytes, step_unit, kCliffDropBytes)) {
+             peak_dxgi_b = dxgi_b2;
+             continue;
+         }
+@@ -2645,19 +2669,20 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
+             if (m.mapped >= before_unmap) break;
+             sync_st(what);
+ 
+-            uint64_t bn = 0, un = 0;
+-            const bool ok_n = strata::platform::gpu_local_memory_budget(luid_, bn, un, why) && bn > 0;
++            uint64_t bn = 0, un = 0, sn = 0;
++            const bool ok_n = sample_wddm_dxgi(bn, un, sn);
++            const uint64_t total_un = vram_saturating_add(un, sn);
+             size_t cfn = 0, ctn = 0;
+             if (cudaMemGetInfo(&cfn, &ctn) != cudaSuccess) {
+                 (void) cudaGetLastError();
+                 break;
+             }
+             if (!cliff_recovered && ok_n && bn + kCliffDropBytes > peak_dxgi_b && cfn >= target_cap_margin &&
+-                un + (uint64_t) target_cap_margin <= bn) {
++                vram_saturating_add(total_un, (uint64_t) target_cap_margin) <= bn) {
+                 cliff_recovered = true;
+                 wddm_cliff_cap_ = (wddm_cliff_cap_ == 0) ? un : std::min<uint64_t>(wddm_cliff_cap_, un);
+             }
+-            const bool ok_raw = !ok_n || (un + (uint64_t) margin_bytes <= bn);
++            const bool ok_raw = !ok_n || (vram_saturating_add(total_un, (uint64_t) margin_bytes) <= bn);
+             const bool ok_cap = !ok_n || wddm_cliff_cap_ == 0 || (un + (uint64_t) target_cap_margin <= wddm_cliff_cap_);
+             if (cliff_recovered && cfn >= target_cap_margin && ok_raw && ok_cap) {
+                 break;
+@@ -6497,7 +6522,7 @@ void Engine::fill_expert_cache() {
+         const size_t wanted_arena = up_to(arena + 256, grain_);
+         bool arena_zeroed = false;
+ #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+-        if (!pool_on_ && !vram_physical_ && luid_valid_ && expert_cap_ < 0) {
++        if (!pool_on_ && !vram_physical_ && !wddm_budget_disabled() && luid_valid_ && expert_cap_ < 0) {
+             const size_t cliff_margin =
+                 std::min(reserve, post_cache + (size_t(opt_.batch > 0 ? 192 : 128) << 20));
+             vmm_map_wddm_guarded(arena_, arena + 256, arena_piece, reserve, "the expert cache", /*zero_pieces=*/true,
+@@ -7107,6 +7132,288 @@ void Engine::resize_card_cache(int mib) {
+     if (freeze_experts_ || expert_cap_ >= 0) return;
+     const bool was_all_cached = all_cached();
+     OnCard here(device_, split_);
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
++    // Incremental CUDA VMM fast path: shrink only the deficit, grow only available headroom (async refill on up_),
++    // or no-op when VRAM is already within deadband, avoiding full 10+ GiB arena wipe + re-upload on `VRAM <mib>`.
++    const bool mxfp8_blocked = mxfp8_experts_on_ || moe_mxfp8::enabled();
++    const bool stage_expand_needed = stage_trims_ && stage_ && stage_full_ > stage_bytes_;
++    const bool incremental_eligible = vmm_ && exp_ != nullptr && arena_.base != 0 && n_trade_ > 0 &&
++                                      !mxfp8_blocked && !stage_expand_needed && !split_ &&
++                                      (!pool_on_ || (pool_claimed_ && pg_ > 0));
++    if (incremental_eligible) {
++        sync_st("resize");
++        finish_async_loan_return(true);
++        settle_swaps();
++        if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
++
++        const int prev_reserve_mib = reserve_mib_;
++        const int new_opt_reserve = mib < 0 ? asked_reserve_mib_ : mib;
++        size_t total_b = 0;
++        bool wddm_budgeted = false;
++        (void) available_vram_bytes(&total_b, nullptr, &wddm_budgeted);
++        const int auto_reserve = wddm_budgeted ? (ram_tight_ ? 512 : 256) : default_reserve_mib(total_b, ram_tight_);
++        int new_reserve_mib = new_opt_reserve >= 0 ? std::max(new_opt_reserve, 256) : auto_reserve;
++#if defined(_WIN32)
++        {
++            bool kvmem_fixed_eager = false;
++#ifdef STRATA_KVMEM
++            kvmem_fixed_eager = opt_.memory.budget && !opt_.kv_grow;
++#endif
++            if (!kvmem_fixed_eager && post_cache_budget_ && new_opt_reserve < 0 && expert_cap_ < 0 && wddm_small_gpu_) {
++                static const int wddm_env_floor = [] {
++                    const char* v = std::getenv("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB");
++                    if (v && *v) {
++                        const int n = std::atoi(v);
++                        if (n >= 128 && n <= 1024) return n;
++                    }
++                    return -1;
++                }();
++                new_reserve_mib = wddm_env_floor > 0 ? wddm_env_floor : (opt_.batch > 0 ? 512 : 384);
++            }
++        }
++#endif
++        // Lowering reserve (e.g. after an elastic vision encoder exits) clears any learned WDDM contention cliff
++        // before querying telemetry so grow sees full live DXGI headroom and re-learns a cliff only if still present.
++        if (new_reserve_mib < prev_reserve_mib) wddm_cliff_cap_ = 0;
++
++#if defined(_WIN32)
++        const bool ignore_dxgi = vram_physical_ || wddm_budget_disabled();
++#else
++        const bool ignore_dxgi = vram_physical_;
++#endif
++
++        uint64_t uncached_bytes = 0;
++        const size_t ne = (size_t) n_expert_;
++        for (int il = 0; il < (int) layers_.size(); ++il) {
++            const Layer& L = layers_[(size_t) il];
++            if (L.trade < 0) continue;
++            for (int e = 0; e < n_expert_; ++e) {
++                if (!L.slot[(size_t) e] && (coming_.empty() || !coming_[(size_t) il * ne + (size_t) e])) {
++                    uncached_bytes = vram_saturating_add(uncached_bytes, (uint64_t) L.slot_bytes);
++                }
++            }
++        }
++
++        // Sample live VRAM + Windows WDDM local & shared DXGI usage in lockstep with available_vram_bytes()
++        // so incremental shrink reaches vram_free_mib() >= target_reserve and grow never overshoots budget - shared.
++        const auto query_resize_snapshot = [&](VramBudgetSnapshot& out_snap, uint64_t& out_dxgi_shared) {
++            out_snap = query_vram_snapshot(0, /*force=*/true);
++            out_dxgi_shared = 0;
++#if defined(_WIN32)
++            if (!ignore_dxgi) {
++                const VramBudget wb = windows_vram(device_);
++                if (wb.dxgi_valid && wb.budget > 0) {
++                    out_snap.dxgi_valid = true;
++                    out_snap.dxgi_budget_bytes = (uint64_t) wb.budget;
++                    if (wddm_cliff_cap_ > 0) {
++                        out_snap.dxgi_budget_bytes = std::min<uint64_t>(out_snap.dxgi_budget_bytes, wddm_cliff_cap_);
++                    }
++                    out_snap.dxgi_usage_bytes = wb.local > 0 ? (uint64_t) wb.local : 0;
++                    out_dxgi_shared = wb.shared > 0 ? (uint64_t) wb.shared : 0;
++                    out_snap.pending_dxgi_reclaim_bytes =
++                        dxgi_reclaim_.observe(out_snap.dxgi_valid, out_snap.dxgi_usage_bytes);
++                    out_snap.engine_used_bytes = engine_vram_used_bytes(&out_snap);
++                }
++            }
++#endif
++        };
++
++        const auto make_plan = [&](const VramBudgetSnapshot& s, uint64_t dxgi_shared) {
++            IncrementalVramResizeInput in{};
++            in.cuda_vmm_supported = vmm_;
++            in.has_arena = exp_ != nullptr && arena_.base != 0 && n_trade_ > 0;
++            in.mxfp8_active_or_enabled = mxfp8_blocked;
++            in.stage_trims_expand = stage_expand_needed;
++            in.split_active = split_;
++            in.all_cached = all_cached() || uncached_bytes == 0;
++            in.snap = s;
++            in.dxgi_shared_bytes = ignore_dxgi ? 0 : dxgi_shared;
++            in.ignore_dxgi_budget = ignore_dxgi;
++            in.pool_on = pool_on_ && pool_claimed_;
++            in.target_reserve_bytes = uint64_t(std::max(new_reserve_mib, 0)) << 20;
++            in.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
++            in.arena_mapped_bytes = arena_.mapped;
++            in.arena_reserved_bytes = arena_.reserved;
++            in.exp_at_bytes = exp_at_;
++            in.full_cache_bytes = vram_saturating_add(uint64_t(exp_at_), uncached_bytes);
++            in.arena_piece_bytes = kArenaPiece;
++            in.page_bytes = in.pool_on ? pg_ : grain_;
++            if (in.pool_on) {
++                const size_t cap_total = stage_pool_bytes_ > 0 ? up_to(stage_pool_bytes_, pg_) : pool_cap_bytes_;
++                const size_t held_total = pool_bytes_total();
++                in.pool_room_cap_bytes = cap_total > held_total ? cap_total - held_total : 0;
++                in.kv_slack_bytes = 2 * kv_step_bytes();
++            }
++            in.tail_bytes = kTail;
++            return plan_incremental_vram_resize(in);
++        };
++
++        VramBudgetSnapshot snap{};
++        uint64_t snap_dxgi_shared = 0;
++        query_resize_snapshot(snap, snap_dxgi_shared);
++        const IncrementalVramResizePlan plan = make_plan(snap, snap_dxgi_shared);
++        if (plan.action != IncrementalVramResizeAction::FullRebuild) {
++            opt_.vram_reserve_mib = new_opt_reserve;
++            reserve_mib_ = new_reserve_mib;
++            prompt_headroom_ticks_ = 0;
++            prompt_headroom_extra_ = 0;
++            prompt_headroom_shared_base_ = -1;
++            prompt_headroom_steady_ = false;
++            vram_limiter_.reset();
++
++            if (plan.action == IncrementalVramResizeAction::Noop) {
++                if (freeze_experts_asked_ && !refill_.empty()) fill_now();
++                held_is_budget();
++                if (was_all_cached != all_cached()) {
++                    invalidate_card_moe_graphs();
++                    if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
++                }
++                return;
++            }
++
++            prompt_cut_ = 0;
++            stage_cut_ = 0;
++            carry_cut_ = 0;
++
++            if (plan.action == IncrementalVramResizeAction::Shrink) {
++                size_t released = 0;
++                if (pool_on_ && pool_claimed_ && plan.vpool_release_bytes > 0 && !vpool_.empty()) {
++                    size_t rel = 0;
++                    vpool_release((size_t) std::min<uint64_t>(plan.vpool_release_bytes, (uint64_t) SIZE_MAX), &rel);
++                    released += rel;
++                    if (rel > 0) dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
++                }
++                const size_t need_arena =
++                    plan.shrink_total_bytes > released
++                        ? (size_t) std::min<uint64_t>(plan.shrink_total_bytes - released, (uint64_t) SIZE_MAX)
++                        : 0;
++                if (need_arena > 0 && arena_.mapped > 0) {
++#if defined(_WIN32)
++                    if (!pool_on_ && !ignore_dxgi && (luid_valid_ || snap.dxgi_valid) && need_arena > 2 * kArenaPiece) {
++                        size_t cur_need = need_arena;
++                        constexpr uint64_t kRecoverJump = uint64_t(256) << 20;
++                        const auto sample_raw_dxgi = [&](uint64_t& out_b, uint64_t& out_u) -> bool {
++                            const VramBudget wb = windows_vram(device_);
++                            if (wb.dxgi_valid && wb.budget > 0) {
++                                out_b = (uint64_t) wb.budget;
++                                out_u = wb.local > 0 ? (uint64_t) wb.local : 0;
++                                return true;
++                            }
++                            std::string why;
++                            return luid_valid_ &&
++                                   strata::platform::gpu_local_memory_budget(luid_, out_b, out_u, why) && out_b > 0;
++                        };
++                        uint64_t raw_b0 = 0, raw_u0 = 0;
++                        const bool raw_ok0 = sample_raw_dxgi(raw_b0, raw_u0);
++                        VramBudgetSnapshot step_snap = snap;
++                        uint64_t step_shared = snap_dxgi_shared;
++                        while (cur_need > 0 && arena_.mapped > 0) {
++                            const size_t before_step = arena_.mapped;
++                            shrink_cache(std::min(cur_need, 2 * kArenaPiece));
++                            if (arena_.mapped >= before_step) break;
++                            const size_t step_freed = before_step - arena_.mapped;
++                            sync_st("resize");
++                            dxgi_reclaim_.note_reclaim(step_snap.dxgi_valid, step_snap.dxgi_usage_bytes, step_freed);
++                            uint64_t raw_b = 0, raw_u = 0;
++                            if (raw_ok0 && sample_raw_dxgi(raw_b, raw_u) && raw_b >= raw_b0 + kRecoverJump) {
++                                wddm_cliff_cap_ =
++                                    (wddm_cliff_cap_ == 0) ? raw_u : std::min<uint64_t>(wddm_cliff_cap_, raw_u);
++                                raw_b0 = raw_b;
++                            }
++                            query_resize_snapshot(step_snap, step_shared);
++                            const IncrementalVramResizePlan next_plan = make_plan(step_snap, step_shared);
++                            if (next_plan.action != IncrementalVramResizeAction::Shrink ||
++                                next_plan.arena_shrink_bytes == 0) {
++                                break;
++                            }
++                            cur_need = (size_t) std::min<uint64_t>(next_plan.arena_shrink_bytes, (uint64_t) SIZE_MAX);
++                        }
++                    } else
++#endif
++                    {
++                        const size_t had = arena_.mapped;
++                        shrink_cache(need_arena);
++                        if (pool_on_ && pool_claimed_) {
++                            if (arena_.mapped < had && !vpool_.empty()) {
++                                size_t rel = 0;
++                                vpool_release(std::min(need_arena, had - arena_.mapped), &rel);
++                                released += rel;
++                                if (rel > 0) dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
++                            }
++                        } else if (had > arena_.mapped) {
++                            dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, had - arena_.mapped);
++                        }
++                    }
++                }
++                held_is_budget();
++                vram_limiter_.reset();
++                if (prompt_lends_) {
++                    prompt_cut_ = (!prompt_lent_ ? prompt_map_.mapped : 0) +
++                                  (work_map_.base && !work_lent_ ? work_map_.mapped : 0);
++                }
++                if (!all_cached() && opt_.ram_experts_mib >= 0 && !pool_ && !bounded_pinned_) {
++                    if (soft_mmap_ || init_unbounded_cold_pool(true)) {
++                        std::vector<uint8_t> keep = ram_keep();
++                        std::lock_guard<std::mutex> l(swap_m_);
++                        kept_.swap(keep);
++                    }
++                }
++                start_swaps();
++                if (was_all_cached != all_cached()) {
++                    invalidate_card_moe_graphs();
++                    if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
++                }
++                return;
++            }
++
++            // IncrementalVramResizeAction::Grow
++            if (pool_on_ && pool_claimed_ && plan.vpool_claim_bytes >= pg_) {
++                const size_t target_reserve = size_t(std::max(reserve_mib_, 0)) << 20;
++                const size_t add_cap = (size_t) std::min<uint64_t>(plan.vpool_claim_bytes, (uint64_t) SIZE_MAX);
++                size_t claimed = 0;
++                const size_t limit_pool = vpool_bytes() + add_cap;
++                if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
++                    const size_t before = vpool_.size();
++                    vpool_claim(add_cap);
++                    claimed = (vpool_.size() - before) * pg_;
++                }
++                dxgi_reclaim_.note_alloc(claimed);
++            }
++            size_t grow_bytes = (size_t) std::min<uint64_t>(plan.arena_grow_bytes, (uint64_t) SIZE_MAX);
++            if (pool_on_ && pool_claimed_) {
++                const size_t have = vpool_bytes();
++                const size_t slack = 2 * kv_step_bytes();
++                const size_t avail_pool = have > slack ? have - slack : 0;
++                grow_bytes = std::min(grow_bytes, avail_pool);
++            }
++            if (grow_bytes > 0 && arena_.mapped < arena_.reserved) {
++                const size_t before_grow = arena_.mapped;
++                const bool async_grow = !freeze_experts_asked_;
++                (void) grow_cache(grow_bytes, async_grow);
++                if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) {
++                    dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
++                }
++            }
++            if (freeze_experts_asked_ && !refill_.empty()) fill_now();
++            held_is_budget();
++            vram_limiter_.reset();
++            if (prompt_lends_) {
++                prompt_cut_ = (!prompt_lent_ ? prompt_map_.mapped : 0) +
++                              (work_map_.base && !work_lent_ ? work_map_.mapped : 0);
++                if (all_cached() && (prompt_lent_ || work_lent_)) {
++                    take_prompt(rows_);
++                    if (two_scratch_) use_scratch(false);
++                }
++            }
++            start_swaps();
++            if (was_all_cached != all_cached()) {
++                invalidate_card_moe_graphs();
++                if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
++            }
++            return;
++        }
++    }
++#endif
+     stop_async_ranker();
+ #if defined(STRATA_GPU_METAL)
+     // Every Metal graph retains its indirect resources, including in the legacy memory mode.
+@@ -7565,16 +7872,6 @@ size_t Engine::prompt_margin() const {
+     return std::max(quarter, floor);
+ }
+ 
+-#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
+-static bool wddm_budget_disabled() {
+-    static const bool off = [] {
+-        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+-        return v != nullptr && std::atoi(v) == 0;
+-    }();
+-    return off;
+-}
+-#endif
+-
+ bool Engine::prompt_headroom_enabled() const {
+ #if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__)
+     return !wddm_budget_disabled() && !elastic_enabled_ && opt_.elastic_experts_headroom &&
+@@ -8358,7 +8655,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
+     const size_t old_mapped = arena_.mapped;
+     bool newly_zeroed = false;
+ #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+-    if (!pool_on_ && !vram_physical_ && luid_valid_) {
++    if (!pool_on_ && !vram_physical_ && !wddm_budget_disabled() && luid_valid_) {
+         const VramBudgetConfig vcfg = vram_budget_config();
+         const size_t grow_margin =
+             (size_t) std::max(vcfg.grow_reserve_bytes, vcfg.wddm_floor_bytes) + 2 * kv_step_bytes();
+@@ -8460,6 +8757,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
+ // be cut or sized again, and an empty slot of it is lost to both.
+ void Engine::fill_now() {
+     finish_async_loan_return(true);
++    const bool was_all_cached = all_cached();
+     std::vector<std::pair<int, int>> to_give;
+     for (const Refill& r : refill_) {
+         Layer& L = layers_[(size_t) r.il];
+@@ -8483,6 +8781,7 @@ void Engine::fill_now() {
+         for (const auto& [il, e] : to_give) mirror_give(il, e);
+     }
+     refill_.clear();
++    if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
+ }
+ 
+ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
+@@ -9368,6 +9667,7 @@ void Engine::follow(int written) {
+         }
+     }
+ #endif
++    const bool was_all_cached = all_cached();
+     int n_free = 0;
+     for (int j = 0; j < n_swap_; ++j) {
+         Swap& s = swap_[(size_t) j];
+@@ -9415,6 +9715,7 @@ void Engine::follow(int written) {
+         }
+         n_free += s.at.load() == Swap::kFree;
+     }
++    if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
+     if (written <= 0) return;
+     const float keep = std::exp2(-(float) written / (float) swap_half());
+     for (float& r : recent_) r *= keep;
+diff --git a/engine/src/poly/vram_budget_test.cpp b/engine/src/poly/vram_budget_test.cpp
+index 83538f723abdd002c28c3d69252b672a15cb70a7..2c145db80d59ef57ff1615d794c880b622533972 100644
+--- a/engine/src/poly/vram_budget_test.cpp
++++ b/engine/src/poly/vram_budget_test.cpp
+@@ -1205,6 +1205,304 @@ void test_adaptive_wddm_headroom() {
+         CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+     }
+ }
++
++void test_incremental_vram_resize_plan() {
++    auto base_in = []() {
++        IncrementalVramResizeInput in{};
++        in.cuda_vmm_supported = true;
++        in.has_arena = true;
++        in.arena_mapped_bytes = 9728 * MiB;
++        in.arena_reserved_bytes = 11264 * MiB;
++        in.exp_at_bytes = 9700 * MiB;
++        in.full_cache_bytes = 17000 * MiB;
++        in.arena_piece_bytes = 64 * MiB;
++        in.page_bytes = 2 * MiB;
++        in.tail_bytes = 256;
++        in.snap.cuda_free_bytes = 350 * MiB;
++        in.snap.dxgi_valid = true;
++        in.snap.dxgi_budget_bytes = 11264 * MiB;
++        in.snap.dxgi_usage_bytes = 10914 * MiB;  // dxgi_room = 350 MiB
++        in.snap.engine_used_bytes = 10914 * MiB;
++        return in;
++    };
++
++    // 1. RTX 3080 Ti CUDA+DXGI shrink for elastic vision (VRAM 1792): shrinks exact dynamic delta, never 1.5 GiB hardcoded.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.target_reserve_bytes = 1792 * MiB;
++        const IncrementalVramResizePlan p = plan_incremental_vram_resize(in);
++        CHECK(p.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p.shrink_total_bytes == 1442 * MiB);  // 1792 - 350
++        CHECK(p.arena_shrink_bytes == 1442 * MiB);
++        CHECK(p.vpool_release_bytes == 0);
++        CHECK(p.arena_grow_bytes == 0);
++    }
++
++    // 2. DXGI tighter than CUDA free (WDDM contention, !vram_physical): DXGI governs shrink delta;
++    //    with --vram-physical (ignore_dxgi_budget=true), CUDA free governs instead.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.snap.cuda_free_bytes = 2200 * MiB;
++        in.snap.dxgi_budget_bytes = 10000 * MiB;
++        in.snap.dxgi_usage_bytes = 9200 * MiB;  // dxgi_room = 800 MiB
++        in.target_reserve_bytes = 1792 * MiB;
++        const IncrementalVramResizePlan p_wddm = plan_incremental_vram_resize(in);
++        CHECK(p_wddm.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p_wddm.arena_shrink_bytes == 992 * MiB);  // 1792 - 800
++
++        in.ignore_dxgi_budget = true;
++        const IncrementalVramResizePlan p_phys = plan_incremental_vram_resize(in);
++        CHECK(p_phys.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_phys.arena_grow_bytes == 408 * MiB);    // 2200 - 1792
++    }
++
++    // 3. CUDA-only (Linux, dxgi_valid=false) shrink bounded by arena_mapped_bytes and max_vram_mib overrun.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.snap.dxgi_valid = false;
++        in.snap.cuda_free_bytes = 500 * MiB;
++        in.target_reserve_bytes = 2048 * MiB;
++        const IncrementalVramResizePlan p1 = plan_incremental_vram_resize(in);
++        CHECK(p1.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p1.arena_shrink_bytes == 1548 * MiB);
++
++        // Request exceeding arena_mapped_bytes clamps arena_shrink_bytes to arena_mapped_bytes.
++        in.arena_mapped_bytes = 512 * MiB;
++        const IncrementalVramResizePlan p2 = plan_incremental_vram_resize(in);
++        CHECK(p2.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p2.shrink_total_bytes == 1548 * MiB);
++        CHECK(p2.arena_shrink_bytes == 512 * MiB);
++
++        // If arena_mapped_bytes == 0, nothing can be shrunk -> Noop.
++        in.arena_mapped_bytes = 0;
++        const IncrementalVramResizePlan p3 = plan_incremental_vram_resize(in);
++        CHECK(p3.action == IncrementalVramResizeAction::Noop);
++
++        // --max-vram-mib overrun triggers Shrink even when cuda_free >= target_reserve.
++        in.arena_mapped_bytes = 4096 * MiB;
++        in.snap.cuda_free_bytes = 4000 * MiB;
++        in.target_reserve_bytes = 256 * MiB;
++        in.snap.engine_used_bytes = 8500 * MiB;
++        in.max_vram_bytes = 8192 * MiB;
++        const IncrementalVramResizePlan p4 = plan_incremental_vram_resize(in);
++        CHECK(p4.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p4.arena_shrink_bytes == 308 * MiB);  // 8500 - 8192
++    }
++
++    // 4. Stale pending_dxgi_reclaim_bytes credited on Shrink, strictly ignored on Grow.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.snap.dxgi_budget_bytes = 10000 * MiB;
++        in.snap.dxgi_usage_bytes = 9200 * MiB;          // raw dxgi_room = 800 MiB
++        in.snap.pending_dxgi_reclaim_bytes = 500 * MiB; // eff dxgi_room = 1300 MiB
++        in.snap.cuda_free_bytes = 1300 * MiB;
++        in.target_reserve_bytes = 1792 * MiB;
++        const IncrementalVramResizePlan p_shrink = plan_incremental_vram_resize(in);
++        CHECK(p_shrink.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p_shrink.arena_shrink_bytes == 492 * MiB);  // 1792 - 1300 (not 992)
++
++        // Grow must use raw dxgi_room (800 - 256 = 544), NOT eff dxgi_room (1300 - 256 = 1044).
++        in.snap.cuda_free_bytes = 1800 * MiB;
++        in.target_reserve_bytes = 256 * MiB;
++        const IncrementalVramResizePlan p_grow = plan_incremental_vram_resize(in);
++        CHECK(p_grow.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_grow.arena_grow_bytes == 544 * MiB);
++    }
++
++    // 5. Grow bounded by arena_.reserved - arena_.mapped, full_cache_bytes, DXGI, max_vram_mib, and page alignment.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.arena_mapped_bytes = 8256 * MiB;
++        in.arena_reserved_bytes = 10700 * MiB;          // arena_room = 2444 MiB
++        in.snap.cuda_free_bytes = 1821 * MiB;           // odd MiB to verify 2 MiB page alignment down
++        in.snap.dxgi_budget_bytes = 11264 * MiB;
++        in.snap.dxgi_usage_bytes = 9443 * MiB;          // raw dxgi_room = 1821 MiB
++        in.target_reserve_bytes = 256 * MiB;            // avail = 1565 MiB -> aligned down to 1564 MiB
++        const IncrementalVramResizePlan p1 = plan_incremental_vram_resize(in);
++        CHECK(p1.action == IncrementalVramResizeAction::Grow);
++        CHECK(p1.arena_grow_bytes == 1564 * MiB);
++
++        // Bounded by arena_room (2444 MiB) when plenty of VRAM is free.
++        in.snap.cuda_free_bytes = 6000 * MiB;
++        in.snap.dxgi_valid = false;
++        const IncrementalVramResizePlan p2 = plan_incremental_vram_resize(in);
++        CHECK(p2.action == IncrementalVramResizeAction::Grow);
++        CHECK(p2.arena_grow_bytes == 2444 * MiB);
++
++        // Bounded by full_cache_bytes (+ tail aligned up to page_bytes) even when arena_room & VRAM are larger.
++        in.full_cache_bytes = 8500 * MiB;               // target = 8500 MiB + 256 B -> need_aligned = 246 MiB
++        const IncrementalVramResizePlan p3 = plan_incremental_vram_resize(in);
++        CHECK(p3.action == IncrementalVramResizeAction::Grow);
++        CHECK(p3.arena_grow_bytes == 246 * MiB);
++
++        // Bounded by max_vram_mib headroom (8192 - 7800 = 392 MiB).
++        in.full_cache_bytes = 17000 * MiB;
++        in.max_vram_bytes = 8192 * MiB;
++        in.snap.engine_used_bytes = 7800 * MiB;
++        const IncrementalVramResizePlan p4 = plan_incremental_vram_resize(in);
++        CHECK(p4.action == IncrementalVramResizeAction::Grow);
++        CHECK(p4.arena_grow_bytes == 392 * MiB);
++
++        // Small remaining tail < kArenaPiece still finishes growing when avail_grow >= kArenaPiece.
++        in.max_vram_bytes = 0;
++        in.arena_mapped_bytes = 10668 * MiB;
++        in.arena_reserved_bytes = 10700 * MiB;          // 32 MiB left
++        in.full_cache_bytes = 10698 * MiB;              // target = 10698 MiB + 256 B -> 32 MiB needed
++        const IncrementalVramResizePlan p5 = plan_incremental_vram_resize(in);
++        CHECK(p5.action == IncrementalVramResizeAction::Grow);
++        CHECK(p5.arena_grow_bytes == 32 * MiB);
++    }
++
++    // 6. Exact Noop: VRAM already sufficient & all_cached, or headroom within deadband (< kArenaPiece).
++    {
++        IncrementalVramResizeInput in = base_in();
++        // Exact match (delta == 0): cuda_free == target_reserve == 1792 MiB.
++        in.snap.cuda_free_bytes = 1792 * MiB;
++        in.snap.dxgi_usage_bytes = in.snap.dxgi_budget_bytes - 1792 * MiB;
++        in.target_reserve_bytes = 1792 * MiB;
++        CHECK(plan_incremental_vram_resize(in).action == IncrementalVramResizeAction::Noop);
++
++        // Within deadband (63 MiB headroom < 64 MiB kArenaPiece): Noop.
++        in.snap.cuda_free_bytes = (1792 + 63) * MiB;
++        in.snap.dxgi_usage_bytes = in.snap.dxgi_budget_bytes - (1792 + 63) * MiB;
++        CHECK(plan_incremental_vram_resize(in).action == IncrementalVramResizeAction::Noop);
++
++        // Huge free VRAM (4000 MiB > 1792 MiB) when all_cached == true: Noop (zero experts evicted!).
++        in.all_cached = true;
++        in.snap.cuda_free_bytes = 4000 * MiB;
++        in.snap.dxgi_usage_bytes = in.snap.dxgi_budget_bytes - 4000 * MiB;
++        CHECK(plan_incremental_vram_resize(in).action == IncrementalVramResizeAction::Noop);
++
++        // Not all_cached, huge free VRAM, but arena already mapped up to arena_reserved: Noop.
++        in.all_cached = false;
++        in.arena_mapped_bytes = in.arena_reserved_bytes;
++        CHECK(plan_incremental_vram_resize(in).action == IncrementalVramResizeAction::Noop);
++    }
++
++    // 7. --vram-pool (pool_on=true): drain idle vpool first before shrinking arena; reclaim pool + remap on grow.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.pool_on = true;
++        in.snap.vpool_bytes = 400 * MiB;
++        in.snap.cuda_free_bytes = 256 * MiB;
++        in.snap.dxgi_usage_bytes = in.snap.dxgi_budget_bytes - 256 * MiB;
++        in.target_reserve_bytes = 1792 * MiB;           // deficit = 1536 MiB
++        const IncrementalVramResizePlan p_both = plan_incremental_vram_resize(in);
++        CHECK(p_both.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p_both.shrink_total_bytes == 1536 * MiB);
++        CHECK(p_both.vpool_release_bytes == 400 * MiB);
++        CHECK(p_both.arena_shrink_bytes == 1136 * MiB);
++
++        // Deficit fully covered by idle vpool_ -> zero arena eviction!
++        in.target_reserve_bytes = 512 * MiB;            // deficit = 256 MiB <= 400 MiB vpool
++        const IncrementalVramResizePlan p_vpool_only = plan_incremental_vram_resize(in);
++        CHECK(p_vpool_only.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p_vpool_only.vpool_release_bytes == 256 * MiB);
++        CHECK(p_vpool_only.arena_shrink_bytes == 0);
++
++        // Grow back after vision exits: claims pool handles up to pool_room_cap and remaps leaving kv_slack.
++        in.snap.vpool_bytes = 0;
++        in.snap.cuda_free_bytes = 1792 * MiB;
++        in.snap.dxgi_usage_bytes = in.snap.dxgi_budget_bytes - 1792 * MiB;
++        in.target_reserve_bytes = 256 * MiB;
++        in.pool_room_cap_bytes = 1536 * MiB;
++        in.kv_slack_bytes = 64 * MiB;
++        const IncrementalVramResizePlan p_grow = plan_incremental_vram_resize(in);
++        CHECK(p_grow.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_grow.vpool_claim_bytes == 1536 * MiB);
++        CHECK(p_grow.arena_grow_bytes == 1472 * MiB);   // 1536 - 64 kv_slack
++
++        // all_cached with pool_room_cap > 0 still reclaims pool handles (PR #611 regression invariant).
++        in.all_cached = true;
++        const IncrementalVramResizePlan p_all_reclaim = plan_incremental_vram_resize(in);
++        CHECK(p_all_reclaim.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_all_reclaim.vpool_claim_bytes == 1536 * MiB);
++        CHECK(p_all_reclaim.arena_grow_bytes == 0);
++
++        // Existing idle vpool_ handles can remap into arena_ even when no new physical VRAM is available.
++        in.all_cached = false;
++        in.pool_room_cap_bytes = 0;
++        in.snap.vpool_bytes = 512 * MiB;
++        in.snap.cuda_free_bytes = 256 * MiB;
++        in.snap.dxgi_usage_bytes = in.snap.dxgi_budget_bytes - 256 * MiB;
++        const IncrementalVramResizePlan p_remap = plan_incremental_vram_resize(in);
++        CHECK(p_remap.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_remap.vpool_claim_bytes == 0);
++        CHECK(p_remap.arena_grow_bytes == 448 * MiB);   // 512 - 64 kv_slack
++    }
++
++    // 8. Fallback conditions -> FullRebuild.
++    {
++        auto check_fallback = [&](auto mutate) {
++            IncrementalVramResizeInput in = base_in();
++            mutate(in);
++            CHECK(plan_incremental_vram_resize(in).action == IncrementalVramResizeAction::FullRebuild);
++        };
++        check_fallback([](IncrementalVramResizeInput& i) { i.cuda_vmm_supported = false; });
++        check_fallback([](IncrementalVramResizeInput& i) { i.has_arena = false; });
++        check_fallback([](IncrementalVramResizeInput& i) { i.mxfp8_active_or_enabled = true; });
++        check_fallback([](IncrementalVramResizeInput& i) { i.stage_trims_expand = true; });
++        check_fallback([](IncrementalVramResizeInput& i) { i.split_active = true; });
++        check_fallback([](IncrementalVramResizeInput& i) { i.pool_on = true; i.page_bytes = 0; });
++    }
++
++    // 9. Windows WDDM non-zero shared DXGI usage (VramBudget::shared, e.g. 460 MiB KVMem/staging pinned buffers):
++    //    shrink must account for local + shared so available_vram_bytes >= target_reserve (never stopping ~460 MiB short),
++    //    grow must bound against budget - (local + shared) so vram_free_mib never overshoots to 0, and overrun past
++    //    budget (local + shared > budget) must include the overrun in the shrink deficit.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.arena_mapped_bytes = 11660 * MiB;
++        in.arena_reserved_bytes = 13000 * MiB;
++        in.snap.dxgi_valid = true;
++        in.snap.dxgi_budget_bytes = 15407 * MiB;
++        in.snap.dxgi_usage_bytes = 14691 * MiB;     // b.local
++        in.dxgi_shared_bytes = 460 * MiB;           // b.shared -> local+shared = 15151, dxgi_free = 256 MiB
++        in.snap.cuda_free_bytes = 716 * MiB;        // CUDA sees local free only
++        in.target_reserve_bytes = 1856 * MiB;       // 256 base + 1600 elastic vision
++        const IncrementalVramResizePlan p_shrink = plan_incremental_vram_resize(in);
++        CHECK(p_shrink.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p_shrink.shrink_total_bytes == 1600 * MiB);   // 1856 - 256 (not 1856 - 716 = 1140!)
++        CHECK(p_shrink.arena_shrink_bytes == 1600 * MiB);
++
++        // After shrinking 1600 MiB (b.local=13091, b.shared=460 -> dxgi_free=1856) and lowering reserve back to 256:
++        // grow headroom must be 1856 - 256 = 1600 MiB (not 2316 - 256 = 2060 MiB which would overshoot to 0 free).
++        in.arena_mapped_bytes = 10060 * MiB;
++        in.snap.dxgi_usage_bytes = 13091 * MiB;
++        in.snap.cuda_free_bytes = 2316 * MiB;
++        in.target_reserve_bytes = 256 * MiB;
++        const IncrementalVramResizePlan p_grow = plan_incremental_vram_resize(in);
++        CHECK(p_grow.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_grow.arena_grow_bytes == 1600 * MiB);
++
++        // When already over DXGI budget (local + shared = budget + 50 MiB), shrink deficit includes the 50 MiB overrun.
++        in.snap.dxgi_usage_bytes = 14997 * MiB;     // 14997 + 460 = 15457 = 15407 + 50 MiB overrun
++        in.snap.cuda_free_bytes = 410 * MiB;
++        in.target_reserve_bytes = 1856 * MiB;
++        const IncrementalVramResizePlan p_over = plan_incremental_vram_resize(in);
++        CHECK(p_over.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p_over.shrink_total_bytes == 1906 * MiB);     // 1856 + 50 MiB overrun
++        CHECK(p_over.arena_shrink_bytes == 1906 * MiB);
++
++        // With ignore_dxgi_budget=true (--vram-physical / STRATA_WDDM_BUDGET=0), shared DXGI usage is ignored.
++        in.ignore_dxgi_budget = true;
++        in.snap.cuda_free_bytes = 2316 * MiB;
++        in.target_reserve_bytes = 256 * MiB;
++        const IncrementalVramResizePlan p_ign = plan_incremental_vram_resize(in);
++        CHECK(p_ign.action == IncrementalVramResizeAction::Grow);
++        CHECK(p_ign.arena_grow_bytes == 2060 * MiB);
++    }
++
++    // 10. Overflow safety near UINT64_MAX.
++    {
++        IncrementalVramResizeInput in = base_in();
++        in.target_reserve_bytes = std::numeric_limits<uint64_t>::max() - 1024;
++        in.snap.cuda_free_bytes = 100 * MiB;
++        const IncrementalVramResizePlan p = plan_incremental_vram_resize(in);
++        CHECK(p.action == IncrementalVramResizeAction::Shrink);
++        CHECK(p.arena_shrink_bytes == in.arena_mapped_bytes);
++    }
++}
+ }  // namespace
+ 
+ int main() {
+@@ -1236,6 +1534,7 @@ int main() {
+     test_wddm_8gb_secondary_request_floor_guard();
+     test_wait_with_periodic_kick();
+     test_adaptive_wddm_headroom();
++    test_incremental_vram_resize_plan();
+     test_kvmem_prefill_read_ahead();
+     test_kvmem_wddm_budget_rebase();
+     if (failed) {
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 7abb706eab2f9988cad4fc95ffd41e310ecf9ca7..0a0455024e20a6b0df71337794521311b9cbd1b2 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6131,6 +6131,8 @@ class Vision:
+         self.reader = None                              # "own" (PolyStrata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
+         self.caps: set[str] = set()
+         self.supports_shm = False
++        self.reported_vram_mib: int | None = None       # optional vram_mib=<N> advertised on the READY line
++        self._defer_oom_fallback = False                # set by _vision_up() to intercept VisionNoRoom for one OOM retry
+         self._in_shm: VisionShmIn | None = None
+         self.proc = None
+         self.stopped = True
+@@ -6142,6 +6144,7 @@ class Vision:
+         self.max_tokens = self.token_limit(cfg)
+         self.on_cpu = not cfg.get("gpu")
+         self.elastic = self.elastic_of(cfg)
++        self.elastic_mib_explicit = bool(cfg.get("elastic_mib")) and not bool(cfg.get("elastic_mib_auto"))
+         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
+         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+         if not lazy and not self.elastic:
+@@ -6156,13 +6159,18 @@ class Vision:
+     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
+         """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
+         1,024 MiB on macOS (Metal mmproj-Q8_0 takes ~311-782 MiB, avoiding ~1.2 GiB of unnecessary expert eviction on
+-        16/24 GB Macs), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no limit counts
+-        as 16,384), never below 2,048.  At the default limit of 1,024 tokens that is 2,048 (1,024 on macOS); at 16,384
+-        it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
++        16/24 GB Macs), else Layer 1 header-only GGUF exact GPU VRAM estimate (strata_control/reader_room.py), falling
++        back to the linear token curve (0 = no limit counts as 16,384, never below 2,048) when the mmproj header cannot
++        be parsed."""
+         if cfg.get("elastic_mib"):
+             return int(cfg["elastic_mib"])
+         if sys.platform == "darwin":
+             return 1024
++        mmproj = cfg.get("mmproj")
++        if mmproj:
++            est = reader_room.estimate_mmproj_vram_mib(mmproj, max_tokens)
++            if est is not None:
++                return est
+         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+ 
+     @staticmethod
+@@ -6188,6 +6196,8 @@ class Vision:
+             args += ["--max-tokens", str(limit)]
+         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
+             args += ["--min-tokens", str(cfg["min_tokens"])]
++        if cfg.get("gpu") and Vision.elastic_of(cfg) and cfg.get("no_warmup", True) is not False:
++            args.append("--no-warmup")
+         return args
+ 
+     def _ensure_dir(self) -> bool:
+@@ -6211,6 +6221,8 @@ class Vision:
+         try:
+             self._start_gpu_reader()
+         except (RuntimeError, OSError) as e:
++            if isinstance(e, VisionNoRoom) and getattr(self, "_defer_oom_fallback", False):
++                raise
+             fallback = getattr(self, "fallback", None)
+             if fallback is None:
+                 raise
+@@ -6278,6 +6290,7 @@ class Vision:
+ 
+     def _start_reader(self):
+         args, log, env = self.spawn
++        self.reported_vram_mib = None
+         self._ensure_dir()
+         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
+         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
+@@ -6301,10 +6314,23 @@ class Vision:
+                 proc.wait(timeout=5)
+             except (OSError, subprocess.TimeoutExpired):
+                 pass
++            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
++                if stream is not None:
++                    with contextlib.suppress(OSError, ValueError):
++                        stream.close()
+             if code is None:
+                 code = getattr(proc, "returncode", None)
++            diag_text = line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)
++            if "--no-warmup" in args and "unknown argument --no-warmup" in diag_text.lower():
++                stripped = [a for a in args if a != "--no-warmup"]
++                self.spawn = (stripped, log, env)
++                gpu_spawn = getattr(self, "gpu_spawn", None)
++                if gpu_spawn is not None and "--no-warmup" in gpu_spawn[0]:
++                    self.gpu_spawn = ([a for a in gpu_spawn[0] if a != "--no-warmup"], gpu_spawn[1], gpu_spawn[2])
++                print("[strata] images: picture reader does not accept --no-warmup; retrying with warmup enabled", flush=True)
++                return self._start_reader()
+             message = vision_start_error(line, log, code, strays=strays, since=since)
+-            room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
++            room = reader_room.find(diag_text.splitlines())
+             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
+         self.stopped = False
+         # "READY <n_embd> <reader>": the reader that runs (own: PolyStrata's; an older strata-vision says only "READY <n_embd>", or "mtmd" for llama.cpp's).
+@@ -6313,6 +6339,12 @@ class Vision:
+         self.reader = words[2] if len(words) > 2 else None
+         self.caps = set(words[3:])
+         self.supports_shm = ("shm=1" in self.caps) and shm_enabled() and shm_available()
++        for tok in words[3:]:
++            if tok.startswith("vram_mib="):
++                val = tok.split("=", 1)[1]
++                if val.isdigit() and int(val) > 0:
++                    self.reported_vram_mib = int(val)
++                break
+ 
+     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
+     #: judged: the pipe's end does not come, the process's end is what counts.
+@@ -9643,12 +9675,93 @@ class Service:
+                     self._vision_quiescing = False
+                     self._vision_cond.notify_all()
+ 
++    def _wait_vram_settle(self, *, target_free_mib: int | None = None,
++                          free_before_mib: int | None = None,
++                          min_gain_mib: int = 64,
++                          skip: bool = False,
++                          poll_s: float = 0.02,
++                          max_wait_s: float = 0.2) -> int | None:
++        """Short-poll free_vram_mib() up to max_wait_s so the driver reflects a recent VRAM release
++        without paying a blind 200 ms sleep when no eviction occurred or VRAM has already settled."""
++        if skip or max_wait_s <= 0:
++            return self.free_vram_mib()
++        free_now = self.free_vram_mib()
++        if free_now is None:
++            time.sleep(max_wait_s)
++            return None
++
++        def settled(val: int) -> bool:
++            if target_free_mib is not None and val >= target_free_mib:
++                return True
++            if free_before_mib is not None and val >= free_before_mib + max(1, int(min_gain_mib)):
++                return True
++            return False
++
++        if settled(free_now):
++            return free_now
++        deadline = time.monotonic() + max_wait_s
++        while True:
++            left = deadline - time.monotonic()
++            if left <= 0:
++                return free_now
++            time.sleep(min(poll_s, left))
++            free_now = self.free_vram_mib()
++            if free_now is None or settled(free_now):
++                return free_now
++
++    @staticmethod
++    def _vram_shrink_evicted(out: dict | None, prev_slots, prev_cache_mib) -> bool:
++        """Return False only when `engine.vram()` clearly evicted zero slots/bytes.
++
++        Check BOTH `expert_slots` and `expert_cache_mib`: after an async grow, `expert_cache_mib`
++        updates immediately while `expert_slots` lags until refill lands, so a subsequent shrink
++        can drop `expert_cache_mib` even when `expert_slots` appears unchanged."""
++        if not isinstance(out, dict):
++            return True
++        if isinstance(out.get("evicted_slots"), int):
++            return out["evicted_slots"] > 0
++        if isinstance(out.get("delta_slots"), int):
++            return out["delta_slots"] != 0
++        if isinstance(out.get("delta_mib"), int):
++            return out["delta_mib"] != 0
++        slots_after = out.get("expert_slots")
++        cache_after = out.get("expert_cache_mib")
++        comparable = False
++        if isinstance(prev_slots, int) and isinstance(slots_after, int):
++            comparable = True
++            if slots_after < prev_slots:
++                return True
++        if isinstance(prev_cache_mib, int) and isinstance(cache_after, int):
++            comparable = True
++            if cache_after < prev_cache_mib:
++                return True
++        if comparable:
++            return False
++        cache_full = out.get("expert_cache_full_mib")
++        if (isinstance(cache_after, int) and isinstance(cache_full, int)
++                and cache_full > 0 and cache_after >= cache_full):
++            return False
++        return True
++
++    def _settle_after_vision_shrink(self, out: dict | None, base_res: int, elastic_mib: int,
++                                    prev_slots, prev_cache_mib) -> int | None:
++        evicted = self._vram_shrink_evicted(out, prev_slots, prev_cache_mib)
++        if not evicted:
++            return self.free_vram_mib()
++        want = base_res + elastic_mib
++        out_free = out.get("vram_free_mib") if isinstance(out, dict) else None
++        if isinstance(out_free, int) and out_free > 0:
++            target = max(1, min(want, out_free) - 32)
++        else:
++            target = max(1, want - 32)
++        return self._wait_vram_settle(target_free_mib=target)
++
+     def _vision_up(self, cancel=None):
+         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
+-        cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
+-        warm-up, a few seconds).  If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode)
+-        the encoder starts anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM:
+-        it just starts, and the cache is not asked."""
++        cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts.
++        If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode) the encoder starts
++        anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM: it just starts,
++        and the cache is not asked."""
+         v = self.vision
+         if not getattr(v, "elastic", False) or v.alive():
+             return
+@@ -9663,12 +9776,20 @@ class Service:
+         with self._quiesce_batch(cancel):
+             if self.loaded() and not self._engine_has_vram_command():
+                 self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
++            base_res = 0
++            shrink_out: dict | None = None
++            prev_slots = None
++            prev_cache_mib = None
+             if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                 try:
++                    info_before = getattr(self.engine, "info", None) or {}
++                    prev_slots = info_before.get("expert_slots")
++                    prev_cache_mib = info_before.get("expert_cache_mib")
+                     base_res = self._engine_reserve()
+                     if base_res is None:
+                         base_res = self._poly_startup_reserve()
+                     out = self.engine.vram(base_res + v.elastic_mib)
++                    shrink_out = out
+                     self.vision_held = True
+                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                           f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+@@ -9689,17 +9810,75 @@ class Service:
+                     self._vision_room_check(v, note)
+             elif self.vision_no_shrink:
+                 self._vision_room_check(v, "")
+-            if self.vision_held:
+-                time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
+-            free0, t0 = self.free_vram_mib(), time.time()
++            if self.vision_held and not getattr(v, "on_cpu", False):
++                free0 = self._settle_after_vision_shrink(shrink_out, base_res, int(v.elastic_mib), prev_slots, prev_cache_mib)
++            else:
++                free0 = self.free_vram_mib()
++            t0 = time.time()
++            can_retry_oom = (
++                self.vision_held
++                and not getattr(v, "on_cpu", False)
++                and hasattr(self.engine, "vram")
++                and self.loaded()
++                and not self.vision_no_shrink
++                and (not isinstance(shrink_out, dict) or shrink_out.get("expert_slots") != 0)
++            )
++            defer_oom = can_retry_oom and isinstance(v, Vision)
++            retried_oom = False
++            if defer_oom:
++                v._defer_oom_fallback = True
+             try:
+-                v.restart()
++                try:
++                    v.restart()
++                except VisionNoRoom as oom:
++                    if not can_retry_oom:
++                        raise
++                    retried_oom = True
++                    room_need = float(getattr(getattr(oom, "room", None), "need_mib", None) or 0.0)
++                    old_mib = int(v.elastic_mib)
++                    raw_bump = math.ceil(max(old_mib + 512.0, room_need + 256.0))
++                    v.elastic_mib = ((raw_bump + 63) // 64) * 64
++                    print(f"[strata] images: GPU picture reader ran out of VRAM at {old_mib} MiB; "
++                          f"raising elastic VRAM budget to {v.elastic_mib} MiB and retrying GPU start once", flush=True)
++                    try:
++                        info_r = getattr(self.engine, "info", None) or {}
++                        prev_slots_r = info_r.get("expert_slots")
++                        prev_cache_r = info_r.get("expert_cache_mib")
++                        out_r = self.engine.vram(base_res + v.elastic_mib)
++                        print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
++                              f"({out_r.get('expert_cache_mib')} of {out_r.get('expert_cache_full_mib')} MiB left)", flush=True)
++                        free0 = self._settle_after_vision_shrink(out_r, base_res, int(v.elastic_mib), prev_slots_r, prev_cache_r)
++                    except ValueError as ve:
++                        print(f"[strata] images: could not raise elastic VRAM budget ({ve}); retrying", flush=True)
++                    if defer_oom:
++                        v._defer_oom_fallback = False
++                    t0 = time.time()
++                    v.restart()
+             except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+                 raise EngineDied(f"the image encoder failed to start: {e}") from e
++            finally:
++                if defer_oom:
++                    v._defer_oom_fallback = False
+             free1 = self.free_vram_mib()
+             took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+             on_cpu = getattr(v, "on_cpu", False)
+             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
++            if not on_cpu:
++                delta = (free0 - free1) if (free0 is not None and free1 is not None and free0 > free1) else 0
++                reported = getattr(v, "reported_vram_mib", None)
++                measured_mib = max(delta, (int(reported) + 256) if reported else 0)
++                if not getattr(v, "elastic_mib_explicit", False) and measured_mib > 0:
++                    raw_cal = measured_mib + 128
++                    cal_mib = ((raw_cal + 63) // 64) * 64
++                    cal_mib = max(512, min(max(int(v.elastic_mib), 8192), cal_mib))
++                    max_tok = getattr(v, "max_tokens", None)
++                    if retried_oom or max_tok == 0 or (isinstance(max_tok, int) and max_tok > 4096):
++                        cal_mib = max(cal_mib, int(v.elastic_mib))
++                    if cal_mib != v.elastic_mib:
++                        old_mib = v.elastic_mib
++                        v.elastic_mib = cal_mib
++                        print(f"[strata] images: calibrated elastic VRAM budget {old_mib} -> {cal_mib} MiB "
++                              f"(measured {measured_mib} MiB)", flush=True)
+             if on_cpu and self.vision_held:
+                 # the CPU reader needs no VRAM: the cache takes back what it made room for
+                 if hasattr(self.engine, "vram") and self.loaded():
+@@ -9748,10 +9927,14 @@ class Service:
+                     self._vision_quiescing = True
+                     quiesced = True
+             was_alive = v.alive()
++            settle_idle = was_alive and self.vision_held and not getattr(v, "cpu_only", False)
++            free_before_unload = self.free_vram_mib() if settle_idle else None
+             if was_alive:
+                 v.unload()
+-            if self.vision_held and not getattr(v, "cpu_only", False):
+-                time.sleep(0.2)      # give the driver/WDDM budget a moment to reflect the exited encoder's freed VRAM
++            if settle_idle:
++                reported = getattr(v, "reported_vram_mib", None)
++                gain = min(256, max(64, int(reported) // 2)) if reported else 64
++                self._wait_vram_settle(free_before_mib=free_before_unload, min_gain_mib=gain)
+             back = ""
+             if self.vision_held:
+                 if hasattr(self.engine, "vram") and self.loaded():
+diff --git a/terminal/serve/test_vision_budget.py b/terminal/serve/test_vision_budget.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8331cb231f1694952712371ac554f2883229ac5c
+--- /dev/null
++++ b/terminal/serve/test_vision_budget.py
+@@ -0,0 +1,1052 @@
++"""Unit tests for the 3-layer dynamic elastic vision VRAM system:
++  Layer 1: Pure-Python GGUF v2/v3 header exact GPU VRAM estimator (strata_control/reader_room.py)
++  Layer 2: Runtime measured self-calibration & READY vram_mib=<N> parsing (serve/server.py)
++  Layer 3: Elastic fast start (--no-warmup + old-binary fallback), fast VRAM settle poll,
++           and incremental OOM (+512 MiB) retry before CPU fallback (serve/server.py).
++"""
++from __future__ import annotations
++
++import contextlib
++import io
++import math
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++import textwrap
++import time
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from serve.frontend import ChatTemplate
++import serve.server as server
++from serve.server import ByteTokenizer, Service, Vision, VisionNoRoom
++from serve.test_vram import VramEngine
++from strata_control import reader_room
++
++ROOT = Path(__file__).resolve().parents[1]
++
++# GGML tensor type IDs
++GT_F32 = 0
++GT_F16 = 1
++GT_Q4_0 = 2
++GT_Q4_1 = 3
++GT_Q5_0 = 6
++GT_Q5_1 = 7
++GT_Q8_0 = 8
++GT_Q4_K = 12
++GT_Q5_K = 13
++GT_Q6_K = 14
++GT_IQ4_XS = 23
++GT_BF16 = 30
++
++# GGUF KV value type IDs
++GV_UINT32 = 4
++GV_FLOAT32 = 6
++GV_BOOL = 7
++GV_STRING = 8
++GV_ARRAY = 9
++
++
++def _pack_gguf_str(s: str) -> bytes:
++    raw = s.encode("utf-8")
++    return struct.pack("<Q", len(raw)) + raw
++
++
++def write_synthetic_gguf(
++    path: Path,
++    kv: list[tuple[str, int, object]],
++    tensors: list[tuple[str, tuple[int, ...], int]],
++    *,
++    version: int = 3,
++) -> Path:
++    """Write a minimal valid GGUF v2/v3 header (metadata + tensor descriptors, zero payload)."""
++    buf = bytearray()
++    buf += struct.pack("<4sIQQ", b"GGUF", version, len(tensors), len(kv))
++    for key, vtype, val in kv:
++        buf += _pack_gguf_str(key)
++        buf += struct.pack("<I", vtype)
++        if vtype == GV_STRING:
++            buf += _pack_gguf_str(str(val))
++        elif vtype == GV_UINT32:
++            buf += struct.pack("<I", int(val))
++        elif vtype == GV_FLOAT32:
++            buf += struct.pack("<f", float(val))
++        elif vtype == GV_BOOL:
++            buf += struct.pack("<?", bool(val))
++        elif vtype == GV_ARRAY:
++            elem_type, items = val
++            buf += struct.pack("<IQ", elem_type, len(items))
++            if elem_type == GV_STRING:
++                for item in items:
++                    buf += _pack_gguf_str(str(item))
++            elif elem_type == GV_FLOAT32:
++                buf += struct.pack("<" + "f" * len(items), *items)
++            elif elem_type == GV_UINT32:
++                buf += struct.pack("<" + "I" * len(items), *items)
++            else:
++                raise ValueError(f"unsupported array elem type {elem_type}")
++        else:
++            raise ValueError(f"unsupported vtype {vtype}")
++    offset = 0
++    for name, ne, ggml_type in tensors:
++        buf += _pack_gguf_str(name)
++        buf += struct.pack("<I", len(ne))
++        buf += struct.pack("<" + "Q" * len(ne), *ne)
++        buf += struct.pack("<IQ", ggml_type, offset)
++        offset += 64
++    path.write_bytes(bytes(buf))
++    return path
++
++
++def make_qwen_mmproj(
++    path: Path,
++    matrix_type: int,
++    *,
++    layers: int = 2,
++    width: int = 256,
++    heads: int = 4,
++    ffn: int = 512,
++    patch: int = 16,
++    merge: int = 2,
++    out_dim: int = 512,
++    merger_hidden: int = 1024,
++    two_tap: bool = True,
++    version: int = 3,
++    extra_tensors: list[tuple[str, tuple[int, ...], int]] | None = None,
++) -> Path:
++    kv = [
++        ("general.architecture", GV_STRING, "clip"),
++        ("clip.has_vision_encoder", GV_BOOL, True),
++        ("clip.projector_type", GV_STRING, "qwen3vl_merger"),
++        ("clip.vision.block_count", GV_UINT32, layers),
++        ("clip.vision.embedding_length", GV_UINT32, width),
++        ("clip.vision.attention.head_count", GV_UINT32, heads),
++        ("clip.vision.feed_forward_length", GV_UINT32, ffn),
++        ("clip.vision.patch_size", GV_UINT32, patch),
++        ("clip.vision.spatial_merge_size", GV_UINT32, merge),
++        ("clip.vision.projection_dim", GV_UINT32, out_dim),
++        ("clip.vision.image_size", GV_UINT32, 768),
++        ("clip.vision.image_mean", GV_ARRAY, (GV_FLOAT32, [0.5, 0.5, 0.5])),
++        ("general.tags", GV_ARRAY, (GV_STRING, ["synthetic"])),
++    ]
++    tensors: list[tuple[str, tuple[int, ...], int]] = [
++        ("v.patch_embd.weight", (patch, patch, 3, width), matrix_type),
++        ("v.patch_embd.bias", (width,), GT_F32),
++        ("v.position_embd.weight", (width, 64), GT_F32),
++        ("v.post_ln.weight", (width,), GT_F32),
++        ("v.post_ln.bias", (width,), GT_F32),
++        ("mm.0.weight", (width * merge * merge, merger_hidden), matrix_type),
++        ("mm.0.bias", (merger_hidden,), GT_F32),
++        ("mm.2.weight", (merger_hidden, out_dim), matrix_type),
++        ("mm.2.bias", (out_dim,), GT_F32),
++    ]
++    if two_tap:
++        tensors.append(("v.patch_embd.weight.1", (patch, patch, 3, width), matrix_type))
++    for il in range(layers):
++        p = f"v.blk.{il}."
++        tensors += [
++            (p + "ln1.weight", (width,), GT_F32),
++            (p + "ln1.bias", (width,), GT_F32),
++            (p + "ln2.weight", (width,), GT_F32),
++            (p + "ln2.bias", (width,), GT_F32),
++            (p + "attn_qkv.weight", (width, 3 * width), matrix_type),
++            (p + "attn_qkv.bias", (3 * width,), GT_F32),
++            (p + "attn_out.weight", (width, width), matrix_type),
++            (p + "attn_out.bias", (width,), GT_F32),
++            (p + "ffn_up.weight", (width, ffn), matrix_type),
++            (p + "ffn_up.bias", (ffn,), GT_F32),
++            (p + "ffn_down.weight", (ffn, width), matrix_type),
++            (p + "ffn_down.bias", (width,), GT_F32),
++        ]
++    if extra_tensors:
++        tensors.extend(extra_tensors)
++    return write_synthetic_gguf(path, kv, tensors, version=version)
++
++
++def make_gemma4_mmproj(path: Path, matrix_type: int, *, layers: int = 2, width: int = 256,
++                       heads: int = 4, ffn: int = 1024, patch: int = 16, scale_factor: int = 3,
++                       out_dim: int = 512) -> Path:
++    head_dim = width // heads
++    kv = [
++        ("general.architecture", GV_STRING, "clip"),
++        ("clip.has_vision_encoder", GV_BOOL, True),
++        ("clip.projector_type", GV_STRING, "gemma4v"),
++        ("clip.vision.block_count", GV_UINT32, layers),
++        ("clip.vision.embedding_length", GV_UINT32, width),
++        ("clip.vision.attention.head_count", GV_UINT32, heads),
++        ("clip.vision.feed_forward_length", GV_UINT32, ffn),
++        ("clip.vision.patch_size", GV_UINT32, patch),
++        ("clip.vision.projector.scale_factor", GV_UINT32, scale_factor),
++        ("clip.vision.projection_dim", GV_UINT32, out_dim),
++    ]
++    tensors: list[tuple[str, tuple[int, ...], int]] = [
++        ("v.patch_embd.weight", (patch, patch, 3, width), matrix_type),
++        ("v.position_embd.weight", (width, 70, 2), GT_F32),
++        ("v.std_bias", (width,), GT_F32),
++        ("v.std_scale", (width,), GT_F32),
++        ("mm.input_projection.weight", (width, out_dim), matrix_type),
++    ]
++    for il in range(layers):
++        p = f"v.blk.{il}."
++        tensors += [
++            (p + "ln1.weight", (width,), GT_F32),
++            (p + "ln2.weight", (width,), GT_F32),
++            (p + "attn_post_norm.weight", (width,), GT_F32),
++            (p + "ffn_post_norm.weight", (width,), GT_F32),
++            (p + "attn_q_norm.weight", (head_dim,), GT_F32),
++            (p + "attn_k_norm.weight", (head_dim,), GT_F32),
++            (p + "attn_q.weight", (width, width), matrix_type),
++            (p + "attn_k.weight", (width, width), matrix_type),
++            (p + "attn_v.weight", (width, width), matrix_type),
++            (p + "attn_out.weight", (width, width), matrix_type),
++            (p + "ffn_gate.weight", (width, ffn), matrix_type),
++            (p + "ffn_up.weight", (width, ffn), matrix_type),
++            (p + "ffn_down.weight", (ffn, width), matrix_type),
++        ]
++    return write_synthetic_gguf(path, kv, tensors)
++
++
++def make_minicpmv_mmproj(path: Path, matrix_type: int, *, layers: int = 2, width: int = 256,
++                         heads: int = 4, ffn: int = 1024, patch: int = 14, image_size: int = 448,
++                         ds_ffn: int = 768, merger_hidden: int = 1024, out_dim: int = 512) -> Path:
++    kv = [
++        ("general.architecture", GV_STRING, "clip"),
++        ("clip.has_vision_encoder", GV_BOOL, True),
++        ("clip.projector_type", GV_STRING, "minicpmv4_7"),
++        ("clip.vision.block_count", GV_UINT32, layers),
++        ("clip.vision.embedding_length", GV_UINT32, width),
++        ("clip.vision.attention.head_count", GV_UINT32, heads),
++        ("clip.vision.feed_forward_length", GV_UINT32, ffn),
++        ("clip.vision.patch_size", GV_UINT32, patch),
++        ("clip.vision.image_size", GV_UINT32, image_size),
++        ("clip.vision.projector.scale_factor", GV_UINT32, 4),
++        ("clip.vision.max_slice_nums", GV_UINT32, 9),
++        ("clip.vision.projection_dim", GV_UINT32, out_dim),
++    ]
++    w4 = 4 * width
++    tensors: list[tuple[str, tuple[int, ...], int]] = [
++        ("v.patch_embd.weight", (patch, patch, 3, width), matrix_type),
++        ("v.patch_embd.bias", (width,), GT_F32),
++        ("v.position_embd.weight", (width, 1024), GT_F32),
++        ("v.post_ln.weight", (width,), GT_F32),
++        ("v.post_ln.bias", (width,), GT_F32),
++        ("v.vit_merger.ln1.weight", (width,), GT_F32),
++        ("v.vit_merger.ln1.bias", (width,), GT_F32),
++        ("v.vit_merger.attn_q.weight", (width, width), matrix_type),
++        ("v.vit_merger.attn_k.weight", (width, width), matrix_type),
++        ("v.vit_merger.attn_v.weight", (width, width), matrix_type),
++        ("v.vit_merger.attn_out.weight", (width, width), matrix_type),
++        ("v.vit_merger.ds_ln.weight", (w4,), GT_F32),
++        ("v.vit_merger.ds_ln.bias", (w4,), GT_F32),
++        ("v.vit_merger.ds_ffn_up.weight", (w4, ds_ffn), matrix_type),
++        ("v.vit_merger.ds_ffn_down.weight", (ds_ffn, width), matrix_type),
++        ("mm.input_norm.weight", (w4,), GT_F32),
++        ("mm.input_norm.bias", (w4,), GT_F32),
++        ("mm.up.weight", (w4, merger_hidden), matrix_type),
++        ("mm.up.bias", (merger_hidden,), GT_F32),
++        ("mm.down.weight", (merger_hidden, out_dim), matrix_type),
++        ("mm.down.bias", (out_dim,), GT_F32),
++        ("v.tok_embd_sep", (out_dim, 4), GT_F32),
++    ]
++    for il in range(layers):
++        p = f"v.blk.{il}."
++        tensors += [
++            (p + "ln1.weight", (width,), GT_F32),
++            (p + "ln1.bias", (width,), GT_F32),
++            (p + "ln2.weight", (width,), GT_F32),
++            (p + "ln2.bias", (width,), GT_F32),
++            (p + "attn_q.weight", (width, width), matrix_type),
++            (p + "attn_k.weight", (width, width), matrix_type),
++            (p + "attn_v.weight", (width, width), matrix_type),
++            (p + "attn_out.weight", (width, width), matrix_type),
++            (p + "ffn_up.weight", (width, ffn), matrix_type),
++            (p + "ffn_down.weight", (ffn, width), matrix_type),
++        ]
++    return write_synthetic_gguf(path, kv, tensors)
++
++
++def make_inkling_mmproj(path: Path, matrix_type: int, *, layers: int = 2, width: int = 256,
++                        heads: int = 4, ffn: int = 1024, patch: int = 16, merge: int = 2,
++                        merger_hidden: int = 1024, out_dim: int = 512, mm_bias: bool = False) -> Path:
++    kv = [
++        ("general.architecture", GV_STRING, "clip"),
++        ("clip.has_vision_encoder", GV_BOOL, True),
++        ("clip.projector_type", GV_STRING, "inkling2v"),
++        ("clip.vision.block_count", GV_UINT32, layers),
++        ("clip.vision.embedding_length", GV_UINT32, width),
++        ("clip.vision.attention.head_count", GV_UINT32, heads),
++        ("clip.vision.feed_forward_length", GV_UINT32, ffn),
++        ("clip.vision.patch_size", GV_UINT32, patch),
++        ("clip.vision.spatial_merge_size", GV_UINT32, merge),
++        ("clip.vision.projection_dim", GV_UINT32, out_dim),
++    ]
++    tensors: list[tuple[str, tuple[int, ...], int]] = [
++        ("v.patch_embd.weight", (patch, patch, 3, width), matrix_type),
++        ("v.position_embd.weight", (width, 1024), GT_F32),
++        ("v.class_embd", (width,), GT_F32),
++        ("v.class_position_embd.weight", (width,), GT_F32),
++        ("v.pre_ln.weight", (width,), GT_F32),
++        ("v.pre_ln.bias", (width,), GT_F32),
++        ("mm.1.weight", (width * merge * merge, merger_hidden), matrix_type),
++        ("mm.2.weight", (merger_hidden, out_dim), matrix_type),
++    ]
++    if mm_bias:
++        tensors += [("mm.1.bias", (merger_hidden,), GT_F32), ("mm.2.bias", (out_dim,), GT_F32)]
++    for il in range(layers):
++        p = f"v.blk.{il}."
++        tensors += [
++            (p + "ln1.weight", (width,), GT_F32),
++            (p + "ln1.bias", (width,), GT_F32),
++            (p + "ln2.weight", (width,), GT_F32),
++            (p + "ln2.bias", (width,), GT_F32),
++            (p + "ls1.weight", (width,), GT_F32),
++            (p + "ls2.weight", (width,), GT_F32),
++            (p + "attn_q.weight", (width, width), matrix_type),
++            (p + "attn_k.weight", (width, width), matrix_type),
++            (p + "attn_v.weight", (width, width), matrix_type),
++            (p + "attn_out.weight", (width, width), matrix_type),
++            (p + "ffn_up.weight", (width, ffn), matrix_type),
++            (p + "ffn_down.weight", (ffn, width), matrix_type),
++        ]
++    return write_synthetic_gguf(path, kv, tensors)
++
++
++def _plain_popen(what, args, **kw):
++    kw.pop("role", None)
++    return subprocess.Popen(args, **kw)
++
++
++class GgufVramEstimatorTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name)
++
++    def test_f32_f16_bf16_q4_q5_q6_iq_all_store_2d_matrices_at_2b_and_no_double_count_2tap(self):
++        ref_path = make_qwen_mmproj(self.root / "qwen_f16.gguf", GT_F16, two_tap=True)
++        ref = reader_room.estimate_mmproj_vram_detail(ref_path, 1024)
++        self.assertIsNotNone(ref)
++        assert ref is not None
++
++        # Exact manual weight check:
++        # F32: patch_embd(16*16*3*256=196608), patch_b(256), pos(256*64=16384), post_ln(512), mm0_b(1024), mm2_b(512),
++        #      2 layers * (4*256 + 3*256 + 256 + 512 + 256 = 2816) = 5632
++        f32_elems = 196608 + 256 + 16384 + 512 + 1024 + 512 + 2 * (4 * 256 + 3 * 256 + 256 + 512 + 256)
++        # 16-bit 2D matrices: mm0(1024*1024), mm2(1024*512),
++        #      2 layers * (256*768 + 256*256 + 256*512 + 512*256 = 524288)
++        m16_elems = (1024 * 1024) + (1024 * 512) + 2 * (256 * 768 + 256 * 256 + 256 * 512 + 512 * 256)
++        self.assertEqual(ref["weights_bytes"], f32_elems * 4 + m16_elems * 2)
++        self.assertEqual(ref["q8_scratch_bytes"], 0)
++
++        # Every 16-bit/F32/Q4/Q5/Q6/IQ quant type produces identical VRAM weights (all become 16-bit in VitGpu)
++        for label, gtype in (
++            ("f32", GT_F32), ("bf16", GT_BF16), ("q4_0", GT_Q4_0), ("q4_1", GT_Q4_1),
++            ("q5_0", GT_Q5_0), ("q5_1", GT_Q5_1), ("q4_k", GT_Q4_K), ("q5_k", GT_Q5_K),
++            ("q6_k", GT_Q6_K), ("iq4_xs", GT_IQ4_XS),
++        ):
++            with self.subTest(quant=label):
++                p = make_qwen_mmproj(self.root / f"qwen_{label}.gguf", gtype, two_tap=True)
++                got = reader_room.estimate_mmproj_vram_detail(p, 1024)
++                self.assertEqual(got["weights_bytes"], ref["weights_bytes"])
++                self.assertEqual(got["total_mib"], ref["total_mib"])
++
++        # 2-tap v.patch_embd.weight.1 is summed into v.patch_embd.weight -> identical weights_bytes to 1-tap
++        one_tap = make_qwen_mmproj(self.root / "qwen_1tap.gguf", GT_F16, two_tap=False)
++        self.assertEqual(
++            reader_room.estimate_mmproj_vram_detail(one_tap, 1024)["weights_bytes"],
++            ref["weights_bytes"],
++        )
++
++        # GGUF v2 header is handled identically to v3
++        v2_path = make_qwen_mmproj(self.root / "qwen_v2.gguf", GT_F16, version=2)
++        self.assertEqual(
++            reader_room.estimate_mmproj_vram_detail(v2_path, 1024),
++            ref,
++        )
++
++    def test_q8_0_compact_and_scratch_vs_joined_matrices(self):
++        # Qwen: all 2D matrices are standalone -> all stay compact Q8_0 + shared d_q8_f16 scratch
++        qwen_f16 = reader_room.estimate_mmproj_vram_detail(
++            make_qwen_mmproj(self.root / "q_f16.gguf", GT_F16), 1024
++        )
++        qwen_q8 = reader_room.estimate_mmproj_vram_detail(
++            make_qwen_mmproj(self.root / "q_q8.gguf", GT_Q8_0), 1024
++        )
++        # Largest standalone matrix is mm.0.weight = 1024 * 1024 = 1,048,576 elems -> 2 MiB scratch
++        self.assertEqual(qwen_q8["q8_scratch_bytes"], 1024 * 1024 * 2)
++        self.assertEqual(qwen_q8["q8_compact_tensors"], 2 + 2 * 4)  # mm0, mm2 + 4 per layer
++        self.assertLess(qwen_q8["weights_bytes"], qwen_f16["weights_bytes"])
++
++        # Gemma 4: attn_q/k/v and ffn_gate/up are joined -> expand to 2 B/elem even when Q8_0;
++        # standalone attn_out, ffn_down, mm.input_projection stay compact Q8_0 + shared scratch.
++        g4_f16 = reader_room.estimate_mmproj_vram_detail(
++            make_gemma4_mmproj(self.root / "g4_f16.gguf", GT_F16), 1024
++        )
++        g4_q8 = reader_room.estimate_mmproj_vram_detail(
++            make_gemma4_mmproj(self.root / "g4_q8.gguf", GT_Q8_0), 1024
++        )
++        # Standalone in 2 layers: 2*attn_out (256*256), 2*ffn_down (1024*256), 1*mm.input_projection (256*512)
++        self.assertEqual(g4_q8["q8_compact_tensors"], 5)
++        self.assertEqual(g4_q8["q8_scratch_bytes"], 1024 * 256 * 2)  # max standalone is ffn_down
++        standalone_elems = 2 * (256 * 256) + 2 * (1024 * 256) + (256 * 512)
++        expected_saved = standalone_elems * 2 - (standalone_elems // 32) * 34 - g4_q8["q8_scratch_bytes"]
++        self.assertEqual(g4_f16["weights_bytes"] - g4_q8["weights_bytes"], expected_saved)
++
++        # MiniCPM-V: attn_q/k/v (layers + vit_merger) are joined (2 B/elem), rest standalone Q8_0
++        mc_q8 = reader_room.estimate_mmproj_vram_detail(
++            make_minicpmv_mmproj(self.root / "mc_q8.gguf", GT_Q8_0), 1024
++        )
++        # Standalone: vit_merger.{attn_out, ds_ffn_up, ds_ffn_down} (3) + mm.{up, down} (2) + 2*(attn_out, ffn_up, ffn_down) (6) = 11
++        self.assertEqual(mc_q8["q8_compact_tensors"], 11)
++        self.assertEqual(mc_q8["q8_scratch_bytes"], (4 * 256) * 1024 * 2)  # mm.up is largest
++
++        # Inkling 2: attn_q/k/v are joined (2 B/elem), rest standalone Q8_0
++        ink_q8 = reader_room.estimate_mmproj_vram_detail(
++            make_inkling_mmproj(self.root / "ink_q8.gguf", GT_Q8_0), 1024
++        )
++        # Standalone: mm.1, mm.2 (2) + 2*(attn_out, ffn_up, ffn_down) (6) = 8
++        self.assertEqual(ink_q8["q8_compact_tensors"], 8)
++
++    def test_audio_tensors_are_ignored_in_omni_mmproj(self):
++        plain = make_qwen_mmproj(self.root / "plain.gguf", GT_F16)
++        omni = make_qwen_mmproj(
++            self.root / "omni.gguf",
++            GT_F16,
++            extra_tensors=[
++                ("a.blk.0.ffn_up.weight", (4096, 16384), GT_F16),
++                ("audio.encoder.weight", (2048, 4096), GT_F16),
++                ("mm.a.0.weight", (4096, 4096), GT_F16),
++            ],
++        )
++        self.assertEqual(
++            reader_room.estimate_mmproj_vram_detail(plain, 1024)["weights_bytes"],
++            reader_room.estimate_mmproj_vram_detail(omni, 1024)["weights_bytes"],
++        )
++
++    def test_work_buffers_match_size_buffers_for_all_four_towers(self):
++        # 1. Qwen: 1024 -> N=4096 (8M scores), 4096 -> N=16384 (8M scores), 16384 / 0 -> N=65536 (512M scores!)
++        qwen = make_qwen_mmproj(
++            self.root / "qwen.gguf", GT_F16,
++            width=1152, heads=16, ffn=4304, patch=16, merge=2, out_dim=2048, merger_hidden=4608,
++        )
++        d1k = reader_room.estimate_mmproj_vram_detail(qwen, 1024)
++        d4k = reader_room.estimate_mmproj_vram_detail(qwen, 4096)
++        d16k = reader_room.estimate_mmproj_vram_detail(qwen, 16384)
++        d0 = reader_room.estimate_mmproj_vram_detail(qwen, 0)
++        self.assertEqual(d1k["max_patches"], 4096)
++        self.assertEqual(d4k["max_patches"], 16384)
++        self.assertEqual(d16k["max_patches"], 65536)
++        self.assertEqual(d0, d16k)
++        self.assertAlmostEqual(d1k["work_mib"], 196.0, delta=0.5)
++        self.assertAlmostEqual(d4k["work_mib"], 401.0, delta=0.5)
++        # Above 16384 patches triggers kScoreElemsLarge (512M * 2 = 1024 MiB)
++        self.assertGreater(d16k["work_mib"] - d4k["work_mib"], 1500.0)
++
++        # 2. Gemma 4: scale_factor=3 -> merge=3 -> N=tokens*9; d_y uses 2*F
++        g4 = make_gemma4_mmproj(self.root / "g4.gguf", GT_F16, width=1024, heads=16, ffn=4096, scale_factor=3)
++        g1k = reader_room.estimate_mmproj_vram_detail(g4, 1024)
++        g4k = reader_room.estimate_mmproj_vram_detail(g4, 4096)
++        self.assertEqual(g1k["merge"], 3)
++        self.assertEqual(g1k["max_patches"], 1024 * 9)
++        self.assertEqual(g4k["max_patches"], 4096 * 9)  # >16384 -> triggers kScoreElemsLarge
++        self.assertGreater(g4k["work_mib"] - g1k["work_mib"], 1024.0)
++
++        # 3. MiniCPM-V 4.7: N = 2 * (slice_size // patch)^2, independent of max_tokens
++        mc = make_minicpmv_mmproj(self.root / "mc.gguf", GT_F16, image_size=448, patch=14)
++        mc_1k = reader_room.estimate_mmproj_vram_detail(mc, 1024)
++        mc_16k = reader_room.estimate_mmproj_vram_detail(mc, 16384)
++        self.assertEqual(mc_1k["max_patches"], 2 * (448 // 14) ** 2)
++        self.assertEqual(mc_1k["work_bytes"], mc_16k["work_bytes"])
++
++        # 4. Inkling 2: N = tokens * merge^2 + 1 (CLS row), zero-bias allocation when mm.1.bias absent
++        ink_nobias = make_inkling_mmproj(self.root / "ink_nb.gguf", GT_F16, mm_bias=False)
++        ink_bias = make_inkling_mmproj(self.root / "ink_b.gguf", GT_F16, mm_bias=True)
++        d_nb = reader_room.estimate_mmproj_vram_detail(ink_nobias, 1024)
++        d_b = reader_room.estimate_mmproj_vram_detail(ink_bias, 1024)
++        self.assertEqual(d_nb["max_patches"], 1024 * 4 + 1)
++        self.assertEqual(d_nb["weights_bytes"], d_b["weights_bytes"])
++
++    def test_graceful_none_fallback_on_bad_missing_or_non_vision_files(self):
++        self.assertIsNone(reader_room.estimate_mmproj_vram_mib(self.root / "does-not-exist.gguf", 1024))
++
++        fixture = self.root / "fixture.gguf"
++        fixture.write_bytes(b"fixture")
++        self.assertIsNone(reader_room.estimate_mmproj_vram_mib(fixture, 1024))
++
++        truncated = self.root / "trunc.gguf"
++        truncated.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 5, 2) + b"\x00\x01")
++        self.assertIsNone(reader_room.estimate_mmproj_vram_mib(truncated, 1024))
++
++        bad_ver = self.root / "v1.gguf"
++        write_synthetic_gguf(bad_ver, [("general.architecture", GV_STRING, "clip")], [], version=1)
++        self.assertIsNone(reader_room.estimate_mmproj_vram_mib(bad_ver, 1024))
++
++        text_llm = self.root / "llm.gguf"
++        write_synthetic_gguf(text_llm, [("general.architecture", GV_STRING, "llama")], [])
++        self.assertIsNone(reader_room.estimate_mmproj_vram_mib(text_llm, 1024))
++
++        audio_only = self.root / "audio.gguf"
++        write_synthetic_gguf(
++            audio_only,
++            [
++                ("general.architecture", GV_STRING, "clip"),
++                ("clip.has_vision_encoder", GV_BOOL, False),
++                ("clip.projector_type", GV_STRING, "qwen3vl_merger"),
++            ],
++            [],
++        )
++        self.assertIsNone(reader_room.estimate_mmproj_vram_mib(audio_only, 1024))
++
++    def test_reader_room_find_recognizes_own_vit_gpu_oom_lines(self):
++        r1 = reader_room.find(["ERR cannot load the vision encoder m.gguf (GPU memory: out of memory)"])
++        self.assertIsNotNone(r1)
++        r2 = reader_room.find(["ERR the vision encoder failed its warm-up (out of GPU memory)"])
++        self.assertIsNotNone(r2)
++        # Must NOT misclassify DGX Spark context-init line or missing GPU
++        self.assertIsNone(reader_room.find(["cannot use GPU 0: out of memory"]))
++        self.assertIsNone(reader_room.find(["no CUDA-capable device"]))
++
++    def test_exact_production_geometries_qwen4_f16_and_muse_int4(self):
++        # 1. Exact Qwen4-35B-A3B mmproj-F16 geometry (27 layers, width=1152, ffn=4304, out_dim=2048, pos=48x48)
++        kv_q4 = [
++            ("general.architecture", GV_STRING, "clip"),
++            ("clip.has_vision_encoder", GV_BOOL, True),
++            ("clip.projector_type", GV_STRING, "qwen3vl_merger"),
++            ("clip.vision.block_count", GV_UINT32, 27),
++            ("clip.vision.embedding_length", GV_UINT32, 1152),
++            ("clip.vision.attention.head_count", GV_UINT32, 16),
++            ("clip.vision.feed_forward_length", GV_UINT32, 4304),
++            ("clip.vision.patch_size", GV_UINT32, 16),
++            ("clip.vision.spatial_merge_size", GV_UINT32, 2),
++            ("clip.vision.projection_dim", GV_UINT32, 2048),
++            ("clip.vision.image_size", GV_UINT32, 768),
++        ]
++        t_q4: list[tuple[str, tuple[int, ...], int]] = [
++            ("v.patch_embd.weight", (16, 16, 3, 1152), GT_F16),
++            ("v.patch_embd.weight.1", (16, 16, 3, 1152), GT_F16),
++            ("v.patch_embd.bias", (1152,), GT_F32),
++            ("v.position_embd.weight", (1152, 2304), GT_F32),
++            ("v.post_ln.weight", (1152,), GT_F32),
++            ("v.post_ln.bias", (1152,), GT_F32),
++            ("mm.0.weight", (4608, 4608), GT_F16),
++            ("mm.0.bias", (4608,), GT_F32),
++            ("mm.2.weight", (4608, 2048), GT_F16),
++            ("mm.2.bias", (2048,), GT_F32),
++        ]
++        for il in range(27):
++            p = f"v.blk.{il}."
++            t_q4 += [
++                (p + "ln1.weight", (1152,), GT_F32),
++                (p + "ln1.bias", (1152,), GT_F32),
++                (p + "ln2.weight", (1152,), GT_F32),
++                (p + "ln2.bias", (1152,), GT_F32),
++                (p + "attn_qkv.weight", (1152, 3456), GT_F16),
++                (p + "attn_qkv.bias", (3456,), GT_F32),
++                (p + "attn_out.weight", (1152, 1152), GT_F16),
++                (p + "attn_out.bias", (1152,), GT_F32),
++                (p + "ffn_up.weight", (1152, 4304), GT_F16),
++                (p + "ffn_up.bias", (4304,), GT_F32),
++                (p + "ffn_down.weight", (4304, 1152), GT_F16),
++                (p + "ffn_down.bias", (1152,), GT_F32),
++            ]
++        qwen4 = write_synthetic_gguf(self.root / "qwen4_exact_f16.gguf", kv_q4, t_q4)
++        t0 = time.perf_counter()
++        d1k = reader_room.estimate_mmproj_vram_detail(qwen4, 1024)
++        self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
++        self.assertIsNotNone(d1k)
++        assert d1k is not None
++        # Matches measured VitGpu::device_bytes() = 1,054 MiB (857.6 weights + 196.0 work)
++        self.assertAlmostEqual(d1k["weights_mib"], 857.6, delta=0.5)
++        self.assertAlmostEqual(d1k["work_mib"], 196.0, delta=0.5)
++        self.assertAlmostEqual(d1k["device_mib"], 1053.6, delta=0.5)
++        self.assertEqual(d1k["total_mib"], 1600)
++        self.assertEqual(reader_room.estimate_mmproj_vram_mib(qwen4, 4096), 1792)
++        self.assertEqual(reader_room.estimate_mmproj_vram_mib(qwen4, 16384), 3648)
++
++        # 2. Exact mixed Q4_1/Q8_0/BF16 large 50-layer projector geometry (clip.vision.projector_type)
++        kv_muse = [
++            ("general.architecture", GV_STRING, "clip"),
++            ("clip.has_vision_encoder", GV_BOOL, True),
++            ("clip.vision.projector_type", GV_STRING, "muse-glimmer-1.5"),
++            ("clip.vision.block_count", GV_UINT32, 50),
++            ("clip.vision.embedding_length", GV_UINT32, 1536),
++            ("clip.vision.attention.head_count", GV_UINT32, 16),
++            ("clip.vision.feed_forward_length", GV_UINT32, 8960),
++            ("clip.vision.patch_size", GV_UINT32, 14),
++            ("clip.vision.spatial_merge_size", GV_UINT32, 2),
++            ("clip.vision.projection_dim", GV_UINT32, 6656),
++            ("clip.vision.image_size", GV_UINT32, 896),
++        ]
++        t_muse: list[tuple[str, tuple[int, ...], int]] = [
++            ("v.patch_embd.weight", (14, 14, 3, 1536), GT_F32),
++            ("v.patch_embd.weight.1", (14, 14, 3, 1536), GT_F32),
++            ("v.pre_ln.weight", (1536,), GT_F32),
++            ("v.pre_ln.bias", (1536,), GT_F32),
++            ("v.position_embd.weight", (1536, 1024), GT_F32),
++            ("v.post_ln.weight", (1536,), GT_F32),
++            ("v.post_ln.bias", (1536,), GT_F32),
++            ("mm.0.weight", (6144, 4096), GT_BF16),
++            ("mm.1.weight", (4096, 4096), GT_BF16),
++            ("mm.2.weight", (4096, 6656), GT_BF16),
++        ]
++        for il in range(50):
++            p = f"v.blk.{il}."
++            t_muse += [
++                (p + "ln1.weight", (1536,), GT_F32),
++                (p + "ln1.bias", (1536,), GT_F32),
++                (p + "ln2.weight", (1536,), GT_F32),
++                (p + "ln2.bias", (1536,), GT_F32),
++                (p + "attn_q.weight", (1536, 1536), GT_Q4_1),
++                (p + "attn_q.bias", (1536,), GT_F32),
++                (p + "attn_k.weight", (1536, 1536), GT_Q4_1),
++                (p + "attn_k.bias", (1536,), GT_F32),
++                (p + "attn_v.weight", (1536, 1536), GT_Q8_0),
++                (p + "attn_v.bias", (1536,), GT_F32),
++                (p + "attn_out.weight", (1536, 1536), GT_Q4_1),
++                (p + "attn_out.bias", (1536,), GT_F32),
++                (p + "ffn_up.weight", (1536, 8960), GT_Q4_1),
++                (p + "ffn_up.bias", (8960,), GT_F32),
++                (p + "ffn_down.weight", (8960, 1536), GT_Q8_0),
++                (p + "ffn_down.bias", (1536,), GT_F32),
++            ]
++        muse = write_synthetic_gguf(self.root / "muse_exact_int4.gguf", kv_muse, t_muse)
++        dm = reader_room.estimate_mmproj_vram_detail(muse, 1024)
++        self.assertIsNotNone(dm)
++        assert dm is not None
++        # Q4_1 matrices expand to F16 in VitGpu while Q8_0 matrices stay compact + shared scratch
++        self.assertAlmostEqual(dm["weights_mib"], 2976.4, delta=0.5)
++        self.assertAlmostEqual(dm["work_mib"], 324.0, delta=0.5)
++        self.assertEqual(dm["total_mib"], 3840)
++        self.assertEqual(reader_room.estimate_mmproj_vram_mib(muse, 4096), 4096)
++        self.assertEqual(reader_room.estimate_mmproj_vram_mib(muse, 16384), 6144)
++
++        # Optional caller-supplied real mmproj smoke check (never hardcoded to local machine paths)
++        env_mmproj = os.environ.get("KVMEM_TEST_MMPROJ")
++        if env_mmproj and os.path.isfile(env_mmproj):
++            got = reader_room.estimate_mmproj_vram_mib(env_mmproj, 1024)
++            self.assertIsInstance(got, int)
++            self.assertEqual(got % 64, 0)
++
++
++class VisionBudgetWiringAndNoWarmupTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name)
++        self.procs = []
++        self.logs = []
++        self.addCleanup(self._cleanup_procs)
++
++    def _cleanup_procs(self):
++        for p in self.procs:
++            if p.poll() is None:
++                p.kill()
++            p.wait(timeout=10)
++            for s in (p.stdin, p.stdout):
++                with contextlib.suppress(OSError, ValueError):
++                    s.close()
++        for f in self.logs:
++            with contextlib.suppress(OSError):
++                f.close()
++
++    def test_elastic_ask_mib_uses_gguf_and_preserves_explicit_override(self):
++        mmproj = make_qwen_mmproj(
++            self.root / "qwen.gguf", GT_F16,
++            layers=4, width=512, heads=8, ffn=1024, patch=16, merge=2, out_dim=1024, merger_hidden=1024,
++        )
++        expected = reader_room.estimate_mmproj_vram_mib(mmproj, 1024)
++        self.assertIsNotNone(expected)
++        self.assertLess(expected, 2048)
++
++        base = {"exe": "e", "mmproj": str(mmproj), "model": "t", "gpu": True, "elastic": True}
++        with mock.patch.object(sys, "platform", "linux"):
++            v_auto = Vision(base, lazy=True)
++            self.assertEqual(v_auto.elastic_mib, expected)
++            self.assertFalse(v_auto.elastic_mib_explicit)
++
++            v_explicit = Vision({**base, "elastic_mib": 2816}, lazy=True)
++            self.assertEqual(v_explicit.elastic_mib, 2816)
++            self.assertTrue(v_explicit.elastic_mib_explicit)
++
++            v_wrapper_auto = Vision({**base, "elastic_mib": expected, "elastic_mib_auto": True}, lazy=True)
++            self.assertEqual(v_wrapper_auto.elastic_mib, expected)
++            self.assertFalse(v_wrapper_auto.elastic_mib_explicit)
++
++        with mock.patch.object(sys, "platform", "darwin"):
++            self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
++
++    def test_reader_args_no_warmup_policy(self):
++        base = {"exe": "strata-vision", "mmproj": "m.gguf", "model": "t.gguf"}
++        self.assertIn("--no-warmup", Vision.reader_args({**base, "gpu": True, "elastic": True}))
++        self.assertNotIn("--no-warmup", Vision.reader_args({**base, "gpu": True, "elastic": True, "no_warmup": False}))
++        self.assertNotIn("--no-warmup", Vision.reader_args({**base, "gpu": True, "elastic": False}))
++        self.assertNotIn("--no-warmup", Vision.reader_args({**base, "gpu": True}))
++        self.assertNotIn("--no-warmup", Vision.reader_args({**base, "gpu": False, "elastic": True}))
++        self.assertNotIn("--no-warmup", Vision.reader_args({**base, "gpu": False}))
++
++    def test_old_binary_unknown_no_warmup_fallback_and_vram_mib_ready_parsing(self):
++        calls_file = self.root / "calls.txt"
++        script = self.root / "old_reader.py"
++        script.write_text(textwrap.dedent(f"""\
++            import sys
++            with open({str(calls_file)!r}, "a", encoding="utf-8") as out:
++                out.write(" ".join(sys.argv[1:]) + "\\n")
++            if "--no-warmup" in sys.argv:
++                sys.stderr.write("unknown argument --no-warmup\\n")
++                sys.stderr.flush()
++                sys.exit(2)
++            print("READY 2048 own shm=1 vram_mib=1054", flush=True)
++            for line in sys.stdin:
++                if line.strip() == "QUIT":
++                    break
++        """), encoding="utf-8")
++
++        log_path = self.root / "reader.log"
++        log_f = open(log_path, "a+", encoding="utf-8")
++        self.logs.append(log_f)
++
++        v = Vision.__new__(Vision)
++        cmd = [sys.executable, "-u", str(script), "--gpu", "--no-warmup"]
++        v.spawn = (list(cmd), log_f, None)
++        v.gpu_spawn = (list(cmd), log_f, None)
++        v.dir = self.root
++        v.stopped = True
++        v.proc = None
++        v.cache = {}
++
++        def keep_popen(what, args, **kw):
++            p = _plain_popen(what, args, **kw)
++            self.procs.append(p)
++            return p
++
++        out = io.StringIO()
++        with mock.patch.object(server, "popen", keep_popen), contextlib.redirect_stdout(out):
++            v._start_reader()
++
++        self.assertFalse(v.stopped)
++        self.assertEqual(v.reader, "own")
++        self.assertEqual(v.reported_vram_mib, 1054)
++        self.assertNotIn("--no-warmup", v.spawn[0])
++        self.assertNotIn("--no-warmup", v.gpu_spawn[0])
++        self.assertIn("does not accept --no-warmup", out.getvalue())
++
++        calls = calls_file.read_text(encoding="utf-8").splitlines()
++        self.assertEqual(len(calls), 2)
++        self.assertIn("--no-warmup", calls[0])
++        self.assertNotIn("--no-warmup", calls[1])
++
++        # Cleanly end child and confirm a second start does NOT re-pass --no-warmup
++        v.proc.stdin.write("QUIT\n")
++        v.proc.stdin.flush()
++        v.proc.wait(timeout=5)
++        with mock.patch.object(server, "popen", keep_popen), contextlib.redirect_stdout(io.StringIO()):
++            v._start_reader()
++        calls2 = calls_file.read_text(encoding="utf-8").splitlines()
++        self.assertEqual(len(calls2), 3)
++        self.assertNotIn("--no-warmup", calls2[2])
++
++    def test_ready_vram_mib_malformed_or_missing_is_none(self):
++        for ready_line, expected in (
++            ("READY 2048 own shm=1 vram_mib=1337", 1337),
++            ("READY 2048 own shm=1", None),
++            ("READY 2048 own vram_mib=0", None),
++            ("READY 2048 own vram_mib=abc", None),
++        ):
++            with self.subTest(ready_line=ready_line):
++                script = self.root / f"r_{abs(hash(ready_line))}.py"
++                script.write_text(f"print({ready_line!r}, flush=True)\nimport sys; sys.stdin.read()\n", encoding="utf-8")
++                v = Vision.__new__(Vision)
++                v.spawn = ([sys.executable, "-u", str(script)], None, None)
++                v.dir = self.root
++                v.stopped, v.proc, v.cache = True, None, {}
++                def keep(what, args, **kw):
++                    p = _plain_popen(what, args, **kw)
++                    self.procs.append(p)
++                    return p
++                with mock.patch.object(server, "popen", keep):
++                    v._start_reader()
++                self.assertEqual(v.reported_vram_mib, expected)
++
++
++class RuntimeCalibrationSettleAndOomRetryTests(unittest.TestCase):
++    def _make_vision(self, cfg=None):
++        base = {
++            "exe": "gpu-reader", "mmproj": "m", "model": "t",
++            "gpu": True, "cpu_exe": "cpu-reader", "elastic": True,
++        }
++        if cfg:
++            base.update(cfg)
++        v = Vision(base, lazy=True)
++        v.started = []
++        v.close = lambda: None
++        return v
++
++    def _make_service(self, v, *, poly: bool = True, reserve_mib: int = 256):
++        tok = ByteTokenizer()
++        eng = VramEngine(tok, elastic=True)
++        eng.loaded = True
++        if poly:
++            eng.exe = "/e/strata-poly"
++            eng.info = {"vram_elastic": 1, "co_read": 0, "sessions": 1, "reserve_mib": reserve_mib}
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
++        return svc, eng
++
++    def test_runtime_self_calibration_downward_upward_clamped_and_explicit_lock(self):
++        # 1. Downward calibration: auto elastic_mib=2048 -> measured max(1200, 1054+256=1310) -> align64(1310+128)=1472
++        v = self._make_vision()
++        v.elastic_mib = 2048
++        v.elastic_mib_explicit = False
++        def start_ok():
++            v.reported_vram_mib = 1054
++            v.proc = mock.Mock()
++            v.proc.poll.return_value = None
++            v.stopped = False
++        v._start_reader = start_ok
++        svc, _ = self._make_service(v)
++        # free0=4000 (already settled), free1=2800 -> delta=1200
++        reads = iter([4000, 2800])
++        svc.free_vram_mib = lambda: next(reads, 2800)
++        out = io.StringIO()
++        with contextlib.redirect_stdout(out):
++            svc._vision_up()
++        self.assertEqual(v.elastic_mib, 1472)
++        self.assertIn("calibrated elastic VRAM budget 2048 -> 1472 MiB", out.getvalue())
++
++        # 2. Upward calibration: reported_vram_mib=2400 -> measured 2656 -> align64(2656+128)=2816
++        v2 = self._make_vision()
++        v2.elastic_mib = 1600
++        v2.elastic_mib_explicit = False
++        def start_big():
++            v2.reported_vram_mib = 2400
++            v2.proc = mock.Mock()
++            v2.proc.poll.return_value = None
++            v2.stopped = False
++        v2._start_reader = start_big
++        svc2, _ = self._make_service(v2)
++        svc2.free_vram_mib = lambda: 5000
++        svc2._vision_up()
++        self.assertEqual(v2.elastic_mib, 2816)
++
++        # 3. Lower-bound clamp at 512 MiB
++        v3 = self._make_vision()
++        v3.elastic_mib = 2048
++        v3.elastic_mib_explicit = False
++        def start_tiny():
++            v3.reported_vram_mib = None
++            v3.proc = mock.Mock()
++            v3.proc.poll.return_value = None
++            v3.stopped = False
++        v3._start_reader = start_tiny
++        svc3, _ = self._make_service(v3)
++        reads3 = iter([4000, 3900])  # delta=100 -> align64(228)=256 -> clamped to 512
++        svc3.free_vram_mib = lambda: next(reads3, 3900)
++        svc3._vision_up()
++        self.assertEqual(v3.elastic_mib, 512)
++
++        # 4. High max_tokens (>4096 or 0): never shrinks below pre-sized high-token budget
++        v4 = self._make_vision({"max_tokens": 16384})
++        orig_high = v4.elastic_mib
++        def start_16k():
++            v4.reported_vram_mib = 1259
++            v4.proc = mock.Mock()
++            v4.proc.poll.return_value = None
++            v4.stopped = False
++        v4._start_reader = start_16k
++        svc4, _ = self._make_service(v4)
++        svc4.free_vram_mib = lambda: 6000
++        svc4._vision_up()
++        self.assertEqual(v4.elastic_mib, orig_high)
++
++        # 5. Explicit elastic_mib is NEVER mutated by self-calibration
++        v5 = self._make_vision({"elastic_mib": 2560})
++        self.assertTrue(v5.elastic_mib_explicit)
++        def start_exp():
++            v5.reported_vram_mib = 1054
++            v5.proc = mock.Mock()
++            v5.proc.poll.return_value = None
++            v5.stopped = False
++        v5._start_reader = start_exp
++        svc5, _ = self._make_service(v5)
++        reads5 = iter([4000, 2700])
++        svc5.free_vram_mib = lambda: next(reads5, 2700)
++        svc5._vision_up()
++        self.assertEqual(v5.elastic_mib, 2560)
++
++    def test_fast_settle_poll_skips_sleep_on_no_eviction_and_polls_early_exit(self):
++        # Case A: no slots evicted (delta == 0) -> 0 calls to time.sleep!
++        v = self._make_vision({"elastic_mib": 1600})
++        def start_ok():
++            v.proc = mock.Mock()
++            v.proc.poll.return_value = None
++            v.stopped = False
++        v._start_reader = start_ok
++        svc, eng = self._make_service(v)
++        eng.info["expert_slots"] = 1000
++        eng.info["expert_cache_mib"] = 2000
++        def noop_vram(reserve_mib, timeout=120.0, device=None):
++            eng.calls.append(reserve_mib)
++            return {"reserve_mib": reserve_mib or 256, "expert_slots": 1000,
++                    "expert_cache_mib": 2000, "expert_cache_full_mib": 2000, "vram_free_mib": 5000}
++        eng.vram = noop_vram
++        svc.free_vram_mib = lambda: 5000
++        with mock.patch("serve.server.time.sleep") as m_sleep:
++            svc._vision_up()
++            self.assertEqual(m_sleep.call_count, 0)
++
++        # Case B: eviction happened, free_vram_mib lags for 2 polls then meets target -> sleeps only twice (0.02s each)
++        v2 = self._make_vision({"elastic_mib": 1600})
++        def start_ok2():
++            v2.proc = mock.Mock()
++            v2.proc.poll.return_value = None
++            v2.stopped = False
++        v2._start_reader = start_ok2
++        svc2, eng2 = self._make_service(v2)
++        eng2.info["expert_slots"] = 1000
++        eng2.info["expert_cache_mib"] = 3000
++        def evict_vram(reserve_mib, timeout=120.0, device=None):
++            eng2.calls.append(reserve_mib)
++            return {"reserve_mib": reserve_mib or 256, "expert_slots": 600,
++                    "expert_cache_mib": 1800, "expert_cache_full_mib": 3000, "vram_free_mib": 1900}
++        eng2.vram = evict_vram
++        # Settle poll sequence: 1000 (lag) -> sleep 0.02 -> 1400 (lag) -> sleep 0.02 -> 1860 (>= 1824 settled!), then free1=600
++        seq = iter([1000, 1400, 1860, 600])
++        svc2.free_vram_mib = lambda: next(seq, 600)
++        with mock.patch("serve.server.time.sleep") as m_sleep2:
++            svc2._vision_up()
++            self.assertEqual(m_sleep2.call_count, 2)
++            for call in m_sleep2.call_args_list:
++                self.assertLessEqual(call.args[0], 0.02)
++
++        # Case B2: post-async-grow shrink where expert_slots stays unchanged (7400 == 7400)
++        # while expert_cache_mib drops (11000 -> 9400) MUST NOT skip _wait_vram_settle!
++        self.assertTrue(
++            Service._vram_shrink_evicted({"expert_slots": 7400, "expert_cache_mib": 9400}, 7400, 11000)
++        )
++        self.assertFalse(
++            Service._vram_shrink_evicted({"expert_slots": 7400, "expert_cache_mib": 11000}, 7400, 11000)
++        )
++        v_ag = self._make_vision({"elastic_mib": 1600})
++        def start_ok_ag():
++            v_ag.proc = mock.Mock()
++            v_ag.proc.poll.return_value = None
++            v_ag.stopped = False
++        v_ag._start_reader = start_ok_ag
++        svc_ag, eng_ag = self._make_service(v_ag)
++        eng_ag.info["expert_slots"] = 7400
++        eng_ag.info["expert_cache_mib"] = 11000
++        def post_async_grow_vram(reserve_mib, timeout=120.0, device=None):
++            eng_ag.calls.append(reserve_mib)
++            return {"reserve_mib": reserve_mib or 256, "expert_slots": 7400,
++                    "expert_cache_mib": 9400, "expert_cache_full_mib": 11000, "vram_free_mib": 1900}
++        eng_ag.vram = post_async_grow_vram
++        seq_ag = iter([1000, 1860, 600])
++        svc_ag.free_vram_mib = lambda: next(seq_ag, 600)
++        with mock.patch("serve.server.time.sleep") as m_sleep_ag:
++            svc_ag._vision_up()
++            self.assertEqual(m_sleep_ag.call_count, 1)
++            self.assertLessEqual(m_sleep_ag.call_args_list[0].args[0], 0.02)
++
++        # Case C: _vision_idle_down early exit on freed VRAM (0 sleeps when immediately visible, 1 sleep when 1 tick lag)
++        svc2.last_image_at = 0
++        v2.reported_vram_mib = 1000
++        # before unload=600, immediately after unload=1800 (+1200 >= 256) -> 0 sleeps!
++        idle_seq = iter([600, 1800])
++        svc2.free_vram_mib = lambda: next(idle_seq, 1800)
++        with mock.patch("serve.server.time.sleep") as m_sleep_idle:
++            self.assertEqual(svc2._vision_idle_down(), "down")
++            self.assertEqual(m_sleep_idle.call_count, 0)
++
++        # Start again and test 1-poll lag on idle_down
++        svc2.free_vram_mib = lambda: 5000
++        svc2._vision_up()
++        svc2.last_image_at = 0
++        idle_lag = iter([600, 600, 1700])
++        svc2.free_vram_mib = lambda: next(idle_lag, 1700)
++        with mock.patch("serve.server.time.sleep") as m_sleep_lag:
++            self.assertEqual(svc2._vision_idle_down(), "down")
++            self.assertEqual(m_sleep_lag.call_count, 1)
++            self.assertLessEqual(m_sleep_lag.call_args_list[0].args[0], 0.02)
++
++    def test_oom_retry_bumps_by_512mib_and_succeeds_on_gpu_without_cpu_fallback(self):
++        v = self._make_vision({"elastic_mib": 1536, "elastic_mib_auto": True})
++        attempts = [0]
++
++        def start_reader():
++            exe = v.spawn[0][0]
++            v.started.append(exe)
++            attempts[0] += 1
++            if attempts[0] == 1:
++                raise VisionNoRoom("the vision encoder did not start: out of memory", reader_room.NoRoom(0, 1200.0))
++            v.reported_vram_mib = 1054
++            v.proc = mock.Mock()
++            v.proc.poll.return_value = None
++            v.stopped = False
++
++        v._start_reader = start_reader
++        svc, eng = self._make_service(v, reserve_mib=256)
++        svc.free_vram_mib = lambda: 3000
++
++        out = io.StringIO()
++        with contextlib.redirect_stdout(out):
++            svc._vision_up()
++
++        # Tried GPU twice, never CPU; elastic_mib bumped 1536 -> 2048 and NOT shrunk back down by calibration
++        self.assertEqual(v.started, ["gpu-reader", "gpu-reader"])
++        self.assertFalse(v.on_cpu)
++        self.assertTrue(svc.vision_held)
++        self.assertEqual(v.elastic_mib, 2048)
++        self.assertEqual(eng.calls, [256 + 1536, 256 + 2048])
++        self.assertIn("raising elastic VRAM budget to 2048 MiB and retrying GPU start once", out.getvalue())
++
++    def test_oom_retry_uses_room_need_plus_256_when_larger_than_512_bump(self):
++        v = self._make_vision({"elastic_mib": 1536, "elastic_mib_auto": True})
++        attempts = [0]
++
++        def start_reader():
++            v.started.append(v.spawn[0][0])
++            attempts[0] += 1
++            if attempts[0] == 1:
++                raise VisionNoRoom("oom", reader_room.NoRoom(0, 2300.0))
++            v.proc = mock.Mock()
++            v.proc.poll.return_value = None
++            v.stopped = False
++
++        v._start_reader = start_reader
++        svc, eng = self._make_service(v, reserve_mib=256)
++        svc.free_vram_mib = lambda: 4000
++        svc._vision_up()
++        # max(1536+512=2048, 2300+256=2556) -> align64(2556) = 2560
++        self.assertEqual(v.elastic_mib, 2560)
++        self.assertEqual(eng.calls, [256 + 1536, 256 + 2560])
++        self.assertFalse(v.on_cpu)
++
++    def test_oom_retry_falls_back_to_cpu_after_second_oom_and_restores_experts(self):
++        v = self._make_vision({"elastic_mib": 1536, "elastic_mib_auto": True})
++
++        def start_reader():
++            exe = v.spawn[0][0]
++            v.started.append(exe)
++            if exe.endswith("gpu-reader"):
++                raise VisionNoRoom("the vision encoder did not start: out of memory", reader_room.NoRoom(0, 1200.0))
++            v.proc = mock.Mock()
++            v.proc.poll.return_value = None
++            v.stopped = False
++
++        v._start_reader = start_reader
++        svc, eng = self._make_service(v, reserve_mib=256)
++        svc.free_vram_mib = lambda: 3000
++
++        svc._vision_up()
++
++        # Two GPU attempts (1536 then 2048), then CPU fallback, and expert cache restored with None
++        self.assertEqual(v.started, ["gpu-reader", "gpu-reader", "cpu-reader"])
++        self.assertTrue(v.on_cpu)
++        self.assertFalse(svc.vision_held)
++        self.assertEqual(eng.calls, [256 + 1536, 256 + 2048, None])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/terminal/strata_control/reader_room.py b/terminal/strata_control/reader_room.py
+index 4799d0ad6a01dd308d829978a02aee6212990e3d..c5fea90339188981ae1cc2d39c9521c129a14db2 100644
+--- a/terminal/strata_control/reader_room.py
++++ b/terminal/strata_control/reader_room.py
+@@ -10,16 +10,20 @@ print an answer of its own.  Its lines end up in the engine log (its stderr is t
+ 
+ `find` reads them (card number inside the reader's own numbering, and how much it asked for); the two sentences below are what the person reads, in the
+ Terminal's launch summary (the reader moved to the processor) and in the error (the launch ended because of it).  One wording for the server and the
+-Terminal.  Pure functions, no I/O.
++Terminal.  Also includes a header-only GGUF v2/v3 GPU VRAM estimator matching `VitGpu` (`estimate_mmproj_vram_detail`, `estimate_mmproj_vram_mib`).
+ """
+ from __future__ import annotations
+ 
++import math
++import os
+ import re
++import struct
+ from dataclasses import dataclass
++from pathlib import Path
+ 
+ _ALLOC = re.compile(r"allocating (\d+(?:\.\d+)?) MiB on device (\d+): (?:cuda|hip)Malloc failed: out of memory", re.I)
+ _BUFFER = re.compile(r"failed to allocate (?:CUDA|ROCm|HIP|MUSA)(\d+) buffer of size (\d+)", re.I)
+-_GENERIC = re.compile(r"(?:cuda|hip)Malloc failed: out of memory", re.I)
++_GENERIC = re.compile(r"(?:(?:cuda|hip)Malloc failed: out of memory|GPU memory:\s*out of memory|out of GPU memory)", re.I)
+ 
+ 
+ #: What the GPU picture reader takes from the card in all, at the default image limit of 1,024 tokens: 1,342 MiB measured on an RTX A6000 and an R9700, 1,536 the
+@@ -125,3 +129,359 @@ def could_not_start(card: int | None = None, need_mib: float | None = None, free
+     """(what happened, the next step) when the launch ends because the reader could not start."""
+     return (f"The picture reader could not start: {_card(card)} has no room for it{_facts(need_mib, free_mib)}.",
+             "Close the other programs that use the card and start again, or add --vision off to start without pictures.")
++
++
++# ---------------------------------------------------------------------------
++# Layer 1: Pure-Python GGUF v2/v3 header exact GPU VRAM estimator (VitGpu)
++# ---------------------------------------------------------------------------
++
++_GGUF_SCALAR: dict[int, tuple[str, int]] = {
++    0: ("B", 1),   # UINT8
++    1: ("b", 1),   # INT8
++    2: ("H", 2),   # UINT16
++    3: ("h", 2),   # INT16
++    4: ("I", 4),   # UINT32
++    5: ("i", 4),   # INT32
++    6: ("f", 4),   # FLOAT32
++    7: ("?", 1),   # BOOL
++    10: ("Q", 8),  # UINT64
++    11: ("q", 8),  # INT64
++    12: ("d", 8),  # FLOAT64
++}
++_GV_STRING = 8
++_GV_ARRAY = 9
++_GT_Q8_0 = 8
++
++_VIT_KROWS = 4096
++_VIT_SCORE_ELEMS = 8 << 20
++_VIT_SCORE_ELEMS_LARGE = 512 << 20
++
++_F32_TENSOR_NAMES = frozenset({
++    "v.patch_embd.weight",
++    "v.position_embd.weight",
++    "v.class_embd",
++    "v.tok_embd_sep",
++})
++_SKIP_TENSOR_NAMES = frozenset({
++    "v.patch_embd.weight.1",
++    "v.class_position_embd.weight",
++})
++_AUDIO_PREFIXES = ("a.", "audio.", "mm.a.")
++_JOINED_QKV_SUFFIXES = (".attn_q.weight", ".attn_k.weight", ".attn_v.weight")
++_JOINED_GATE_UP_SUFFIXES = (".ffn_gate.weight", ".ffn_up.weight")
++_JOINED_QKV_PROJECTORS = frozenset({"gemma4v", "minicpmv4_7", "inkling2v"})
++
++
++def _align64_mib(mib: float) -> int:
++    raw = math.ceil(max(0.0, float(mib)))
++    if raw <= 0:
++        return 0
++    return ((raw + 63) // 64) * 64
++
++
++def _read_exact(stream, n: int) -> bytes:
++    data = stream.read(n)
++    if len(data) != n:
++        raise ValueError("truncated GGUF header")
++    return data
++
++
++def _read_gguf_string(stream, file_size: int, cap: int = 1 << 26) -> str:
++    (length,) = struct.unpack("<Q", _read_exact(stream, 8))
++    if length > cap or length > file_size:
++        raise ValueError("implausible GGUF string length")
++    return _read_exact(stream, length).decode("utf-8", errors="replace") if length else ""
++
++
++def _skip_gguf_string(stream, file_size: int, cap: int = 1 << 26) -> None:
++    (length,) = struct.unpack("<Q", _read_exact(stream, 8))
++    pos = stream.tell()
++    if length > cap or pos + length > file_size:
++        raise ValueError("implausible GGUF string length")
++    if length:
++        stream.seek(length, os.SEEK_CUR)
++
++
++def read_gguf_header(mmproj_path: str | os.PathLike) -> tuple[dict, list[tuple[str, tuple[int, ...], int]]] | None:
++    """Read GGUF v2/v3 metadata KV and tensor descriptors only (zero weight I/O).
++
++    Returns `(kv_dict, [(name, ne_tuple, ggml_type), ...])`, or `None` when the file is
++    missing, unreadable, not GGUF v2/v3, or malformed.
++    """
++    try:
++        path = Path(mmproj_path)
++        with path.open("rb") as f:
++            f.seek(0, os.SEEK_END)
++            file_size = f.tell()
++            if file_size < 24:
++                return None
++            f.seek(0, os.SEEK_SET)
++            magic, version, n_tensors, n_kv = struct.unpack("<4sIQQ", _read_exact(f, 24))
++            if magic != b"GGUF" or version not in (2, 3):
++                return None
++            if n_kv > 100_000 or n_tensors > 1_000_000:
++                return None
++
++            kv: dict[str, object] = {}
++            for _ in range(n_kv):
++                key = _read_gguf_string(f, file_size, cap=1 << 16)
++                (vtype,) = struct.unpack("<I", _read_exact(f, 4))
++                if vtype == _GV_STRING:
++                    if key.startswith(("general.", "clip.")):
++                        kv[key] = _read_gguf_string(f, file_size)
++                    else:
++                        _skip_gguf_string(f, file_size)
++                elif vtype == _GV_ARRAY:
++                    elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
++                    if count > 50_000_000:
++                        return None
++                    if elem_type == _GV_STRING:
++                        if key.startswith(("general.", "clip.")) and count <= 1024:
++                            kv[key] = [_read_gguf_string(f, file_size) for _ in range(count)]
++                        else:
++                            for _ in range(count):
++                                _skip_gguf_string(f, file_size)
++                    elif elem_type in _GGUF_SCALAR:
++                        fmt, sz = _GGUF_SCALAR[elem_type]
++                        total = count * sz
++                        if f.tell() + total > file_size:
++                            return None
++                        if key.startswith(("general.", "clip.")) and count <= 4096:
++                            raw = _read_exact(f, total)
++                            kv[key] = list(struct.unpack("<" + fmt * count, raw)) if count else []
++                        else:
++                            f.seek(total, os.SEEK_CUR)
++                    else:
++                        return None
++                elif vtype in _GGUF_SCALAR:
++                    fmt, sz = _GGUF_SCALAR[vtype]
++                    (val,) = struct.unpack("<" + fmt, _read_exact(f, sz))
++                    if key.startswith(("general.", "clip.")):
++                        kv[key] = val
++                else:
++                    return None
++
++            tensors: list[tuple[str, tuple[int, ...], int]] = []
++            for _ in range(n_tensors):
++                name = _read_gguf_string(f, file_size, cap=1 << 16)
++                (ndims,) = struct.unpack("<I", _read_exact(f, 4))
++                if ndims == 0 or ndims > 4:
++                    return None
++                ne = struct.unpack("<" + "Q" * ndims, _read_exact(f, 8 * ndims))
++                if any(d == 0 or d > (1 << 40) for d in ne):
++                    return None
++                ggml_type, _offset = struct.unpack("<IQ", _read_exact(f, 12))
++                tensors.append((name, ne, ggml_type))
++            return kv, tensors
++    except (OSError, ValueError, struct.error, TypeError):
++        return None
++
++
++def _kv_int(kv: dict, key: str, default: int = 0) -> int:
++    val = kv.get(key)
++    if isinstance(val, bool) or val is None:
++        return default
++    if isinstance(val, int):
++        return val
++    return default
++
++
++def estimate_mmproj_vram_detail(
++    mmproj_path: str | os.PathLike,
++    max_tokens: int | None = None,
++    *,
++    runtime_ctx_mib: int = 300,
++    margin_mib: int = 192,
++) -> dict | None:
++    """Estimate exact GPU VRAM (MiB) needed by `VitGpu` for any mmproj GGUF file.
++
++    Matches `VitGpu::load()` weight storage rules (1D/norms/biases/patch/pos in F32; 2D
++    matrices in 16-bit F16/BF16 except standalone Q8_0 matrices kept compact + one shared
++    `d_q8_f16` scratch; Qwen 2-tap `v.patch_embd.weight.1` summed without double-counting)
++    and `VitGpuImpl::size_buffers()` work buffer allocations.
++
++    Returns a detailed breakdown dict, or `None` if `mmproj_path` is missing, unreadable,
++    not a vision clip GGUF, or lacks required vision geometry metadata.
++    """
++    parsed = read_gguf_header(mmproj_path)
++    if parsed is None:
++        return None
++    kv, tensors = parsed
++
++    if kv.get("general.architecture") != "clip":
++        return None
++    if kv.get("clip.has_vision_encoder") is False:
++        return None
++
++    projector = str(kv.get("clip.projector_type") or kv.get("clip.vision.projector_type") or "").strip()
++    layers = _kv_int(kv, "clip.vision.block_count")
++    width = _kv_int(kv, "clip.vision.embedding_length")
++    heads = _kv_int(kv, "clip.vision.attention.head_count")
++    ffn = _kv_int(kv, "clip.vision.feed_forward_length")
++    patch = _kv_int(kv, "clip.vision.patch_size")
++    out_dim = _kv_int(kv, "clip.vision.projection_dim")
++    if not projector or min(layers, width, heads, ffn, patch, out_dim) <= 0:
++        return None
++
++    image_size = _kv_int(kv, "clip.vision.image_size")
++    scale_factor = _kv_int(kv, "clip.vision.projector.scale_factor")
++    spatial_merge = _kv_int(kv, "clip.vision.spatial_merge_size")
++    max_slices = _kv_int(kv, "clip.vision.max_slice_nums", 9)
++
++    if projector == "gemma4v":
++        merge = scale_factor if 0 < scale_factor <= 16 else 3
++    elif projector == "minicpmv4_7":
++        merge = scale_factor if 0 < scale_factor <= 16 else 4
++    else:
++        if 0 < spatial_merge <= 16:
++            merge = spatial_merge
++        elif 0 < scale_factor <= 16:
++            merge = scale_factor
++        else:
++            merge = 2
++
++    # Inspect tensor shapes for merger_hidden, ds_ffn, and exact VitGpu weight bytes.
++    tensor_names: set[str] = set()
++    merger_hidden = 0
++    ds_ffn = _kv_int(kv, "clip.vision.ds_ffn")
++    weights_bytes = 0
++    q8_scratch_elems = 0
++    q8_compact_tensors = 0
++
++    for name, ne, ggml_type in tensors:
++        tensor_names.add(name)
++        if name.startswith(_AUDIO_PREFIXES) or name in _SKIP_TENSOR_NAMES:
++            continue
++        ndims = len(ne)
++        nelem = math.prod(ne)
++        if ndims == 2:
++            if name in ("mm.0.weight", "mm.1.weight", "mm.up.weight"):
++                merger_hidden = max(merger_hidden, ne[1])
++            elif name == "v.vit_merger.ds_ffn_up.weight":
++                ds_ffn = max(ds_ffn, ne[1])
++
++        is_f32 = (
++            ndims != 2
++            or name in _F32_TENSOR_NAMES
++            or name.endswith((
++                ".bias",
++                ".ln1.weight",
++                ".ln2.weight",
++                ".pre_ln.weight",
++                ".post_ln.weight",
++                ".ds_ln.weight",
++                "norm.weight",
++                ".ls1.weight",
++                ".ls2.weight",
++            ))
++        )
++        if is_f32:
++            weights_bytes += nelem * 4
++            continue
++
++        joined = (
++            (projector in _JOINED_QKV_PROJECTORS and name.endswith(_JOINED_QKV_SUFFIXES))
++            or (projector == "gemma4v" and name.endswith(_JOINED_GATE_UP_SUFFIXES))
++        )
++        if ggml_type == _GT_Q8_0 and not joined and (nelem % 32 == 0):
++            weights_bytes += (nelem // 32) * 34
++            if nelem > q8_scratch_elems:
++                q8_scratch_elems = nelem
++            q8_compact_tensors += 1
++        else:
++            # F16, BF16, F32, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, IQ*, and joined Q8_0
++            # are all stored in 16-bit (F16 or BF16) device matrices in VitGpu.
++            weights_bytes += nelem * 2
++
++    if projector == "inkling2v" and "mm.1.bias" not in tensor_names:
++        weights_bytes += (merger_hidden + out_dim) * 4
++
++    q8_scratch_bytes = q8_scratch_elems * 2
++    weights_bytes += q8_scratch_bytes
++
++    # Resolve target max_patches N matching VitGpuImpl::size_buffers() for the configured limit.
++    if max_tokens is None:
++        eff_tokens = READER_LIMIT_DEFAULT
++    else:
++        t_val = int(max_tokens)
++        eff_tokens = READER_LIMIT_LARGEST if t_val <= 0 else min(max(1, t_val), READER_LIMIT_LARGEST)
++
++    if projector == "minicpmv4_7" and image_size > 0 and patch > 0:
++        side = image_size // patch
++        max_patches = max(16, 2 * side * side)
++    else:
++        max_patches = max(16, eff_tokens * merge * merge + (1 if projector == "inkling2v" else 0))
++
++    n = max_patches
++    d = width
++    f_dim = max(ffn, merger_hidden)
++    k0 = 3 * patch * patch
++    pad = 64 if n > 16384 else 8
++    n_pad = ((n + pad - 1) // pad) * pad
++    score_budget = _VIT_SCORE_ELEMS_LARGE if n > 16384 else _VIT_SCORE_ELEMS
++    sp_elems = min(heads * n * n_pad, max(score_budget, heads * n_pad * 64))
++    r_rows = min(n, _VIT_KROWS)
++    ctx_elems = max(n * d, n * k0, (n // 4) * out_dim)
++    y_width = max(3 * d, 2 * f_dim if projector == "gemma4v" else f_dim)
++    y_elems = max(r_rows * y_width, n * k0)
++
++    work_bytes = (
++        n * d * 4            # d_x (float32)
++        + ctx_elems * 4      # d_ctx (float32)
++        + y_elems * 4        # d_y (float32)
++        + r_rows * d * 2     # d_a (16-bit)
++        + r_rows * f_dim * 2 # d_f16 (16-bit)
++        + 3 * n * d * 2      # d_q16, d_k16, d_v16 (F16)
++        + sp_elems * 2       # d_S (F16)
++    )
++
++    device_bytes = weights_bytes + work_bytes
++    weights_mib = weights_bytes / 1048576.0
++    work_mib = work_bytes / 1048576.0
++    device_mib = device_bytes / 1048576.0
++    total_mib = _align64_mib(device_mib + float(runtime_ctx_mib) + float(margin_mib))
++
++    return {
++        "projector": projector,
++        "layers": layers,
++        "width": width,
++        "heads": heads,
++        "ffn": ffn,
++        "merger_hidden": merger_hidden,
++        "ds_ffn": ds_ffn,
++        "patch": patch,
++        "merge": merge,
++        "out_dim": out_dim,
++        "image_size": image_size,
++        "max_slices": max_slices,
++        "max_tokens": eff_tokens,
++        "max_patches": max_patches,
++        "weights_bytes": weights_bytes,
++        "q8_scratch_bytes": q8_scratch_bytes,
++        "q8_compact_tensors": q8_compact_tensors,
++        "work_bytes": work_bytes,
++        "device_bytes": device_bytes,
++        "weights_mib": weights_mib,
++        "work_mib": work_mib,
++        "device_mib": device_mib,
++        "runtime_ctx_mib": float(runtime_ctx_mib),
++        "margin_mib": float(margin_mib),
++        "total_mib": total_mib,
++    }
++
++
++def estimate_mmproj_vram_mib(
++    mmproj_path: str | os.PathLike,
++    max_tokens: int | None = None,
++    *,
++    runtime_ctx_mib: int = 300,
++    margin_mib: int = 192,
++) -> int | None:
++    """Return 64-MiB-aligned GPU VRAM estimate (MiB) for `mmproj_path`, or `None` on fallback."""
++    detail = estimate_mmproj_vram_detail(
++        mmproj_path,
++        max_tokens,
++        runtime_ctx_mib=runtime_ctx_mib,
++        margin_mib=margin_mib,
++    )
++    return None if detail is None else int(detail["total_mib"])
+diff --git a/terminal/tools/vision/own/own_main.cpp b/terminal/tools/vision/own/own_main.cpp
+index 7cef887c6524ae1918456c8ba2a89aa6a29227a5..9808ad5c5884de07060a89761f0f3c7d6592e695 100644
+--- a/terminal/tools/vision/own/own_main.cpp
++++ b/terminal/tools/vision/own/own_main.cpp
+@@ -1,6 +1,6 @@
+ // tools/vision/own/own_main.cpp - strata-vision-own: the picture reader on our own tower alone (no ggml, no llama.cpp, no mtmd).
+ //
+-//   strata-vision-own --mmproj <mmproj.gguf> [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]    (--model and --tower are accepted and ignored)
++//   strata-vision-own --mmproj <mmproj.gguf> [--gpu] [--no-warmup] [--threads N] [--max-tokens N] [--min-tokens N]    (--model and --tower are accepted and ignored)
+ // The same protocol as strata-vision (see own_reader.h).  It builds in seconds on a Linux box, which is what the tower's CPU / CUDA / HIP checks use;
+ // the shipped program is still strata-vision, which carries this reader as `--tower own`.
+ #include "own_reader.h"
+@@ -21,6 +21,7 @@ int main(int argc, char** argv) {
+         };
+         if (a == "--mmproj") o.mmproj = next();
+         else if (a == "--gpu") { o.gpu = true; gpu_hidden = false; }
++        else if (a == "--no-warmup") o.warmup = false;
+         else if (a == "--threads") o.threads = std::atoi(next().c_str());
+         else if (a == "--max-tokens") o.max_tokens = std::atoi(next().c_str());
+         else if (a == "--min-tokens") o.min_tokens = std::atoi(next().c_str());
+@@ -28,7 +29,8 @@ int main(int argc, char** argv) {
+         else if (a == "--version") { std::printf("strata-vision-own\n"); return 0; }
+         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
+     }
+-    if (o.mmproj.empty()) { std::fprintf(stderr, "usage: strata-vision-own --mmproj <mmproj.gguf> [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]\n"); return 2; }
++    if (o.warmup && strata_vit::own_reader_env_no_warmup()) o.warmup = false;
++    if (o.mmproj.empty()) { std::fprintf(stderr, "usage: strata-vision-own --mmproj <mmproj.gguf> [--gpu] [--no-warmup] [--threads N] [--max-tokens N] [--min-tokens N]\n"); return 2; }
+     if (gpu_hidden) {   // on the CPU the GPU stays unseen (as strata-vision does)
+ #ifdef _WIN32
+         _putenv_s("CUDA_VISIBLE_DEVICES", "-1");
+diff --git a/terminal/tools/vision/own/own_reader.cpp b/terminal/tools/vision/own/own_reader.cpp
+index b12b17aa893716b437d74ac60820b5eed03abf5c..98c1b684f2120e87694c83dc0017e20ae6441c00 100644
+--- a/terminal/tools/vision/own/own_reader.cpp
++++ b/terminal/tools/vision/own/own_reader.cpp
+@@ -138,6 +138,23 @@ bool write_recs_to_shm(const std::string& out_name, int out_dim, const std::vect
+ 
+ }  // namespace
+ 
++bool own_reader_no_warmup_value(const char* value) {
++    if (!value || !*value) return false;
++    if (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0 ||
++        std::strcmp(value, "yes") == 0 || std::strcmp(value, "YES") == 0)
++        return true;
++    return std::atoi(value) != 0;
++}
++
++bool own_reader_env_no_warmup() {
++    return own_reader_no_warmup_value(std::getenv("STRATA_VISION_NO_WARMUP"));
++}
++
++unsigned long long own_reader_vram_mib(size_t device_bytes) {
++    const unsigned long long mib = (static_cast<unsigned long long>(device_bytes) + 1048575ULL) / 1048576ULL;
++    return mib > 0ULL ? mib : 1ULL;
++}
++
+ bool own_reader_inject_failure(const char* point) {
+     const char* v = std::getenv("STRATA_VIT_TEST_FAIL");
+     return v && point && std::string(v) == point;
+@@ -212,27 +229,40 @@ int own_reader_run(const OwnReaderOptions& o) {
+         return cpu->encode(prep, threads, rows, nx, ny, e);
+     };
+ #ifdef STRATA_VIT_GPU
+-    if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+-        const auto w0 = clock::now();
+-        ImageU8 gray;
+-        gray.w = gray.h = 2048;
+-        gray.rgb.assign((size_t) 2048 * 2048 * 3, 128);
+-        PreparedImage wp;
+-        TiledImage wt;
+-        std::vector<float> rows;
+-        int nx = 0, ny = 0;
+-        err.clear();
+-        if (own_reader_inject_failure("warmup")) err = "out of GPU memory" + injected;
+-        const bool prepared = err.empty() && (geo.minicpmv() ? prepare_tiles(gray, geo, wt, err) : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err));
+-        if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
+-        if (prepared && encode(wp, rows, nx, ny, err))
+-            std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory\n", nx * ny,
+-                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0);
+-        else
+-            return fail("the vision encoder failed its warm-up (" + err + ")", 1);
++    if (gpu) {
++        const bool do_warmup = o.warmup && !own_reader_env_no_warmup();
++        if (do_warmup) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
++            const auto w0 = clock::now();
++            ImageU8 gray;
++            gray.w = gray.h = 2048;
++            gray.rgb.assign((size_t) 2048 * 2048 * 3, 128);
++            PreparedImage wp;
++            TiledImage wt;
++            std::vector<float> rows;
++            int nx = 0, ny = 0;
++            err.clear();
++            if (own_reader_inject_failure("warmup")) err = "out of GPU memory" + injected;
++            const bool prepared = err.empty() && (geo.minicpmv() ? prepare_tiles(gray, geo, wt, err) : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err));
++            if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
++            if (prepared && encode(wp, rows, nx, ny, err))
++                std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory\n", nx * ny,
++                             std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0);
++            else
++                return fail("the vision encoder failed its warm-up (" + err + ")", 1);
++        } else {
++            std::fprintf(stderr, "strata-vision: warmup skipped (--no-warmup), %.0f MiB of GPU memory\n", (double) gpu->device_bytes() / 1048576.0);
++        }
+     }
+ #endif
++#ifdef STRATA_VIT_GPU
++    if (gpu) {
++        std::printf("READY %d own shm=1 vram_mib=%llu\n", geo.out_dim, own_reader_vram_mib(gpu->device_bytes()));
++    } else {
++        std::printf("READY %d own shm=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
++    }
++#else
+     std::printf("READY %d own shm=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
++#endif
+     std::fflush(stdout);
+ 
+     strata::vision_shm::ShmRegion in_shm;
+diff --git a/terminal/tools/vision/own/own_reader.h b/terminal/tools/vision/own/own_reader.h
+index 2e6146d857535d929d93fc969dbd9b61238d4c18..ebb894fd873714d3abb55399fe64fa5c24d4a2e5 100644
+--- a/terminal/tools/vision/own/own_reader.h
++++ b/terminal/tools/vision/own/own_reader.h
+@@ -1,12 +1,13 @@
+ // tools/vision/own/own_reader.h - strata-vision's reader loop on our own tower (`--tower own`): the same protocol as the mtmd one.
+ //
+-//   prints "READY <out_dim> own", then per stdin line  ENC <image> <output>  ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>";  QUIT ends.
++//   prints "READY <out_dim> own shm=1 [vram_mib=<N>]", then per stdin line  ENC <image> <output>  ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>";  QUIT ends.
+ //   The output file is int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd} then float32 [n_tokens][n_embd] (row i at x = i % nx, y = i / nx).
+ #pragma once
+ 
+ #include "cpu_caps.h"
+ #include "vit_geometry.h"
+ 
++#include <cstddef>
+ #include <string>
+ 
+ namespace strata_vit {
+@@ -14,11 +15,19 @@ namespace strata_vit {
+ struct OwnReaderOptions {
+     std::string mmproj;
+     bool gpu = false;
++    bool warmup = true;       // GPU warm-up pass before READY (false: skip dummy 2048x2048 encode; --no-warmup / STRATA_VISION_NO_WARMUP=1)
+     int threads = 0;          // CPU threads (<= 0: half the hardware threads, at most 16, as the mtmd reader)
+     int max_tokens = 0;       // the helper's --max-tokens (0: the tower's own limit); a picture over it by more than an eighth is refused
+     int min_tokens = 0;
+ };
+ 
++// True when `value` (from STRATA_VISION_NO_WARMUP) disables the GPU warm-up pass ("1" / non-zero / "true" / "yes"; unset / "" / "0" -> false).
++bool own_reader_no_warmup_value(const char* value);
++bool own_reader_env_no_warmup();
++
++// Ceil-rounded MiB of GPU memory reported on READY as `vram_mib=<N>` (at least 1).
++unsigned long long own_reader_vram_mib(size_t device_bytes);
++
+ // Test hook (STRATA_VIT_TEST_FAIL=gpu|load|warmup): our tower fails at that point before READY, as if there were no GPU, the load had failed, or the warm-up had
+ // run out of memory, so the server's GPU-to-CPU reader fallback can be checked on a box where ours would start.  True when `point` is the one named.
+ bool own_reader_inject_failure(const char* point);
+diff --git a/terminal/tools/vision/own/test_gguf_geometry.cpp b/terminal/tools/vision/own/test_gguf_geometry.cpp
+index ce126f525c9d5008fae3132c0a4212fb16221e86..d25ed461fef2532442daf0d4eb3a07ea64c9a216 100644
+--- a/terminal/tools/vision/own/test_gguf_geometry.cpp
++++ b/terminal/tools/vision/own/test_gguf_geometry.cpp
+@@ -110,6 +110,38 @@ int main(int argc, char** argv) {
+ #endif
+         CHECK(!own_reader_inject_failure("load"));
+     }
++    {   // OwnReaderOptions defaults, STRATA_VISION_NO_WARMUP parsing, and READY vram_mib rounding
++        OwnReaderOptions def;
++        CHECK(def.warmup && !def.gpu);
++        CHECK(own_reader_vram_mib(0) == 1ULL);
++        CHECK(own_reader_vram_mib(1) == 1ULL);
++        CHECK(own_reader_vram_mib(1048576ULL) == 1ULL);
++        CHECK(own_reader_vram_mib(1048577ULL) == 2ULL);
++        CHECK(own_reader_vram_mib(1284ULL * 1048576ULL) == 1284ULL);
++        CHECK(own_reader_vram_mib(1284ULL * 1048576ULL + 1ULL) == 1285ULL);
++        CHECK(!own_reader_no_warmup_value(nullptr) && !own_reader_no_warmup_value("") && !own_reader_no_warmup_value("0") &&
++              !own_reader_no_warmup_value("false") && !own_reader_no_warmup_value("no"));
++        CHECK(own_reader_no_warmup_value("1") && own_reader_no_warmup_value("2") && own_reader_no_warmup_value("true") &&
++              own_reader_no_warmup_value("TRUE") && own_reader_no_warmup_value("yes") && own_reader_no_warmup_value("YES"));
++#ifdef _WIN32
++        _putenv_s("STRATA_VISION_NO_WARMUP", "1");
++#else
++        setenv("STRATA_VISION_NO_WARMUP", "1", 1);
++#endif
++        CHECK(own_reader_env_no_warmup());
++#ifdef _WIN32
++        _putenv_s("STRATA_VISION_NO_WARMUP", "0");
++#else
++        setenv("STRATA_VISION_NO_WARMUP", "0", 1);
++#endif
++        CHECK(!own_reader_env_no_warmup());
++#ifdef _WIN32
++        _putenv_s("STRATA_VISION_NO_WARMUP", "");
++#else
++        unsetenv("STRATA_VISION_NO_WARMUP");
++#endif
++        CHECK(!own_reader_env_no_warmup());
++    }
+     const std::string tmp = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/strata_own_test_" + std::to_string((long) std::rand()) + ".gguf";
+ 
+     // --- 1. a file with every value kind and every tensor type ---
+diff --git a/terminal/tools/vision/strata_vision.cpp b/terminal/tools/vision/strata_vision.cpp
+index a1a445634f64099dbb55cf34e9cf95493fb634f0..b836691396a5448fdcaff7048bd021c4e7d24265 100644
+--- a/terminal/tools/vision/strata_vision.cpp
++++ b/terminal/tools/vision/strata_vision.cpp
+@@ -4,10 +4,10 @@
+ // the model's mmproj file (vision encoder + projector).  The engine does the rest: it places the rows at the image's pad tokens and gives them their 2-D
+ // M-RoPE positions (see --serve GENI in generate.cpp).  Since 0.2.16 the program holds no llama.cpp, mtmd or ggml code (own-stack step 6).
+ //
+-//   strata-vision --mmproj <mmproj.gguf> [--model <text model .gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]
++//   strata-vision --mmproj <mmproj.gguf> [--model <text model .gguf>] [--gpu] [--no-warmup] [--threads N] [--max-tokens N] [--min-tokens N]
+ // --model, --tower and --flash-attn are still accepted (the server and older run configs pass them); our tower needs no text model and has no such switch.
+ //
+-// Resident: prints "READY <n_embd> own", then per stdin line
++// Resident: prints "READY <n_embd> own shm=1 [vram_mib=<N>]", then per stdin line
+ //   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+ //   QUIT
+ // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd],
+@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
+         if (a == "--mmproj") o.mmproj = next();
+         else if (a == "--model") next();             // the text model: llama.cpp's reader needed its tokenizer, ours never tokenizes
+         else if (a == "--gpu") o.gpu = true;
++        else if (a == "--no-warmup") o.warmup = false;
+         else if (a == "--tower") {
+             const std::string t = next();
+             if (t != "mtmd" && t != "own" && t != "auto") { std::fprintf(stderr, "--tower takes own or auto\n"); return 2; }
+@@ -90,8 +91,9 @@ int main(int argc, char** argv) {
+         else if (a == "--flash-attn") next();        // llama.cpp's switch; our attention has one exact path per backend
+         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
+     }
++    if (o.warmup && strata_vit::own_reader_env_no_warmup()) o.warmup = false;
+     if (o.mmproj.empty()) {
+-        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]\n");
++        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--no-warmup] [--threads N] [--max-tokens N] [--min-tokens N]\n");
+         return 2;
+     }
+     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
