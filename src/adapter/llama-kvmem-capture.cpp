@@ -118,12 +118,6 @@ bool kvmem_capture_can_reuse(uint32_t n_tokens, uint32_t n_pos, const llama_pos 
     return kvmem_current_execution().memory->capture_can_reuse(n_tokens, n_pos, pos);
 }
 
-bool llama_kvmem_eval_callback(struct ggml_tensor * /*t*/, bool /*ask*/, void * /*user_data*/) {
-    // Do not observe nodes: the scheduler splits and synchronizes on every
-    // true ask. Harvest is llama_kvmem_harvest_ubatch after the full graph.
-    return false;
-}
-
 void llama_kvmem_register_capture(struct ggml_tensor * t, int il, char which) {
     kvmem_capture_register(t, il, which);
 }
@@ -134,10 +128,6 @@ void llama_kvmem_capture_on_new_graph(int is_mtp) {
 
 void llama_kvmem_harvest_ubatch(struct ggml_backend_sched * sched, int is_mtp) {
     kvmem_capture_harvest_ubatch(sched, is_mtp);
-}
-
-bool llama_kvmem_ubatch_needs_q_capture(uint32_t n_tokens, uint32_t n_pos, const llama_pos * pos) {
-    return kvmem_ubatch_needs_q_capture(n_tokens, n_pos, pos);
 }
 
 bool llama_kvmem_capture_can_reuse(uint32_t n_tokens, uint32_t n_pos, const llama_pos * pos, int is_mtp) {
