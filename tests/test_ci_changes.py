@@ -189,8 +189,6 @@ class ChangeRouterTest(unittest.TestCase):
         disp, _, _ = changes.classify_event('workflow_dispatch', {})
         self.assertTrue(disp['run_radiance'])
         self.assertTrue(disp['run_ninfer'])
-        # Editing the separate monthly LTS workflow does not fan out server-compat.yml.
-        self.assertEqual(_enabled(changes.classify_domains(['.github/workflows/tier1-lts-monthly.yml'])), {'run_ci'})
 
     def test_host_packaging_change_skips_llama_server_tests(self):
         domains = changes.classify_domains(['scripts/windows/package.ps1', 'scripts/windows/test-package.ps1'])

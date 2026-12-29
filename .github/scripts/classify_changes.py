@@ -52,12 +52,11 @@ EVIDENCE_ONLY_PATHS = {
     'scripts/patch-stack.py',
 }
 
-# Handled by separate workflows, never consumed by server-compat builds.
+# Handled by docker-worker.yml, never consumed by server-compat builds.
 DOCKER_ONLY_PATHS = {
     'Dockerfile',
     'Dockerfile.dockerignore',
     '.github/workflows/docker-worker.yml',
-    '.github/workflows/tier1-lts-monthly.yml',
 }
 
 CONSOLE_EXACT_PATHS = {
@@ -174,8 +173,7 @@ def full_domains(include_tier1_lts=False):
     result['run_nariq_mtp_host'] = False
     if not include_tier1_lts:
         # Tier-1 LTS backends (Radiance, NInfer) are frozen out of default/daily CI;
-        # they run only on explicit edits to their paths, manual workflow_dispatch,
-        # or the monthly tier1-lts-monthly.yml sweep.
+        # they run only on explicit edits to their paths or manual workflow_dispatch.
         for name in TIER1_LTS_DOMAINS:
             result[name] = False
     return result
