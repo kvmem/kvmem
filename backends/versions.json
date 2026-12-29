@@ -10,7 +10,7 @@
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
     "track_a_tree": "918a3d224d2ba996cc8842bf55ad7e26bd64533c",
-    "patched_tree": "1b8e7b3132225a7610a0c07feb4d7100fdc403ad",
+    "patched_tree": "25cefab2ebc20909751bf2388495db31c69a68dc",
     "patches": [
       {
         "id": "kvmem",
@@ -296,6 +296,18 @@
         "track": "B",
         "category": "model-compat",
         "after_tree": "1b8e7b3132225a7610a0c07feb4d7100fdc403ad"
+      },
+      {
+        "id": "sealkv-cuda-graph",
+        "path": "backends/patches/llamacpp-sealkv-cuda-graph.patch",
+        "sha256": "74ee1e2f8ae38da30ebcaf22d4f145687be449e708976ed66e1b0fcfd5f34cba",
+        "requires": [
+          "sealkv-copy-consistency"
+        ],
+        "after_tree": "25cefab2ebc20909751bf2388495db31c69a68dc",
+        "summary": "Enable CUDA Graph capture and replay for SealKV decode paths (single-seq, MTP/DFlash2 verify, batched multi-seq) with isolated graph workspace, permanent device slot indirection, and direct page-boundary sealing without resetting captured graphs",
+        "track": "B",
+        "category": "kv-compress"
       }
     ]
   },
