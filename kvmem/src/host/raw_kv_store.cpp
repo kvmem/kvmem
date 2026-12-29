@@ -651,6 +651,7 @@ size_t RawKvStore::bytes_v() const {
 
 void RawKvStore::truncate_to(uint32_t token_pos) {
     std::lock_guard<std::mutex> lk(mu_);
+    mean_epoch_.fetch_add(1, std::memory_order_release);
     if (token_pos == 0 || cfg_.block_tokens == 0) {
         blocks_.clear();
         return;
@@ -712,6 +713,7 @@ std::vector<float> RawKvStore::mean_checkpoint(uint32_t token_pos) const {
 void RawKvStore::restore_mean_checkpoint(uint32_t token_pos, const std::vector<float> & state) {
     if (state.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    mean_epoch_.fetch_add(1, std::memory_order_release);
     const size_t stride = 1 + cfg_.n_embd_k;
     if (state.size() != cfg_.n_layer * stride) throw std::runtime_error("invalid mean-K checkpoint");
     const uint32_t bid = token_pos / cfg_.block_tokens;
@@ -730,9 +732,8 @@ void RawKvStore::restore_mean_checkpoint(uint32_t token_pos, const std::vector<f
 
 void RawKvStore::clear() {
     std::unique_lock<std::mutex> lk(mu_);
-
+    mean_epoch_.fetch_add(1, std::memory_order_release);
     blocks_.clear();
-
 }
 
 size_t RawKvStore::allocated_bytes() const {
@@ -1000,6 +1001,7 @@ void RawKvStore::snapshot_write(SnapshotWriter & out) {
 }
 
 void RawKvStore::snapshot_read(SnapshotReader & in, uint32_t max_blocks) {
+    mean_epoch_.fetch_add(1, std::memory_order_release);
     in.expect(uint32_t(0x31564b52));
     in.expect(cfg_.n_layer); in.expect(cfg_.n_embd_k); in.expect(cfg_.n_embd_v);
     in.expect(cfg_.block_tokens); in.expect(cfg_.k_row_bytes);
