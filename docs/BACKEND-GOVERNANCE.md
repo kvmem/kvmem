@@ -7,7 +7,7 @@ This document defines the engineering guardrails for maintaining KVMem's inferen
 | Tier | Backends | Role & Maintenance Budget | CI Policy |
 | :--- | :--- | :--- | :--- |
 | **Tier-0 (Primary)** | `llamacpp`, `polystrata` | Orthogonal dual primaries: `llamacpp` for Dense / cross-platform / speculative decoding; `polystrata` for sparse MoE (`Qwen4-35B-A3B`, `Qwen3.5 MoE`). | Full PR + daily CI (`server-compat.yml`). |
-| **Tier-1 (Frozen LTS)** | `ninfer`, `radiance` | Read-only LTS (~0% active maintenance). No new features; security/build fixes only if explicitly required. | Excluded from default/daily CI and scheduled crons. Verified only on explicit edits to their paths or manual `workflow_dispatch`. |
+| **Tier-1 (Frozen LTS)** | `ninfer`, `radiance` | Read-only LTS (~0% active maintenance). No new features; security/build fixes only if explicitly required. | Existing `server-compat.yml` CI checks preserved; no new feature development. |
 | **Tier-2 (Zero-Patch / Harvest)** | `basalt` & future engines | Zero-patch OpenAI-compatible HTTP proxy only. High-value ideas are selectively harvested into Tier-0 rather than adding a 5th patched backend. | No backend patch stack in this repo. |
 
 ## 2. Track A / Track B Dual-Track Patch Architecture

@@ -160,22 +160,11 @@ def empty_domains(run_ci=False):
     return result
 
 
-TIER1_LTS_DOMAINS = (
-    'run_radiance',
-    'run_ninfer',
-)
-
-
-def full_domains(include_tier1_lts=False):
+def full_domains():
     result = {name: True for name in ALL_OUTPUTS}
     # Full CUDA supersedes the focused host-only compile shortcuts.
     result['run_llama_server'] = False
     result['run_nariq_mtp_host'] = False
-    if not include_tier1_lts:
-        # Tier-1 LTS backends (Radiance, NInfer) are frozen out of default/daily CI;
-        # they run only on explicit edits to their paths or manual workflow_dispatch.
-        for name in TIER1_LTS_DOMAINS:
-            result[name] = False
     return result
 
 
@@ -376,7 +365,7 @@ def classify_domains(paths, before=None, after=None, cwd=None):
             continue
         if path in {'CMakeLists.txt'} or path.startswith('kvmem/'):
             for name in ('run_host_core', 'run_host_server_tests', 'run_llamacpp_cuda',
-                         'run_polystrata_native', 'run_polystrata_py'):
+                         'run_polystrata_native', 'run_polystrata_py', 'run_radiance', 'run_ninfer'):
                 domains[name] = True
             continue
         if path in {'ui/test-polystrata-contract.cjs', 'ui/test-polystrata-stream.cjs'}:
@@ -395,7 +384,7 @@ def classify_domains(paths, before=None, after=None, cwd=None):
             domains['run_console'] = True
             continue
         if path in {'scripts/prepare-backends.py', 'tests/test_prepare_backends.py'}:
-            for name in ('run_host_core', 'run_host_server_tests', 'run_polystrata_py'):
+            for name in ('run_host_core', 'run_host_server_tests', 'run_polystrata_py', 'run_ninfer'):
                 domains[name] = True
             continue
         if path in HOST_CORE_EXACT_PATHS:
@@ -454,10 +443,8 @@ def classify_domains(paths, before=None, after=None, cwd=None):
 
 
 def classify_event(event_name, event, cwd=None):
-    if event_name == 'workflow_dispatch':
-        return full_domains(include_tier1_lts=True), 'workflow_dispatch runs full CI including Tier-1 LTS', []
-    if event_name == 'schedule':
-        return full_domains(include_tier1_lts=False), 'daily schedule runs Tier-0 full CI (Tier-1 LTS frozen)', []
+    if event_name in ('workflow_dispatch', 'schedule'):
+        return full_domains(), f'{event_name} always runs full CI', []
     if event_name == 'pull_request':
         request = event.get('pull_request', {})
         before = request.get('base', {}).get('sha', '')
