@@ -179,8 +179,8 @@ def validate_recall(parameters):
                 raise ValueError('LayerwiseIndexerHalfLife requires indexer_raw and an unsigned 32-bit token count')
         pin_config(parameters)
     residency = parameters.get('VisionResidency')
-    if residency is not None and residency not in ('resident', 'overlay', 'cpu'):
-        raise ValueError('VisionResidency must be resident, overlay or cpu')
+    if residency is not None and residency not in ('resident', 'overlay', 'cpu', 'dynamic'):
+        raise ValueError('VisionResidency must be resident, overlay, cpu or dynamic')
     if 'LayerwiseCheckpointTarget' in parameters:
         target = parameters['LayerwiseCheckpointTarget']
         if selected != 'layerwise' or type(target) is not int or not 1 <= target <= 2147483647:
