@@ -1331,6 +1331,7 @@ int main(int argc, char ** argv) {
     st.kparams.score_agg = options.score_agg;
     st.kparams.query_meanq_cosine = options.query_scorer == kvmem::QueryScorer::MeanQCosine;
     st.kparams.graph_alpha = options.graph_alpha;
+    st.kparams.layerwise = options.recall_strategy == kvmem::RecallStrategy::Layerwise;
     if (options.enabled) fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g\n",
         kvmem::query_scorer_name(options.query_scorer), options.score_agg ? "max" : "mean",
         int(options.lrfu),options.lrfu_lambda,options.lrfu_top_fraction,options.graph_alpha);
@@ -1546,6 +1547,7 @@ int main(int argc, char ** argv) {
                 {"v", st.sealkv_mode ? ggml_sealkv_mode_name(st.sealkv_mode) : ggml_type_name(st.cache_type_v)},
                 {"sealkv", ggml_sealkv_mode_name(st.sealkv_mode)}}},
         {"kvmem", {{"enabled", st.kparams.enabled}, {"budget", st.kparams.budget}, {"gen_reserve", st.kparams.gen_reserve},
+                   {"recall_strategy", kvmem::recall_strategy_name(options.recall_strategy)},
                    {"sink_tokens", st.kparams.sink_tokens}, {"recent_tokens", st.kparams.recent_tokens},
                    {"sink_source", sink_source}, {"recent_source", recent_source},
                    {"block_tokens", st.kparams.block_tokens}}},

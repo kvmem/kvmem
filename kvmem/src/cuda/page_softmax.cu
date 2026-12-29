@@ -274,6 +274,22 @@ std::vector<double> PageSoftmaxCuda::score(const RawKvStore& keys, PageQueryView
     return score_with_peaks(keys,q,frame,aggregation,nullptr);
 }
 
+std::vector<std::vector<double>> PageSoftmaxCuda::score_per_layer(const RawKvStore& keys, PageQueryView q,
+                                         const QueryScoreFrame& frame, GqaScoreAggregation aggregation) {
+    std::vector<std::vector<double>> out(q.layers);
+    if (!q.layer_rows || !q.layers) return out;
+    std::vector<uint32_t> single_rows(q.layers, 0);
+    for (uint32_t l = 0; l < q.layers; ++l) {
+        if (!q.layer_rows[l]) continue;
+        single_rows[l] = q.layer_rows[l];
+        PageQueryView sub = q;
+        sub.layer_rows = single_rows.data();
+        out[l] = score_with_peaks(keys, sub, frame, aggregation, nullptr);
+        single_rows[l] = 0;
+    }
+    return out;
+}
+
 std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, PageQueryView q,
         const QueryScoreFrame& frame, GqaScoreAggregation aggregation, std::vector<double>* row_peaks,
         size_t* scores_d2h) {
