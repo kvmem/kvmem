@@ -176,7 +176,7 @@
     return Math.min(rawBlocks, capBlocks) * block;
   }
   // Resource and feature edits belong to each engine; placement and listener stay explicit.
-  const sharedSettings=['Gpu','Port','ListenHost'];
+  const sharedSettings=['Gpu','Port','ListenHost','PluginLiveCompact','PluginLiveCompactBudgetGuard'];
   const names={llamacpp:'llama.cpp · Dense',ninfer:'NInfer · Dense',polystrata:'PolyStrata · MoE',radiance:'Radiance · AMD'};
   const modelFormat=b=>info?.backend_capabilities?.[b]?.model_format||(b==='radiance'?'.rad':b==='ninfer'?'.ninfer':'.gguf');
   const groups=[['缓存与历史','Cache & history'],['硬件与加速','Hardware & acceleration'],['多卡设置','Multi-GPU'],['思考设置','Thinking settings'],['模板与图像','Templates & vision'],['服务与并发','Service & concurrency'],['召回策略','Recall policy']];
@@ -3138,9 +3138,10 @@
     }
     fields.append(resourceFields);
     const section=make('section',{class:'s-card'}),tabs=make('div',{class:'l-tabs',role:'tablist','aria-label':tr('共性参数分组','Common settings groups')});section.append(tabs);form.append(section);const panels=[];
-    const visibleGroups=poly?[...groups,['弹性专家','Elastic experts']]:groups;
+    const visibleGroups=poly?[...groups,['弹性专家','Elastic experts'],['插件','Plugins']]:[...groups,['插件','Plugins']];
+    const pluginsTabIndex=visibleGroups.length-1;
     if(activeTab>=visibleGroups.length)activeTab=1;
-    visibleGroups.forEach((g,i)=>{const tab=make('button',{type:'button',class:'l-tab',role:'tab',id:'launch-tab-'+i,'aria-selected':String(activeTab===i),'aria-controls':'launch-panel-'+i},tr(...g));tabs.append(tab);const panel=make('div',{class:'l-panel',id:'launch-panel-'+i,role:'tabpanel','aria-labelledby':tab.id});panel.hidden=activeTab!==i;const grid=make('div',{class:'l-fields'});panel.append(grid);panels.push(grid);section.append(panel);tab.onclick=()=>{activeTab=i;tabs.querySelectorAll('button').forEach((x,j)=>x.setAttribute('aria-selected',String(i===j)));section.querySelectorAll('.l-panel').forEach((x,j)=>x.hidden=i!==j);};});
+    visibleGroups.forEach((g,i)=>{const tab=make('button',{type:'button',class:'l-tab',role:'tab',id:'launch-tab-'+i,'aria-selected':String(activeTab===i),'aria-controls':'launch-panel-'+i,...(i===pluginsTabIndex?{'data-plugin-tab':''}:{})},tr(...g));tabs.append(tab);const panel=make('div',{class:'l-panel',id:'launch-panel-'+i,role:'tabpanel','aria-labelledby':tab.id,...(i===pluginsTabIndex?{'data-plugins-panel':''}:{})});panel.hidden=activeTab!==i;const grid=make('div',{class:'l-fields'});panel.append(grid);panels.push(grid);section.append(panel);tab.onclick=()=>{activeTab=i;tabs.querySelectorAll('button').forEach((x,j)=>x.setAttribute('aria-selected',String(i===j)));section.querySelectorAll('.l-panel').forEach((x,j)=>x.hidden=i!==j);};});
     const multi=panels[2];multi.classList.add('l-multi-gpu');
     multi.append(make('p',{class:'l-multi-status l-wide','data-multi-gpu-status':'',role:'status','aria-live':'polite'}));
     const orderView=root.querySelector('[data-gpu-order]');if(orderView)multi.append(orderView);
@@ -3603,6 +3604,7 @@
     argumentsPanel.grid.append(nativeLabel);form.append(native);
     if(n&&info.native_options.ninfer?.includes(cudaGraphFlag))cudaGraphAllowanceControl(panels[1],raw);
     if(poly)elasticControls(panels[7],p,raw);
+    pluginControls(panels[pluginsTabIndex],p);
     const actions=make('div',{class:'l-actions l-draft-actions'});const save=make('button',{type:'button',class:'s-button','data-action':'template'},tr('另存为模板','Save as template'));const preview=make('button',{type:'button',class:'s-button','data-action':'preview'},tr('检查配置','Check configuration'));actions.append(preview,save);heading.append(actions);const output=make('pre',{class:'l-result l-notice','data-launch-message':'','aria-live':'polite'});heading.after(updateBanner(),output);
     if(info.script_export_version){const generate=make('button',{type:'button',class:'s-button','data-action':'export'},tr('生成启动脚本','Generate launch script'));generate.onclick=exportDialog;actions.append(generate);}
     if(info.script_export_version){const services=make('button',{type:'button',class:'s-button','data-services-open':''},tr('后台服务管理','Background services'));services.onclick=servicesDialog;actions.append(services);}
@@ -3660,7 +3662,75 @@
     updateStatus(runtime);
     draftStatus();
   }
-  function updateStatus(status,confirmed=false){runtime=status;if(!status)return;if(confirmed)configUncertain=false;syncRunningConfiguration(status);window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:status}));const running=['starting','ready'].includes(status.state);const label=root.querySelector('[data-runtime-state]');if(!label)return;const translations={stopped:['未启动','Stopped'],starting:['正在加载模型','Loading model'],ready:['服务已就绪','Ready'],exited:['进程已退出','Process exited']};label.textContent=tr(...(translations[status.state]||translations.stopped));label.dataset.state=status.state;const dl=root.querySelector('[data-runtime-details]');dl.replaceChildren();const p=status.active_config?.parameters,o=status.effective_scoring,recallStrategyVal=o?.strategy??(p?p.RecallStrategy||'legacy':null);for(const [zh,en,value] of [['召回策略','Recall strategy',recallStrategyVal==='layerwise'?tr('分层召回（实验）','Layerwise (Experimental)'):recallStrategyVal],['MTP 历史来源','MTP history',o?.mtp_history],['MTP 历史来源（配置）','MTP history (configured)',!o?.mtp_history?p?.LayerwiseMtpHistory:null],['当前层 Q','Current-layer Q',o?.current_layer_q===undefined?null:o.current_layer_q?tr('开启','On'):tr('关闭','Off')],['Query 回放','Query replay',o?.query_replay===undefined?null:o.query_replay?tr('开启','On'):tr('关闭','Off')],['思考期采样','Thinking sampling',o?.sample_thinking===undefined?null:o.sample_thinking?tr('开启','On'):tr('关闭','Off')],['引擎','Backend',p?names[p.Backend]:null],['模型','Model',p?.Model],['监听地址','Listen address',p?p.ListenHost||'127.0.0.1':null],['本机地址','Local URL',status.url],['进程','PID',status.pid],['退出码','Exit code',status.exit_code],['KV 块大小','KV block size',o?.block_tokens],['评分器','Query scorer',o?.query_scorer??o?.scorer],['Prefill 淘汰评分','Prefill scoring',o?.prefill_scorer],['Indexer 半衰期','Indexer half-life',o?.indexer_half_life],['文件保护','File protection',o?.pins_enabled==null?null:o.pins_enabled?tr('开启','On'):tr('关闭','Off')],['聚合','Aggregation',o?.agg],['图传播强度','Graph strength',o?.graph_alpha],['历史累计','LRFU',o?.lrfu===undefined?null:o.lrfu?tr('开启','On'):tr('关闭','Off')],['问题／回放上限','Query / replay limits',o?.query_max_tokens===undefined?null:`${o.query_max_tokens} / ${o.query_replay_max_tokens??'—'}`],['配置确认','Configuration',p?(status.scoring_confirmed?tr('服务已确认','Confirmed by service'):status.scoring_mismatch?tr('与启动计划不一致','Differs from launch plan'):tr('等待完整服务报告','Awaiting full service report')):null],['程序校验值','Worker SHA-256',status.worker?.executable_sha256?.slice(0,12)]]){if(value!==null&&value!==undefined){dl.append(make('dt',{},tr(zh,en)),make('dd',{title:String(value)},zh==='模型'?String(value).split(/[\\/]/).pop():String(value)));}}root.querySelector('[data-action=start]').disabled=busy||running||status.budget_planning||configurationLocked()||healthBlocks()||workerBlocks();root.querySelector('[data-action=stop]').disabled=busy||!running;const chat=document.querySelector('[data-chat-link]');if(info){chat.hidden=false;chat.href='/chat/';chat.removeAttribute('aria-disabled');}renderLaunchProgress();renderMemoryRecovery();renderBudgetAdjustment();}
+  function pluginControls(parent,p){
+    const fallback=[{
+      id:'live-compact',config_key:'PluginLiveCompact',layer:'L1',default_enabled:false,
+      name_zh:'Live Compact · L1 工具结果瘦身',name_en:'Live Compact · L1 tool output compaction',
+      summary_zh:'仅启用 Layer 1 大工具回包外置与影子页按需回查，100% 保持 KVMem 前缀缓存（不启用 L2/L3）。',
+      summary_en:'Layer-1-only large tool-output offloading and shadow-page recall. Preserves KVMem prefix cache (L2/L3 disabled).',
+      detail_zh:'适合 Claude Code / Codex / OpenCode / Cursor 等 Coding Agent 工作流。内置自适应触发（短对话零额外开销）与自动避让（客户端已启用 Live Compact 时自动透传）。',
+      detail_en:'Recommended for coding-agent workflows (Claude Code, Codex, OpenCode, Cursor). Adaptive trigger adds zero overhead on short chats and auto-stands down if the client already runs Live Compact.',
+      options:[{
+        config_key:'PluginLiveCompactBudgetGuard',type:'boolean',default:true,
+        label_zh:'KVMem 预算护栏',label_en:'KVMem budget guard',
+        help_zh:'自动读取 KVMem 历史预算：在预算充裕时仅外置超大工具输出，接近预算上限时提高瘦身灵敏度。',
+        help_en:'Reads KVMem history budget from /props: keeps moderate tool outputs inline while comfortably within budget.',
+      }],
+    }];
+    const catalog=Array.isArray(info?.plugins_catalog)&&info.plugins_catalog.length?info.plugins_catalog:fallback;
+    parent.classList.add('l-plugins-panel');
+    parent.append(make('p',{class:'l-muted l-wide'},tr(
+      '插件默认全部关闭，对推理引擎零侵入。开启后控制台自动在当前服务端口前挂载纯 Python 插件网关，兼容全部推理后端与外部 OpenAI 客户端。',
+      'All plugins are off by default with zero backend impact. Enabling a plugin mounts a pure-Python gateway on the configured service port across all backends and OpenAI clients.')));
+    const list=make('div',{class:'l-plugin-list l-wide','data-plugin-list':''});
+    parent.append(list);
+    for(const item of catalog){
+      const card=make('section',{class:'l-plugin-card','data-plugin-card':item.id});
+      const head=make('div',{class:'l-plugin-head'});
+      const toggleLabel=make('label',{class:'l-plugin-toggle'});
+      const checkbox=make('input',{type:'checkbox','data-param':item.config_key});
+      checkbox.checked=Boolean(p[item.config_key]??item.default_enabled);
+      const title=make('strong',{},tr(item.name_zh,item.name_en));
+      toggleLabel.append(checkbox,title);
+      const badges=make('div',{class:'l-plugin-badges'});
+      if(item.layer)badges.append(make('span',{class:'l-plugin-layer'},item.layer));
+      const stateBadge=make('span',{class:'l-plugin-state','data-plugin-state':item.id});
+      badges.append(stateBadge);
+      head.append(toggleLabel,badges);
+      card.append(head);
+      if(item.summary_zh||item.summary_en)card.append(make('p',{class:'l-plugin-summary'},tr(item.summary_zh||'',item.summary_en||'')));
+      if(item.detail_zh||item.detail_en)card.append(make('p',{class:'l-muted l-plugin-detail'},tr(item.detail_zh||'',item.detail_en||'')));
+      const childControls=[];
+      if(Array.isArray(item.options)&&item.options.length){
+        const optsWrap=make('div',{class:'l-plugin-options'});
+        for(const opt of item.options){
+          if(opt.type!=='boolean')continue;
+          const optLabel=make('label',{class:'l-plugin-option'});
+          const optInput=make('input',{type:'checkbox','data-param':opt.config_key});
+          optInput.dataset.explicitBoolean='true';
+          optInput.checked=typeof p[opt.config_key]==='boolean'?p[opt.config_key]:Boolean(opt.default);
+          const optText=make('span',{},tr(opt.label_zh,opt.label_en));
+          optLabel.append(optInput,optText);
+          if(opt.help_zh||opt.help_en)help(optLabel,tr(opt.label_zh,opt.label_en),tr(opt.help_zh||'',opt.help_en||''),optInput);
+          optsWrap.append(optLabel);
+          childControls.push(optInput);
+        }
+        card.append(optsWrap);
+      }
+      const syncCard=()=>{
+        const on=checkbox.checked;
+        card.dataset.enabled=String(on);
+        stateBadge.textContent=on?tr('已开启','Enabled'):tr('默认关闭','Off');
+        for(const child of childControls){
+          child.disabled=configurationLocked()||!on;
+        }
+      };
+      checkbox.addEventListener('change',syncCard);
+      syncCard();
+      list.append(card);
+    }
+  }
+  function updateStatus(status,confirmed=false){runtime=status;if(!status)return;if(confirmed)configUncertain=false;syncRunningConfiguration(status);window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:status}));const running=['starting','ready'].includes(status.state);const label=root.querySelector('[data-runtime-state]');if(!label)return;const translations={stopped:['未启动','Stopped'],starting:['正在加载模型','Loading model'],ready:['服务已就绪','Ready'],exited:['进程已退出','Process exited']};label.textContent=tr(...(translations[status.state]||translations.stopped));label.dataset.state=status.state;const dl=root.querySelector('[data-runtime-details]');dl.replaceChildren();const p=status.active_config?.parameters,o=status.effective_scoring,recallStrategyVal=o?.strategy??(p?p.RecallStrategy||'legacy':null);const lcState=status.plugins?.plugins?.['live-compact'];const pluginSummary=status.plugins?.enabled?(lcState&&lcState.total_offloads>0?tr(`Live Compact (L1) · ${lcState.total_offloads} 次外置 · 省 ~${lcState.total_saved_tokens.toLocaleString()} tok`,`Live Compact (L1) · ${lcState.total_offloads} offloads · ~${lcState.total_saved_tokens.toLocaleString()} tok saved`):'Live Compact (L1)'):(p?.PluginLiveCompact?'Live Compact (L1)':null);for(const [zh,en,value] of [['召回策略','Recall strategy',recallStrategyVal==='layerwise'?tr('分层召回（实验）','Layerwise (Experimental)'):recallStrategyVal],['插件网关','Plugins',pluginSummary],['MTP 历史来源','MTP history',o?.mtp_history],['MTP 历史来源（配置）','MTP history (configured)',!o?.mtp_history?p?.LayerwiseMtpHistory:null],['当前层 Q','Current-layer Q',o?.current_layer_q===undefined?null:o.current_layer_q?tr('开启','On'):tr('关闭','Off')],['Query 回放','Query replay',o?.query_replay===undefined?null:o.query_replay?tr('开启','On'):tr('关闭','Off')],['思考期采样','Thinking sampling',o?.sample_thinking===undefined?null:o.sample_thinking?tr('开启','On'):tr('关闭','Off')],['引擎','Backend',p?names[p.Backend]:null],['模型','Model',p?.Model],['监听地址','Listen address',p?p.ListenHost||'127.0.0.1':null],['本机地址','Local URL',status.url],['进程','PID',status.pid],['退出码','Exit code',status.exit_code],['KV 块大小','KV block size',o?.block_tokens],['评分器','Query scorer',o?.query_scorer??o?.scorer],['Prefill 淘汰评分','Prefill scoring',o?.prefill_scorer],['Indexer 半衰期','Indexer half-life',o?.indexer_half_life],['文件保护','File protection',o?.pins_enabled==null?null:o.pins_enabled?tr('开启','On'):tr('关闭','Off')],['聚合','Aggregation',o?.agg],['图传播强度','Graph strength',o?.graph_alpha],['历史累计','LRFU',o?.lrfu===undefined?null:o.lrfu?tr('开启','On'):tr('关闭','Off')],['问题／回放上限','Query / replay limits',o?.query_max_tokens===undefined?null:`${o.query_max_tokens} / ${o.query_replay_max_tokens??'—'}`],['配置确认','Configuration',p?(status.scoring_confirmed?tr('服务已确认','Confirmed by service'):status.scoring_mismatch?tr('与启动计划不一致','Differs from launch plan'):tr('等待完整服务报告','Awaiting full service report')):null],['程序校验值','Worker SHA-256',status.worker?.executable_sha256?.slice(0,12)]]){if(value!==null&&value!==undefined){dl.append(make('dt',{},tr(zh,en)),make('dd',{title:String(value)},zh==='模型'?String(value).split(/[\\/]/).pop():String(value)));}}root.querySelector('[data-action=start]').disabled=busy||running||status.budget_planning||configurationLocked()||healthBlocks()||workerBlocks();root.querySelector('[data-action=stop]').disabled=busy||!running;const chat=document.querySelector('[data-chat-link]');if(info){chat.hidden=false;chat.href='/chat/';chat.removeAttribute('aria-disabled');}renderLaunchProgress();renderMemoryRecovery();renderBudgetAdjustment();}
   function renderBudgetAdjustment(){
     const button=root.querySelector('[data-budget-auto]'),status=root.querySelector('[data-budget-status]');if(!button||!status)return;
     const gpu=root.querySelector('[data-param=Gpu]'),selection=gpu?.multiple?Array.from(gpu.selectedOptions).map(x=>x.value):(gpu?.value||'').split(',').filter(Boolean);
