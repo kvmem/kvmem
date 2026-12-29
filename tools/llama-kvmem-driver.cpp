@@ -1275,7 +1275,9 @@ static int multimodal_decode_span(LlamaEngineState & st, int begin, int end, boo
             row = next;
             continue;
         }
-        const int limit = !replay && st.mm_archive.policy().enabled
+        const bool cut_root_legacy = !replay && !st.mm_archive.policy().enabled
+            && !st.mm_capture_plan.root_done && st.mm_capture_plan.root > uint64_t(row);
+        const int limit = !replay && (st.mm_archive.policy().enabled || cut_root_legacy)
             ? int(st.mm_capture_plan.cut(row, std::min(end, row + st.n_batch))) : std::min(end, row + st.n_batch);
         int next = row;
         while (next < limit && prompt.tokens[next] != LLAMA_TOKEN_NULL) ++next;
@@ -1315,6 +1317,18 @@ static int multimodal_decode_span(LlamaEngineState & st, int begin, int end, boo
                 st.mm_capture_plan.saved(row);
                 checkpoint_tier(st);
             }
+        } else if (!replay && !st.mm_archive.policy().enabled && !st.mm_capture_plan.root_done && uint64_t(row) == st.mm_capture_plan.root) {
+            try {
+                if (!checkpoint_nearby(st, row)) {
+                    auto cp = multimodal_checkpoint(st, row);
+                    cp.purposes = kvmem::CheckpointPurpose::ReuseAnchor;
+                    multimodal_remember(st, std::move(cp));
+                    kvmem_diag("KVMEM_TRACE root_anchor_saved row=%d mode=legacy\n", row);
+                }
+            } catch (const std::exception & error) {
+                kvmem_diag("KVMEM_TRACE root_anchor_skipped row=%d reason=%s\n", row, error.what());
+            }
+            st.mm_capture_plan.saved(row);
         }
     }
     return 0;
@@ -1811,6 +1825,38 @@ void llama_driver_query_span(LlamaEngineState & st, const std::string & prompt, 
     if (qbegin >= qend) {
         qbegin = 0;
     }
+}
+
+uint64_t llama_driver_system_root_boundary(const LlamaEngineState & st,
+    const common_chat_templates_inputs & inputs, const common_chat_params & formatted, const kvmem_prompt & prompt) {
+    if (!st.tmpls || inputs.messages.size() < 2 || inputs.messages.front().role != "system") return 0;
+    auto sys_inputs = inputs;
+    sys_inputs.messages.resize(1);
+    sys_inputs.add_generation_prompt = false;
+    std::string sys_text;
+    try {
+        sys_text = common_chat_templates_apply(st.tmpls.get(), sys_inputs).prompt.str();
+    } catch (const std::exception &) {
+        return 0;
+    }
+    const auto full_text = formatted.prompt.str();
+    if (sys_text.empty() || full_text.size() <= sys_text.size() ||
+            full_text.compare(0, sys_text.size(), sys_text) != 0) {
+        return 0;
+    }
+    auto match_toks = [&](bool add_special) -> uint64_t {
+        const auto toks = llama_driver_tokenize(st.vocab, sys_text, add_special);
+        if (toks.empty() || toks.size() >= prompt.tokens.size()) return 0;
+        for (size_t i = 0; i < toks.size(); ++i) {
+            if (prompt.tokens[i] != toks[i]) return 0;
+        }
+        for (const auto & media : prompt.media_ranges()) {
+            if (media.first < toks.size()) return 0;
+        }
+        return uint64_t(toks.size());
+    };
+    if (const uint64_t n = match_toks(true)) return n;
+    return match_toks(false);
 }
 
 std::vector<kvmem::GraphMessageSpan> llama_driver_graph_messages(const LlamaEngineState& st,

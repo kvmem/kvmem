@@ -670,5 +670,134 @@ int main() {
         }
         assert(!a.mm_checkpoint_reclaim && !b.mm_checkpoint_reclaim);
     }
+    // Native kv_pin: protected from retention-group eviction and multimodal
+    // checkpoint reclamation, forces read-only fork for non-pin continuations,
+    // allows same-client replacement, and bounds total pins to max(1, max_/2).
+    {
+        ServerState state;
+        kvmem_lane_conversations catalog({&state}, 4, 0, true);
+        auto & anchor = access::entry(catalog, 0);
+        anchor.client_id = "anchor-a";
+        anchor.kv_pinned = true;
+        anchor.cache_group = 100;
+        anchor.used = 1;
+        anchor.committed.prompt = std::make_shared<kvmem_prompt>(std::vector<llama_token>(256, 11));
+        anchor.committed.match.rows = anchor.committed.match.live_row = 256;
+        anchor.committed.match.ckpt_rows = {192, 256};
+        anchor.committed.input_end = 256;
+        state.cached_tokens = anchor.committed.prompt->tokens;
+        state.cached_prompt = std::make_shared<kvmem_prompt>(state.cached_tokens);
+        // 1. Normal (kv_pin=false) continuation matching pinned exact tip MUST fork (not resident_reuse).
+        auto ext_tokens = anchor.committed.prompt->tokens;
+        ext_tokens.push_back(22);
+        {
+            kvmem_lane_conversations::operation op;
+            assert(catalog.select(kvmem_prompt(ext_tokens), "agent-turn", false, {false}, true, op) == 0);
+            assert(!op.resident_reuse && op.source == 0 && op.id != 0);
+            // Release reservation cleanly back to idle for the next assertion.
+            access::entry(catalog, 0).switching = false;
+            access::entry(catalog, op.id).busy = false;
+        }
+        // 2. Same-client kv_pin=true MAY reuse in-place to replace its own anchor.
+        {
+            ServerState state2;
+            kvmem_lane_conversations catalog2({&state2}, 4, 0, true);
+            auto & anchor2 = access::entry(catalog2, 0);
+            anchor2.client_id = "anchor-a";
+            anchor2.kv_pinned = true;
+            anchor2.cache_group = 100;
+            anchor2.used = 1;
+            anchor2.committed.prompt = std::make_shared<kvmem_prompt>(std::vector<llama_token>(256, 11));
+            anchor2.committed.match.rows = anchor2.committed.match.live_row = 256;
+            anchor2.committed.match.ckpt_rows = {192, 256};
+            anchor2.committed.input_end = 256;
+            state2.cached_tokens = anchor2.committed.prompt->tokens;
+            state2.cached_prompt = std::make_shared<kvmem_prompt>(state2.cached_tokens);
+            kvmem_lane_conversations::operation op;
+            op.kv_pin = true;
+            assert(catalog2.select(kvmem_prompt(ext_tokens), "anchor-a", false, {false}, true, op) == 0);
+            assert(op.resident_reuse && op.source == 0 && op.prepare_begin == 256);
+        }
+        // 3. Retention overflow and checkpoint memory pressure must NOT evict pinned anchor.
+        anchor.lane = -1;
+        const auto account = state.mm_checkpoint_accounting;
+        auto anchor_cp = std::make_shared<MultimodalCheckpointData>();
+        anchor_cp->tail_mean.values.resize(32);
+        const auto cp_bytes = anchor_cp->resident_bytes();
+        anchor_cp->accounting = account;
+        account->add(cp_bytes);
+        anchor.payload.mm_live_checkpoint = std::move(anchor_cp);
+        account->limit = cp_bytes;
+        for (int i = 1; i <= 6; ++i) {
+            access::seed_version(catalog, i, uint64_t(200 + i), uint64_t(10 + i));
+        }
+        access::entry(catalog, 6).lane = 0;
+        access::retain(catalog, 0);
+        state.mm_checkpoint_reclaim(account, cp_bytes);
+        assert(access::exists(catalog, 0) && access::entry(catalog, 0).kv_pinned);
+        assert(catalog.status()["pinned_sessions"] == 1);
+    }
+    // Native kv_pin cap: with max_=4, max_pinned=max(1, 4/2)=2; pinning a 3rd distinct
+    // client evicts the oldest pin while keeping the two newest pins protected.
+    {
+        ServerState state;
+        kvmem_lane_conversations catalog({&state}, 4, 0, true);
+        auto & a = access::entry(catalog, 0);
+        a.lane = -1; a.client_id = "pin-1"; a.kv_pinned = true; a.cache_group = 1; a.used = 1;
+        a.committed.match.rows = a.committed.match.live_row = 128;
+        access::seed_version(catalog, 1, 2, 2);
+        auto & b = access::entry(catalog, 1);
+        b.client_id = "pin-2"; b.kv_pinned = true;
+        // Finish a 3rd pinned entry on lane 0 via catalog.finish().
+        auto op = access::handover(catalog);
+        op.kv_pin = true;
+        access::entry(catalog, op.id).client_id = "pin-3";
+        state.cached_tokens.assign(128, 7);
+        state.cached_prompt = std::make_shared<kvmem_prompt>(state.cached_tokens);
+        auto cp_data = std::make_shared<MultimodalCheckpointData>();
+        cp_data->tail_mean.values.resize(4);
+        MultimodalCheckpoint cp; cp.row = 128; cp.data = cp_data;
+        state.mm_checkpoints.remember(cp);
+        catalog.finish(op, state);
+        assert(catalog.status()["pinned_sessions"] == 2);
+        assert(!access::exists(catalog, 0) || !access::entry(catalog, 0).kv_pinned);
+        assert(access::exists(catalog, 1) && access::entry(catalog, 1).kv_pinned);
+        assert(access::exists(catalog, op.id) && access::entry(catalog, op.id).kv_pinned);
+    }
+    // skip_checkpoint (strata_checkpoint=false): leaves existing retained groups and
+    // pinned anchors untouched, and never corrupts outgoing entry on unattached failure.
+    {
+        ServerState state;
+        kvmem_lane_conversations catalog({&state}, 2, 0, true);
+        auto & pinned = access::entry(catalog, 0);
+        pinned.client_id = "anchor-keep"; pinned.kv_pinned = true; pinned.cache_group = 1; pinned.used = 1;
+        pinned.committed.match.rows = pinned.committed.match.live_row = 128;
+        pinned.committed.match.ckpt_rows = {128};
+        // Unattached failure with skip_checkpoint must preserve outgoing pinned entry.
+        {
+            kvmem_lane_conversations::operation fail_op;
+            fail_op.lane = 0; fail_op.id = 9; fail_op.outgoing = 0;
+            fail_op.added = true; fail_op.attached = false; fail_op.ready = false;
+            fail_op.skip_checkpoint = true;
+            access::seed_empty(catalog, 9);
+            access::entry(catalog, 9).busy = true;
+            catalog.finish(fail_op, state);
+            assert(!access::exists(catalog, 9));
+            assert(access::exists(catalog, 0) && access::entry(catalog, 0).kv_pinned);
+            assert(access::entry(catalog, 0).committed.match.rows == 128);
+        }
+        // Attached skip_checkpoint clears its own committed snapshot and does not evict pinned/retained slots.
+        auto op = access::handover(catalog);
+        op.skip_checkpoint = true;
+        access::entry(catalog, op.id).client_id = "ephemeral-vision";
+        state.cached_tokens.assign(64, 9);
+        state.cached_prompt = std::make_shared<kvmem_prompt>(state.cached_tokens);
+        catalog.finish(op, state);
+        assert(access::entry(catalog, op.id).committed.match.rows == 0);
+        assert(access::entry(catalog, op.id).client_id.empty());
+        assert(!access::entry(catalog, op.id).kv_pinned);
+        assert(access::exists(catalog, 0) && access::entry(catalog, 0).kv_pinned);
+        assert(catalog.status()["history_retention_evictions"] == 0);
+    }
     std::cout << "PASS lane conversation eviction, ownership, checkpoint admission and failed handover\n";
 }

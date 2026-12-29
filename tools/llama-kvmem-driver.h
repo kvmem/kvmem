@@ -60,6 +60,8 @@ struct MultimodalCheckpointAccounting {
     }
 };
 struct LlamaEngineState;
+uint64_t llama_driver_system_root_boundary(const LlamaEngineState & st,
+    const common_chat_templates_inputs & inputs, const common_chat_params & formatted, const kvmem_prompt & prompt);
 std::vector<kvmem::GraphMessageSpan> llama_driver_graph_messages(const LlamaEngineState&,
     const common_chat_templates_inputs&,const common_chat_params&,const kvmem_prompt&);
 
