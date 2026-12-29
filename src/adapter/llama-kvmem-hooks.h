@@ -46,6 +46,9 @@ struct llama_kvmem_params {
     int32_t  mtp_state;            // 0 snapshots, 1 auto, 2 replay
 };
 
+// ============================================================================
+// Upstream llama.cpp SPI Hooks (10 symbols called from backends/patches/llamacpp-kvmem.patch)
+// ============================================================================
 // Call before llama_init_from_model. A null pointer resets to defaults
 // (disabled).
 LLAMA_API void llama_kvmem_set_params(const struct llama_kvmem_params * params);
@@ -69,10 +72,6 @@ struct llama_kvmem_storage_stats {
 LLAMA_API struct llama_kvmem_storage_stats llama_kvmem_execution_storage_stats(
         const struct llama_kvmem_execution_state * state);
 
-// Legacy eval-callback entry. Always returns false so ggml does not split the
-// graph. Capture harvest runs after the full ubatch compute instead.
-LLAMA_API bool llama_kvmem_eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
-
 // Graph-build / post-compute capture (LLAMA_KVMEM process_ubatch hook).
 LLAMA_API void llama_kvmem_register_capture(struct ggml_tensor * t, int il, char which);
 LLAMA_API void llama_kvmem_capture_attention(struct ggml_context*,struct ggml_cgraph*,
@@ -84,10 +83,6 @@ LLAMA_API void llama_kvmem_attention_finish(bool commit);
 // Trunk and MTP must not clear each other's capture pending.
 LLAMA_API void llama_kvmem_capture_on_new_graph(int is_mtp);
 LLAMA_API void llama_kvmem_harvest_ubatch(struct ggml_backend_sched * sched, int is_mtp);
-// True when this ubatch overlaps [query_begin, query_end) and Q nodes should
-// be present. n_pos is the per-token position stride (1 for 1-D RoPE).
-LLAMA_API bool llama_kvmem_ubatch_needs_q_capture(uint32_t n_tokens, uint32_t n_pos,
-                                                  const llama_pos * pos);
 // False if the last built graph's Q-capture topology would not match this ubatch.
 // MTP graphs do not capture Q; is_mtp=1 always allows reuse from KVMem's side.
 LLAMA_API bool llama_kvmem_capture_can_reuse(uint32_t n_tokens, uint32_t n_pos,
@@ -102,9 +97,12 @@ LLAMA_API bool llama_kvmem_want_prefill_capture(void);
 // First-pass Q capture for retrieval scoring; Query replay freezes this seed.
 LLAMA_API bool llama_kvmem_want_q_capture(uint32_t n_tokens, uint32_t n_pos,
                                           const llama_pos * pos);
-LLAMA_API void llama_kvmem_reset_query(void);
 // True after retrieval pin: capture pre-RoPE K for decode mean-K (n=1 and MTP verify).
 LLAMA_API bool llama_kvmem_want_decode_mean(void);
+
+// ============================================================================
+// KVMem Server / Driver Internal Adapter API (NOT called by upstream llama.cpp)
+// ============================================================================
 // Close prefill harvest before decode / speculative verify.
 LLAMA_API void llama_kvmem_end_prefill_capture(void);
 // Start a follow-up turn that keeps the GPU prefix. Call seq_rm(n_past,-1)
@@ -114,13 +112,11 @@ LLAMA_API void llama_kvmem_begin_cached_turn(void);
 LLAMA_API void llama_kvmem_keep_selected(void);
 // Pin after skip prefill so decode mean-K uses gen_reserve slots.
 LLAMA_API void llama_kvmem_pin_working_set(void);
-LLAMA_API uint32_t llama_kvmem_free_slots(void);
 LLAMA_API void llama_kvmem_truncate_cached(uint32_t n_past);
 // Restore a cold partial tail before append, then validate the resumed view.
 LLAMA_API bool llama_kvmem_restore_checkpoint_tail();
 // Row-based removal, with native recurrent positions preserved.
 LLAMA_API bool llama_kvmem_remove_logical(struct llama_context * ctx, llama_pos begin, llama_pos end);
-LLAMA_API llama_pos llama_kvmem_model_pos(uint32_t logical_pos);
 LLAMA_API void llama_kvmem_set_media_ranges(const uint32_t * starts, const uint32_t * ends, size_t count);
 LLAMA_API uint32_t llama_kvmem_store_n_tokens(void);
 
@@ -167,24 +163,17 @@ LLAMA_API uint32_t llama_kvmem_store_rows(int32_t store_id);
 // Accounted host bytes of one store. Walks blocks times layers under the store
 // mutex: call it once per request or per status report, never per token.
 LLAMA_API uint64_t llama_kvmem_store_bytes(int32_t store_id);
-LLAMA_API llama_pos llama_kvmem_recr_pos_max(void);
 // After MTP verify: keep the first n_keep batch tokens in the running mean (0 = discard).
 LLAMA_API void llama_kvmem_begin_speculative_evaluation();
 // One accepted prefix: validate capture, fold GDN when recording, then commit
 // target KV and mean-K. False never reports a partially committed batch as usable.
 LLAMA_API bool llama_kvmem_commit_speculative(struct llama_context * ctx, uint32_t n_keep);
-LLAMA_API void llama_kvmem_decode_mean_commit(uint32_t n_keep);
 LLAMA_API void llama_kvmem_decode_mean_discard(void);
 // Write any partial-block running mean to the host store (end of turn / evict).
 LLAMA_API void llama_kvmem_decode_mean_flush(void);
 
-// Score + reselect + stage-in raw-K/V for retrieval. No-op if method is recency.
-LLAMA_API void llama_kvmem_apply_retrieval(struct llama_context * ctx);
 LLAMA_API void llama_kvmem_begin_retrieval_round(void);
 LLAMA_API void llama_kvmem_accept_retrieval_round(void);
-// True when sink + [query_begin, prompt_end) fits the GPU selection budget
-// (qw3 kvmem_replay_capacity). False → skip query seq_rm/replay.
-LLAMA_API bool llama_kvmem_query_replay_fits(uint32_t query_begin, uint32_t prompt_end);
 LLAMA_API void llama_kvmem_set_replay(bool replay);
 LLAMA_API void llama_kvmem_trace_cells(struct llama_context * ctx, const char * tag);
 // True when the active KVMem memory is hybrid (attn slot-pool + stock GDN).
@@ -220,7 +209,6 @@ struct llama_kvmem_checkpoint_snapshot;
 LLAMA_API std::shared_ptr<const llama_kvmem_checkpoint_snapshot> llama_kvmem_checkpoint_capture(uint32_t row);
 LLAMA_API bool llama_kvmem_checkpoint_restore(const llama_kvmem_checkpoint_snapshot & snapshot);
 LLAMA_API uint64_t llama_kvmem_checkpoint_metadata_bytes(const llama_kvmem_checkpoint_snapshot & snapshot);
-LLAMA_API uint64_t llama_kvmem_checkpoint_payload_bytes(const llama_kvmem_checkpoint_snapshot & snapshot);
 LLAMA_API const kvmem::KvSnapshot * llama_kvmem_checkpoint_image(const llama_kvmem_checkpoint_snapshot & snapshot);
 LLAMA_API llama_kvmem_store_bundle * llama_kvmem_store_bundle_create();
 LLAMA_API llama_kvmem_store_bundle * llama_kvmem_store_bundle_fork(llama_kvmem_store_bundle * source = nullptr);
