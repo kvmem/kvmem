@@ -51,9 +51,10 @@ class kvmem_vision {
 public:
     kvmem_vision(llama_model * model, const std::string & path, bool gpu,
                  ggml_backend_dev_t device, int min_tokens, int max_tokens, int n_threads,
-                 float video_fps);
+                 float video_fps, bool dynamic = false);
     ~kvmem_vision();
     bool supports_video() const;
+    bool is_dynamic() const { return dynamic_; }
     std::shared_ptr<kvmem_prompt> tokenize(const std::string & prompt, const std::vector<std::vector<uint8_t>> & files);
     std::shared_ptr<kvmem_prompt> splice_generated_prefix(
         const llama_vocab * vocab,
@@ -76,6 +77,13 @@ private:
     std::mutex mu_;
     std::timed_mutex preparation_mu_;
     mtmd_context * ctx_ = nullptr;
+    llama_model * model_ = nullptr;
+    std::string path_;
+    ggml_backend_dev_t device_ = nullptr;
+    int min_tokens_ = 0;
+    int max_tokens_ = 0;
+    int n_threads_ = 0;
+    bool dynamic_ = false;
     int n_embd_ = 0;
     float video_fps_ = 2.0f;
     std::atomic<size_t> cache_bytes_ {0};

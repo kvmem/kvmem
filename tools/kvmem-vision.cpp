@@ -119,11 +119,18 @@ const char * kvmem_vision_media_marker() {
 
 kvmem_vision::kvmem_vision(llama_model * model, const std::string & path, bool gpu,
                            ggml_backend_dev_t device, int min_tokens, int max_tokens, int n_threads,
-                           float video_fps) : video_fps_(video_fps) {
+                           float video_fps, bool dynamic)
+    : model_(model), path_(path), device_(device), min_tokens_(min_tokens),
+      max_tokens_(max_tokens), n_threads_(n_threads), dynamic_(dynamic), video_fps_(video_fps) {
     auto params = mtmd_context_params_default();
     params.media_marker = get_media_marker();
-    params.use_gpu = gpu;
-    params.device = gpu ? device : nullptr;
+    // In dynamic residency mode, keep the persistent context on CPU (0 GiB VRAM)
+    // for metadata, tokenization, and decode dispatch; GPU encoder contexts are
+    // loaded on-demand inside prepare() only for uncached media chunks and freed
+    // immediately before returning.
+    const bool init_gpu = gpu && !dynamic;
+    params.use_gpu = init_gpu;
+    params.device = init_gpu ? device : nullptr;
     params.image_min_tokens = min_tokens;
     params.image_max_tokens = max_tokens;
     if (n_threads > 0) params.n_threads = n_threads;
@@ -133,8 +140,9 @@ kvmem_vision::kvmem_vision(llama_model * model, const std::string & path, bool g
     ctx_ = mtmd_init_from_file(path.c_str(), model, params);
     if (!ctx_) throw std::runtime_error("failed to load mmproj: " + path);
     n_embd_ = llama_model_n_embd_inp(model);
-    kvmem_diag("KVMEM_TRACE vision_load device=%s embedding_width=%d min_tokens=%d max_tokens=%d threads=%d\n",
-            gpu ? (device ? ggml_backend_dev_name(device) : "GPU-auto") : "CPU",
+    kvmem_diag("KVMEM_TRACE vision_load residency=%s device=%s embedding_width=%d min_tokens=%d max_tokens=%d threads=%d\n",
+            dynamic ? "dynamic" : (gpu ? "gpu" : "cpu"),
+            (gpu || dynamic) ? (device ? ggml_backend_dev_name(device) : "GPU-auto") : "CPU",
             n_embd_, min_tokens, max_tokens, params.n_threads);
 }
 
@@ -302,6 +310,38 @@ void kvmem_vision::prepare(kvmem_prompt & prompt, size_t begin,
         requested += tokens*(size_t)n_embd_*sizeof(float);
         if (requested > limit) throw std::invalid_argument("prepared media exceeds 128 MiB; reduce image count or tokens");
     }
+    // In dynamic mode, lazily spin up a scoped GPU encoder ONLY if at least one
+    // chunk in this prompt misses the embedding cache, then free it immediately
+    // via RAII before returning so 100% of vision VRAM is released for LLM decode.
+    struct scoped_mtmd {
+        mtmd_context * ptr = nullptr;
+        ~scoped_mtmd() { if (ptr) mtmd_free(ptr); }
+    } dynamic_gpu;
+    double dynamic_load_ms = 0.0;
+    bool dynamic_fallback = false;
+    auto ensure_encode_ctx = [&]() -> mtmd_context * {
+        if (!dynamic_) return ctx_;
+        if (dynamic_gpu.ptr) return dynamic_gpu.ptr;
+        if (dynamic_fallback) return ctx_;
+        auto gparams = mtmd_context_params_default();
+        gparams.media_marker = get_media_marker();
+        gparams.use_gpu = true;
+        gparams.device = device_;
+        gparams.image_min_tokens = min_tokens_;
+        gparams.image_max_tokens = max_tokens_;
+        if (n_threads_ > 0) gparams.n_threads = n_threads_;
+        gparams.warmup = false;
+        gparams.print_timings = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        dynamic_gpu.ptr = mtmd_init_from_file(path_.c_str(), model_, gparams);
+        dynamic_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!dynamic_gpu.ptr) {
+            dynamic_fallback = true;
+            kvmem_diag("KVMEM_TRACE vision_dynamic_fallback reason=gpu_init_failed load_ms=%.2f\n", dynamic_load_ms);
+            return ctx_;
+        }
+        return dynamic_gpu.ptr;
+    };
     for (const auto & range : ranges) {
         if (range.second <= begin || prompt.embeddings_.count(range.first)) continue;
         if (cancelled && cancelled()) throw std::runtime_error("media preparation cancelled");
@@ -325,11 +365,12 @@ void kvmem_vision::prepare(kvmem_prompt & prompt, size_t begin,
                     accounting_->changed.wait_for(lock, std::chrono::milliseconds(50));
                 }
             }
+            mtmd_context * enc_ctx = ensure_encode_ctx();
             const auto start = std::chrono::steady_clock::now();
-            if (mtmd_encode_chunk(ctx_, chunk) != 0) throw std::runtime_error("vision encoder failed");
+            if (mtmd_encode_chunk(enc_ctx, chunk) != 0) throw std::runtime_error("vision encoder failed");
             ++prompt.encode_calls;
             prompt.encode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-            const float * data = mtmd_get_output_embd(ctx_);
+            const float * data = mtmd_get_output_embd(enc_ctx);
             if (!data) throw std::runtime_error("vision encoder returned no embeddings");
             auto * values = new std::vector<float>(data, data + count);
             auto accounting = accounting_;
@@ -345,8 +386,9 @@ void kvmem_vision::prepare(kvmem_prompt & prompt, size_t begin,
         it->second.used = ++clock_;
         prompt.embeddings_[range.first] = it->second.embd;
     }
-    kvmem_diag("KVMEM_VISION_PREPARED encodes=%u encoder_ms=%.2f live_bytes=%zu\n",
-                prompt.encode_calls, prompt.encode_ms, accounting_->bytes.load());
+    kvmem_diag("KVMEM_VISION_PREPARED encodes=%u encoder_ms=%.2f dynamic_gpu=%d dynamic_load_ms=%.2f dynamic_fallback=%d live_bytes=%zu\n",
+                prompt.encode_calls, prompt.encode_ms, dynamic_gpu.ptr ? 1 : 0, dynamic_load_ms, dynamic_fallback ? 1 : 0,
+                accounting_->bytes.load());
 }
 
 int kvmem_vision::decode(llama_context * ctx, const kvmem_prompt & prompt, size_t row, int n_batch,

@@ -61,6 +61,28 @@ inline int kvmem_cli_gpu_layers(const char * option, const char * value) {
     return kvmem_cli_int(option, value);
 }
 
+enum class kvmem_vision_residency {
+    gpu,
+    cpu,
+    dynamic,
+};
+
+inline const char * kvmem_vision_residency_name(kvmem_vision_residency mode) {
+    switch (mode) {
+        case kvmem_vision_residency::gpu: return "gpu";
+        case kvmem_vision_residency::cpu: return "cpu";
+        case kvmem_vision_residency::dynamic: return "dynamic";
+    }
+    return "gpu";
+}
+
+inline kvmem_vision_residency kvmem_parse_vision_residency(const char * flag, const std::string & value) {
+    if (value == "gpu" || value == "resident") return kvmem_vision_residency::gpu;
+    if (value == "cpu") return kvmem_vision_residency::cpu;
+    if (value == "dynamic") return kvmem_vision_residency::dynamic;
+    throw std::invalid_argument(std::string(flag) + " requires gpu, cpu, or dynamic");
+}
+
 struct kvmem_server_options : kvmem::CliOptions {
     void resolve() {
         if (recall_strategy != kvmem::RecallStrategy::Legacy || layerwise_limits_set ||
@@ -92,6 +114,7 @@ struct kvmem_server_options : kvmem::CliOptions {
     bool list_devices = false;
     bool metrics = false;
     bool reasoning_summary = true;
+    kvmem_vision_residency vision_residency = kvmem_vision_residency::gpu;
     std::string device_names;
     int main_gpu = 0;
     bool main_gpu_set = false;
@@ -246,6 +269,14 @@ struct kvmem_server_options : kvmem::CliOptions {
             else if (value == "mmap+mlock") load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
             else if (value == "dio") load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
             else throw std::invalid_argument("--load-mode requires auto, none, mmap, mlock, mmap+mlock or dio");
+        } else if (arg == "--mmproj-offload") {
+            vision_residency = kvmem_vision_residency::gpu;
+        } else if (arg == "--no-mmproj-offload") {
+            vision_residency = kvmem_vision_residency::cpu;
+        } else if (arg == "--mmproj-dynamic") {
+            vision_residency = kvmem_vision_residency::dynamic;
+        } else if (arg == "--vision" || arg == "--vision-residency") {
+            vision_residency = kvmem_parse_vision_residency(arg.c_str(), need(arg.c_str()));
         } else {
             return false;
         }

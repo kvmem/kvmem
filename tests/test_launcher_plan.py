@@ -125,8 +125,18 @@ class PlanTest(unittest.TestCase):
             normalize(poly_cfg(Gpu='GPU-' + 'a' * 32), ['polystrata'])
         lw = normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
         self.assertEqual(lw['parameters']['VisionResidency'], 'overlay')
-        with self.assertRaisesRegex(ValueError, 'resident, overlay or cpu'):
+        with self.assertRaisesRegex(ValueError, 'resident, overlay, cpu or dynamic'):
             normalize(poly_cfg(VisionResidency='invalid'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'only supported by llama.cpp'):
+            normalize(poly_cfg(VisionResidency='dynamic'), ['polystrata'])
+
+    def test_llamacpp_dynamic_vision_residency(self):
+        mmproj = self.directory / 'mmproj.gguf'
+        mmproj.write_text('gguf', encoding='utf-8')
+        plan = self.plan('llamacpp', Vision=True, Mmproj=str(mmproj), VisionResidency='dynamic')
+        self.assertIn('--mmproj-dynamic', plan['argv'])
+        self.assertNotIn('--mmproj-offload', plan['argv'])
+        self.assertNotIn('--no-mmproj-offload', plan['argv'])
 
     def test_ninfer_embedding_placement(self):
         caps = {'legacy_query_replay_revision': 1}

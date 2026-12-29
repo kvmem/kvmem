@@ -213,8 +213,10 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('EmbeddingPlacement configures NInfer and Radiance only')
         if p['EmbeddingPlacement'] not in ('vram', 'ram'):
             raise ValueError('EmbeddingPlacement must be vram or ram')
-    if 'VisionResidency' in p and p['VisionResidency'] not in ('resident', 'overlay', 'cpu'):
-        raise ValueError('VisionResidency must be resident, overlay or cpu')
+    if 'VisionResidency' in p and p['VisionResidency'] not in ('resident', 'overlay', 'cpu', 'dynamic'):
+        raise ValueError('VisionResidency must be resident, overlay, cpu or dynamic')
+    if p.get('VisionResidency') == 'dynamic' and p['Backend'] != 'llamacpp':
+        raise ValueError('Dynamic Vision residency is only supported by llama.cpp')
     if p.get('VisionResidency') == 'overlay':
         if p['Backend'] not in ('ninfer', 'polystrata'):
             raise ValueError('GPU Vision overlay is only supported by NInfer and PolyStrata')
