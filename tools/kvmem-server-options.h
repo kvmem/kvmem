@@ -85,9 +85,9 @@ inline kvmem_vision_residency kvmem_parse_vision_residency(const char * flag, co
 
 struct kvmem_server_options : kvmem::CliOptions {
     void resolve() {
-        if (recall_strategy != kvmem::RecallStrategy::Legacy || layerwise_limits_set ||
+        if (layerwise_limits_set ||
             layerwise_mtp_history != kvmem::LayerwiseMtpHistory::Unspecified)
-            throw std::invalid_argument("this llama.cpp worker does not implement layerwise recall");
+            throw std::invalid_argument("this llama.cpp worker does not implement layerwise metadata limits or mtp history");
         kvmem::CliOptions::resolve();
     }
 

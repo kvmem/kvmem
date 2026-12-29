@@ -44,6 +44,7 @@ struct llama_kvmem_params {
     uint64_t payload_disk_bytes;   // shared active/idle SSD quota; 0 = disabled
     const char * payload_disk_dir; // process-local spill directory, UTF-8
     int32_t  mtp_state;            // 0 snapshots, 1 auto, 2 replay
+    bool     layerwise = false;    // per-layer independent KV recall working sets
 };
 
 // ============================================================================

@@ -50,12 +50,17 @@ int main() {
                 rejects([&] { vopt.parse(flag, [&](const char *) { return bad; }); });
         }
     }
-    // Shared option syntax must not silently enable an unfinished backend.
-    for (const auto flag : {"--kvmem-recall-strategy", "--kvmem-layerwise-mtp-history",
-                           "--kvmem-layerwise-metadata-mib"}) {
+    // Layerwise recall strategy is supported by llama.cpp; PolyStrata-only limits remain rejected.
+    {
+        kvmem_server_options lw;
+        check(lw.parse("--kvmem", [&](const char *) { return ""; }));
+        check(lw.parse("--kvmem-recall-strategy", [&](const char *) { return "layerwise"; }));
+        lw.resolve();
+        check(lw.recall_strategy == kvmem::RecallStrategy::Layerwise);
+    }
+    for (const auto flag : {"--kvmem-layerwise-mtp-history", "--kvmem-layerwise-metadata-mib"}) {
         kvmem_server_options unsupported;
-        const char* value = std::string(flag) == "--kvmem-recall-strategy" ? "layerwise" :
-            std::string(flag) == "--kvmem-layerwise-mtp-history" ? "first-layer" : "256";
+        const char* value = std::string(flag) == "--kvmem-layerwise-mtp-history" ? "first-layer" : "256";
         check(unsupported.parse(flag, [&](const char*) { return value; }));
         rejects([&] { unsupported.resolve(); });
     }

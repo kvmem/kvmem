@@ -1034,6 +1034,7 @@ llama_memory_kvmem::llama_memory_kvmem(
     graph_.set_budget(std::make_shared<kvmem::GraphStatisticsBudget>(32u<<20,kvmem_current_execution().graph_budget));
     score_agg_ = kvmem_current_execution().params.score_agg;
     query_meanq_cosine_ = kvmem_current_execution().params.query_meanq_cosine;
+    layerwise_recall_ = kvmem_current_execution().params.layerwise;
     graph_alpha_ = kvmem_current_execution().params.graph_alpha;
     runtime_ = std::make_unique<kvmem::KvMemRuntime>(rt_cfg_, &backend_);
 
@@ -1409,7 +1410,7 @@ bool llama_memory_kvmem::conv_compatible(const llama_memory_kvmem & other) const
         rt_cfg_.store.lrfu_lambda == other.rt_cfg_.store.lrfu_lambda &&
         rt_cfg_.store.lrfu_top_fraction == other.rt_cfg_.store.lrfu_top_fraction &&
         score_agg_ == other.score_agg_ &&
-        query_meanq_cosine_ == other.query_meanq_cosine_ && graph_alpha_ == other.graph_alpha_ &&
+        query_meanq_cosine_ == other.query_meanq_cosine_ && layerwise_recall_ == other.layerwise_recall_ && graph_alpha_ == other.graph_alpha_ &&
         rt_cfg_.store.select_budget == other.rt_cfg_.store.select_budget &&
         rt_cfg_.cpu_bytes == other.rt_cfg_.cpu_bytes;
 }
@@ -5070,6 +5071,147 @@ void llama_memory_kvmem::apply_selection(const llama_kvmem_selection & selection
     } else {
         apply_native_selection(selection);
     }
+    if (layerwise_recall_) {
+        apply_layerwise_recall(selection.blocks);
+    }
+}
+
+void llama_memory_kvmem::apply_layerwise_recall(const std::vector<uint32_t> & global_selected) {
+    if (!layerwise_recall_ || !kv_ || !raw_ || !runtime_ || v_trans_) return;
+    if (query_meanq_cosine_) return;
+    const int64_t t_start = ggml_time_us();
+    const auto & policy = runtime_->store();
+    const auto & config = policy.config();
+    const uint64_t frontier = policy.total_tokens();
+    const int64_t q_bound = explicit_spans_
+            ? (turn_spans_.query.empty() ? -1 : turn_spans_.query.front().begin)
+            : static_cast<int64_t>(query_begin_);
+    if (q_bound <= 0) return;
+
+    auto fixed = policy.query_fixed_blocks(retrieval_mandatory());
+    std::unordered_set<uint32_t> fixed_set(fixed.begin(), fixed.end());
+
+    // Collect recallable middle GPU slots whose original positions are strictly < q_bound.
+    // Every query and decode token (pos >= q_bound) causally attends to all of these slots,
+    // so each layer can hold its own independent top-K historical blocks in its k_l[il]/v_l[il].
+    std::vector<std::pair<int32_t, uint32_t>> mid_slots; // (gpu_slot, global_block_id)
+    mid_slots.reserve(global_selected.size());
+    for (uint32_t bid : global_selected) {
+        if (fixed_set.count(bid) || bid >= policy.block_count()) continue;
+        const auto & blk = policy.blocks()[bid];
+        if (blk.gpu_slot < 0 || blk.n_tokens != block_tokens_) continue;
+        if (blk.orig_pos_start + blk.n_tokens > static_cast<uint64_t>(q_bound)) continue;
+        mid_slots.emplace_back(blk.gpu_slot, bid);
+    }
+    if (mid_slots.empty()) return;
+
+    uint32_t rows = 0;
+    std::vector<const float *> layers(n_layer_, nullptr);
+    for (uint32_t il = 0; il < n_layer_; ++il) {
+        if (q_count_[il] == 0) continue;
+        rows = std::max(rows, q_count_[il]);
+        layers[il] = q_rows_[il].data();
+    }
+    if (rows == 0) return;
+
+    auto frame = kvmem::query_score_frame(frontier, block_tokens_, policy.budget_blocks(),
+            config.sink_blocks, config.recent_blocks, fixed);
+    kvmem::PageQueryView query{nullptr, q_count_.data(), n_layer_, rows, n_head_, n_head_kv_, n_embd_head_, layers.data()};
+    const auto aggregation = score_agg_ ? kvmem::GqaScoreAggregation::Max : kvmem::GqaScoreAggregation::Mean;
+
+#ifdef KVMEM_PAGE_SOFTMAX_CUDA
+    if (!query_scorer_) {
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return;
+        query_scorer_ = std::make_unique<kvmem::PageSoftmaxCuda>(device);
+    }
+    auto per_layer_scores = query_scorer_->score_per_layer(statistics(), query, frame, aggregation);
+#else
+    return;
+#endif
+
+    // Build candidate list matching frame.starts.size() (same contract as preview_retrieval).
+    std::vector<uint32_t> candidates;
+    candidates.reserve(frame.starts.size());
+    for (uint32_t bid = 0; bid < static_cast<uint32_t>(frame.starts.size()); ++bid) {
+        candidates.push_back(bid);
+    }
+
+    const size_t krow = ggml_row_size(type_k_, n_embd_k_);
+    const size_t vrow = ggml_row_size(type_v_, n_embd_v_);
+    std::vector<uint8_t> kpack(static_cast<size_t>(block_tokens_) * krow);
+    std::vector<uint8_t> vpack(static_cast<size_t>(block_tokens_) * vrow);
+    if (!multi_gpu_) {
+        kvmem_stagein_gpu_ready(static_cast<size_t>(block_tokens_) * std::max(n_embd_k_, n_embd_v_),
+                                std::max(krow, vrow) * static_cast<size_t>(block_tokens_));
+    }
+
+    uint32_t active_layers = 0, total_staged = 0, total_reused = 0;
+    for (uint32_t il = 0; il < n_layer_; ++il) {
+        if (!kvmem_cache_has_layer(kv_, static_cast<int32_t>(il))) continue;
+        if (il >= per_layer_scores.size() || per_layer_scores[il].empty()) continue;
+        ++active_layers;
+        auto scores = std::move(per_layer_scores[il]);
+        if (graph_alpha_ > 0) {
+            scores = kvmem::propagate_query_scores(scores, frame, graph_, graph_alpha_);
+        }
+        auto lsel = policy.pick_scored_blocks(candidates, scores, fixed, policy.budget_blocks(), true);
+        std::unordered_set<uint32_t> lmid_set;
+        std::vector<uint32_t> lmid_vec;
+        for (uint32_t bid : lsel) {
+            if (fixed_set.count(bid)) continue;
+            if (!raw_->has_k_gpu(bid, il, block_tokens_) || !raw_->has_v_gpu(bid, il, block_tokens_)) continue;
+            if (lmid_set.insert(bid).second) lmid_vec.push_back(bid);
+        }
+        // Keep blocks already present in mid_slots for this layer; only overwrite differing slots.
+        std::vector<int32_t> free_mid_slots;
+        std::unordered_set<uint32_t> kept;
+        for (const auto & [slot, gbid] : mid_slots) {
+            if (lmid_set.count(gbid)) {
+                kept.insert(gbid);
+                ++total_reused;
+            } else if (raw_->has_k_gpu(gbid, il, block_tokens_) && raw_->has_v_gpu(gbid, il, block_tokens_)) {
+                free_mid_slots.push_back(slot);
+            }
+        }
+        std::vector<uint32_t> to_stage;
+        for (uint32_t bid : lmid_vec) {
+            if (!kept.count(bid)) to_stage.push_back(bid);
+        }
+        const size_t n_swap = std::min(free_mid_slots.size(), to_stage.size());
+        if (n_swap == 0) continue;
+
+        ggml_tensor * kt = kv_->get_k_storage(static_cast<int32_t>(il));
+        ggml_tensor * vt = kv_->get_v_storage(static_cast<int32_t>(il));
+        uint8_t * kbase = multi_gpu_ ? nullptr : kvmem_cuda_tensor_ptr(kt);
+        uint8_t * vbase = multi_gpu_ ? nullptr : kvmem_cuda_tensor_ptr(vt);
+        for (size_t i = 0; i < n_swap; ++i) {
+            const int32_t slot = free_mid_slots[i];
+            const uint32_t bid = to_stage[i];
+            const uint32_t cell0 = static_cast<uint32_t>(slot) * block_tokens_;
+            if (!raw_->copy_k_gpu(bid, il, kpack.data(), block_tokens_) ||
+                !raw_->copy_v_gpu(bid, il, vpack.data(), block_tokens_)) continue;
+            const size_t kbytes = krow * static_cast<size_t>(block_tokens_);
+            const size_t vbytes = vrow * static_cast<size_t>(block_tokens_);
+            auto write_one = [&](ggml_tensor * t, uint8_t * base, const uint8_t * host, size_t row, size_t nbytes) {
+                if (!t || !nbytes) return;
+                uint8_t * dst = base ? base + static_cast<size_t>(cell0) * row : nullptr;
+                if (dst && kvmem_stagein_enqueue_v(host, nbytes, dst, nullptr)) return;
+                if (!(dst && kvmem_stagein_h2d_bytes(dst, host, nbytes))) {
+                    kvmem_tensor_set(t, host, static_cast<size_t>(cell0) * row, nbytes);
+                }
+            };
+            write_one(kt, kbase, kpack.data(), krow, kbytes);
+            write_one(vt, vbase, vpack.data(), vrow, vbytes);
+            ++total_staged;
+        }
+    }
+    if (total_staged > 0 && !multi_gpu_) {
+        kvmem_stagein_flush_sync(nullptr, nullptr, nullptr, nullptr);
+    }
+    const double ms = (ggml_time_us() - t_start) / 1000.0;
+    kvmem_diag("KVMEM_LAYERWISE_APPLIED layers=%u mid_slots=%zu staged=%u reused=%u ms=%.2f\n",
+            active_layers, mid_slots.size(), total_staged, total_reused, ms);
 }
 
 void llama_memory_kvmem::apply_native_selection(const llama_kvmem_selection & selection) {

@@ -272,6 +272,7 @@ private:
     bool native_contract_supported() const;
     void run_native_transaction(const std::vector<uint32_t> & selected, NativePurpose purpose);
     void apply_native_selection(const llama_kvmem_selection & selection);
+    void apply_layerwise_recall(const std::vector<uint32_t> & global_selected);
     void restore_attached(const kvmem::NativeResidencyPlan & plan);
     bool packed_complete(uint32_t id, uint32_t tokens) const;
     bool native_cells_complete(const kvmem::BlockDescriptor & block) const;
@@ -439,6 +440,7 @@ private:
     kvmem::KvMemRuntimeConfig rt_cfg_{};
     int score_agg_ = 0;
     bool query_meanq_cosine_ = false;
+    bool layerwise_recall_ = false;
     double graph_alpha_ = 0.2;
     kvmem::RawKvStoreConfig raw_cfg_{};
     std::unique_ptr<kvmem::KvMemRuntime> runtime_;

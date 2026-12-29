@@ -19,6 +19,10 @@ public:
     PageSoftmaxCuda(const PageSoftmaxCuda&) = delete;
     PageSoftmaxCuda& operator=(const PageSoftmaxCuda&) = delete;
     std::vector<double> score(const RawKvStore&, PageQueryView, const QueryScoreFrame&, GqaScoreAggregation = GqaScoreAggregation::Mean);
+    // Per-layer independent page scores [layer][block_index] using the same
+    // GPU Mean-K Key Reservoir and softmax kernels. Inactive layers are empty.
+    std::vector<std::vector<double>> score_per_layer(const RawKvStore&, PageQueryView, const QueryScoreFrame&,
+                                                     GqaScoreAggregation = GqaScoreAggregation::Mean);
     // Optional mean-over-heads, max-over-rows channel. Each active layer has
     // equal weight. Uses the same softmax and bounded scratch as score().
     std::vector<double> score_with_peaks(const RawKvStore&, PageQueryView, const QueryScoreFrame&,
