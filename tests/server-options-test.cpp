@@ -27,6 +27,29 @@ int main() {
         for (const char * mode : {"", "auto", "0", "false", "--metrics"})
             rejects([&] { summary(mode); });
     }
+    // Vision residency options: gpu (default), cpu, and dynamic (on-demand GPU encode, 0 GiB idle VRAM).
+    {
+        kvmem_server_options vopt;
+        check(vopt.vision_residency == kvmem_vision_residency::gpu);
+        check(std::string(kvmem_vision_residency_name(vopt.vision_residency)) == "gpu");
+        check(vopt.parse("--no-mmproj-offload", [&](const char *) { return ""; }));
+        check(vopt.vision_residency == kvmem_vision_residency::cpu);
+        check(vopt.parse("--mmproj-dynamic", [&](const char *) { return ""; }));
+        check(vopt.vision_residency == kvmem_vision_residency::dynamic);
+        check(std::string(kvmem_vision_residency_name(vopt.vision_residency)) == "dynamic");
+        check(vopt.parse("--mmproj-offload", [&](const char *) { return ""; }));
+        check(vopt.vision_residency == kvmem_vision_residency::gpu);
+        for (const char * flag : {"--vision", "--vision-residency"}) {
+            check(vopt.parse(flag, [&](const char *) { return "dynamic"; }));
+            check(vopt.vision_residency == kvmem_vision_residency::dynamic);
+            check(vopt.parse(flag, [&](const char *) { return "cpu"; }));
+            check(vopt.vision_residency == kvmem_vision_residency::cpu);
+            check(vopt.parse(flag, [&](const char *) { return "resident"; }));
+            check(vopt.vision_residency == kvmem_vision_residency::gpu);
+            for (const char * bad : {"", "auto", "offload", "0"})
+                rejects([&] { vopt.parse(flag, [&](const char *) { return bad; }); });
+        }
+    }
     // Shared option syntax must not silently enable an unfinished backend.
     for (const auto flag : {"--kvmem-recall-strategy", "--kvmem-layerwise-mtp-history",
                            "--kvmem-layerwise-metadata-mib"}) {

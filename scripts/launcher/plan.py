@@ -264,7 +264,7 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             low = 0  # Native sentinel for automatic prefill.
         if key in p and not low <= p[key] <= high:
             raise ValueError(f'{key} must be in [{low}, {high}]')
-    if p['VisionResidency'] not in ('resident', 'cpu', 'overlay') or p['DeviceProfile'] not in ('off', 'auto'):
+    if p['VisionResidency'] not in ('resident', 'cpu', 'overlay', 'dynamic') or p['DeviceProfile'] not in ('off', 'auto'):
         raise ValueError('Unsupported VisionResidency or DeviceProfile')
     gpu_ids = p['Gpu'].split(',') if p['Gpu'] else []
     if not 1 <= len(gpu_ids) <= 8 or len(set(gpu_ids)) != len(gpu_ids):
@@ -436,7 +436,12 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             if Path(projector).suffix.lower() != '.gguf':
                 raise ValueError('Mmproj must be a GGUF file')
             pair('--mmproj', projector)
-            argv.append('--no-mmproj-offload' if p['VisionResidency'] == 'cpu' else '--mmproj-offload')
+            if p['VisionResidency'] == 'cpu':
+                argv.append('--no-mmproj-offload')
+            elif p['VisionResidency'] == 'dynamic':
+                argv.append('--mmproj-dynamic')
+            else:
+                argv.append('--mmproj-offload')
             pair('--image-max-tokens', p['VisionTokens'])
     if p.get('ApiKey'):
         pair('--api-key', p['ApiKey'] if reveal_secrets else '<redacted>')

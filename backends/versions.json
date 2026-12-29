@@ -1,58 +1,34 @@
 {
+  "schema_version": 2,
   "layout": "git-submodules-with-patches",
   "llamacpp": {
+    "tier": "tier-0",
+    "role": "Dense / cross-platform / speculative decoding primary",
     "path": "backends/llamacpp",
     "upstream": "https://github.com/ggml-org/llama.cpp.git",
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "bfabb28a486a52e127d82422e7a0759798c2939e",
+    "track_a_tree": "918a3d224d2ba996cc8842bf55ad7e26bd64533c",
+    "patched_tree": "1b8e7b3132225a7610a0c07feb4d7100fdc403ad",
     "patches": [
       {
         "id": "kvmem",
         "path": "backends/patches/llamacpp-kvmem.patch",
         "sha256": "5708ea01227c04c65073ef222f9f9f1df8981c9e1f7f6f18cb56dcb038c45966",
         "requires": [],
-        "after_tree": "0f5f02b750198245da75d9ab02e9339e82f07e0f"
-      },
-      {
-        "id": "pq2",
-        "path": "backends/patches/llamacpp-pq2.patch",
-        "sha256": "b53a5517274065a03c317c2c54a4d8ebacc946b0989cae188c60432627f5f05f",
-        "requires": [
-          "kvmem"
-        ],
-        "after_tree": "0baebc693762503b19f0901baec7f6b9dc1a1057",
-        "source": "Prism llama.cpp 9a9394a895b96003ca842a6041cb28ac49a108f7: isolated PQ2 format/CPU/CUDA support"
-      },
-      {
-        "id": "ptq1",
-        "path": "backends/patches/llamacpp-ptq1.patch",
-        "sha256": "0cf833adcfa53f5155438ca30ad0c6fb20a155d36e5e80d8772a339faaa0cf58",
-        "requires": [
-          "pq2"
-        ],
-        "after_tree": "127031198a2c5f9ea861b4fc4326f0c3bbf95080",
-        "source": "Prism llama.cpp 9a9394a895b96003ca842a6041cb28ac49a108f7: isolated PTQ1 format/CPU/CUDA support"
-      },
-      {
-        "id": "ptq1-performance",
-        "path": "backends/patches/llamacpp-ptq1-performance.patch",
-        "sha256": "4683259184596fafbcc4dc98a220001b56727c9606251216516c227c5e834adf",
-        "requires": [
-          "ptq1"
-        ],
-        "after_tree": "662472d4dbad5fae49008b0eba396313f8697b68",
-        "source": "Prism PR218 PTQ1 planar matvec with the PDL consumer sync fix; scoped to dense CUDA 2D calls, current upstream fusion API retained"
+        "after_tree": "0f5f02b750198245da75d9ab02e9339e82f07e0f",
+        "track": "A"
       },
       {
         "path": "backends/patches/llamacpp-checkpoint-policy.patch",
         "sha256": "48f7814ea2efce4ba1acbb0d2ea0b2fe3ea2e93fdd237faa49c24d0048abc281",
-        "after_tree": "cd7f6ae3f6d5d72c7835b2b47d1aa1f82190d853",
+        "after_tree": "5a2be2c21ab78c14480b02dca3d1044e57c07f72",
         "id": "checkpoint-policy",
         "requires": [
-          "ptq1-performance"
-        ]
+          "kvmem"
+        ],
+        "track": "A"
       },
       {
         "id": "gemma4-retrieval",
@@ -61,47 +37,30 @@
         "requires": [
           "checkpoint-policy"
         ],
-        "after_tree": "dacd4311874860c45cbb6ebf95161fbe61733149"
-      },
-      {
-        "id": "nariq",
-        "path": "backends/patches/llamacpp-nariq.patch",
-        "sha256": "a471759b2376bc8035e852e96a5774aeb936b75a8c82547f351410bf07edef5b",
-        "requires": [
-          "gemma4-retrieval"
-        ],
-        "after_tree": "9f5aa0cca3e61068d7d43d1cf8b9715b141354fd",
-        "source": "nari-labs/nari-llama.cpp b12431-nariv0 CPU/CUDA runtime and Qwen3.8 banded GGUF support"
+        "after_tree": "3696a672159093ac64888230e437eff3f1c5ce58",
+        "track": "A"
       },
       {
         "id": "mtp-logical-position",
         "path": "backends/patches/llamacpp-mtp-logical-position.patch",
         "sha256": "aace890bb2e8a42148ddad1aef23a0bb0991ae8565c00656e5d7bd7d331c6f96",
         "requires": [
-          "nariq"
+          "kvmem"
         ],
-        "after_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
-        "source": "Preserve KVMem logical rows for multimodal MTP with device-backed hidden states."
-      },
-      {
-        "id": "nariq-mtp-shared-output",
-        "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
-        "sha256": "5e71e37b918d90777d8fa97e314a58662b79f2e63c4f9d3c5ffa4ad3e96d6f95",
-        "requires": [
-          "mtp-logical-position"
-        ],
-        "after_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
-        "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path."
+        "after_tree": "2039dd2c8f3ab0d7f187f88df3441e80efd34e29",
+        "source": "Preserve KVMem logical rows for multimodal MTP with device-backed hidden states.",
+        "track": "A"
       },
       {
         "id": "qwen35moe-kvmem-capture",
         "path": "backends/patches/llamacpp-qwen35moe-kvmem-capture.patch",
         "sha256": "fb3f030f984f1a53ebc65ec5b1a8a49f444804984e4f19ef32efb676e9413255",
         "requires": [
-          "nariq-mtp-shared-output"
+          "kvmem"
         ],
-        "after_tree": "3b0bb3b18997504016442c30e7122d7f2f4c969a",
-        "source": "Capture pre-RoPE Q/K and V in the Qwen3.5 MoE attention builder, as qwen35.cpp does; without it KVMem scores no query and falls back to sink+recent blocks."
+        "after_tree": "c3c44482f9e289a11cef13074995d7991ef9b50f",
+        "source": "Capture pre-RoPE Q/K and V in the Qwen3.5 MoE attention builder, as qwen35.cpp does; without it KVMem scores no query and falls back to sink+recent blocks.",
+        "track": "A"
       },
       {
         "id": "muse-glimmer-kvmem-capture",
@@ -110,8 +69,80 @@
         "requires": [
           "qwen35moe-kvmem-capture"
         ],
-        "after_tree": "75157abefb5bd23b285ba9ea72546f15db2b9050",
-        "source": "Capture pre-RoPE Q/K and V in the Muse Glimmer attention builder for the global (non-SWA) layers so KVMem retrieval runs on the iSWA base cache."
+        "after_tree": "e41db289603e5633c938e04a0c63acbd3e6d4e4b",
+        "source": "Capture pre-RoPE Q/K and V in the Muse Glimmer attention builder for the global (non-SWA) layers so KVMem retrieval runs on the iSWA base cache.",
+        "track": "A"
+      },
+      {
+        "id": "generic-reasoning-controls",
+        "path": "backends/patches/llamacpp-generic-reasoning-controls.patch",
+        "sha256": "32e9ac35621fbcce63835991dc0d1a4daaec0826090d7ef2ab80fb077ffa48a6",
+        "requires": [
+          "kvmem"
+        ],
+        "after_tree": "918a3d224d2ba996cc8842bf55ad7e26bd64533c",
+        "source": "Generic capability-driven thinking-off handling, multi-token reasoning-budget close transitions, Muse thinking markers, and DFlash2 logical_pos propagation.",
+        "track": "A"
+      },
+      {
+        "id": "pq2",
+        "path": "backends/patches/llamacpp-pq2.patch",
+        "sha256": "b53a5517274065a03c317c2c54a4d8ebacc946b0989cae188c60432627f5f05f",
+        "requires": [
+          "kvmem"
+        ],
+        "after_tree": "e76346f6f3a498d1433d2a1392d0e85172ae516c",
+        "source": "Prism llama.cpp 9a9394a895b96003ca842a6041cb28ac49a108f7: isolated PQ2 format/CPU/CUDA support",
+        "track": "B",
+        "category": "quant"
+      },
+      {
+        "id": "ptq1",
+        "path": "backends/patches/llamacpp-ptq1.patch",
+        "sha256": "0cf833adcfa53f5155438ca30ad0c6fb20a155d36e5e80d8772a339faaa0cf58",
+        "requires": [
+          "pq2"
+        ],
+        "after_tree": "4226dd7d2199ab0844613e592e8b0e582872b867",
+        "source": "Prism llama.cpp 9a9394a895b96003ca842a6041cb28ac49a108f7: isolated PTQ1 format/CPU/CUDA support",
+        "track": "B",
+        "category": "quant"
+      },
+      {
+        "id": "ptq1-performance",
+        "path": "backends/patches/llamacpp-ptq1-performance.patch",
+        "sha256": "4683259184596fafbcc4dc98a220001b56727c9606251216516c227c5e834adf",
+        "requires": [
+          "ptq1"
+        ],
+        "after_tree": "f224b441345b3c16c223a05971b2b0de2301581b",
+        "source": "Prism PR218 PTQ1 planar matvec with the PDL consumer sync fix; scoped to dense CUDA 2D calls, current upstream fusion API retained",
+        "track": "B",
+        "category": "quant"
+      },
+      {
+        "id": "nariq",
+        "path": "backends/patches/llamacpp-nariq.patch",
+        "sha256": "a471759b2376bc8035e852e96a5774aeb936b75a8c82547f351410bf07edef5b",
+        "requires": [
+          "gemma4-retrieval"
+        ],
+        "after_tree": "070c234007afc076b77d75e4bf49587485b1bf6e",
+        "source": "nari-labs/nari-llama.cpp b12431-nariv0 CPU/CUDA runtime and Qwen3.8 banded GGUF support",
+        "track": "B",
+        "category": "quant"
+      },
+      {
+        "id": "nariq-mtp-shared-output",
+        "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
+        "sha256": "5e71e37b918d90777d8fa97e314a58662b79f2e63c4f9d3c5ffa4ad3e96d6f95",
+        "requires": [
+          "mtp-logical-position"
+        ],
+        "after_tree": "4a78816a07a025cc5670b7b21fbdec204d531c0c",
+        "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path.",
+        "track": "B",
+        "category": "quant"
       },
       {
         "id": "glimmer-kvqsa",
@@ -120,16 +151,20 @@
         "requires": [
           "muse-glimmer-kvmem-capture"
         ],
-        "after_tree": "0991931d50d61f658a2eed117c8411815fede60b",
-        "source": "Muse Glimmer 1.5 30B NoPE sparse attention for frozen KVQSA routers (disabled automatically under KVMem iSWA offload)."
+        "after_tree": "a8c67331c90358ce802894fceb71ff9b02a234f8",
+        "source": "Muse Glimmer 1.5 30B NoPE sparse attention for frozen KVQSA routers (disabled automatically under KVMem iSWA offload).",
+        "track": "B",
+        "category": "attention-sparse"
       },
       {
         "id": "glimmer-mmproj-alias",
         "path": "backends/patches/llamacpp-glimmer-mmproj-alias.patch",
         "sha256": "a045831dd7d36691457ea51045e37c4c0b116b71c1fb296dee4f2f2ad8ec781a",
         "requires": [],
-        "after_tree": "d80a7801f92536f87182fe3b35fe72189189721e",
-        "source": "Accept clip.vision.projector_type='muse-glimmer-1.5' emitted by Meta official and community Muse Glimmer 1.5 mmproj GGUFs."
+        "after_tree": "35d89e4856f55e62ad62e626934eba038fbef9f6",
+        "source": "Accept clip.vision.projector_type='muse-glimmer-1.5' emitted by Meta official and community Muse Glimmer 1.5 mmproj GGUFs.",
+        "track": "B",
+        "category": "model-compat"
       },
       {
         "id": "exl3",
@@ -138,8 +173,10 @@
         "requires": [
           "nariq"
         ],
-        "after_tree": "9b0ba0ada3d7eb42cfbe630ad7d9ebce750d1ce9",
-        "source": "Add ExLlamaV3 (EXL3) trellis codebooks (mul1, mcg, 3inst), trellis.version=2, AVX2/AVX-512 MUL1 SIMD, and padded lm_head support across libtrellis CPU/CUDA kernels and GGUF loader."
+        "after_tree": "64c796df9173586f1d03c7d47f09aaef5b33d478",
+        "source": "Add ExLlamaV3 (EXL3) trellis codebooks (mul1, mcg, 3inst), trellis.version=2, AVX2/AVX-512 MUL1 SIMD, and padded lm_head support across libtrellis CPU/CUDA kernels and GGUF loader.",
+        "track": "B",
+        "category": "quant"
       },
       {
         "id": "exl3-v2",
@@ -148,18 +185,10 @@
         "requires": [
           "exl3"
         ],
-        "after_tree": "a94398e1d2292b8971be98f01b79b9178a57f24a",
-        "source": "Add EXL3 half-integer bitrates (TRL1_5/2_5/3_5) and high-bit TRL7/TRL8 across ggml, libtrellis CUDA/CPU/host, and allow DFlash2/EAGLE3 drafts to share trellis-coded target output/embedding weights."
-      },
-      {
-        "id": "generic-reasoning-controls",
-        "path": "backends/patches/llamacpp-generic-reasoning-controls.patch",
-        "sha256": "32e9ac35621fbcce63835991dc0d1a4daaec0826090d7ef2ab80fb077ffa48a6",
-        "requires": [
-          "exl3-v2"
-        ],
         "after_tree": "2ba8c65f8fb283a083402bbec6d5b9d3ba069799",
-        "source": "Generic capability-driven thinking-off handling, multi-token reasoning-budget close transitions, Muse thinking markers, and DFlash2 logical_pos propagation."
+        "source": "Add EXL3 half-integer bitrates (TRL1_5/2_5/3_5) and high-bit TRL7/TRL8 across ggml, libtrellis CUDA/CPU/host, and allow DFlash2/EAGLE3 drafts to share trellis-coded target output/embedding weights.",
+        "track": "B",
+        "category": "quant"
       },
       {
         "id": "glimmer-qsa-hip",
@@ -169,7 +198,9 @@
           "glimmer-kvqsa"
         ],
         "after_tree": "e9575dffaf1e36a4c51e561a0eb354625e939ddc",
-        "source": "Use ggml shuffle and dp4a helpers in the Muse Glimmer KVQSA kernels for HIP builds."
+        "source": "Use ggml shuffle and dp4a helpers in the Muse Glimmer KVQSA kernels for HIP builds.",
+        "track": "B",
+        "category": "hardware"
       },
       {
         "id": "exl3-hip",
@@ -180,7 +211,9 @@
           "glimmer-qsa-hip"
         ],
         "after_tree": "fe2ab11264ce4150e2bc69dfb700dd2b89cf85ed",
-        "source": "Add native HIP/ROCm EXL3 + NariQ trellis kernels (ggml-trellis-hip) and kvmem-exl3-hip-parity-test for AMD RDNA3 (gfx1101) and RDNA4 (gfx1201) across all 11 half-bitrates and 4 codebooks, routing rows 1..4 to Wave32 v_dot2 and rows >= 5 to WMMA tq_gemm (TT=16/32/64) with 4*sms split-K occupancy, safe on multi-arch builds."
+        "source": "Add native HIP/ROCm EXL3 + NariQ trellis kernels (ggml-trellis-hip) and kvmem-exl3-hip-parity-test for AMD RDNA3 (gfx1101) and RDNA4 (gfx1201) across all 11 half-bitrates and 4 codebooks, routing rows 1..4 to Wave32 v_dot2 and rows >= 5 to WMMA tq_gemm (TT=16/32/64) with 4*sms split-K occupancy, safe on multi-arch builds.",
+        "track": "B",
+        "category": "hardware"
       },
       {
         "id": "rocm-dflash2-perf",
@@ -190,7 +223,9 @@
           "exl3-hip"
         ],
         "after_tree": "5b6510e512891f1c32756018fa9dee3610d6a3b3",
-        "source": "Eliminate RDNA4 hipBLASLt cold-start stalls (default ROCBLAS_USE_HIPBLASLT=0 on RDNA4 when unset + cublasSgemmStridedBatched for batched F32 on HIP), give DFlash decode-width KV injection a dedicated scheduler/graph slot to eliminate alternating draft/inject rebuild thrashing, and use GPU-side event wait on CUDA/ROCm decode-width DFlash injection."
+        "source": "Eliminate RDNA4 hipBLASLt cold-start stalls (default ROCBLAS_USE_HIPBLASLT=0 on RDNA4 when unset + cublasSgemmStridedBatched for batched F32 on HIP), give DFlash decode-width KV injection a dedicated scheduler/graph slot to eliminate alternating draft/inject rebuild thrashing, and use GPU-side event wait on CUDA/ROCm decode-width DFlash injection.",
+        "track": "B",
+        "category": "hardware"
       },
       {
         "id": "dflash-split-reserve",
@@ -200,7 +235,9 @@
           "rocm-dflash2-perf"
         ],
         "after_tree": "175b3a36ab7a7942f8a73e2763cc05b61e93a46f",
-        "source": "Split sched_reserve() for LLM_ARCH_DFLASH decoders so the 5-layer token-draft graph reserves at its true dflash_block_size bound while build_inject() reserves separately at n_ubatch (matching device embd_row input when available), cutting ~790 MiB VRAM at -b 512 and ~3.38 GiB at -b 2048 across CUDA and ROCm."
+        "source": "Split sched_reserve() for LLM_ARCH_DFLASH decoders so the 5-layer token-draft graph reserves at its true dflash_block_size bound while build_inject() reserves separately at n_ubatch (matching device embd_row input when available), cutting ~790 MiB VRAM at -b 512 and ~3.38 GiB at -b 2048 across CUDA and ROCm.",
+        "track": "B",
+        "category": "memory-opt"
       },
       {
         "id": "sealkv",
@@ -210,7 +247,9 @@
           "glimmer-kvqsa"
         ],
         "after_tree": "6658795b1b6425c1fd30a8badfa7879459d5f64c",
-        "source": "Add CUDA SM80+ single-stream SealKV compressed KV cache (sk4v4, sk4v2, sk2v2) for head_dim 128/256 full-attention layers (including hybrid GDN+Attn models) with vendored Apache-2.0 SealKV CUDA kernels from iamwavecut/ninfer-all@474a055c, zero-double-allocation llama_kv_cache storage, graph-reuse safe positions input, and --sealkv / LLAMA_SEALKV CLI & env support."
+        "source": "Add CUDA SM80+ single-stream SealKV compressed KV cache (sk4v4, sk4v2, sk2v2) for head_dim 128/256 full-attention layers (including hybrid GDN+Attn models) with vendored Apache-2.0 SealKV CUDA kernels from iamwavecut/ninfer-all@474a055c, zero-double-allocation llama_kv_cache storage, graph-reuse safe positions input, and --sealkv / LLAMA_SEALKV CLI & env support.",
+        "track": "B",
+        "category": "kv-compress"
       },
       {
         "id": "sealkv-cache-rows",
@@ -220,7 +259,9 @@
           "sealkv"
         ],
         "after_tree": "e5d3445a64bf317340bed25cd62430a1167404f2",
-        "source": "Use assigned KV slots for SealKV writes and visible lengths, independent of repeated M-RoPE image positions."
+        "source": "Use assigned KV slots for SealKV writes and visible lengths, independent of repeated M-RoPE image positions.",
+        "track": "B",
+        "category": "kv-compress"
       },
       {
         "id": "sealkv-full",
@@ -230,7 +271,9 @@
         "sha256": "abd19fdbdc90b55765c75a3b99a268c05c034668b49a889dd83edb845ad4d00c",
         "after_tree": "e0afe0afef8853b5634e6cceb960f8da5bb8cea6",
         "path": "backends/patches/llamacpp-sealkv-full.patch",
-        "summary": "Extend CUDA SM80+ SealKV with multi-slot CoW paged pool, batched decode, KV state IO, speculative decoding (MTP/DFlash2), M-RoPE linear positions, and rollback hardening"
+        "summary": "Extend CUDA SM80+ SealKV with multi-slot CoW paged pool, batched decode, KV state IO, speculative decoding (MTP/DFlash2), M-RoPE linear positions, and rollback hardening",
+        "track": "B",
+        "category": "kv-compress"
       },
       {
         "id": "sealkv-copy-consistency",
@@ -240,11 +283,25 @@
         "sha256": "37f206b66c3a59f1e881fea3e62383b21f58abece85fc6ef58031bb661b97a42",
         "after_tree": "bfabb28a486a52e127d82422e7a0759798c2939e",
         "path": "backends/patches/llamacpp-sealkv-copy-consistency.patch",
-        "summary": "Keep SealKV stream, recurrent and edge-ring state consistent across rejected copies, prefix rollback and regrowth"
+        "summary": "Keep SealKV stream, recurrent and edge-ring state consistent across rejected copies, prefix rollback and regrowth",
+        "track": "B",
+        "category": "kv-compress"
+      },
+      {
+        "id": "qwen4-pretokenizer",
+        "path": "backends/patches/llamacpp-qwen4-pretokenizer.patch",
+        "sha256": "1436312f07118169fc71c049808c5b66e3222591f3a57381ae9f78086e5a92bf",
+        "requires": [],
+        "source": "Map tokenizer.ggml.pre='qwen4' to LLAMA_VOCAB_PRE_TYPE_QWEN35 so Qwen4-35B-A3B GGUFs load natively without --override-kv.",
+        "track": "B",
+        "category": "model-compat",
+        "after_tree": "1b8e7b3132225a7610a0c07feb4d7100fdc403ad"
       }
     ]
   },
   "ninfer": {
+    "tier": "tier-1-lts",
+    "role": "Tier-1 LTS (existing CI checks preserved)",
     "path": "backends/ninfer",
     "upstream": "https://github.com/iamwavecut/ninfer-all.git",
     "base_commit": "474a055cb43a3327ef132fbf3a3e3333b9585fa7",
@@ -313,12 +370,14 @@
     ]
   },
   "polystrata": {
+    "tier": "tier-0",
+    "role": "Sparse MoE (Qwen4-35B-A3B / Qwen3.5 MoE) primary",
     "path": "backends/polystrata",
     "upstream": "v0.2.20-poly.16",
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 49-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages with nearby-image retention for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks.",
-    "patched_tree": "f7b56c9d09f6d17a4a45e6fe336997127cc529dc",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 50-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages with nearby-image retention for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks; and incremental CUDA VMM elastic vision overlay resizing with --no-warmup and header-only GGUF VRAM estimation.",
+    "patched_tree": "18ac62e0047e32295c01bd9be09ee4dfbed23ff9",
     "patches": [
       {
         "id": "kvmem-core",
@@ -836,6 +895,19 @@
         "requires": [],
         "after_tree": "f7b56c9d09f6d17a4a45e6fe336997127cc529dc",
         "source": "Recognize GGUF llama4 pre-tokenization using the GPT-4o split pattern and ranked BPE merges, keeping Inkling 2's ignore_merges behavior separate."
+      },
+      {
+        "id": "vision-overlay-fast",
+        "path": "backends/patches/polystrata-poly16-vision-overlay-fast.patch",
+        "sha256": "cb2ee784f168eeb5670b7e99af67360106e2d3b9b1b7487a76120a8ee84c4517",
+        "requires": [
+          "kvmem-core",
+          "wddm-prefill",
+          "legacy-tool-packs",
+          "skydive-duplex"
+        ],
+        "after_tree": "18ac62e0047e32295c01bd9be09ee4dfbed23ff9",
+        "source": "Accelerate elastic GPU overlay vision: incremental CUDA VMM VRAM resize (delta shrink/async grow/noop) with policy unit tests, strata-vision --no-warmup and READY vram_mib reporting, header-only GGUF VitGpu VRAM estimator, runtime self-calibration, fast VRAM settle polling, and single OOM retry."
       }
     ]
   }
