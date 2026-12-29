@@ -317,8 +317,8 @@
     "upstream": "v0.2.20-poly.16",
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
-    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 49-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages with nearby-image retention for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks.",
-    "patched_tree": "f7b56c9d09f6d17a4a45e6fe336997127cc529dc",
+    "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 50-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages with nearby-image retention for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks; and incremental CUDA VMM elastic vision overlay resizing with --no-warmup and header-only GGUF VRAM estimation.",
+    "patched_tree": "18ac62e0047e32295c01bd9be09ee4dfbed23ff9",
     "patches": [
       {
         "id": "kvmem-core",
@@ -836,6 +836,19 @@
         "requires": [],
         "after_tree": "f7b56c9d09f6d17a4a45e6fe336997127cc529dc",
         "source": "Recognize GGUF llama4 pre-tokenization using the GPT-4o split pattern and ranked BPE merges, keeping Inkling 2's ignore_merges behavior separate."
+      },
+      {
+        "id": "vision-overlay-fast",
+        "path": "backends/patches/polystrata-poly16-vision-overlay-fast.patch",
+        "sha256": "cb2ee784f168eeb5670b7e99af67360106e2d3b9b1b7487a76120a8ee84c4517",
+        "requires": [
+          "kvmem-core",
+          "wddm-prefill",
+          "legacy-tool-packs",
+          "skydive-duplex"
+        ],
+        "after_tree": "18ac62e0047e32295c01bd9be09ee4dfbed23ff9",
+        "source": "Accelerate elastic GPU overlay vision: incremental CUDA VMM VRAM resize (delta shrink/async grow/noop) with policy unit tests, strata-vision --no-warmup and READY vram_mib reporting, header-only GGUF VitGpu VRAM estimator, runtime self-calibration, fast VRAM settle polling, and single OOM retry."
       }
     ]
   }
