@@ -5119,15 +5119,25 @@ void llama_memory_kvmem::apply_layerwise_recall(const std::vector<uint32_t> & gl
     kvmem::PageQueryView query{nullptr, q_count_.data(), n_layer_, rows, n_head_, n_head_kv_, n_embd_head_, layers.data()};
     const auto aggregation = score_agg_ ? kvmem::GqaScoreAggregation::Max : kvmem::GqaScoreAggregation::Mean;
 
+    std::vector<std::vector<double>> per_layer_scores;
 #ifdef KVMEM_PAGE_SOFTMAX_CUDA
     if (!query_scorer_) {
         int device = 0;
         if (cudaGetDevice(&device) != cudaSuccess) return;
         query_scorer_ = std::make_unique<kvmem::PageSoftmaxCuda>(device);
     }
-    auto per_layer_scores = query_scorer_->score_per_layer(statistics(), query, frame, aggregation);
+    per_layer_scores = query_scorer_->score_per_layer(statistics(), query, frame, aggregation);
 #else
-    return;
+    per_layer_scores.resize(n_layer_);
+    std::vector<uint32_t> single_rows(n_layer_, 0);
+    for (uint32_t l = 0; l < n_layer_; ++l) {
+        if (!q_count_[l]) continue;
+        single_rows[l] = q_count_[l];
+        kvmem::PageQueryView sub = query;
+        sub.layer_rows = single_rows.data();
+        per_layer_scores[l] = kvmem::page_softmax_scores(statistics(), sub, frame, aggregation);
+        single_rows[l] = 0;
+    }
 #endif
 
     // Build candidate list matching frame.starts.size() (same contract as preview_retrieval).
