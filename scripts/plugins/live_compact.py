@@ -34,7 +34,6 @@ LIVE_COMPACT_L1_TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "required": ["action"],
-            "additionalProperties": False,
             "properties": {
                 "action": {"type": "string", "enum": ["read", "grep_all"]},
                 "target": {
@@ -60,7 +59,47 @@ _EXCLUDED_TOOLS = frozenset({
     "job_kill",
     "job_list",
 })
-_FOCUSED_TOOLS = frozenset({"search", "read_file", "test", "replace"})
+_FOCUSED_TOOLS = frozenset({
+    "search",
+    "read_file",
+    "read",
+    "view_file",
+    "grep",
+    "find",
+    "test",
+    "replace",
+    "edit_file",
+    "apply_patch",
+    "write_file",
+})
+_REASONING_KEYS = ("reasoning_content", "reasoning", "thinking", "thought", "thoughts")
+
+
+def _coerce_pos_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    if isinstance(value, float):
+        return int(value) if value > 0 else 0
+    if isinstance(value, str):
+        try:
+            v = int(float(value.strip()))
+            return v if v > 0 else 0
+        except ValueError:
+            return 0
+    return 0
+
+
+def _prefix_fingerprint(messages: list[dict[str, Any]]) -> str:
+    parts = []
+    for msg in messages[:2]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", ""))
+        raw = extract_text_from_content(msg.get("content"))
+        parts.append(f"{role}:{raw[:256]}:{len(raw)}")
+    return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
 
 _CLIENT_LC_MARKER_RE = re.compile(
     r"\[shadow:(?:ingress|cut|fold):[A-Za-z0-9._-]+\]"
@@ -637,10 +676,12 @@ class _L1Session:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.synced_client_count = 0
+        self.prefix_fp = ""
         self.messages: list[dict[str, Any]] = []
         self.tool_call_index: dict[str, dict[str, Any]] = {}
         self.archives: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.archive_bytes = 0
+        self.seen_recalls: set[str] = set()
         self.repair_query = ""
         self.ingress_offloads = 0
         self.ingress_saved_tokens = 0
@@ -695,25 +736,32 @@ class LiveCompactL1Plugin:
             if isinstance(props.get("default_generation_settings"), dict)
             else {}
         )
-        budget = (
-            kvmem.get("budget_tokens")
-            or kvmem.get("budget")
-            or kvmem.get("selected_tokens")
-            or gen.get("kvmem_budget")
-            or props.get("budget")
-            or 0
-        )
-        reserve = (
-            kvmem.get("reserve_tokens")
-            or kvmem.get("gen_reserve")
-            or gen.get("kvmem_gen_reserve")
-            or props.get("gen_reserve")
-            or 0
-        )
+        budget = 0
+        for cand in (
+            kvmem.get("budget_tokens"),
+            kvmem.get("budget"),
+            kvmem.get("selected_tokens"),
+            kvmem.get("history_budget"),
+            gen.get("kvmem_budget"),
+            props.get("budget"),
+        ):
+            budget = _coerce_pos_int(cand)
+            if budget > 0:
+                break
+        reserve = 0
+        for cand in (
+            kvmem.get("reserve_tokens"),
+            kvmem.get("gen_reserve"),
+            gen.get("kvmem_gen_reserve"),
+            props.get("gen_reserve"),
+        ):
+            reserve = _coerce_pos_int(cand)
+            if reserve > 0:
+                break
         with self._lock:
-            if isinstance(budget, int) and budget > 0:
+            if budget > 0:
                 self.kvmem_budget = budget
-            if isinstance(reserve, int) and reserve > 0:
+            if reserve > 0:
                 self.kvmem_reserve = reserve
 
     def _get_or_create_session(self, session_id: str) -> _L1Session:
@@ -815,14 +863,33 @@ class LiveCompactL1Plugin:
             return None
         return preview, max(0, total_tokens - cost)
 
+    @staticmethod
+    def _index_assistant_tool_calls(session: _L1Session, msg: dict[str, Any]) -> None:
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            return
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = tc.get("id")
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            if tc_id:
+                session.tool_call_index[str(tc_id)] = {
+                    "name": str(fn.get("name") or tc.get("name") or tc.get("tool_name") or "shell"),
+                    "arguments": fn.get("arguments", "{}"),
+                }
+
     def _sync_client_messages(self, session: _L1Session, client_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if len(client_messages) < session.synced_client_count:
+        fp = _prefix_fingerprint(client_messages)
+        if len(client_messages) < session.synced_client_count or (session.prefix_fp and fp != session.prefix_fp):
             session.synced_client_count = 0
             session.messages.clear()
             session.tool_call_index.clear()
             session.archives.clear()
             session.archive_bytes = 0
+            session.seen_recalls.clear()
             session.repair_query = ""
+        session.prefix_fp = fp
 
         new_messages = client_messages[session.synced_client_count:]
         ingress_actions: list[dict[str, Any]] = []
@@ -838,16 +905,7 @@ class LiveCompactL1Plugin:
                 if text:
                     session.repair_query = text[-12000:]
             elif role == "assistant":
-                for tc in msg.get("tool_calls") or []:
-                    if not isinstance(tc, dict):
-                        continue
-                    tc_id = tc.get("id")
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                    if tc_id:
-                        session.tool_call_index[str(tc_id)] = {
-                            "name": str(fn.get("name") or tc.get("name") or "shell"),
-                            "arguments": fn.get("arguments", "{}"),
-                        }
+                self._index_assistant_tool_calls(session, msg)
             elif role == "tool":
                 call_id = str(msg.get("tool_call_id") or "")
                 call_info = session.tool_call_index.get(call_id) or {
@@ -949,24 +1007,11 @@ class LiveCompactL1Plugin:
                 )
             )
             msg_copy = copy.deepcopy(assistant_msg)
-            # Do not persist model thinking traces in cross-turn history:
-            # Qwen/thinking Jinja templates strip earlier <think> blocks once a
-            # later user message arrives, mutating the prefix and invalidating
-            # KVMem's Append-Only prefix cache. The client response still keeps
-            # the original reasoning_content untouched.
-            msg_copy.pop("reasoning_content", None)
-            msg_copy.pop("reasoning", None)
-            if isinstance(tool_calls, list):
-                for tc in tool_calls:
-                    if not isinstance(tc, dict):
-                        continue
-                    tc_id = tc.get("id")
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                    if tc_id:
-                        session.tool_call_index[str(tc_id)] = {
-                            "name": str(fn.get("name") or tc.get("name") or "shell"),
-                            "arguments": fn.get("arguments", "{}"),
-                        }
+            # Strip model thinking/reasoning fields across all backends/families before
+            # persisting into cross-turn history (raw client response keeps them intact).
+            for rk in _REASONING_KEYS:
+                msg_copy.pop(rk, None)
+            self._index_assistant_tool_calls(session, msg_copy)
             session.messages.append(msg_copy)
             if is_internal_lc:
                 ctx["state"]["last_assistant_index"] = len(session.messages) - 1
@@ -992,11 +1037,36 @@ class LiveCompactL1Plugin:
             session = self._get_or_create_session(ctx["session_id"])
             is_error = False
             try:
+                if not isinstance(args, dict):
+                    raise ValueError("live_compact_context arguments must be a JSON object")
                 action = args.get("action")
-                if action == "grep_all":
+                recall_sig = json.dumps(
+                    {
+                        "a": action,
+                        "t": args.get("target"),
+                        "o": args.get("offset"),
+                        "l": args.get("limit"),
+                        "q": args.get("query"),
+                        "qs": args.get("queries"),
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                if recall_sig in session.seen_recalls:
+                    result_obj = {
+                        "action": action,
+                        "duplicate": True,
+                        "note": (
+                            "This exact shadow query was already returned earlier in this session. "
+                            "Use the previous output above or request a different offset/query."
+                        ),
+                    }
+                elif action == "grep_all":
                     result_obj = self._exec_grep_all(session, args)
+                    session.seen_recalls.add(recall_sig)
                 elif action == "read":
                     result_obj = self._exec_read(session, args)
+                    session.seen_recalls.add(recall_sig)
                 else:
                     raise ValueError(f"Unsupported L1 action: {action!r} (only 'read' and 'grep_all' are enabled)")
                 result_text = json.dumps(result_obj, ensure_ascii=False)

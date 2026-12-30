@@ -710,6 +710,19 @@ class TestKVMemPluginsL1(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=6) as pool:
                 outs = list(pool.map(_worker, range(6)))
             self.assertEqual(outs, [f"OK:CONC_{i}" for i in range(6)])
+
+            # F) Duplicate recall deduplication + string /props coercion + prefix-rewrite reset
+            plugin.on_props({"kvmem": {"budget_tokens": "32768", "reserve_tokens": "4096"}})
+            self.assertEqual(plugin.kvmem_budget, 32768)
+            self.assertEqual(plugin.kvmem_reserve, 4096)
+
+            dup_ctx = {"session_id": "sess-conc-0", "internal_round": 0, "messages": [], "tools": [], "state": {}}
+            tc_dup = {"id": "dup_1", "function": {"name": "live_compact_context", "arguments": json.dumps({"action": "read", "target": "ingress:c_0", "offset": 1, "limit": 5})}}
+            r1 = plugin.on_tool_call(dup_ctx, tc_dup)
+            r2 = plugin.on_tool_call(dup_ctx, tc_dup)
+            self.assertFalse(r1["is_error"])
+            self.assertFalse(r2["is_error"])
+            self.assertTrue(json.loads(r2["content"]).get("duplicate"))
         finally:
             gateway.stop()
             upstream.close()
