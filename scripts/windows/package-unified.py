@@ -43,6 +43,8 @@ COMMON_OVERLAYS = (
     'scripts/launcher/radiance.py', 'scripts/launcher/recall.py', 'scripts/launcher/services.py',
     'scripts/launcher/skydive.py', 'scripts/launcher/systemd.py', UPDATE_CHECK, 'scripts/launcher/worker.py',
     'scripts/launcher/working_set_pins.py',
+    'scripts/plugins/__init__.py', 'scripts/plugins/gateway.py',
+    'scripts/plugins/live_compact.py', 'scripts/plugins/usage.py',
     'scripts/windows/describe-launch-json.ps1', 'scripts/windows/native-process.ps1',
     'scripts/windows/query-scoring.ps1', 'scripts/windows/recall-strategy.ps1',
     'scripts/windows/select-model.ps1', 'scripts/windows/start-backend.ps1',

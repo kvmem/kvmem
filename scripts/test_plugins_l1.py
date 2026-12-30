@@ -727,6 +727,112 @@ class TestKVMemPluginsL1(unittest.TestCase):
             gateway.stop()
             upstream.close()
 
+    def test_skydive_kvdive_passthrough_preserves_prefill_stream_and_cache_key(self):
+        """Skydive / KV-Dive requests (prefill_only, kv_pin, kv_priority=interrupt/background,
+        or dive-* lanes) must bypass L1 buffering & rewriting verbatim, while slow-brain
+        requests with huge tool outputs still compact and preserve X-KV-Cache-Key."""
+        seen: list[dict] = []
+
+        def handler(body):
+            seen.append(body)
+            if body.get("prefill_only"):
+                return {"status": "ok", "prefill_ms": 12, "cached_tokens": 1024}
+            if body.get("stream"):
+                return [{"id": "cmpl-sky", "choices": [{"index": 0, "delta": {"content": '{"action":"launch"}'}, "finish_reason": "stop"}]}]
+            return {
+                "id": "cmpl-sky",
+                "object": "chat.completion",
+                "model": body.get("model", "qwen4"),
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": '{"action":"click","target_id":101}'},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 10},
+            }
+
+        upstream = _MockUpstreamServer(handler)
+        plugin = LiveCompactL1Plugin(kvmem_budget=32768, kvmem_budget_guard=False, adaptive_l1=False)
+        gateway = PluginGateway(
+            listen_host="127.0.0.1",
+            listen_port=find_free_loopback_port(),
+            upstream_url=upstream.url,
+            runner=PluginRunner([plugin]),
+        )
+        gateway.start()
+        try:
+            base = f"http://127.0.0.1:{gateway.listen_port}"
+            huge_tool = "\n".join(f"line {i}: {'x' * 110}" for i in range(180))
+
+            # 1) prefill_only=True must passthrough without rewriting or virtual tools
+            c1, h1, r1 = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "qwen4",
+                    "prefill_only": True,
+                    "kv_priority": "background",
+                    "prompt_cache_key": "dive-compact",
+                    "messages": [
+                        {"role": "user", "content": "snapshot"},
+                        {"role": "tool", "tool_call_id": "t1", "name": "uia", "content": huge_tool},
+                    ],
+                },
+            )
+            self.assertEqual(c1, 200)
+            self.assertEqual(h1.get("X-KVMem-Plugin-Mode"), "skydive-prefill-only")
+            self.assertEqual(r1.get("status"), "ok")
+            self.assertEqual(seen[-1]["messages"][1]["content"], huge_tool)
+            self.assertNotIn("tools", seen[-1])
+
+            # 2) kv_pin=True + stream=True must NOT force stream=False (raw SSE passthrough)
+            c2, h2, raw_sse = _http_raw(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "qwen4",
+                    "kv_pin": True,
+                    "stream": True,
+                    "prompt_cache_key": "dive-fast",
+                    "messages": [{"role": "user", "content": "open terminal"}],
+                },
+            )
+            self.assertEqual(c2, 200)
+            self.assertEqual(h2.get("X-KVMem-Plugin-Mode"), "skydive-kv-pin")
+            self.assertIn("data:", raw_sse)
+            self.assertTrue(seen[-1].get("stream"))
+
+            # 3) dive-* lane via X-KV-Cache-Key header also bypasses cleanly
+            c3, h3, _ = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={"model": "qwen4", "messages": [{"role": "user", "content": "cancel"}]},
+                headers={"X-KV-Cache-Key": "dive-steer"},
+            )
+            self.assertEqual(c3, 200)
+            self.assertEqual(h3.get("X-KVMem-Plugin-Mode"), "skydive-lane-passthrough")
+
+            # 4) Non-Skydive slow-brain agent request STILL compacts normally!
+            c4, h4, _ = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "qwen4",
+                    "prompt_cache_key": "external-slow-worker",
+                    "messages": [
+                        {"role": "system", "content": "Coding agent"},
+                        {"role": "assistant", "content": None, "tool_calls": [{"id": "c_big", "type": "function", "function": {"name": "shell", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": "c_big", "name": "shell", "content": huge_tool},
+                    ],
+                },
+            )
+            self.assertEqual(c4, 200)
+            self.assertEqual(h4.get("X-KVMem-Plugin-Mode"), "live-compact-l1")
+            self.assertIn("live_compact_context", json.dumps(seen[-1].get("tools", [])))
+        finally:
+            gateway.stop()
+            upstream.close()
+
 
 if __name__ == "__main__":
     unittest.main()

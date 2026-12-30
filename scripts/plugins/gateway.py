@@ -266,11 +266,35 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
+    @staticmethod
+    def _skydive_passthrough_reason(headers: dict[str, str], body: dict[str, Any]) -> str | None:
+        """Bypass L1 buffering/rewriting for Skydive / KV-Dive full-duplex requests.
+        These require zero-buffering SSE, <1ms /v1/kv/interrupt, and unmodified pinned prefixes."""
+        if body.get("prefill_only"):
+            return "skydive-prefill-only"
+        if body.get("kv_pin"):
+            return "skydive-kv-pin"
+        prio = str(body.get("kv_priority") or "").strip().lower()
+        if prio in ("interrupt", "background"):
+            return f"skydive-priority-{prio}"
+        tenant = str(body.get("kv_tenant") or "").strip().lower()
+        if tenant in ("fast", "background"):
+            return f"skydive-tenant-{tenant}"
+        cache_key = str(body.get("prompt_cache_key") or body.get("promptCacheKey") or "").strip()
+        if not cache_key:
+            for hk, hv in headers.items():
+                if hk.lower() == "x-kv-cache-key":
+                    cache_key = str(hv or "").strip()
+                    break
+        if cache_key.lower().startswith("dive-"):
+            return "skydive-lane-passthrough"
+        return None
+
     def _handle_chat_completions(self) -> None:
         gateway: PluginGateway = self.server.gateway  # type: ignore[attr-defined]
         auth_headers = {
             k: v for k, v in self.headers.items()
-            if k.lower() in ("authorization", "x-api-key")
+            if k.lower() in ("authorization", "x-api-key", "x-kv-cache-key")
         }
         gateway.probe_props_once(auth_headers)
 
@@ -285,6 +309,18 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
             return
 
         session_id = derive_session_id(dict(self.headers.items()), body)
+        skydive_reason = self._skydive_passthrough_reason(dict(self.headers.items()), body)
+        if skydive_reason:
+            self._proxy_passthrough(
+                "POST",
+                "/v1/chat/completions",
+                raw_body,
+                extra_response_headers={
+                    "X-KVMem-Session-Id": session_id,
+                    "X-KVMem-Plugin-Mode": skydive_reason,
+                },
+            )
+            return
         model = str(body.get("model") or "kvmem-local")
         want_stream = bool(body.get("stream"))
         ctx: dict[str, Any] = {
