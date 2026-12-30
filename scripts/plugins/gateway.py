@@ -332,7 +332,23 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
             upstream_payload["messages"] = ctx["messages"]
             upstream_payload["stream"] = False
             if ctx["tools"]:
-                upstream_payload["tools"] = ctx["tools"]
+                if ctx["internal_round"] >= MAX_INTERNAL_TOOL_ROUNDS:
+                    # On the final allowed internal round, strip internal virtual tools so
+                    # the model cannot emit live_compact_context and leak it to the client.
+                    filtered_tools = [
+                        t for t in ctx["tools"]
+                        if not (
+                            isinstance(t, dict)
+                            and isinstance(t.get("function"), dict)
+                            and t["function"].get("name") == "live_compact_context"
+                        )
+                    ]
+                    if filtered_tools:
+                        upstream_payload["tools"] = filtered_tools
+                    else:
+                        upstream_payload.pop("tools", None)
+                else:
+                    upstream_payload["tools"] = ctx["tools"]
 
             status, result, ctype = self._call_upstream_json("/v1/chat/completions", upstream_payload, auth_headers)
             if status != 200 or not isinstance(result, dict):
@@ -352,9 +368,22 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
             assistant_msg = first.get("message") if isinstance(first.get("message"), dict) else {"role": "assistant", "content": ""}
             tool_calls = assistant_msg.get("tool_calls") if isinstance(assistant_msg.get("tool_calls"), list) else []
 
+            def _is_virtual_lc(tc: Any) -> bool:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                return isinstance(fn, dict) and fn.get("name") == "live_compact_context"
+
+            all_virtual = bool(tool_calls) and all(_is_virtual_lc(tc) for tc in tool_calls)
+            has_virtual = bool(tool_calls) and any(_is_virtual_lc(tc) for tc in tool_calls)
+            if has_virtual and not all_virtual:
+                # Parallel mixed tool calls (real client tools + virtual live_compact_context):
+                # strip the virtual calls before persisting/returning so client & session stay in sync.
+                real_only = [tc for tc in tool_calls if not _is_virtual_lc(tc)]
+                assistant_msg["tool_calls"] = real_only
+                tool_calls = real_only
+
             gateway.runner.after_response(ctx, assistant_msg, result.get("usage"))
 
-            if tool_calls and ctx["internal_round"] < MAX_INTERNAL_TOOL_ROUNDS:
+            if all_virtual and ctx["internal_round"] < MAX_INTERNAL_TOOL_ROUNDS:
                 handled_count = 0
                 had_error = False
                 for tc in tool_calls:
@@ -429,8 +458,17 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._dispatch("POST")
 
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch("OPTIONS")
 
 
 class PluginGateway:

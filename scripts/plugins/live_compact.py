@@ -184,9 +184,12 @@ def derive_session_id(headers: dict[str, str], body: dict[str, Any]) -> str:
         for msg in messages[:2]:
             if not isinstance(msg, dict):
                 continue
-            role = msg.get("role", "")
+            role = str(msg.get("role", ""))
             content = msg.get("content", "")
-            snippet = content[:256] if isinstance(content, str) else json.dumps(content, ensure_ascii=False)[:256]
+            raw = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            # Hash head + tail + length of the first 2 messages: stable across turns 1..N
+            # while avoiding collisions when coding-agent sessions share long identical headers.
+            snippet = f"{raw[:4096]}|{raw[-512:]}|len={len(raw)}"
             parts.append(f"{role}:{snippet}")
     seed = "|".join(parts) or "default"
     return "kv-" + hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -325,14 +328,18 @@ def _scan_json_anomalies(raw_text: str) -> list[str]:
             if len(findings) >= 5:
                 break
             item = items[idx]
+            id_key = "id"
             id_val = None
             for cand in ("name", "id", "cluster_id", "service", "key", "host", "endpoint"):
                 if cand in item:
+                    id_key = cand
                     id_val = item[cand]
                     break
             if id_val is None:
                 id_val = next((v for v in item.values() if isinstance(v, str)), f"#{idx}")
-            findings.append(f"  [json-outlier @ {path or 'root'}[{idx}] ({id_val})] {', '.join(diffs)}")
+            findings.append(
+                f"  [json-outlier @ {path or 'root'}[{idx}] {id_key}={json.dumps(id_val, ensure_ascii=False)}] {', '.join(diffs)}"
+            )
     return findings
 
 

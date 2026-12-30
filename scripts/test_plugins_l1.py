@@ -521,6 +521,199 @@ class TestKVMemPluginsL1(unittest.TestCase):
             gateway.stop()
             upstream.close()
 
+    def test_protocol_edge_cases_cors_mixed_tools_final_round_sse_concurrency(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1) Session ID stability across turns & no collision on long shared preamble
+        from plugins.live_compact import derive_session_id
+        shared_sys = "SYS_PREAMBLE " + ("A" * 600)
+        shared_env = "<env>os=linux repo=kvmem " + ("B" * 400) + "</env>\n"
+        sid_a1 = derive_session_id({}, {"messages": [{"role": "system", "content": shared_sys}, {"role": "user", "content": shared_env + "Task A"}]})
+        sid_a2 = derive_session_id({}, {"messages": [{"role": "system", "content": shared_sys}, {"role": "user", "content": shared_env + "Task A"}, {"role": "assistant", "content": "working"}]})
+        sid_b1 = derive_session_id({}, {"messages": [{"role": "system", "content": shared_sys}, {"role": "user", "content": shared_env + "Task B"}]})
+        self.assertEqual(sid_a1, sid_a2)
+        self.assertNotEqual(sid_a1, sid_b1)
+
+        # 2) Mock upstream supporting OPTIONS, mixed parallel tool calls, final-round tool strip,
+        #    active-L1 synthetic SSE, malformed args, and concurrent requests.
+        round_tools_seen: list[list[str]] = []
+
+        def handler(body):
+            msgs = body["messages"]
+            tools = body.get("tools") or []
+            tool_names = [t.get("function", {}).get("name", "") for t in tools if isinstance(t, dict)]
+            tag = msgs[0]["content"]
+
+            if tag == "FINAL_ROUND_TEST":
+                round_tools_seen.append(tool_names)
+                if "live_compact_context" in tool_names:
+                    return {
+                        "id": "cmpl-loop",
+                        "object": "chat.completion",
+                        "model": body["model"],
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [{
+                                    "id": f"lc_{len(round_tools_seen)}",
+                                    "type": "function",
+                                    "function": {"name": "live_compact_context", "arguments": json.dumps({"action": "read", "target": "ingress:big1", "offset": 1, "limit": 5})},
+                                }],
+                            },
+                            "finish_reason": "tool_calls",
+                        }],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 10},
+                    }
+                return {
+                    "id": "cmpl-done",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Final answer without virtual tool"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 520, "completion_tokens": 10},
+                }
+
+            if tag == "MIXED_TOOL_TEST":
+                return {
+                    "id": "cmpl-mixed",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {"id": "real_1", "type": "function", "function": {"name": "search", "arguments": "{\"query\":\"foo\"}"}},
+                                {"id": "virt_1", "type": "function", "function": {"name": "live_compact_context", "arguments": "{\"action\":\"grep_all\",\"query\":\"foo\"}"}},
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {"prompt_tokens": 600, "completion_tokens": 20},
+                }
+
+            # Default echo for synthetic SSE & concurrency
+            return {
+                "id": "cmpl-echo",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"OK:{tag}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 400, "completion_tokens": 8, "prompt_cache_hit_tokens": 200},
+            }
+
+        upstream = _MockUpstreamServer(handler)
+        # Patch mock server to reply 204 to OPTIONS
+        def _do_options(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        upstream.server.RequestHandlerClass.do_OPTIONS = _do_options
+
+        plugin = LiveCompactL1Plugin(kvmem_budget=32768, kvmem_budget_guard=False, adaptive_l1=True)
+        gateway = PluginGateway(
+            listen_host="127.0.0.1",
+            listen_port=find_free_loopback_port(),
+            upstream_url=upstream.url,
+            runner=PluginRunner([plugin]),
+        )
+        gateway.start()
+        try:
+            base = f"http://127.0.0.1:{gateway.listen_port}"
+            big_text = "\n".join(f"INFO line {i}: {'y' * 80}" for i in range(400))
+
+            # A) CORS OPTIONS preflight must succeed (204), not 501
+            code, hdrs, _ = _http_raw(base + "/v1/chat/completions", method="OPTIONS")
+            self.assertEqual(code, 204)
+            self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
+
+            # B) Final internal round must strip live_compact_context so it can never leak
+            code, _, resp = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "test",
+                    "messages": [
+                        {"role": "system", "content": "FINAL_ROUND_TEST"},
+                        {"role": "assistant", "content": None, "tool_calls": [{"id": "big1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": "big1", "name": "bash", "content": big_text},
+                    ],
+                },
+                headers={"X-Session-Id": "sess-final-round"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "Final answer without virtual tool")
+            self.assertEqual(len(round_tools_seen), 4)  # rounds 0, 1, 2 had virtual tool; round 3 stripped it
+            self.assertIn("live_compact_context", round_tools_seen[0])
+            self.assertNotIn("live_compact_context", round_tools_seen[-1])
+
+            # C) Mixed parallel tool calls must strip virtual live_compact_context cleanly
+            code, _, resp_m = _http_json(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "test",
+                    "tools": [{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}],
+                    "messages": [
+                        {"role": "system", "content": "MIXED_TOOL_TEST"},
+                        {"role": "assistant", "content": None, "tool_calls": [{"id": "big2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": "big2", "name": "bash", "content": big_text},
+                    ],
+                },
+                headers={"X-Session-Id": "sess-mixed"},
+            )
+            self.assertEqual(code, 200)
+            returned_tcs = resp_m["choices"][0]["message"]["tool_calls"]
+            self.assertEqual([tc["function"]["name"] for tc in returned_tcs], ["search"])
+
+            # D) Active L1 with stream=True must return valid OpenAI synthetic SSE chunks + [DONE]
+            code, hdrs, sse = _http_raw(
+                base + "/v1/chat/completions",
+                method="POST",
+                payload={
+                    "model": "test",
+                    "stream": True,
+                    "messages": [
+                        {"role": "system", "content": "SSE_ACTIVE"},
+                        {"role": "assistant", "content": None, "tool_calls": [{"id": "big3", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": "big3", "name": "bash", "content": big_text},
+                    ],
+                },
+                headers={"X-Session-Id": "sess-sse-active"},
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("text/event-stream", hdrs.get("Content-Type", ""))
+            self.assertIn("OK:SSE_ACTIVE", sse)
+            self.assertIn("data: [DONE]", sse)
+
+            # E) 6 concurrent sessions hitting gateway in parallel without cross-talk or race errors
+            def _worker(idx: int) -> str:
+                c, _, r = _http_json(
+                    base + "/v1/chat/completions",
+                    method="POST",
+                    payload={
+                        "model": "test",
+                        "messages": [
+                            {"role": "system", "content": f"CONC_{idx}"},
+                            {"role": "assistant", "content": None, "tool_calls": [{"id": f"c_{idx}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                            {"role": "tool", "tool_call_id": f"c_{idx}", "name": "bash", "content": big_text + f"\nNEEDLE_{idx}"},
+                        ],
+                    },
+                    headers={"X-Session-Id": f"sess-conc-{idx}"},
+                )
+                self.assertEqual(c, 200)
+                return r["choices"][0]["message"]["content"]
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                outs = list(pool.map(_worker, range(6)))
+            self.assertEqual(outs, [f"OK:CONC_{i}" for i in range(6)])
+        finally:
+            gateway.stop()
+            upstream.close()
+
 
 if __name__ == "__main__":
     unittest.main()
