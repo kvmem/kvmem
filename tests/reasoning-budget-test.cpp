@@ -1,4 +1,5 @@
 #include "kvmem-chat-sampling.h"
+#include "kvmem-spec.h"
 #include "kvmem/thinking_budget.hpp"
 #include "kvmem/reasoning_loop.hpp"
 #include "reasoning-budget.h"
@@ -277,10 +278,111 @@ static void test_effective_budget_and_loop_detector() {
     }
 }
 
+static void test_spec_restore_replay_plan() {
+    // 1. Drafting predicate: only draft when draft is empty AND not replaying.
+    CHECK(kvmem_spec_should_draft(true, false));
+    CHECK(!kvmem_spec_should_draft(true, true));
+    CHECK(!kvmem_spec_should_draft(false, false));
+    CHECK(!kvmem_spec_should_draft(false, true));
+
+    // 2. Normal rejection (non-EOG): replay draft keeps all ids including bonus.
+    {
+        std::vector<llama_token> ids = {101, 202};
+        std::vector<llama_token> draft;
+        const bool replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, false, draft);
+        CHECK(replay_has_bonus);
+        CHECK(draft.size() == 2 && draft[0] == 101 && draft[1] == 202);
+        CHECK(!kvmem_spec_should_draft(draft.empty(), true));
+    }
+
+    // 3. Single EOG on non-empty draft (e.g. draft=[X], sampled=[EOG]):
+    //    must strip EOG -> empty replay draft, skip re-drafting while replaying,
+    //    and terminate in 1 replay round without looping on restore.
+    {
+        constexpr llama_token kEog = 2;
+        std::vector<llama_token> draft = {99};
+        bool replaying = false;
+        bool replay_has_bonus = false;
+        bool has_eos = false;
+        int rounds = 0, restores = 0, fallback_rounds = 0, verify_steps = 0;
+        std::size_t accepted_tokens = 0;
+
+        while (!has_eos && rounds < 4) {
+            if (kvmem_spec_should_draft(draft.empty(), replaying)) {
+                draft = {99};
+            }
+            const std::size_t n_draft = draft.size();
+            std::vector<llama_token> ids = {kEog};
+            ++rounds;
+            if (draft.empty()) ++fallback_rounds;
+            const bool trailing_eog = !ids.empty() && ids.back() == kEog;
+            const bool restore = !ids.empty() && (ids.size() - 1 < n_draft);
+            if (restore) {
+                ++restores;
+                replaying = true;
+                replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft);
+                CHECK(!replay_has_bonus && draft.empty());
+                continue;
+            }
+            const std::size_t accepted = ids.size() - 1 - (replay_has_bonus && ids.size() > 1 ? 1 : 0);
+            accepted_tokens += accepted;
+            if (n_draft > 0) ++verify_steps;
+            replaying = false;
+            replay_has_bonus = false;
+            has_eos = trailing_eog;
+            draft.clear();
+        }
+        CHECK(has_eos && rounds == 2 && restores == 1 && fallback_rounds == 1 && verify_steps == 0);
+        CHECK(accepted_tokens == 0);
+        CHECK(rounds - verify_steps - fallback_rounds - restores == 0);
+    }
+
+    // 4. Multi-token accept + trailing EOG (draft=[D0, D1, D2], sampled=[D0, EOG]):
+    //    must strip EOG -> replay_draft=[D0] (replay_has_bonus=false), commit on
+    //    replay with exact accepted_tokens=1 and zero uncommitted rounds.
+    {
+        constexpr llama_token kEog = 2;
+        std::vector<llama_token> draft = {10, 20, 30};
+        bool replaying = false;
+        bool replay_has_bonus = false;
+        bool has_eos = false;
+        int rounds = 0, restores = 0, fallback_rounds = 0, verify_steps = 0;
+        std::size_t accepted_tokens = 0;
+
+        while (!has_eos && rounds < 4) {
+            CHECK(!kvmem_spec_should_draft(draft.empty(), replaying));
+            const std::size_t n_draft = draft.size();
+            std::vector<llama_token> ids = {10, kEog};
+            ++rounds;
+            if (draft.empty()) ++fallback_rounds;
+            const bool trailing_eog = !ids.empty() && ids.back() == kEog;
+            const bool restore = !ids.empty() && (ids.size() - 1 < n_draft);
+            if (restore) {
+                ++restores;
+                replaying = true;
+                replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft);
+                CHECK(!replay_has_bonus && draft.size() == 1 && draft[0] == 10);
+                continue;
+            }
+            const std::size_t accepted = ids.size() - 1 - (replay_has_bonus && ids.size() > 1 ? 1 : 0);
+            accepted_tokens += accepted;
+            if (n_draft > 0) ++verify_steps;
+            replaying = false;
+            replay_has_bonus = false;
+            has_eos = trailing_eog;
+            draft.clear();
+        }
+        CHECK(has_eos && rounds == 2 && restores == 1 && fallback_rounds == 0 && verify_steps == 1);
+        CHECK(accepted_tokens == 1);
+        CHECK(rounds - verify_steps - fallback_rounds - restores == 0);
+    }
+}
+
 int main() {
     test_request_validation();
     test_prefill_and_rollback();
     test_transition_forced_sequence_and_total_budget();
     test_effective_budget_and_loop_detector();
+    test_spec_restore_replay_plan();
     std::puts("reasoning budget, transition forcing, auto-reserve and loop detector tests PASS");
 }
