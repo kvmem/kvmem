@@ -429,6 +429,7 @@ kvmem_spec_gen_stats kvmem_spec_generate(
     const auto generation_start = ggml_time_us();
     bool replaying = false;
     bool replay_has_bonus = false;
+    std::vector<llama_token> replay_eog_ids;
     st.accepted_per_position.resize(std::max(0, sess.spec_params.speculative.draft.n_max), 0);
 
     while (st.n_gen < n_predict && !has_eos) {
@@ -538,12 +539,17 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         const bool host_ckpt = sess.use_ckpt_tgt
                 || (sess.n_rs_tgt > 0 && n_draft > sess.n_rs_tgt);
         common_sampler_ptr smpl_save;
-        if (host_ckpt && n_draft > 0) {
+        if (host_ckpt && n_draft > 0 && replay_eog_ids.empty()) {
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
 
         std::vector<llama_token> ids;
-        if (!replaying && use_spec_rejection && !draft_q.empty() && draft_q.size() == draft.size()) {
+        if (!replay_eog_ids.empty()) {
+            // Replay of an already-sampled EOG termination: honor the exact
+            // sequence from the prior rejection/normal sampler without re-sampling.
+            ids = std::move(replay_eog_ids);
+            replay_eog_ids.clear();
+        } else if (!replaying && use_spec_rejection && !draft_q.empty() && draft_q.size() == draft.size()) {
             std::vector<int> idxs(draft.size() + 1);
             for (size_t i = 0; i < idxs.size(); ++i) {
                 idxs[i] = (int) i;
@@ -575,7 +581,7 @@ kvmem_spec_gen_stats kvmem_spec_generate(
             replaying = true;
             draft_q.clear();
             llama_kvmem_decode_mean_discard();
-            replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft);
+            replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft, replay_eog_ids);
             ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
             if (mem_tgt) {

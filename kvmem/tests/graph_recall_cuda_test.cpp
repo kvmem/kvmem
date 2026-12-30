@@ -125,8 +125,8 @@ int main() {
             }
 
             // Confirm the default (and negative-env fallback) cap is 64 MiB (not 192 MiB
-            // or wrapped UINT64_MAX): after sink/recent exclusion, 132 enabled blocks *
-            // 64 layers * 4096 * 2 B = 66 MiB > 64 MiB.
+            // or wrapped UINT64_MAX): after sink/recent exclusion, 134 enabled blocks *
+            // 64 layers * 4096 * 2 B = 67 MiB > 64 MiB.
             {
                 constexpr uint32_t cap_layers=64, cap_blocks=136, cap_dim=64, cap_kvheads=64, cap_qheads=64;
                 constexpr uint32_t cap_kw=cap_kvheads*cap_dim, cap_qw=cap_qheads*cap_dim;

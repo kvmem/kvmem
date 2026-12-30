@@ -129,18 +129,23 @@ inline bool kvmem_spec_should_draft(bool draft_empty, bool replaying) {
 }
 
 // Plan the next verification draft after a host-checkpoint restore.
-// Excludes a trailing EOG token so EOG termination replays cleanly without
-// re-triggering restore; returns true iff replay_draft ends with a replayed
-// bonus token (which must be subtracted from accepted_tokens on commit).
+// When the batch ended with EOG, preserves the accepted+EOG sequence in
+// `replay_eog_ids` so the replay round rebuilds KV without re-sampling
+// (preserving probabilistic rejection sampling), while setting `replay_draft`
+// to the non-EOG prefix. Returns true iff `replay_draft` ends with a replayed
+// non-EOG bonus token (subtracted from accepted_tokens on commit).
 inline bool kvmem_spec_prepare_restore_replay(
         std::vector<llama_token> & ids,
         bool trailing_eog,
-        std::vector<llama_token> & replay_draft) {
-    replay_draft = std::move(ids);
-    if (trailing_eog && !replay_draft.empty()) {
-        replay_draft.pop_back();
+        std::vector<llama_token> & replay_draft,
+        std::vector<llama_token> & replay_eog_ids) {
+    if (trailing_eog && !ids.empty()) {
+        replay_eog_ids = std::move(ids);
+        replay_draft.assign(replay_eog_ids.begin(), replay_eog_ids.end() - 1);
         return false;
     }
+    replay_eog_ids.clear();
+    replay_draft = std::move(ids);
     return !replay_draft.empty();
 }
 

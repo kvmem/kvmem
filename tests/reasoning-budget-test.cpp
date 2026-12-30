@@ -285,34 +285,50 @@ static void test_spec_restore_replay_plan() {
     CHECK(!kvmem_spec_should_draft(false, false));
     CHECK(!kvmem_spec_should_draft(false, true));
 
-    // 2. Normal rejection (non-EOG): replay draft keeps all ids including bonus.
+    // 2. Normal rejection (non-EOG): replay draft keeps all ids including bonus;
+    //    replay_eog_ids remains empty so the replay round re-verifies normally.
     {
         std::vector<llama_token> ids = {101, 202};
         std::vector<llama_token> draft;
-        const bool replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, false, draft);
+        std::vector<llama_token> replay_eog_ids = {999};
+        const bool replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, false, draft, replay_eog_ids);
         CHECK(replay_has_bonus);
+        CHECK(replay_eog_ids.empty());
         CHECK(draft.size() == 2 && draft[0] == 101 && draft[1] == 202);
         CHECK(!kvmem_spec_should_draft(draft.empty(), true));
     }
 
-    // 3. Single EOG on non-empty draft (e.g. draft=[X], sampled=[EOG]):
-    //    must strip EOG -> empty replay draft, skip re-drafting while replaying,
-    //    and terminate in 1 replay round without looping on restore.
+    // 3. Single EOG on non-empty draft (e.g. draft=[X], rejection-sampled=[EOG]):
+    //    must preserve [EOG] in replay_eog_ids, set replay_draft=[], skip both
+    //    re-drafting and re-sampling on replay (even if a plain sampler would emit
+    //    a non-EOG token), and terminate cleanly in 2 rounds with uncommitted==0.
     {
         constexpr llama_token kEog = 2;
         std::vector<llama_token> draft = {99};
+        std::vector<llama_token> replay_eog_ids;
         bool replaying = false;
         bool replay_has_bonus = false;
         bool has_eos = false;
-        int rounds = 0, restores = 0, fallback_rounds = 0, verify_steps = 0;
+        int rounds = 0, restores = 0, fallback_rounds = 0, verify_steps = 0, sampler_calls = 0;
         std::size_t accepted_tokens = 0;
+        std::vector<llama_token> committed;
 
         while (!has_eos && rounds < 4) {
             if (kvmem_spec_should_draft(draft.empty(), replaying)) {
                 draft = {99};
             }
             const std::size_t n_draft = draft.size();
-            std::vector<llama_token> ids = {kEog};
+            std::vector<llama_token> ids;
+            if (!replay_eog_ids.empty()) {
+                ids = std::move(replay_eog_ids);
+                replay_eog_ids.clear();
+            } else {
+                ++sampler_calls;
+                // Round 1 (rejection sampler) yields [EOG]; if called a second time
+                // on replay, return a non-EOG token to prove replay never re-samples.
+                ids = (sampler_calls == 1) ? std::vector<llama_token>{kEog}
+                                           : std::vector<llama_token>{555};
+            }
             ++rounds;
             if (draft.empty()) ++fallback_rounds;
             const bool trailing_eog = !ids.empty() && ids.back() == kEog;
@@ -320,39 +336,54 @@ static void test_spec_restore_replay_plan() {
             if (restore) {
                 ++restores;
                 replaying = true;
-                replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft);
+                replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft, replay_eog_ids);
                 CHECK(!replay_has_bonus && draft.empty());
+                CHECK(replay_eog_ids.size() == 1 && replay_eog_ids[0] == kEog);
                 continue;
             }
+            CHECK(ids.size() == n_draft + 1);
             const std::size_t accepted = ids.size() - 1 - (replay_has_bonus && ids.size() > 1 ? 1 : 0);
             accepted_tokens += accepted;
             if (n_draft > 0) ++verify_steps;
             replaying = false;
             replay_has_bonus = false;
+            committed = ids;
             has_eos = trailing_eog;
             draft.clear();
         }
         CHECK(has_eos && rounds == 2 && restores == 1 && fallback_rounds == 1 && verify_steps == 0);
+        CHECK(sampler_calls == 1);
+        CHECK(committed.size() == 1 && committed[0] == kEog);
         CHECK(accepted_tokens == 0);
         CHECK(rounds - verify_steps - fallback_rounds - restores == 0);
     }
 
-    // 4. Multi-token accept + trailing EOG (draft=[D0, D1, D2], sampled=[D0, EOG]):
-    //    must strip EOG -> replay_draft=[D0] (replay_has_bonus=false), commit on
-    //    replay with exact accepted_tokens=1 and zero uncommitted rounds.
+    // 4. Multi-token accept + trailing EOG (draft=[D0, D1, D2], rejection-sampled=[D0, EOG]):
+    //    must preserve [D0, EOG] in replay_eog_ids, replay_draft=[D0], skip re-sampling
+    //    on replay, commit [D0, EOG] with exact accepted_tokens=1 and uncommitted==0.
     {
         constexpr llama_token kEog = 2;
         std::vector<llama_token> draft = {10, 20, 30};
+        std::vector<llama_token> replay_eog_ids;
         bool replaying = false;
         bool replay_has_bonus = false;
         bool has_eos = false;
-        int rounds = 0, restores = 0, fallback_rounds = 0, verify_steps = 0;
+        int rounds = 0, restores = 0, fallback_rounds = 0, verify_steps = 0, sampler_calls = 0;
         std::size_t accepted_tokens = 0;
+        std::vector<llama_token> committed;
 
         while (!has_eos && rounds < 4) {
             CHECK(!kvmem_spec_should_draft(draft.empty(), replaying));
             const std::size_t n_draft = draft.size();
-            std::vector<llama_token> ids = {10, kEog};
+            std::vector<llama_token> ids;
+            if (!replay_eog_ids.empty()) {
+                ids = std::move(replay_eog_ids);
+                replay_eog_ids.clear();
+            } else {
+                ++sampler_calls;
+                ids = (sampler_calls == 1) ? std::vector<llama_token>{10, kEog}
+                                           : std::vector<llama_token>{10, 777};
+            }
             ++rounds;
             if (draft.empty()) ++fallback_rounds;
             const bool trailing_eog = !ids.empty() && ids.back() == kEog;
@@ -360,19 +391,24 @@ static void test_spec_restore_replay_plan() {
             if (restore) {
                 ++restores;
                 replaying = true;
-                replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft);
+                replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft, replay_eog_ids);
                 CHECK(!replay_has_bonus && draft.size() == 1 && draft[0] == 10);
+                CHECK(replay_eog_ids.size() == 2 && replay_eog_ids[0] == 10 && replay_eog_ids[1] == kEog);
                 continue;
             }
+            CHECK(ids.size() == n_draft + 1);
             const std::size_t accepted = ids.size() - 1 - (replay_has_bonus && ids.size() > 1 ? 1 : 0);
             accepted_tokens += accepted;
             if (n_draft > 0) ++verify_steps;
             replaying = false;
             replay_has_bonus = false;
+            committed = ids;
             has_eos = trailing_eog;
             draft.clear();
         }
         CHECK(has_eos && rounds == 2 && restores == 1 && fallback_rounds == 0 && verify_steps == 1);
+        CHECK(sampler_calls == 1);
+        CHECK(committed.size() == 2 && committed[0] == 10 && committed[1] == kEog);
         CHECK(accepted_tokens == 1);
         CHECK(rounds - verify_steps - fallback_rounds - restores == 0);
     }
