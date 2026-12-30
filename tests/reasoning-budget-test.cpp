@@ -101,6 +101,22 @@ static void test_request_validation() {
     CHECK(kvmem_chat_reasoning_budget_supported(sp, false, err));
     sp.reasoning_budget_start = {10}; sp.reasoning_budget_end = {{11}}; sp.reasoning_budget_forced = {11};
     CHECK(kvmem_chat_reasoning_budget_supported(sp, true, err));
+
+    // Per-request kvmem.reasoning_loop_guard override (default OFF unless enabled).
+    for (bool initial : {false, true}) {
+        bool enabled = initial;
+        err.clear();
+        CHECK(kvmem_chat_reasoning_loop_guard_override(json::object(), enabled, err) && enabled == initial);
+        CHECK(kvmem_chat_reasoning_loop_guard_override({{"reasoning_loop_guard", nullptr}}, enabled, err) && enabled == initial);
+        CHECK(kvmem_chat_reasoning_loop_guard_override({{"reasoning_loop_guard", true}}, enabled, err) && enabled);
+        CHECK(kvmem_chat_reasoning_loop_guard_override({{"reasoning_loop_guard", false}}, enabled, err) && !enabled);
+        for (const json bad : {json(1), json(0), json("true"), json::array(), json::object()}) {
+            bool keep = initial;
+            err.clear();
+            CHECK(!kvmem_chat_reasoning_loop_guard_override({{"reasoning_loop_guard", bad}}, keep, err));
+            CHECK(keep == initial && !err.empty());
+        }
+    }
 }
 
 static void test_transition_forced_sequence_and_total_budget() {
@@ -159,34 +175,105 @@ static void test_effective_budget_and_loop_detector() {
     CHECK(kvmem::resolve_effective_thinking_budget(-1, 16, 1, 512) == -1);     // skips tiny 16-token probe
     CHECK(kvmem::resolve_effective_thinking_budget(-1, 900, 6, 0) == -1);      // opt-out disables auto-reserve
 
-    // 2. Periodic tail loop detection.
+    // 2. Bounded O(1) conservative periodic-tail loop detector.
+    static_assert(sizeof(kvmem::ReasoningLoopDetector) <= 4096,
+                  "ReasoningLoopDetector must remain fixed-size O(1) memory");
+    CHECK(kvmem::ReasoningLoopDetector::kTailBufferCapacity == 512);
+    CHECK(kvmem::ReasoningLoopDetector::kTailMinTokens == 256);
+    CHECK(kvmem::ReasoningLoopDetector::kTailMaxPeriod == 128);
+    CHECK(kvmem::ReasoningLoopDetector::kTailMinCycles == 4);
+
+    // 2a. Negative cases: long verbatim prompt quotes (translation/code review),
+    // repeated 116-token passages with interleaved analysis, and structured tables
+    // must NEVER trigger false positives.
     {
         kvmem::ReasoningLoopDetector det;
-        bool fired = false;
-        for (int rep = 0; rep < 20 && !fired; ++rep) {
-            for (int32_t tok : {101, 102, 103, 104, 105, 106}) {
-                if (det.push(tok)) { fired = true; break; }
-            }
+        // 4096-token verbatim prompt quote (unique tokens).
+        for (int32_t i = 0; i < 4096; ++i) {
+            CHECK(!det.push(10000 + i));
         }
-        CHECK(fired && std::string(det.reason()) == "periodic_tail");
+        CHECK(!det.triggered() && det.thinking_tokens() == 4096);
+
+        // 3x repeated 116-token passage interleaved with 76-token unique analysis.
+        det.reset_thinking();
+        CHECK(det.thinking_tokens() == 0 && !det.triggered());
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int32_t i = 0; i < 116; ++i) CHECK(!det.push(2000 + i));
+            for (int32_t i = 0; i < 76; ++i) CHECK(!det.push(3000 + rep * 1000 + i));
+        }
+        CHECK(!det.triggered());
+
+        // Structured table / JSON list with repeated boilerplate & incrementing IDs.
+        det.reset_thinking();
+        for (int32_t row = 0; row < 40; ++row) {
+            for (int32_t tok : {501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514}) {
+                CHECK(!det.push(tok));
+            }
+            CHECK(!det.push(90000 + row)); // unique row identifier
+        }
+        CHECK(!det.triggered());
+
+        // Exact repetition with period > kTailMaxPeriod (p = 129) must NOT trigger.
+        det.reset_thinking();
+        for (int rep = 0; rep < 5; ++rep) {
+            for (int32_t i = 0; i < 129; ++i) CHECK(!det.push(4000 + i));
+        }
+        CHECK(!det.triggered());
     }
 
-    // 3. Verbatim prompt-copy detection inside thinking.
-    {
-        std::vector<int32_t> prompt;
-        for (int32_t i = 0; i < 400; ++i) prompt.push_back(1000 + i);
+    // 2b. Positive cases across periods 1, 2, 6, 16, 64, 128: must NOT fire before
+    // span = max(256, 4 * p), and MUST fire cleanly at the first check interval >= span.
+    for (std::size_t p : {std::size_t(1), std::size_t(2), std::size_t(6),
+                          std::size_t(16), std::size_t(64), std::size_t(128)}) {
         kvmem::ReasoningLoopDetector det;
-        det.index_prompt(prompt.data(), prompt.size());
-        // Short 32-token quote must NOT trigger.
-        for (int i = 0; i < 32; ++i) CHECK(!det.push(prompt[i]));
-        // Normal unique thinking must NOT trigger.
-        for (int i = 0; i < 200; ++i) CHECK(!det.push(5000 + i));
-        // Long verbatim copy of 224 prompt tokens MUST trigger.
+        const std::size_t span = std::max(kvmem::ReasoningLoopDetector::kTailMinTokens,
+                                          p * kvmem::ReasoningLoopDetector::kTailMinCycles);
+        const std::size_t expected_fire =
+            ((span + kvmem::ReasoningLoopDetector::kCheckInterval - 1) /
+             kvmem::ReasoningLoopDetector::kCheckInterval) *
+            kvmem::ReasoningLoopDetector::kCheckInterval;
         bool fired = false;
-        for (int i = 0; i < 224 && !fired; ++i) {
-            if (det.push(prompt[50 + i])) fired = true;
+        std::size_t fired_at = 0;
+        for (std::size_t step = 1; step <= expected_fire + 32; ++step) {
+            const int32_t tok = static_cast<int32_t>(7000 + ((step - 1) % p));
+            if (det.push(tok)) {
+                fired = true;
+                fired_at = step;
+                break;
+            }
         }
-        CHECK(fired && std::string(det.reason()) == "prompt_copy");
+        CHECK(fired && fired_at == expected_fire);
+        CHECK(det.triggered() && std::string(det.reason()) == "periodic_tail");
+        CHECK(det.thinking_tokens() == expected_fire);
+        // Subsequent pushes after trigger stay latched and return false.
+        CHECK(!det.push(7000));
+    }
+
+    // 2c. Ring-buffer wrap-around past 512 tokens + reset_thinking() isolation.
+    {
+        kvmem::ReasoningLoopDetector det;
+        for (int32_t i = 0; i < 1000; ++i) CHECK(!det.push(50000 + i));
+        bool fired = false;
+        for (std::size_t i = 0; i < 600 && !fired; ++i) {
+            if (det.push(static_cast<int32_t>(8000 + (i % 128)))) fired = true;
+        }
+        CHECK(fired && std::string(det.reason()) == "periodic_tail");
+        CHECK(det.thinking_tokens() >= 1000 + 512);
+
+        // Resetting clears stale periodic tail so a fresh short block never false-fires.
+        det.reset_thinking();
+        CHECK(!det.triggered() && det.thinking_tokens() == 0 && std::string(det.reason()).empty());
+        for (int i = 0; i < 240; ++i) CHECK(!det.push(8000)); // < 256 threshold
+        CHECK(!det.triggered());
+    }
+
+    // 2d. 64K non-repeating thinking tokens stay O(1) memory and never trigger.
+    {
+        kvmem::ReasoningLoopDetector det;
+        for (int32_t i = 0; i < 65536; ++i) {
+            CHECK(!det.push(100000 + i));
+        }
+        CHECK(!det.triggered() && det.thinking_tokens() == 65536);
     }
 }
 

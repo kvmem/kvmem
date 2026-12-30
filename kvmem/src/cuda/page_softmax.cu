@@ -12,6 +12,7 @@
 #include <math_constants.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -44,7 +45,31 @@ struct Buffer {
         if (data) cudaFree(data);
         data = next; capacity = bytes;
     }
-    ~Buffer() { if (data && !borrowed) cudaFree(data); }
+    void release() noexcept {
+        if (data && !borrowed) {
+            (void)cudaFree(data);
+            data = nullptr;
+            capacity = 0;
+        }
+    }
+    // Non-throwing growth for optional caches (e.g. GPU Mean-K reservoir):
+    // frees the previous allocation before requesting the larger buffer to
+    // avoid transient 1.5-2x VRAM spikes, and clears sticky CUDA errors on OOM.
+    bool try_reserve(size_t bytes) noexcept {
+        if (bytes <= capacity) return true;
+        if (borrowed) return false;
+        release();
+        void* next = nullptr;
+        const cudaError_t err = cudaMalloc(&next, bytes);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        data = next;
+        capacity = bytes;
+        return true;
+    }
+    ~Buffer() { release(); }
 };
 constexpr size_t logits_limit=64u<<20;
 std::array<size_t,5> planned_sizes(uint32_t blocks,uint32_t heads,uint32_t kvheads,uint32_t dim) {
@@ -195,7 +220,7 @@ struct PageSoftmaxCuda::Impl {
     // resident in GPU VRAM (bounded by reservoir_limit_bytes, default 64 MiB)
     // while full K/V pages remain in HostKvStorage RAM/SSD. Only newly-added or
     // growing tail blocks are packed & uploaded H2D on subsequent retrievals.
-    size_t reservoir_limit_bytes = 192ull << 20;
+    size_t reservoir_limit_bytes = 64ull << 20;
     const RawKvStore* res_keys = nullptr;
     uint64_t res_epoch = 0;
     uint32_t res_layers = 0;
@@ -211,10 +236,14 @@ struct PageSoftmaxCuda::Impl {
     }
     explicit Impl(int device):device(device) {
         if (const char* env = std::getenv("KVMEM_KEY_RESERVOIR_MIB")) {
-            char* end = nullptr;
-            const unsigned long long mib = std::strtoull(env, &end, 10);
-            if (end && end != env && *end == '\0') {
-                reservoir_limit_bytes = static_cast<size_t>(mib) << 20;
+            if (env[0] >= '0' && env[0] <= '9') {
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long mib = std::strtoull(env, &end, 10);
+                if (end && end != env && *end == '\0' && errno != ERANGE &&
+                    mib <= ((std::numeric_limits<size_t>::max)() >> 20)) {
+                    reservoir_limit_bytes = static_cast<size_t>(mib) << 20;
+                }
             }
         }
         DeviceBinding binding(device);
@@ -340,40 +369,56 @@ std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, Pa
     }
 
     // Decide whether the GPU Mean-K Key Reservoir can hold [q.layers, stride_blocks, kw] FP16.
+    // On tight VRAM, try_reserve() fails non-fatally and falls back to the uncached w.means path.
     const size_t layer_bytes = blocks * kw * sizeof(half);
-    const size_t min_reservoir_bytes = size_t(q.layers) * layer_bytes;
-    const bool use_reservoir = !w.means.borrowed && w.reservoir_limit_bytes > 0 &&
-                               min_reservoir_bytes <= w.reservoir_limit_bytes;
+    bool use_reservoir = !w.means.borrowed && w.reservoir_limit_bytes > 0 &&
+                         layer_bytes > 0 &&
+                         size_t(q.layers) <= w.reservoir_limit_bytes / layer_bytes;
     if (use_reservoir) {
         const uint64_t epoch = keys.mean_epoch();
-        const bool meta_ok = (w.res_keys == &keys && w.res_epoch == epoch &&
+        const bool meta_ok = (w.reservoir.data != nullptr &&
+                              w.res_keys == &keys && w.res_epoch == epoch &&
                               w.res_layers == q.layers && w.res_kw == kw &&
                               w.res_block_tokens == keys.config().block_tokens &&
                               blocks <= w.res_stride_blocks);
         if (!meta_ok) {
-            size_t new_stride = std::max<size_t>(blocks, 256);
-            while (new_stride < blocks) new_stride *= 2;
-            const size_t max_stride = w.reservoir_limit_bytes / (size_t(q.layers) * kw * sizeof(half));
-            new_stride = std::min(new_stride, max_stride);
-            w.reservoir.reserve(size_t(q.layers) * new_stride * kw * sizeof(half));
-            w.res_keys = &keys;
-            w.res_epoch = epoch;
-            w.res_layers = q.layers;
-            w.res_kw = kw;
-            w.res_block_tokens = keys.config().block_tokens;
-            w.res_stride_blocks = new_stride;
-            w.res_block_ids.assign(new_stride, UINT32_MAX);
-            w.res_cached_tokens.assign(size_t(q.layers) * new_stride, UINT32_MAX);
+            const size_t per_block_all_layers = size_t(q.layers) * kw * sizeof(half);
+            const size_t max_stride = w.reservoir_limit_bytes / per_block_all_layers;
+            size_t new_stride = 256;
+            while (new_stride < blocks && new_stride < max_stride) {
+                new_stride = new_stride <= max_stride / 2 ? new_stride * 2 : max_stride;
+            }
+            new_stride = std::min(std::max(new_stride, blocks), max_stride);
+            const size_t req_bytes = new_stride * per_block_all_layers;
+            if (!w.reservoir.try_reserve(req_bytes)) {
+                w.reset_reservoir();
+                use_reservoir = false;
+            } else {
+                w.res_keys = &keys;
+                w.res_epoch = epoch;
+                w.res_layers = q.layers;
+                w.res_kw = kw;
+                w.res_block_tokens = keys.config().block_tokens;
+                w.res_stride_blocks = new_stride;
+                w.res_block_ids.assign(new_stride, UINT32_MAX);
+                w.res_cached_tokens.assign(size_t(q.layers) * new_stride, UINT32_MAX);
+            }
         }
-        // Invalidate any slot whose block_id changed (e.g., different score_mask window).
-        for (size_t j = 0; j < blocks; ++j) {
-            if (w.res_block_ids[j] != enabled_bids[j]) {
-                w.res_block_ids[j] = enabled_bids[j];
-                for (uint32_t l = 0; l < q.layers; ++l) {
-                    w.res_cached_tokens[size_t(l) * w.res_stride_blocks + j] = UINT32_MAX;
+        if (use_reservoir) {
+            // Invalidate any slot whose block_id changed (e.g., different score_mask window).
+            for (size_t j = 0; j < blocks; ++j) {
+                if (w.res_block_ids[j] != enabled_bids[j]) {
+                    w.res_block_ids[j] = enabled_bids[j];
+                    for (uint32_t l = 0; l < q.layers; ++l) {
+                        w.res_cached_tokens[size_t(l) * w.res_stride_blocks + j] = UINT32_MAX;
+                    }
                 }
             }
         }
+    } else if (w.reservoir.data) {
+        // Release an idle reservoir once context grows beyond reservoir_limit_bytes.
+        w.reservoir.release();
+        w.reset_reservoir();
     }
 
     std::vector<uint16_t> host_means(use_reservoir ? 0 : blocks*kw), host_query(size_t(batch)*qw);

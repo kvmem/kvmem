@@ -244,7 +244,8 @@ static void print_usage(const char * argv0) {
             "                            N>0 force </think> after N think tokens (default -1)\n"
             "  --reasoning-budget-message MSG  injected before forced </think> (default none)\n"
             "  --thinking-answer-reserve N  min tokens reserved for answer inside max_tokens (default 512; 0 disables)\n"
-            "  --no-reasoning-loop-guard  disable thinking repetition/prompt-copy loop breaker\n"
+            "  --reasoning-loop-guard     enable conservative thinking periodic-tail loop breaker (default off)\n"
+            "  --no-reasoning-loop-guard  disable thinking periodic-tail loop breaker (default)\n"
             "  --webui                    serve bundled chat UI (default on)\n",
             argv0);
 }
@@ -287,7 +288,7 @@ struct ServerState : LlamaEngineState {
     int reasoning_budget_default = -1;
     std::string reasoning_budget_message;
     int thinking_answer_reserve_default = kvmem::kDefaultThinkingAnswerReserve;
-    bool reasoning_loop_guard_default = true;
+    bool reasoning_loop_guard_default = false;
 };
 
 struct StreamIo;
@@ -367,7 +368,7 @@ struct ChatRequest {
     int reasoning_budget_tokens = -1;
     std::string reasoning_budget_message;
     int answer_reserve_tokens = kvmem::kDefaultThinkingAnswerReserve;
-    bool reasoning_loop_guard = true;
+    bool reasoning_loop_guard = false;
 };
 
 static common_json nlohmann_to_common(const json & j) {
@@ -960,12 +961,8 @@ static bool parse_chat_request(const json & body, ChatRequest & out, std::string
             }
             out.answer_reserve_tokens = static_cast<int>(val);
         }
-        if (k.contains("reasoning_loop_guard") && !k["reasoning_loop_guard"].is_null()) {
-            if (!k["reasoning_loop_guard"].is_boolean()) {
-                err = "kvmem.reasoning_loop_guard must be a boolean";
-                return false;
-            }
-            out.reasoning_loop_guard = k["reasoning_loop_guard"].get<bool>();
+        if (!kvmem_chat_reasoning_loop_guard_override(k, out.reasoning_loop_guard, err)) {
+            return false;
         }
     }
     try {
@@ -1298,8 +1295,6 @@ int main(int argc, char ** argv) {
             st.reasoning_budget_message = need(arg);
         } else if (eq(arg, "--thinking-answer-reserve")) {
             st.thinking_answer_reserve_default = kvmem_cli_int(arg, need(arg), 0);
-        } else if (eq(arg, "--no-reasoning-loop-guard")) {
-            st.reasoning_loop_guard_default = false;
         } else {
             fprintf(stderr, "unknown flag: %s\n", arg);
             print_usage(argv[0]);
@@ -1333,6 +1328,7 @@ int main(int argc, char ** argv) {
     st.kparams.query_meanq_cosine = options.query_scorer == kvmem::QueryScorer::MeanQCosine;
     st.kparams.graph_alpha = options.graph_alpha;
     st.kparams.layerwise = options.recall_strategy == kvmem::RecallStrategy::Layerwise;
+    st.reasoning_loop_guard_default = options.reasoning_loop_guard;
     if (options.enabled) fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g\n",
         kvmem::query_scorer_name(options.query_scorer), options.score_agg ? "max" : "mean",
         int(options.lrfu),options.lrfu_lambda,options.lrfu_top_fraction,options.graph_alpha);
@@ -3003,9 +2999,6 @@ int main(int argc, char ** argv) {
                         bool hit_stop = false;
                         const bool loop_guard_active = reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
                         kvmem::ReasoningLoopDetector loop_detector;
-                        if (loop_guard_active) {
-                            loop_detector.index_prompt(toks.data(), toks.size());
-                        }
                         while ((int) gen.size() < max_tokens && !stopped) {
                             if (!stream_heartbeat(&io)) {
                                 aborted = true;
@@ -3294,9 +3287,6 @@ int main(int argc, char ** argv) {
         bool stopped = false;
         const bool loop_guard_active = cr.enable_thinking && cr.reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
         kvmem::ReasoningLoopDetector loop_detector;
-        if (loop_guard_active) {
-            loop_detector.index_prompt(toks.data(), toks.size());
-        }
         while ((int) gen.size() < cr.max_tokens && !stopped) {
             if (!stream_heartbeat(&io)) {
                 common_sampler_free(smpl);

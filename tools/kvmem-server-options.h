@@ -114,6 +114,7 @@ struct kvmem_server_options : kvmem::CliOptions {
     bool list_devices = false;
     bool metrics = false;
     bool reasoning_summary = true;
+    bool reasoning_loop_guard = false;
     kvmem_vision_residency vision_residency = kvmem_vision_residency::gpu;
     std::string device_names;
     int main_gpu = 0;
@@ -199,6 +200,10 @@ struct kvmem_server_options : kvmem::CliOptions {
             if (mode != "on" && mode != "off")
                 throw std::invalid_argument("--reasoning-summary requires on or off");
             reasoning_summary = mode == "on";
+        } else if (arg == "--reasoning-loop-guard") {
+            reasoning_loop_guard = true;
+        } else if (arg == "--no-reasoning-loop-guard") {
+            reasoning_loop_guard = false;
         } else if (arg == "--kvmem-conversations") {
             conversations = kvmem_cli_int(arg.c_str(), need(arg.c_str()), 1);
             legacy_conversations = true;

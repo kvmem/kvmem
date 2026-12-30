@@ -118,6 +118,7 @@ inline std::string kvmem_config_key(const char * raw) {
         {"--no-jinja", "--jinja"}, {"--no-mmproj-offload", "--mmproj-offload"},
         {"--chat-template-file", "--chat-template"}, {"--no-kvmem", "--kvmem"},
         {"--no-kvmem-lrfu", "--kvmem-lrfu"},
+        {"--no-reasoning-loop-guard", "--reasoning-loop-guard"},
         {"--kvmem-session-ram-gb", "--kvmem-conversations-gb"},
     };
     const auto it = aliases.find(arg);

@@ -421,9 +421,6 @@ kvmem_spec_gen_stats kvmem_spec_generate(
     const bool use_spec_rejection = sparams.temp > 0.0f && sess.spec_params.speculative.draft.probabilistic;
     const bool loop_guard_active = reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
     kvmem::ReasoningLoopDetector loop_detector;
-    if (loop_guard_active) {
-        loop_detector.index_prompt(prompt.data(), prompt.size());
-    }
     std::vector<uint8_t> driver_ckpt;
     common_prompt_checkpoint ckpt;
     bool has_eos = false;
@@ -450,43 +447,51 @@ kvmem_spec_gen_stats kvmem_spec_generate(
                     mem_tgt ? llama_memory_seq_pos_min(mem_tgt, seq_id) : 0,
                     mem_tgt ? llama_memory_seq_pos_max(mem_tgt, seq_id) : 0);
 
-            if (sess.use_ckpt_dft && ctx_dft) {
-                ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            }
-
             int n_draft_max = (int) llama_n_ctx(ctx_tgt) - n_past - 2;
             n_draft_max = std::min(n_draft_max, n_predict - st.n_gen - 1);
+            // When reasoning_loop_guard is explicitly enabled, verify 1 token at a time
+            // so the loop detector observes exact per-token thinking state transitions
+            // without batch-end boundary distortion (zero impact when default OFF).
+            if (loop_guard_active) {
+                n_draft_max = 0;
+            }
             n_draft_max = std::max(n_draft_max, 0);
 
-            auto & draft_params = common_speculative_get_draft_params(spec, seq_id);
             draft_q.clear();
-            draft_params = {};
-            draft_params.drafting = true;
-            draft_params.n_max = n_draft_max;
-            draft_params.pos0 = n_past + position_offset;
-            draft_params.id_last = id_last;
-            draft_params.prompt = &prompt_tgt;
-            draft_params.result = &draft;
-            draft_params.result_q = use_spec_rejection ? &draft_q : nullptr;
-            draft_params.temp = sparams.temp;
-            draft_params.seed = sparams.seed;
-            draft_params.n_past_logical = n_past;
-            common_speculative_draft(spec);
-            st.draft_tokens += draft.size();
-
-            const bool host_ckpt = sess.use_ckpt_tgt
-                    || (sess.n_rs_tgt > 0 && draft.size() > sess.n_rs_tgt);
-            if (!draft.empty() && host_ckpt) {
-                ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            }
-
-            if (ctx_dft) {
-                if (sess.use_ckpt_dft) {
-                    ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (n_draft_max > 0) {
+                if (sess.use_ckpt_dft && ctx_dft) {
+                    ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
-                llama_memory_t mem_dft = llama_get_memory(ctx_dft);
-                if (mem_dft) {
-                    llama_kvmem_remove_logical(ctx_dft, (llama_pos) ckpt.n_tokens, -1);
+
+                auto & draft_params = common_speculative_get_draft_params(spec, seq_id);
+                draft_params = {};
+                draft_params.drafting = true;
+                draft_params.n_max = n_draft_max;
+                draft_params.pos0 = n_past + position_offset;
+                draft_params.id_last = id_last;
+                draft_params.prompt = &prompt_tgt;
+                draft_params.result = &draft;
+                draft_params.result_q = use_spec_rejection ? &draft_q : nullptr;
+                draft_params.temp = sparams.temp;
+                draft_params.seed = sparams.seed;
+                draft_params.n_past_logical = n_past;
+                common_speculative_draft(spec);
+                st.draft_tokens += draft.size();
+
+                const bool host_ckpt = sess.use_ckpt_tgt
+                        || (sess.n_rs_tgt > 0 && draft.size() > sess.n_rs_tgt);
+                if (!draft.empty() && host_ckpt) {
+                    ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+
+                if (ctx_dft) {
+                    if (sess.use_ckpt_dft) {
+                        ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    }
+                    llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+                    if (mem_dft) {
+                        llama_kvmem_remove_logical(ctx_dft, (llama_pos) ckpt.n_tokens, -1);
+                    }
                 }
             }
         }
