@@ -3,9 +3,21 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
+
+namespace {
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+} // namespace
 
 int main() {
     try {
@@ -82,6 +94,117 @@ int main() {
             if(std::abs(mass-shape.rows)>shape.rows*2e-5) throw std::runtime_error("CUDA softmax mass was lost");
             std::cout<<"agg="<<int(aggregation)<<" pages="<<shape.blocks<<" rows="<<shape.rows<<" D="<<shape.dim
                 <<" worst_abs="<<worst<<" workspace="<<scorer.device_bytes()<<'\n';
+        }
+        // Verify split-residency GPU Mean-K Key Reservoir parity, epoch invalidation,
+        // and clean release/fallback when disabled or exceeding reservoir_limit_bytes.
+        {
+            constexpr uint32_t layers=2, kw=64, qw=128, dim=64, qheads=2, kvheads=1, rows=2;
+            kvmem::RawKvStore keys({layers,kw,0,4});
+            std::vector<float> key(kw);
+            for(uint32_t l=0;l<layers;++l) for(uint32_t b=0;b<32;++b) {
+                for(uint32_t d=0;d<kw;++d) key[d]=float(int((b*19+d*5+l*13)%97)-48)/16;
+                keys.write_layer_mean_sum(b*4,4,l,key.data());
+            }
+            std::vector<float> query(size_t(layers)*rows*qw);
+            for(size_t d=0;d<query.size();++d) query[d]=float(int((d*11)%113)-56)/32;
+            const uint32_t counts[]{rows,rows};
+            auto frame=kvmem::query_score_frame(32*4,4,8,1,1,{0,31});
+            kvmem::PageQueryView view{query.data(),counts,layers,rows,qheads,kvheads,dim};
+
+            set_env_var("KVMEM_KEY_RESERVOIR_MIB", "0");
+            kvmem::PageSoftmaxCuda disabled(0);
+            const auto off_scores=disabled.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+
+            // Invalid/negative/overflow env values must be ignored (keep 64 MiB default).
+            for (const char* bad_env : {"", "-1", "abc", "12abc", "999999999999999999999999999"}) {
+                set_env_var("KVMEM_KEY_RESERVOIR_MIB", bad_env);
+                kvmem::PageSoftmaxCuda fallback_default(0);
+                if (fallback_default.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean)!=off_scores ||
+                    fallback_default.device_bytes()<=disabled.device_bytes())
+                    throw std::runtime_error(std::string("invalid KVMEM_KEY_RESERVOIR_MIB not ignored: ")+bad_env);
+            }
+
+            // Confirm the default (and negative-env fallback) cap is 64 MiB (not 192 MiB
+            // or wrapped UINT64_MAX): after sink/recent exclusion, 134 enabled blocks *
+            // 64 layers * 4096 * 2 B = 67 MiB > 64 MiB.
+            {
+                constexpr uint32_t cap_layers=64, cap_blocks=136, cap_dim=64, cap_kvheads=64, cap_qheads=64;
+                constexpr uint32_t cap_kw=cap_kvheads*cap_dim, cap_qw=cap_qheads*cap_dim;
+                kvmem::RawKvStore cap_keys({cap_layers,cap_kw,0,4});
+                std::vector<float> cap_k(cap_kw, 0.25f);
+                for(uint32_t l=0;l<cap_layers;++l) for(uint32_t b=0;b<cap_blocks;++b) {
+                    cap_k[0]=float(int((b*7+l*3)%29)-14)/16.f;
+                    cap_keys.write_layer_mean_sum(b*4,4,l,cap_k.data());
+                }
+                std::vector<float> cap_q(size_t(cap_layers)*cap_qw, 0.125f);
+                std::vector<uint32_t> cap_counts(cap_layers, 1);
+                auto cap_frame=kvmem::query_score_frame(uint64_t(cap_blocks)*4,4,8,1,1,{0,cap_blocks-1});
+                kvmem::PageQueryView cap_view{cap_q.data(),cap_counts.data(),cap_layers,1,cap_qheads,cap_kvheads,cap_dim};
+
+                set_env_var("KVMEM_KEY_RESERVOIR_MIB", "0");
+                kvmem::PageSoftmaxCuda cap_off(0);
+                const auto cap_off_scores=cap_off.score(cap_keys,cap_view,cap_frame,kvmem::GqaScoreAggregation::Mean);
+
+                set_env_var("KVMEM_KEY_RESERVOIR_MIB", nullptr);
+                kvmem::PageSoftmaxCuda cap_def(0);
+                const auto cap_def_scores=cap_def.score(cap_keys,cap_view,cap_frame,kvmem::GqaScoreAggregation::Mean);
+                if (cap_def_scores!=cap_off_scores || cap_def.device_bytes()!=cap_off.device_bytes())
+                    throw std::runtime_error("default reservoir cap did not enforce 64 MiB limit");
+
+                set_env_var("KVMEM_KEY_RESERVOIR_MIB", "-1");
+                kvmem::PageSoftmaxCuda cap_neg(0);
+                const auto cap_neg_scores=cap_neg.score(cap_keys,cap_view,cap_frame,kvmem::GqaScoreAggregation::Mean);
+                if (cap_neg_scores!=cap_off_scores || cap_neg.device_bytes()!=cap_off.device_bytes())
+                    throw std::runtime_error("negative KVMEM_KEY_RESERVOIR_MIB bypassed 64 MiB limit");
+            }
+
+            set_env_var("KVMEM_KEY_RESERVOIR_MIB", "1");
+            kvmem::PageSoftmaxCuda capped(0);
+            const auto on_first=capped.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+            const auto on_hit=capped.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+            if (on_first!=off_scores || on_hit!=off_scores)
+                throw std::runtime_error("reservoir scores differ from uncached streaming path");
+            const size_t with_res_bytes=capped.device_bytes();
+            if (with_res_bytes<=disabled.device_bytes())
+                throw std::runtime_error("expected reservoir to allocate under 1 MiB cap");
+
+            // Epoch mutation (truncate + rewrite) must invalidate cached reservoir entries.
+            keys.truncate_to(16*4);
+            for(uint32_t l=0;l<layers;++l) for(uint32_t b=16;b<32;++b) {
+                for(uint32_t d=0;d<kw;++d) key[d]=float(int((b*23+d*3+l*7)%89)-44)/16;
+                keys.write_layer_mean_sum(b*4,4,l,key.data());
+            }
+            const auto after_mut_on=capped.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+            const auto after_mut_off=disabled.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+            if (after_mut_on!=after_mut_off)
+                throw std::runtime_error("reservoir failed to invalidate after mean_epoch mutation");
+
+            // Exceeding the 1 MiB cap must release the idle reservoir BEFORE required
+            // workspace growth and fall back cleanly to uncached streaming.
+            constexpr uint32_t big_blocks=8192; // 8192 * 2 layers * 64 * 2 B = 2 MiB > 1 MiB cap
+            kvmem::RawKvStore big_keys({layers,kw,0,4});
+            for(uint32_t l=0;l<layers;++l) for(uint32_t b=0;b<big_blocks;++b) {
+                for(uint32_t d=0;d<kw;++d) key[d]=float(int((b*7+d*13+l*5)%83)-41)/16;
+                big_keys.write_layer_mean_sum(b*4,4,l,key.data());
+            }
+            auto big_frame=kvmem::query_score_frame(uint64_t(big_blocks)*4,4,8,1,1,{0,big_blocks-1});
+            const auto big_capped=capped.score(big_keys,view,big_frame,kvmem::GqaScoreAggregation::Mean);
+            const auto big_disabled=disabled.score(big_keys,view,big_frame,kvmem::GqaScoreAggregation::Mean);
+            if (big_capped!=big_disabled)
+                throw std::runtime_error("cap-exceeded reservoir fallback differs from uncached path");
+            if (capped.device_bytes()!=disabled.device_bytes())
+                throw std::runtime_error("idle reservoir was not released after exceeding cap");
+
+            // Shrinking back below the cap must cleanly re-enable and repopulate the reservoir.
+            const auto reenabled_first=capped.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+            const auto reenabled_hit=capped.score(keys,view,frame,kvmem::GqaScoreAggregation::Mean);
+            if (reenabled_first!=after_mut_off || reenabled_hit!=after_mut_off)
+                throw std::runtime_error("reservoir parity failed after shrinking back under cap");
+            if (capped.device_bytes()<=disabled.device_bytes())
+                throw std::runtime_error("reservoir failed to re-allocate after shrinking back under cap");
+
+            set_env_var("KVMEM_KEY_RESERVOIR_MIB", nullptr);
+            std::cout<<"reservoir parity, 64 MiB default cap, epoch invalidation, release and re-enable passed\n";
         }
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

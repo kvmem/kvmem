@@ -121,6 +121,34 @@ struct kvmem_spec_gen_stats {
     }
 };
 
+// Plan whether a speculative verification step should generate a fresh draft.
+// Replaying rounds verify the already-prepared replay draft (which may be empty
+// when a trailing EOG token was stripped on host-checkpoint restore).
+inline bool kvmem_spec_should_draft(bool draft_empty, bool replaying) {
+    return draft_empty && !replaying;
+}
+
+// Plan the next verification draft after a host-checkpoint restore.
+// When the batch ended with EOG, preserves the accepted+EOG sequence in
+// `replay_eog_ids` so the replay round rebuilds KV without re-sampling
+// (preserving probabilistic rejection sampling), while setting `replay_draft`
+// to the non-EOG prefix. Returns true iff `replay_draft` ends with a replayed
+// non-EOG bonus token (subtracted from accepted_tokens on commit).
+inline bool kvmem_spec_prepare_restore_replay(
+        std::vector<llama_token> & ids,
+        bool trailing_eog,
+        std::vector<llama_token> & replay_draft,
+        std::vector<llama_token> & replay_eog_ids) {
+    if (trailing_eog && !ids.empty()) {
+        replay_eog_ids = std::move(ids);
+        replay_draft.assign(replay_eog_ids.begin(), replay_eog_ids.end() - 1);
+        return false;
+    }
+    replay_eog_ids.clear();
+    replay_draft = std::move(ids);
+    return !replay_draft.empty();
+}
+
 // `prompt` is the full prompt; the last token is id_last and must not already
 // be in the target KV (same contract as llama.cpp speculative-simple).
 kvmem_spec_gen_stats kvmem_spec_generate(
@@ -145,4 +173,4 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         kvmem_spec_on_token on_token,
         const std::function<bool()> & abort = {},
         llama_pos position_offset = 0,
-        bool reasoning_loop_guard = true);
+        bool reasoning_loop_guard = false);

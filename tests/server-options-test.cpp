@@ -27,6 +27,17 @@ int main() {
         for (const char * mode : {"", "auto", "0", "false", "--metrics"})
             rejects([&] { summary(mode); });
     }
+    // Reasoning loop guard defaults OFF (opt-in via --reasoning-loop-guard;
+    // --no-reasoning-loop-guard preserved as backward-compatible alias).
+    {
+        kvmem_server_options opt;
+        check(!opt.reasoning_loop_guard);
+        check(opt.parse("--reasoning-loop-guard", [&](const char *) { return ""; }));
+        check(opt.reasoning_loop_guard);
+        check(opt.parse("--no-reasoning-loop-guard", [&](const char *) { return ""; }));
+        check(!opt.reasoning_loop_guard);
+        check(kvmem_config_key("--no-reasoning-loop-guard") == "--reasoning-loop-guard");
+    }
     // Vision residency options: gpu (default), cpu, and dynamic (on-demand GPU encode, 0 GiB idle VRAM).
     {
         kvmem_server_options vopt;
