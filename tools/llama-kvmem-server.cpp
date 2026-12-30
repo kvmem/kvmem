@@ -2101,6 +2101,18 @@ int main(int argc, char ** argv) {
         };
         res.set_content(j.dump(), "application/json");
     });
+    svr.Get("/v1/kv/capabilities", [&](const httplib::Request &, httplib::Response & res) {
+        json j = {
+            {"codesign_version", 0},
+            {"kv_pin_native", bool(lane_conversations)},
+            {"features", lane_conversations ? json::array({"kv_pin_native"}) : json::array()},
+            {"max_context", llama_n_ctx(st.ctx)},
+            {"kvmem_budget", st.kparams.budget},
+            {"kvmem_sparse_paging", st.kparams.enabled},
+            {"vision_available", st.vision != nullptr},
+        };
+        res.set_content(j.dump(), "application/json");
+    });
 
     // Diagnostic: dump each /v1/responses request, and the Chat Completions body
     // it converts to, into $KVMEM_DBG_DIR. A client whose request this server
@@ -2425,8 +2437,11 @@ int main(int argc, char ** argv) {
             }
         }
         auto operation = std::make_shared<kvmem_lane_conversations::operation>();
+        operation->kv_pin = body.contains("kv_pin") && body["kv_pin"].is_boolean() && body["kv_pin"].get<bool>();
+        operation->skip_checkpoint = body.contains("strata_checkpoint") && body["strata_checkpoint"].is_boolean() && !body["strata_checkpoint"].get<bool>();
+        const bool discover_shared = !operation->skip_checkpoint && (!cr.msgs.empty() && cr.msgs.back().role == "user");
         size_t prepare_begin = lane_conversations
-            ? lane_conversations->preview(*parsed_prompt, cr.conversation_id, body.value("cache_reset", false), cache_reference, !cr.msgs.empty() && cr.msgs.back().role == "user") : 0;
+            ? lane_conversations->preview(*parsed_prompt, cr.conversation_id, body.value("cache_reset", false), cache_reference, discover_shared) : 0;
         std::shared_ptr<kvmem_lane_pool::lease> lease;
         try {
             for (;;) {
@@ -2434,7 +2449,7 @@ int main(int argc, char ** argv) {
                 monitor.update(monitor_id, {{"status", "queued"}});
                 lease = lane_pool.acquire(ticket, cancelled, [&](const std::vector<bool> & busy, bool reserve) {
                     if (lane_conversations) return lane_conversations->select(*parsed_prompt, cr.conversation_id,
-                            body.value("cache_reset", false), busy, reserve, *operation, !cr.msgs.empty() && cr.msgs.back().role == "user");
+                            body.value("cache_reset", false), busy, reserve, *operation, discover_shared);
                     for (size_t lane = 0; lane < busy.size(); ++lane) if (!busy[lane]) return (int)lane;
                     return -1;
                 });
@@ -2485,7 +2500,8 @@ int main(int argc, char ** argv) {
         kvmem_diag("KVMEM_TRACE graph_messages spans=%zu structured=%zu\n",graph_messages.size(),inputs.messages.size());
         llama_kvmem_set_graph_messages(graph_messages);
         st.mm_root_boundary = !inputs.messages.empty() && inputs.messages.front().role == "system" && !graph_messages.empty()
-            ? graph_messages.front().end : 0;
+            ? graph_messages.front().end : llama_driver_system_root_boundary(st, inputs, formatted, *parsed_prompt);
+        if (st.mm_root_boundary > 0) kvmem_diag("KVMEM_TRACE mm_root_boundary=%llu\n", (unsigned long long) st.mm_root_boundary);
         st.mm_tail_boundary = graph_messages.size() >= 2 ? graph_messages[graph_messages.size()-2].begin : 0;
         st.history_input_end = uint32_t(toks.size());
         if (!formatted.generation_prompt.empty() &&
