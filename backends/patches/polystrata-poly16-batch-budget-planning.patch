@@ -1,0 +1,437 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 9dc1a96673a4561e8bfa5a61767240630d517a46..6307728cba37c280b9346dc94696ccafab675ed4 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -3910,6 +3910,42 @@ void Engine::copy_seq(int from, int to) {
+ }
+ 
+ #ifdef STRATA_KVMEM
++// kv_alloc reserves each KV buffer independently. In particular Q8 codes
++// and scales each round to a whole number of device pages in every slot.
++uint64_t Engine::kvmem_batch_reservation(uint64_t rows) const {
++    const uint64_t unit = vmm_ ? grain_ : 1;
++    uint64_t bytes = 0;
++    for (const Buf& b : bufs_) {
++        if (!b.per) continue;
++        const uint64_t size = ((rows + b.per - 1) / b.per) * b.bytes;
++        bytes += ((size + unit - 1) / unit) * unit;
++    }
++    return bytes * sequences();
++}
++
++// The measured auxiliary total includes fixed workspaces (e.g. query scoring).
++// Replace only the allocations whose dimensions change with the candidate.
++uint64_t Engine::kvmem_budget_capacity(uint64_t room, uint64_t record) const {
++    const size_t block = opt_.memory.block_tokens;
++    const size_t loaded = cache_capacity();
++    const uint64_t variable = kvmem_capture_size(loaded).device_bytes();
++    if (variable > kvmem_aux_device_bytes()) throw std::logic_error("KVMem capture exceeds auxiliary ledger");
++    const uint64_t fixed = kvmem_aux_device_bytes() - variable;
++    if (room <= fixed || !record) return 0;
++    uint64_t lo = 0, hi = std::min<uint64_t>(max_context() / block, (room - fixed) / record);
++    while (lo < hi) {
++        const uint64_t mid = (lo + hi + 1) / 2;
++        const size_t rows = size_t(mid * block);
++        uint64_t kv = mid * record;
++        if (sequences() > 1) kv = std::max(kv, kvmem_batch_reservation(rows));
++        if (kv <= room - fixed && kvmem_capture_size(rows).device_bytes() <= room - fixed - kv)
++            lo = mid;
++        else
++            hi = mid - 1;
++    }
++    return lo * block;
++}
++
+ uint64_t Engine::logical_memory_payload_bytes() const {
+     std::vector<const KvmemMemory*> seen;
+     uint64_t total=0;
+@@ -11423,6 +11459,7 @@ void Engine::alloc() {
+     const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
+     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
+ #ifdef STRATA_KVMEM
++    read_limit_ = size_t(read_rows_);
+     if (opt_.memory.budget) read_rows_ = std::min(read_rows_, cache_capacity());
+ #endif
+     rec_n_ = recurrent_floats();
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 83ca72781d5463e52ab829c620f16f05cf6a4057..208bd6588cfe80e64e850e380c0d596855d8758a 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -511,6 +511,25 @@ struct StageKvCeiling {
+     size_t row_bytes = 0;           ///< bytes per KV row on this stage across all attention layers
+ };
+ 
++#ifdef STRATA_KVMEM
++// Device buffers allocated by init_memory() whose sizes depend on B+R.
++// Each allocation is charged independently, with the same minimum as dmalloc.
++struct KvmemCaptureSize {
++    size_t pages, samples, groups;
++    size_t stats_floats, stats_copies, feedback_copies;
++    bool page_positions = false;
++
++    size_t staged_rows = 0;  // Layerwise streams a bounded slice rather than all samples.
++    size_t mass_bytes() const { return (staged_rows ? staged_rows : samples) * pages * sizeof(float); }
++    uint64_t device_bytes() const {
++        const auto allocation = [](uint64_t bytes) { return bytes < 256 ? 256 : bytes; };
++        return stats_copies * allocation(stats_floats * sizeof(float)) +
++               feedback_copies * (allocation(samples * sizeof(int32_t)) + allocation(mass_bytes())) +
++               (page_positions ? allocation(pages * sizeof(int64_t)) : 0);
++    }
++};
++#endif
++
+ class Engine {
+ public:
+ #ifdef STRATA_KVMEM
+@@ -518,6 +537,8 @@ public:
+     KvmemMemory& memory() { return *memory_; }
+     void drain_sequence_capture(int s) const { if (auto* m = sequence_memory(s)) m->drain_capture(); }
+     uint64_t logical_memory_payload_bytes() const;
++    uint64_t kvmem_batch_reservation(uint64_t rows) const;
++    uint64_t kvmem_budget_capacity(uint64_t room, uint64_t record) const;
+     const KvmemOptions& memory_options() const { return opt_.memory; }
+     /// What init_memory() took on the card: KVMem's statistics, capture and scoring buffers, outside budget+reserve.
+     uint64_t kvmem_aux_device_bytes() const { return kvmem_aux_device_; }
+@@ -1084,6 +1105,10 @@ protected:
+     friend class KvmemMemory;
+     friend struct PolyLayerwise;
+     friend class KvmemTransfer;
++    size_t read_limit_ = 0;  // Before clipping to the currently loaded B+R.
++    virtual KvmemCaptureSize kvmem_capture_size(size_t) const {
++        throw std::logic_error("KVMem capture sizing is not wired for this architecture");
++    }
+     virtual void init_memory() { throw std::runtime_error("KVMem is not wired for this architecture"); }
+     virtual void clear_memory_capture() {}
+       virtual void prepare_memory_capture(const int32_t*,int) {}
+diff --git a/engine/src/poly/gemma4.cpp b/engine/src/poly/gemma4.cpp
+index 71e7c17cac4c0c1d619407d407e3b12afd78b8bb..f6c0949fa48c8033ff92937b46ddd6efe56f0c70 100644
+--- a/engine/src/poly/gemma4.cpp
++++ b/engine/src/poly/gemma4.cpp
+@@ -497,6 +497,13 @@ void Gemma4::assign_scratch() {
+ }
+ 
+ #ifdef STRATA_KVMEM
++KvmemCaptureSize Gemma4::kvmem_capture_size(size_t capacity) const {
++    const size_t block = opt_.memory.block_tokens;
++    const size_t pages = (capacity + block - 1) / block;
++    // Gemma's statistics are part of the model scratch, outside init_memory().
++    return {pages, (capacity + 31) / 32 + 8, 0, 0, 0, size_t(opt_.batch + 1)};
++}
++
+ void Gemma4::init_memory() {
+     std::vector<KvmemPlane> planes;
+     for (size_t il = 0; il < blocks_.size(); ++il)
+@@ -517,14 +524,15 @@ void Gemma4::init_memory() {
+     memory_qsums_=memory_ksums_+memory_groups_*n_attn_*n_kv_*head_dim_;
+     h_memory_stats_=h_memory_stats_all_+size_t(bound_)*memory_stats_stride_;
+     if(memory_feedback_.empty()) {
+-        memory_page_stride_=uint32_t((cache_capacity()+opt_.memory.block_tokens-1)/opt_.memory.block_tokens);
+-        const size_t samples=size_t((cache_capacity()+31)/32+8);
++        const auto capture_size = kvmem_capture_size(cache_capacity());
++        memory_page_stride_ = uint32_t(capture_size.pages);
++        const size_t samples = capture_size.samples;
+         memory_feedback_.resize(size_t(opt_.batch+1));
+         for(auto& capture:memory_feedback_) {
+             capture.config=static_cast<int64_t*>(dmalloc(7*sizeof(int64_t),"KVMem attention capture coordinates"));
+             capture.rows=static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t),"KVMem attention sample rows"));
+-            capture.mass=static_cast<float*>(dmalloc(samples*memory_page_stride_*sizeof(float),"KVMem sampled attention mass"));
+-            capture.host=static_cast<float*>(hmalloc(samples*memory_page_stride_*sizeof(float),"KVMem attention feedback staging"));
++            capture.mass=static_cast<float*>(dmalloc(capture_size.mass_bytes(),"KVMem sampled attention mass"));
++            capture.host=static_cast<float*>(hmalloc(capture_size.mass_bytes(),"KVMem attention feedback staging"));
+         }
+     }
+ }
+diff --git a/engine/src/poly/gemma4.hpp b/engine/src/poly/gemma4.hpp
+index 879e714ccc70a0964fb83021552ec757f8dfae15..88e63e15e691fa5ffcd04912535269f8fbf2f713 100644
+--- a/engine/src/poly/gemma4.hpp
++++ b/engine/src/poly/gemma4.hpp
+@@ -28,6 +28,7 @@ public:
+ 
+ protected:
+ #ifdef STRATA_KVMEM
++    KvmemCaptureSize kvmem_capture_size(size_t capacity) const override;
+     void init_memory() override;
+     void clear_memory_capture() override;
+     void prepare_memory_capture(const int32_t*,int) override;
+diff --git a/engine/src/poly/inkling2.cpp b/engine/src/poly/inkling2.cpp
+index bd50fed68627642a8cdce1fd81877bf5d551b0c6..ff30a508b09ecbe1c20ef166a0b4e9b2dd2c3c2d 100644
+--- a/engine/src/poly/inkling2.cpp
++++ b/engine/src/poly/inkling2.cpp
+@@ -2232,6 +2232,14 @@ void Inkling2::alloc_caches() {
+ }
+ 
+ #ifdef STRATA_KVMEM
++KvmemCaptureSize Inkling2::kvmem_capture_size(size_t capacity) const {
++    const size_t block = opt_.memory.block_tokens;
++    const size_t pages = (capacity + block - 1) / block;
++    const size_t groups = (std::min(capacity, read_limit_) + block - 1) / block + 1;
++    const size_t stats = size_t(memory_planes_) * (groups * n_kv_ + n_head_) * head_dim_;
++    return {pages, (capacity + 31) / 32 + 8, groups, stats, 2, 1, true};
++}
++
+ void Inkling2::init_memory() {
+     if (head_dim_ != 128 || n_rel_ != 16 || n_head_ != 3 * n_kv_)
+         throw std::runtime_error("KVMem Inkling 2 requires the Mini attention geometry");
+@@ -2249,18 +2257,18 @@ void Inkling2::init_memory() {
+     memory_planes_ = int(planes.size());
+     memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_);
+     if (!memory_pages_) {
+-        const size_t block = opt_.memory.block_tokens;
+-        memory_groups_ = int((size_t(read_rows_) + block - 1) / block + 1);
+-        memory_page_stride_ = int((size_t(cache_capacity()) + block - 1) / block);
+-        const size_t samples = (size_t(cache_capacity()) + 31) / 32 + 8;
+-        const size_t sums = size_t(memory_planes_) * (size_t(memory_groups_) * n_kv_ + n_head_) * head_dim_;
++        const auto capture_size = kvmem_capture_size(cache_capacity());
++        memory_groups_ = int(capture_size.groups);
++        memory_page_stride_ = int(capture_size.pages);
++        const size_t samples = capture_size.samples;
++        const size_t sums = capture_size.stats_floats;
+         memory_pages_ = static_cast<int64_t*>(dmalloc(size_t(memory_page_stride_)*sizeof(int64_t), "Inkling logical page positions"));
+         memory_config_ = static_cast<int64_t*>(dmalloc(7*sizeof(int64_t), "Inkling attention capture coordinates"));
+         memory_samples_ = static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t), "Inkling attention sample rows"));
+         memory_sums_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling attention statistics"));
+         memory_packed_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling packed statistics"));
+         h_memory_packed_ = static_cast<float*>(hmalloc(sums*sizeof(float), "Inkling attention statistics staging"));
+-        const size_t samples_size = samples * size_t(memory_page_stride_) * sizeof(float);
++        const size_t samples_size = capture_size.mass_bytes();
+         memory_mass_ = static_cast<float*>(dmalloc(samples_size, "Inkling attention feedback"));
+         h_memory_mass_ = static_cast<float*>(hmalloc(samples_size, "Inkling attention feedback staging"));
+         if (has_draft()) {
+diff --git a/engine/src/poly/inkling2.hpp b/engine/src/poly/inkling2.hpp
+index 35ef070cb0b21f0aab46f6021fc229abdcc49029..d8e8a55a5450250fffaab7034c9f0006fe7669fe 100644
+--- a/engine/src/poly/inkling2.hpp
++++ b/engine/src/poly/inkling2.hpp
+@@ -114,6 +114,7 @@ protected:
+     bool route_card(int il, int n, int32_t* ids, float* w) override;
+     void moe_shared(const Layer& L, int il, int n) override;
+ #ifdef STRATA_KVMEM
++    KvmemCaptureSize kvmem_capture_size(size_t capacity) const override;
+     void init_memory() override;
+     void clear_memory_capture() override;
+     void prepare_memory_capture(const int32_t* tokens, int n) override;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index a02fbf95782873162b194d4e3b15a1612cf629e2..d057e2ac43df0f93c927a394ac4b12605fd7a3c0 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -4565,42 +4565,51 @@ static int plan_kvmem_budget(Engine& engine, const Options& o) {
+     auto& mem = engine.memory();
+     const auto layout = mem.descriptor().layout;
+     const uint32_t block = m.block_tokens;
+-    const uint64_t record = layout.record_bytes, per_token = record / block;
++    // A budget step backs one block in the primary sequence and in every batch slot.
++    // Keep the wire format's per-token storage cost specific to one sequence.
++    const uint64_t record = uint64_t(layout.record_bytes) * engine.sequences();
++    const uint64_t per_token = layout.record_bytes / block;
+     const uint64_t payload = uint64_t((mem.capacity() + int(block) - 1) / int(block)) * record;
++    // Price the loaded window and every candidate on the same page boundaries.
++    const uint64_t reserved = engine.sequences() > 1
++        ? std::max(payload, engine.kvmem_batch_reservation(mem.capacity())) : payload;
+     const uint64_t aux = engine.kvmem_aux_device_bytes();
+     const uint64_t free_b = uint64_t(std::max<int64_t>(engine.vram_free_mib(), 0)) << 20;
+     const uint64_t arena = uint64_t(engine.cached_gib() * double(1ull << 30));
+     // What KVMem may use beside the arena as it was filled: the card's free VRAM and what its own caches hold now.
+-    const uint64_t envelope = free_b + payload + aux;
++    const uint64_t envelope = free_b + reserved + aux;
+     const uint64_t safety = std::max<uint64_t>(128ull << 20, envelope / 20);
+     const uint32_t context = uint32_t(engine.max_context());
+     const auto window_limit = strata::poly::PolyLayerwise::capacity_limit(mem);
+     const uint32_t minimum = kvmem::minimum_budget_for_keep_bands(block, int64_t(m.sink), int64_t(m.recent));
+     // The largest budget whose payload and buffers fit `room`: the capacity first, then the reserve the answers take.
+     const auto fit = [&](uint64_t room) -> uint32_t {
+-        if (room <= aux || per_token == 0) return 0;
+-        const uint64_t capacity = (room - aux) / per_token;
+-        if (capacity <= m.reserve) return 0;
+-        const uint64_t cap = window_limit > m.reserve ? window_limit - m.reserve : 0;
+-        return uint32_t(std::min<uint64_t>((capacity - m.reserve) / block * block, cap));
++        const uint64_t capacity = std::min<uint64_t>(engine.kvmem_budget_capacity(room, record),
++                                                     window_limit / block * block);
++        return capacity > m.reserve ? uint32_t(capacity - m.reserve) : 0;
+     };
+     // If the expert arena greedily filled VRAM down below `safety` (e.g. Windows DXGI with post-arena staging),
+     // the arena can yield the missing safety margin without shrinking an already-loaded KVMem budget.
+     const uint64_t arena_for_safety = free_b < safety ? std::min(arena, safety - free_b) : 0;
+     const uint64_t usable = envelope + arena_for_safety > safety ? envelope + arena_for_safety - safety : 0;
+     const uint32_t maximum = fit(usable);
+-    const uint32_t maximum_yield = fit(envelope + arena > safety ? envelope + arena - safety : 0);
+-    const bool available = payload + aux <= usable && m.budget >= minimum;
++    // If all experts yield, apply the same safety policy to the expanded envelope.
++    const uint64_t expanded = envelope + arena;
++    const uint64_t yield_safety = std::max<uint64_t>(128ull << 20, expanded / 20);
++    const uint32_t maximum_yield = fit(expanded > yield_safety ? expanded - yield_safety : 0);
++    const bool available = reserved + aux <= usable && m.budget >= minimum;
+     const auto planning_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
+     std::printf("KVMEM_BUDGET_PLAN {\"version\":1,\"available\":%d,\"budget\":%u,\"minimum_budget\":%u,"
+                 "\"maximum_budget\":%u,\"maximum_budget_arena_yields\":%u,\"reserve\":%u,\"prefill\":%d,"
+                 "\"context\":%u,\"concurrency\":%d,\"kv_storage\":\"%s\",\"payload_bytes_per_token\":%llu,"
+                 "\"available_bytes\":%llu,\"runtime_bytes\":%llu,\"safety_bytes\":%llu,\"arena_bytes\":%llu,"
++                "\"kv_padding_bytes\":%llu,\"arena_yield_safety_bytes\":%llu,"
+                 "\"dmtp\":%d,\"dmtp_bytes\":%llu,\"planning_us\":%llu}\n",
+                 int(available), m.budget, minimum, maximum, maximum_yield, m.reserve, o.prompt_batch, context,
+                 engine.sequences() - 1, layout.format.c_str(), (unsigned long long) per_token,
+-                (unsigned long long) envelope, (unsigned long long) (payload + aux), (unsigned long long) safety,
+-                (unsigned long long) arena, int(engine.dmtp_active()), (unsigned long long) engine.dmtp_vram_bytes(),
++                (unsigned long long) envelope, (unsigned long long) (reserved + aux), (unsigned long long) safety,
++                (unsigned long long) arena, (unsigned long long) (reserved - payload), (unsigned long long) yield_safety,
++                int(engine.dmtp_active()), (unsigned long long) engine.dmtp_vram_bytes(),
+                 (unsigned long long) planning_us);
+     std::fflush(stdout);
+     return 0;
+diff --git a/engine/src/poly/qwen35.cpp b/engine/src/poly/qwen35.cpp
+index eb604ba437947ca558211334878fb180d3e8df8f..00b2ccdc986e7e5269a17f01684decb0a226ef92 100644
+--- a/engine/src/poly/qwen35.cpp
++++ b/engine/src/poly/qwen35.cpp
+@@ -585,6 +585,14 @@ void Qwen35::assign_scratch() {
+ }
+ 
+ #ifdef STRATA_KVMEM
++KvmemCaptureSize Qwen35::kvmem_capture_size(size_t capacity) const {
++    const size_t block = opt_.memory.block_tokens;
++    const size_t pages = (capacity + block - 1) / block;
++    const size_t groups = capacity / block + 1;
++    const size_t stats = size_t(n_attn_) * head_dim_ * (groups * n_kv_ + n_head_) * (opt_.batch + 1);
++    return {pages, (capacity + 31) / 32 + 8, groups, stats, 1, size_t(opt_.batch + 1)};
++}
++
+ void Qwen35::init_memory() {
+     std::vector<KvmemPlane> planes;
+     for (size_t il = 0; il < blocks_.size(); ++il)
+@@ -595,10 +603,10 @@ void Qwen35::init_memory() {
+     if(memory_) memory_->rebind(std::move(planes));
+     else memory_ = std::make_shared<KvmemMemory>(*this,std::move(planes),n_head_,n_kv_,head_dim_);
+     if (!memory_stats_all_) {
+-        memory_groups_ = size_t(cache_capacity()) / opt_.memory.block_tokens + 1;
+-        const size_t key_count = memory_groups_ * n_attn_ * n_kv_ * head_dim_;
+-        memory_stats_stride_ = key_count + size_t(n_attn_) * n_head_ * head_dim_;
+-        const size_t bytes = memory_stats_stride_ * size_t(opt_.batch + 1) * sizeof(float);
++        const auto capture_size = kvmem_capture_size(cache_capacity());
++        memory_groups_ = capture_size.groups;
++        memory_stats_stride_ = capture_size.stats_floats / size_t(opt_.batch + 1);
++        const size_t bytes = capture_size.stats_floats * sizeof(float);
+         // Capture clears these before the forward pass can switch scratch layouts.
+         memory_stats_all_ = static_cast<float*>(dmalloc(bytes, "KVMem attention statistics"));
+         h_memory_stats_all_ = static_cast<float*>(hmalloc(bytes, "KVMem statistics staging"));
+@@ -610,14 +618,15 @@ void Qwen35::init_memory() {
+     memory_qsums_=memory_ksums_+memory_groups_*n_attn_*n_kv_*head_dim_;
+     h_memory_stats_=h_memory_stats_all_+size_t(bound_)*memory_stats_stride_;
+     if(memory_feedback_.empty()) {
+-        memory_page_stride_=uint32_t((cache_capacity()+opt_.memory.block_tokens-1)/opt_.memory.block_tokens);
+-        const size_t samples=size_t((cache_capacity()+31)/32+8);
++        const auto capture_size = kvmem_capture_size(cache_capacity());
++        memory_page_stride_ = uint32_t(capture_size.pages);
++        const size_t samples = capture_size.samples;
+         memory_feedback_.resize(size_t(opt_.batch+1));
+         for(auto& capture:memory_feedback_) {
+             capture.config=static_cast<int64_t*>(dmalloc(7*sizeof(int64_t),"KVMem attention capture coordinates"));
+             capture.rows=static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t),"KVMem attention sample rows"));
+-            capture.mass=static_cast<float*>(dmalloc(samples*memory_page_stride_*sizeof(float),"KVMem sampled attention mass"));
+-            capture.host=static_cast<float*>(hmalloc(samples*memory_page_stride_*sizeof(float),"KVMem attention feedback staging"));
++            capture.mass=static_cast<float*>(dmalloc(capture_size.mass_bytes(),"KVMem sampled attention mass"));
++            capture.host=static_cast<float*>(hmalloc(capture_size.mass_bytes(),"KVMem attention feedback staging"));
+         }
+     }
+ }
+diff --git a/engine/src/poly/qwen35.hpp b/engine/src/poly/qwen35.hpp
+index 3c4cdd991a3878b8018bf661a67816c3be71896c..a3da67433e2d9e641028ea25d84ff24d1360ea36 100644
+--- a/engine/src/poly/qwen35.hpp
++++ b/engine/src/poly/qwen35.hpp
+@@ -26,6 +26,7 @@ public:
+ 
+ protected:
+ #ifdef STRATA_KVMEM
++    KvmemCaptureSize kvmem_capture_size(size_t capacity) const override;
+     void init_memory() override;
+     void clear_memory_capture() override;
+     void prepare_memory_capture(const int32_t*,int) override;
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 72d677c65eb7573a9e756e5e852e873338b59723..2c82d2bed23fc1928271678b4876bfccf7efd894 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2899,6 +2899,23 @@ void Qwen4::assign_scratch() {
+ }
+ 
+ #ifdef STRATA_KVMEM
++KvmemCaptureSize Qwen4::kvmem_capture_size(size_t capacity) const {
++    const size_t block = opt_.memory.block_tokens;
++    const size_t pages = (capacity + block - 1) / block;
++    const size_t rows = std::min(capacity, std::max(read_limit_, size_t(opt_.window)));
++    const size_t groups = (rows + 2 * (block - 1)) / block + size_t(opt_.batch) * step_groups_;
++    const size_t stats = size_t(n_attn_) * head_dim_ * (groups * n_kv_ + size_t(opt_.batch + 1) * n_head_);
++    if (opt_.memory.layerwise()) {
++        const auto samples_for = [&](size_t n) {
++            return (n + 31) / 32 + n / std::max<size_t>(1, opt_.memory.reserve) + 2;
++        };
++        const size_t calls = samples_for(size_t(std::max(max_rows(), opt_.window)));
++        const size_t decode = size_t(std::max(1, n_attn_ - int(draft_))) * size_t(std::max(1, opt_.window));
++        return {pages, samples_for(rows) + size_t(opt_.batch), groups, stats, 1, 1, false, std::max(calls, decode)};
++    }
++    return {pages, (rows + 15) / 16 + size_t(opt_.batch), groups, stats, 1, 1};
++}
++
+ void Qwen4::init_memory() {
+     // The KV of a layer lives in its slot, and slots_[il] is that layer's only one while the loop is off: the
+     // option pass refuses the looped model under KVMem, and a bypassed guard must not bind a pass's slot silently.
+@@ -2940,12 +2957,10 @@ void Qwen4::init_memory() {
+         // at most two rows per slot, possibly straddling a block. Give each slot
+         // a fixed offset in every layer, with one shared tail for long reads.
+         // This keeps all addresses and pitches stable across graph replays.
+-        const size_t rows = std::min(cache_capacity(), std::max({max_read(), max_rows(), opt_.window}));
+-        const size_t block = opt_.memory.block_tokens;
+-        const size_t groups = (rows + 2 * (block - 1)) / block;
+-        memory_groups_ = groups + size_t(opt_.batch) * step_groups_;
++        const auto capture_size = kvmem_capture_size(cache_capacity());
++        memory_groups_ = capture_size.groups;
+         memory_stats_stride_ = step_groups_ * key;
+-        const size_t bytes = (memory_groups_ * n_attn_ * key + size_t(opt_.batch + 1) * query) * sizeof(float);
++        const size_t bytes = capture_size.stats_floats * sizeof(float);
+         memory_stats_all_ = static_cast<float*>(dmalloc(bytes, "KVMem attention statistics"));
+         h_memory_stats_all_ = static_cast<float*>(hmalloc(bytes, "KVMem statistics staging"));
+         if (opt_.batch > 0 && (!draft_ || opt_.batch_mtp)) {
+@@ -2976,20 +2991,19 @@ void Qwen4::init_memory() {
+ 
+         // Prefill samples every 128 rows. Accepted output can sample every 16,
+         // and each simultaneous step slot can contribute at most one sample.
+-        memory_page_stride_ = uint32_t((size_t(cache_capacity()) + block - 1) / block);
++        memory_page_stride_ = uint32_t(capture_size.pages);
++        const size_t samples = capture_size.samples;
++        memory_samples_ = samples - size_t(opt_.batch);
+         // Single-slot Layerwise keeps a separate distribution per layer.
+         // Prefill streams one call's samples at a time through a bounded device/pinned
+         // staging buffer so long reads do not bloat KVMEM_AUX VRAM.
+         // Decode keeps a fixed per-layer slice for up to opt_.window rows.
+-        const size_t target_layers = size_t(std::max(1, n_attn_ - int(draft_)));
+         if (memory_->layerwise()) {
+             const size_t call_max = size_t(std::max(max_rows(), opt_.window));
+-            memory_samples_ = (rows + 31) / 32 + rows / std::max<size_t>(1, opt_.memory.reserve) + 2;
+             memory_lw_call_samples_ = (call_max + 31) / 32 + call_max / std::max<size_t>(1, opt_.memory.reserve) + 2;
+             memory_lw_decode_samples_ = size_t(std::max(1, opt_.window));
+-            memory_lw_mass_rows_ = std::max(memory_lw_call_samples_, target_layers * memory_lw_decode_samples_);
+-            const size_t samples = memory_samples_ + size_t(opt_.batch);
+-            const size_t dev_mass_bytes = memory_lw_mass_rows_ * memory_page_stride_ * sizeof(float);
++            memory_lw_mass_rows_ = capture_size.staged_rows;
++            const size_t dev_mass_bytes = capture_size.mass_bytes();
+             const size_t host_mass_bytes = 2 * dev_mass_bytes;
+             auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
+             auto* mass = static_cast<float*>(dmalloc(dev_mass_bytes, "KVMem sampled attention mass"));
+@@ -3008,9 +3022,7 @@ void Qwen4::init_memory() {
+                 capture.host = host;
+             }
+         } else {
+-            memory_samples_ = (rows + 15) / 16;
+-            const size_t samples = memory_samples_ + size_t(opt_.batch);
+-            const size_t mass_bytes = samples * memory_page_stride_ * sizeof(float);
++            const size_t mass_bytes = capture_size.mass_bytes();
+             auto* sample_rows = static_cast<int32_t*>(dmalloc(samples * sizeof(int32_t), "KVMem attention sample rows"));
+             auto* mass = static_cast<float*>(dmalloc(mass_bytes, "KVMem sampled attention mass"));
+             auto* host = static_cast<float*>(hmalloc(mass_bytes, "KVMem attention feedback staging"));
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 265858c4555ea137e81de9fd6216b024b4f7057a..d042a6a07f88f6898ad899777d3e02b19ea21854 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -114,6 +114,7 @@ public:
+ protected:
+     using Engine::draft_rows;
+ #ifdef STRATA_KVMEM
++    KvmemCaptureSize kvmem_capture_size(size_t capacity) const override;
+     void init_memory() override;
+     void clear_memory_capture() override;
+     void prepare_memory_capture(const int32_t*, int) override;

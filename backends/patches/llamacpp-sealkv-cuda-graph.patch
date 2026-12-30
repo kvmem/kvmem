@@ -1,0 +1,1039 @@
+diff --git a/ggml/include/ggml-sealkv.h b/ggml/include/ggml-sealkv.h
+index 9861360..9c4441d 100644
+--- a/ggml/include/ggml-sealkv.h
++++ b/ggml/include/ggml-sealkv.h
+@@ -55,6 +55,15 @@ struct ggml_sealkv_backend_ops {
+     size_t (*layer_state_size_slots)(const struct ggml_sealkv_ctx * ctx, int il, int n_slots, const int32_t * slots, bool is_v);
+     bool (*layer_state_write_slots)(const struct ggml_sealkv_ctx * ctx, int il, int n_slots, const int32_t * slots, bool is_v, void * dst, size_t size);
+     bool (*layer_state_read_slots)(struct ggml_sealkv_ctx * ctx, int il, int override_slot, bool is_v, const void * src, size_t size);
++    bool (*prepare_graph_launch)(
++            struct ggml_sealkv_ctx * ctx,
++            int                      n_nodes,
++            const int32_t *          node_ils,
++            const int32_t *          node_q_heads,
++            const int32_t *          node_widths,
++            void *                   cuda_stream,
++            uint64_t *               out_graph_sig);
++    void (*finish_graph_launch)(struct ggml_sealkv_ctx * ctx);
+     bool (*forward_cuda)(
+             struct ggml_sealkv_ctx * ctx,
+             int                      il,
+@@ -182,6 +191,21 @@ GGML_API void ggml_flash_attn_ext_set_sealkv(
+         int32_t                  pos_start,
+         struct ggml_sealkv_ctx * ctx);
+ 
++// Prepares GPU state (tables, slot array, graph workspace, host edge watermark) before CUDA Graph
++// capture or replay. Returns false when this step must execute directly (e.g. page-boundary seal,
++// prompt prefill width > 64, shared-prefix replicas, or mixed multi-sequence ubatch).
++GGML_API bool ggml_sealkv_prepare_graph_launch(
++        struct ggml_sealkv_ctx * ctx,
++        int                      n_nodes,
++        const int32_t *          node_ils,
++        const int32_t *          node_q_heads,
++        const int32_t *          node_widths,
++        void *                   cuda_stream,
++        uint64_t *               out_graph_sig);
++
++// Disarms per-graph launch state after ggml_backend_cuda_graph_compute completes.
++GGML_API void ggml_sealkv_finish_graph_launch(struct ggml_sealkv_ctx * ctx);
++
+ // Forward pass invoked from ggml-cuda fattn.cu on `cuda_stream` (void* = cudaStream_t).
+ GGML_API bool ggml_sealkv_forward_cuda(
+         struct ggml_sealkv_ctx * ctx,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index cc35a9b..f8d2709 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3271,13 +3271,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+             }
+         }
+ 
++#if !defined(GGML_CUDA_SEALKV) || defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+         if (ggml_cuda_sealkv_is_sealed(node)) {
+-            // SealKV updates page-sealing state and dynamic pos_start per launch on the host.
+             use_cuda_graph = false;
+             if (ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to SealKV attention node\n", __func__);
+             }
+         }
++#endif
+ 
+         if (!use_cuda_graph) {
+             break;
+@@ -5682,6 +5683,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     bool graph_incompatible = false;
+ 
+ #ifdef USE_CUDA_GRAPH
++    ggml_cuda_sealkv_graph_state sealkv_graph_state;
+     graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+@@ -5692,37 +5694,51 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
+-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+-
+-            if (!graph->warmup_complete) {
+-                // Warmup: need at least 2 calls with no property change on the 2nd call
+-                if (!properties_changed) {
+-                    graph->warmup_complete = true;
+-                    if (ggml_cuda_graph_debug_enabled()) {
+-                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+-                    }
+-                    use_cuda_graph = true;
+-                    cuda_graph_update_required = true;
+-                    graph_direct = false;
+-                    graph_capture = true;
+-                    graph_launch = true;
+-                }
+-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
++            uint64_t sealkv_sig = 0;
++            const bool sealkv_graph_ok = ggml_cuda_sealkv_prepare_graph(
++                *cuda_ctx, cgraph, sealkv_graph_state, &sealkv_sig);
++            if (!sealkv_graph_ok) {
++                // Transient SealKV direct step (page-boundary sealing, prompt prefill, replicas,
++                // or mixed multi-sequence ubatch): run directly without resetting captured decode graphs.
++                graph_direct = true;
+             } else {
+-                // Post-warmup: normal CUDA graph operation
+-                if (properties_changed) {
+-                    // Properties changed - reset warmup, execute directly until stable again
+-                    graph_reset = true;
+-                    graph->warmup_complete = false;
+-                    if (ggml_cuda_graph_debug_enabled()) {
+-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
++                const bool node_props_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
++                const bool sealkv_sig_changed = sealkv_sig != graph->sealkv_graph_sig;
++                const bool properties_changed = node_props_changed || sealkv_sig_changed;
++                if (sealkv_sig_changed) {
++                    graph->sealkv_graph_sig = sealkv_sig;
++                }
++
++                if (!graph->warmup_complete) {
++                    // Warmup: need at least 2 calls with no property change on the 2nd call
++                    if (!properties_changed) {
++                        graph->warmup_complete = true;
++                        if (ggml_cuda_graph_debug_enabled()) {
++                            GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
++                        }
++                        use_cuda_graph = true;
++                        cuda_graph_update_required = true;
++                        graph_direct = false;
++                        graph_capture = true;
++                        graph_launch = true;
+                     }
++                    // else: properties changed or first call - execute directly (use_cuda_graph stays false)
+                 } else {
+-                    use_cuda_graph = true;
+-                    cuda_graph_update_required = graph->instances.empty();
+-                    graph_direct = false;
+-                    graph_launch = true;
+-                    graph_capture = cuda_graph_update_required;
++                    // Post-warmup: normal CUDA graph operation
++                    if (properties_changed) {
++                        // Properties changed - reset warmup, execute directly until stable again
++                        graph_reset = true;
++                        graph->warmup_complete = false;
++                        if (ggml_cuda_graph_debug_enabled()) {
++                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
++                        }
++                    } else {
++                        use_cuda_graph = true;
++                        cuda_graph_update_required = graph->instances.empty();
++                        graph_direct = false;
++                        graph_launch = true;
++                        graph_capture = cuda_graph_update_required;
++                    }
+                 }
+             }
+         } else {
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index 7b9c277..d037107 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -53,6 +53,7 @@ struct ggml_cuda_graph {
+     bool disable_due_to_gpu_arch = false;
+     bool warmup_complete = false;
+     uint64_t uid = 0;
++    uint64_t sealkv_graph_sig = 0;
+     int64_t last_used_time = 0;
+     struct node_properties {
+         ggml_tensor node;
+diff --git a/ggml/src/ggml-cuda/sealkv-attn.cu b/ggml/src/ggml-cuda/sealkv-attn.cu
+index 6051ec8..5de47c3 100644
+--- a/ggml/src/ggml-cuda/sealkv-attn.cu
++++ b/ggml/src/ggml-cuda/sealkv-attn.cu
+@@ -124,3 +124,115 @@ void ggml_cuda_sealkv_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     }
+ #endif
+ }
++
++ggml_cuda_sealkv_graph_state::~ggml_cuda_sealkv_graph_state() {
++#if defined(GGML_CUDA_SEALKV) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    for (ggml_sealkv_ctx * sealkv : armed_ctxs) {
++        ggml_sealkv_finish_graph_launch(sealkv);
++    }
++#endif
++}
++
++bool ggml_cuda_sealkv_prepare_graph(
++        ggml_backend_cuda_context &    ctx,
++        const ggml_cgraph *            cgraph,
++        ggml_cuda_sealkv_graph_state & state,
++        uint64_t *                     out_sig) {
++    if (out_sig) {
++        *out_sig = 0;
++    }
++    if (!cgraph) {
++        return true;
++    }
++#if !defined(GGML_CUDA_SEALKV) || defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++    GGML_UNUSED(ctx);
++    GGML_UNUSED(state);
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && ggml_cuda_sealkv_is_sealed(node)) {
++            return false;
++        }
++    }
++    return true;
++#else
++    struct ctx_nodes {
++        ggml_sealkv_ctx *    sealkv = nullptr;
++        std::vector<int32_t> ils;
++        std::vector<int32_t> q_heads;
++        std::vector<int32_t> widths;
++    };
++    std::vector<ctx_nodes> groups;
++
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_sealkv_is_sealed(node)) {
++            continue;
++        }
++        const ggml_tensor * Q = node->src[0];
++        if (!Q) {
++            return false;
++        }
++        int32_t  il      = 0;
++        uint64_t ptr_u64 = 0;
++        std::memcpy(&il,      node->op_params + 6, sizeof(il));
++        std::memcpy(&ptr_u64, node->op_params + 8, sizeof(ptr_u64));
++        auto * sealkv = reinterpret_cast<ggml_sealkv_ctx *>(static_cast<uintptr_t>(ptr_u64));
++        if (!sealkv) {
++            return false;
++        }
++        ctx_nodes * target = nullptr;
++        for (auto & g : groups) {
++            if (g.sealkv == sealkv) {
++                target = &g;
++                break;
++            }
++        }
++        if (!target) {
++            groups.push_back(ctx_nodes{sealkv, {}, {}, {}});
++            target = &groups.back();
++            target->ils.reserve(64);
++            target->q_heads.reserve(64);
++            target->widths.reserve(64);
++        }
++        target->ils.push_back(il);
++        target->q_heads.push_back(static_cast<int32_t>(Q->ne[2]));
++        target->widths.push_back(static_cast<int32_t>(Q->ne[1]));
++    }
++
++    if (groups.empty()) {
++        return true;
++    }
++
++    uint64_t combined_sig = 0;
++    for (const auto & g : groups) {
++        uint64_t sig = 0;
++        const bool ok = ggml_sealkv_prepare_graph_launch(
++            g.sealkv,
++            static_cast<int>(g.ils.size()),
++            g.ils.data(),
++            g.q_heads.data(),
++            g.widths.data(),
++            static_cast<void *>(ctx.stream()),
++            &sig);
++        if (!ok) {
++            for (ggml_sealkv_ctx * prev : state.armed_ctxs) {
++                ggml_sealkv_finish_graph_launch(prev);
++            }
++            state.armed_ctxs.clear();
++            if (out_sig) {
++                *out_sig = 0;
++            }
++            return false;
++        }
++        state.armed_ctxs.push_back(g.sealkv);
++        combined_sig ^= sig + 0x9E3779B97F4A7C15ULL + (combined_sig << 6) + (combined_sig >> 2);
++    }
++    if (combined_sig == 0) {
++        combined_sig = 1;
++    }
++    if (out_sig) {
++        *out_sig = combined_sig;
++    }
++    return true;
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/sealkv-attn.cuh b/ggml/src/ggml-cuda/sealkv-attn.cuh
+index 9eb0c11..3f79e2e 100644
+--- a/ggml/src/ggml-cuda/sealkv-attn.cuh
++++ b/ggml/src/ggml-cuda/sealkv-attn.cuh
+@@ -2,7 +2,29 @@
+ 
+ #include "common.cuh"
+ 
++#include <cstdint>
++#include <vector>
++
++struct ggml_sealkv_ctx;
++
+ // SealKV dense attention dispatch for GGML_OP_FLASH_ATTN_EXT nodes tagged with GGML_SEALKV_OP_MAGIC.
+ bool ggml_cuda_sealkv_is_sealed(const ggml_tensor * dst);
+ bool ggml_cuda_sealkv_supported(int device, const ggml_tensor * dst);
+ void ggml_cuda_sealkv_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// RAII scope for CUDA Graph capture/replay preparation across SealKV nodes in a cgraph.
++struct ggml_cuda_sealkv_graph_state {
++    std::vector<ggml_sealkv_ctx *> armed_ctxs;
++    ~ggml_cuda_sealkv_graph_state();
++};
++
++// Inspects `cgraph` for SealKV attention nodes and prepares all referenced SealKV contexts for
++// CUDA Graph capture/replay on `ctx.stream()`.
++// Returns true when CUDA Graph execution is permitted (including when cgraph has no SealKV nodes,
++// in which case `*out_sig = 0`), or false when this step must execute directly without resetting
++// captured CUDA Graph state (e.g. page-boundary sealing, prompt prefill, replicas, mixed ubatch).
++bool ggml_cuda_sealkv_prepare_graph(
++        ggml_backend_cuda_context &    ctx,
++        const ggml_cgraph *            cgraph,
++        ggml_cuda_sealkv_graph_state & state,
++        uint64_t *                     out_sig);
+diff --git a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
+index 3ad7ca7..a654db2 100644
+--- a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
++++ b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
+@@ -17,6 +17,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdio>
+ #include <cstring>
+ #include <mutex>
+@@ -167,6 +168,7 @@ struct LayerState {
+ } // namespace
+ 
+ struct ggml_sealkv_ctx {
++    uint64_t       ctx_id              = 0;
+     int            device              = 0;
+     int            mode                = GGML_SEALKV_NONE;
+     int            n_layers            = 0;
+@@ -186,7 +188,9 @@ struct ggml_sealkv_ctx {
+     std::vector<int32_t> host_tables;      // [n_slots * pages_per_slot], -1 = unallocated
+     std::vector<int32_t> upload_tables;    // [n_slots * pages_per_slot], clamped >= 0 for GPU upload
+     std::vector<uint8_t> slot_table_dirty; // [n_slots]
+-    int32_t *            d_tables = nullptr;
++    int32_t *            d_tables      = nullptr;
++    int32_t *            d_batch_slots = nullptr; // [n_slots] permanent slot-id array for CUDA Graph indirection
++    std::vector<int32_t> uploaded_batch_slots;    // host shadow of d_batch_slots contents
+ 
+     // Active ubatch per-token schedule uploaded by set_input()
+     std::vector<int32_t> cur_slots;
+@@ -195,13 +199,20 @@ struct ggml_sealkv_ctx {
+     std::vector<int32_t> cur_rep_slots;   // extra replica slots per token (excluding primary cur_slots[i])
+ 
+     std::vector<LayerState> layers;
+-    BumpWorkspace           workspace;
++    BumpWorkspace           workspace;                 // direct / prompt workspace
++    BumpWorkspace           graph_workspace;           // isolated workspace for CUDA Graph decode/batched steps
++    uint64_t                graph_workspace_gen = 1;   // bumped on graph_workspace or layer pool reallocation
++    bool                    graph_launch_armed  = false;
++    int                     graph_launch_kind   = 0;   // 1 = single small, 2 = batched decode
++    int                     graph_launch_width  = 0;
++    cudaStream_t            graph_launch_stream = nullptr;
+     mutable std::mutex      mu;
+ 
+     ~ggml_sealkv_ctx() {
+         cudaSetDevice(device);
+         for (auto & l : layers) { l.free_all(); }
+-        if (d_tables) { cudaFree(d_tables); d_tables = nullptr; }
++        if (d_tables)      { cudaFree(d_tables);      d_tables      = nullptr; }
++        if (d_batch_slots) { cudaFree(d_batch_slots); d_batch_slots = nullptr; }
+     }
+ };
+ 
+@@ -370,6 +381,71 @@ void flush_dirty_tables_locked(ggml_sealkv_ctx * ctx, cudaStream_t stream) {
+     }
+ }
+ 
++void upload_batch_slots_locked(ggml_sealkv_ctx * ctx, const int32_t * slots, int count, cudaStream_t stream) {
++    if (count <= 0 || count > ctx->n_slots) { return; }
++    if (ctx->uploaded_batch_slots.size() == static_cast<size_t>(count) &&
++        std::memcmp(ctx->uploaded_batch_slots.data(), slots, static_cast<size_t>(count) * sizeof(int32_t)) == 0) {
++        return;
++    }
++    ctx->uploaded_batch_slots.assign(slots, slots + count);
++    CUDA_CHECK(cudaMemcpyAsync(
++        ctx->d_batch_slots,
++        ctx->uploaded_batch_slots.data(),
++        static_cast<size_t>(count) * sizeof(int32_t),
++        cudaMemcpyHostToDevice,
++        stream));
++}
++
++struct SmallPlanAndWorkspace {
++    SmallPlan plan;
++    size_t    bf16_out_bytes = 0;
++    int64_t   q_cnt          = 0;
++    int64_t   p_rows         = 0;
++    size_t    needed_bytes   = 0;
++};
++
++SmallPlanAndWorkspace compute_small_plan_locked(
++        const ggml_sealkv_ctx * ctx,
++        const LayerState &      layer,
++        int                     q_heads,
++        int                     tok_width,
++        int                     batch_size,
++        int32_t                 max_visible,
++        bool                    constant_for_graph) {
++    const auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
++    const auto div_up   = [](int32_t a, int32_t b) { return (a + b - 1) / b; };
++
++    const int32_t head_dim = layer.head_dim;
++    const int32_t kv_heads = layer.kv_heads;
++    const int32_t group    = q_heads / kv_heads;
++
++    SmallPlanAndWorkspace out{};
++    out.plan.column_tiles  = batch_size > 1 ? 1 : div_up(tok_width, std::max<int32_t>(1, kTileRows / group));
++    out.plan.tile_width    = batch_size > 1 ? 1 : div_up(tok_width, out.plan.column_tiles);
++    out.plan.row_tiles     = div_up(out.plan.tile_width * group, 16);
++    out.plan.max_positions = constant_for_graph ? static_cast<int32_t>(ctx->max_tokens_per_slot) : max_visible;
++    const int32_t max_pages = constant_for_graph
++        ? std::max<int32_t>(1, ctx->pages_per_slot)
++        : std::max<int32_t>(1, div_up(max_visible, kPagedKVPageSize));
++    const int32_t ctas     = ctx->sm_count * std::max<int32_t>(1, kSmallResidentWarps / out.plan.row_tiles);
++    const int32_t rows     = batch_size * kv_heads * out.plan.column_tiles;
++    out.plan.splits        = std::clamp(ctas / std::max<int32_t>(1, rows), 1, std::min<int32_t>(max_pages, 512));
++
++    const int64_t q_tiles  = static_cast<int64_t>(batch_size) * out.plan.column_tiles * kv_heads * out.plan.row_tiles;
++    out.q_cnt              = q_tiles * 16;
++    out.p_rows             = static_cast<int64_t>(batch_size) * out.plan.column_tiles * kv_heads * out.plan.splits * out.plan.tile_width * group;
++    out.bf16_out_bytes     = static_cast<size_t>(batch_size) * tok_width * q_heads * head_dim * sizeof(__nv_bfloat16);
++
++    out.needed_bytes =
++        align256(out.bf16_out_bytes) +
++        align256(static_cast<size_t>(out.q_cnt) * head_dim) +
++        align256(static_cast<size_t>(out.q_cnt) * sizeof(float)) +
++        align256(static_cast<size_t>(out.q_cnt) * sizeof(int32_t)) +
++        align256(static_cast<size_t>(out.p_rows) * head_dim * sizeof(float)) +
++        align256(static_cast<size_t>(out.p_rows) * sizeof(float4));
++    return out;
++}
++
+ bool forward_single_slice_locked(
+         ggml_sealkv_ctx *            ctx,
+         LayerState &                 layer,
+@@ -435,76 +511,80 @@ bool forward_single_slice_locked(
+     const int32_t last_page      = (max_visible - 1) / kPagedKVPageSize;
+ 
+     if (width <= kSealedKVStoreColumns) {
+-        flush_dirty_tables_locked(ctx, stream);
++        const bool use_graph =
++            ctx->graph_launch_armed &&
++            ctx->graph_launch_kind == 1 &&
++            ctx->graph_launch_width == width &&
++            ctx->graph_launch_stream == stream &&
++            replicas.empty();
++
++        const SmallPlanAndWorkspace sp = compute_small_plan_locked(ctx, layer, q_heads, width, 1, max_visible, use_graph);
++        if (sp.plan.row_tiles < 1 || sp.plan.row_tiles > 4) {
++            return false;
++        }
+ 
+-        SmallPlan plan;
+-        plan.column_tiles  = div_up(width, std::max<int32_t>(1, kTileRows / group));
+-        plan.tile_width    = div_up(width, plan.column_tiles);
+-        plan.row_tiles     = div_up(plan.tile_width * group, 16);
+-        plan.max_positions = max_visible;
+-        const int32_t ctas = ctx->sm_count * std::max<int32_t>(1, kSmallResidentWarps / plan.row_tiles);
+-        const int32_t rows = kv_heads * plan.column_tiles;
+-        plan.splits        = std::clamp(ctas / std::max<int32_t>(1, rows), 1, std::min<int32_t>(vis_pages, 512));
+-
+-        const int64_t q_tiles = static_cast<int64_t>(plan.column_tiles) * kv_heads * plan.row_tiles;
+-        const int64_t q_cnt   = q_tiles * 16;
+-        const int64_t p_rows  = static_cast<int64_t>(plan.column_tiles) * kv_heads * plan.splits * plan.tile_width * group;
+-
+-        const size_t needed =
+-            align256(bf16_out_bytes) +
+-            align256(static_cast<size_t>(q_cnt) * head_dim) +
+-            align256(static_cast<size_t>(q_cnt) * sizeof(float)) +
+-            align256(static_cast<size_t>(q_cnt) * sizeof(int32_t)) +
+-            align256(static_cast<size_t>(p_rows) * head_dim * sizeof(float)) +
+-            align256(static_cast<size_t>(p_rows) * sizeof(float4));
+-
+-        ctx->workspace.ensure(needed);
+-        ctx->workspace.reset();
+-
+-        void * bf16_out = ctx->workspace.alloc(bf16_out_bytes);
++        BumpWorkspace & ws = use_graph ? ctx->graph_workspace : ctx->workspace;
++        if (use_graph) {
++            if (sp.needed_bytes > ws.cap) {
++                std::fprintf(stderr, "ggml_sealkv_forward_cuda: graph_workspace undersized (%zu > %zu)\n", sp.needed_bytes, ws.cap);
++                return false;
++            }
++            call.tables     = ctx->d_tables;
++            call.table_rows = ctx->d_batch_slots;
++            call.slots      = ctx->d_batch_slots;
++            call.slot       = 0;
++        } else {
++            flush_dirty_tables_locked(ctx, stream);
++            ws.ensure(sp.needed_bytes);
++        }
++        ws.reset();
++
++        void * bf16_out = ws.alloc(sp.bf16_out_bytes);
+         Queries queries;
+-        queries.codes  = static_cast<uint8_t *>(ctx->workspace.alloc(static_cast<size_t>(q_cnt) * head_dim));
+-        queries.scales = static_cast<float *>(ctx->workspace.alloc(static_cast<size_t>(q_cnt) * sizeof(float)));
+-        queries.sums   = static_cast<int32_t *>(ctx->workspace.alloc(static_cast<size_t>(q_cnt) * sizeof(int32_t)));
++        queries.codes  = static_cast<uint8_t *>(ws.alloc(static_cast<size_t>(sp.q_cnt) * head_dim));
++        queries.scales = static_cast<float *>(ws.alloc(static_cast<size_t>(sp.q_cnt) * sizeof(float)));
++        queries.sums   = static_cast<int32_t *>(ws.alloc(static_cast<size_t>(sp.q_cnt) * sizeof(int32_t)));
+         Partials partials;
+-        partials.sums  = static_cast<float *>(ctx->workspace.alloc(static_cast<size_t>(p_rows) * head_dim * sizeof(float)));
+-        partials.stats = static_cast<float4 *>(ctx->workspace.alloc(static_cast<size_t>(p_rows) * sizeof(float4)));
+-
+-        launch_small_prepare(call, plan, q_rows, k_rows, v_rows, scale, queries);
+-        launch_small_partial(call, plan, queries, partials);
+-        launch_small_reduce(call, plan, partials, bf16_out);
+-
+-        const int32_t first_completed_page = std::max<int32_t>(1, layer.sealed_upto[slot] + 1);
+-        const int32_t last_completed_page  = max_visible / kPagedKVPageSize - 1;
+-        if (last_completed_page >= first_completed_page) {
+-            const int64_t edge_page_b = sealed_kv_edge_page_bytes(head_dim);
+-            const int64_t edge_stride = edge_page_b * kSealedKVEdgePages;
+-            const int64_t k_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.key_bits, head_dim)) * kPagedKVPageSize * kv_heads;
+-            const int64_t v_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.value_bits, head_dim)) * kPagedKVPageSize * kv_heads;
+-            uint8_t * slot_k_edges    = layer.key_edges   + static_cast<int64_t>(slot) * edge_role_bytes;
+-            uint8_t * slot_v_edges    = layer.value_edges + static_cast<int64_t>(slot) * edge_role_bytes;
+-
+-            SealJob k_jobs[kSealJobs];
+-            SealJob v_jobs[kSealJobs];
+-            int32_t count = 0;
+-            for (int32_t p = first_completed_page; p <= last_completed_page; ++p) {
+-                const int32_t phys = ensure_writable_page_for_group_locked(ctx, slot, replicas, p);
+-                if (phys < 0) { return false; }
+-                const int32_t eidx = sealed_kv_edge_index(p);
+-                k_jobs[count] = {slot_k_edges + eidx * edge_page_b, layer.key_pages   + static_cast<int64_t>(phys) * k_page_b};
+-                v_jobs[count] = {slot_v_edges + eidx * edge_page_b, layer.value_pages + static_cast<int64_t>(phys) * v_page_b};
+-                ++count;
+-                if (count == kSealJobs || p == last_completed_page) {
+-                    launch_seal(k_jobs, count, false, ctx->format, head_dim, kv_heads, edge_stride, stream);
+-                    launch_seal(v_jobs, count, true,  ctx->format, head_dim, kv_heads, edge_stride, stream);
+-                    count = 0;
++        partials.sums  = static_cast<float *>(ws.alloc(static_cast<size_t>(sp.p_rows) * head_dim * sizeof(float)));
++        partials.stats = static_cast<float4 *>(ws.alloc(static_cast<size_t>(sp.p_rows) * sizeof(float4)));
++
++        launch_small_prepare(call, sp.plan, q_rows, k_rows, v_rows, scale, queries);
++        launch_small_partial(call, sp.plan, queries, partials);
++        launch_small_reduce(call, sp.plan, partials, bf16_out);
++
++        if (!use_graph) {
++            const int32_t first_completed_page = std::max<int32_t>(1, layer.sealed_upto[slot] + 1);
++            const int32_t last_completed_page  = max_visible / kPagedKVPageSize - 1;
++            if (last_completed_page >= first_completed_page) {
++                const int64_t edge_page_b = sealed_kv_edge_page_bytes(head_dim);
++                const int64_t edge_stride = edge_page_b * kSealedKVEdgePages;
++                const int64_t k_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.key_bits, head_dim)) * kPagedKVPageSize * kv_heads;
++                const int64_t v_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.value_bits, head_dim)) * kPagedKVPageSize * kv_heads;
++                uint8_t * slot_k_edges    = layer.key_edges   + static_cast<int64_t>(slot) * edge_role_bytes;
++                uint8_t * slot_v_edges    = layer.value_edges + static_cast<int64_t>(slot) * edge_role_bytes;
++
++                SealJob k_jobs[kSealJobs];
++                SealJob v_jobs[kSealJobs];
++                int32_t count = 0;
++                for (int32_t p = first_completed_page; p <= last_completed_page; ++p) {
++                    const int32_t phys = ensure_writable_page_for_group_locked(ctx, slot, replicas, p);
++                    if (phys < 0) { return false; }
++                    const int32_t eidx = sealed_kv_edge_index(p);
++                    k_jobs[count] = {slot_k_edges + eidx * edge_page_b, layer.key_pages   + static_cast<int64_t>(phys) * k_page_b};
++                    v_jobs[count] = {slot_v_edges + eidx * edge_page_b, layer.value_pages + static_cast<int64_t>(phys) * v_page_b};
++                    ++count;
++                    if (count == kSealJobs || p == last_completed_page) {
++                        launch_seal(k_jobs, count, false, ctx->format, head_dim, kv_heads, edge_stride, stream);
++                        launch_seal(v_jobs, count, true,  ctx->format, head_dim, kv_heads, edge_stride, stream);
++                        count = 0;
++                    }
+                 }
++                flush_dirty_tables_locked(ctx, stream);
++                layer.sealed_upto[slot] = last_completed_page;
+             }
+-            flush_dirty_tables_locked(ctx, stream);
+-            layer.sealed_upto[slot] = last_completed_page;
++            layer.max_edge_page[slot] = std::max(layer.max_edge_page[slot], last_page);
++            replicate_slot_state_on_stream_locked(ctx, layer, call, slot, replicas);
+         }
+-        layer.max_edge_page[slot] = std::max(layer.max_edge_page[slot], last_page);
+-        replicate_slot_state_on_stream_locked(ctx, layer, call, slot, replicas);
+ 
+         const int64_t n_elems = static_cast<int64_t>(width) * q_heads * head_dim;
+         bf16_to_f32_kernel<<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, stream>>>(
+@@ -611,50 +691,38 @@ bool forward_batched_decode_locked(
+         max_visible = std::max(max_visible, p + 1);
+     }
+ 
+-    flush_dirty_tables_locked(ctx, stream);
++    const bool use_graph =
++        ctx->graph_launch_armed &&
++        ctx->graph_launch_kind == 2 &&
++        ctx->graph_launch_width == batch_size &&
++        ctx->graph_launch_stream == stream;
+ 
+-    const auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+-    const auto div_up   = [](int32_t a, int32_t b) { return (a + b - 1) / b; };
+-
+-    const int32_t vis_pages = div_up(max_visible, kPagedKVPageSize);
+-    SmallPlan plan;
+-    plan.column_tiles  = 1;
+-    plan.tile_width    = 1;
+-    plan.row_tiles     = div_up(group, 16);
+-    plan.max_positions = max_visible;
+-    const int32_t ctas = ctx->sm_count * std::max<int32_t>(1, kSmallResidentWarps / plan.row_tiles);
+-    const int32_t rows = batch_size * kv_heads;
+-    plan.splits        = std::clamp(ctas / std::max<int32_t>(1, rows), 1, std::min<int32_t>(vis_pages, 512));
+-
+-    const size_t  bf16_out_bytes = static_cast<size_t>(batch_size) * q_heads * head_dim * sizeof(__nv_bfloat16);
+-    const size_t  slots_bytes    = static_cast<size_t>(batch_size) * sizeof(int32_t);
+-    const int64_t q_tiles        = static_cast<int64_t>(batch_size) * kv_heads * plan.row_tiles;
+-    const int64_t q_cnt          = q_tiles * 16;
+-    const int64_t p_rows         = static_cast<int64_t>(batch_size) * kv_heads * plan.splits * group;
+-
+-    const size_t needed =
+-        align256(bf16_out_bytes) +
+-        align256(slots_bytes) +
+-        align256(static_cast<size_t>(q_cnt) * head_dim) +
+-        align256(static_cast<size_t>(q_cnt) * sizeof(float)) +
+-        align256(static_cast<size_t>(q_cnt) * sizeof(int32_t)) +
+-        align256(static_cast<size_t>(p_rows) * head_dim * sizeof(float)) +
+-        align256(static_cast<size_t>(p_rows) * sizeof(float4));
+-
+-    ctx->workspace.ensure(needed);
+-    ctx->workspace.reset();
++    const SmallPlanAndWorkspace sp = compute_small_plan_locked(ctx, layer, q_heads, 1, batch_size, max_visible, use_graph);
++    if (sp.plan.row_tiles < 1 || sp.plan.row_tiles > 4) {
++        return false;
++    }
+ 
+-    void *    bf16_out = ctx->workspace.alloc(bf16_out_bytes);
+-    int32_t * d_slots  = static_cast<int32_t *>(ctx->workspace.alloc(slots_bytes));
+-    CUDA_CHECK(cudaMemcpyAsync(d_slots, ctx->cur_slots.data(), slots_bytes, cudaMemcpyHostToDevice, stream));
++    BumpWorkspace & ws = use_graph ? ctx->graph_workspace : ctx->workspace;
++    if (use_graph) {
++        if (sp.needed_bytes > ws.cap) {
++            std::fprintf(stderr, "ggml_sealkv_forward_cuda: graph_workspace undersized for batch (%zu > %zu)\n", sp.needed_bytes, ws.cap);
++            return false;
++        }
++    } else {
++        flush_dirty_tables_locked(ctx, stream);
++        upload_batch_slots_locked(ctx, ctx->cur_slots.data(), batch_size, stream);
++        ws.ensure(sp.needed_bytes);
++    }
++    ws.reset();
+ 
++    void * bf16_out = ws.alloc(sp.bf16_out_bytes);
+     Queries queries;
+-    queries.codes  = static_cast<uint8_t *>(ctx->workspace.alloc(static_cast<size_t>(q_cnt) * head_dim));
+-    queries.scales = static_cast<float *>(ctx->workspace.alloc(static_cast<size_t>(q_cnt) * sizeof(float)));
+-    queries.sums   = static_cast<int32_t *>(ctx->workspace.alloc(static_cast<size_t>(q_cnt) * sizeof(int32_t)));
++    queries.codes  = static_cast<uint8_t *>(ws.alloc(static_cast<size_t>(sp.q_cnt) * head_dim));
++    queries.scales = static_cast<float *>(ws.alloc(static_cast<size_t>(sp.q_cnt) * sizeof(float)));
++    queries.sums   = static_cast<int32_t *>(ws.alloc(static_cast<size_t>(sp.q_cnt) * sizeof(int32_t)));
+     Partials partials;
+-    partials.sums  = static_cast<float *>(ctx->workspace.alloc(static_cast<size_t>(p_rows) * head_dim * sizeof(float)));
+-    partials.stats = static_cast<float4 *>(ctx->workspace.alloc(static_cast<size_t>(p_rows) * sizeof(float4)));
++    partials.sums  = static_cast<float *>(ws.alloc(static_cast<size_t>(sp.p_rows) * head_dim * sizeof(float)));
++    partials.stats = static_cast<float4 *>(ws.alloc(static_cast<size_t>(sp.p_rows) * sizeof(float4)));
+ 
+     const int64_t edge_role_bytes = sealed_kv_edge_role_bytes(head_dim, kv_heads);
+     Call call;
+@@ -669,11 +737,11 @@ bool forward_batched_decode_locked(
+     call.key_pages     = layer.key_pages;
+     call.value_pages   = layer.value_pages;
+     call.tables        = ctx->d_tables;
+-    call.table_rows    = d_slots;
++    call.table_rows    = ctx->d_batch_slots;
+     call.table_stride  = ctx->pages_per_slot;
+     call.key_store     = {layer.key_edges,   kSealedKVEdgePages, kv_heads, edge_role_bytes};
+     call.value_store   = {layer.value_edges, kSealedKVEdgePages, kv_heads, edge_role_bytes};
+-    call.slots         = d_slots;
++    call.slots         = ctx->d_batch_slots;
+     call.slot          = 0;
+     call.sinks         = sinks_dev;
+     call.sink_stride   = 0;
+@@ -683,50 +751,52 @@ bool forward_batched_decode_locked(
+     const Rows k_rows{k_dev, to_row_type(k_type)};
+     const Rows v_rows{v_dev, to_row_type(v_type)};
+ 
+-    launch_small_prepare(call, plan, q_rows, k_rows, v_rows, scale, queries);
+-    launch_small_partial(call, plan, queries, partials);
+-    launch_small_reduce(call, plan, partials, bf16_out);
+-
+-    // Seal any page completed by any sequence in this decode step.
+-    const int64_t edge_page_b = sealed_kv_edge_page_bytes(head_dim);
+-    const int64_t edge_stride = edge_page_b * kSealedKVEdgePages;
+-    const int64_t k_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.key_bits, head_dim)) * kPagedKVPageSize * kv_heads;
+-    const int64_t v_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.value_bits, head_dim)) * kPagedKVPageSize * kv_heads;
+-
+-    SealJob k_jobs[kSealJobs];
+-    SealJob v_jobs[kSealJobs];
+-    int32_t count = 0;
+-    for (int b = 0; b < batch_size; ++b) {
+-        const int32_t s     = ctx->cur_slots[static_cast<size_t>(b)];
+-        const int32_t pos   = ctx->cur_positions[static_cast<size_t>(b)];
+-        const int32_t mvis  = pos + 1;
+-        const int32_t lpage = pos / kPagedKVPageSize;
+-        layer.max_edge_page[s] = std::max(layer.max_edge_page[s], lpage);
+-
+-        const int32_t first_comp = std::max<int32_t>(1, layer.sealed_upto[s] + 1);
+-        const int32_t last_comp  = mvis / kPagedKVPageSize - 1;
+-        for (int32_t p = first_comp; p <= last_comp; ++p) {
+-            const int32_t phys = ensure_writable_page_locked(ctx, s, p);
+-            if (phys < 0) { return false; }
+-            const int32_t eidx = sealed_kv_edge_index(p);
+-            uint8_t * slot_k_edges = layer.key_edges   + static_cast<int64_t>(s) * edge_role_bytes;
+-            uint8_t * slot_v_edges = layer.value_edges + static_cast<int64_t>(s) * edge_role_bytes;
+-            k_jobs[count] = {slot_k_edges + eidx * edge_page_b, layer.key_pages   + static_cast<int64_t>(phys) * k_page_b};
+-            v_jobs[count] = {slot_v_edges + eidx * edge_page_b, layer.value_pages + static_cast<int64_t>(phys) * v_page_b};
+-            ++count;
+-            if (count == kSealJobs) {
+-                launch_seal(k_jobs, count, false, ctx->format, head_dim, kv_heads, edge_stride, stream);
+-                launch_seal(v_jobs, count, true,  ctx->format, head_dim, kv_heads, edge_stride, stream);
+-                count = 0;
++    launch_small_prepare(call, sp.plan, q_rows, k_rows, v_rows, scale, queries);
++    launch_small_partial(call, sp.plan, queries, partials);
++    launch_small_reduce(call, sp.plan, partials, bf16_out);
++
++    if (!use_graph) {
++        // Seal any page completed by any sequence in this decode step.
++        const int64_t edge_page_b = sealed_kv_edge_page_bytes(head_dim);
++        const int64_t edge_stride = edge_page_b * kSealedKVEdgePages;
++        const int64_t k_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.key_bits, head_dim)) * kPagedKVPageSize * kv_heads;
++        const int64_t v_page_b    = static_cast<int64_t>(sealed_kv_row_bytes(ctx->format.value_bits, head_dim)) * kPagedKVPageSize * kv_heads;
++
++        SealJob k_jobs[kSealJobs];
++        SealJob v_jobs[kSealJobs];
++        int32_t count = 0;
++        for (int b = 0; b < batch_size; ++b) {
++            const int32_t s     = ctx->cur_slots[static_cast<size_t>(b)];
++            const int32_t pos   = ctx->cur_positions[static_cast<size_t>(b)];
++            const int32_t mvis  = pos + 1;
++            const int32_t lpage = pos / kPagedKVPageSize;
++            layer.max_edge_page[s] = std::max(layer.max_edge_page[s], lpage);
++
++            const int32_t first_comp = std::max<int32_t>(1, layer.sealed_upto[s] + 1);
++            const int32_t last_comp  = mvis / kPagedKVPageSize - 1;
++            for (int32_t p = first_comp; p <= last_comp; ++p) {
++                const int32_t phys = ensure_writable_page_locked(ctx, s, p);
++                if (phys < 0) { return false; }
++                const int32_t eidx = sealed_kv_edge_index(p);
++                uint8_t * slot_k_edges = layer.key_edges   + static_cast<int64_t>(s) * edge_role_bytes;
++                uint8_t * slot_v_edges = layer.value_edges + static_cast<int64_t>(s) * edge_role_bytes;
++                k_jobs[count] = {slot_k_edges + eidx * edge_page_b, layer.key_pages   + static_cast<int64_t>(phys) * k_page_b};
++                v_jobs[count] = {slot_v_edges + eidx * edge_page_b, layer.value_pages + static_cast<int64_t>(phys) * v_page_b};
++                ++count;
++                if (count == kSealJobs) {
++                    launch_seal(k_jobs, count, false, ctx->format, head_dim, kv_heads, edge_stride, stream);
++                    launch_seal(v_jobs, count, true,  ctx->format, head_dim, kv_heads, edge_stride, stream);
++                    count = 0;
++                }
++                layer.sealed_upto[s] = p;
+             }
+-            layer.sealed_upto[s] = p;
+         }
++        if (count > 0) {
++            launch_seal(k_jobs, count, false, ctx->format, head_dim, kv_heads, edge_stride, stream);
++            launch_seal(v_jobs, count, true,  ctx->format, head_dim, kv_heads, edge_stride, stream);
++        }
++        flush_dirty_tables_locked(ctx, stream);
+     }
+-    if (count > 0) {
+-        launch_seal(k_jobs, count, false, ctx->format, head_dim, kv_heads, edge_stride, stream);
+-        launch_seal(v_jobs, count, true,  ctx->format, head_dim, kv_heads, edge_stride, stream);
+-    }
+-    flush_dirty_tables_locked(ctx, stream);
+ 
+     const int64_t n_elems = static_cast<int64_t>(batch_size) * q_heads * head_dim;
+     bf16_to_f32_kernel<<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, stream>>>(
+@@ -763,7 +833,9 @@ static ggml_sealkv_ctx * cuda_sealkv_create_ex(
+     }
+     try {
+         CUDA_CHECK(cudaSetDevice(device));
++        static std::atomic<uint64_t> g_next_ctx_id{1};
+         auto * ctx = new ggml_sealkv_ctx();
++        ctx->ctx_id              = g_next_ctx_id.fetch_add(1, std::memory_order_relaxed);
+         ctx->device              = device;
+         ctx->mode                = mode;
+         ctx->n_layers            = n_layers;
+@@ -793,6 +865,8 @@ static ggml_sealkv_ctx * cuda_sealkv_create_ex(
+         ctx->slot_table_dirty.assign(static_cast<size_t>(n_slots), 0);
+         CUDA_CHECK(cudaMalloc(&ctx->d_tables, table_elems * sizeof(int32_t)));
+         CUDA_CHECK(cudaMemset(ctx->d_tables, 0, table_elems * sizeof(int32_t)));
++        CUDA_CHECK(cudaMalloc(&ctx->d_batch_slots, static_cast<size_t>(n_slots) * sizeof(int32_t)));
++        CUDA_CHECK(cudaMemset(ctx->d_batch_slots, 0, static_cast<size_t>(n_slots) * sizeof(int32_t)));
+         CUDA_CHECK(cudaStreamSynchronize(nullptr));
+         return ctx;
+     } catch (const std::exception & e) {
+@@ -817,6 +891,7 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
+     if (!ctx || il < 0 || il >= ctx->n_layers) { return false; }
+     if (head_dim != 128 && head_dim != 256) { return false; }
+     if (n_kv_heads <= 0) { return false; }
++    std::lock_guard<std::mutex> lock(ctx->mu);
+     try {
+         CUDA_CHECK(cudaSetDevice(ctx->device));
+         auto & layer = ctx->layers[static_cast<size_t>(il)];
+@@ -843,6 +918,14 @@ static bool cuda_sealkv_register_layer(ggml_sealkv_ctx * ctx, int il, int head_d
+         layer.v_bytes    = v_pool_bytes + edge_bytes;
+         layer.sealed_upto.assign(static_cast<size_t>(ctx->n_slots), 0);
+         layer.max_edge_page.assign(static_cast<size_t>(ctx->n_slots), 0);
++        // Preload small-attention kernels so lazy CUDA module loading never runs inside graph capture.
++        load_small_store(head_dim);
++        load_small(head_dim, ctx->format, false);
++        {
++            cudaFuncAttributes attr{};
++            CUDA_CHECK(cudaFuncGetAttributes(&attr, bf16_to_f32_kernel));
++        }
++        ctx->graph_workspace_gen++;
+         return true;
+     } catch (const std::exception & e) {
+         std::fprintf(stderr, "ggml_sealkv_register_layer(il=%d) failed: %s\n", il, e.what());
+@@ -1416,6 +1499,183 @@ static bool cuda_sealkv_layer_state_read_slots(
+     }
+ }
+ 
++static bool cuda_sealkv_prepare_graph_launch(
++        ggml_sealkv_ctx * ctx,
++        int               n_nodes,
++        const int32_t *   node_ils,
++        const int32_t *   node_q_heads,
++        const int32_t *   node_widths,
++        void *            cuda_stream,
++        uint64_t *        out_graph_sig) {
++    if (out_graph_sig) { *out_graph_sig = 0; }
++    if (!ctx || n_nodes <= 0 || !node_ils || !node_q_heads || !node_widths) { return false; }
++
++    std::lock_guard<std::mutex> lock(ctx->mu);
++    ctx->graph_launch_armed  = false;
++    ctx->graph_launch_kind   = 0;
++    ctx->graph_launch_width  = 0;
++    ctx->graph_launch_stream = nullptr;
++
++    const int32_t width = node_widths[0];
++    if (width <= 0 || width > kSealedKVStoreColumns) { return false; }
++    for (int k = 1; k < n_nodes; ++k) {
++        if (node_widths[k] != width) { return false; }
++    }
++    if (ctx->cur_slots.size() != static_cast<size_t>(width) ||
++        ctx->cur_positions.size() != static_cast<size_t>(width) ||
++        !ctx->cur_rep_slots.empty()) {
++        return false;
++    }
++
++    // Classify batch identically to cuda_sealkv_forward_cuda Fast Path 1 & Fast Path 2.
++    int     kind  = 0; // 1 = single contiguous small, 2 = batched distinct-slot decode
++    int32_t slot0 = ctx->cur_slots[0];
++    int32_t pos0  = ctx->cur_positions[0];
++
++    bool single_contiguous =
++        slot0 >= 0 && slot0 < ctx->n_slots &&
++        pos0 >= 0 && pos0 + width <= static_cast<int32_t>(ctx->max_tokens_per_slot);
++    for (int i = 1; i < width && single_contiguous; ++i) {
++        if (ctx->cur_slots[static_cast<size_t>(i)] != slot0 ||
++            ctx->cur_positions[static_cast<size_t>(i)] != pos0 + i) {
++            single_contiguous = false;
++        }
++    }
++    if (single_contiguous) {
++        kind = 1;
++    } else if (width > 1 && width <= ctx->n_slots) {
++        bool all_distinct = true;
++        for (int i = 0; i < width && all_distinct; ++i) {
++            const int32_t s = ctx->cur_slots[static_cast<size_t>(i)];
++            const int32_t p = ctx->cur_positions[static_cast<size_t>(i)];
++            if (s < 0 || s >= ctx->n_slots || p < 0 || p + 1 > static_cast<int32_t>(ctx->max_tokens_per_slot)) {
++                all_distinct = false;
++                break;
++            }
++            for (int j = i + 1; j < width; ++j) {
++                if (ctx->cur_slots[static_cast<size_t>(j)] == s) {
++                    all_distinct = false;
++                    break;
++                }
++            }
++        }
++        if (all_distinct) {
++            kind = 2;
++        }
++    }
++    if (kind == 0) {
++        return false;
++    }
++
++    // Validate all layers in cgraph, reject duplicate layer indices, reject any page-boundary
++    // sealing step (must execute directly), and compute maximum graph_workspace bytes needed.
++    std::vector<uint8_t> seen_layer(static_cast<size_t>(ctx->n_layers), 0);
++    size_t max_needed = 0;
++    for (int k = 0; k < n_nodes; ++k) {
++        const int32_t il      = node_ils[k];
++        const int32_t q_heads = node_q_heads[k];
++        if (il < 0 || il >= ctx->n_layers || seen_layer[static_cast<size_t>(il)]) {
++            return false;
++        }
++        seen_layer[static_cast<size_t>(il)] = 1;
++        const auto & l = ctx->layers[static_cast<size_t>(il)];
++        if (!l.registered || q_heads <= 0 || q_heads % l.kv_heads != 0 || (q_heads / l.kv_heads) > kTileRows) {
++            return false;
++        }
++
++        if (kind == 1) {
++            const int32_t max_visible          = pos0 + width;
++            const int32_t first_completed_page = std::max<int32_t>(1, l.sealed_upto[static_cast<size_t>(slot0)] + 1);
++            const int32_t last_completed_page  = max_visible / kPagedKVPageSize - 1;
++            if (last_completed_page >= first_completed_page) {
++                return false;
++            }
++        } else {
++            for (int b = 0; b < width; ++b) {
++                const int32_t s          = ctx->cur_slots[static_cast<size_t>(b)];
++                const int32_t mvis       = ctx->cur_positions[static_cast<size_t>(b)] + 1;
++                const int32_t first_comp = std::max<int32_t>(1, l.sealed_upto[static_cast<size_t>(s)] + 1);
++                const int32_t last_comp  = mvis / kPagedKVPageSize - 1;
++                if (last_comp >= first_comp) {
++                    return false;
++                }
++            }
++        }
++
++        const SmallPlanAndWorkspace sp = compute_small_plan_locked(
++            ctx, l, q_heads, kind == 1 ? width : 1, kind == 1 ? 1 : width,
++            static_cast<int32_t>(ctx->max_tokens_per_slot), /*constant_for_graph=*/true);
++        if (sp.plan.row_tiles < 1 || sp.plan.row_tiles > 4) {
++            return false;
++        }
++        max_needed = std::max(max_needed, sp.needed_bytes);
++    }
++
++    try {
++        const cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
++        CUDA_CHECK(cudaSetDevice(ctx->device));
++        if (max_needed > ctx->graph_workspace.cap) {
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++            ctx->graph_workspace.ensure(max_needed);
++            ctx->graph_workspace_gen++;
++        }
++        flush_dirty_tables_locked(ctx, stream);
++        if (kind == 1) {
++            upload_batch_slots_locked(ctx, &slot0, 1, stream);
++        } else {
++            upload_batch_slots_locked(ctx, ctx->cur_slots.data(), width, stream);
++        }
++
++        // Update host edge-ring high watermarks for all layers executed by this graph so rollback
++        // checks remain exact across pure CUDA Graph replays.
++        for (int k = 0; k < n_nodes; ++k) {
++            auto & l = ctx->layers[static_cast<size_t>(node_ils[k])];
++            if (kind == 1) {
++                const int32_t last_page = (pos0 + width - 1) / kPagedKVPageSize;
++                l.max_edge_page[static_cast<size_t>(slot0)] = std::max(l.max_edge_page[static_cast<size_t>(slot0)], last_page);
++            } else {
++                for (int b = 0; b < width; ++b) {
++                    const int32_t s     = ctx->cur_slots[static_cast<size_t>(b)];
++                    const int32_t lpage = ctx->cur_positions[static_cast<size_t>(b)] / kPagedKVPageSize;
++                    l.max_edge_page[static_cast<size_t>(s)] = std::max(l.max_edge_page[static_cast<size_t>(s)], lpage);
++                }
++            }
++        }
++
++        ctx->graph_launch_armed  = true;
++        ctx->graph_launch_kind   = kind;
++        ctx->graph_launch_width  = width;
++        ctx->graph_launch_stream = stream;
++
++        if (out_graph_sig) {
++            uint64_t sig = 0x9E3779B97F4A7C15ULL;
++            sig ^= ctx->ctx_id * 0xD6E8FEB86659FD93ULL;
++            sig ^= static_cast<uint64_t>(kind) * 0xBF58476D1CE4E5B9ULL;
++            sig ^= static_cast<uint64_t>(width) << 32;
++            sig ^= ctx->graph_workspace_gen * 0x94D049BB133111EBULL;
++            if (sig == 0) { sig = 1; }
++            *out_graph_sig = sig;
++        }
++        return true;
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "ggml_sealkv_prepare_graph_launch failed: %s\n", e.what());
++        ctx->graph_launch_armed  = false;
++        ctx->graph_launch_kind   = 0;
++        ctx->graph_launch_width  = 0;
++        ctx->graph_launch_stream = nullptr;
++        return false;
++    }
++}
++
++static void cuda_sealkv_finish_graph_launch(ggml_sealkv_ctx * ctx) {
++    if (!ctx) { return; }
++    std::lock_guard<std::mutex> lock(ctx->mu);
++    ctx->graph_launch_armed  = false;
++    ctx->graph_launch_kind   = 0;
++    ctx->graph_launch_width  = 0;
++    ctx->graph_launch_stream = nullptr;
++}
++
+ static bool cuda_sealkv_forward_cuda(
+         ggml_sealkv_ctx * ctx,
+         int               il,
+@@ -1592,6 +1852,8 @@ extern "C" const struct ggml_sealkv_backend_ops * ggml_sealkv_cuda_get_ops(void)
+         /* .layer_state_size_slots  = */ cuda_sealkv_layer_state_size_slots,
+         /* .layer_state_write_slots = */ cuda_sealkv_layer_state_write_slots,
+         /* .layer_state_read_slots  = */ cuda_sealkv_layer_state_read_slots,
++        /* .prepare_graph_launch    = */ cuda_sealkv_prepare_graph_launch,
++        /* .finish_graph_launch     = */ cuda_sealkv_finish_graph_launch,
+         /* .forward_cuda            = */ cuda_sealkv_forward_cuda,
+     };
+     return &ops;
+diff --git a/ggml/src/ggml-sealkv.c b/ggml/src/ggml-sealkv.c
+index c760d22..a4174f4 100644
+--- a/ggml/src/ggml-sealkv.c
++++ b/ggml/src/ggml-sealkv.c
+@@ -211,6 +211,26 @@ void ggml_flash_attn_ext_set_sealkv(
+     memcpy(a->op_params + 9, &ptr_hi,    sizeof(ptr_hi));
+ }
+ 
++bool ggml_sealkv_prepare_graph_launch(
++        struct ggml_sealkv_ctx * ctx,
++        int                      n_nodes,
++        const int32_t *          node_ils,
++        const int32_t *          node_q_heads,
++        const int32_t *          node_widths,
++        void *                   cuda_stream,
++        uint64_t *               out_graph_sig) {
++    return (ctx && g_sealkv_ops.prepare_graph_launch)
++        ? g_sealkv_ops.prepare_graph_launch(
++              ctx, n_nodes, node_ils, node_q_heads, node_widths, cuda_stream, out_graph_sig)
++        : false;
++}
++
++void ggml_sealkv_finish_graph_launch(struct ggml_sealkv_ctx * ctx) {
++    if (ctx && g_sealkv_ops.finish_graph_launch) {
++        g_sealkv_ops.finish_graph_launch(ctx);
++    }
++}
++
+ bool ggml_sealkv_forward_cuda(
+         struct ggml_sealkv_ctx * ctx,
+         int                      il,

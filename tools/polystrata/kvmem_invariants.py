@@ -214,6 +214,28 @@ def main():
           f"budget={quote.get('budget')} maximum={quote.get('maximum_budget')} "
           f"minimum={quote.get('minimum_budget')}")
 
+    # C1/C12: the wire format reports the payload rate of one sequence.
+    # Compare the total quote to the independently logged allocation ledger.
+    code, text = run(args.binary, args.model,
+                     ["--batch", "3", "--kvmem-history-reuse", "--kvmem-sessions", "4",
+                      "--kvmem-budget", "4096", "--kvmem-gen-reserve", "1024", "--kvmem-plan-budget"],
+                     prompt=False)
+    plan = re.search(r"^KVMEM_BUDGET_PLAN (\{.*\})$", text, re.M)
+    quote = json.loads(plan.group(1)) if plan else {}
+    check("batch budget quote emitted", "C12", code == 0 and quote.get("concurrency") == 3,
+          str(quote) if quote else text[-300:])
+    if quote:
+        payload = 4 * (quote["budget"] + quote["reserve"]) * quote["payload_bytes_per_token"]
+        padding = quote.get("kv_padding_bytes", -1)
+        aux = quote["runtime_bytes"] - payload - padding
+        check("budget covers primary and three slots", "C1",
+              payload > 0 and padding >= 0 and str(payload) == field(text, "KVMEM_LEDGER", "reserved_kv_bytes")
+              and str(aux >> 20) == field(text, "KVMEM_LEDGER", "aux_mib"),
+              f"payload={payload} padding={padding} runtime={quote['runtime_bytes']}")
+        expanded = quote["available_bytes"] + quote["arena_bytes"]
+        check("arena yield uses expanded safety margin", "C12",
+              quote.get("arena_yield_safety_bytes") == max(128 << 20, expanded // 20))
+
     # C5/C10: a request larger than the card's cache is answered from the bounded selected view, and said so.
     long_prompt = ",".join(str(i) for i in range(1, 2001))
     code, text = run(args.binary, args.model,
