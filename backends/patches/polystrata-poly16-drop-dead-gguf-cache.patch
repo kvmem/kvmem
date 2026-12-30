@@ -1,0 +1,168 @@
+diff --git a/engine/include/strata/artifact/gguf_reader.hpp b/engine/include/strata/artifact/gguf_reader.hpp
+index 1fa8e86..e6d088b 100644
+--- a/engine/include/strata/artifact/gguf_reader.hpp
++++ b/engine/include/strata/artifact/gguf_reader.hpp
+@@ -32,6 +32,7 @@
+ #include <set>
+ #include <stdexcept>
+ #include <algorithm>
++#include <utility>
+ 
+ #include "strata/artifact/gguf_split.hpp"
+ #include "strata/core/geometry.hpp"
+@@ -408,6 +409,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool index_spe
+     return v;
+ }
+ 
++inline uint64_t tensor_payload_bytes(const TensorInfo& t);
++
+ class GgufFile {
+ public:
+     explicit GgufFile(const std::string& path) : path_(path) {
+@@ -451,6 +454,64 @@ public:
+         return it == meta_.end() ? nullptr : &it->second;
+     }
+     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
++    /// Drop OS page-table entries and kernel file page cache ONLY for GPU-uploaded tensors,
++    /// preserving host-streamed embedding / PLE tables (token_embd.weight, per_layer_token_embd.weight).
++    /// Virtual mapping stays intact so any future read transparently faults back only touched pages.
++    uint64_t release_uploaded_tensor_cache(uint64_t* kept_bytes_out = nullptr) const noexcept {
++#if defined(__linux__)
++        if (!base_ || size_ == 0) return 0;
++        const long ps_raw = ::sysconf(_SC_PAGESIZE);
++        const uint64_t ps = (ps_raw > 0) ? (uint64_t)ps_raw : 4096ULL;
++        std::vector<std::pair<uint64_t, uint64_t>> drop_spans;
++        drop_spans.reserve(tensors_.size());
++        uint64_t kept = 0;
++        for (const auto& t : tensors_) {
++            const uint64_t nbytes = tensor_payload_bytes(t);
++            if (nbytes == 0) continue;
++            const bool host_streamed =
++                (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight");
++            if (host_streamed) {
++                kept += nbytes;
++                continue;
++            }
++            const uint64_t raw_start = data_start_ + t.offset;
++            const uint64_t raw_end = (raw_start <= size_ && nbytes <= size_ - raw_start)
++                                         ? (raw_start + nbytes)
++                                         : size_;
++            // Page-aligned interior [a_start, a_end) never touches neighboring kept tensors.
++            const uint64_t a_start = (raw_start + ps - 1) & ~(ps - 1);
++            const uint64_t a_end = raw_end & ~(ps - 1);
++            if (a_end > a_start) drop_spans.emplace_back(a_start, a_end);
++        }
++        if (kept_bytes_out) *kept_bytes_out += kept;
++        if (drop_spans.empty()) return 0;
++        std::sort(drop_spans.begin(), drop_spans.end());
++        uint64_t total_dropped = 0;
++        uint64_t cur_s = drop_spans[0].first, cur_e = drop_spans[0].second;
++        auto flush = [&](uint64_t s, uint64_t e) {
++            if (e <= s) return;
++            const size_t len = (size_t)(e - s);
++            (void)::madvise(const_cast<uint8_t*>(base_ + s), len, MADV_DONTNEED);
++            if (fd_ >= 0) (void)::posix_fadvise(fd_, (off_t)s, (off_t)len, POSIX_FADV_DONTNEED);
++            total_dropped += (e - s);
++        };
++        for (size_t i = 1; i < drop_spans.size(); ++i) {
++            // Merge strictly overlapping or adjacent spans only, never bridging an excluded page.
++            if (drop_spans[i].first <= cur_e) {
++                if (drop_spans[i].second > cur_e) cur_e = drop_spans[i].second;
++            } else {
++                flush(cur_s, cur_e);
++                cur_s = drop_spans[i].first;
++                cur_e = drop_spans[i].second;
++            }
++        }
++        flush(cur_s, cur_e);
++        return total_dropped;
++#else
++        (void)kept_bytes_out;
++        return 0;
++#endif
++    }
+ 
+ private:
+     void open() {
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 9dc1a96..33c0c15 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -7409,6 +7409,7 @@ void Engine::resize_card_cache(int mib) {
+             if (was_all_cached != all_cached()) {
+                 invalidate_card_moe_graphs();
+                 if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
++                if (!was_all_cached && all_cached()) maybe_drop_dead_gguf_cache("post-resize");
+             }
+             return;
+         }
+@@ -7625,6 +7626,7 @@ void Engine::resize_card_cache(int mib) {
+     if (was_all_cached != all_cached()) {
+         invalidate_card_moe_graphs();
+         if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
++        if (!was_all_cached && all_cached()) maybe_drop_dead_gguf_cache("post-resize");
+     }
+ }
+ 
+@@ -11340,7 +11342,29 @@ void Engine::load(const Options& o) {
+         metal_register_nocopy(&d_tok_embd_, tok_embd_, (size_t) n_vocab_ * tok_row_, size_t(1) << 30, "token_embd");
+     }
+ #endif
+-    if (!split_) on_loaded();
++    if (!split_) {
++        on_loaded();
++        maybe_drop_dead_gguf_cache("load");
++    }
++}
++
++void Engine::maybe_drop_dead_gguf_cache(const char* reason) const noexcept {
++#if defined(__linux__)
++    if (split_ || !all_cached()) return;
++    const char* drop_env = std::getenv("KVMEM_DROP_DEAD_GGUF_CACHE");
++    if (!drop_env || std::strcmp(drop_env, "1") != 0) return;
++    uint64_t kept = 0;
++    uint64_t dropped = gg_ ? gg_->release_uploaded_tensor_cache(&kept) : 0;
++    if (dg_) dropped += dg_->release_uploaded_tensor_cache(&kept);
++    std::fprintf(stderr,
++                 "strata-poly: all_cached=1 (%s), dropped %.2f GiB GPU-uploaded GGUF page cache "
++                 "(kept %.2f GiB host-streamed)\n",
++                 reason ? reason : "load",
++                 double(dropped) / double(size_t(1) << 30),
++                 double(kept) / double(size_t(1) << 30));
++#else
++    (void)reason;
++#endif
+ }
+ 
+ void Engine::load_drafter() {
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 83ca727..71d58f0 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -1245,6 +1245,8 @@ protected:
+     virtual void on_whole_window_graph_launch() { on_graph_launch(); }
+     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
+     virtual void on_loaded() {}
++    /// Opt-in (KVMEM_DROP_DEAD_GGUF_CACHE=1): release Linux GGUF page cache for GPU-resident weights.
++    void maybe_drop_dead_gguf_cache(const char* reason) const noexcept;
+     /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+     size_t host_ram_available() const;
+     /// Total physical host RAM in bytes (0 if unavailable).
+diff --git a/engine/src/poly/runtime.hpp b/engine/src/poly/runtime.hpp
+index 09a550d..d3aa222 100644
+--- a/engine/src/poly/runtime.hpp
++++ b/engine/src/poly/runtime.hpp
+@@ -408,6 +408,13 @@ public:
+         for (const auto& f : files_) n += f->file_size();
+         return n;
+     }
++    /// Drop OS page-table entries and file page cache for GPU-uploaded tensors across all shards,
++    /// preserving host-streamed embedding/PLE tables (Linux; crash-safe).
++    uint64_t release_uploaded_tensor_cache(uint64_t* kept_bytes_out = nullptr) const noexcept {
++        uint64_t total = 0;
++        for (const auto& f : files_) total += f->release_uploaded_tensor_cache(kept_bytes_out);
++        return total;
++    }
+     /// f(tensor) for every tensor of the model, in no order.
+     template <class F>
+     void each(F&& f) const {

@@ -140,5 +140,34 @@ int main() {
         return record.lease();
     }();
     CHECK(survivor.size() == 8 && survivor.data()[0] == 0);
+    // Large (>=1 MiB) slabs route through LargeHostSlabPool: verify byte preservation,
+    // zero-initialization on slab reuse, COW fork isolation, and clean budget release.
+    {
+        constexpr size_t kLargeBytes = (size_t(1) << 20) + 4096;
+        HostKvStorage large(kLargeBytes * 3);
+        std::vector<uint8_t> pattern(kLargeBytes, 0xA5);
+        pattern[0] = 0x11;
+        pattern[kLargeBytes - 1] = 0xEE;
+        {
+            auto first = large.allocate(kLargeBytes, pattern.data());
+            first.seal();
+            auto forked = first.fork();
+            uint8_t mutated = 0x5A;
+            forked.write(0, &mutated, 1);
+            CHECK(first.data()[0] == 0x11 && forked.data()[0] == 0x5A);
+            CHECK(first.data()[kLargeBytes - 1] == 0xEE && forked.data()[kLargeBytes - 1] == 0xEE);
+            CHECK(large.charged_bytes() == kLargeBytes * 2);
+        }
+        CHECK(large.charged_bytes() == 0);
+        // Re-acquiring the same size with zero-initialization must clear reused slab bytes.
+        auto zeroed = large.allocate(kLargeBytes);
+        CHECK(zeroed.data()[0] == 0 && zeroed.data()[4096] == 0 && zeroed.data()[kLargeBytes - 1] == 0);
+        // Slightly larger allocation exercises best-fit or fresh slab path cleanly.
+        constexpr size_t kLargerBytes = (size_t(2) << 20) + 128;
+        auto filled = large.allocate_filled(kLargerBytes, [](uint8_t * dst, size_t n) {
+            std::memset(dst, 0x3C, n);
+        });
+        CHECK(filled.data()[0] == 0x3C && filled.data()[kLargerBytes - 1] == 0x3C);
+    }
     std::puts("host KV storage: byte preservation, reservations, leases and shared limits passed");
 }
