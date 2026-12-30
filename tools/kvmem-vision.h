@@ -63,12 +63,26 @@ public:
         const std::string & suffix,
         const std::vector<std::vector<uint8_t>> & suffix_files,
         size_t first_part_limit);
+    struct preencode_result {
+        bool cached = false;
+        bool preempted = false;
+        size_t tokens = 0;
+        double encode_ms = 0.0;
+    };
     void prepare(kvmem_prompt & prompt, size_t begin = 0,
                  const std::function<bool()> & cancelled = {});
+    // Speculatively encode a single raw image into the shared content-hashed embedding cache
+    // so the subsequent /v1/chat/completions turn reuses it with 0 encoder cost.
+    // Non-blocking: yields immediately (preempted=true) if another encode is in flight,
+    // the cache is fully pinned by active turns, or should_preempt() returns true.
+    preencode_result preencode_image(const std::vector<uint8_t> & image_bytes,
+                                     const std::function<bool()> & should_preempt = {});
     int decode(llama_context * ctx, const kvmem_prompt & prompt, size_t row, int n_batch,
                const std::function<int(llama_batch)> & dispatch);
     size_t cache_bytes() const { return cache_bytes_.load(); }
 private:
+    mtmd_context * acquire_encode_ctx(mtmd_context *& dynamic_gpu, bool & dynamic_fallback,
+                                      double & load_ms) const;
     struct accounting {
         std::atomic<size_t> bytes {0};
         std::condition_variable changed;

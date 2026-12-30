@@ -69,6 +69,15 @@ public:
         return last_release_;
     }
 
+    // Non-blocking busy check for speculative background work (e.g., vision preencode).
+    // Returns true if any lane is active, any request is queued, or admission is contended.
+    bool has_active_or_waiting() {
+        std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+        if (!lock) return true;
+        return !waiting_.empty() ||
+            std::find(busy_.begin(), busy_.end(), true) != busy_.end();
+    }
+
     std::shared_ptr<ticket> enqueue(std::string key = {}) {
         auto result = std::shared_ptr<ticket>(new ticket(*this, std::move(key)));
         std::lock_guard<std::mutex> lock(mu_);

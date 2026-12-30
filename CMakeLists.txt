@@ -585,4 +585,13 @@ if (KVMEM_BUILD_SERVER_TESTS)
         backends/llamacpp/vendor/cpp-httplib)
     target_link_libraries(kvmem-responses-test PRIVATE llama-common mtmd cpp-httplib nlohmann)
     add_test(NAME kvmem-responses-test COMMAND kvmem-responses-test)
+
+    add_executable(kvmem-vision-preencode-test tests/vision-preencode-test.cpp tests/vision-preencode-media-test.cpp
+        backends/llamacpp/tools/server/server-common.cpp)
+    target_include_directories(kvmem-vision-preencode-test PRIVATE
+        tools backends/llamacpp/common backends/llamacpp/include backends/llamacpp/ggml/include
+        backends/llamacpp/tools/server backends/llamacpp/tools/mtmd backends/llamacpp/vendor
+        backends/llamacpp/vendor/cpp-httplib)
+    target_link_libraries(kvmem-vision-preencode-test PRIVATE llama-common mtmd cpp-httplib nlohmann)
+    add_test(NAME kvmem-vision-preencode-test COMMAND kvmem-vision-preencode-test)
 endif()
