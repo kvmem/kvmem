@@ -280,30 +280,30 @@ def _render_skydive_readme_sections(kvdive_info, duplex_info, gpu_backend, nativ
         if gpu_backend == 'hip' else ''
     )
     cn = f'''
-## Skydive 模式（本地免费语音桌面操控{ver_tag}）
+## Fly 模式（本地免费语音桌面操控{ver_tag}）
 
-本合包内置 KVMem 的 **Skydive 模式** 桌面代理（`tools/kvdive/kv-dive.exe`）及离线语音底座（`sherpa-onnx`、`ONNX Runtime`、`Silero VAD`），提供类似 Skydive 的本地免费语音桌面操控体验。
+本合包内置 KVMem 的 **Fly 模式** 桌面代理（`tools/kvdive/kv-dive.exe`）及离线语音底座（`sherpa-onnx`、`ONNX Runtime`、`Silero VAD`），提供类似 Skydive 的本地免费语音桌面操控体验。
 
-1. **启动推理服务**：双击 `START-HERE-CN.bat`，在「启动配置」中选择 PolyStrata 后端与内置 **Skydive 语音桌面** 模板（8 会话保留 + 512 MiB 静态前缀锚点 + CPU 视觉），选择本地多模态 GGUF 模型及配套 `mmproj` 并启动服务。
-2. **下载语音识别模型（按需一键下载）**：为控制安装包体积，SenseVoice-Small INT8 语音模型（下载约 156 MB，解压约 228 MB，纯 CPU 运行、0 显存占用）未内置。可在控制台 **Skydive 模式** 页签点击一键下载（自动测速择优镜像，并在运行库缺失时自动修复），或运行 `scripts/install-skydive-voice.py`。
-3. **安全授权与启动**：在控制台 **Skydive 模式** 页签开启 `allowDesktopApps` 与 `allowSystemInput` 授权（高危操作确认门 `DIVE_CONFIRM_GATE=1` 默认开启），一键启动语音模式 (`--mic`) 或文字浮窗模式 (`--chat`)；也可直接双击 `START-SKYDIVE-CN.bat`。
+1. **启动推理服务**：双击 `START-HERE-CN.bat`，在「启动配置」中选择 PolyStrata 后端与内置 **Fly 语音桌面** 模板（8 会话保留 + 512 MiB 静态前缀锚点 + CPU 视觉），选择本地多模态 GGUF 模型及配套 `mmproj` 并启动服务。
+2. **下载语音识别模型（按需一键下载）**：为控制安装包体积，SenseVoice-Small INT8 语音模型（下载约 156 MB，解压约 228 MB，纯 CPU 运行、0 显存占用）未内置。可在控制台 **Fly 模式** 页签点击一键下载（自动测速择优镜像，并在运行库缺失时自动修复），或运行 `scripts/install-skydive-voice.py`。
+3. **安全授权与启动**：在控制台 **Fly 模式** 页签开启 `allowDesktopApps` 与 `allowSystemInput` 授权（高危操作确认门 `DIVE_CONFIRM_GATE=1` 默认开启），一键启动语音模式 (`--mic`) 或文字浮窗模式 (`--chat`)；也可直接双击 `START-SKYDIVE-CN.bat`。
 4. **运行热键**：`Alt+Space` 居中指令栏 · `Alt+Shift+S` 紧急停止 · `Alt+Shift+M` 麦克风静音；手动移动/点击鼠标或滚动滚轮自动暂停当前动作。
 5. **后端协同与回退**：{duplex_cn}
 6. **系统要求**：Windows 10 / 11 x64 已解锁交互桌面（无需 `dsh`）；自备本地多模态 GGUF 模型与配套 `mmproj`；语音模式 (`--mic`) 需要本地麦克风。{longpath_cn}
-7. **开源致谢**：Skydive 模式的早期探索与本地安全桌面操控理念（物理接管、本地确认门、HUD 避让）受开源项目 **DeskDive** (`https://github.com/lymvista/DeskDive`) 启发，后续为与 KVMem 全双工本地推理深度协同已采用独立架构重新实现；语音链路基于 `sherpa-onnx`、`ONNX Runtime`、`Silero VAD` 与 `SenseVoice-Small`。
+7. **开源致谢**：Fly 模式的早期探索与本地安全桌面操控理念（物理接管、本地确认门、HUD 避让）受开源项目 **DeskDive** (`https://github.com/lymvista/DeskDive`) 启发，后续为与 KVMem 全双工本地推理深度协同已采用独立架构重新实现；语音链路基于 `sherpa-onnx`、`ONNX Runtime`、`Silero VAD` 与 `SenseVoice-Small`。
 '''
     en = f'''
-## Skydive Mode (Local Voice Desktop Control{ver_tag})
+## Fly Mode (Local Voice Desktop Control{ver_tag})
 
-This unified package bundles KVMem's **Skydive Mode** desktop agent (`tools/kvdive/kv-dive.exe`) and offline voice runtime foundation (`sherpa-onnx`, `ONNX Runtime`, `Silero VAD`) for a Skydive-style local free voice desktop experience.
+This unified package bundles KVMem's **Fly Mode** desktop agent (`tools/kvdive/kv-dive.exe`) and offline voice runtime foundation (`sherpa-onnx`, `ONNX Runtime`, `Silero VAD`) for a Skydive-like local free voice desktop experience.
 
-1. **Start the inference service**: Run `START-HERE-EN.bat`, choose PolyStrata with the built-in **Skydive Voice Desktop** preset (8 retained sessions + 512 MiB shared prefix anchor + CPU vision), pick your local multimodal GGUF model and matching `mmproj`, and start the service.
-2. **One-click ASR model download (on demand)**: To keep the release archive compact, SenseVoice-Small INT8 (~156 MB download, ~228 MB unpacked, CPU-only, 0 VRAM) is downloaded on demand via the Console **Skydive Mode** tab or `scripts/install-skydive-voice.py` (with automatic fastest-mirror selection, failover, and voice runtime auto-repair).
-3. **Consent & launch**: In the Console **Skydive Mode** tab, enable `allowDesktopApps` and `allowSystemInput` (`DIVE_CONFIRM_GATE=1` destructive-action confirmation gate is enabled by default) and start Voice Mode (`--mic`) or Text HUD Mode (`--chat`), or run `START-SKYDIVE-EN.bat`.
+1. **Start the inference service**: Run `START-HERE-EN.bat`, choose PolyStrata with the built-in **Fly Voice Desktop** preset (8 retained sessions + 512 MiB shared prefix anchor + CPU vision), pick your local multimodal GGUF model and matching `mmproj`, and start the service.
+2. **One-click ASR model download (on demand)**: To keep the release archive compact, SenseVoice-Small INT8 (~156 MB download, ~228 MB unpacked, CPU-only, 0 VRAM) is downloaded on demand via the Console **Fly Mode** tab or `scripts/install-skydive-voice.py` (with automatic fastest-mirror selection, failover, and voice runtime auto-repair).
+3. **Consent & launch**: In the Console **Fly Mode** tab, enable `allowDesktopApps` and `allowSystemInput` (`DIVE_CONFIRM_GATE=1` destructive-action confirmation gate is enabled by default) and start Voice Mode (`--mic`) or Text HUD Mode (`--chat`), or run `START-SKYDIVE-EN.bat`.
 4. **Hotkeys**: `Alt+Space` Spotlight command bar · `Alt+Shift+S` emergency stop · `Alt+Shift+M` mute microphone; manual mouse click/wheel pauses active turns automatically.
 5. **Backend co-design & fallback**: {duplex_en}
 6. **Requirements**: Windows 10 / 11 x64 unlocked desktop session (no `dsh` required), user-supplied multimodal GGUF + `mmproj`, and a local microphone for `--mic` mode.{longpath_en}
-7. **Open-source credits**: Early exploration and local desktop safety concepts (physical takeover, confirmation gate, HUD avoidance) were inspired by **DeskDive** (`https://github.com/lymvista/DeskDive`) and later re-implemented independently for deep KVMem full-duplex local inference synergy; the voice pipeline uses `sherpa-onnx`, `ONNX Runtime`, `Silero VAD`, and `SenseVoice-Small`.
+7. **Open-source credits**: Fly Mode's early exploration and local desktop safety concepts (physical takeover, confirmation gate, HUD avoidance) were inspired by **DeskDive** (`https://github.com/lymvista/DeskDive`) and later re-implemented independently for deep KVMem full-duplex local inference synergy; the voice pipeline uses `sherpa-onnx`, `ONNX Runtime`, `Silero VAD`, and `SenseVoice-Small`.
 '''
     return cn, en
 

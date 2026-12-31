@@ -54,7 +54,7 @@ const server = http.createServer((req, res) => {
         voice_runtime: { audio_dir: '', sherpa_dll: false, onnxruntime_dll: false, silero_vad: false, ready: false },
         asr: { sensevoice_ready: false, qwen3_ready: false, ready: false, sensevoice_dir: '' },
         voice_download: { state: 'idle', component: 'all', percent: 0, bytes: 0, total_bytes: 0, speed_bps: 0, source: '', source_label: '', message: '', error: '', running: false, updated_at: null },
-        settings: { settings_path: 'data/KV-Dive.settings.json', exists: false, allowDesktopApps: false, allowSystemInput: false, confirmGate: true, appendOnlyHistory: true, consent_ready: false },
+        settings: { settings_path: 'data/KV-Dive.settings.json', exists: false, allowDesktopApps: false, allowSystemInput: false, confirmGate: true, consent_ready: false },
         process: { running: false, pid: null, mode: null, started_at: null, exit_code: null, recent_logs: [] },
         kvmem: { reachable: false, health_ok: false, url: 'http://127.0.0.1:18200', port: 18200, backend: null, managed_state: 'stopped', model: null, vision_images: null, duplex_active: false, codesign_version: null, duplex_features: [], max_context: null, kvmem_budget: null, kvmem_sparse_paging: null },
       }));

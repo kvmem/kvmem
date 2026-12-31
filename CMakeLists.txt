@@ -412,6 +412,9 @@ if (KVMEM_BUILD_LLAMA)
             find_package(CUDAToolkit REQUIRED)
             target_link_libraries(kvmem-mtp-kv-test PRIVATE CUDA::cudart)
             target_compile_definitions(kvmem-mtp-kv-test PRIVATE KVMEM_TEST_CUDA)
+            # Uses KVMEM_TEST_MODEL to compare actual device K/V across retrievals.
+            add_test(NAME kvmem-layerwise-residency-test COMMAND kvmem-mtp-kv-test --layerwise)
+            set_tests_properties(kvmem-layerwise-residency-test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
 
             # Exercise the same transfer buffers without loading a model.
             add_executable(kvmem-cuda-scratch-test tests/cuda-scratch-test.cpp)
@@ -585,4 +588,13 @@ if (KVMEM_BUILD_SERVER_TESTS)
         backends/llamacpp/vendor/cpp-httplib)
     target_link_libraries(kvmem-responses-test PRIVATE llama-common mtmd cpp-httplib nlohmann)
     add_test(NAME kvmem-responses-test COMMAND kvmem-responses-test)
+
+    add_executable(kvmem-vision-preencode-test tests/vision-preencode-test.cpp tests/vision-preencode-media-test.cpp
+        backends/llamacpp/tools/server/server-common.cpp)
+    target_include_directories(kvmem-vision-preencode-test PRIVATE
+        tools backends/llamacpp/common backends/llamacpp/include backends/llamacpp/ggml/include
+        backends/llamacpp/tools/server backends/llamacpp/tools/mtmd backends/llamacpp/vendor
+        backends/llamacpp/vendor/cpp-httplib)
+    target_link_libraries(kvmem-vision-preencode-test PRIVATE llama-common mtmd cpp-httplib nlohmann)
+    add_test(NAME kvmem-vision-preencode-test COMMAND kvmem-vision-preencode-test)
 endif()

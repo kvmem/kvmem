@@ -15,18 +15,24 @@ int main() {
         kvmem_lane_pool lanes(2);
         const std::chrono::steady_clock::time_point none{};
         assert(lanes.idle_since() == none);
+        assert(!lanes.has_active_or_waiting());
         auto a = lanes.acquire(available);
+        assert(lanes.has_active_or_waiting());
         auto b = lanes.acquire(available);
         a->release();
         assert(lanes.idle_since() == none); // An active stream still owns b.
+        assert(lanes.has_active_or_waiting());
         auto queued = lanes.enqueue();
         b->release();
         assert(lanes.idle_since() == none);
+        assert(lanes.has_active_or_waiting()); // Queued ticket still waiting.
         queued.reset();
+        assert(!lanes.has_active_or_waiting());
         const auto idle = lanes.idle_since();
         assert(idle != none);
         b->release();
         assert(lanes.idle_since() == idle); // No new work since the last poll.
+        assert(!lanes.has_active_or_waiting());
     }
     {
         auto rejected_before_admission = pool.enqueue("invalid");

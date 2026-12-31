@@ -421,9 +421,6 @@ kvmem_spec_gen_stats kvmem_spec_generate(
     const bool use_spec_rejection = sparams.temp > 0.0f && sess.spec_params.speculative.draft.probabilistic;
     const bool loop_guard_active = reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
     kvmem::ReasoningLoopDetector loop_detector;
-    if (loop_guard_active) {
-        loop_detector.index_prompt(prompt.data(), prompt.size());
-    }
     std::vector<uint8_t> driver_ckpt;
     common_prompt_checkpoint ckpt;
     bool has_eos = false;
@@ -431,6 +428,8 @@ kvmem_spec_gen_stats kvmem_spec_generate(
     uint64_t verify_calls = 0, committed_rows = 0;
     const auto generation_start = ggml_time_us();
     bool replaying = false;
+    bool replay_has_bonus = false;
+    std::vector<llama_token> replay_eog_ids;
     st.accepted_per_position.resize(std::max(0, sess.spec_params.speculative.draft.n_max), 0);
 
     while (st.n_gen < n_predict && !has_eos) {
@@ -438,55 +437,68 @@ kvmem_spec_gen_stats kvmem_spec_generate(
             kvmem_diag("KVMEM_TRACE stream_abort phase=spec_gen n_gen=%d\n", st.n_gen);
             break;
         }
-        if (draft.empty()) {
-            // Native DFlash KV checkpoints are needed for historical restores,
-            // not for every ordinary ReplaySSM round.
-            if (!sess.independent_draft() || sess.use_ckpt_tgt ||
-                    (!sess.use_gdn_replay && sess.config.draft_tokens > sess.n_rs_tgt && sess.n_rs_tgt > 0))
+        if (kvmem_spec_should_draft(draft.empty(), replaying)) {
+            int n_draft_max = (int) llama_n_ctx(ctx_tgt) - n_past - 2;
+            n_draft_max = std::min(n_draft_max, n_predict - st.n_gen - 1);
+            // When reasoning_loop_guard is explicitly enabled, verify 1 token at a time
+            // so the loop detector observes exact per-token thinking state transitions
+            // without batch-end boundary distortion (zero impact when default OFF).
+            if (loop_guard_active) {
+                n_draft_max = 0;
+            }
+            n_draft_max = std::max(n_draft_max, 0);
+
+            // Native DFlash KV checkpoints are needed for historical restores
+            // (or GDN replay abort recovery), not when drafting is skipped.
+            const bool need_driver_ckpt = (n_draft_max > 0 || sess.use_gdn_replay) &&
+                (!sess.independent_draft() || sess.use_ckpt_tgt ||
+                 (!sess.use_gdn_replay && sess.config.draft_tokens > sess.n_rs_tgt && sess.n_rs_tgt > 0));
+            if (need_driver_ckpt) {
                 common_speculative_get_state(spec, seq_id, driver_ckpt);
+            } else {
+                driver_ckpt.clear();
+            }
             llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
             ckpt.update_pos(
                     (int64_t) prompt_tgt.size(),
                     mem_tgt ? llama_memory_seq_pos_min(mem_tgt, seq_id) : 0,
                     mem_tgt ? llama_memory_seq_pos_max(mem_tgt, seq_id) : 0);
 
-            if (sess.use_ckpt_dft && ctx_dft) {
-                ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            }
-
-            int n_draft_max = (int) llama_n_ctx(ctx_tgt) - n_past - 2;
-            n_draft_max = std::min(n_draft_max, n_predict - st.n_gen - 1);
-            n_draft_max = std::max(n_draft_max, 0);
-
-            auto & draft_params = common_speculative_get_draft_params(spec, seq_id);
             draft_q.clear();
-            draft_params = {};
-            draft_params.drafting = true;
-            draft_params.n_max = n_draft_max;
-            draft_params.pos0 = n_past + position_offset;
-            draft_params.id_last = id_last;
-            draft_params.prompt = &prompt_tgt;
-            draft_params.result = &draft;
-            draft_params.result_q = use_spec_rejection ? &draft_q : nullptr;
-            draft_params.temp = sparams.temp;
-            draft_params.seed = sparams.seed;
-            draft_params.n_past_logical = n_past;
-            common_speculative_draft(spec);
-            st.draft_tokens += draft.size();
-
-            const bool host_ckpt = sess.use_ckpt_tgt
-                    || (sess.n_rs_tgt > 0 && draft.size() > sess.n_rs_tgt);
-            if (!draft.empty() && host_ckpt) {
-                ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            }
-
-            if (ctx_dft) {
-                if (sess.use_ckpt_dft) {
-                    ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (n_draft_max > 0) {
+                if (sess.use_ckpt_dft && ctx_dft) {
+                    ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
-                llama_memory_t mem_dft = llama_get_memory(ctx_dft);
-                if (mem_dft) {
-                    llama_kvmem_remove_logical(ctx_dft, (llama_pos) ckpt.n_tokens, -1);
+
+                auto & draft_params = common_speculative_get_draft_params(spec, seq_id);
+                draft_params = {};
+                draft_params.drafting = true;
+                draft_params.n_max = n_draft_max;
+                draft_params.pos0 = n_past + position_offset;
+                draft_params.id_last = id_last;
+                draft_params.prompt = &prompt_tgt;
+                draft_params.result = &draft;
+                draft_params.result_q = use_spec_rejection ? &draft_q : nullptr;
+                draft_params.temp = sparams.temp;
+                draft_params.seed = sparams.seed;
+                draft_params.n_past_logical = n_past;
+                common_speculative_draft(spec);
+                st.draft_tokens += draft.size();
+
+                const bool host_ckpt = sess.use_ckpt_tgt
+                        || (sess.n_rs_tgt > 0 && draft.size() > sess.n_rs_tgt);
+                if (!draft.empty() && host_ckpt) {
+                    ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+
+                if (ctx_dft) {
+                    if (sess.use_ckpt_dft) {
+                        ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    }
+                    llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+                    if (mem_dft) {
+                        llama_kvmem_remove_logical(ctx_dft, (llama_pos) ckpt.n_tokens, -1);
+                    }
                 }
             }
         }
@@ -527,12 +539,17 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         const bool host_ckpt = sess.use_ckpt_tgt
                 || (sess.n_rs_tgt > 0 && n_draft > sess.n_rs_tgt);
         common_sampler_ptr smpl_save;
-        if (host_ckpt) {
+        if (host_ckpt && n_draft > 0 && replay_eog_ids.empty()) {
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
 
         std::vector<llama_token> ids;
-        if (!replaying && use_spec_rejection && !draft_q.empty() && draft_q.size() == draft.size()) {
+        if (!replay_eog_ids.empty()) {
+            // Replay of an already-sampled EOG termination: honor the exact
+            // sequence from the prior rejection/normal sampler without re-sampling.
+            ids = std::move(replay_eog_ids);
+            replay_eog_ids.clear();
+        } else if (!replaying && use_spec_rejection && !draft_q.empty() && draft_q.size() == draft.size()) {
             std::vector<int> idxs(draft.size() + 1);
             for (size_t i = 0; i < idxs.size(); ++i) {
                 idxs[i] = (int) i;
@@ -546,9 +563,11 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         ++st.generation_rounds;
         if (draft.empty()) ++st.fallback_rounds;
         ids.resize(std::min(ids.size(), (size_t) (n_predict - st.n_gen)));
+        bool trailing_eog = false;
         for (size_t i = 0; i < ids.size(); ++i) {
             if (llama_vocab_is_eog(vocab, ids[i])) {
                 ids.resize(i + 1);
+                trailing_eog = true;
                 break;
             }
         }
@@ -562,7 +581,7 @@ kvmem_spec_gen_stats kvmem_spec_generate(
             replaying = true;
             draft_q.clear();
             llama_kvmem_decode_mean_discard();
-            draft = std::move(ids);
+            replay_has_bonus = kvmem_spec_prepare_restore_replay(ids, trailing_eog, draft, replay_eog_ids);
             ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
             if (mem_tgt) {
@@ -614,12 +633,13 @@ kvmem_spec_gen_stats kvmem_spec_generate(
         n_past += (int) ids.size() - 1;
         st.n_drafted += (int) n_draft;
         st.n_accept += (int) ids.size() - 1;
-        const size_t accepted = ids.size() - 1 - (replaying && ids.size() > 1 ? 1 : 0);
+        const size_t accepted = ids.size() - 1 - (replay_has_bonus && ids.size() > 1 ? 1 : 0);
         st.accepted_tokens += accepted;
         if (n_draft > 0) ++st.verification_steps;
         st.accepted_per_position.resize(std::max(st.accepted_per_position.size(), accepted), 0);
         for (size_t i = 0; i < accepted; ++i) ++st.accepted_per_position[i];
         replaying = false;
+        replay_has_bonus = false;
 
         if (sess.use_gdn_replay) {
             if (!llama_kvmem_remove_logical(ctx_tgt, n_past, -1) ||

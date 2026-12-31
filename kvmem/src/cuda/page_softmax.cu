@@ -12,6 +12,7 @@
 #include <math_constants.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -44,7 +45,54 @@ struct Buffer {
         if (data) cudaFree(data);
         data = next; capacity = bytes;
     }
-    ~Buffer() { if (data && !borrowed) cudaFree(data); }
+    // Grow a required workspace buffer; returns false (clearing sticky OOM) only
+    // on cudaErrorMemoryAllocation so callers can reclaim optional caches (e.g.
+    // GPU Mean-K reservoir) and retry once. Non-OOM CUDA errors propagate immediately.
+    bool try_reserve_keep_old(size_t bytes) {
+        if (bytes <= capacity) return true;
+        if (borrowed) throw std::length_error("page softmax exceeds its planned device workspace");
+        void* next = nullptr;
+        const cudaError_t err = cudaMalloc(&next, bytes);
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        checked(err);
+        if (data) cudaFree(data);
+        data = next; capacity = bytes;
+        return true;
+    }
+    void release() noexcept {
+        if (data && !borrowed) {
+            (void)cudaFree(data);
+            data = nullptr;
+            capacity = 0;
+        }
+    }
+    // Non-throwing growth for optional caches (e.g. GPU Mean-K reservoir):
+    // frees the previous allocation before requesting the larger buffer to
+    // avoid transient 1.5-2x VRAM spikes. Clears sticky CUDA error only on OOM;
+    // non-OOM device errors are returned via out_error so callers can propagate them.
+    bool try_reserve(size_t bytes, cudaError_t* out_error = nullptr) noexcept {
+        if (out_error) *out_error = cudaSuccess;
+        if (bytes <= capacity) return true;
+        if (borrowed) return false;
+        release();
+        void* next = nullptr;
+        const cudaError_t err = cudaMalloc(&next, bytes);
+        if (err != cudaSuccess) {
+            if (err == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+            } else if (out_error) {
+                *out_error = err;
+            }
+            return false;
+        }
+        data = next;
+        capacity = bytes;
+        return true;
+    }
+    ~Buffer() { release(); }
 };
 constexpr size_t logits_limit=64u<<20;
 std::array<size_t,5> planned_sizes(uint32_t blocks,uint32_t heads,uint32_t kvheads,uint32_t dim) {
@@ -195,7 +243,7 @@ struct PageSoftmaxCuda::Impl {
     // resident in GPU VRAM (bounded by reservoir_limit_bytes, default 64 MiB)
     // while full K/V pages remain in HostKvStorage RAM/SSD. Only newly-added or
     // growing tail blocks are packed & uploaded H2D on subsequent retrievals.
-    size_t reservoir_limit_bytes = 192ull << 20;
+    size_t reservoir_limit_bytes = 64ull << 20;
     const RawKvStore* res_keys = nullptr;
     uint64_t res_epoch = 0;
     uint32_t res_layers = 0;
@@ -211,10 +259,14 @@ struct PageSoftmaxCuda::Impl {
     }
     explicit Impl(int device):device(device) {
         if (const char* env = std::getenv("KVMEM_KEY_RESERVOIR_MIB")) {
-            char* end = nullptr;
-            const unsigned long long mib = std::strtoull(env, &end, 10);
-            if (end && end != env && *end == '\0') {
-                reservoir_limit_bytes = static_cast<size_t>(mib) << 20;
+            if (env[0] >= '0' && env[0] <= '9') {
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long mib = std::strtoull(env, &end, 10);
+                if (end && end != env && *end == '\0' && errno != ERANGE &&
+                    mib <= ((std::numeric_limits<size_t>::max)() >> 20)) {
+                    reservoir_limit_bytes = static_cast<size_t>(mib) << 20;
+                }
             }
         }
         DeviceBinding binding(device);
@@ -323,11 +375,35 @@ std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, Pa
     if (scores_d2h) *scores_d2h=blocks*sizeof(float);
     auto& w=*impl_; DeviceBinding binding(w.device);
     checked(cudaStreamSynchronize(w.stream));
-    w.queries.reserve(size_t(batch)*qw*sizeof(half));
-    w.means.reserve(blocks*kw*sizeof(half));
-    w.logits.reserve(size_t(batch)*row_bytes);
-    w.norms.reserve(size_t(batch)*q.query_heads*2*sizeof(float));
-    w.output.reserve(blocks*sizeof(float));
+    // Decide whether the GPU Mean-K Key Reservoir can hold [q.layers, stride_blocks, kw] FP16.
+    // Release an over-limit idle reservoir BEFORE growing required workspace buffers so
+    // crossing reservoir_limit_bytes on tight VRAM reclaims up to 64 MiB first.
+    const size_t layer_bytes = blocks * kw * sizeof(half);
+    bool use_reservoir = !w.means.borrowed && w.reservoir_limit_bytes > 0 &&
+                         layer_bytes > 0 &&
+                         size_t(q.layers) <= w.reservoir_limit_bytes / layer_bytes;
+    if (!use_reservoir && w.reservoir.data) {
+        w.reservoir.release();
+        w.reset_reservoir();
+    }
+    auto reserve_required = [&](Buffer& buf, size_t bytes) {
+        if (buf.try_reserve_keep_old(bytes)) return;
+        use_reservoir = false;
+        if (w.reservoir.data) {
+            w.reservoir.release();
+            w.reset_reservoir();
+            if (buf.try_reserve_keep_old(bytes)) return;
+        }
+        if (buf.data && !buf.borrowed) {
+            buf.release();
+        }
+        buf.reserve(bytes);
+    };
+    reserve_required(w.queries, size_t(batch)*qw*sizeof(half));
+    reserve_required(w.means, blocks*kw*sizeof(half));
+    reserve_required(w.logits, size_t(batch)*row_bytes);
+    reserve_required(w.norms, size_t(batch)*q.query_heads*2*sizeof(float));
+    reserve_required(w.output, blocks*sizeof(float));
     checked(cudaMemsetAsync(w.output.data,0,blocks*sizeof(float),w.stream));
     std::vector<uint32_t> enabled_bids(blocks);
     for(size_t j=0;j<blocks;++j) {
@@ -339,38 +415,51 @@ std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, Pa
         enabled_bids[j]=uint32_t(begin/keys.config().block_tokens);
     }
 
-    // Decide whether the GPU Mean-K Key Reservoir can hold [q.layers, stride_blocks, kw] FP16.
-    const size_t layer_bytes = blocks * kw * sizeof(half);
-    const size_t min_reservoir_bytes = size_t(q.layers) * layer_bytes;
-    const bool use_reservoir = !w.means.borrowed && w.reservoir_limit_bytes > 0 &&
-                               min_reservoir_bytes <= w.reservoir_limit_bytes;
+    // On tight VRAM, try_reserve() fails non-fatally on OOM and falls back to w.means.
     if (use_reservoir) {
         const uint64_t epoch = keys.mean_epoch();
-        const bool meta_ok = (w.res_keys == &keys && w.res_epoch == epoch &&
+        const bool meta_ok = (w.reservoir.data != nullptr &&
+                              w.res_keys == &keys && w.res_epoch == epoch &&
                               w.res_layers == q.layers && w.res_kw == kw &&
                               w.res_block_tokens == keys.config().block_tokens &&
                               blocks <= w.res_stride_blocks);
         if (!meta_ok) {
-            size_t new_stride = std::max<size_t>(blocks, 256);
-            while (new_stride < blocks) new_stride *= 2;
-            const size_t max_stride = w.reservoir_limit_bytes / (size_t(q.layers) * kw * sizeof(half));
-            new_stride = std::min(new_stride, max_stride);
-            w.reservoir.reserve(size_t(q.layers) * new_stride * kw * sizeof(half));
-            w.res_keys = &keys;
-            w.res_epoch = epoch;
-            w.res_layers = q.layers;
-            w.res_kw = kw;
-            w.res_block_tokens = keys.config().block_tokens;
-            w.res_stride_blocks = new_stride;
-            w.res_block_ids.assign(new_stride, UINT32_MAX);
-            w.res_cached_tokens.assign(size_t(q.layers) * new_stride, UINT32_MAX);
+            w.reset_reservoir();
+            const size_t per_block_all_layers = size_t(q.layers) * kw * sizeof(half);
+            const size_t max_stride = w.reservoir_limit_bytes / per_block_all_layers;
+            size_t new_stride = 256;
+            while (new_stride < blocks && new_stride < max_stride) {
+                new_stride = new_stride <= max_stride / 2 ? new_stride * 2 : max_stride;
+            }
+            new_stride = std::min(std::max(new_stride, blocks), max_stride);
+            const size_t req_bytes = new_stride * per_block_all_layers;
+            cudaError_t res_err = cudaSuccess;
+            if (!w.reservoir.try_reserve(req_bytes, &res_err)) {
+                if (res_err != cudaSuccess) {
+                    checked(res_err);
+                }
+                use_reservoir = false;
+            } else {
+                std::vector<uint32_t> next_block_ids(new_stride, UINT32_MAX);
+                std::vector<uint32_t> next_cached_tokens(size_t(q.layers) * new_stride, UINT32_MAX);
+                w.res_block_ids = std::move(next_block_ids);
+                w.res_cached_tokens = std::move(next_cached_tokens);
+                w.res_keys = &keys;
+                w.res_epoch = epoch;
+                w.res_layers = q.layers;
+                w.res_kw = kw;
+                w.res_block_tokens = keys.config().block_tokens;
+                w.res_stride_blocks = new_stride;
+            }
         }
-        // Invalidate any slot whose block_id changed (e.g., different score_mask window).
-        for (size_t j = 0; j < blocks; ++j) {
-            if (w.res_block_ids[j] != enabled_bids[j]) {
-                w.res_block_ids[j] = enabled_bids[j];
-                for (uint32_t l = 0; l < q.layers; ++l) {
-                    w.res_cached_tokens[size_t(l) * w.res_stride_blocks + j] = UINT32_MAX;
+        if (use_reservoir) {
+            // Invalidate any slot whose block_id changed (e.g., different score_mask window).
+            for (size_t j = 0; j < blocks; ++j) {
+                if (w.res_block_ids[j] != enabled_bids[j]) {
+                    w.res_block_ids[j] = enabled_bids[j];
+                    for (uint32_t l = 0; l < q.layers; ++l) {
+                        w.res_cached_tokens[size_t(l) * w.res_stride_blocks + j] = UINT32_MAX;
+                    }
                 }
             }
         }
@@ -378,6 +467,7 @@ std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, Pa
 
     std::vector<uint16_t> host_means(use_reservoir ? 0 : blocks*kw), host_query(size_t(batch)*qw);
     std::vector<uint16_t> dirty_pack;
+    std::vector<uint32_t> dirty_toks;
     std::vector<float> key(kw),scores(blocks);
     std::vector<float> layer_peak(row_peaks ? blocks : 0);
     for(uint32_t layer=0;layer<q.layers;++layer) {
@@ -393,11 +483,12 @@ std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, Pa
                 const uint32_t cur_tok = keys.mean_k_tokens(bid, layer);
                 if (cached_tok[j] == cur_tok) { ++j; continue; }
                 const size_t run_start = j;
+                dirty_toks.clear();
                 while (j < blocks) {
                     const uint32_t rbid = enabled_bids[j];
                     const uint32_t rtok = keys.mean_k_tokens(rbid, layer);
                     if (cached_tok[j] == rtok) break;
-                    cached_tok[j] = rtok;
+                    dirty_toks.push_back(rtok);
                     ++j;
                 }
                 const size_t run_len = j - run_start;
@@ -408,6 +499,10 @@ std::vector<double> PageSoftmaxCuda::score_with_peaks(const RawKvStore& keys, Pa
                 }
                 checked(cudaMemcpyAsync(layer_means_dev + run_start * kw, dirty_pack.data(),
                                         run_len * kw * sizeof(half), cudaMemcpyHostToDevice, w.stream));
+                // Commit cached token counts only after pack and H2D enqueue succeed.
+                for (size_t r = 0; r < run_len; ++r) {
+                    cached_tok[run_start + r] = dirty_toks[r];
+                }
             }
         } else {
             for(size_t j=0;j<blocks;++j) {
@@ -543,12 +638,24 @@ std::vector<double> PageSoftmaxCuda::score_current_layer(const RawKvStore& keys,
     checked(cudaStreamSynchronize(w.stream));
     const auto batch=blocks ? uint32_t(std::min<size_t>(w.max_batch,
         logits_limit/(blocks*q.query_heads*sizeof(float)))) : w.max_batch;
-    w.queries.reserve(size_t(batch)*qw*sizeof(half));
-    w.norms.reserve(size_t(batch)*q.query_heads*2*sizeof(float));
+    auto reserve_required = [&](Buffer& buf, size_t bytes) {
+        if (buf.try_reserve_keep_old(bytes)) return;
+        if (w.reservoir.data) {
+            w.reservoir.release();
+            w.reset_reservoir();
+            if (buf.try_reserve_keep_old(bytes)) return;
+        }
+        if (buf.data && !buf.borrowed) {
+            buf.release();
+        }
+        buf.reserve(bytes);
+    };
+    reserve_required(w.queries, size_t(batch)*qw*sizeof(half));
+    reserve_required(w.norms, size_t(batch)*q.query_heads*2*sizeof(float));
     if (blocks) {
-        w.means.reserve(blocks*kw*sizeof(half));
-        w.logits.reserve(size_t(batch)*blocks*q.query_heads*sizeof(float));
-        w.output.reserve(blocks*sizeof(float));
+        reserve_required(w.means, blocks*kw*sizeof(half));
+        reserve_required(w.logits, size_t(batch)*blocks*q.query_heads*sizeof(float));
+        reserve_required(w.output, blocks*sizeof(float));
     }
     for (const auto* buffer:{&w.queries,&w.means,&w.logits,&w.norms,&w.output}) {
         const auto base=uintptr_t(buffer->data),input=uintptr_t(q.data);

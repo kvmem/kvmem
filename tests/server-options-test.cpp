@@ -27,6 +27,17 @@ int main() {
         for (const char * mode : {"", "auto", "0", "false", "--metrics"})
             rejects([&] { summary(mode); });
     }
+    // Reasoning loop guard defaults OFF (opt-in via --reasoning-loop-guard;
+    // --no-reasoning-loop-guard preserved as backward-compatible alias).
+    {
+        kvmem_server_options opt;
+        check(!opt.reasoning_loop_guard);
+        check(opt.parse("--reasoning-loop-guard", [&](const char *) { return ""; }));
+        check(opt.reasoning_loop_guard);
+        check(opt.parse("--no-reasoning-loop-guard", [&](const char *) { return ""; }));
+        check(!opt.reasoning_loop_guard);
+        check(kvmem_config_key("--no-reasoning-loop-guard") == "--reasoning-loop-guard");
+    }
     // Vision residency options: gpu (default), cpu, and dynamic (on-demand GPU encode, 0 GiB idle VRAM).
     {
         kvmem_server_options vopt;
@@ -57,6 +68,22 @@ int main() {
         check(lw.parse("--kvmem-recall-strategy", [&](const char *) { return "layerwise"; }));
         lw.resolve();
         check(lw.recall_strategy == kvmem::RecallStrategy::Layerwise);
+    }
+    for (bool strategy_first : {true, false}) {
+        kvmem_server_options lw;
+        check(lw.parse("--kvmem", [](const char *) { return ""; }));
+        auto layerwise = [&] { check(lw.parse("--kvmem-recall-strategy", [](const char *) { return "layerwise"; })); };
+        if (strategy_first) layerwise();
+        check(lw.parse("--kvmem-query-scorer", [](const char *) { return "meanq-cosine"; }));
+        if (!strategy_first) layerwise();
+        rejects([&] { lw.resolve(); });
+    }
+    {
+        kvmem_server_options legacy;
+        check(legacy.parse("--kvmem", [](const char *) { return ""; }));
+        check(legacy.parse("--kvmem-query-scorer", [](const char *) { return "meanq-cosine"; }));
+        legacy.resolve();
+        check(legacy.query_scorer == kvmem::QueryScorer::MeanQCosine);
     }
     for (const auto flag : {"--kvmem-layerwise-mtp-history", "--kvmem-layerwise-metadata-mib"}) {
         kvmem_server_options unsupported;

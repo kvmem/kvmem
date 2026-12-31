@@ -3,6 +3,7 @@
 #include "llama-kvmem-hooks.h"
 #include "llama-memory-kvmem-mtp.h"
 #include "llama-memory-kvmem-hybrid.h"
+#include "llama-memory-kvmem-iswa.h"
 #include "llama-kvmem-stagein.h"
 #include "llama-memory-recurrent.h"
 #include "llama-ext.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -41,6 +43,7 @@ struct kvmem_transfer_test_access {
     static bool complete(const llama_memory_kvmem & mem, uint32_t id, const llama_kv_cache * cache) {
         return mem.gpu_kv_complete(id, cache);
     }
+    static kvmem::RawKvStore & statistics(llama_memory_kvmem & mem) { return mem.statistics(); }
     static void save(llama_memory_kvmem & mem, uint32_t id) { mem.harvest_gpu_v(id); }
     static void flush(llama_memory_kvmem & mem) { mem.harvest_gpu_v_commit(); }
     static void restore(llama_memory_kvmem & mem, uint32_t id) { mem.write_block_to_gpu(id); }
@@ -336,6 +339,157 @@ static void check_batch_inputs(llama_model * model) {
     std::puts("PASS visual batch split: logical rows, M-RoPE, separate hidden input");
 }
 
+// Keep the global selection constant while changing which rows must be
+// canonical. The first pass must really replace K and V, otherwise checking
+// the second pass alone would also pass with layerwise recall disabled.
+static void check_layerwise_residency(llama_model * model, int prefix = 0) {
+    constexpr int block = 32;
+    const int query = prefix ? prefix : 11 * block;
+    const int rows = query + (prefix ? 2 : 1) * block;
+    llama_kvmem_params kp{};
+    kp.enabled = kp.layerwise = true;
+    kp.method = 1;
+    kp.block_tokens = kp.sink_tokens = kp.recent_tokens = block;
+    kp.budget = 8 * block;
+    kp.gen_reserve = 512;
+    kp.graph_alpha = 0;
+    kp.query_begin = query;
+    kp.query_end = rows;
+    kp.force_pos = -1;
+    llama_kvmem_set_params(&kp);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 1024;
+    cp.n_batch = cp.n_ubatch = 128;
+    cp.n_seq_max = 1;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q4_0;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model, cp), llama_free);
+    require(bool(ctx), "layerwise context init failed");
+    auto * memory = llama_get_memory(ctx.get());
+    auto * mem = dynamic_cast<llama_memory_kvmem *>(memory);
+    if (auto * hybrid = dynamic_cast<llama_memory_kvmem_hybrid *>(memory)) mem = hybrid->attn_kvmem();
+    if (auto * iswa = dynamic_cast<llama_memory_kvmem_iswa *>(memory)) mem = iswa->attn_kvmem();
+    require(mem && !mem->get_kv()->get_layer_ids().empty(), "missing target KV");
+    llama_kvmem_set_request_span(query, rows, -1);
+    llama_kvmem_set_turn_spans({{{query, rows}}, {{query, rows}}, query});
+    std::vector<llama_token> tokens(rows);
+    for (int i = 0; i < rows; ++i) tokens[i] = 100 + i;
+    auto decode = [&](int begin, int end) {
+        for (int i = begin; i < end; i += 128) {
+            const int n = std::min(128, end - i);
+            auto batch = llama_batch_get_one(tokens.data() + i, n);
+            llama_pos pos[128];
+            for (int j = 0; j < n; ++j) pos[j] = i + j;
+            batch.pos = batch.logical_pos = pos;
+            require(llama_decode(ctx.get(), batch) == 0, "layerwise prefill failed");
+        }
+        llama_synchronize(ctx.get());
+    };
+    llama_kvmem_tail_mean_state tail;
+    if (prefix) {
+        decode(0, prefix);
+        require(llama_kvmem_get_tail_mean(prefix, tail), "missing replay prefix");
+    }
+    decode(prefix, rows);
+    llama_kvmem_query_state q;
+    require(llama_kvmem_get_query(q), "missing layerwise query");
+    for (auto & layer : q.rows) std::fill(layer.begin(), layer.end(), prefix ? 1.f : 0.f);
+    require(llama_kvmem_set_query(q), "cannot install layerwise query");
+    for (int i = 0; i * block < rows; ++i) kvmem_transfer_test_access::save(*mem, i);
+    kvmem_transfer_test_access::flush(*mem);
+    auto * kv = mem->get_kv();
+    auto verify_block = [&](uint32_t il, uint32_t id, uint32_t src, const char * error) {
+        const auto & owner = mem->store().blocks().at(id);
+        require(owner.gpu_slot >= 0, "missing layerwise owner");
+        for (bool key : {true, false}) {
+            auto * t = key ? kv->get_k_storage(il) : kv->get_v_storage(il);
+            const size_t stride = ggml_row_size(t->type, t->ne[0]);
+            std::vector<uint8_t> got(owner.n_tokens * stride), expected(got.size());
+            require(key ? mem->raw().copy_k_gpu(src, il, expected.data(), owner.n_tokens)
+                        : mem->raw().copy_v_gpu(src, il, expected.data(), owner.n_tokens), "missing packed reference");
+            ggml_backend_tensor_get(t, got.data(), size_t(owner.gpu_slot) * block * stride, got.size());
+            require(got == expected, error);
+        }
+    };
+    if (prefix) {
+        // Eight historical pages: sink, six ranked pages, and the last
+        // prefix page. The probe adds two workspace pages outside that budget.
+        auto & stats = kvmem_transfer_test_access::statistics(*mem);
+        const auto layers = kv->get_layer_ids();
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (int id = 1; id < prefix / block; ++id) {
+                // Alternate between preferring 5,6 and 7,8. Keep real K/V bytes.
+                const int rank = i % 2 && id >= 5 && id <= 8 ? (id <= 6 ? id + 2 : id - 2) : id;
+                std::vector<float> sum(stats.config().n_embd_k, -float(rank));
+                stats.write_layer_mean_sum(id * block, block, layers[i], sum.data());
+            }
+        }
+        const auto previous = stats.mean_checkpoint(prefix);
+        auto choice = llama_kvmem_preview_retrieval(&tail);
+        require(stats.mean_checkpoint(prefix) == previous, "preview changed boundary Mean-K");
+        const uint32_t last = (prefix - 1) / block;
+        require(choice.blocks.size() == 10 && choice.blocks[7] == last &&
+                choice.blocks[8] == last + 1 && choice.blocks[9] == last + 2, "wrong prefix or probe budget");
+        // Force globally resident 7,8 regardless of the cross-layer aggregate.
+        choice.blocks = {0, 1, 2, 3, 4, 7, 8, last, last + 1, last + 2};
+        llama_kvmem_apply_selection(choice);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (auto id : choice.blocks) {
+                const auto src = i % 2 == 0 && (id == 7 || id == 8) ? id - 2 : id;
+                verify_block(layers[i], id, src, "layerwise prefix Top-K mismatch");
+            }
+        }
+        std::printf("PASS layerwise prefix=%d probe=64: historical Top-K, recent page and probe K/V\n", prefix);
+        return;
+    }
+    // Tied scores choose recent blocks 5..10, replacing owners 1..4 with 7..10.
+    auto select = [&]() {
+        auto choice = llama_kvmem_preview_retrieval();
+        choice.blocks = {0, 1, 2, 3, 4, 5, 6, 11};
+        return choice;
+    };
+    auto verify = [&](bool overlay, bool truncated = false) {
+        for (auto il : kv->get_layer_ids()) {
+            for (auto id : {0, 1, 2, 3, 4, 5, 6, 11}) {
+                if (truncated && id == 11) continue;
+                const int src = overlay && id >= 1 && id <= 4 ? id + 6 : id;
+                verify_block(il, id, src, overlay ? "layerwise replacement mismatch" : "stale layerwise KV reused");
+            }
+        }
+    };
+    llama_kvmem_apply_selection(select());
+    verify(true);
+    const auto snapshot = llama_kvmem_checkpoint_capture(rows);
+    require(bool(snapshot), "layerwise checkpoint capture failed");
+    llama_kvmem_set_turn_spans({{{query, rows}}, {{0, 7 * block}, {query, rows}}, query});
+    llama_kvmem_apply_selection(select());
+    verify(false);
+    require(llama_kvmem_checkpoint_restore(*snapshot), "layerwise checkpoint restore failed");
+    verify(true);
+    const auto before = llama_kvmem_get_attention_view();
+    require(before.valid && !llama_kvmem_commit_unchanged(before, select()),
+            "global equality skipped layerwise recall");
+    using Bundle = std::unique_ptr<llama_kvmem_store_bundle, decltype(&llama_kvmem_store_bundle_free)>;
+    Bundle branch(llama_kvmem_store_bundle_fork(), llama_kvmem_store_bundle_free);
+    require(bool(branch), "layerwise fork failed");
+    // On replay from row 224, none of the potential sources 7..10 is safe.
+    llama_kvmem_set_turn_spans({{{query, rows}}, {{query, rows}}, 7 * block});
+    llama_kvmem_apply_selection(select());
+    verify(false);
+    require(llama_kvmem_store_bundle_swap(branch.get()), "layerwise branch restore failed");
+    verify(true);
+    require(llama_kvmem_store_bundle_swap(branch.get()), "canonical branch restore failed");
+    verify(false);
+    require(llama_kvmem_store_bundle_swap(branch.get()), "layerwise reattach failed");
+    verify(true);
+    // A partial truncation cuts through a substituted source while its
+    // global owner is still visible and must contain the original bytes.
+    llama_kvmem_truncate_cached(9 * block + 5);
+    verify(false, true);
+    std::puts("PASS layerwise reselect, checkpoint, replay boundary, branch swaps and truncation: all K/V bytes");
+}
+
 static void check_replay_logits(llama_model * model, ggml_type type, int mtp_state = 0, ggml_type type_v = GGML_TYPE_COUNT) {
     llama_kvmem_params kp{};
     kp.enabled = true;
@@ -526,6 +680,16 @@ static void check_replay_logits(llama_model * model, ggml_type type, int mtp_sta
             for (int i = 0; i < width; ++i) positions[i] = next + i;
             auto batch = llama_batch_get_one(proposed.data(), width);
             batch.pos = batch.logical_pos = positions.data();
+            // The recurrent snapshots start after the first evaluated token.
+            // Rejecting the entire batch needs the pre-evaluation state, just
+            // as in the GDN snapshot-vs-replay test below.
+            std::vector<uint8_t> prior;
+            if (hybrid && !keep) {
+                prior.resize(llama_state_seq_get_size_ext(ctx.get(), 0, flags));
+                require(!prior.empty() &&
+                        llama_state_seq_get_data_ext(ctx.get(), prior.data(), prior.size(), 0, flags) == prior.size(),
+                        "zero-accept recurrent checkpoint save failed");
+            }
             const auto means_before = kvmem_transfer_test_access::mean_tokens(*mem);
             llama_kvmem_begin_speculative_evaluation();
             require(llama_decode(ctx.get(), batch) == 0, "acceptance fixture evaluation failed");
@@ -542,7 +706,13 @@ static void check_replay_logits(llama_model * model, ggml_type type, int mtp_sta
                     "mean-K count differs from accepted prefix");
             require(kvmem_transfer_test_access::stamp(*mem).frontier == (uint64_t) (next + keep),
                     "accepted KV frontier differs");
+            if (!prior.empty()) {
+                require(llama_state_seq_set_data_ext(ctx.get(), prior.data(), prior.size(), 0, flags) == prior.size(),
+                        "zero-accept recurrent checkpoint restore failed");
+            }
             if (keep != width) require(llama_kvmem_remove_logical(ctx.get(), next + keep, -1), "rejected tail removal failed");
+            if (hybrid) require(hybrid->get_mem_recr()->seq_pos_max(0) == next + keep - 1,
+                    "recurrent state differs from accepted prefix");
             llama_kvmem_truncate_cached(next + keep);
             next += keep;
             require(mem->attention_view(false).valid && mem->store_n_tokens() == (uint32_t) next &&
@@ -690,11 +860,14 @@ static void check_gdn_transactions(llama_model * model, ggml_type type, int draf
 }
 
 int main(int argc, char ** argv) {
-    const bool target_only = argc == 3 && std::string(argv[2]) == "--target-only";
+    const bool layerwise = (argc == 2 || argc == 3) && std::string(argv[argc - 1]) == "--layerwise";
+    const bool target_only = layerwise || (argc == 3 && std::string(argv[2]) == "--target-only");
     if (argc != 2 && !target_only) {
-        std::fprintf(stderr, "Usage: %s model.gguf [--target-only] (requires CUDA; full suite requires dense Qwen3.5 weights with a matching MTP head)\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s model.gguf [--target-only|--layerwise] (requires CUDA; full suite requires dense Qwen3.5 weights with a matching MTP head)\n", argv[0]);
         return argc == 1 ? 77 : 1;
     }
+    const char * path = layerwise && argc == 2 ? std::getenv("KVMEM_TEST_MODEL") : argv[1];
+    if (!path || !*path) return 77;
     try {
         llama_backend_init();
         ggml_backend_load_all();
@@ -702,8 +875,17 @@ int main(int argc, char ** argv) {
         mp.n_gpu_layers = 99;
         mp.load_mtp = !target_only;
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
-                llama_model_load_from_file(argv[1], mp), llama_model_free);
+                llama_model_load_from_file(path, mp), llama_model_free);
         require(bool(model), "model load failed");
+        if (layerwise) {
+            check_layerwise_residency(model.get());
+            check_layerwise_residency(model.get(), 320);
+            check_layerwise_residency(model.get(), 325);
+            llama_kvmem_set_params(nullptr);
+            model.reset();
+            llama_backend_free();
+            return 0;
+        }
         check_batch_inputs(model.get());
 
         llama_kvmem_params kp{};

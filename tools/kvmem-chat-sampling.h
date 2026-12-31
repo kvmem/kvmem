@@ -46,6 +46,22 @@ inline bool kvmem_chat_reasoning_budget_supported(
     return true;
 }
 
+// Parse optional per-request kvmem.reasoning_loop_guard boolean override.
+// Omitted or null inherits the server default (false unless --reasoning-loop-guard).
+inline bool kvmem_chat_reasoning_loop_guard_override(
+        const nlohmann::json & kvmem_obj, bool & enabled, std::string & err) {
+    const auto it = kvmem_obj.find("reasoning_loop_guard");
+    if (it == kvmem_obj.end() || it->is_null()) {
+        return true;
+    }
+    if (!it->is_boolean()) {
+        err = "kvmem.reasoning_loop_guard must be a boolean";
+        return false;
+    }
+    enabled = it->get<bool>();
+    return true;
+}
+
 // Fallback sampling defaults (Qwen3.8-27B model card, Best Practices 2026-09-13)
 // used when a GGUF model declares no general.sampling.* metadata.
 inline common_params_sampling kvmem_chat_sampling_defaults(bool thinking) {

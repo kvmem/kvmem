@@ -5,12 +5,24 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <list>
 #include <mutex>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 namespace kvmem {
 namespace detail {
@@ -78,9 +90,333 @@ struct HostKvAccount {
         }
     }
 };
+
+#if defined(__linux__)
+inline std::atomic<size_t> & global_mlocked_slab_bytes() noexcept {
+    static std::atomic<size_t> counter{0};
+    return counter;
+}
+#endif
+
+class HostSlabBuf {
+public:
+    HostSlabBuf() = default;
+    HostSlabBuf(uint8_t * ptr, size_t cap, bool is_mmap, bool is_mlocked) noexcept
+        : ptr_(ptr), cap_(cap), is_mmap_(is_mmap), is_mlocked_(is_mlocked) {}
+    HostSlabBuf(const HostSlabBuf &) = delete;
+    HostSlabBuf & operator=(const HostSlabBuf &) = delete;
+    HostSlabBuf(HostSlabBuf && other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          cap_(std::exchange(other.cap_, 0)),
+          is_mmap_(std::exchange(other.is_mmap_, false)),
+          is_mlocked_(std::exchange(other.is_mlocked_, false)) {}
+    HostSlabBuf & operator=(HostSlabBuf && other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            cap_ = std::exchange(other.cap_, 0);
+            is_mmap_ = std::exchange(other.is_mmap_, false);
+            is_mlocked_ = std::exchange(other.is_mlocked_, false);
+        }
+        return *this;
+    }
+    ~HostSlabBuf() { reset(); }
+
+    uint8_t * get() const noexcept { return ptr_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool is_mlocked() const noexcept { return is_mlocked_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    void reset() noexcept {
+        if (!ptr_) return;
+#if defined(__linux__)
+        if (is_mmap_) {
+            if (is_mlocked_) {
+                (void)::munlock(ptr_, cap_);
+                global_mlocked_slab_bytes().fetch_sub(cap_, std::memory_order_relaxed);
+            }
+            (void)::munmap(ptr_, cap_);
+        } else {
+            delete[] ptr_;
+        }
+#else
+        delete[] ptr_;
+#endif
+        ptr_ = nullptr;
+        cap_ = 0;
+        is_mmap_ = false;
+        is_mlocked_ = false;
+    }
+
+private:
+    uint8_t * ptr_ = nullptr;
+    size_t cap_ = 0;
+    bool is_mmap_ = false;
+    bool is_mlocked_ = false;
+};
+
+class LargeHostSlabPool {
+public:
+    static constexpr size_t kMinBytes = size_t(1) << 20;    // 1 MiB
+    static constexpr size_t kMaxSlabs = 16;
+    static constexpr size_t kBucketBytes = size_t(4) << 20; // 4 MiB granularity for best-fit reuse
+
+    static LargeHostSlabPool & instance() {
+        static LargeHostSlabPool pool;
+        return pool;
+    }
+
+    HostSlabBuf acquire(size_t bytes, bool zero_init) {
+        if (bytes >= kMinBytes) {
+            HostSlabBuf reused;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                // Best-fit reuse: exact match by default; when opt-in mlock is enabled,
+                // accept the smallest pooled slab within +25% (min +8 MiB) so growing
+                // multi-turn KV slabs stay on hot locked pages without mmap/TLB churn.
+                const size_t max_accept = mlock_enabled_
+                    ? (bytes + std::max<size_t>(bytes >> 2, size_t(8) << 20))
+                    : bytes;
+                auto best = free_.end();
+                for (auto it = free_.begin(); it != free_.end(); ++it) {
+                    if (it->first >= bytes && it->first <= max_accept) {
+                        if (best == free_.end() || it->first < best->first) best = it;
+                    }
+                }
+                if (best != free_.end()) {
+                    reused = std::move(best->second);
+                    free_.erase(best);
+                }
+            }
+            if (reused) {
+#if defined(__linux__)
+                if (mlock_enabled_) maybe_lock_process_anon_vmas();
+#endif
+                if (zero_init) std::memset(reused.get(), 0, bytes);
+                return reused;
+            }
+#if defined(__linux__)
+            if (mlock_enabled_) {
+                const size_t align = std::max(page_size_, kBucketBytes);
+                const size_t map_size = ((bytes + align - 1) / align) * align;
+                void * p = ::mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p != MAP_FAILED) {
+                    bool locked = false;
+                    // Reclaim idle pooled slabs if needed so live KV slabs win the RLIMIT_MEMLOCK budget.
+                    bool reserved = try_reserve_mlock(map_size);
+                    if (!reserved) {
+                        evict_idle_for_mlock(map_size);
+                        reserved = try_reserve_mlock(map_size);
+                    }
+                    if (reserved) {
+#ifdef MLOCK_ONFAULT
+                        const int rc = ::mlock2(p, map_size, MLOCK_ONFAULT);
+#else
+                        const int rc = ::mlock(p, map_size);
+#endif
+                        if (rc == 0) {
+                            locked = true;
+                        } else {
+                            const int err = errno;
+                            global_mlocked_slab_bytes().fetch_sub(map_size, std::memory_order_relaxed);
+                            if (!mlock_warned_.exchange(true, std::memory_order_relaxed)) {
+                                std::fprintf(stderr,
+                                             "kvmem: mlock2(%.1f MiB, MLOCK_ONFAULT) failed (errno=%d: %s), continuing unlocked\n",
+                                             double(map_size) / double(size_t(1) << 20), err, std::strerror(err));
+                            }
+                        }
+                    }
+                    maybe_lock_process_anon_vmas();
+                    return HostSlabBuf(static_cast<uint8_t *>(p), map_size, true, locked);
+                }
+            }
+#endif
+        }
+        return HostSlabBuf(zero_init ? new uint8_t[bytes]() : new uint8_t[bytes], bytes, false, false);
+    }
+
+    void release(HostSlabBuf buf, size_t bytes) noexcept {
+        if (!buf || bytes < kMinBytes) return;
+        const size_t cap = std::max(buf.capacity(), bytes);
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (free_.size() < kMaxSlabs) {
+                free_.emplace_back(cap, std::move(buf));
+            }
+        } catch (...) {
+        }
+    }
+
+private:
+    LargeHostSlabPool() {
+#if defined(__linux__)
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        page_size_ = (ps > 0) ? size_t(ps) : 4096;
+        const char * env = std::getenv("KVMEM_MLOCK_HOST_SLAB");
+        if (env && std::strcmp(env, "1") == 0) {
+            mlock_enabled_ = true;
+            constexpr size_t kCudaPinHeadroom = size_t(256) << 20;
+            struct rlimit rl{};
+            size_t cap = 0;
+            double rlimit_mib = -1.0;
+            if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+                if (rl.rlim_cur == RLIM_INFINITY) {
+                    cap = ~size_t(0);
+                    rlimit_mib = -1.0;
+                } else {
+                    rlimit_mib = double(rl.rlim_cur) / double(size_t(1) << 20);
+                    cap = (rl.rlim_cur > kCudaPinHeadroom) ? (size_t(rl.rlim_cur) - kCudaPinHeadroom) : 0;
+                }
+            }
+            if (const char * cap_env = std::getenv("KVMEM_MLOCK_HOST_SLAB_MIB"); cap_env && *cap_env) {
+                const long long req_mib = std::atoll(cap_env);
+                if (req_mib > 0) {
+                    const size_t req_bytes = size_t(req_mib) << 20;
+                    cap = std::min(cap, req_bytes);
+                }
+            }
+            mlock_cap_ = cap;
+            std::fprintf(stderr,
+                         "kvmem: host KV slab mlock2(MLOCK_ONFAULT) enabled (cap=%.1f MiB, rlimit=%.1f MiB)\n",
+                         (mlock_cap_ == ~size_t(0)) ? -1.0 : double(mlock_cap_) / double(size_t(1) << 20),
+                         rlimit_mib);
+        }
+#endif
+    }
+
+#if defined(__linux__)
+    bool try_reserve_mlock(size_t bytes) noexcept {
+        if (mlock_cap_ == 0 || bytes > mlock_cap_) return false;
+        auto & cur = global_mlocked_slab_bytes();
+        size_t expected = cur.load(std::memory_order_relaxed);
+        while (expected <= mlock_cap_ - bytes) {
+            if (cur.compare_exchange_weak(expected, expected + bytes, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void evict_idle_for_mlock(size_t needed) noexcept {
+        if (mlock_cap_ == 0 || needed > mlock_cap_) return;
+        std::vector<HostSlabBuf> to_drop;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            size_t avail = mlock_cap_ - std::min(mlock_cap_, global_mlocked_slab_bytes().load(std::memory_order_relaxed));
+            for (auto it = free_.begin(); it != free_.end() && avail < needed; ) {
+                if (it->second.is_mlocked()) {
+                    avail += it->second.capacity();
+                    to_drop.push_back(std::move(it->second));
+                    it = free_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Destroy outside lock (triggers munlock + munmap).
+    }
+
+    static size_t read_current_vmlck_bytes() noexcept {
+        std::ifstream f("/proc/self/status");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("VmLck:", 0) == 0) {
+                const char * p = line.c_str() + 6;
+                char * end = nullptr;
+                unsigned long long kb = std::strtoull(p, &end, 10);
+                return size_t(kb) << 10;
+            }
+        }
+        return 0;
+    }
+
+    // Lock resident private anonymous VMAs ([heap] + KV metadata / Conversations) using MLOCK_ONFAULT
+    // so kswapd cannot selectively evict random-access heap/index pages when LargeHostSlabPool is locked.
+    void maybe_lock_process_anon_vmas() noexcept {
+        if (!mlock_enabled_ || mlock_cap_ == 0) return;
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t prev = last_anon_sweep_ms_.load(std::memory_order_relaxed);
+        if (now_ms - prev < 5000) return;
+        if (!last_anon_sweep_ms_.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) return;
+
+        size_t cur_lck = read_current_vmlck_bytes();
+        if (cur_lck >= mlock_cap_) return;
+
+        std::ifstream f("/proc/self/smaps");
+        if (!f) return;
+        std::string line;
+        uintptr_t start = 0, end = 0;
+        bool cand = false;
+        size_t vma_rss = 0, vma_lck = 0;
+
+        auto flush_vma = [&]() {
+            if (!cand || vma_rss == 0 || vma_lck >= vma_rss) return;
+            const size_t len = size_t(end - start);
+            constexpr size_t kMaxAnonVma = size_t(1024) << 20; // skip huge 0-RSS CUDA virtual arenas
+            if (len == 0 || len > kMaxAnonVma) return;
+            if (cur_lck + len > mlock_cap_) return;
+#ifdef MLOCK_ONFAULT
+            if (::mlock2(reinterpret_cast<void *>(start), len, MLOCK_ONFAULT) == 0) {
+                cur_lck += len;
+            }
+#else
+            if (::mlock(reinterpret_cast<void *>(start), len) == 0) {
+                cur_lck += len;
+            }
+#endif
+        };
+
+        while (std::getline(f, line)) {
+            const size_t dash = line.find('-');
+            if (dash != std::string::npos && dash <= 16 && line.find(' ') != std::string::npos) {
+                flush_vma();
+                cand = false;
+                vma_rss = vma_lck = 0;
+                // Parse "start-end perms offset dev inode [pathname]"
+                char * p1 = nullptr;
+                char * p2 = nullptr;
+                start = uintptr_t(std::strtoull(line.c_str(), &p1, 16));
+                if (!p1 || *p1 != '-') continue;
+                end = uintptr_t(std::strtoull(p1 + 1, &p2, 16));
+                if (!p2 || *p2 != ' ') continue;
+                const char * perms = p2 + 1;
+                if (std::strncmp(perms, "rw-p", 4) != 0) continue;
+                // Check pathname (6th column): empty (unnamed anon) or "[heap]"
+                const char * rest = perms + 4;
+                int fields = 0;
+                while (*rest) {
+                    while (*rest == ' ') ++rest;
+                    if (!*rest) break;
+                    ++fields;
+                    if (fields == 4) break;
+                    while (*rest && *rest != ' ') ++rest;
+                }
+                if (fields < 4 || !*rest || std::strcmp(rest, "[heap]") == 0) {
+                    cand = true;
+                }
+            } else if (cand) {
+                if (line.rfind("Rss:", 0) == 0) vma_rss = size_t(std::strtoull(line.c_str() + 4, nullptr, 10)) << 10;
+                else if (line.rfind("Locked:", 0) == 0) vma_lck = size_t(std::strtoull(line.c_str() + 7, nullptr, 10)) << 10;
+            }
+        }
+        flush_vma();
+    }
+
+    size_t page_size_ = 4096;
+    size_t mlock_cap_ = 0;
+    std::atomic<bool> mlock_warned_{false};
+    std::atomic<int64_t> last_anon_sweep_ms_{-5000};
+#endif
+    bool mlock_enabled_ = false;
+    std::mutex mu_;
+    std::vector<std::pair<size_t, HostSlabBuf>> free_;
+};
+
 struct HostKvAllocation {
     std::shared_ptr<HostKvAccount> account;
-    std::unique_ptr<uint8_t[]> bytes;
+    HostSlabBuf bytes;
     size_t size = 0;
     std::mutex mutex;
     std::atomic<uint32_t> pins{0};
@@ -92,7 +428,7 @@ struct HostKvAllocation {
     SpillExtent disk;
     ~HostKvAllocation() {
         const bool resident = bool(bytes);
-        bytes.reset();
+        if (resident) LargeHostSlabPool::instance().release(std::move(bytes), size);
         if (account && resident) account->release(size);
     }
 };
@@ -180,7 +516,9 @@ bool HostKvAccount::evict_batch(std::unique_lock<std::mutex> & policy_lock, cons
         auto & item = batch[i];
         item.record->relocating = false;
         item.record->disk = std::move(destinations[i]);
-        item.record->bytes.reset();
+        if (item.record->bytes) {
+            LargeHostSlabPool::instance().release(std::move(item.record->bytes), item.record->size);
+        }
         item.record->resident_size.store(0, std::memory_order_release);
         release(item.record->size);
         residents.erase(item.position);
@@ -338,7 +676,7 @@ uint8_t * HostKvRecord::writable_data() {
             // A cold rewrite must not hold the catalog across a physical read;
             // independent lanes may still allocate or relocate other records.
             policy.unlock();
-            auto bytes = std::unique_ptr<uint8_t[]>(new uint8_t[record.size]);
+            auto bytes = detail::LargeHostSlabPool::instance().acquire(record.size, false);
             record.disk.read(0, bytes.get(), record.size);
             policy.lock();
             account.register_resident(allocation_);
@@ -410,7 +748,7 @@ HostKvRecord HostKvReservation::allocate_impl(size_t bytes, const void * source,
         throw MemoryError(MemoryErrorCode::BudgetExceeded, "native KV reservation is too small");
     if (!bytes) return {};
     auto allocation = std::make_shared<detail::HostKvAllocation>();
-    allocation->bytes.reset((source || writer) ? new uint8_t[bytes] : new uint8_t[bytes]());
+    allocation->bytes = detail::LargeHostSlabPool::instance().acquire(bytes, !(source || writer));
     if (writer) (*writer)(allocation->bytes.get(), bytes);
     if (source) std::memcpy(allocation->bytes.get(), source, bytes);
     if (account_->spill) {

@@ -11,7 +11,7 @@ class kvmem_lane_conversations {
     };
     struct entry {
         int lane = -1;
-        bool busy = false, switching = false;
+        bool busy = false, switching = false, kv_pinned = false;
         bool cpu_arena_parked = false; // mu_-protected commitment, never inspect a moving bundle
         size_t refs = 0;
         uint64_t used = 0, bytes = 0;
@@ -31,6 +31,7 @@ public:
         bool reuse_observed = false;
         bool resident_reuse = false;
         bool content_continuation = false;
+        bool kv_pin = false, skip_checkpoint = false;
         uint64_t source_group = 0;
         size_t prepare_begin = 0;
         int observed_lcp = 0;
@@ -112,7 +113,10 @@ public:
             return held.lane>=0 && match.live_row>0 &&
                 std::find(match.ckpt_rows.begin(),match.ckpt_rows.end(),match.live_row)!=match.ckpt_rows.end();
         };
-        const bool resident_reuse = !reset && plan.action == kvmem_store_action::extend && exact_resident_tip();
+        const bool source_is_pinned = source >= 0 && entries_.at(source).kv_pinned;
+        const bool same_pin_replace = op.kv_pin && source_is_pinned && !key.empty() && entries_.at(source).client_id == key;
+        const bool resident_reuse = !reset && !op.skip_checkpoint && (!source_is_pinned || same_pin_replace)
+            && plan.action == kvmem_store_action::extend && exact_resident_tip();
         bool fork = !reset && plan.action != kvmem_store_action::fresh;
         if (fork && !eligible(entries_.at(source), busy)) return -1;
         int id = -1;
@@ -200,7 +204,7 @@ public:
             outgoing = &entries_.at(op.outgoing);
             if (op.source >= 0) fork_source = &entries_.at(op.source);
             discard_outgoing=minimum_tokens_ && op.id!=op.outgoing && op.source!=op.outgoing &&
-                !outgoing->refs && !retained(*outgoing);
+                !protected_entry(*outgoing) && !retained(*outgoing);
         }
         // source_reserved prevents erasure while fork/I/O runs without mu_.
         // All map lookups above must remain under mu_, including the source.
@@ -402,31 +406,85 @@ public:
             const int active = op.attached ? op.id : op.outgoing;
             auto & held = entries_.at(active);
             if(!held.cache_group)held.cache_group=next_group_++;
-            held.committed = std::move(committed);
-            held.bytes = bytes;
-            held.native_bytes = native;
-            held.reserved_bytes = 0;
-            held.used = ++clock_;
-            candidate_tokens_=restorable_tokens(held.committed);
-            if(retained(held))classify_content_group_locked(active,held);
-            else if(minimum_tokens_ && held.committed.match.rows>0)++below_minimum_;
-            if (!op.attached && op.added) entries_.erase(op.id);
-            else entries_.at(op.id).busy = false;
-            held.switching = false;
-            if (!op.ready) {
-                auto target = entries_.find(op.id);
-                if (target != entries_.end()) target->second.committed = snapshot{};
-                if (op.attached && op.outgoing != op.id && op.source != op.outgoing) entries_.at(op.outgoing).committed = snapshot{};
-                entries_.at(op.outgoing).switching = false;
+            if (op.skip_checkpoint) {
+                if (op.attached) {
+                    held.committed = snapshot{};
+                    held.client_id.clear();
+                    held.kv_pinned = false;
+                    held.bytes = bytes;
+                    held.native_bytes = native;
+                }
+                held.reserved_bytes = 0;
+                held.used = ++clock_;
+                if (!op.attached && op.added) entries_.erase(op.id);
+                else entries_.at(op.id).busy = false;
+                held.switching = false;
+                if (!op.ready) {
+                    auto target = entries_.find(op.id);
+                    if (target != entries_.end()) target->second.committed = snapshot{};
+                    if (op.attached && op.outgoing != op.id && op.source != op.outgoing) entries_.at(op.outgoing).committed = snapshot{};
+                    entries_.at(op.outgoing).switching = false;
+                }
+                release_source.release_locked();
+                for (auto it = entries_.begin(); it != entries_.end();) {
+                    const auto & e = it->second;
+                    if (e.lane < 0 && !e.busy && !e.switching && !protected_entry(e) && !e.committed.match.rows)
+                        it = entries_.erase(it);
+                    else ++it;
+                }
+            } else {
+                held.committed = std::move(committed);
+                held.bytes = bytes;
+                held.native_bytes = native;
+                held.reserved_bytes = 0;
+                held.used = ++clock_;
+                candidate_tokens_=restorable_tokens(held.committed);
+                if (op.attached && op.kv_pin && op.ready && held.committed.match.rows > 0) {
+                    for (auto & item : entries_) {
+                        if (item.first != active && item.second.kv_pinned &&
+                            !held.client_id.empty() && item.second.client_id == held.client_id) {
+                            item.second.kv_pinned = false;
+                        }
+                    }
+                    const size_t max_pinned = std::max<size_t>(1, size_t(std::max(1, max_)) / 2);
+                    for (;;) {
+                        size_t pinned_other = 0;
+                        int oldest_id = -1;
+                        uint64_t oldest_used = (std::numeric_limits<uint64_t>::max)();
+                        for (const auto & item : entries_) {
+                            if (item.first != active && item.second.kv_pinned) {
+                                ++pinned_other;
+                                if (item.second.used < oldest_used) {
+                                    oldest_used = item.second.used;
+                                    oldest_id = item.first;
+                                }
+                            }
+                        }
+                        if (pinned_other < max_pinned || oldest_id < 0) break;
+                        entries_.at(oldest_id).kv_pinned = false;
+                    }
+                    held.kv_pinned = true;
+                    held.cache_group = next_group_++;
+                    kvmem_diag("KVMEM_TRACE kv_pin_set id=%d client=%s rows=%d ckpts=%zu\n",
+                        active, held.client_id.c_str(), held.committed.match.rows, held.committed.match.ckpt_rows.size());
+                } else if (retained(held)) {
+                    classify_content_group_locked(active,held);
+                } else if (minimum_tokens_ && held.committed.match.rows>0) {
+                    ++below_minimum_;
+                }
+                if (!op.attached && op.added) entries_.erase(op.id);
+                else entries_.at(op.id).busy = false;
+                held.switching = false;
+                if (!op.ready) {
+                    auto target = entries_.find(op.id);
+                    if (target != entries_.end()) target->second.committed = snapshot{};
+                    if (op.attached && op.outgoing != op.id && op.source != op.outgoing) entries_.at(op.outgoing).committed = snapshot{};
+                    entries_.at(op.outgoing).switching = false;
+                }
+                release_source.release_locked();
+                enforce_sessions(op.lane);
+                enforce_bytes();
             }
-            // Successful attach released outgoing. Another lane may already
-            // have evicted it or reserved it for a different handover.
-            // Native completion no longer needs the source lease. Release it
-            // before publication so a shared template prefix cannot pin the
-            // only retained group and reject an otherwise eligible new history.
-            release_source.release_locked();
-            enforce_sessions(op.lane);
-            enforce_bytes();
         } catch (const std::exception & e) {
             LOG_ERR("srv    KVMEM lane commit failed: %s\n", e.what());
             std::lock_guard<std::mutex> lock(mu_);
@@ -494,6 +552,9 @@ public:
         result["history_misses"] = actual_misses_;
         result["planned_reuse_tokens"] = planned_reuse_tokens_;
         result["actual_reuse_tokens"] = actual_reuse_tokens_;
+        size_t pinned_count = 0;
+        for (const auto & item : entries_) if (item.second.kv_pinned) ++pinned_count;
+        result["pinned_sessions"] = pinned_count;
         result["shared_prefix_fork_supported"] = true;
         result["content_cache_revision"] = 1;
         result["peak_admitted_requests"] = peak_admitted_requests_;
@@ -691,7 +752,7 @@ private:
         return !held.busy && !held.switching && (held.lane < 0 || !busy[(size_t)held.lane]);
     }
     bool protected_entry(const entry & held) const {
-        return held.refs > 0;
+        return held.refs > 0 || held.kv_pinned;
     }
     bool prefer_victim(const entry& candidate,const entry* current) const {
         if(!current)return true;
@@ -752,7 +813,7 @@ private:
         struct Group { bool compatible=true,exact=false;size_t common=0; };
         std::map<uint64_t,Group> groups;
         for(const auto& item:entries_) {
-            if(item.first==incoming_id || !retained(item.second) || !item.second.cache_group)continue;
+            if(item.first==incoming_id || item.second.kv_pinned || !retained(item.second) || !item.second.cache_group)continue;
             const auto& prior=item.second.committed;
             auto& group=groups[item.second.cache_group];
             if(!prior.prompt || !prior.input_end || prior.input_end>prior.prompt->tokens.size()) {

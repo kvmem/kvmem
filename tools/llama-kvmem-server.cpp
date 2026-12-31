@@ -71,6 +71,7 @@ inline ggml_type kvmem_server_resolve_spec_cache_type(
 #include "kvmem-server-devices.h"
 #include "kvmem-server-env.h"
 #include "kvmem-vision.h"
+#include "kvmem-vision-preencode.h"
 #include "llama-kvmem-driver.h"
 #include "kvmem-conversation-store.h"
 #include "kvmem-session-files.h"
@@ -191,7 +192,8 @@ static void print_usage(const char * argv0) {
             "  --kvmem-recent-tokens N    always-kept newest suffix in B; 0/auto/omitted = unified auto (symmetric with sink); positive rounds up\n"
             "  --kvmem-method NAME        recency | retrieval (default retrieval)\n"
             "  --kvmem-query-last N       fallback query-last if last-user span missing (default 64)\n"
-            "  --kvmem-query-scorer NAME    page-softmax (default) | meanq-cosine\n"
+            "  --kvmem-recall-strategy NAME legacy (default) | layerwise (requires page-softmax)\n"
+            "  --kvmem-query-scorer NAME    page-softmax (default) | meanq-cosine (legacy only)\n"
             "  --kvmem-score-agg MODE       mean | max (default: page-softmax mean, cosine max)\n"
             "  --kvmem-lrfu / --no-kvmem-lrfu  Query history (default on only for cosine)\n"
             "  --kvmem-lrfu-lambda X        history decay in [0,1] (default 0.5)\n"
@@ -243,7 +245,8 @@ static void print_usage(const char * argv0) {
             "                            N>0 force </think> after N think tokens (default -1)\n"
             "  --reasoning-budget-message MSG  injected before forced </think> (default none)\n"
             "  --thinking-answer-reserve N  min tokens reserved for answer inside max_tokens (default 512; 0 disables)\n"
-            "  --no-reasoning-loop-guard  disable thinking repetition/prompt-copy loop breaker\n"
+            "  --reasoning-loop-guard     enable conservative thinking periodic-tail loop breaker (default off)\n"
+            "  --no-reasoning-loop-guard  disable thinking periodic-tail loop breaker (default)\n"
             "  --webui                    serve bundled chat UI (default on)\n",
             argv0);
 }
@@ -286,7 +289,7 @@ struct ServerState : LlamaEngineState {
     int reasoning_budget_default = -1;
     std::string reasoning_budget_message;
     int thinking_answer_reserve_default = kvmem::kDefaultThinkingAnswerReserve;
-    bool reasoning_loop_guard_default = true;
+    bool reasoning_loop_guard_default = false;
 };
 
 struct StreamIo;
@@ -366,7 +369,7 @@ struct ChatRequest {
     int reasoning_budget_tokens = -1;
     std::string reasoning_budget_message;
     int answer_reserve_tokens = kvmem::kDefaultThinkingAnswerReserve;
-    bool reasoning_loop_guard = true;
+    bool reasoning_loop_guard = false;
 };
 
 static common_json nlohmann_to_common(const json & j) {
@@ -959,12 +962,8 @@ static bool parse_chat_request(const json & body, ChatRequest & out, std::string
             }
             out.answer_reserve_tokens = static_cast<int>(val);
         }
-        if (k.contains("reasoning_loop_guard") && !k["reasoning_loop_guard"].is_null()) {
-            if (!k["reasoning_loop_guard"].is_boolean()) {
-                err = "kvmem.reasoning_loop_guard must be a boolean";
-                return false;
-            }
-            out.reasoning_loop_guard = k["reasoning_loop_guard"].get<bool>();
+        if (!kvmem_chat_reasoning_loop_guard_override(k, out.reasoning_loop_guard, err)) {
+            return false;
         }
     }
     try {
@@ -1297,8 +1296,6 @@ int main(int argc, char ** argv) {
             st.reasoning_budget_message = need(arg);
         } else if (eq(arg, "--thinking-answer-reserve")) {
             st.thinking_answer_reserve_default = kvmem_cli_int(arg, need(arg), 0);
-        } else if (eq(arg, "--no-reasoning-loop-guard")) {
-            st.reasoning_loop_guard_default = false;
         } else {
             fprintf(stderr, "unknown flag: %s\n", arg);
             print_usage(argv[0]);
@@ -1332,6 +1329,7 @@ int main(int argc, char ** argv) {
     st.kparams.query_meanq_cosine = options.query_scorer == kvmem::QueryScorer::MeanQCosine;
     st.kparams.graph_alpha = options.graph_alpha;
     st.kparams.layerwise = options.recall_strategy == kvmem::RecallStrategy::Layerwise;
+    st.reasoning_loop_guard_default = options.reasoning_loop_guard;
     if (options.enabled) fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g\n",
         kvmem::query_scorer_name(options.query_scorer), options.score_agg ? "max" : "mean",
         int(options.lrfu),options.lrfu_lambda,options.lrfu_top_fraction,options.graph_alpha);
@@ -2101,6 +2099,76 @@ int main(int argc, char ** argv) {
         };
         res.set_content(j.dump(), "application/json");
     });
+    svr.Get("/v1/kv/capabilities", [&](const httplib::Request &, httplib::Response & res) {
+        res.set_header("Cache-Control", "no-store");
+        const auto j = kvmem_vision_capabilities_json(
+            bool(lane_conversations),
+            st.vision != nullptr,
+            llama_n_ctx(st.ctx),
+            st.kparams.budget,
+            st.kparams.enabled,
+            kvmem_vision_residency_name(options.vision_residency),
+            st.vision ? st.vision->cache_bytes() : 0);
+        res.set_content(j.dump(), "application/json");
+    });
+    svr.Post("/v1/vision/preencode", [&](const httplib::Request & req, httplib::Response & res) {
+        res.set_header("Cache-Control", "no-store");
+        if (!st.vision) {
+            res.status = 503;
+            res.set_content(json{{"ok", false}, {"error", "vision projector not loaded"}}.dump(), "application/json");
+            return;
+        }
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception & e) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+            return;
+        }
+        std::string data_url, err;
+        if (!kvmem_parse_preencode_request(body, data_url, err)) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", err}}.dump(), "application/json");
+            return;
+        }
+        std::vector<std::vector<uint8_t>> media_files;
+        try {
+            const std::string synthetic = kvmem_build_preencode_media_body(data_url);
+            (void) kvmem_parse_media_messages(synthetic, /* allow_images */ true, /* allow_video */ false, media_files);
+        } catch (const std::exception & e) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+            return;
+        }
+        if (media_files.size() != 1 || media_files[0].empty()) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", "decoded image payload is empty"}}.dump(), "application/json");
+            return;
+        }
+        const auto should_preempt = [&]() -> bool {
+            return lane_pool.has_active_or_waiting() ||
+                (req.is_connection_closed && req.is_connection_closed());
+        };
+        try {
+            const auto out = st.vision->preencode_image(media_files[0], should_preempt);
+            json payload = {
+                {"ok", !out.preempted},
+                {"preempted", out.preempted},
+                {"cached", out.cached},
+                {"tokens", out.tokens},
+                {"encode_ms", out.encode_ms},
+                {"cache_bytes", st.vision->cache_bytes()},
+            };
+            res.set_content(payload.dump(), "application/json");
+        } catch (const std::invalid_argument & e) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+        } catch (const std::exception & e) {
+            res.status = 500;
+            res.set_content(json{{"ok", false}, {"error", e.what()}}.dump(), "application/json");
+        }
+    });
 
     // Diagnostic: dump each /v1/responses request, and the Chat Completions body
     // it converts to, into $KVMEM_DBG_DIR. A client whose request this server
@@ -2425,8 +2493,11 @@ int main(int argc, char ** argv) {
             }
         }
         auto operation = std::make_shared<kvmem_lane_conversations::operation>();
+        operation->kv_pin = body.contains("kv_pin") && body["kv_pin"].is_boolean() && body["kv_pin"].get<bool>();
+        operation->skip_checkpoint = body.contains("strata_checkpoint") && body["strata_checkpoint"].is_boolean() && !body["strata_checkpoint"].get<bool>();
+        const bool discover_shared = !operation->skip_checkpoint && (!cr.msgs.empty() && cr.msgs.back().role == "user");
         size_t prepare_begin = lane_conversations
-            ? lane_conversations->preview(*parsed_prompt, cr.conversation_id, body.value("cache_reset", false), cache_reference, !cr.msgs.empty() && cr.msgs.back().role == "user") : 0;
+            ? lane_conversations->preview(*parsed_prompt, cr.conversation_id, body.value("cache_reset", false), cache_reference, discover_shared) : 0;
         std::shared_ptr<kvmem_lane_pool::lease> lease;
         try {
             for (;;) {
@@ -2434,7 +2505,7 @@ int main(int argc, char ** argv) {
                 monitor.update(monitor_id, {{"status", "queued"}});
                 lease = lane_pool.acquire(ticket, cancelled, [&](const std::vector<bool> & busy, bool reserve) {
                     if (lane_conversations) return lane_conversations->select(*parsed_prompt, cr.conversation_id,
-                            body.value("cache_reset", false), busy, reserve, *operation, !cr.msgs.empty() && cr.msgs.back().role == "user");
+                            body.value("cache_reset", false), busy, reserve, *operation, discover_shared);
                     for (size_t lane = 0; lane < busy.size(); ++lane) if (!busy[lane]) return (int)lane;
                     return -1;
                 });
@@ -2485,7 +2556,8 @@ int main(int argc, char ** argv) {
         kvmem_diag("KVMEM_TRACE graph_messages spans=%zu structured=%zu\n",graph_messages.size(),inputs.messages.size());
         llama_kvmem_set_graph_messages(graph_messages);
         st.mm_root_boundary = !inputs.messages.empty() && inputs.messages.front().role == "system" && !graph_messages.empty()
-            ? graph_messages.front().end : 0;
+            ? graph_messages.front().end : llama_driver_system_root_boundary(st, inputs, formatted, *parsed_prompt);
+        if (st.mm_root_boundary > 0) kvmem_diag("KVMEM_TRACE mm_root_boundary=%llu\n", (unsigned long long) st.mm_root_boundary);
         st.mm_tail_boundary = graph_messages.size() >= 2 ? graph_messages[graph_messages.size()-2].begin : 0;
         st.history_input_end = uint32_t(toks.size());
         if (!formatted.generation_prompt.empty() &&
@@ -2928,9 +3000,6 @@ int main(int argc, char ** argv) {
                         bool hit_stop = false;
                         const bool loop_guard_active = reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
                         kvmem::ReasoningLoopDetector loop_detector;
-                        if (loop_guard_active) {
-                            loop_detector.index_prompt(toks.data(), toks.size());
-                        }
                         while ((int) gen.size() < max_tokens && !stopped) {
                             if (!stream_heartbeat(&io)) {
                                 aborted = true;
@@ -3219,9 +3288,6 @@ int main(int argc, char ** argv) {
         bool stopped = false;
         const bool loop_guard_active = cr.enable_thinking && cr.reasoning_loop_guard && !sparams.reasoning_budget_start.empty();
         kvmem::ReasoningLoopDetector loop_detector;
-        if (loop_guard_active) {
-            loop_detector.index_prompt(toks.data(), toks.size());
-        }
         while ((int) gen.size() < cr.max_tokens && !stopped) {
             if (!stream_heartbeat(&io)) {
                 common_sampler_free(smpl);

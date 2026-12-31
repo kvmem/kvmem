@@ -1,4 +1,4 @@
-"""KVMem Console controller for Skydive Mode (local voice desktop agent).
+"""KVMem Console controller for Fly Mode (local voice desktop agent).
 
 Manages binary/runtime/model readiness inspection, explicit desktop consent
 persistence, asynchronous SenseVoice-Small INT8 installation and voice runtime
@@ -25,8 +25,8 @@ if os.name == "nt":
     from ctypes import wintypes
 
 
-CONSENT_ALLOWED_KEYS = frozenset({"allowDesktopApps", "allowSystemInput", "confirmGate", "appendOnlyHistory"})
-START_ALLOWED_KEYS = frozenset({"mode", "confirmGate", "appendOnlyHistory", "port", "host"})
+CONSENT_ALLOWED_KEYS = frozenset({"allowDesktopApps", "allowSystemInput", "confirmGate"})
+START_ALLOWED_KEYS = frozenset({"mode", "confirmGate", "port", "host"})
 INSTALL_ALLOWED_KEYS = frozenset({"force", "component"})
 VALID_INSTALL_COMPONENTS = frozenset({"all", "asr", "runtime"})
 VALID_MODES = frozenset({"mic", "chat"})
@@ -157,7 +157,7 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
 
 
 class SkydiveManager:
-    """Thread-safe controller for Skydive Mode inside the KVMem local console."""
+    """Thread-safe controller for Fly Mode inside the KVMem local console."""
 
     def __init__(
         self,
@@ -342,10 +342,8 @@ class SkydiveManager:
     def _read_prefs(self) -> dict[str, Any]:
         data = _read_json_dict(self.prefs_path) or {}
         confirm_gate = data.get("confirmGate")
-        append_only = data.get("appendOnlyHistory")
         return {
             "confirmGate": confirm_gate if type(confirm_gate) is bool else True,
-            "appendOnlyHistory": append_only if type(append_only) is bool else True,
         }
 
     def _settings_status(self) -> dict[str, Any]:
@@ -360,7 +358,6 @@ class SkydiveManager:
             "allowDesktopApps": allow_apps,
             "allowSystemInput": allow_input,
             "confirmGate": prefs["confirmGate"],
-            "appendOnlyHistory": prefs["appendOnlyHistory"],
             "consent_ready": bool(allow_apps and allow_input),
         }
 
@@ -687,12 +684,9 @@ class SkydiveManager:
             if "allowDesktopApps" in data or "allowSystemInput" in data:
                 _atomic_write_json(target, merged)
 
-            if "confirmGate" in data or "appendOnlyHistory" in data:
+            if "confirmGate" in data:
                 prefs = self._read_prefs()
-                if "confirmGate" in data:
-                    prefs["confirmGate"] = data["confirmGate"]
-                if "appendOnlyHistory" in data:
-                    prefs["appendOnlyHistory"] = data["appendOnlyHistory"]
+                prefs["confirmGate"] = data["confirmGate"]
                 _atomic_write_json(self.prefs_path, {"schema_version": 1, **prefs})
 
         return self.status()
@@ -842,10 +836,6 @@ class SkydiveManager:
         if confirm_override is not None and type(confirm_override) is not bool:
             raise ValueError("confirmGate 必须为布尔值。 / confirmGate must be a boolean.")
 
-        append_only_override = data.get("appendOnlyHistory")
-        if append_only_override is not None and type(append_only_override) is not bool:
-            raise ValueError("appendOnlyHistory 必须为布尔值。 / appendOnlyHistory must be a boolean.")
-
         port_override = data.get("port")
         if port_override is not None:
             if type(port_override) is not int or not (1 <= port_override <= 65535):
@@ -869,16 +859,16 @@ class SkydiveManager:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 raise ValueError(
-                    "Skydive 模式已在运行中，请先停止后再重新启动。 / "
-                    "Skydive Mode is already running; stop it before starting again."
+                    "Fly 模式已在运行中，请先停止后再重新启动。 / "
+                    "Fly Mode is already running; stop it before starting again."
                 )
             self._release_proc_locked()
 
             binary = self.binary_path()
             if not binary.is_file():
                 raise ValueError(
-                    "未找到 Skydive 桌面代理程序（tools/kvdive/kv-dive.exe），请确认完整解压安装包。 / "
-                    "Skydive desktop agent executable not found (tools/kvdive/kv-dive.exe); verify the package is complete."
+                    "未找到 Fly 桌面代理程序（tools/kvdive/kv-dive.exe），请确认完整解压安装包。 / "
+                    "Fly desktop agent executable not found (tools/kvdive/kv-dive.exe); verify the package is complete."
                 )
 
             settings = self._settings_status()
@@ -910,9 +900,6 @@ class SkydiveManager:
                     )
 
             confirm_gate = settings["confirmGate"] if confirm_override is None else confirm_override
-            append_only_history = (
-                settings["appendOnlyHistory"] if append_only_override is None else append_only_override
-            )
             target_info = self._resolve_kvmem_target(host=host_override, port=port_override)
 
             env = dict(os.environ)
@@ -920,7 +907,6 @@ class SkydiveManager:
             env["DIVE_AUDIO_DIR"] = str(self.audio_dir())
             env["DIVE_PYTHON"] = str(self.python_executable())
             env["DIVE_CONFIRM_GATE"] = "1" if confirm_gate else "0"
-            env["DIVE_APPEND_ONLY_HISTORY"] = "1" if append_only_history else "0"
             env["KVDIVE_SETTINGS"] = settings["settings_path"]
             if target_info["api_key"]:
                 env["KVMEM_API_KEY"] = target_info["api_key"]
@@ -1015,7 +1001,7 @@ class SkydiveManager:
         return result
 
     def close(self) -> None:
-        """Terminate all managed Skydive processes cleanly when the console exits."""
+        """Terminate all managed Fly Mode processes cleanly when the console exits."""
         with self._lock:
             proc = self._proc
             if proc is not None and proc.stdin is not None:

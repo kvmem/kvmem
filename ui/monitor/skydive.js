@@ -1,4 +1,4 @@
-/* KVMem Skydive Mode Console View. Safe DOM rendering only; no innerHTML. */
+/* KVMem Fly Mode Console View. Safe DOM rendering only; no innerHTML. */
 "use strict";
 (() => {
   const view = document.querySelector('[data-view="skydive"]');
@@ -293,7 +293,6 @@
     ui.togApps = makeToggle("allowDesktopApps");
     ui.togInput = makeToggle("allowSystemInput");
     ui.togGate = makeToggle("confirmGate");
-    ui.togAppendOnly = makeToggle("appendOnlyHistory");
 
     ui.settingsPathEl = make("p", { class: "s-skydive-path", "data-skydive-settings-path": "" });
 
@@ -329,22 +328,22 @@
 
   function applyStaticCopy() {
     if (!built) return;
-    ui.title.textContent = tr("Skydive 模式 · 本地语音桌面助手", "Skydive Mode · Local Voice Desktop Agent");
+    ui.title.textContent = tr("Fly 模式 · 本地语音桌面助手", "Fly Mode · Local Voice Desktop Agent");
     ui.subtitle.textContent = tr(
       "提供类似 Skydive 的本地免费语音桌面操控体验，结合 PolyStrata 全双工协同协议：语音打断急停、SpeechStart 零解码屏幕预填、本地 CPU 语音识别与安全桌面操作。",
-      "Skydive-style local free voice desktop control powered by PolyStrata full-duplex co-design: millisecond barge-in interrupt, SpeechStart zero-decode screen prefill, CPU-only local ASR, and guarded desktop actions."
+      "Delivers a Skydive-like local, free voice desktop control experience powered by PolyStrata full-duplex co-design: millisecond barge-in interrupt, SpeechStart zero-decode screen prefill, CPU-only local ASR, and guarded desktop actions."
     );
     ui.gotoConfigBtn.textContent = tr("前往启动配置 →", "Launch config →");
     ui.refreshBtn.textContent = tr("刷新状态", "Refresh");
 
     ui.checkTitle.textContent = tr("运行就绪检查", "Live Readiness Checklist");
     ui.checkSub.textContent = tr(
-      "自动检测本地 KVMem 服务、视觉编码器、Skydive 桌面代理程序与本地语音组件。",
-      "Live status of the local KVMem endpoint, vision encoder, Skydive desktop agent, and voice assets."
+      "自动检测本地 KVMem 服务、视觉编码器、Fly 桌面代理程序与本地语音组件。",
+      "Live status of the local KVMem endpoint, vision encoder, Fly desktop agent, and voice assets."
     );
     ui.chkKvmem.name.textContent = tr("1. KVMem 服务与全双工协同协议", "1. KVMem Service & Full-Duplex Protocol");
     ui.chkVision.name.textContent = tr("2. 视觉编码器（屏幕理解）", "2. Vision Encoder (Screen Grounding)");
-    ui.chkBinary.name.textContent = tr("3. Skydive 桌面代理程序", "3. Skydive Desktop Agent");
+    ui.chkBinary.name.textContent = tr("3. Fly 桌面代理程序", "3. Fly Desktop Agent");
     ui.chkRuntime.name.textContent = tr("4. 本地语音底座（sherpa-onnx + Silero VAD）", "4. Voice Runtime (sherpa-onnx + Silero VAD)");
     ui.chkAsr.name.textContent = tr("5. SenseVoice-Small INT8 语音识别模型", "5. SenseVoice-Small INT8 ASR Model");
 
@@ -358,7 +357,7 @@
     ui.metaPid.dt.textContent = "PID";
     ui.metaStarted.dt.textContent = tr("启动时间", "Started");
     ui.metaExit.dt.textContent = tr("退出码", "Exit code");
-    ui.logLabel.textContent = tr("最近运行日志（skydive.log）", "Recent output (skydive.log)");
+    ui.logLabel.textContent = tr("Fly 运行日志（skydive.log）", "Fly runtime logs (skydive.log)");
 
     ui.safetyTitle.textContent = tr("安全授权与快捷键", "Safety Consent & Hotkeys");
     ui.safetySub.textContent = tr(
@@ -367,26 +366,18 @@
     );
     ui.togApps.title.textContent = tr("允许启动与切换桌面应用（allowDesktopApps）", "Allow launching desktop apps (allowDesktopApps)");
     ui.togApps.desc.textContent = tr(
-      "允许 Skydive 桌面代理打开本机应用程序及操作窗口焦点。",
-      "Allows the Skydive desktop agent to launch local desktop applications and manage window focus."
+      "允许 Fly 桌面代理打开本机应用程序及操作窗口焦点。",
+      "Allows the Fly desktop agent to launch local desktop applications and manage window focus."
     );
     ui.togInput.title.textContent = tr("允许模拟键盘与鼠标输入（allowSystemInput）", "Allow simulated keyboard & mouse input (allowSystemInput)");
     ui.togInput.desc.textContent = tr(
-      "允许 Skydive 桌面代理执行点击、输入文本、快捷键与滚轮等交互动作。",
-      "Allows the Skydive desktop agent to send clicks, keystrokes, hotkeys, and scroll events."
+      "允许 Fly 桌面代理执行点击、输入文本、快捷键与滚轮等交互动作。",
+      "Allows the Fly desktop agent to send clicks, keystrokes, hotkeys, and scroll events."
     );
     ui.togGate.title.textContent = tr("高危操作确认门（DIVE_CONFIRM_GATE=1，默认开启）", "Destructive action confirmation gate (DIVE_CONFIRM_GATE=1, default on)");
     ui.togGate.desc.textContent = tr(
       "删除、覆盖、发送或高风险操作前弹出物理指针确认门，强烈建议保持开启。",
       "Requires explicit physical pointer confirmation before destructive or high-risk actions."
-    );
-    ui.togAppendOnly.title.textContent = tr(
-      "KV 缓存严格只追加历史（兼容旧版 / 自定义构建）",
-      "Strict append-only history for KV cache (legacy / custom builds)"
-    );
-    ui.togAppendOnly.desc.textContent = tr(
-      "传递 DIVE_APPEND_ONLY_HISTORY=1 避免原地改写旧消息与旧截图；v0.2.0 起已由 Co-Design v2 按 max_context / 稀疏换页自动扩展历史窗口（该参数对 v0.2.0 无副作用）。修改后重启 Skydive 生效。",
-      "Sets DIVE_APPEND_ONLY_HISTORY=1 to preserve KV prefix continuity on custom/legacy builds; v0.2.0 automatically scales history windows via Co-Design v2 (max_context / sparse paging) and safely ignores this flag. Restart Skydive to apply."
     );
     ui.hotkeysTitle.textContent = tr("全局热键与接管控制", "Global Hotkeys & Takeover");
 
@@ -421,8 +412,8 @@
       [
         tr("模型要求：", "Local models: "),
         tr(
-          "需自备本地多模态 GGUF 模型与配套 mmproj。推荐在「启动配置」选用 PolyStrata · Skydive 语音桌面模板（启用全双工 Co-Design）；llama.cpp 后端以标准 OpenAI 兼容模式运行。",
-          "Supply your own multimodal GGUF model + matching mmproj. Use the PolyStrata · Skydive Voice Desktop preset for full-duplex co-design; llama.cpp works in standard OpenAI fallback mode."
+          "需自备本地多模态 GGUF 模型与配套 mmproj。推荐在「启动配置」选用 PolyStrata · Fly 语音桌面模板（启用全双工 Co-Design）；llama.cpp 后端以标准 OpenAI 兼容模式运行。",
+          "Supply your own multimodal GGUF model + matching mmproj. Use the PolyStrata · Fly Voice Desktop preset for full-duplex co-design; llama.cpp works in standard OpenAI fallback mode."
         ),
       ],
       [
@@ -435,8 +426,8 @@
       [
         tr("开源致谢：", "Open-source credits: "),
         tr(
-          "早期探索与本地安全桌面操控理念（物理接管、本地确认门、HUD 避让）受开源项目 DeskDive（github.com/lymvista/DeskDive）启发，后续为与 KVMem 全双工本地推理深度协同已采用独立架构重新实现；语音链路基于 sherpa-onnx、ONNX Runtime、Silero VAD 与 SenseVoice-Small。",
-          "Early exploration and local desktop safety concepts (physical takeover, confirmation gate, HUD avoidance) were inspired by DeskDive (github.com/lymvista/DeskDive) and later re-implemented independently for deep KVMem full-duplex local inference synergy; voice processing uses sherpa-onnx, ONNX Runtime, Silero VAD, and SenseVoice-Small."
+          "Fly 模式的早期探索与本地桌面安全理念（物理接管、本地确认门、HUD 避让）受开源项目 DeskDive（github.com/lymvista/DeskDive）启发，后续为与 KVMem 全双工本地推理深度协同已采用独立架构重新实现；语音链路基于 sherpa-onnx、ONNX Runtime、Silero VAD 与 SenseVoice-Small。",
+          "Fly Mode's early exploration and local desktop safety concepts (physical takeover, confirmation gate, HUD avoidance) were inspired by DeskDive (github.com/lymvista/DeskDive) and later re-implemented independently for deep KVMem full-duplex local inference synergy; voice processing uses sherpa-onnx, ONNX Runtime, Silero VAD, and SenseVoice-Small."
         ),
       ],
     ];
@@ -446,8 +437,8 @@
       ui.reqList.append(li);
     }
     ui.disclaimer.textContent = tr(
-      "安全免责提示：开启桌面授权后，模型指令将直接驱动当前 Windows 桌面上的应用程序与键鼠输入。请保持高危确认门开启，勿在无人看管或涉及敏感凭据的桌面场景下自动放行；随时可按 Alt+Shift+S 或点击「停止 Skydive」立即中断。",
-      "Safety notice: Once desktop consent is enabled, model actions drive apps and input on your active Windows desktop. Keep the confirmation gate enabled, avoid unattended runs over sensitive sessions, and use Alt+Shift+S or Stop Skydive anytime to halt immediately."
+      "安全免责提示：开启桌面授权后，模型指令将直接驱动当前 Windows 桌面上的应用程序与键鼠输入。请保持高危确认门开启，勿在无人看管或涉及敏感凭据的桌面场景下自动放行；随时可按 Alt+Shift+S 或点击「停止 Fly 模式」立即中断。",
+      "Safety notice: Once desktop consent is enabled, model actions drive apps and input on your active Windows desktop. Keep the confirmation gate enabled, avoid unattended runs over sensitive sessions, and use Alt+Shift+S or Stop Fly Mode anytime to halt immediately."
     );
 
     renderState();
@@ -507,8 +498,8 @@
       setBadge(ui.chkKvmem.badge, "reading", tr("已就绪 · 标准兼容模式", "Ready · Stock Fallback"));
       const backendLabel = kvmem.backend || tr("OpenAI 兼容服务", "OpenAI-compatible server");
       ui.chkKvmem.detail.textContent = tr(
-        `端点 ${kvmem.url}（${backendLabel}）在线，未检测到 PolyStrata 全双工扩展；Skydive 模式将以标准 OpenAI 兼容模式正常运行。`,
-        `Endpoint ${kvmem.url} (${backendLabel}) is online without PolyStrata duplex extensions; Skydive Mode will run cleanly in stock OpenAI-compatible fallback mode.`
+        `端点 ${kvmem.url}（${backendLabel}）在线，未检测到 PolyStrata 全双工扩展；Fly 模式将以标准 OpenAI 兼容模式正常运行。`,
+        `Endpoint ${kvmem.url} (${backendLabel}) is online without PolyStrata duplex extensions; Fly Mode will run cleanly in stock OpenAI-compatible fallback mode.`
       );
       ui.chkKvmem.chips.hidden = true;
     } else {
@@ -531,8 +522,8 @@
     } else if (kvmem.vision_images === false) {
       setBadge(ui.chkVision.badge, "queued", tr("未启用", "Disabled"));
       ui.chkVision.detail.textContent = tr(
-        "当前服务未加载视觉编码器（images=false）。桌面截屏理解需要多模态模型及 mmproj；建议使用 PolyStrata · Skydive 语音桌面模板重启服务。",
-        "Vision encoder is not loaded (images=false). Screen grounding needs a multimodal model + mmproj; restart with the PolyStrata · Skydive Voice Desktop preset."
+        "当前服务未加载视觉编码器（images=false）。桌面截屏理解需要多模态模型及 mmproj；建议使用 PolyStrata · Fly 语音桌面模板重启服务。",
+        "Vision encoder is not loaded (images=false). Screen grounding needs a multimodal model + mmproj; restart with the PolyStrata · Fly Voice Desktop preset."
       );
     } else {
       setBadge(ui.chkVision.badge, "", tr("待检测", "Pending"));
@@ -542,7 +533,7 @@
       );
     }
 
-    // 3. Skydive desktop agent binary check
+    // 3. Fly desktop agent binary check
     ui.chkBinary.chips.hidden = true;
     if (binary.found) {
       const verText = binary.version ? `v${binary.version}` : tr("已安装", "Installed");
@@ -551,8 +542,8 @@
     } else {
       setBadge(ui.chkBinary.badge, "error", tr("未找到", "Missing"));
       ui.chkBinary.detail.textContent = tr(
-        `未找到 Skydive 桌面代理程序：${binary.path}。请确认已解压完整发布包。`,
-        `Skydive desktop agent executable not found: ${binary.path}. Verify you extracted the complete package.`
+        `未找到 Fly 桌面代理程序：${binary.path}。请确认已解压完整发布包。`,
+        `Fly desktop agent executable not found: ${binary.path}. Verify you extracted the complete package.`
       );
     }
 
@@ -686,11 +677,9 @@
     ui.togApps.input.checked = Boolean(settings.allowDesktopApps);
     ui.togInput.input.checked = Boolean(settings.allowSystemInput);
     ui.togGate.input.checked = Boolean(settings.confirmGate);
-    ui.togAppendOnly.input.checked = Boolean(settings.appendOnlyHistory ?? true);
     ui.togApps.input.disabled = consentBusy;
     ui.togInput.input.disabled = consentBusy;
     ui.togGate.input.disabled = consentBusy;
-    ui.togAppendOnly.input.disabled = consentBusy;
     setBadge(
       ui.consentBadge,
       settings.consent_ready ? "generating" : "queued",
@@ -700,7 +689,7 @@
 
     // Launch buttons & prerequisites
     const commonMissing = [];
-    if (!binary.found) commonMissing.push(tr("缺少 Skydive 桌面代理程序", "Skydive desktop agent missing"));
+    if (!binary.found) commonMissing.push(tr("缺少 Fly 桌面代理程序", "Fly desktop agent missing"));
     if (!kvmem.health_ok) commonMissing.push(tr("需先启动本地 KVMem 服务", "Start local KVMem service first"));
     if (!settings.consent_ready) commonMissing.push(tr("需勾选上方两项桌面安全授权", "Enable both desktop consent switches"));
 
@@ -712,11 +701,11 @@
     const canStartMic = !proc.running && !busyAction && micMissing.length === 0;
 
     ui.startMicBtn.textContent =
-      busyAction === "mic" ? tr("正在启动语音模式…", "Starting Voice Mode…") : tr("启动语音模式 (--mic)", "Start Voice Mode (--mic)");
+      busyAction === "mic" ? tr("正在启动 Fly 语音模式…", "Starting Fly Voice Mode…") : tr("启动 Fly 语音模式 (--mic)", "Start Fly Voice Mode (--mic)");
     ui.startChatBtn.textContent =
-      busyAction === "chat" ? tr("正在启动文字浮窗…", "Starting Text HUD…") : tr("启动文字浮窗模式 (--chat)", "Start Text HUD (--chat)");
+      busyAction === "chat" ? tr("正在启动 Fly 文字浮窗…", "Starting Fly Text HUD…") : tr("启动 Fly 文字浮窗 (--chat)", "Start Fly Text HUD (--chat)");
     ui.stopBtn.textContent =
-      busyAction === "stop" ? tr("正在停止…", "Stopping…") : tr("停止 Skydive", "Stop Skydive");
+      busyAction === "stop" ? tr("正在停止…", "Stopping…") : tr("停止 Fly 模式", "Stop Fly Mode");
 
     ui.startMicBtn.disabled = !canStartMic;
     ui.startChatBtn.disabled = !canStartChat;
@@ -758,7 +747,7 @@
     const stickBottom = ui.logsPre.scrollHeight - ui.logsPre.clientHeight - ui.logsPre.scrollTop < 24;
     ui.logsPre.textContent = lines.length
       ? lines.join("\n")
-      : tr("暂无 Skydive 运行日志。启动语音或文字浮窗模式后，实时输出将显示在此处。", "No Skydive logs yet. Start Voice or Text HUD mode to see live output here.");
+      : tr("暂无 Fly 运行日志。启动语音或文字浮窗模式后，实时输出将显示在此处。", "No Fly runtime logs yet. Start Voice or Text HUD mode to see live output here.");
     if (stickBottom) ui.logsPre.scrollTop = ui.logsPre.scrollHeight;
   }
 
@@ -769,13 +758,7 @@
     try {
       const updated = await postSkydive("consent", { [key]: Boolean(value) });
       state = updated;
-      const needsRestart = key === "appendOnlyHistory" && Boolean(updated?.process?.running);
-      setNotice(
-        "ok",
-        needsRestart
-          ? tr("历史模式配置已保存，请重启 Skydive 生效。", "History mode saved; restart Skydive to apply.")
-          : tr("安全授权配置已保存。", "Safety consent settings saved.")
-      );
+      setNotice("ok", tr("安全授权配置已保存。", "Safety consent settings saved."));
     } catch (err) {
       setNotice("error", err.message || String(err));
       await fetchStatus(true);
@@ -826,14 +809,13 @@
       const updated = await postSkydive("start", {
         mode,
         confirmGate: Boolean(state?.settings?.confirmGate ?? true),
-        appendOnlyHistory: Boolean(state?.settings?.appendOnlyHistory ?? true),
       });
       state = updated;
       setNotice(
         "ok",
         mode === "mic"
-          ? tr("Skydive 语音模式（--mic）已启动。按 Alt+Space 打开指令栏，Alt+Shift+S 紧急停止。", "Skydive Voice Mode (--mic) started. Press Alt+Space for Spotlight, Alt+Shift+S for emergency stop.")
-          : tr("Skydive 文字浮窗模式（--chat）已启动。按 Alt+Space 打开指令栏，Alt+Shift+S 紧急停止。", "Skydive Text HUD Mode (--chat) started. Press Alt+Space for Spotlight, Alt+Shift+S for emergency stop.")
+          ? tr("Fly 语音模式（--mic）已启动。按 Alt+Space 打开指令栏，Alt+Shift+S 紧急停止。", "Fly Voice Mode (--mic) started. Press Alt+Space for Spotlight, Alt+Shift+S for emergency stop.")
+          : tr("Fly 文字浮窗模式（--chat）已启动。按 Alt+Space 打开指令栏，Alt+Shift+S 紧急停止。", "Fly Text HUD Mode (--chat) started. Press Alt+Space for Spotlight, Alt+Shift+S for emergency stop.")
       );
     } catch (err) {
       setNotice("error", err.message || String(err));
@@ -854,7 +836,7 @@
       const irqMsg = updated.interrupt_sent
         ? tr("（已同步发送 /v1/kv/interrupt 急停信号）", " (sent /v1/kv/interrupt)")
         : "";
-      setNotice("ok", tr("Skydive 已停止", "Skydive stopped") + irqMsg + "。");
+      setNotice("ok", tr("Fly 模式已停止", "Fly Mode stopped") + irqMsg + "。");
     } catch (err) {
       setNotice("error", err.message || String(err));
     } finally {
@@ -895,7 +877,7 @@
       }
     } catch (err) {
       if (err?.name !== "AbortError" && manual) {
-        setNotice("error", tr("刷新 Skydive 状态失败：", "Failed to refresh Skydive status: ") + (err.message || String(err)));
+        setNotice("error", tr("刷新 Fly 状态失败：", "Failed to refresh Fly status: ") + (err.message || String(err)));
       }
     } finally {
       clearTimeout(timeout);

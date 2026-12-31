@@ -88,6 +88,10 @@ struct kvmem_server_options : kvmem::CliOptions {
         if (layerwise_limits_set ||
             layerwise_mtp_history != kvmem::LayerwiseMtpHistory::Unspecified)
             throw std::invalid_argument("this llama.cpp worker does not implement layerwise metadata limits or mtp history");
+        if (recall_strategy == kvmem::RecallStrategy::Layerwise &&
+                query_scorer == kvmem::QueryScorer::MeanQCosine)
+            throw std::invalid_argument("--kvmem-recall-strategy layerwise requires --kvmem-query-scorer page-softmax; "
+                                        "use legacy for meanq-cosine");
         kvmem::CliOptions::resolve();
     }
 
@@ -114,6 +118,7 @@ struct kvmem_server_options : kvmem::CliOptions {
     bool list_devices = false;
     bool metrics = false;
     bool reasoning_summary = true;
+    bool reasoning_loop_guard = false;
     kvmem_vision_residency vision_residency = kvmem_vision_residency::gpu;
     std::string device_names;
     int main_gpu = 0;
@@ -199,6 +204,10 @@ struct kvmem_server_options : kvmem::CliOptions {
             if (mode != "on" && mode != "off")
                 throw std::invalid_argument("--reasoning-summary requires on or off");
             reasoning_summary = mode == "on";
+        } else if (arg == "--reasoning-loop-guard") {
+            reasoning_loop_guard = true;
+        } else if (arg == "--no-reasoning-loop-guard") {
+            reasoning_loop_guard = false;
         } else if (arg == "--kvmem-conversations") {
             conversations = kvmem_cli_int(arg.c_str(), need(arg.c_str()), 1);
             legacy_conversations = true;
