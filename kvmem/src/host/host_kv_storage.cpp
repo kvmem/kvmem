@@ -10,6 +10,7 @@
 #include <exception>
 #include <list>
 #include <mutex>
+#include <new>
 #include <utility>
 #include <vector>
 #if defined(__linux__)
@@ -157,7 +158,7 @@ private:
 
 class LargeHostSlabPool {
 public:
-    static constexpr size_t kMinBytes = size_t(1) << 20;    // 1 MiB
+    static constexpr size_t kMinBytes = size_t(1) << 20;    // 1 MiB minimum for reuse, not for locking
     static constexpr size_t kMaxSlabs = 16;
     static constexpr size_t kBucketBytes = size_t(4) << 20; // 4 MiB granularity for best-fit reuse
 
@@ -195,44 +196,13 @@ public:
                 if (zero_init) std::memset(reused.get(), 0, bytes);
                 return reused;
             }
-#if defined(__linux__)
-            if (mlock_enabled_) {
-                const size_t align = std::max(page_size_, kBucketBytes);
-                const size_t map_size = ((bytes + align - 1) / align) * align;
-                void * p = ::mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (p != MAP_FAILED) {
-                    bool locked = false;
-                    // Reclaim idle pooled slabs if needed so live KV slabs win the RLIMIT_MEMLOCK budget.
-                    bool reserved = try_reserve_mlock(map_size);
-                    if (!reserved) {
-                        evict_idle_for_mlock(map_size);
-                        reserved = try_reserve_mlock(map_size);
-                    }
-                    if (reserved) {
-#ifdef MLOCK_ONFAULT
-                        const int rc = ::mlock2(p, map_size, MLOCK_ONFAULT);
-#else
-                        const int rc = ::mlock(p, map_size);
-#endif
-                        if (rc == 0) {
-                            locked = true;
-                        } else {
-                            const int err = errno;
-                            global_mlocked_slab_bytes().fetch_sub(map_size, std::memory_order_relaxed);
-                            if (!mlock_warned_.exchange(true, std::memory_order_relaxed)) {
-                                std::fprintf(stderr,
-                                             "kvmem: mlock2(%.1f MiB, MLOCK_ONFAULT) failed (errno=%d: %s), continuing unlocked\n",
-                                             double(map_size) / double(size_t(1) << 20), err, std::strerror(err));
-                            }
-                        }
-                    }
-                    maybe_lock_process_anon_vmas();
-                    return HostSlabBuf(static_cast<uint8_t *>(p), map_size, true, locked);
-                }
-            }
-#endif
         }
+#if defined(__linux__)
+        if (mlock_enabled_ && bytes) {
+            auto mapped = map_slab(bytes);
+            if (mapped) return mapped;
+        }
+#endif
         return HostSlabBuf(zero_init ? new uint8_t[bytes]() : new uint8_t[bytes], bytes, false, false);
     }
 
@@ -286,6 +256,48 @@ private:
     }
 
 #if defined(__linux__)
+    HostSlabBuf map_slab(size_t bytes) {
+        // Small records own their pages until the last lease drops. Never round
+        // a single KV block up to the 4 MiB pool bucket or lock a shared heap page.
+        const bool pooled = bytes >= kMinBytes;
+        const size_t align = pooled ? std::max(page_size_, kBucketBytes) : page_size_;
+        if (bytes > SIZE_MAX - (align - 1)) throw std::bad_alloc();
+        const size_t map_size = ((bytes + align - 1) / align) * align;
+        bool reserved = try_reserve_mlock(map_size);
+        if (!reserved && map_size <= mlock_cap_) {
+            evict_idle_for_mlock(map_size);
+            reserved = try_reserve_mlock(map_size);
+        }
+        // Over-budget small records stay on the ordinary allocation path.
+        if (!reserved && !pooled) return {};
+        void * p = ::mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            if (reserved) global_mlocked_slab_bytes().fetch_sub(map_size, std::memory_order_relaxed);
+            return {};
+        }
+        bool locked = false;
+        if (reserved) {
+#ifdef MLOCK_ONFAULT
+            const int rc = ::mlock2(p, map_size, MLOCK_ONFAULT);
+#else
+            const int rc = ::mlock(p, map_size);
+#endif
+            locked = rc == 0;
+            if (!locked) {
+                const int err = errno;
+                global_mlocked_slab_bytes().fetch_sub(map_size, std::memory_order_relaxed);
+                if (!mlock_warned_.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "kvmem: locking %.1f MiB failed (errno=%d: %s), continuing unlocked\n",
+                                 double(map_size) / double(size_t(1) << 20), err, std::strerror(err));
+                }
+            }
+        }
+        // Do not trigger a process-wide anonymous sweep on the small-block path.
+        if (pooled) maybe_lock_process_anon_vmas();
+        return HostSlabBuf(static_cast<uint8_t *>(p), map_size, true, locked);
+    }
+
     bool try_reserve_mlock(size_t bytes) noexcept {
         if (mlock_cap_ == 0 || bytes > mlock_cap_) return false;
         auto & cur = global_mlocked_slab_bytes();
