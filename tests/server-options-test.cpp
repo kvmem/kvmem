@@ -69,6 +69,22 @@ int main() {
         lw.resolve();
         check(lw.recall_strategy == kvmem::RecallStrategy::Layerwise);
     }
+    for (bool strategy_first : {true, false}) {
+        kvmem_server_options lw;
+        check(lw.parse("--kvmem", [](const char *) { return ""; }));
+        auto layerwise = [&] { check(lw.parse("--kvmem-recall-strategy", [](const char *) { return "layerwise"; })); };
+        if (strategy_first) layerwise();
+        check(lw.parse("--kvmem-query-scorer", [](const char *) { return "meanq-cosine"; }));
+        if (!strategy_first) layerwise();
+        rejects([&] { lw.resolve(); });
+    }
+    {
+        kvmem_server_options legacy;
+        check(legacy.parse("--kvmem", [](const char *) { return ""; }));
+        check(legacy.parse("--kvmem-query-scorer", [](const char *) { return "meanq-cosine"; }));
+        legacy.resolve();
+        check(legacy.query_scorer == kvmem::QueryScorer::MeanQCosine);
+    }
     for (const auto flag : {"--kvmem-layerwise-mtp-history", "--kvmem-layerwise-metadata-mib"}) {
         kvmem_server_options unsupported;
         const char* value = std::string(flag) == "--kvmem-layerwise-mtp-history" ? "first-layer" : "256";
