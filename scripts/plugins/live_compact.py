@@ -92,12 +92,12 @@ def _coerce_pos_int(value: Any) -> int:
     if isinstance(value, int):
         return value if value > 0 else 0
     if isinstance(value, float):
-        return int(value) if value > 0 else 0
+        return int(value) if math.isfinite(value) and value > 0 else 0
     if isinstance(value, str):
         try:
             v = int(float(value.strip()))
             return v if v > 0 else 0
-        except ValueError:
+        except (ValueError, OverflowError):
             return 0
     return 0
 
@@ -716,6 +716,7 @@ class LiveCompactL1Plugin:
         max_sessions: int = 64,
         max_archive_bytes_per_session: int = 32 * 1024 * 1024,
     ) -> None:
+        self.context_limit = 0
         self.kvmem_budget = max(0, int(kvmem_budget))
         self.kvmem_reserve = max(0, int(kvmem_reserve))
         self.kvmem_budget_guard = bool(kvmem_budget_guard)
@@ -780,7 +781,10 @@ class LiveCompactL1Plugin:
             reserve = _coerce_pos_int(cand)
             if reserve > 0:
                 break
+        context_limit = _coerce_pos_int(gen.get("n_ctx")) or _coerce_pos_int(props.get("n_ctx"))
         with self._lock:
+            if context_limit:
+                self.context_limit = context_limit
             if budget > 0:
                 self.kvmem_budget = budget
             if reserve > 0:
@@ -798,6 +802,15 @@ class LiveCompactL1Plugin:
         session.last_used = time.monotonic()
         return session
 
+    def _request_session(self, ctx: dict[str, Any]) -> _L1Session:
+        # Pin the same object across private tool rounds, even if the LRU fills.
+        # Overlapping requests rebuild from their own complete client history
+        # and must not mutate or evict the retained branch.
+        if "_l1_session" not in ctx:
+            owner = ctx["session_id"]
+            ctx["_l1_session"] = _L1Session(owner) if ctx.get("isolated") else self._get_or_create_session(owner)
+        return ctx["_l1_session"]
+
     def _client_already_runs_live_compact(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
         for tool in tools:
             fn = tool.get("function") if isinstance(tool, dict) else None
@@ -814,7 +827,9 @@ class LiveCompactL1Plugin:
     def _session_tokens(self, session: _L1Session) -> int:
         return sum(estimate_message_tokens(m) for m in session.messages)
 
-    def _should_offload_tool_text(self, session: _L1Session, tool_name: str, raw_text: str, is_error: bool) -> tuple[bool, int]:
+    def _should_offload_tool_text(
+        self, session: _L1Session, tool_name: str, raw_text: str, is_error: bool, *, at_limit: bool
+    ) -> tuple[bool, int]:
         if tool_name in _EXCLUDED_TOOLS:
             return False, 0
         # Preserve focused, actionable small tool results and concise failure output verbatim.
@@ -826,7 +841,7 @@ class LiveCompactL1Plugin:
         floor = max(self.ingress_min_tokens, 2000 if is_error else self.ingress_min_tokens)
         if tokens <= floor:
             return False, tokens
-        if self.kvmem_budget_guard and self.kvmem_budget > 0:
+        if not at_limit and self.kvmem_budget_guard and self.kvmem_budget > 0:
             # While well inside KVMem's lossless working set B, scale the low-pressure
             # offload threshold with kvmem_budget so moderate code/tool payloads that fit
             # cleanly inside B stay inline (avoiding unnecessary re-reads on fast-prefill
@@ -901,11 +916,26 @@ class LiveCompactL1Plugin:
                     "arguments": fn.get("arguments", "{}"),
                 }
 
-    def _sync_client_messages(self, session: _L1Session, client_messages: list[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
+    def _at_context_limit(self, messages: list[dict[str, Any]], completion_limit: Any) -> bool:
+        if not (self.context_limit and self.kvmem_budget_guard and self.kvmem_budget):
+            return False
+        if not any(isinstance(m, dict) and m.get("role") == "tool" for m in messages):
+            return False
+        output = _coerce_pos_int(completion_limit)
+        return sum(estimate_message_tokens(m) for m in messages) + output >= self.context_limit
+
+    def _sync_client_messages(
+        self, session: _L1Session, client_messages: list[dict[str, Any]], state: dict[str, Any], completion_limit: Any
+    ) -> list[dict[str, Any]]:
         # Every externally visible message participates, including later tool
         # results. A same-length edit in a branch must invalidate all archives.
         fingerprints = [revision(m) for m in client_messages]
-        if fingerprints[:session.synced_client_count] != session.client_revisions:
+        changed = fingerprints[:session.synced_client_count] != session.client_revisions
+        # A later turn can push a deferred log over the context limit. Only
+        # replay a still-inline or edited history. Replaying an unchanged
+        # archived prefix would discard the private tool rounds.
+        at_limit = (changed or not session.archives) and self._at_context_limit(client_messages, completion_limit)
+        if changed or at_limit:
             # Clients may replace an empty reply with display text before continuing.
             # Rebuild the history and discard all old archives even then. Retain
             # only packet deduplication keys when the preceding prefix is identical.
@@ -962,7 +992,9 @@ class LiveCompactL1Plugin:
                 if tool_name in {"test", "pytest", "shell", "bash", "exec_command", "terminal"}:
                     feedback = raw_text
                 if call_id and raw_text:
-                    should_offload, total_tokens = self._should_offload_tool_text(session, tool_name, raw_text, is_error)
+                    should_offload, total_tokens = self._should_offload_tool_text(
+                        session, tool_name, raw_text, is_error, at_limit=at_limit
+                    )
                     if should_offload and len(raw_text.encode("utf-8", "replace")) <= self.max_archive_bytes_per_session:
                         target = f"ingress:{call_id}"
                         built = self._build_offload_preview(session, target, raw_text, total_tokens, is_error)
@@ -1007,14 +1039,16 @@ class LiveCompactL1Plugin:
 
     def before_request(self, ctx: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            session = self._get_or_create_session(ctx["session_id"])
+            session = self._request_session(ctx)
             if ctx["internal_round"] == 0:
                 self._total_requests += 1
                 if self._client_already_runs_live_compact(ctx["messages"], ctx["tools"]):
                     session.stand_down_count += 1
                     self._total_stand_downs += 1
                     return {"stand_down": True, "diagnostics": {"mode": "stand-down"}}
-                ingress_actions = self._sync_client_messages(session, ctx["messages"], ctx["state"])
+                ingress_actions = self._sync_client_messages(
+                    session, ctx["messages"], ctx["state"], ctx.get("completion_limit")
+                )
                 ctx["state"]["ingress_actions"] = ingress_actions
 
             # Adaptive L1: before any archive exists there is nothing to recall.
@@ -1054,7 +1088,7 @@ class LiveCompactL1Plugin:
         _raw_usage: dict[str, Any] | None,
     ) -> None:
         with self._lock:
-            session = self._get_or_create_session(ctx["session_id"])
+            session = self._request_session(ctx)
             tool_calls = assistant_msg.get("tool_calls") if isinstance(assistant_msg, dict) else None
             is_internal_lc = (
                 isinstance(tool_calls, list)
@@ -1095,7 +1129,7 @@ class LiveCompactL1Plugin:
                 args = {}
 
         with self._lock:
-            session = self._get_or_create_session(ctx["session_id"])
+            session = self._request_session(ctx)
             is_error = False
             try:
                 if not isinstance(args, dict):

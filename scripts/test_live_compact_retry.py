@@ -1,5 +1,6 @@
 """Regression tests at the Live Compact gateway boundary. Uses loopback, no model or GPU."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -16,7 +17,7 @@ from plugins.gateway import (
     PluginGateway,
     _PluginGatewayHandler,
 )
-from plugins.live_compact import LiveCompactL1Plugin
+from plugins.live_compact import LiveCompactL1Plugin, estimate_message_tokens
 from test_plugins_l1 import _MockUpstreamServer, _http_json
 
 
@@ -119,3 +120,99 @@ class GatewayEdges(unittest.TestCase):
 
     def test_exhausted_internal_tool_does_not_leave_an_unpaired_call(self):
         self.check_abort(502)
+
+    def test_parallel_requests_with_a_shared_prefix_recall_their_own_logs(self):
+        # Neither request supplies an explicit conversation id. Force the
+        # second to finish while the first is waiting for upstream generation.
+        entered = Event()
+        release = Event()
+
+        def respond(body):
+            if body["messages"][-1]["role"] == "tool" and body["messages"][-1].get("tool_call_id") == "read":
+                return completion(body, {"role": "assistant", "content": body["messages"][-1]["content"]})
+            if "FIRST_LOG" in body["messages"][-1]["content"]:
+                entered.set()
+                if not release.wait(5):
+                    return completion(body, {"role": "assistant", "content": "timeout"})
+            limit = 1 if "FIRST_LOG" in body["messages"][-1]["content"] else 2
+            call, _ = tool_pair("live_compact_context", "read", "", action="read", target="build", limit=limit)
+            return completion(body, call)
+
+        self.start(LiveCompactL1Plugin(), respond=respond)
+
+        def send(label):
+            messages = [
+                {"role": "system", "content": "Read the log."},
+                {"role": "user", "content": "What was built?"},
+                *tool_pair("bash", "build", label + "\n" + "building target\n" * 8000),
+            ]
+            _, _, result = _http_json(self.url, "POST", {"messages": messages})
+            return result["choices"][0]["message"]["content"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(send, "FIRST_LOG")
+            try:
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(send, "SECOND_LOG").result(timeout=4)
+            finally:
+                release.set()
+            self.assertIn("SECOND_LOG", second)
+            self.assertIn("FIRST_LOG", first.result(timeout=5))
+
+    def test_context_limit_reconsiders_an_earlier_inline_log(self):
+        # A moderate tool result initially fits the working set, then a long
+        # continuation would leave no room for the requested completion.
+        plugin = LiveCompactL1Plugin()
+        self.start(plugin)
+        self.gateway.probe_props_once()
+        plugin.on_props({"default_generation_settings": {"n_ctx": 262144}})
+        history = [
+            {"role": "user", "content": "Check the build."},
+            *tool_pair("bash", "build", "compiling module\n" * 1800),
+        ]
+        _, headers, reply = _http_json(self.url, "POST", {"messages": history})
+        self.assertEqual(headers["X-KVMem-Plugin-Mode"], "adaptive-deferred-passthrough")
+        question = {"role": "user", "content": "detail " * 115000 + "What failed?"}
+        history += [reply["choices"][0]["message"], question]
+        size = sum(estimate_message_tokens(msg) for msg in history)
+        self.assertLess(size, 262144)
+        self.assertGreater(size + 4096, 262144)
+        _, _, result = _http_json(self.url, "POST", {"messages": history, "max_tokens": 4096})
+        sent = self.upstream.received_requests[-1]["messages"]
+        self.assertLess(sum(estimate_message_tokens(msg) for msg in sent) + 4096, 262144)
+        self.assertEqual(sent[-1], question)
+        self.assertIn("[shadow:ingress:build]", sent[2]["content"])
+        self.assertEqual(result["kvmem_live_compact"]["ingress_offloads"], 1)
+
+    def test_context_pressure_preserves_protected_results_and_handles_edited_branches(self):
+        plugin = LiveCompactL1Plugin()
+        self.start(plugin)
+        self.gateway.probe_props_once()
+        plugin.on_props({"n_ctx": 32768})
+        headers = {"X-Session-Id": "edit"}
+        history = [
+            {"role": "user", "content": "Check the build."},
+            *tool_pair("bash", "build", "compiling module\n" * 8000),
+        ]
+        _http_json(self.url, "POST", {"messages": history}, headers)
+        self.assertEqual(plugin.get_status()["sessions"]["edit"]["archives"], 1)
+        # Editing a previously archived branch must use the new log. At the
+        # exact boundary only the eligible result may be replaced.
+        history = [
+            history[0],
+            *tool_pair("bash", "build", "new output\n" * 1800),
+            *tool_pair("read_file", "focused", "exact text\n" * 950),
+            *tool_pair("edit", "excluded", "applied\n" * 2000),
+        ]
+        remaining = 32768 - sum(estimate_message_tokens(msg) for msg in history)
+        self.assertGreater(remaining, 1)
+        payload = {"messages": history, "max_completion_tokens": remaining}
+        _http_json(self.url, "POST", payload, headers)
+        sent = self.upstream.received_requests[-1]["messages"]
+        self.assertIn("new output", sent[2]["content"])
+        self.assertIn("[shadow:ingress:build]", sent[2]["content"])
+        self.assertEqual(sent[3:], history[3:])
+        _http_json(self.url, "POST", dict(payload, max_completion_tokens=remaining - 1), {"X-Session-Id": "below"})
+        self.assertEqual(self.upstream.received_requests[-1]["messages"], history)
+        _http_json(self.url, "POST", payload, {"X-KVMem-L1": "off"})
+        self.assertEqual(self.upstream.received_requests[-1]["messages"], history)

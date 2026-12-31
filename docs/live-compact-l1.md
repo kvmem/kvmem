@@ -22,6 +22,12 @@ Live Compact L1 适合工具会返回长篇构建日志或重复源码的编程�
 
 在 Linux 上，请使用主面板的「生成并启动」。手动导出的脚本、在导出窗口启动的版本和 systemd 服务直接运行推理引擎，不会加载控制台网关。
 
+### 长任务和并发请求
+
+打开预算护栏且已知工作集预算和上游 `/props` 的 `n_ctx` 时，L1 会估算消息长度，加上请求指定的 `max_completion_tokens` 或 `max_tokens`。总量达到上下文上限且当前历史尚未外置时，L1 会重新检查之前保留的工具日志。短小的失败线索和受保护的工具结果仍保留原文。估算可能有偏差，L1 也不会自动总结用户消息。若空间仍不足，请在客户端压缩历史或减少请求的输出长度。
+
+多个请求同时使用同一会话标识时，先到的请求保留会话，重叠的请求各自从完整历史建立临时记录。临时记录仅供本次请求回查，不会覆盖原会话。独立任务请使用不同的 `X-Session-Id`。
+
 ### 何时应跳过
 
 - 短日志可能更慢。精读、逐字引用和跨段核对建议直传全文。设置请求头 `X-KVMem-L1: off` 可跳过当前请求。若会话里只剩摘要，请新建会话并重新提供原文。
@@ -50,5 +56,9 @@ The following console parameters are booleans. L1 and all recovery options defau
 | `PluginLiveCompactFocusedEvidence` | Requires both recovery flags. Counts fully missed turns, checks for repeated searches or rejected empty replacements and retains B behavior for class identity assertions. |
 
 Recovery is limited to two additions per continuous history. It does not read files, run edits or make extra model calls. Model-initiated archive reads can add up to three rounds per request. Active streaming waits for the internal responses. Short logs can be slower. Partial or stale evidence can mislead repairs, particularly when classes share a name. Verify current files and run independent regression tests.
+
+With the budget guard on, a known working set and an upstream `n_ctx` from `/props`, L1 adds the requested `max_completion_tokens` or `max_tokens` to the estimated message length. When the total reaches the context limit, L1 rechecks eligible tool logs in a history that is still entirely inline. Protected results and short failure evidence stay intact. Estimates are approximate. L1 does not summarize user messages. Compact the history on the client or request a shorter completion if necessary.
+
+When requests share a session ID, the first retains the session. Overlapping requests build temporary archives from their own full histories for the duration of each request.
 
 Use a distinct `X-Session-Id` per conversation and send turns sequentially with the full history. Inspect `GET /api/plugins/status`. Active replies report `failure_evidence`, estimated `evidence_tokens`, `internal_tool_rounds` and `usage_complete` under `kvmem_live_compact`. Use the aggregated `usage` for accounting. For exact quotations or full-document review, send the originals with `X-KVMem-L1: off`. The Responses API, designated Fly Mode lanes and detected client-side Live Compact traffic pass through.
