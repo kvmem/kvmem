@@ -314,6 +314,50 @@ v0.20.poly2 wait policy. The worker reads the value once at startup.
 Malformed values and values outside 0–20,000 select the default. Shorter
 waits can reduce CPU use at the cost of more wakeups.
 
+## Thinking budget and answer space
+
+The output limit includes thinking, closing the thinking block and writing the
+answer. PolyStrata fits this limit to the remaining context before choosing a
+thinking budget. The following settings apply to the direct Python launcher.
+
+| Launcher option | Config or request field | Behavior |
+|---|---|---|
+| `--thinking-budget N` | `reasoning_budget_tokens` | A positive budget below the fitted limit is honored by default. Zero clears the explicit budget. |
+| `--no-answer-room` | `answer_room: false` | Disable automatic and fixed reserves. An explicit budget still cannot exceed the fitted limit. |
+| `--answer-reserve-tokens N` | `answer_reserve_tokens` | Set a fixed reserve even for short outputs, leaving at least one token for thinking. Zero disables the reserve. |
+
+Request fields override the corresponding service defaults. With no fixed
+reserve, automatic protection applies when the explicit budget reaches or
+exceeds the fitted limit, or when there is no positive budget and the limit
+is at least 1024 tokens or reaches the context boundary. It reserves a quarter
+of the limit, with a floor of 512 tokens and a ceiling of half the limit.
+Disabling the reserve or leaving very little space can end generation inside
+reasoning, before the answer appears.
+
+Chat Completions, Responses and Messages return `strata_thinking_budget` on
+generated replies. For streams, read the finish chunk, final response object
+or `message_delta`, respectively. For example, with 6144 available output
+tokens and a requested budget of 5000, automatic mode honors 5000. Setting
+`answer_reserve_tokens` to 1536 instead returns the following decision.
+
+```json
+{
+  "strata_thinking_budget": {
+    "requested_tokens": 5000,
+    "effective_tokens": 4608,
+    "max_tokens": 6144,
+    "context_limited": false,
+    "reserved_tokens": 1536,
+    "reason": "configured_reserve"
+  }
+}
+```
+
+`requested_tokens` includes inherited defaults. A null `effective_tokens`
+means no thinking cutoff was set. The cutoff triggers wrap-up, so actual
+token usage can differ. For server-managed tool rounds the decision describes
+the final round.
+
 ## Qwen4 reasoning history
 
 KVMem disables replay of earlier assistant reasoning by default for Qwen4
