@@ -1036,6 +1036,11 @@ class TestSkydiveManager(unittest.TestCase):
 
     def test_skydive_js_has_no_unsafe_html_sinks_and_public_wording(self):
         js_text = (ROOT / "ui/monitor/skydive.js").read_text(encoding="utf-8")
+        html_text = (ROOT / "ui/monitor/index.html").read_text(encoding="utf-8")
+        i18n_text = (ROOT / "ui/monitor/i18n.js").read_text(encoding="utf-8")
+        launcher_text = (ROOT / "ui/monitor/launcher.js").read_text(encoding="utf-8")
+        py_text = (ROOT / "scripts/launcher/skydive.py").read_text(encoding="utf-8")
+        ps1_text = (ROOT / "scripts/windows/start-skydive.ps1").read_text(encoding="utf-8")
         # Strip block/line comments so documentation comments don't trigger false positives
         import re
 
@@ -1043,12 +1048,87 @@ class TestSkydiveManager(unittest.TestCase):
         code_only = re.sub(r"//[^\n]*", "", code_only)
         for forbidden in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
             self.assertNotIn(forbidden, code_only, f"Forbidden unsafe sink found in skydive.js: {forbidden}")
-        # Public-facing UI copy must credit DeskDive and avoid internal KV-Dive branding outside filenames
+        # Public-facing UI copy must credit DeskDive, use Fly Mode branding, and avoid internal KV-Dive branding outside filenames
         self.assertIn("DeskDive", code_only)
         scrubbed_paths = code_only.replace("KV-Dive.settings.json", "")
         self.assertNotIn("KV-Dive", scrubbed_paths)
         for obsolete in ("appendOnlyHistory", "DIVE_APPEND_ONLY_HISTORY", "togAppendOnly"):
             self.assertNotIn(obsolete, js_text, f"Obsolete toggle reference still in skydive.js: {obsolete}")
+
+        # Fly Mode user-visible copy & backwards-compatible internal plumbing checks
+        self.assertIn('data-page="skydive"', html_text)
+        self.assertIn('data-view="skydive"', html_text)
+        self.assertIn('aria-label="Fly 模式"', html_text)
+        self.assertIn('<span class="s-nav-full">Fly 模式</span>', html_text)
+        self.assertIn('<span class="s-nav-short" aria-hidden="true">Fly</span>', html_text)
+        self.assertNotIn("Skydive 模式", html_text)
+        self.assertIn("类似 Skydive", html_text)
+
+        # i18n zh/en parity: every Fly Mode string authored in index.html must map cleanly in i18n.js
+        about_zh = (
+            "Fly 模式提供类似 Skydive 的本地免费语音操控体验；其早期探索与本地桌面安全理念"
+            "（物理接管、本地确认门、HUD 避让）受开源项目 DeskDive 启发，后续为与 KVMem 全双工"
+            "本地推理深度协同已采用独立架构重新实现；本地语音链路基于 sherpa-onnx、ONNX Runtime、"
+            "Silero VAD 与 SenseVoice-Small。"
+        )
+        self.assertIn(about_zh, html_text)
+        self.assertIn(f'"{about_zh}": "Fly Mode provides a Skydive-like', i18n_text)
+        self.assertIn('"Fly 模式": "Fly Mode"', i18n_text)
+        self.assertIn('"Fly": "Fly"', i18n_text)
+        self.assertNotIn('"Skydive 模式"', i18n_text)
+        self.assertNotIn('"Skydive":', i18n_text)
+
+        # skydive.js: Fly Mode branding everywhere except the intro subtitle Skydive-like comparison
+        for expected in (
+            "Fly 模式 · 本地语音桌面助手",
+            "Fly Mode · Local Voice Desktop Agent",
+            "类似 Skydive",
+            "Skydive-like",
+            "3. Fly 桌面代理程序",
+            "3. Fly Desktop Agent",
+            "Fly 运行日志（skydive.log）",
+            "Fly runtime logs (skydive.log)",
+            "停止 Fly 模式",
+            "Stop Fly Mode",
+            "PolyStrata · Fly 语音桌面",
+            "PolyStrata · Fly Voice Desktop",
+        ):
+            self.assertIn(expected, code_only)
+        for stale in (
+            "Skydive 模式",
+            "Skydive Mode",
+            "Skydive 桌面代理",
+            "Skydive desktop agent",
+            "Skydive Desktop Agent",
+            "停止 Skydive",
+            "Stop Skydive",
+            "Skydive 语音",
+            "Skydive Voice",
+            "Skydive 文字浮窗",
+            "Skydive Text HUD",
+            "Skydive 运行日志",
+            "No Skydive logs",
+            "Skydive 已停止",
+            "Skydive stopped",
+            "刷新 Skydive",
+            "refresh Skydive",
+        ):
+            self.assertNotIn(stale, code_only, f"Stale visible Skydive label still in skydive.js: {stale}")
+
+        # launcher.js: internal preset id preserved, visible titles/notes/toast renamed to Fly
+        self.assertIn("id:'polystrata-skydive'", launcher_text)
+        self.assertIn("['PolyStrata · Fly 语音桌面','PolyStrata · Fly Voice Desktop']", launcher_text)
+        self.assertNotIn("Skydive 语音桌面", launcher_text)
+        self.assertNotIn("Skydive Voice Desktop", launcher_text)
+
+        # Backend & PowerShell launcher user-facing messages
+        for text, label in ((py_text, "skydive.py"), (ps1_text, "start-skydive.ps1")):
+            for stale in ("Skydive 模式", "Skydive Mode", "Skydive 桌面代理", "Skydive desktop agent", "Skydive 语音桌面", "Skydive Voice Desktop"):
+                self.assertNotIn(stale, text, f"Stale visible Skydive label still in {label}: {stale}")
+        self.assertIn("Fly 模式", py_text)
+        self.assertIn("Fly Mode", py_text)
+        self.assertIn("Fly 模式", ps1_text)
+        self.assertIn("Fly Mode", ps1_text)
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher test")
     def test_start_skydive_ps1_dry_run_modes(self):
@@ -1176,15 +1256,19 @@ class TestPackageUnifiedHelpers(unittest.TestCase):
                 kvdive_info=kv_meta,
                 native_duplex=True,
             )
-            self.assertIn("Skydive 模式", rd_skydive)
-            self.assertIn("Skydive Mode", rd_skydive)
+            self.assertIn("Fly 模式", rd_skydive)
+            self.assertIn("Fly Mode", rd_skydive)
+            self.assertIn("类似 Skydive", rd_skydive)
+            self.assertIn("Skydive-like", rd_skydive)
+            self.assertNotIn("Skydive 模式", rd_skydive)
+            self.assertNotIn("Skydive Mode", rd_skydive)
             self.assertIn("START-SKYDIVE-CN.bat", rd_skydive)
             self.assertIn("SenseVoice-Small INT8", rd_skydive)
             self.assertIn("DeskDive", rd_skydive)
             self.assertIn("https://github.com/lymvista/DeskDive", rd_skydive)
             self.assertNotIn("KV-Dive", rd_skydive)
 
-            # Backward-compatible README without Skydive
+            # Backward-compatible README without Fly Mode
             rd_plain = package_unified_mod._render_readme(
                 "0.21.0",
                 "llamacpp",
@@ -1197,6 +1281,7 @@ class TestPackageUnifiedHelpers(unittest.TestCase):
                 ["sm_120a"],
                 None,
             )
+            self.assertNotIn("Fly 模式", rd_plain)
             self.assertNotIn("Skydive 模式", rd_plain)
 
     def test_common_overlays_and_launcher_js_sealkv_coexistence(self):
@@ -1273,6 +1358,8 @@ class TestLiveLocalConsoleHTTP(unittest.TestCase):
                     self.assertIn("/monitor/skydive.css", html)
                     self.assertIn('data-page="skydive"', html)
                     self.assertIn('data-view="skydive"', html)
+                    self.assertIn("Fly 模式", html)
+                    self.assertNotIn("Skydive 模式", html)
 
                 with opener.open(base_url + "/monitor/skydive.js", timeout=2.0) as resp:
                     self.assertEqual(resp.status, 200)

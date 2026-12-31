@@ -3,8 +3,78 @@
 #include <array>
 #include <cstring>
 #include <thread>
+#if defined(__linux__)
+#include <fstream>
+#include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static size_t locked_kib() {
+    std::ifstream status("/proc/self/status");
+    std::string key;
+    while (status >> key) {
+        if (key == "VmLck:") {
+            size_t kib = 0;
+            CHECK(status >> kib);
+            return kib;
+        }
+        std::getline(status, key);
+    }
+    CHECK(false);
+    return 0;
+}
+
+static void test_small_record_locks() {
+    // Run before the process-wide pool reads its environment. Leave the parent
+    // free to exercise the normal suite with the caller's own settings.
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(setenv("KVMEM_MLOCK_HOST_SLAB", "1", 1) == 0);
+        CHECK(setenv("KVMEM_MLOCK_HOST_SLAB_MIB", "1", 1) == 0);
+        struct rlimit limit{};
+        CHECK(getrlimit(RLIMIT_MEMLOCK, &limit) == 0);
+        const bool enabled = limit.rlim_cur >= (size_t(257) << 20);
+        if (!enabled) {
+            // Exercise the zero-budget path even if the soft limit happens to
+            // leave a fraction of a MiB after the CUDA reservation.
+            limit.rlim_cur = 0;
+            CHECK(setrlimit(RLIMIT_MEMLOCK, &limit) == 0);
+        }
+        const size_t base = locked_kib();
+        const size_t per_record = enabled ? 512 : 0;
+        constexpr size_t bytes = (512 << 10) - 1;
+        HostKvStorage storage(2 * bytes + 1);
+        {
+            auto first = storage.allocate(bytes);
+            CHECK(first.data()[bytes - 1] == 0 && locked_kib() == base + per_record);
+            auto lease = first.lease();
+            first.reset();
+            CHECK(locked_kib() == base + per_record);
+            auto second = storage.allocate(bytes);
+            CHECK(locked_kib() == base + 2 * per_record);
+            // Even one more byte would require a third mapping beyond the cap.
+            auto excess = storage.allocate(1);
+            CHECK(excess.data()[0] == 0 && locked_kib() == base + 2 * per_record);
+            CHECK(storage.charged_bytes() == 2 * bytes + 1);
+        }
+        CHECK(storage.charged_bytes() == 0 && locked_kib() == base);
+        auto again = storage.allocate(bytes);
+        CHECK(locked_kib() == base + per_record);
+        std::fprintf(stderr, "small KV records: %s passed\n", enabled ? "page locking" : "unlocked fallback");
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
 
 int main() {
+#if defined(__linux__)
+    test_small_record_locks();
+#endif
     HostKvStorage storage(16);
     std::array<uint8_t, 8> bytes{{1, 2, 3, 4, 5, 6, 7, 8}}, copy{};
     {

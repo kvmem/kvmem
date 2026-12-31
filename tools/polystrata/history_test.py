@@ -17,7 +17,8 @@ def main():
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--live-only", action="store_true", help="two requests cover direct continuation without checkpoint rewind")
     args = parser.parse_args()
-    for name in ("source", "worker", "model", "tokenizer", "out"):
+    args.model = args.model.absolute()
+    for name in ("source", "worker", "tokenizer", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     sys.path[:0] = [str(args.source),str(args.source/"tools")]

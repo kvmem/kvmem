@@ -41,6 +41,16 @@ class PolyStrataPlanTest(unittest.TestCase):
                  memory_mib='20464', vendor='amd')])
         self.inventory.start(); self.addCleanup(self.inventory.stop)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux PolyStrata launch contracts")
+    def test_split_model_links_survive_launch_planning(self):
+        links = self.root / "linked model"
+        links.mkdir()
+        first = links / "model-00001-of-00002.gguf"
+        first.symlink_to(self.model)
+        plan = self.plan(Model=str(first.relative_to(self.root)))
+        for argv in (plan["argv"], plan["native_argv"]):
+            self.assertEqual(argv[argv.index("--model") + 1], str(first))
+
     def test_query_peak_quota(self):
         from launcher.recall import query_peak_percent
         base = dict(Backend='polystrata', Model=self.model.name, Gpu='GPU-b3daa19c59249446')

@@ -178,7 +178,7 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     suffix = '.exe' if platform == 'windows' else ''
     p['Worker'] = _existing_file(p['Worker'] or str(root / 'workers' / 'polystrata' / ('strata-poly' + suffix)),
                                  'Worker')
-    p['Model'] = _existing_file(p['Model'], 'Model')
+    p["Model"] = _existing_file(p["Model"], "Model", resolve=False)
     if Path(p['Model']).suffix.lower() != '.gguf':
         raise ValueError('PolyStrata requires a .gguf model')
     if os.name != 'nt' and not os.access(p['Worker'], os.X_OK):
