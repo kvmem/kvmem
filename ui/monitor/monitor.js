@@ -893,6 +893,15 @@
     const reportedAlgorithm = first(spec.algorithm,polyDmtpActive ? 'dmtp' : typeof k.mtp === 'boolean' ? k.mtp ? 'mtp' : 'none' : undefined);
     row('primary','SpeculativeMode',['推测解码','Speculative decoding'],reportedAlgorithm,requestedAlgorithm,{format:algorithm});
     row('primary','Concurrency',['并发请求数','Concurrent requests'],first(service.total_slots,k.parallel,k.max_active_requests,caps.max_active_requests),config.Concurrency);
+    const pluginRuntime = running ? consoleRuntime?.plugins : null;
+    const lcMetrics = pluginRuntime?.plugins?.['live-compact'];
+    const pluginLabel = pluginRuntime?.enabled
+      ? (lcMetrics && lcMetrics.total_offloads > 0
+          ? tr(`Live Compact (L1) · ${lcMetrics.total_offloads} 次外置 · 省 ~${fmt(lcMetrics.total_saved_tokens)} tok`,
+               `Live Compact (L1) · ${lcMetrics.total_offloads} offloads · ~${fmt(lcMetrics.total_saved_tokens)} tok saved`)
+          : 'Live Compact (L1)')
+      : (config.PluginLiveCompact ? 'Live Compact (L1)' : undefined);
+    row('primary','Plugins',['插件网关','Plugins'],pluginLabel,undefined,{optional:true});
     row('primary','MaxTokens',['默认输出上限','Default output limit'],outputValue(first(defaults.max_tokens,generation.params?.n_predict,k.generation_limit)),outputValue(config.MaxTokens),{format:outputLimit});
 
     row('cache','KvmemEnabled',['KVMem','KVMem'],boolean(k.enabled),undefined,{optional:true});

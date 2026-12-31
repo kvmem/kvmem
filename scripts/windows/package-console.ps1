@@ -48,6 +48,9 @@ $files += 'backends/radiance/tools/inspect_rad.py', 'backends/radiance/tools/dra
 foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'skydive.py', 'working_set_pins.py', 'update_check.py') {
     $files += 'scripts/launcher/' + $name
 }
+foreach ($name in '__init__.py', 'gateway.py', 'live_compact.py', 'failure_evidence.py', 'usage.py') {
+    $files += 'scripts/plugins/' + $name
+}
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
     $files += 'scripts/model_health_ninfer/' + $name
 }

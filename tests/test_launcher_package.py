@@ -33,6 +33,23 @@ class PackageTests(unittest.TestCase):
     def build(self, output='package', sha=None):
         return package.package(ROOT,self.directory/output,self.chat,self.wheel,sha or self.sha)
 
+    def test_windows_console_packages_include_the_optional_gateway(self):
+        # local-console imports these modules even with L1 disabled.
+        plugins = {p.name for p in (ROOT / 'scripts/plugins').glob('*.py')}
+        self.assertIn('failure_evidence.py', plugins)
+        for name, target in [('package-console.ps1', '$files'),
+                             ('package-polystrata.ps1', '$consoleFiles')]:
+            text = (ROOT / 'scripts/windows' / name).read_text(encoding='utf-8')
+            block = text.split(target + " += 'scripts/plugins/' + $name")
+            self.assertEqual(len(block), 2, name)
+            plugin_loop = block[0].rsplit('foreach ($name in ', 1)[1]
+            for module in plugins:
+                self.assertIn("'" + module + "'", plugin_loop, name)
+        for name in ('package-unified.py', 'start-ui.ps1'):
+            text = (ROOT / 'scripts/windows' / name).read_text(encoding='utf-8')
+            for module in plugins:
+                self.assertIn('scripts/plugins/' + module, text, name)
+
     def test_complete_manifest_lf_and_executable_tar_entries(self):
         result=self.build(); directory=Path(result['directory'])
         info=json.loads((directory/'console-build.json').read_text())

@@ -35,6 +35,8 @@ from console_hardware import SystemHardwareSampler
 from console_radiance import enrich_props, enrich_status, enrich_hardware
 from console_memory import diagnose as diagnose_memory, validate_budget_plan
 from model_health import poly_kv_detail, request_parameters, unchecked
+from plugins import build_plugin_runner, enabled_plugin_ids, plugin_catalog
+from plugins.gateway import PluginGateway, find_free_loopback_port
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTO_BUDGET_SUPPORTED = os.name == 'nt'
@@ -306,6 +308,7 @@ class Controller:
         self.instance = secrets.token_hex(12)
         self.chat = ChatBridge(self)
         self.skydive = SkydiveManager(self, console_root=ROOT)
+        self.plugin_gateway = None
         self.redactions = set()
         self.exit_code = None
         self.memory_trial = None
@@ -1327,6 +1330,7 @@ class Controller:
                         pass
             if self.memory_trial:
                 result['memory_trial'] = {**self.memory_trial, 'startup_verified': result['state'] == 'ready'}
+            result['plugins'] = self.plugin_status()
             return result
 
     def services(self):
@@ -1519,7 +1523,18 @@ class Controller:
             self.memory_trial = {'format': option['id'], 'changes': option['changes']}
             return self.status()
 
+    def plugin_status(self):
+        gateway = self.plugin_gateway
+        if gateway is not None:
+            return gateway.status()
+        return {'enabled': False, 'active_plugins': [], 'plugins': {}}
+
     def _release(self):
+        if self.plugin_gateway:
+            try:
+                self.plugin_gateway.stop()
+            finally:
+                self.plugin_gateway = None
         if self.job:
             self.job.close(); self.job = None
         if self.log:
@@ -1881,7 +1896,7 @@ class Controller:
         config = normalize(config, self.backends, path_root=self.backend_root)
         return directory, manifest, plan, config
 
-    def start_revision(self, data):
+    def start_revision(self, data, *, _gateway_spec=None):
         if os.name == 'nt':
             raise ValueError('Linux script execution requires Linux')
         if not isinstance(data, dict) or set(data) != {'profile_id', 'revision'}:
@@ -1907,18 +1922,27 @@ class Controller:
                 raise ValueError('A managed service is already running; stop it before starting another')
             self._release()
             p = clean['parameters']
-            if p.get('Port', 18200) == self.port:
+            external_config = _gateway_spec['external_config'] if _gateway_spec else clean
+            external_host = _gateway_spec['external_host'] if _gateway_spec else p.get('ListenHost', '127.0.0.1')
+            external_port = _gateway_spec['external_port'] if _gateway_spec else p.get('Port', 18200)
+            if external_port == self.port or p.get('Port', 18200) == self.port:
                 raise ValueError('Inference service and console must use different ports')
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
-                    probe.bind((p.get('ListenHost', '127.0.0.1'), p.get('Port', 18200)))
+                    probe.bind((external_host, external_port))
                 except OSError as error:
                     raise ValueError('Inference port is occupied; the existing service was left running') from error
             self.observed_scoring = {}; self.observed_offset = 0; self.observed_pending = ''
             self.log = private_log(self.log_path, truncate=True)
             for change in plan['token_settings'].get('adjustments', []):
                 self.log.write((f"KVMEM_CONFIG {change['parameter']}: {change['requested']} -> {change['effective']} tokens ({change['reason']})\n").encode())
+            if _gateway_spec:
+                runner = _gateway_spec['runner']
+                self.log.write((
+                    f"KVMEM_PLUGINS active={','.join(runner.active_ids)} "
+                    f"listen={external_host}:{external_port} upstream=127.0.0.1:{p.get('Port', 18200)}\n"
+                ).encode())
             self.log.flush()
             env = dict(os.environ)
             if p.get('ApiKey'):
@@ -1926,10 +1950,20 @@ class Controller:
             try:
                 owned = OwnedProcess(directory / 'run.sh', self.log, env)
                 self.process = self.job = owned
+                if _gateway_spec:
+                    gateway = PluginGateway(
+                        listen_host=external_host,
+                        listen_port=external_port,
+                        upstream_url=f"http://127.0.0.1:{p.get('Port', 18200)}",
+                        runner=_gateway_spec['runner'],
+                        api_key=p.get('ApiKey', ''),
+                    )
+                    gateway.start()
+                    self.plugin_gateway = gateway
             except BaseException:
                 self._release()
                 raise
-            self.active, self.active_plan, self.exit_code = clean, plan, None
+            self.active, self.active_plan, self.exit_code = external_config, plan, None
             self.active_revision = dict(data)
             self.instance = secrets.token_hex(12)
             self.log_session = secrets.token_hex(12)
@@ -1939,8 +1973,27 @@ class Controller:
 
     def start(self, data):
         if os.name != 'nt':
-            exported = self.export_config({'config': data}, for_launch=True)
-            return self.start_revision({key: exported[key] for key in ('profile_id', 'revision')})
+            clean_preview = normalize(data, self.backends, path_root=self.backend_root)
+            runner = build_plugin_runner(clean_preview['parameters'])
+            if runner is None:
+                exported = self.export_config({'config': data}, for_launch=True)
+                return self.start_revision({key: exported[key] for key in ('profile_id', 'revision')})
+            external_host = clean_preview['parameters'].get('ListenHost', '127.0.0.1')
+            external_port = clean_preview['parameters'].get('Port', 18200)
+            upstream_port = find_free_loopback_port({external_port, self.port})
+            worker_data = copy.deepcopy(data)
+            worker_data['parameters']['ListenHost'] = '127.0.0.1'
+            worker_data['parameters']['Port'] = upstream_port
+            exported = self.export_config({'config': worker_data}, for_launch=True)
+            return self.start_revision(
+                {key: exported[key] for key in ('profile_id', 'revision')},
+                _gateway_spec={
+                    'external_config': clean_preview,
+                    'external_host': external_host,
+                    'external_port': external_port,
+                    'runner': runner,
+                },
+            )
         clean = normalize(data, self.backends, path_root=self.backend_root)
         clean['parameters'] = self.prefer_packaged_worker(clean['parameters'])
         # Never trust a cached browser report. Inspect this exact launch request.
@@ -1955,13 +2008,22 @@ class Controller:
             if self.process and self.process.poll() is None:
                 raise ValueError('A managed service is already running; stop it before starting another')
             self._release()
-            result = self.plan(clean, reveal_secrets=True)
+            runner = build_plugin_runner(clean['parameters'])
+            external_host = clean['parameters'].get('ListenHost', '127.0.0.1')
             port = clean['parameters'].get('Port', 18200)
+            worker_config = clean
+            upstream_port = port
+            if runner is not None:
+                upstream_port = find_free_loopback_port({port, self.port})
+                worker_config = copy.deepcopy(clean)
+                worker_config['parameters']['ListenHost'] = '127.0.0.1'
+                worker_config['parameters']['Port'] = upstream_port
+            result = self.plan(worker_config, reveal_secrets=True)
             with socket.socket() as probe:
                 if os.name == 'nt':
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 try:
-                    probe.bind((clean['parameters'].get('ListenHost', '127.0.0.1'), port))
+                    probe.bind((external_host, port))
                 except OSError as error:
                     raise ValueError(f'端口 {port} 无法使用，可能已有服务占用。请在“服务与并发”中更换端口，'
                                      '或先停止原服务。此控制台不会停止外部服务。') from error
@@ -1979,6 +2041,11 @@ class Controller:
             self.log = self.log_path.open('wb')
             for change in (result.get('token_settings') or {}).get('adjustments', []):
                 self.log.write((f"KVMEM_CONFIG {change['parameter']}: {change['requested']} -> {change['effective']} tokens ({change['reason']})\n").encode('utf-8'))
+            if runner is not None:
+                self.log.write((
+                    f"KVMEM_PLUGINS active={','.join(runner.active_ids)} "
+                    f"listen={external_host}:{port} upstream=127.0.0.1:{upstream_port}\n"
+                ).encode('utf-8'))
             self.log.flush()
             self.log_session = secrets.token_hex(12)
             self.log_metadata = {'backend': clean['parameters']['Backend'],
@@ -1995,6 +2062,16 @@ class Controller:
                 self.job.assign(self.process)
                 self.process.stdin.write((json.dumps(result['argv']) + '\n').encode('utf-8'))
                 self.process.stdin.close()
+                if runner is not None:
+                    gateway = PluginGateway(
+                        listen_host=external_host,
+                        listen_port=port,
+                        upstream_url=f'http://127.0.0.1:{upstream_port}',
+                        runner=runner,
+                        api_key=clean['parameters'].get('ApiKey', ''),
+                    )
+                    gateway.start()
+                    self.plugin_gateway = gateway
             except Exception:
                 self._release(); raise
             self.active, self.active_plan, self.exit_code = clean, plan_summary, None
@@ -2342,7 +2419,11 @@ class Handler(BaseHTTPRequestHandler):
                                 'workers': self.control.worker_defaults(),
                                 'bundled_runtime_resets': self.control.bundled_runtime_resets(),
                                 'update_check': self.control.update_check_status(),
+                                'plugins_version': 1,
+                                'plugins_catalog': plugin_catalog(),
                                 'native_options': {k: sorted(v | NATIVE_SWITCHES.get(k, set())) for k, v in NATIVE.items()}})
+            elif path == '/api/launcher/plugins':
+                self.reply(200, {'catalog': plugin_catalog(), 'runtime': self.control.plugin_status()})
             elif path == '/api/launcher/update-check':
                 self.reply(200, self.control.update_check_status())
             elif path == '/api/launcher/model-directories':

@@ -50,6 +50,8 @@ if (Test-Path -LiteralPath (Join-Path $root 'bin/amdhip64_7.dll') -PathType Leaf
 try {
     foreach ($relative in 'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_state.py', 'scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py',
                           'scripts/windows_gpu_hardware.py', 'scripts/windows_amd_hardware.py',
+                          'scripts/plugins/__init__.py', 'scripts/plugins/gateway.py', 'scripts/plugins/live_compact.py',
+                          'scripts/plugins/failure_evidence.py', 'scripts/plugins/usage.py',
                           'scripts/launcher/__init__.py', 'scripts/launcher/config.py', 'scripts/launcher/keep_bands.py', 'scripts/launcher/plan.py',
                           'scripts/launcher/export.py', 'scripts/launcher/systemd.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json',
                           'scripts/launcher/recall.py', 'scripts/launcher/skydive.py', 'scripts/launcher/update_check.py',

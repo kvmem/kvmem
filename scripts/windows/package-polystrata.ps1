@@ -280,6 +280,9 @@ $consoleFiles = @('scripts/console_state.py', 'scripts/console_radiance.py', 'sc
 foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'skydive.py', 'working_set_pins.py', 'update_check.py') {
     $consoleFiles += 'scripts/launcher/' + $name
 }
+foreach ($name in '__init__.py', 'gateway.py', 'live_compact.py', 'failure_evidence.py', 'usage.py') {
+    $consoleFiles += 'scripts/plugins/' + $name
+}
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
     $consoleInspection += 'scripts/model_health_ninfer/' + $name
 }

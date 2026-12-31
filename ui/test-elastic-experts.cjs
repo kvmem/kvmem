@@ -38,7 +38,35 @@ module.exports=async({browser,base,info,stage})=>{
    assert.equal(await page.locator('#launch-tab-1').getAttribute('aria-selected'),'true');
    assert.equal(await page.locator('.l-panel:not([hidden])').count(),1);
   }
-  await f('Backend').selectOption('polystrata');await page.getByRole('tab',{name:'弹性专家'}).click();assert.equal(await mode.inputValue(),'workspace');assert.deepEqual(JSON.parse(await raw.inputValue()),['--threads','4','--elastic-experts']);
+  await page.locator('[data-plugin-tab]').click();
+  const plugin=f('PluginLiveCompact'), evidence=f('PluginLiveCompactFailureEvidence'),
+        delayed=f('PluginLiveCompactDelayedEvidence'), focused=f('PluginLiveCompactFocusedEvidence');
+  assert.equal(await plugin.isChecked(),false);
+  assert.equal(await evidence.isDisabled(),true);
+  await plugin.check();
+  assert.equal(await evidence.isChecked(),false);
+  assert.equal(await delayed.isDisabled(),true);
+  await evidence.check();
+  assert.equal(await focused.isDisabled(),true);
+  await delayed.check();
+  await focused.check();
+  for(const backend of ['polystrata','ninfer','polystrata']){
+   await f('Backend').selectOption(backend);
+   assert.equal(await page.locator('[data-plugin-tab]').getAttribute('aria-selected'),'true');
+   assert.equal(await page.locator('[data-plugins-panel]').isVisible(),true);
+   assert.equal(await focused.isChecked(),true);
+   assert.equal(await focused.isEnabled(),true);
+   assert.equal(await page.locator('.l-panel:not([hidden])').count(),1);
+  }
+  await preview();
+  assert.equal(previews.at(-1).PluginLiveCompactFocusedEvidence,true);
+  await evidence.uncheck();
+  assert.equal(await focused.isDisabled(),true);
+  assert.equal(await delayed.isDisabled(),true);
+  await preview();
+  assert.equal('PluginLiveCompactFocusedEvidence' in previews.at(-1),false);
+  await plugin.uncheck();
+  await page.getByRole('tab',{name:'弹性专家'}).click();assert.equal(await mode.inputValue(),'workspace');assert.deepEqual(JSON.parse(await raw.inputValue()),['--threads','4','--elastic-experts']);
   await mode.selectOption('headroom');await ceiling.fill('256');await page.locator('[data-language-select]').selectOption('en');assert.equal(await mode.inputValue(),'headroom');assert.equal(await ceiling.inputValue(),'256');
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:require('node:path').join(process.env.SCREENSHOT_DIR,'elastic-desktop.png'),fullPage:true});
   await page.setViewportSize({width:390,height:900});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
