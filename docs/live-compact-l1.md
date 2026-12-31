@@ -20,6 +20,8 @@ Live Compact L1 适合工具会返回长篇构建日志或重复源码的编程�
 
 自动补回每条连续历史最多两次，不直接读磁盘、不执行编辑，也不为补回单独发模型请求。模型主动回查原文则可能增加推理轮次，每次外部请求最多三轮。工作集不足或原文已被淘汰时，模型可能拿不到所需证据。
 
+在 Linux 上，请使用主面板的「生成并启动」。手动导出的脚本、在导出窗口启动的版本和 systemd 服务直接运行推理引擎，不会加载控制台网关。
+
 ### 何时应跳过
 
 - 短日志可能更慢。精读、逐字引用和跨段核对建议直传全文。设置请求头 `X-KVMem-L1: off` 可跳过当前请求。若会话里只剩摘要，请新建会话并重新提供原文。
@@ -34,6 +36,8 @@ Live Compact L1 适合工具会返回长篇构建日志或重复源码的编程�
 ## English
 
 Enable **Live Compact · L1 tool output compaction** on the console's Plugins tab and restart the model service. The optional local Python gateway keeps the original service port. Start with the budget guard on. L1 stores large tool results in memory and offers previews plus on-demand reads. Eviction and service restarts can remove originals.
+
+On Linux, use **Generate and start** on the main panel. Manually exported scripts, versions started from the export dialog and systemd services run the worker without the console gateway.
 
 The following console parameters are booleans. L1 and all recovery options default to off. The budget guard defaults to on.
 

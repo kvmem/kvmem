@@ -3922,6 +3922,11 @@
     const user=make('input',{type:'text','data-export-user':''});user.value=info.runtime_user||'';userLabel.append(user);userLabel.hidden=true;scope.onchange=()=>{userLabel.hidden=scope.value!=='system';user.required=scope.value==='system';};
     const secretLabel=make('label',{class:'l-field'}),store=make('input',{type:'checkbox','data-export-store-key':''});secretLabel.append(store,make('span',{},tr('将 API 密钥保存到本机私有文件，供后台启动使用','Save the API key to a private local file for background startup')));secretLabel.hidden=!launchData().parameters.ApiKey;
     const note=make('p',{class:'l-muted'},tr('每次生成保留独立版本，可直接在终端运行。服务文件同时生成；安装、启动和开机自启分别操作。','Each export preserves a separate version that can run from a terminal. A service file is included; installation, startup and boot activation are separate actions.'));
+    if(launchData().parameters.PluginLiveCompact){
+      note.textContent=tr(
+        '单独导出的脚本、此处启动的版本和 systemd 服务仅运行推理引擎，不加载 Live Compact。使用插件时，请返回主面板点击“生成并启动”。',
+        'Manually exported scripts, versions started here and systemd services run the worker without Live Compact. To use the plugin, choose Generate and start on the main panel.');
+    }
     const row=make('div',{class:'l-actions'}),generate=make('button',{type:'button',class:'s-button l-primary','data-export-generate':''},tr('生成文件','Generate files')),start=make('button',{type:'button',class:'s-button',disabled:'','data-export-start':''},tr('启动此版本','Start this version'));
     const register=make('button',{type:'button',class:'s-button',disabled:'','data-export-register':''},tr('登记后台服务','Register background service'));
     const result=make('pre',{class:'l-result','data-export-result':'',role:'status'});row.append(generate,start,register);form.append(heading,nameLabel,scopeLabel,userLabel,secretLabel,note,row,result);dialog.append(form);root.append(dialog);
