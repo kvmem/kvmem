@@ -1064,6 +1064,13 @@ Mini across RTX 3080 Ti (CUDA `sm_86`, 16 GB) and AMD RX 7800M (HIP `gfx1101`,
 12 GB). External Gemma 4 assistant MTP remains disabled by the KVMem startup
 check and health inspection on this revision.
 
+Windows HIP runtime checks on the released `v0.20.poly2` package (`v0.2.20-poly.13`,
+RX 7000 `hip_archs` gfx1100/gfx1101/gfx1102/gfx1151, used unmodified) covered
+Qwen4-35B-A3B (`qwen4exp`) on a gfx1102 RX 7650 GRE (8 GB): 64K/128K cold prefill
+and decode, a 172K single-shot prefill with correct recall, and embedded MTP
+with the BELL decode switches; see the
+[gfx1102 HIP validation record](benchmarks/polystrata-poly13-hip-gfx1102-rx7650gre-20261230.md).
+
 For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in the
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE
 --window 4` and the managed launch flags. Use FP16, FP8 (CUDA) or Q8_0 target KV.
