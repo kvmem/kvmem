@@ -272,6 +272,14 @@ private:
     bool native_contract_supported() const;
     void run_native_transaction(const std::vector<uint32_t> & selected, NativePurpose purpose);
     void apply_native_selection(const llama_kvmem_selection & selection);
+    // Attention cells retain the global owner's positions. Only these
+    // (layer, owner) pairs hold another block's packed KV on the device.
+    struct LayerwiseOverride {
+        uint32_t layer, owner, source;
+    };
+    std::vector<LayerwiseOverride> layerwise_overrides_;
+    void write_layerwise_blocks(const std::vector<LayerwiseOverride> & entries, bool originals);
+    void restore_layerwise_before(uint32_t end);
     void apply_layerwise_recall(const std::vector<uint32_t> & global_selected);
     void restore_attached(const kvmem::NativeResidencyPlan & plan);
     bool packed_complete(uint32_t id, uint32_t tokens) const;

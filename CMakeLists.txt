@@ -412,6 +412,9 @@ if (KVMEM_BUILD_LLAMA)
             find_package(CUDAToolkit REQUIRED)
             target_link_libraries(kvmem-mtp-kv-test PRIVATE CUDA::cudart)
             target_compile_definitions(kvmem-mtp-kv-test PRIVATE KVMEM_TEST_CUDA)
+            # Uses KVMEM_TEST_MODEL to compare actual device K/V across retrievals.
+            add_test(NAME kvmem-layerwise-residency-test COMMAND kvmem-mtp-kv-test --layerwise)
+            set_tests_properties(kvmem-layerwise-residency-test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
 
             # Exercise the same transfer buffers without loading a model.
             add_executable(kvmem-cuda-scratch-test tests/cuda-scratch-test.cpp)
