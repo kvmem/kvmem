@@ -60,6 +60,30 @@ class BackendLaunch(unittest.TestCase):
         self.last_stderr = err.getvalue()
         return json.loads(out.getvalue()) if dry else captured
 
+    def test_split_model_keeps_sibling_links_in_worker_args(self):
+        root = Path(self.directory.name).resolve()
+        links = root / "linked model"
+        links.mkdir()
+        first = links / "model-00001-of-00002.gguf"
+        second = links / "model-00002-of-00002.gguf"
+        shared = root / "shared.gguf"
+        shared.touch()
+        try:
+            first.symlink_to(root / "model.gguf")
+            second.symlink_to(shared)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Creating symlinks requires Windows Developer Mode")
+            raise
+
+        with contextlib.chdir(root):
+            self.args[self.args.index("--model") + 1] = str(first.relative_to(root))
+            argv = self.invoke(["--gpu", "GPU-12345678"])["args"]
+        model = Path(argv[argv.index("--model") + 1])
+        self.assertEqual(model, first)
+        sibling = model.with_name(model.name.replace("00001", "00002"))
+        self.assertTrue(sibling.samefile(shared))
+
     def test_query_peak_percent_handoff(self):
         base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
                 "--draft-method", "none", "--kv-type", "q8_0"]

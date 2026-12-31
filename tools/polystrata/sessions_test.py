@@ -20,8 +20,9 @@ def main():
                         default="switch")
     parser.add_argument("--mtp-drafts",type=int,choices=range(4),default=0)
     args = parser.parse_args()
-    for name in ("source","worker","model","tokenizer","out"):
-        setattr(args,name,getattr(args,name).resolve())
+    args.model = args.model.absolute()
+    for name in ("source", "worker", "tokenizer", "out"):
+        setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True,exist_ok=True)
     sys.path[:0] = [str(args.source),str(args.source/"tools")]
     from strata_tokenizer import Tokenizer
