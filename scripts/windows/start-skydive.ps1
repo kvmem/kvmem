@@ -143,8 +143,8 @@ if ($DryRun) {
 try {
     if (!(Test-Path -LiteralPath $kvdiveExe -PathType Leaf)) {
         throw (Msg `
-            "未找到 Skydive 桌面代理程序：$kvdiveExe。请先解压完整安装包。" `
-            "Skydive desktop agent binary not found: $kvdiveExe. Extract the complete KVMem package first.")
+            "未找到 Fly 桌面代理程序：$kvdiveExe。请先解压完整安装包。" `
+            "Fly desktop agent binary not found: $kvdiveExe. Extract the complete KVMem package first.")
     }
 
     # For --check, doctor, or --mcp, apply env and invoke directly without interactive prompts.
@@ -156,7 +156,7 @@ try {
         exit $LASTEXITCODE
     }
 
-    Write-Host (Msg '=== KVMem Skydive 模式 · 本地语音桌面助手 ===' '=== KVMem Skydive Mode · Local Voice Desktop Agent ===') -ForegroundColor Cyan
+    Write-Host (Msg '=== KVMem Fly 模式 · 本地语音桌面助手 ===' '=== KVMem Fly Mode · Local Voice Desktop Agent ===') -ForegroundColor Cyan
     Write-Host ("  KVMEM_URL        : $kvmemUrl")
     Write-Host ("  DIVE_AUDIO_DIR   : $audioDir")
     Write-Host ("  DIVE_CONFIRM_GATE: $($launchEnv.DIVE_CONFIRM_GATE)")
@@ -171,17 +171,17 @@ try {
             "检测到安全授权尚未开启（allowDesktopApps=$allowApps, allowSystemInput=$allowInput）。" `
             "Desktop automation consent is not enabled yet (allowDesktopApps=$allowApps, allowSystemInput=$allowInput).") -ForegroundColor Yellow
         Write-Host (Msg `
-            "Skydive 语音桌面控制需要在 $settingsPath 中明确开启 allowDesktopApps: true 与 allowSystemInput: true。" `
-            "Skydive requires allowDesktopApps: true and allowSystemInput: true in $settingsPath.")
+            "Fly 语音桌面控制需要在 $settingsPath 中明确开启 allowDesktopApps: true 与 allowSystemInput: true。" `
+            "Fly Mode requires allowDesktopApps: true and allowSystemInput: true in $settingsPath.")
         if ($NonInteractive) {
             throw (Msg `
-                '非交互模式下缺少安全授权，请在控制台「Skydive 模式」页签或 KV-Dive.settings.json 中开启授权。' `
-                'Consent missing in non-interactive mode. Enable consent in the Console Skydive tab or KV-Dive.settings.json.')
+                '非交互模式下缺少安全授权，请在控制台「Fly 模式」页签或 KV-Dive.settings.json 中开启授权。' `
+                'Consent missing in non-interactive mode. Enable consent in the Console Fly Mode tab or KV-Dive.settings.json.')
         }
         $ans = Read-Host (Msg '是否现在写入授权并继续启动？(Y/N)' 'Enable both permissions and continue now? (Y/N)')
         if ($ans -notmatch '^(?i)y(?:es)?$') {
-            Write-Host (Msg '已取消启动。你也可以在 KVMem 控制台的「Skydive 模式」页面进行授权配置。' `
-                            'Launch cancelled. You can also configure consent in the KVMem Console Skydive tab.')
+            Write-Host (Msg '已取消启动。你也可以在 KVMem 控制台的「Fly 模式」页面进行授权配置。' `
+                            'Launch cancelled. You can also configure consent in the KVMem Console Fly Mode tab.')
             exit 0
         }
         $targetWrite = $pkgSettings
@@ -241,8 +241,8 @@ try {
             }
             Write-Host (Msg '本地语音组件安装完成！' 'Local voice assets installed successfully!') -ForegroundColor Green
         } else {
-            Write-Host (Msg '已取消语音启动。可使用 -Mode chat 启动文字浮窗模式，或在控制台「Skydive 模式」一键安装。' `
-                            'Cancelled voice launch. Use -Mode chat for Text HUD mode, or install from the Console Skydive tab.')
+            Write-Host (Msg '已取消语音启动。可使用 -Mode chat 启动文字浮窗模式，或在控制台「Fly 模式」一键安装。' `
+                            'Cancelled voice launch. Use -Mode chat for Text HUD mode, or install from the Console Fly Mode tab.')
             exit 0
         }
     }
@@ -257,10 +257,10 @@ try {
     }
     if (-not $kvmemUp) {
         Write-Host (Msg `
-            "提示：未检测到 $kvmemUrl 上运行中的 KVMem 推理服务。请先通过 START-HERE-CN.bat 启动模型服务（推荐 PolyStrata · Skydive 语音桌面模板）。" `
-            "Warning: No KVMem inference server responded at $kvmemUrl. Start one via START-HERE-EN.bat first (PolyStrata · Skydive Voice Desktop preset recommended).") -ForegroundColor Yellow
+            "提示：未检测到 $kvmemUrl 上运行中的 KVMem 推理服务。请先通过 START-HERE-CN.bat 启动模型服务（推荐 PolyStrata · Fly 语音桌面模板）。" `
+            "Warning: No KVMem inference server responded at $kvmemUrl. Start one via START-HERE-EN.bat first (PolyStrata · Fly Voice Desktop preset recommended).") -ForegroundColor Yellow
         if (-not $NonInteractive) {
-            $cont = Read-Host (Msg '仍要继续启动 Skydive 模式吗？(Y/N)' 'Launch Skydive Mode anyway? (Y/N)')
+            $cont = Read-Host (Msg '仍要继续启动 Fly 模式吗？(Y/N)' 'Launch Fly Mode anyway? (Y/N)')
             if ($cont -notmatch '^(?i)y(?:es)?$') { exit 0 }
         }
     }

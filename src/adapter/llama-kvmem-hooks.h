@@ -276,10 +276,13 @@ struct llama_kvmem_attention_view {
     bool valid = false;
     std::vector<uint32_t> blocks;
 };
+struct llama_kvmem_layerwise_plan;
 struct llama_kvmem_selection {
     uint64_t epoch = 0;
     uint32_t rows = 0;
     std::vector<uint32_t> blocks;
+    // Immutable per-layer picks from the same scoring pass as the global view.
+    std::shared_ptr<const llama_kvmem_layerwise_plan> layerwise;
 };
 LLAMA_API void llama_kvmem_set_turn_spans(const llama_kvmem_turn_spans & spans);
 LLAMA_API llama_kvmem_attention_view llama_kvmem_get_attention_view();

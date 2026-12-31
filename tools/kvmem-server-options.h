@@ -88,6 +88,10 @@ struct kvmem_server_options : kvmem::CliOptions {
         if (layerwise_limits_set ||
             layerwise_mtp_history != kvmem::LayerwiseMtpHistory::Unspecified)
             throw std::invalid_argument("this llama.cpp worker does not implement layerwise metadata limits or mtp history");
+        if (recall_strategy == kvmem::RecallStrategy::Layerwise &&
+                query_scorer == kvmem::QueryScorer::MeanQCosine)
+            throw std::invalid_argument("--kvmem-recall-strategy layerwise requires --kvmem-query-scorer page-softmax; "
+                                        "use legacy for meanq-cosine");
         kvmem::CliOptions::resolve();
     }
 
