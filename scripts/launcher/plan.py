@@ -161,11 +161,11 @@ def scoring_args(p):
     return recall_args(p) + args
 
 
-def _existing_file(value, label):
+def _existing_file(value, label, *, resolve=True):
     path = Path(value)
     if not value or not path.is_file():
         raise ValueError(f'Missing {label} file: {value}')
-    return str(path.resolve())
+    return str(path.resolve() if resolve else path.absolute())
 
 
 def _speculative(p, supplied):
@@ -234,7 +234,10 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
                     raise ValueError(f'{key} requires a Linux path')
                 if '\x00' in value or '\n' in value or '\r' in value:
                     raise ValueError(f'{key} contains an unsupported control character')
-                if key == 'Python':
+                if key == "Model" and params.get("Backend") == "polystrata":
+                    # PolyStrata derives sibling GGUF names from the supplied path.
+                    params[key] = str(root / value)
+                elif key == "Python":
                     # Keep a virtualenv symlink instead of resolving it to the base interpreter.
                     params[key] = os.path.abspath(os.path.join(str(root), value))
                 else:

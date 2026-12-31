@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify SenseVoice-Small INT8 ASR and voice runtime assets for KVMem Skydive Mode.
+"""Download and verify SenseVoice-Small INT8 ASR and voice runtime assets for KVMem Fly Mode.
 
 Uses only Python standard library modules (plus bundled certifi when present) so it runs
 cleanly under the bundled portable Python 3.12 runtime in isolated mode (-I).
@@ -1482,7 +1482,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target-dir",
         default=None,
-        help="Skydive audio directory (default: <pkg>/tools/kvdive/audio) or sense-voice subdirectory",
+        help="Fly Mode audio directory (default: <pkg>/tools/kvdive/audio) or sense-voice subdirectory",
     )
     parser.add_argument(
         "--source",

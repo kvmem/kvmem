@@ -23,8 +23,9 @@ def main():
     parser.add_argument("--disk-mib",type=int,default=0)
     parser.add_argument("--launcher",type=Path,help="server.py wrapper to test; defaults to this source tree")
     args = parser.parse_args()
-    for name in ("source","worker","model","tokenizer","out"):
-        setattr(args,name,getattr(args,name).resolve())
+    args.model = args.model.absolute()
+    for name in ("source", "worker", "tokenizer", "out"):
+        setattr(args, name, getattr(args, name).resolve())
     if args.launcher: args.launcher=args.launcher.resolve()
     args.out.mkdir(parents=True,exist_ok=True)
     disk_path = (args.out/"native cache with spaces").resolve()

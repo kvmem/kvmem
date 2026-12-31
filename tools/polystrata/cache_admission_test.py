@@ -46,12 +46,37 @@ def main():
         if args.pressure_host_mib is not None and args.pressure_host_mib<=0:
             parser.error('--pressure-host-mib must be positive')
     args.out.mkdir(parents=True,exist_ok=False)
-    config=argparse.Namespace(worker=args.worker.resolve(),model=args.model.resolve(),gpu=args.gpu,
-        scenario='admission',context=131072,threads=8,batch=512,stage=512,swaps=64,
-        whole=True,no_graphs=False,mode='kvmem',budget=4096,reserve=1024,host_mib=16384,
-        sink=64,recent=64,aggregation='mean',verify=True,lrfu=False,history_reuse=True,
-        sessions=2,session_metrics=True,fault=None,profile=False,mtp_drafts=args.mtp_drafts,
-        cache_min_tokens=args.minimum,vram_reserve_mib=512,kv_type='q8_0')
+    config = argparse.Namespace(
+        worker=args.worker.resolve(),
+        model=args.model.absolute(),
+        gpu=args.gpu,
+        scenario="admission",
+        context=131072,
+        threads=8,
+        batch=512,
+        stage=512,
+        swaps=64,
+        whole=True,
+        no_graphs=False,
+        mode="kvmem",
+        budget=4096,
+        reserve=1024,
+        host_mib=16384,
+        sink=64,
+        recent=64,
+        aggregation="mean",
+        verify=True,
+        lrfu=False,
+        history_reuse=True,
+        sessions=2,
+        session_metrics=True,
+        fault=None,
+        profile=False,
+        mtp_drafts=args.mtp_drafts,
+        cache_min_tokens=args.minimum,
+        vram_reserve_mib=512,
+        kv_type="q8_0",
+    )
     config.batch_slots=2 if args.batch_only else 0
     config.ignore_eos=args.mtp_only or args.resident_overlap or args.pressure_host_mib is not None
     if args.pressure_host_mib is not None:config.host_mib=args.pressure_host_mib

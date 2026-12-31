@@ -182,7 +182,8 @@ def main():
     parser.add_argument("--query-mode", choices=("full", "explicit-tail"), default="full")
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
-    for name in ("source", "worker", "model", "tokenizer", "out"):
+    args.model = args.model.absolute()
+    for name in ("source", "worker", "tokenizer", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(args.source))

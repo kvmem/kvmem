@@ -137,15 +137,15 @@
       note:['6 GB+ 通用（Qwen4 等）· 16K 驻留 · 8K 思考上限 · 2K 预留，侧重速度','6 GB+ (Qwen4, etc.) · 16K budget · 8K thinking cap · 2K reserve, prioritizes speed']},
     {id:'polystrata-quality',title:['PolyStrata · 质量档','PolyStrata · Quality'],parameters:{...commonPreset,Backend:'polystrata',Budget:32768,Reserve:4096,SinkTokens:8192,RecentTokens:8192,CacheMinTokens:2048,ThinkingBudget:16384,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:2048,SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,RetainedSessions:4,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512']},
       note:['6 GB+ 通用 · 32K 驻留 · 16K 思考上限 · 8K+8K 首尾保留 · 3 空闲会话，侧重长思考与 Agent 多轮','6 GB+ · 32K budget · 16K thinking cap · 8K sink + 8K recent · 3 idle sessions, better for Agents & long thinking']},
-    {id:'polystrata-skydive',title:['PolyStrata · Skydive 语音桌面','PolyStrata · Skydive Voice Desktop'],
+    {id:'polystrata-skydive',title:['PolyStrata · Fly 语音桌面','PolyStrata · Fly Voice Desktop'],
       parameters:{...commonPreset,Backend:'polystrata',Budget:16384,Reserve:2048,
         ThinkingBudget:4096,ThinkingMode:'on',ReasoningEffort:'medium',KvType:'q8_0',Prefill:1024,
         SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',
         Vision:true,VisionResidency:'cpu',VisionTokens:1024,
         RetainedSessions:8,VramReserveMiB:256,
         WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512','--shared-prefix-mib','512']},
-      note:['Skydive 语音桌面推荐 · 8 会话保留 · 512 MiB 全局静态前缀锚点 · CPU 视觉 · 全双工预填（需多模态 GGUF 与配套 mmproj；未选 mmproj 时可在模板与图像页指定或关闭视觉）',
-        'Skydive Voice Desktop · 8 retained sessions · 512 MiB shared prefix anchor · CPU vision · full-duplex prefill (multimodal GGUF + mmproj; pick mmproj in Templates & vision or disable vision for text-only)']},
+      note:['Fly 语音桌面推荐 · 8 会话保留 · 512 MiB 全局静态前缀锚点 · CPU 视觉 · 全双工预填（需多模态 GGUF 与配套 mmproj；未选 mmproj 时可在模板与图像页指定或关闭视觉）',
+        'Fly Voice Desktop · 8 retained sessions · 512 MiB shared prefix anchor · CPU vision · full-duplex prefill (multimodal GGUF + mmproj; pick mmproj in Templates & vision or disable vision for text-only)']},
     {id:'polystrata-inkling2-16gb',title:['PolyStrata · Inkling 2 Mini · 16GB 加速版','PolyStrata · Inkling 2 Mini · 16GB Fast (dSpark)'],
       parameters:{...commonPreset,Backend:'polystrata',Context:262144,Budget:16384,Reserve:2048,HostMiB:12288,
         KvType:'q8_0',Prefill:1024,ThinkingMode:'on',ThinkingBudget:0,ReasoningEffort:'medium',
@@ -2607,8 +2607,8 @@
         const assetsBox=root.querySelector('[data-vision-assets]');
         if(assetsBox)assetsBox.open=true;
         message(tr(
-          '已套用 Skydive 语音桌面模板（8 会话保留 + CPU 视觉）。留空 mmproj 时将自动匹配模型同目录唯一的 mmproj GGUF；如未配套或需手动指定，请前往「模板与图像 → 图像配套文件」选择，或关闭视觉先以纯文本启动。',
-          'Applied Skydive Voice Desktop preset (8 retained sessions + CPU vision). An adjacent unique mmproj GGUF will be auto-detected; otherwise pick Mmproj under Templates & vision > Vision assets, or disable Vision for text-only startup.'
+          '已套用 Fly 语音桌面模板（8 会话保留 + CPU 视觉）。留空 mmproj 时将自动匹配模型同目录唯一的 mmproj GGUF；如未配套或需手动指定，请前往「模板与图像 → 图像配套文件」选择，或关闭视觉先以纯文本启动。',
+          'Applied Fly Voice Desktop preset (8 retained sessions + CPU vision). An adjacent unique mmproj GGUF will be auto-detected; otherwise pick Mmproj under Templates & vision > Vision assets, or disable Vision for text-only startup.'
         ));
       }else{
         message(tr('模板已填入编辑区，尚未启动。可以撤销本次套用。','Template applied to the draft; no service started. You can undo this change.'));
