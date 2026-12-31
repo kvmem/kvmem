@@ -1,0 +1,349 @@
+diff --git a/terminal/serve/responses.py b/terminal/serve/responses.py
+index f7083071f43b5f4d1d3be70b11ad40b5f8cbf6c6..094df04e3a59e0cc4bdcec1a5476e117aa75da92 100644
+--- a/terminal/serve/responses.py
++++ b/terminal/serve/responses.py
+@@ -859,6 +859,8 @@ class Assembler:
+             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
+             "total_tokens": prompt + n}
+         # #3796 / (a): the markers /v1/chat/completions carries, at the top level of the response object
++        if "thinking_plan" in done:
++            self.response["strata_thinking_budget"] = done["thinking_plan"]
+         if done.get("rejected_tool_calls"):
+             self.response["strata_rejected_tool_calls"] = done["rejected_tool_calls"]
+         if done.get("unread_tool_markup"):
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 853cdd6aef21e2f7aad4c06596f0769733721e8a..6e219f06e4c084f6734abe352fae04f96f3f029b 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8013,6 +8013,54 @@ def budget_tokens(value) -> int | None:
+     return value if value > 0 else None
+ 
+ 
++def answer_room_options(values, enabled=True, reserve=None):
++    if values.get("answer_room") is not None:
++        enabled = values["answer_room"]
++        if not isinstance(enabled, bool):
++            raise ValueError("answer_room: expected a boolean")
++    if values.get("answer_reserve_tokens") is not None:
++        reserve = values["answer_reserve_tokens"]
++        if type(reserve) is not int or reserve < 0:
++            raise ValueError("answer_reserve_tokens: expected a nonnegative integer")
++    return enabled, reserve
++
++
++def thinking_plan(thinking, requested, cap, by_context, enabled, reserve):
++    """Resolve once after context fitting. Keep the decision even after a wrap clears the live budget."""
++    room = 0
++    effective = None
++    if not thinking:
++        reason = "thinking_off"
++    elif not enabled or reserve == 0:
++        reason = "answer_room_disabled"
++    elif reserve is not None:
++        # Zero is the engine's unbounded sentinel. Keep at least one thinking token.
++        room = min(reserve, max(0, cap - 1))
++        reason = "configured_reserve"
++    elif requested and requested < cap:
++        reason = "explicit"
++    elif requested or by_context or cap >= ANSWER_ROOM_MIN_CAP:
++        # Keep #984 for a budget that consumes the entire output, and #16 for short context tails.
++        room = min(max(ANSWER_RESERVE_MIN, cap // 4), cap // 2)
++        reason = "automatic_reserve"
++    else:
++        reason = "short_output"
++    if thinking and (requested or room):
++        effective = min(requested or cap, cap - room)
++        if requested == effective:
++            reason = "explicit"
++        elif not room:
++            reason = "context_limit" if by_context else "output_limit"
++    return {
++        "requested_tokens": requested,
++        "effective_tokens": effective,
++        "max_tokens": cap,
++        "context_limited": by_context,
++        "reserved_tokens": room,
++        "reason": reason,
++    }
++
++
+ def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
+     """Deterministic single-line bottleneck diagnosis for GET /metrics and GET /status.
+ 
+@@ -8247,6 +8295,7 @@ class Service:
+         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
+         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
++        self.answer_reserve_tokens = None
+         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
+         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+@@ -13003,7 +13052,7 @@ class Service:
+                     defaults.pop(key, None)
+             sampling = {**defaults, **req_values}
+         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
+-        budget = self.reasoning_budget(sampling) if thinking else None
++        requested = self.reasoning_budget(sampling)
+         req_sf = validate_script_filter((sampling or {}).get("script_filter"))
+         sf_mode = self.script_filter if req_sf is None else req_sf
+         req_cb = validate_thinking_max_codeblocks((sampling or {}).get("thinking_max_codeblocks"))
+@@ -13015,30 +13064,18 @@ class Service:
+             extra_scripts = _extract_prompt_scripts(sampling)
+             script_guard.begin(sf_mode, script_vocab, ids, extra_allowed=extra_scripts)
+         think_fences, think_fence_carry, wrap_reason = 0, "", ""
+-        # Issue 16: a reply as long as the context has left (no max_tokens, or fit_max_tokens) was cut by the context,
+-        # not by a small cap the client chose, so it gets the answer room however short it is.  Flint in an agent
+-        # had 416 tokens left in a full 32K context, thought through all of them and gave no answer.
+         ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+         by_context = bool(max_new) and ctx > 0 and max_new >= ctx - CTX_SLACK - len(ids)
+-        if (thinking and not budget and self.answer_room and max_new
+-                and (max_new >= ANSWER_ROOM_MIN_CAP or by_context)):
+-            # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
+-            # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
+-            # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
+-            # the answer its quarter of the cap (the budget's wrap-up: a short closing sentence, </think>, the answer).
+-            # A request with a budget of its own, or one that asked for fewer than ANSWER_ROOM_MIN_CAP tokens, is left
+-            # as it was.
+-            budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+-            if max_new <= 32768: print(f"[strata] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
+-                  "(\"answer_room\": false in the config turns this off)", flush=True)
+-        if budget and max_new and max_new > 0:
+-            # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
+-            # it has no answer.  Close the thinking early enough to leave room for one.
+-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+-            if budget > max_new - reserve:
+-                print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
+-                      f"the answer (budget {budget})", flush=True)
+-                budget = max(1, max_new - reserve)
++        plan = thinking_plan(thinking, requested, max_new, by_context,
++                             *answer_room_options(sampling or {}, self.answer_room, self.answer_reserve_tokens))
++        budget = plan["effective_tokens"]
++        if budget and plan["reserved_tokens"]:
++            if requested and budget < requested:
++                print(f"[strata] thinking capped at {budget} of max_tokens {max_new} to leave room for "
++                      f"the answer (budget {requested})", flush=True)
++            elif not requested and max_new <= 32768:
++                print(f"[strata] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
++                      "(\"answer_room\": false in the config turns this off)", flush=True)
+         opened = self._prompt_opened(ids)
+         if suppress_tools:
+             tools, declared_only, deferred = None, True, False
+@@ -14158,7 +14195,7 @@ class Service:
+                 yield "event", ev
+         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
+                 "timings": timings, "reasoning_tokens": thinking_n,
+-                "reasoning_recoveries": recovery_count}
++                "reasoning_recoveries": recovery_count, "thinking_plan": plan}
+         if timings is not None and hasattr(ids, "kvmem_query"):
+             timings["cache_reuse"] = {k: st[k] for k in ("actual_cached_tokens", "planned_cached_tokens",
+                 "cache_source", "restore_path", "cache_semantics_revision") if k in st}
+@@ -14473,6 +14510,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+             if x.get("timings"):
+                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
++            if "thinking_plan" in x:
++                last["strata_thinking_budget"] = x["thinking_plan"]
+             if x.get("rejected_tool_calls"):
+                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
+             if x.get("unread_tool_markup"):
+@@ -14616,6 +14655,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
+             delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
+                            "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
+                                      "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
++            if "thinking_plan" in x:
++                delta_event["strata_thinking_budget"] = x["thinking_plan"]
+             if x.get("rejected_tool_calls"):
+                 delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
+             if x.get("unread_tool_markup"):
+@@ -16290,6 +16331,7 @@ def make_handler(svc: Service):
+                 if force and use_mcp:
+                     raise ValueError("a forced tool_choice with MCP tools is not supported")
+                 svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
++                answer_room_options(req)
+                 validate_script_filter(req.get("script_filter"))
+                 validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
+                 stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+@@ -16705,6 +16747,7 @@ def make_handler(svc: Service):
+                 req = {**req, "max_output_tokens": svc.shared["max_tokens"]}
+             try:
+                 svc.reasoning_budget(req)                    # a bad value is a 400 before anything is sent
++                answer_room_options(req)
+                 validate_script_filter(req.get("script_filter"))
+                 validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
+             except ValueError as e:
+@@ -16791,6 +16834,7 @@ def make_handler(svc: Service):
+             force = svc.force_text(forced_call(req.get("tool_choice"), None if no_tools else prompt_tools, callable_tools))   # "any" / {"type": "tool", "name": N}
+             max_new = svc.output_limit(req, "max_tokens")                  # 0/-1: the rest of the context
+             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
++            answer_room_options(req)
+             validate_script_filter(req.get("script_filter"))
+             validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
+             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+@@ -17232,6 +17276,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+     budget = over["reasoning_budget_tokens"] if "reasoning_budget_tokens" in over else cfg.get("reasoning_budget_tokens")
+     if budget is not None:
+         budget_tokens(budget)
++    answer_room, answer_reserve = answer_room_options(cfg)
+     sf_mode = validate_script_filter(over["script_filter"] if "script_filter" in over else cfg.get("script_filter"))
+     if sf_mode is None:
+         sf_mode = "off"
+@@ -17302,7 +17347,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
+         # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families;
+         # strata-poly models use their declared arch (e.g. qwen4exp, inkling2_loop) or keep their own defaults
+         "model_arch": cfg.get("arch") if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
+-        "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
++        "answer_room": answer_room,
++        "answer_reserve_tokens": answer_reserve,
+     }
+ 
+ 
+@@ -18042,7 +18088,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         svc.model_arch = None
+     elif poly_engine(cfg):                              # strata-poly models: apply Qwen4 / Inkling 2 Mini card defaults when detected
+         svc.model_arch = cfg.get("arch") or ("qwen4exp" if svc.qwen4 else "inkling2_loop" if svc.call_format == "inkling" else None)
+-    svc.answer_room = cfg.get("answer_room") is not False
+     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
+         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
+diff --git a/terminal/serve/server_parts/anthropic_api.py b/terminal/serve/server_parts/anthropic_api.py
+index 10157abfd6f5bda5deedc63301cc5e6a26f8d6c1..214eef55bd8486dd8481de0e18057683e43b0924 100644
+--- a/terminal/serve/server_parts/anthropic_api.py
++++ b/terminal/serve/server_parts/anthropic_api.py
+@@ -33,6 +33,8 @@ def anthropic_collect(events) -> dict:
+             msg["stop_reason"] = e["delta"]["stop_reason"]
+             msg["stop_sequence"] = e["delta"].get("stop_sequence")
+             msg["usage"].update(e["usage"])
++            if "strata_thinking_budget" in e:
++                msg["strata_thinking_budget"] = e["strata_thinking_budget"]
+             if e.get("strata_rejected_tool_calls"):
+                 msg["strata_rejected_tool_calls"] = e["strata_rejected_tool_calls"]
+             if e.get("strata_unread_tool_markup"):
+diff --git a/terminal/serve/server_parts/openai_api.py b/terminal/serve/server_parts/openai_api.py
+index c7869b7de96ea8cee0acd908887ac4e16b027769..c88d2c73a4b5fd32107aee7007ace50699c224dc 100644
+--- a/terminal/serve/server_parts/openai_api.py
++++ b/terminal/serve/server_parts/openai_api.py
+@@ -204,6 +204,8 @@ def openai_collect(chunks) -> dict:
+             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
+     if last.get("timings"):
+         out["timings"] = last["timings"]
++    if "strata_thinking_budget" in last:
++        out["strata_thinking_budget"] = last["strata_thinking_budget"]
+     if last.get("strata_rejected_tool_calls"):
+         out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]
+     if last.get("strata_unread_tool_markup"):
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index d1d35d8979ea824039ae5d9f288999349a5c2417..4555e8a61f660535dfb8b993356fe6360aff15b4 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -5596,6 +5596,111 @@ class ThinkingBudget(unittest.TestCase):
+         self.assertIn("answering: 10 of max 6400 tokens", lines[1])
+         self.assertIn("thinking: 10 of max 6400 tokens", lines[2])
+ 
++    def test_explicit_budget_that_fits_survives_the_automatic_reserve(self):
++        for options in ({}, {"answer_room": False}):
++            code, body = self.openai(max_tokens=300, reasoning_budget_tokens=250, **options)
++            self.assertEqual(code, 200, body)
++            plan = body["strata_thinking_budget"]
++            self.assertEqual(plan["requested_tokens"], 250)
++            self.assertEqual(plan["effective_tokens"], 250)
++            self.assertEqual(plan["reserved_tokens"], 0)
++            self.assertEqual(plan["reason"], "explicit")
++            self.assertEqual(body["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT)
++
++    def test_disabled_room_still_obeys_output_and_context_limits(self):
++        from serve.server import model_settings
++
++        self.svc.apply_settings(model_settings({"answer_room": False}))
++        code, body = self.openai(max_tokens=300, reasoning_budget_tokens=5000)
++        self.assertEqual(code, 200, body)
++        plan = body["strata_thinking_budget"]
++        self.assertEqual((plan["effective_tokens"], plan["reason"]), (300, "output_limit"))
++        self.assertEqual(body["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT)
++        self.engine.max_context = 900
++        code, body = self.openai(max_tokens=0, thinking_budget=5000)
++        self.assertEqual(code, 200, body)
++        plan = body["strata_thinking_budget"]
++        room = 900 - CTX_SLACK - body["usage"]["prompt_tokens"]
++        self.assertEqual(plan["effective_tokens"], room)
++        self.assertEqual(plan["reason"], "context_limit")
++        self.assertTrue(plan["context_limited"])
++
++    def test_configured_room_and_request_precedence(self):
++        from serve.server import model_settings
++
++        self.svc.apply_settings(model_settings({"answer_reserve_tokens": 200}))
++        for options, expected in [
++            ({}, 100),
++            ({"reasoning_budget_tokens": 250}, 100),
++            ({"reasoning_budget_tokens": 50}, 50),
++            ({"answer_reserve_tokens": 0}, None),
++            ({"answer_room": False, "reasoning_budget_tokens": 250}, 250),
++            ({"answer_reserve_tokens": 1000}, 1),
++        ]:
++            code, body = self.openai(max_tokens=300, **options)
++            self.assertEqual(code, 200, body)
++            self.assertEqual(body["strata_thinking_budget"]["effective_tokens"], expected)
++            self.assertLessEqual(body["usage"]["completion_tokens"], 300)
++        self.svc.apply_settings(model_settings({}))
++        _, body = self.openai(max_tokens=300)
++        self.assertEqual(body["strata_thinking_budget"]["reason"], "short_output")
++        self.engine.max_context = 8192
++        _, body = self.openai(max_tokens=6144)
++        self.assertEqual(body["strata_thinking_budget"]["effective_tokens"], 4608)
++        _, body = self.openai(max_tokens=6144, reasoning_budget_tokens=5000)
++        self.assertEqual(body["strata_thinking_budget"]["effective_tokens"], 5000)
++        _, body = self.openai(max_tokens=6144, reasoning_budget_tokens=8192)
++        self.assertEqual(body["strata_thinking_budget"]["effective_tokens"], 4608)
++        self.assertEqual(body["strata_thinking_budget"]["reason"], "automatic_reserve")
++        _, body = self.openai(max_tokens=6144, reasoning_budget_tokens=8192, answer_room=False)
++        self.assertEqual(body["strata_thinking_budget"]["effective_tokens"], 6144)
++        _, body = self.openai(max_tokens=1, reasoning_effort="none", answer_reserve_tokens=1)
++        self.assertEqual(body["strata_thinking_budget"]["reason"], "thinking_off")
++
++    def test_budget_metadata_across_http_dialects(self):
++        messages = [{"role": "user", "content": "2+2?"}]
++        for endpoint, payload in [
++            ("chat/completions", {"messages": messages, "max_tokens": 300}),
++            ("responses", {"input": "2+2?", "max_output_tokens": 300}),
++            ("messages", {"messages": messages, "max_tokens": 300, "thinking": {"type": "enabled"}}),
++        ]:
++            for stream in (False, True):
++                with self.subTest(endpoint=endpoint, stream=stream):
++                    req = dict(
++                        payload, model="m", reasoning_budget_tokens=250, answer_reserve_tokens=200, stream=stream
++                    )
++                    if endpoint == "chat/completions" and stream:
++                        req["stream_options"] = {"include_usage": True}
++                    code, body = self.post("/v1/" + endpoint, req)
++                    self.assertEqual(code, 200, body)
++                    if stream:
++                        events = [
++                            json.loads(line[6:])
++                            for line in body.splitlines()
++                            if line.startswith("data: ") and line != "data: [DONE]"
++                        ]
++                        plans = [
++                            e.get("response", e)["strata_thinking_budget"]
++                            for e in events
++                            if "strata_thinking_budget" in e.get("response", e)
++                        ]
++                        self.assertEqual(len(plans), 1)
++                        plan = plans[0]
++                    else:
++                        plan = body["strata_thinking_budget"]
++                    self.assertEqual(plan["effective_tokens"], 100)
++                    self.assertEqual(plan["reserved_tokens"], 200)
++                    self.assertEqual(plan["reason"], "configured_reserve")
++            for invalid in (
++                {"answer_room": 0},
++                {"answer_reserve_tokens": True},
++                {"answer_reserve_tokens": -1},
++                {"answer_reserve_tokens": 1.5},
++            ):
++                code, body = self.post("/v1/" + endpoint, dict(payload, model="m", stream=True, **invalid))
++                self.assertEqual(code, 400, body)
++                self.assertIn(next(iter(invalid)), str(body))
++
+     def test_a_budget_above_max_tokens_is_capped_to_leave_room_for_the_answer(self):
+         """#984: max_tokens 300 and a budget of 5000 never fired: the reply ended while still thinking.  The thinking
+         is closed at max_tokens less the answer's reserve (max 512 or a quarter, at most half), with one log line."""

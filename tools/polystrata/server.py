@@ -265,6 +265,16 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--thinking-mode", choices=("default", "on", "off"), default="default")
     parser.add_argument("--thinking-budget", type=int)
+    parser.add_argument(
+        "--answer-room",
+        action=argparse.BooleanOptionalAction,
+        help="Reserve space for an answer when thinking (default automatic)",
+    )
+    parser.add_argument(
+        "--answer-reserve-tokens",
+        type=int,
+        help="Fixed space for closing reasoning and answering (0 disables the reserve)",
+    )
     parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction,
                         help="Replay assistant reasoning in subsequent prompts (default off for Qwen4, on otherwise)")
@@ -505,6 +515,8 @@ def main():
             parser.error('PolyStrata Layerwise requires F16, Q8_0, NVFP4 or SealKV and at least three reserve pages')
     if args.thinking_budget is not None and not 0 <= args.thinking_budget <= 2147483647:
         parser.error("thinking budget must be a nonnegative integer")
+    if args.answer_reserve_tokens is not None and args.answer_reserve_tokens < 0:
+        parser.error("answer reserve must be a nonnegative integer")
     if (args.thinking_mode == "off" and args.reasoning_effort not in (None, "none")) or \
             (args.thinking_mode == "on" and args.reasoning_effort == "none"):
         parser.error("thinking mode conflicts with reasoning effort")
@@ -960,6 +972,10 @@ def main():
             effort = "high" if effort in ("xhigh", "max") else "low"
     if effort is not None: config["reasoning_effort"] = effort
     if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
+    if args.answer_room is not None:
+        config["answer_room"] = args.answer_room
+    if args.answer_reserve_tokens is not None:
+        config["answer_reserve_tokens"] = args.answer_reserve_tokens
     config["preserve_thinking"] = (model_arch != "qwen4exp" if args.preserve_thinking is None
                                    else args.preserve_thinking)
     config["reasoning_close_retry"] = args.reasoning_close_retry
