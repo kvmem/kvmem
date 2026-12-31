@@ -59,7 +59,7 @@ static void check(bool condition, const char * msg) {
 static void exercise(const llama_model & model, bool unified) {
     ggml_sealkv_ctx ctx;
     llama_memory_hybrid mem(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false, 512, 0, LLAMA_SWA_TYPE_NONE,
-                            GGML_TYPE_F32, GGML_TYPE_F32, 2, 2, 1, false, unified);
+                            GGML_TYPE_F32, GGML_TYPE_F32, 2, 2, 1, /*rs_replay*/ false, false, unified);
     auto & kv = *mem.get_mem_attn();
     auto & rec = *mem.get_mem_recr();
     sealkv_test_access::attach(kv, ctx);
@@ -115,7 +115,7 @@ static void exercise(const llama_model & model, bool unified) {
 static void exercise_ring(const llama_model & model, bool unified) {
     ggml_sealkv_ctx ctx;
     llama_memory_hybrid mem(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false, 512, 0, LLAMA_SWA_TYPE_NONE,
-                            GGML_TYPE_F32, GGML_TYPE_F32, 2, 2, 0, false, unified);
+                            GGML_TYPE_F32, GGML_TYPE_F32, 2, 2, 0, /*rs_replay*/ false, false, unified);
     auto & kv = *mem.get_mem_attn();
     sealkv_test_access::attach(kv, ctx);
     sealkv_test_access::append(kv, 0, 384);
