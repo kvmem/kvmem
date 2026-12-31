@@ -310,6 +310,8 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
 
         session_id = derive_session_id(dict(self.headers.items()), body)
         skydive_reason = self._skydive_passthrough_reason(dict(self.headers.items()), body)
+        if not skydive_reason and self.headers.get("X-KVMem-L1", "").strip().lower() == "off":
+            skydive_reason = "l1-bypass"
         if skydive_reason:
             self._proxy_passthrough(
                 "POST",
@@ -379,15 +381,35 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
                             and t["function"].get("name") == "live_compact_context"
                         )
                     ]
+                    # Only the outgoing copy receives this instruction, never the session prefix.
+                    if len(filtered_tools) < len(ctx["tools"]):
+                        reminder = (
+                            "Internal archive recall is exhausted. Do not call live_compact_context "
+                            "or print tool markup. Use the evidence already returned. "
+                            "Follow the requested answer format. If evidence is insufficient, "
+                            "state the limitation rather than inventing details."
+                        )
+                        if filtered_tools:
+                            reminder += " Other client tools remain available."
+                        upstream_payload["messages"] = [
+                            *ctx["messages"], {"role": "user", "content": reminder}
+                        ]
                     if filtered_tools:
                         upstream_payload["tools"] = filtered_tools
                     else:
                         upstream_payload.pop("tools", None)
+                        upstream_payload.pop("tool_choice", None)
+                        upstream_payload.pop("parallel_tool_calls", None)
                 else:
                     upstream_payload["tools"] = ctx["tools"]
 
-            status, result, ctype = self._call_upstream_json("/v1/chat/completions", upstream_payload, auth_headers)
+            try:
+                status, result, ctype = self._call_upstream_json("/v1/chat/completions", upstream_payload, auth_headers)
+            except (OSError, http.client.HTTPException, ValueError):
+                gateway.runner.on_abort(session_id)
+                raise
             if status != 200 or not isinstance(result, dict):
+                gateway.runner.on_abort(session_id)
                 raw_err = result.encode("utf-8") if isinstance(result, str) else json.dumps(result).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
@@ -433,6 +455,13 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
                         ctx["state"]["failed_once"] = True
                     ctx["internal_round"] += 1
                     continue
+
+            if all_virtual:
+                # A backend may request the private tool even after tool removal.
+                # Never expose its call or keep the incomplete exchange for retries.
+                gateway.runner.on_abort(session_id)
+                self._send_json(502, {"error": {"message": "Internal archive recall could not complete."}})
+                return
 
             usage_summary = summarize_usage(rounds)
             if usage_summary["usage"]:
@@ -553,6 +582,7 @@ class PluginGateway:
                 pass
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
+        self.runner.close()
 
     def probe_props_once(self, auth_headers: dict[str, str] | None = None) -> None:
         if self._probed:

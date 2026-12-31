@@ -209,6 +209,8 @@ RTX 5060 Ti 16 GB · 27B IQ3 模型在有界 Gen Reserve 下的本地实测对�
 
 默认在 `http://127.0.0.1:18200/v1` 提供流式 `/v1/chat/completions` 与 `/v1/responses`（通过 `/v1/models` 查询模型 ID），直连 **OpenCode**、**Cline** 等工具；局域网访问可切换监听 `0.0.0.0` 并配置 API 密钥。详见 [运行指南](docs/multi-backend.md) 与 [后端差异](docs/multi-backend-differences.md)。
 
+[Live Compact L1 内置插件](docs/live-compact-l1.md#中文)可缩短编程 Agent 的长工具日志，支持按需回查原文和实验性的 pytest 失败补回。默认关闭，启用后仍需独立验证代码回归。
+
 ---
 
 <a id="source"></a>

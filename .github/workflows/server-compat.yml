@@ -112,6 +112,9 @@ jobs:
             "tests/test_windows_*hardware.py" \
             tests/test_launcher_export.py \
             tests/test_launcher_process.py
+      - name: Test the opt-in Live Compact gateway and recovery policies
+        working-directory: scripts
+        run: python -m unittest test_plugins_l1 test_failure_evidence test_focused_evidence test_live_compact_retry
       - name: Test native PowerShell launcher
         if: runner.os == 'Windows'
         shell: powershell

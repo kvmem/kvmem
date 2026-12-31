@@ -176,7 +176,7 @@
     return Math.min(rawBlocks, capBlocks) * block;
   }
   // Resource and feature edits belong to each engine; placement and listener stay explicit.
-  const sharedSettings=['Gpu','Port','ListenHost','PluginLiveCompact','PluginLiveCompactBudgetGuard'];
+  const sharedSettings=['Gpu','Port','ListenHost','PluginLiveCompact','PluginLiveCompactBudgetGuard','PluginLiveCompactFailureEvidence','PluginLiveCompactDelayedEvidence','PluginLiveCompactFocusedEvidence'];
   const names={llamacpp:'llama.cpp · Dense',ninfer:'NInfer · Dense',polystrata:'PolyStrata · MoE',radiance:'Radiance · AMD'};
   const modelFormat=b=>info?.backend_capabilities?.[b]?.model_format||(b==='radiance'?'.rad':b==='ninfer'?'.ninfer':'.gguf');
   const groups=[['缓存与历史','Cache & history'],['硬件与加速','Hardware & acceleration'],['多卡设置','Multi-GPU'],['思考设置','Thinking settings'],['模板与图像','Templates & vision'],['服务与并发','Service & concurrency'],['召回策略','Recall policy']];
@@ -3140,8 +3140,17 @@
     const section=make('section',{class:'s-card'}),tabs=make('div',{class:'l-tabs',role:'tablist','aria-label':tr('共性参数分组','Common settings groups')});section.append(tabs);form.append(section);const panels=[];
     const visibleGroups=poly?[...groups,['弹性专家','Elastic experts'],['插件','Plugins']]:[...groups,['插件','Plugins']];
     const pluginsTabIndex=visibleGroups.length-1;
-    if(activeTab>=visibleGroups.length)activeTab=1;
-    visibleGroups.forEach((g,i)=>{const tab=make('button',{type:'button',class:'l-tab',role:'tab',id:'launch-tab-'+i,'aria-selected':String(activeTab===i),'aria-controls':'launch-panel-'+i,...(i===pluginsTabIndex?{'data-plugin-tab':''}:{})},tr(...g));tabs.append(tab);const panel=make('div',{class:'l-panel',id:'launch-panel-'+i,role:'tabpanel','aria-labelledby':tab.id,...(i===pluginsTabIndex?{'data-plugins-panel':''}:{})});panel.hidden=activeTab!==i;const grid=make('div',{class:'l-fields'});panel.append(grid);panels.push(grid);section.append(panel);tab.onclick=()=>{activeTab=i;tabs.querySelectorAll('button').forEach((x,j)=>x.setAttribute('aria-selected',String(i===j)));section.querySelectorAll('.l-panel').forEach((x,j)=>x.hidden=i!==j);};});
+    // Plugins moves when switching to or from a backend with Elastic experts.
+    if(activeTab!=='plugins'&&activeTab>=pluginsTabIndex)activeTab=1;
+    visibleGroups.forEach((g,i)=>{
+      const key=i===pluginsTabIndex?'plugins':i;
+      const tab=make('button',{type:'button',class:'l-tab',role:'tab',id:'launch-tab-'+i,'aria-selected':String(activeTab===key),'aria-controls':'launch-panel-'+i,...(i===pluginsTabIndex?{'data-plugin-tab':''}:{})},tr(...g));
+      tabs.append(tab);
+      const panel=make('div',{class:'l-panel',id:'launch-panel-'+i,role:'tabpanel','aria-labelledby':tab.id,...(i===pluginsTabIndex?{'data-plugins-panel':''}:{})});
+      panel.hidden=activeTab!==key;
+      const grid=make('div',{class:'l-fields'});panel.append(grid);panels.push(grid);section.append(panel);
+      tab.onclick=()=>{activeTab=key;tabs.querySelectorAll('button').forEach((x,j)=>x.setAttribute('aria-selected',String(i===j)));section.querySelectorAll('.l-panel').forEach((x,j)=>x.hidden=i!==j);};
+    });
     const multi=panels[2];multi.classList.add('l-multi-gpu');
     multi.append(make('p',{class:'l-multi-status l-wide','data-multi-gpu-status':'',role:'status','aria-live':'polite'}));
     const orderView=root.querySelector('[data-gpu-order]');if(orderView)multi.append(orderView);
@@ -3663,25 +3672,63 @@
     draftStatus();
   }
   function pluginControls(parent,p){
-    const fallback=[{
-      id:'live-compact',config_key:'PluginLiveCompact',layer:'L1',default_enabled:false,
-      name_zh:'Live Compact · L1 工具结果瘦身',name_en:'Live Compact · L1 tool output compaction',
-      summary_zh:'仅启用 Layer 1 大工具回包外置与影子页按需回查，100% 保持 KVMem 前缀缓存（不启用 L2/L3）。',
-      summary_en:'Layer-1-only large tool-output offloading and shadow-page recall. Preserves KVMem prefix cache (L2/L3 disabled).',
-      detail_zh:'适合 Claude Code / Codex / OpenCode / Cursor 等 Coding Agent 工作流。内置自适应触发（短对话零额外开销）与自动避让（客户端已启用 Live Compact 时自动透传）。',
-      detail_en:'Recommended for coding-agent workflows (Claude Code, Codex, OpenCode, Cursor). Adaptive trigger adds zero overhead on short chats and auto-stands down if the client already runs Live Compact.',
-      options:[{
-        config_key:'PluginLiveCompactBudgetGuard',type:'boolean',default:true,
-        label_zh:'KVMem 预算护栏',label_en:'KVMem budget guard',
-        help_zh:'自动读取 KVMem 历史预算：在预算充裕时仅外置超大工具输出，接近预算上限时提高瘦身灵敏度。',
-        help_en:'Reads KVMem history budget from /props: keeps moderate tool outputs inline while comfortably within budget.',
-      }],
-    }];
+    const fallback=[
+      {
+        "id": "live-compact",
+        "config_key": "PluginLiveCompact",
+        "layer": "L1",
+        "default_enabled": false,
+        "name_zh": "Live Compact · L1 工具结果瘦身",
+        "name_en": "Live Compact · L1 tool output compaction",
+        "summary_zh": "缩短长日志和源码输出，供编程 Agent 按需回查。摘要可能漏掉关键细节。",
+        "summary_en": "Compacts large tool outputs for coding agents. Summaries may omit details. Disable for tasks requiring full text.",
+        "detail_zh": "仅处理聊天补全接口的工具输出。原文临时保存在本地内存中，可能被淘汰。模型每次请求最多内部回查 3 轮，可能漏查、误改代码或在达到上限后仍输出工具调用，未给出答案。节省 Token 不保证提速或保持准确率。通读文档、逐字引用、跨段核对时建议关闭，并在新会话重新提供原文。也可用请求头 X-KVMem-L1: off 跳过本次网关插件处理（含证据保护）。",
+        "detail_en": "For Chat Completions tool output. Originals are kept temporarily in local memory and may be evicted. Up to three internal recall rounds per request may miss evidence, introduce coding errors or end with a tool call instead of an answer. Fewer tokens do not guarantee faster or equally accurate results. For full documents, exact quotes or cross-section checks, disable and resend the original in a fresh session. Use X-KVMem-L1: off to bypass all gateway plugins for one request, including evidence protection.",
+        "options": [
+          {
+            "config_key": "PluginLiveCompactBudgetGuard",
+            "type": "boolean",
+            "default": true,
+            "label_zh": "KVMem 预算护栏",
+            "label_en": "KVMem budget guard",
+            "help_zh": "自动读取 KVMem 历史预算：在预算充裕时仅外置超大工具输出，接近预算上限时提高瘦身灵敏度。",
+            "help_en": "Reads KVMem history budget from /props: keeps moderate tool outputs inline while comfortably within budget."
+          },
+          {
+            "config_key": "PluginLiveCompactFailureEvidence",
+            "type": "boolean",
+            "default": false,
+            "label_zh": "测试失败后补回证据（实验性）",
+            "label_en": "Restore evidence on test failure (experimental)",
+            "help_zh": "已有压缩记录时，从当前会话中提取 pytest 失败信息、测试断言和相关 Python 源码。最多补回两次。片段可能过时或无关，编辑前请核对当前文件。短日志可能更慢，修好目标用例后也可能引入回归。",
+            "help_en": "After compaction, surface pytest failures, assertions and related Python excerpts from this session, at most twice. Snippets can be stale or unrelated. Verify before editing. Short logs can be slower. Run independent regression tests."
+          },
+          {
+            "config_key": "PluginLiveCompactDelayedEvidence",
+            "type": "boolean",
+            "default": false,
+            "label_zh": "补回时等待重复查找失败（B）",
+            "label_en": "Wait for repeated lookup failures (B)",
+            "help_zh": "仅在开启自动补回后生效。查找多轮落空时再提示，优先保留断言和未定义名称。对部分任务可能延缓修复。",
+            "help_en": "Only with evidence recovery. Wait for misses across multiple turns and prioritize assertion mismatches and unresolved names. May delay a fix."
+          },
+          {
+            "config_key": "PluginLiveCompactFocusedEvidence",
+            "type": "boolean",
+            "default": false,
+            "label_zh": "按需补回（B 精简版，实验性）",
+            "label_en": "Selective evidence (experimental)",
+            "help_zh": "需开启自动补回和 B。只统计整轮落空，同一表达式跨三轮搜索落空或空替换被拒时可补充提示。遇到同名类的身份断言时沿用 B。只使用当前会话资料，可能错过有效线索、重复搜索或令代码回归。短日志未必提速，提交前应独立复测。",
+            "help_en": "Requires recovery and B. Checks fully missed turns, repeated searches and rejected empty edits. Class identity assertions keep B behavior. Session excerpts can mislead or delay repairs. Check regressions independently."
+          }
+        ]
+      }
+    ];
     const catalog=Array.isArray(info?.plugins_catalog)&&info.plugins_catalog.length?info.plugins_catalog:fallback;
     parent.classList.add('l-plugins-panel');
     parent.append(make('p',{class:'l-muted l-wide'},tr(
-      '插件默认全部关闭，对推理引擎零侵入。开启后控制台自动在当前服务端口前挂载纯 Python 插件网关，兼容全部推理后端与外部 OpenAI 客户端。',
-      'All plugins are off by default with zero backend impact. Enabling a plugin mounts a pure-Python gateway on the configured service port across all backends and OpenAI clients.')));
+      '插件默认关闭。开启后，控制台在服务端口前运行本地 Python 网关。更改设置后请重新启动模型服务。',
+      'Plugins are off by default. Enabling one adds a local Python gateway. Restart the model service after changing settings.')));
     const list=make('div',{class:'l-plugin-list l-wide','data-plugin-list':''});
     parent.append(list);
     for(const item of catalog){
@@ -3710,6 +3757,7 @@
           optInput.dataset.explicitBoolean='true';
           optInput.checked=typeof p[opt.config_key]==='boolean'?p[opt.config_key]:Boolean(opt.default);
           const optText=make('span',{},tr(opt.label_zh,opt.label_en));
+          optInput.addEventListener('change',()=>syncCard());
           optLabel.append(optInput,optText);
           if(opt.help_zh||opt.help_en)help(optLabel,tr(opt.label_zh,opt.label_en),tr(opt.help_zh||'',opt.help_en||''),optInput);
           optsWrap.append(optLabel);
@@ -3721,8 +3769,13 @@
         const on=checkbox.checked;
         card.dataset.enabled=String(on);
         stateBadge.textContent=on?tr('已开启','Enabled'):tr('默认关闭','Off');
+        const checked=key=>childControls.some(el=>el.dataset.param===key&&el.checked);
+        const evidence=checked('PluginLiveCompactFailureEvidence');
+        const delayed=evidence&&checked('PluginLiveCompactDelayedEvidence');
         for(const child of childControls){
-          child.disabled=configurationLocked()||!on;
+          child.disabled=configurationLocked()||!on||
+            (child.dataset.param==='PluginLiveCompactDelayedEvidence'&&!evidence)||
+            (child.dataset.param==='PluginLiveCompactFocusedEvidence'&&!delayed);
         }
       };
       checkbox.addEventListener('change',syncCard);

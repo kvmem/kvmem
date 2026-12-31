@@ -536,6 +536,7 @@ class TestKVMemPluginsL1(unittest.TestCase):
 
         # 2) Mock upstream supporting OPTIONS, mixed parallel tool calls, final-round tool strip,
         #    active-L1 synthetic SSE, malformed args, and concurrent requests.
+        final_messages = []
         round_tools_seen: list[list[str]] = []
 
         def handler(body):
@@ -546,6 +547,7 @@ class TestKVMemPluginsL1(unittest.TestCase):
 
             if tag == "FINAL_ROUND_TEST":
                 round_tools_seen.append(tool_names)
+                final_messages.append(msgs[-1].get("content") or "")
                 if "live_compact_context" in tool_names:
                     return {
                         "id": "cmpl-loop",
@@ -646,6 +648,8 @@ class TestKVMemPluginsL1(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertEqual(resp["choices"][0]["message"]["content"], "Final answer without virtual tool")
+            self.assertIn("archive recall is exhausted", final_messages[-1])
+            self.assertFalse(any("archive recall is exhausted" in x for x in final_messages[:-1]))
             self.assertEqual(len(round_tools_seen), 4)  # rounds 0, 1, 2 had virtual tool; round 3 stripped it
             self.assertIn("live_compact_context", round_tools_seen[0])
             self.assertNotIn("live_compact_context", round_tools_seen[-1])
@@ -784,6 +788,14 @@ class TestKVMemPluginsL1(unittest.TestCase):
             self.assertEqual(r1.get("status"), "ok")
             self.assertEqual(seen[-1]["messages"][1]["content"], huge_tool)
             self.assertNotIn("tools", seen[-1])
+
+            raw = {"model": "qwen4", "messages": [{"role": "tool", "name": "bash",
+                   "tool_call_id": "doc", "content": huge_tool}]}
+            code, headers, _ = _http_json(base + "/v1/chat/completions", method="POST",
+                                         payload=raw, headers={"X-KVMem-L1": "OFF"})
+            self.assertEqual(code, 200)
+            self.assertEqual(headers.get("X-KVMem-Plugin-Mode"), "l1-bypass")
+            self.assertEqual(seen[-1], raw)
 
             # 2) kv_pin=True + stream=True must NOT force stream=False (raw SSE passthrough)
             c2, h2, raw_sse = _http_raw(

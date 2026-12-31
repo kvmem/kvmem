@@ -209,6 +209,8 @@ RTX 5060 Ti 16 GB · 27B IQ3 local runs under bounded Gen Reserve ([demo notes](
 
 Streaming `/v1/chat/completions` and `/v1/responses` at `http://127.0.0.1:18200/v1` (model IDs via `/v1/models`) for **OpenCode**, **Cline**, and local agents; set listen host `0.0.0.0` + API key for LAN access. See [Runtime guide](docs/multi-backend.md) and [Backend differences](docs/multi-backend-differences.md).
 
+[Live Compact L1](docs/live-compact-l1.md#english) is an optional console plugin for coding agents with long tool logs. It supports on-demand reads and experimental pytest recovery. Check for regressions before relying on a repair.
+
 ---
 
 <a id="source"></a>

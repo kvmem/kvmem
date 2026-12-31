@@ -3,7 +3,7 @@
 Implements only Layer 1 (Ingress Tool-Output Offload + Shadow Page Recall +
 Adaptive Deferred Tool Registration + Auto Stand-Down). Layer 2 (Local Cut) and
 Layer 3 (Stage Fold) are intentionally omitted so KVMem's Append-Only prefix
-cache stays 100% intact with zero extra LLM summarization latency.
+cache can reuse unchanged history. Model-requested archive recalls add latency.
 
 Zero third-party dependencies (Python stdlib only).
 """
@@ -18,6 +18,17 @@ import re
 import threading
 import time
 from typing import Any
+
+from .failure_evidence import recover
+
+
+def revision(message: Any) -> bytes:
+    """Compare the visible history, independent of hidden reasoning and key order."""
+    if isinstance(message, dict) and message.get("role") == "assistant":
+        keys = ("role", "tool_calls", "content", "name")
+        message = {key: message[key] for key in keys if message.get(key)}
+    raw = json.dumps(message, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.blake2b(raw.encode("utf-8", "replace"), digest_size=16).digest()
 
 
 LIVE_COMPACT_L1_TOOL_SCHEMA: dict[str, Any] = {
@@ -90,16 +101,6 @@ def _coerce_pos_int(value: Any) -> int:
             return 0
     return 0
 
-
-def _prefix_fingerprint(messages: list[dict[str, Any]]) -> str:
-    parts = []
-    for msg in messages[:2]:
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role", ""))
-        raw = extract_text_from_content(msg.get("content"))
-        parts.append(f"{role}:{raw[:256]}:{len(raw)}")
-    return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
 
 _CLIENT_LC_MARKER_RE = re.compile(
     r"\[shadow:(?:ingress|cut|fold):[A-Za-z0-9._-]+\]"
@@ -217,6 +218,9 @@ def derive_session_id(headers: dict[str, str], body: dict[str, Any]) -> str:
     explicit = lower_headers.get("x-session-id") or lower_headers.get("x-kvmem-session")
     if explicit and re.fullmatch(r"[a-zA-Z0-9._-]{3,80}", str(explicit).strip()):
         return str(explicit).strip()
+    owner = body.get("kvmem", {}) if isinstance(body, dict) else {}
+    if isinstance(owner, dict) and isinstance(owner.get("conversation_id"), str) and owner["conversation_id"]:
+        return "owner-" + hashlib.sha256(owner["conversation_id"].encode()).hexdigest()[:24]
     messages = body.get("messages") if isinstance(body, dict) else None
     parts = []
     if isinstance(messages, list):
@@ -676,11 +680,12 @@ class _L1Session:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.synced_client_count = 0
-        self.prefix_fp = ""
+        self.client_revisions: list[bytes] = []
         self.messages: list[dict[str, Any]] = []
         self.tool_call_index: dict[str, dict[str, Any]] = {}
         self.archives: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.archive_bytes = 0
+        self.failure_keys: set[bytes] = set()
         self.seen_recalls: set[str] = set()
         self.repair_query = ""
         self.ingress_offloads = 0
@@ -703,6 +708,9 @@ class LiveCompactL1Plugin:
         kvmem_budget_guard: bool = True,
         adaptive_l1: bool = True,
         enhanced_ingress: bool = True,
+        failure_evidence: bool = False,
+        delayed_evidence: bool = False,
+        focused_evidence: bool = False,
         ingress_min_tokens: int = 1200,
         always_offload_tokens: int = 3500,
         max_sessions: int = 64,
@@ -713,6 +721,11 @@ class LiveCompactL1Plugin:
         self.kvmem_budget_guard = bool(kvmem_budget_guard)
         self.adaptive_l1 = bool(adaptive_l1)
         self.enhanced_ingress = bool(enhanced_ingress)
+        self.failure_evidence = bool(failure_evidence)
+        self.delayed_evidence = self.failure_evidence and bool(delayed_evidence)
+        self.focused_evidence = self.delayed_evidence and bool(focused_evidence)
+        self._evidence_tokens = 0
+        self._evidence_packets = 0
         self.ingress_min_tokens = max(256, int(ingress_min_tokens))
         self.always_offload_tokens = max(self.ingress_min_tokens, int(always_offload_tokens))
         self.max_sessions = max(4, int(max_sessions))
@@ -726,6 +739,15 @@ class LiveCompactL1Plugin:
         self._total_offloads = 0
         self._total_saved_tokens = 0
         self._total_recalls = 0
+
+    def on_stop(self) -> None:
+        """Release all session-local archives when the gateway retires this plugin."""
+        with self._lock:
+            self._sessions.clear()
+
+    def on_abort(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
 
     def on_props(self, props: dict[str, Any]) -> None:
         if not isinstance(props, dict):
@@ -879,19 +901,37 @@ class LiveCompactL1Plugin:
                     "arguments": fn.get("arguments", "{}"),
                 }
 
-    def _sync_client_messages(self, session: _L1Session, client_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        fp = _prefix_fingerprint(client_messages)
-        if len(client_messages) < session.synced_client_count or (session.prefix_fp and fp != session.prefix_fp):
+    def _sync_client_messages(self, session: _L1Session, client_messages: list[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
+        # Every externally visible message participates, including later tool
+        # results. A same-length edit in a branch must invalidate all archives.
+        fingerprints = [revision(m) for m in client_messages]
+        if fingerprints[:session.synced_client_count] != session.client_revisions:
+            # Clients may replace an empty reply with display text before continuing.
+            # Rebuild the history and discard all old archives even then. Retain
+            # only packet deduplication keys when the preceding prefix is identical.
+            end = session.synced_client_count
+            empty_reply_replaced = (
+                end > 1 and len(client_messages) > end
+                and session.client_revisions[-1] == revision({"role": "assistant"})
+                and isinstance(client_messages[end - 1], dict)
+                and client_messages[end - 1].get("role") == "assistant"
+                and not client_messages[end - 1].get("tool_calls")
+                and fingerprints[:end - 1] == session.client_revisions[:-1]
+            )
             session.synced_client_count = 0
             session.messages.clear()
             session.tool_call_index.clear()
             session.archives.clear()
             session.archive_bytes = 0
             session.seen_recalls.clear()
+            if not empty_reply_replaced:
+                session.failure_keys.clear()
             session.repair_query = ""
-        session.prefix_fp = fp
+        session.client_revisions = fingerprints
 
         new_messages = client_messages[session.synced_client_count:]
+        start = len(session.messages)
+        feedback = ""
         ingress_actions: list[dict[str, Any]] = []
 
         for raw_msg in new_messages:
@@ -904,6 +944,10 @@ class LiveCompactL1Plugin:
                 text = extract_text_from_content(msg.get("content"))
                 if text:
                     session.repair_query = text[-12000:]
+                    if re.match(r"(?i)^pytest failed\b", text):
+                        feedback = text
+                    elif feedback:
+                        feedback = ""
             elif role == "assistant":
                 self._index_assistant_tool_calls(session, msg)
             elif role == "tool":
@@ -915,9 +959,11 @@ class LiveCompactL1Plugin:
                 tool_name = call_info["name"]
                 raw_text = extract_text_from_content(msg.get("content"))
                 is_error = bool(msg.get("is_error"))
+                if tool_name in {"test", "pytest", "shell", "bash", "exec_command", "terminal"}:
+                    feedback = raw_text
                 if call_id and raw_text:
                     should_offload, total_tokens = self._should_offload_tool_text(session, tool_name, raw_text, is_error)
-                    if should_offload:
+                    if should_offload and len(raw_text.encode("utf-8", "replace")) <= self.max_archive_bytes_per_session:
                         target = f"ingress:{call_id}"
                         built = self._build_offload_preview(session, target, raw_text, total_tokens, is_error)
                         if built is not None:
@@ -944,6 +990,18 @@ class LiveCompactL1Plugin:
 
             session.messages.append(msg)
 
+        if self.failure_evidence and session.archives and new_messages:
+            available = 565
+            if self.kvmem_budget_guard and self.kvmem_budget:
+                available = min(available, self.kvmem_budget - self.kvmem_reserve - self._session_tokens(session))
+            cost = recover(
+                session, start, feedback, available,
+                delayed=self.delayed_evidence, focused=self.focused_evidence,
+            )
+            if cost:
+                state["evidence_tokens"] = cost
+                self._evidence_tokens += cost
+                self._evidence_packets += 1
         session.synced_client_count = len(client_messages)
         return ingress_actions
 
@@ -956,7 +1014,7 @@ class LiveCompactL1Plugin:
                     session.stand_down_count += 1
                     self._total_stand_downs += 1
                     return {"stand_down": True, "diagnostics": {"mode": "stand-down"}}
-                ingress_actions = self._sync_client_messages(session, ctx["messages"])
+                ingress_actions = self._sync_client_messages(session, ctx["messages"], ctx["state"])
                 ctx["state"]["ingress_actions"] = ingress_actions
 
             # Adaptive L1: before any archive exists there is nothing to recall.
@@ -983,6 +1041,8 @@ class LiveCompactL1Plugin:
                     "ingress_offloads": len(actions),
                     "deferred_tool": False,
                     "archives": len(session.archives),
+                    "failure_evidence": int(bool(ctx["state"].get("evidence_tokens"))),
+                    "evidence_tokens": ctx["state"].get("evidence_tokens", 0),
                 }
             }
 
@@ -1018,6 +1078,7 @@ class LiveCompactL1Plugin:
             else:
                 ctx["state"]["last_assistant_index"] = None
                 session.synced_client_count += 1
+                session.client_revisions.append(revision(msg_copy))
 
     def on_tool_call(self, ctx: dict[str, Any], tool_call: dict[str, Any]) -> dict[str, Any]:
         fn = tool_call.get("function") if isinstance(tool_call, dict) else None
@@ -1207,6 +1268,11 @@ class LiveCompactL1Plugin:
                 "kvmem_budget": self.kvmem_budget,
                 "kvmem_reserve": self.kvmem_reserve,
                 "kvmem_budget_guard": self.kvmem_budget_guard,
+                "failure_evidence_enabled": self.failure_evidence,
+                "delayed_evidence": self.delayed_evidence,
+                "focused_evidence": self.focused_evidence,
+                "total_evidence_packets": self._evidence_packets,
+                "total_evidence_tokens": self._evidence_tokens,
                 "total_requests": self._total_requests,
                 "total_deferred": self._total_deferred,
                 "total_stand_downs": self._total_stand_downs,
