@@ -1,0 +1,185 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index d057e2ac43df0f93c927a394ac4b12605fd7a3c0..cea0664f4366a78cd981fa23cf7afdc2cb467472 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1328,8 +1328,7 @@ struct Session {
+         } layer_metrics{layerwise ? &engine.memory() : nullptr};
+         if (layerwise) engine.memory().begin_layer_metrics();
+         const bool gemma_window = managed && engine.memory().descriptor().identity.state_schema == "gemma4-swa-v1";
+-        const bool generation_anchor_valid = gemma_window && turn_at > 0 && turn_at < n &&
+-            std::none_of(pictures.at.begin(), pictures.at.end(), [turn_at](const auto& image) { return turn_at > image.at && turn_at < image.at + image.n; });
++        int64_t generation_at = gemma_window ? turn_at : -1;
+         int64_t media_checkpoint = -1;
+         bool generation_anchor_saved = false;
+         const bool memory_profile = managed && std::getenv("KVMEM_POLY_PROFILE");
+@@ -1658,6 +1657,23 @@ struct Session {
+                 throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded,
+                     "KVMem request has no room for required state after reclaiming optional histories");
+         }
++        // A trailing Qwen4 effort turn disappears on the next request. Only
++        // use a proven history boundary strictly before the assistant opener.
++        if (history_reuse && !layerwise && !input_end && !gemma_window &&
++            canonical_end > query_end && canonical_end > r.resume && canonical_end < turn_at &&
++            turn_at < n && engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0) {
++            generation_at = canonical_end;
++            // Never publish an incomplete passive capture. Re-read the bounded
++            // tool tail on restore instead of snapshotting its partial state.
++            for (const auto& seg : passive_captures)
++                if (seg.begin < generation_at && generation_at < seg.end)
++                    generation_at = seg.begin;
++            if (generation_at <= r.resume) generation_at = -1;
++        }
++        const bool generation_anchor_valid = generation_at > 0 && generation_at < n &&
++            std::none_of(pictures.at.begin(), pictures.at.end(), [generation_at](const auto& image) {
++                return generation_at > image.at && generation_at < image.at + image.n;
++            });
+ #endif
+         if (!managed) kept.turn_at(turn_at);
+         if (const size_t freed = engine.trim_kv(n)) {
+@@ -1751,12 +1767,13 @@ struct Session {
+                 break;
+             }
+ #ifdef STRATA_KVMEM
+-            if (history_reuse && generation_anchor_valid && !generation_anchor_saved && i==turn_at) {
++            if (history_reuse && generation_anchor_valid && !generation_anchor_saved && i==generation_at) {
+                 strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                 if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::ReuseAnchor)) {
+                     managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::ReuseAnchor);
+                     if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+-                    std::fprintf(stderr,"KVMEM_GEMMA_ANCHOR frontier=%lld purpose=assistant_turn\n",(long long)i);
++                    if (gemma_window)
++                        std::fprintf(stderr,"KVMEM_GEMMA_ANCHOR frontier=%lld purpose=assistant_turn\n",(long long)i);
+                 }
+                 generation_anchor_saved=true;
+             }
+@@ -1936,8 +1953,8 @@ struct Session {
+             int tool_prefix = 0;
+             if (i < tool_checkpoint_at) m = std::min(m, tool_checkpoint_at - i);
+             if (resident_input && i < query_begin) m = std::min(m, query_begin - i);
+-            if (history_reuse && generation_anchor_valid && turn_at>i)
+-                m=std::min(m,turn_at-i);
++            if (history_reuse && generation_anchor_valid && generation_at>i)
++                m=std::min(m,generation_at-i);
+             if (managed && (!full_prefix || history_reuse) && !query_replayed) {
+                 if (history_reuse && i < reuse_anchor) m = std::min(m, reuse_anchor - i);
+                 if (i < query_begin) m = std::min(m, query_begin - i);
+@@ -1971,7 +1988,7 @@ struct Session {
+                     !resident_input && !engine.memory().capture_query() && !engine.memory().replaying() &&
+                     seg.role == kvmem::PassiveCaptureRole::ToolTail && i < seg.begin && i + m == seg.end &&
+                     seg.end == n - 1 && passive_capture_idx + 1 == passive_captures.size() &&
+-                    (anchor_saved || reuse_anchor < seg.begin) && (!generation_anchor_valid || turn_at < seg.begin) &&
++                    (anchor_saved || reuse_anchor < seg.begin) && (!generation_anchor_valid || generation_at < seg.begin) &&
+                     kvmem::tool_replay_checkpoint(seg, n, engine.memory_options().legacy_tool_replay_tokens,
+                         engine.memory_options().replay_max_tokens) == seg.begin &&
+                     engine.memory().can_pack_tool_tail(int(seg.begin - i), int(seg.end - seg.begin))) {
+diff --git a/terminal/serve/kvmem.py b/terminal/serve/kvmem.py
+index 1325f7e4a71c5a1f85dc74a599de4451a4723fcd..aac30c399037840145054f61b15a1caae56924a0 100644
+--- a/terminal/serve/kvmem.py
++++ b/terminal/serve/kvmem.py
+@@ -301,21 +301,16 @@ def canonical_end(service, messages, tools, kwargs, original, ids, tokenize=None
+     """
+     from .frontend import unmark_think_literals
+     try:
+-        if getattr(service, 'effort_end', False):
+-            return -1
+-        preserve = ({'preserve_thinking': service.preserve_thinking} if getattr(service, 'client_reasoning_history', False)
+-                    else {'preserve_thinking': True} if getattr(service, 'preserve_thinking', False) else {})
+-        effort = kwargs.get('reasoning_effort')
+-        off = kwargs.get('enable_thinking') is False or str(effort or '').strip().lower() in ('off', 'none')
+-        options = {**getattr(service, 'template_tokens', {}), **preserve, **kwargs,
+-                   'enable_thinking': not off, 'add_generation_prompt': False}
+-        if off:
+-            options.pop('reasoning_effort', None)
+-        elif getattr(service, 'qwen4', False) and options.get('reasoning_effort') == 'medium':
+-            options['reasoning_effort'] = 'high'
+-        if (getattr(service, 'openai_tools', False) or getattr(service, 'call_format', '') in ('gemma', 'dsml')) and tools:
+-            tools = [{'type': 'function', 'function': tool} for tool in tools]
+-        history = service.template.render(messages, tools=tools, **options)
++        if getattr(service, "effort_end", False):
++            if not getattr(service, "qwen4", False) or service.call_format != "function":
++                return -1
++            # Qwen4 moves the effort header out of turn zero. Use the same
++            # renderer without its transient effort turn or assistant opener.
++            history = service.render_prompt(
++                messages, tools, {**kwargs, "add_generation_prompt": False}
++            )
++        else:
++            history = _render_history_prefix(service, messages, tools, kwargs)
+         if not history or not original.startswith(history):
+             return -1
+         if tokenize is None:
+diff --git a/terminal/serve/test_kvmem.py b/terminal/serve/test_kvmem.py
+index 0beb1cf936d26b8490b86e9f35999f1ccf279774..88246fb7aef73e2e9f5d3b96c3da57a0fb81b69c 100644
+--- a/terminal/serve/test_kvmem.py
++++ b/terminal/serve/test_kvmem.py
+@@ -149,6 +149,70 @@ class KvmemQwen4Frontend(unittest.TestCase):
+         finally:
+             frontend.use_family(None)
+ 
++    def test_qwen4_effort_tail_keeps_exact_history_for_user_and_tool_turns(self):
++        frontend, tok, svc = self._qwen4_service()
++        try:
++            svc.effort_end = True
++            user = [{"role": "user", "content": "inspect the file"}]
++            tool_turn = [
++                {"role": "assistant", "content": "checking"},
++                {"role": "tool", "content": "ok"},
++            ]
++            for messages in (user, user + tool_turn):
++                with self.subTest(role=messages[-1]["role"]):
++                    prefixes = []
++                    for effort in ("high", "low", "xhigh", "off"):
++                        ids, _, _ = svc.prepare(
++                            messages, None, {"reasoning_effort": effort}, max_new=8
++                        )
++                        end = ids.kvmem_canonical_end
++                        self.assertGreater(end, 0)
++                        prefixes.append(ids[:end])
++                        suffix = tok.decode(ids[end:])
++                        self.assertTrue(
++                            suffix.startswith(
++                                "<|im_start|>assistant"
++                                if effort == "off"
++                                else f"<|im_start|>system\nReasoning effort is set to {effort}."
++                            )
++                        )
++                    self.assertTrue(all(p == prefixes[0] for p in prefixes))
++                    extended, _, _ = svc.prepare(
++                        messages + tool_turn, None, {}, max_new=8
++                    )
++                    self.assertEqual(extended[:end], prefixes[0])
++        finally:
++            frontend.use_family(None)
++
++    def test_effort_tail_rejects_unproven_prefix(self):
++        from serve.kvmem import canonical_end
++
++        frontend, tok, svc = self._qwen4_service()
++        try:
++            svc.effort_end = True
++            messages = [{"role": "user", "content": "hello"}]
++            prompt = svc.render_prompt(messages, None, {"reasoning_effort": "high"})
++            ids = tok.encode(prompt, parse_special=True)
++            history = svc.render_prompt(
++                messages, None, {"add_generation_prompt": False}
++            )
++            prefix = tok.encode(history, parse_special=True)
++            self.assertEqual(ids[: len(prefix)], prefix)
++
++            def boundary(text, tokens):
++                return canonical_end(svc, messages, None, {}, text, tokens)
++
++            self.assertEqual(boundary(prompt, ids), len(prefix))
++            self.assertEqual(boundary("!" + prompt, ids), -1)
++            # A matching string is insufficient when tokenization merges at the boundary.
++            changed = list(ids)
++            changed[len(prefix) - 1] += 1
++            self.assertEqual(boundary(prompt, changed), -1)
++            svc.qwen4 = False
++            self.assertEqual(boundary(prompt, ids), -1)
++        finally:
++            frontend.use_family(None)
++
+     def test_output_limit_validates_through_token_limit(self):
+         frontend, _, svc = self._qwen4_service()
+         try:
