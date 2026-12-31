@@ -41,6 +41,7 @@
 #include "ggml-cuda.h"
 
 #include <algorithm>
+#include <numeric>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -1036,6 +1037,8 @@ llama_memory_kvmem::llama_memory_kvmem(
     score_agg_ = kvmem_current_execution().params.score_agg;
     query_meanq_cosine_ = kvmem_current_execution().params.query_meanq_cosine;
     layerwise_recall_ = kvmem_current_execution().params.layerwise;
+    if (layerwise_recall_ && query_meanq_cosine_)
+        throw std::invalid_argument("llama.cpp layerwise recall requires page-softmax");
     graph_alpha_ = kvmem_current_execution().params.graph_alpha;
     runtime_ = std::make_unique<kvmem::KvMemRuntime>(rt_cfg_, &backend_);
 
@@ -4689,7 +4692,15 @@ void llama_memory_kvmem::copy_gpu_block_from_host(uint32_t block_id, int32_t gpu
     }
 }
 
-void llama_memory_kvmem::score_retrieval(const llama_kvmem_tail_mean_state* prefix) {
+struct llama_kvmem_layerwise_plan {
+    uint64_t frontier = 0;
+    int64_t score_us = 0;
+    std::vector<uint32_t> fixed;
+    std::vector<std::vector<uint32_t>> blocks;
+};
+
+void llama_memory_kvmem::score_retrieval(const llama_kvmem_tail_mean_state * prefix,
+                                         llama_kvmem_selection * selection) {
     graph_.set_messages(request_graph_messages_);
     const auto rows=*std::max_element(q_count_.begin(),q_count_.end());
     if(!rows) return;
@@ -4727,8 +4738,15 @@ void llama_memory_kvmem::score_retrieval(const llama_kvmem_tail_mean_state* pref
             scores=kvmem::page_softmax_scores(statistics(),query,frame,aggregation);
 #endif
         }
+        const auto & graph = prefix ? prefix->graph : graph_;
         if (graph_alpha_ > 0)
-            scores=kvmem::propagate_query_scores(scores,frame,prefix ? prefix->graph : graph_,graph_alpha_);
+            scores=kvmem::propagate_query_scores(scores,frame,graph,graph_alpha_);
+        // Score before restoring the probe's boundary mean. Only the IDs
+        // survive preview, so no checkpoint or query storage is borrowed.
+        if (selection && layerwise_recall_ && !v_trans_ && frame.starts.size() > policy.budget_blocks() &&
+                fixed.size() < policy.budget_blocks()) {
+            selection->layerwise = plan_layerwise_recall(query, frame, graph, aggregation, fixed);
+        }
     } catch (...) {
         if (prefix) statistics().restore_mean_checkpoint(frontier,previous);
         throw;
@@ -4917,9 +4935,9 @@ llama_kvmem_selection llama_memory_kvmem::preview_retrieval(const llama_kvmem_ta
     const int64_t t1 = ggml_time_us();
     if (prefix && !tail_mean_valid(prefix->row,*prefix))
         throw std::runtime_error("stale Query score prefix");
-    if (method_ == 1) score_retrieval(prefix);
-    const int64_t t2 = ggml_time_us();
     llama_kvmem_selection selection;
+    if (method_ == 1) score_retrieval(prefix, &selection);
+    const int64_t t2 = ggml_time_us();
     selection.epoch = attention_epoch_;
     selection.rows = store_n_tokens();
     if (prefix && method_==1) {
@@ -5093,26 +5111,58 @@ void llama_memory_kvmem::apply_selection(const llama_kvmem_selection & selection
     if (selection.epoch != attention_epoch_ || selection.rows != store_n_tokens())
         throw std::runtime_error("stale KVMem selection");
     if (native_contract_supported()) {
-        run_native_transaction(selection.blocks, NativePurpose::Retrieval);
+        run_native_transaction(selection.blocks, NativePurpose::Retrieval, selection.layerwise);
     } else {
         apply_native_selection(selection);
     }
 }
 
-void llama_memory_kvmem::apply_layerwise_recall(const std::vector<uint32_t> & global_selected) {
-    if (!layerwise_recall_ || !kv_ || !raw_ || !runtime_ || v_trans_) return;
-    if (query_meanq_cosine_) return;
+std::shared_ptr<const llama_kvmem_layerwise_plan> llama_memory_kvmem::plan_layerwise_recall(
+        const kvmem::PageQueryView & query, const kvmem::QueryScoreFrame & frame,
+        const kvmem::GraphSnapshot & graph, kvmem::GqaScoreAggregation aggregation,
+        const std::vector<uint32_t> & fixed) {
+    const int64_t start = ggml_time_us();
+    auto plan = std::make_shared<llama_kvmem_layerwise_plan>();
+    plan->frontier = frame.accepted_through;
+    plan->fixed = fixed;
+    plan->blocks.resize(n_layer_);
+    const auto & policy = store();
+    std::vector<uint32_t> candidates(frame.starts.size());
+    std::iota(candidates.begin(), candidates.end(), 0u);
+#ifdef KVMEM_PAGE_SOFTMAX_CUDA
+    auto scores = query_scorer_->score_per_layer(statistics(), query, frame, aggregation);
+#else
+    std::vector<std::vector<double>> scores(n_layer_);
+    std::vector<uint32_t> single_rows(n_layer_, 0);
+    auto sub = query;
+    sub.layer_rows = single_rows.data();
+#endif
+    for (uint32_t il = 0; il < n_layer_; ++il) {
+        if (!query.layer_rows[il] || !kvmem_cache_has_layer(kv_, static_cast<int32_t>(il))) continue;
+#ifndef KVMEM_PAGE_SOFTMAX_CUDA
+        single_rows[il] = query.layer_rows[il];
+        scores[il] = kvmem::page_softmax_scores(statistics(), sub, frame, aggregation);
+        single_rows[il] = 0;
+#endif
+        if (graph_alpha_ > 0)
+            scores[il] = kvmem::propagate_query_scores(scores[il], frame, graph, graph_alpha_);
+        plan->blocks[il] = policy.pick_scored_blocks(candidates, scores[il], fixed, policy.budget_blocks(), true);
+    }
+    plan->score_us = ggml_time_us() - start;
+    return plan;
+}
+
+void llama_memory_kvmem::apply_layerwise_recall(const llama_kvmem_selection & selection) {
+    const auto & plan = *selection.layerwise;
+    const auto & global_selected = selection.blocks;
     const int64_t t_start = ggml_time_us();
-    const auto & policy = runtime_->store();
-    const auto & config = policy.config();
-    const uint64_t frontier = policy.total_tokens();
-    const int64_t q_bound = explicit_spans_
+    const auto & policy = store();
+    const int64_t query_start = explicit_spans_
             ? (turn_spans_.query.empty() ? -1 : std::min(turn_spans_.replay_begin, turn_spans_.query.front().begin))
             : static_cast<int64_t>(query_begin_);
+    const auto q_bound = std::min<int64_t>(query_start, plan.frontier);
     if (q_bound <= 0) return;
-
-    auto fixed = policy.query_fixed_blocks(retrieval_mandatory());
-    std::unordered_set<uint32_t> fixed_set(fixed.begin(), fixed.end());
+    const std::unordered_set<uint32_t> fixed_set(plan.fixed.begin(), plan.fixed.end());
 
     // Collect recallable middle GPU slots whose original positions are strictly < q_bound.
     // Every query and decode token (pos >= q_bound) causally attends to all of these slots,
@@ -5128,59 +5178,12 @@ void llama_memory_kvmem::apply_layerwise_recall(const std::vector<uint32_t> & gl
     }
     if (mid_slots.empty()) return;
 
-    uint32_t rows = 0;
-    std::vector<const float *> layers(n_layer_, nullptr);
-    for (uint32_t il = 0; il < n_layer_; ++il) {
-        if (q_count_[il] == 0) continue;
-        rows = std::max(rows, q_count_[il]);
-        layers[il] = q_rows_[il].data();
-    }
-    if (rows == 0) return;
-
-    auto frame = kvmem::query_score_frame(frontier, block_tokens_, policy.budget_blocks(),
-            config.sink_blocks, config.recent_blocks, fixed);
-    kvmem::PageQueryView query{nullptr, q_count_.data(), n_layer_, rows, n_head_, n_head_kv_, n_embd_head_, layers.data()};
-    const auto aggregation = score_agg_ ? kvmem::GqaScoreAggregation::Max : kvmem::GqaScoreAggregation::Mean;
-
-    std::vector<std::vector<double>> per_layer_scores;
-#ifdef KVMEM_PAGE_SOFTMAX_CUDA
-    if (!query_scorer_) {
-        int device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess) return;
-        query_scorer_ = std::make_unique<kvmem::PageSoftmaxCuda>(device);
-    }
-    per_layer_scores = query_scorer_->score_per_layer(statistics(), query, frame, aggregation);
-#else
-    per_layer_scores.resize(n_layer_);
-    std::vector<uint32_t> single_rows(n_layer_, 0);
-    for (uint32_t l = 0; l < n_layer_; ++l) {
-        if (!q_count_[l]) continue;
-        single_rows[l] = q_count_[l];
-        kvmem::PageQueryView sub = query;
-        sub.layer_rows = single_rows.data();
-        per_layer_scores[l] = kvmem::page_softmax_scores(statistics(), sub, frame, aggregation);
-        single_rows[l] = 0;
-    }
-#endif
-
-    // Build candidate list matching frame.starts.size() (same contract as preview_retrieval).
-    std::vector<uint32_t> candidates;
-    candidates.reserve(frame.starts.size());
-    for (uint32_t bid = 0; bid < static_cast<uint32_t>(frame.starts.size()); ++bid) {
-        candidates.push_back(bid);
-    }
-
     std::vector<LayerwiseOverride> replacements;
     uint32_t active_layers = 0, total_reused = 0;
     for (uint32_t il = 0; il < n_layer_; ++il) {
-        if (!kvmem_cache_has_layer(kv_, static_cast<int32_t>(il))) continue;
-        if (il >= per_layer_scores.size() || per_layer_scores[il].empty()) continue;
+        const auto & lsel = plan.blocks[il];
+        if (lsel.empty()) continue;
         ++active_layers;
-        auto scores = std::move(per_layer_scores[il]);
-        if (graph_alpha_ > 0) {
-            scores = kvmem::propagate_query_scores(scores, frame, graph_, graph_alpha_);
-        }
-        auto lsel = policy.pick_scored_blocks(candidates, scores, fixed, policy.budget_blocks(), true);
         std::unordered_set<uint32_t> lmid_set;
         std::vector<uint32_t> lmid_vec;
         for (uint32_t bid : lsel) {
@@ -5212,7 +5215,7 @@ void llama_memory_kvmem::apply_layerwise_recall(const std::vector<uint32_t> & gl
     }
     write_layerwise_blocks(replacements, false);
     layerwise_overrides_ = std::move(replacements);
-    const double ms = (ggml_time_us() - t_start) / 1000.0;
+    const double ms = (plan.score_us + ggml_time_us() - t_start) / 1000.0;
     kvmem_diag("KVMEM_LAYERWISE_APPLIED layers=%u mid_slots=%zu staged=%zu reused=%u ms=%.2f\n",
             active_layers, mid_slots.size(), layerwise_overrides_.size(), total_reused, ms);
 }
@@ -5387,7 +5390,7 @@ void llama_memory_kvmem::apply_native_selection(const llama_kvmem_selection & se
         }
     }
     // Finish per-layer writes before the native transaction publishes its view.
-    if (layerwise_recall_) apply_layerwise_recall(selection.blocks);
+    if (layerwise_recall_ && selection.layerwise) apply_layerwise_recall(selection);
     if (retr_.enabled) {
         retr_.total_us += ggml_time_us() - t_all;
         retr_perf_print();
@@ -6402,6 +6405,7 @@ struct llama_memory_kvmem::NativeBackend final : kvmem::MemoryBackend {
     llama_memory_kvmem & owner;
     std::vector<uint32_t> selected;
     NativePurpose purpose;
+    std::shared_ptr<const llama_kvmem_layerwise_plan> layerwise;
     NativeBackend(llama_memory_kvmem & o, std::vector<uint32_t> s, NativePurpose p)
         : owner(o), selected(std::move(s)), purpose(p) {}
     kvmem::MemoryDescriptor descriptor() const override {
@@ -6482,7 +6486,7 @@ struct llama_memory_kvmem::NativeTransfer final : kvmem::MemoryTransfer {
         o.native_layout_scratch_ = layout;
         o.native_mtp_scratch_ = mtp_layout;
         if (backend.purpose == NativePurpose::Retrieval) {
-            o.apply_native_selection({o.attention_epoch_, o.store_n_tokens(), backend.selected});
+            o.apply_native_selection({o.attention_epoch_, o.store_n_tokens(), backend.selected, backend.layerwise});
         } else {
             const auto native = o.runtime_->prepare_native_selection(backend.selected);
             o.trace_plan(backend.purpose == NativePurpose::Detach ? "conv_detach" :
@@ -6576,7 +6580,8 @@ std::unique_ptr<kvmem::MemoryTransfer> llama_memory_kvmem::NativeBackend::prepar
     return transfer;
 }
 
-void llama_memory_kvmem::run_native_transaction(const std::vector<uint32_t> & selected, NativePurpose purpose) {
+void llama_memory_kvmem::run_native_transaction(const std::vector<uint32_t> & selected, NativePurpose purpose,
+                                                std::shared_ptr<const llama_kvmem_layerwise_plan> layerwise) {
     harvest_flush();
     harvest_gpu_v_commit();
     if (!content_->stamp().valid || evaluation_cursor_ != evaluation_queue_.size() ||
@@ -6584,6 +6589,7 @@ void llama_memory_kvmem::run_native_transaction(const std::vector<uint32_t> & se
         (purpose != NativePurpose::Pressure && content_->reserved() != content_->stamp().frontier))
         throw kvmem::MemoryError(kvmem::MemoryErrorCode::Pending, "graph rows are not complete");
     auto backend = std::make_shared<NativeBackend>(*this, selected, purpose);
+    backend->layerwise = std::move(layerwise);
     kvmem::MemorySession session(backend);
     std::vector<uint64_t> committed;
     for (uint32_t id : selected) {
