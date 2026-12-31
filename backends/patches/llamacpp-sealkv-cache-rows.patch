@@ -1,8 +1,8 @@
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index f3f08876cfb59bbcd95d9a0abf858c63f07b8467..5ec0444487247e0cbc0b275b710407f497fb0dd5 100644
+index d71735c9..d2606dd8 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -650,11 +650,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+@@ -763,11 +763,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
          mctx->set_input_v_idxs(self_v_idxs, ubatch);
      }
      if (self_sealkv_pos && self_sealkv_pos->buffer) {
@@ -15,7 +15,7 @@ index f3f08876cfb59bbcd95d9a0abf858c63f07b8467..5ec0444487247e0cbc0b275b710407f4
      }
  
      // the mask is left unallocated when the graph only stores K/V without attending
-@@ -802,11 +798,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+@@ -915,11 +911,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
          }
      }
      if (self_sealkv_pos && self_sealkv_pos->buffer) {
@@ -28,7 +28,7 @@ index f3f08876cfb59bbcd95d9a0abf858c63f07b8467..5ec0444487247e0cbc0b275b710407f4
      }
  
      // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-@@ -1243,11 +1235,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1356,11 +1348,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
          mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
      }
      if (inp_attn->self_sealkv_pos && inp_attn->self_sealkv_pos->buffer) {
@@ -42,10 +42,10 @@ index f3f08876cfb59bbcd95d9a0abf858c63f07b8467..5ec0444487247e0cbc0b275b710407f4
  
      // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA / SealKV)
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 568e48e377999f29cfa411d82b20a4d3ca5a4af8..55ad64eaf557d2fb8ae927cdceaee37453fd5729 100644
+index d67fa247..0a0539ed 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -3370,6 +3370,15 @@ ggml_sealkv_ctx * llama_kv_cache_context::get_sealkv_ctx() const {
+@@ -3511,6 +3511,15 @@ ggml_sealkv_ctx * llama_kv_cache_context::get_sealkv_ctx() const {
      return kv ? kv->get_sealkv_ctx() : nullptr;
  }
  
@@ -62,10 +62,10 @@ index 568e48e377999f29cfa411d82b20a4d3ca5a4af8..55ad64eaf557d2fb8ae927cdceaee374
      kv->set_input_k_shift(dst);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 42f27ab90953b5c79684bded31efd383834b5bc1..94258c7d022c503180dd104218af5834ad721833 100644
+index 91729a70..234383a9 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -472,6 +472,7 @@ public:
+@@ -484,6 +484,7 @@ public:
      bool has_sealkv() const;
      bool is_sealkv_layer(int32_t il) const;
      ggml_sealkv_ctx * get_sealkv_ctx() const;

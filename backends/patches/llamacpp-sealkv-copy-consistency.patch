@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h b/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
-index 8403d234111165d6f0799cf4198239f46ac96883..cb63ea549278aceaf487f310ab990ffeb81b2d0e 100644
+index 8403d234..cb63ea54 100644
 --- a/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
 +++ b/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
 @@ -48,6 +48,18 @@ sealed_kv_row_bytes(int bits, std::int32_t head_dim) {
@@ -22,7 +22,7 @@ index 8403d234111165d6f0799cf4198239f46ac96883..cb63ea549278aceaf487f310ab990ffe
      return page == 0 ? 0 : 1 + (page - 1) % kSealedKVEdgeRing;
  }
 diff --git a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
-index 1240b6b064864c13fe1b1d8c2844c18b9e408068..3ad7ca715b04bfc9beeb42e2b9bc93387dbbebe8 100644
+index 1240b6b0..3ad7ca71 100644
 --- a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 +++ b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 @@ -149,7 +149,7 @@ struct LayerState {
@@ -102,7 +102,7 @@ index 1240b6b064864c13fe1b1d8c2844c18b9e408068..3ad7ca715b04bfc9beeb42e2b9bc9338
              Call call;
              call.head_dim    = l.head_dim;
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 82be52487e9e6b153ce5ce098fa1590636280d2d..bc80cdb540497ab4ca400e03f77b3d77888f5fa5 100644
+index 82be5248..bc80cdb5 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
 @@ -156,6 +156,9 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
@@ -132,10 +132,10 @@ index 82be52487e9e6b153ce5ce098fa1590636280d2d..bc80cdb540497ab4ca400e03f77b3d77
      if (kv_idx) { kv_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1); }
      if (kv_blk) { blk_valid = false; }
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index ca6e7bfd525cd641bcd3e26c08f21a664b9c9ae0..e3141cbfaaee3f3103fe0852d5cdeee5b6e24476 100644
+index f3872311..c3d7966c 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -638,9 +638,16 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -635,9 +635,16 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
  }
  
  bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -153,7 +153,7 @@ index ca6e7bfd525cd641bcd3e26c08f21a664b9c9ae0..e3141cbfaaee3f3103fe0852d5cdeee5
      }
  
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-@@ -659,6 +666,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -656,6 +663,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          return false;
      }
  
@@ -165,7 +165,7 @@ index ca6e7bfd525cd641bcd3e26c08f21a664b9c9ae0..e3141cbfaaee3f3103fe0852d5cdeee5
      if (seq_id >= 0) {
          auto & cells = v_cells[seq_to_stream[seq_id]];
          auto & head  = v_heads[seq_to_stream[seq_id]];
-@@ -716,129 +728,94 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -701,129 +713,94 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
  }
  
  void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -358,7 +358,7 @@ index ca6e7bfd525cd641bcd3e26c08f21a664b9c9ae0..e3141cbfaaee3f3103fe0852d5cdeee5
      }
  
      // enqueue the copy operation - the buffer copy will be performed during the next update
-@@ -873,21 +850,13 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+@@ -858,21 +835,13 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
  
      if (sealkv_ctx) {
          sealkv_cell_pos[s1].assign(v_cells[s1].size(), -1);
@@ -384,7 +384,7 @@ index ca6e7bfd525cd641bcd3e26c08f21a664b9c9ae0..e3141cbfaaee3f3103fe0852d5cdeee5
  
  void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 0b99be42119c58bae58e0110a8841fe779661109..4e3a548e0e94a072edd88a59f12c3f31461b0eb7 100644
+index 25c4239a..31defa3b 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -246,6 +246,9 @@ public:
@@ -397,7 +397,7 @@ index 0b99be42119c58bae58e0110a8841fe779661109..4e3a548e0e94a072edd88a59f12c3f31
      bool has_sealkv() const { return sealkv_ctx != nullptr; }
      bool is_sealkv_layer(int32_t il) const {
          return sealkv_ctx != nullptr && il >= 0 && (size_t) il < sealkv_layers.size() && sealkv_layers[il];
-@@ -353,6 +356,8 @@ private:
+@@ -365,6 +368,8 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
@@ -407,10 +407,10 @@ index 0b99be42119c58bae58e0110a8841fe779661109..4e3a548e0e94a072edd88a59f12c3f31
      int32_t                           sealkv_mode = 0;
      ggml_sealkv_ctx *                 sealkv_ctx  = nullptr;
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index e6f3d306fb6075bf6b726c2f9c14f30dcf791faf..f8b38f139f5faf7b82f70343a87bc96a5f04d7c0 100644
+index 9accb1df..83a0de71 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
-@@ -148,6 +148,9 @@ void llama_memory_hybrid::clear(bool data) {
+@@ -150,6 +150,9 @@ void llama_memory_hybrid::clear(bool data) {
  }
  
  bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -420,7 +420,7 @@ index e6f3d306fb6075bf6b726c2f9c14f30dcf791faf..f8b38f139f5faf7b82f70343a87bc96a
      // Try removing from the recurrent cache first since it may fail. If it does
      // fail, the cache will not have been mutated.
      if (!mem_recr->seq_rm(seq_id, p0, p1)) {
-@@ -157,8 +160,22 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+@@ -159,8 +162,22 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
  }
  
  void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {

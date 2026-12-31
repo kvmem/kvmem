@@ -1,13 +1,13 @@
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index fb542d41c..78aaf4625 100644
+index 718f40b9..7df57671 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -1,3 +1,4 @@
 +#include "qsa-attn.cuh"
- #include "common.cuh"
- #include "fattn-common.cuh"
- #include "fattn-mma-f16.cuh"
-@@ -792,6 +793,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -1049,6 +1050,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  }
  
  size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
@@ -15,7 +15,7 @@ index fb542d41c..78aaf4625 100644
      GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
  
      const ggml_tensor * Q = dst->src[0];
-@@ -828,6 +830,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1088,6 +1090,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  }
  
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -23,7 +23,7 @@ index fb542d41c..78aaf4625 100644
      ggml_cuda_set_device(ctx.device);
      switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
          case BEST_FATTN_KERNEL_NONE:
-@@ -845,5 +848,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1105,5 +1108,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
  }
  
  bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
@@ -32,7 +32,7 @@ index fb542d41c..78aaf4625 100644
  }
 diff --git a/ggml/src/ggml-cuda/qsa-attn-kernels.cuh b/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
 new file mode 100644
-index 000000000..57974dac8
+index 00000000..57974dac
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/qsa-attn-kernels.cuh
 @@ -0,0 +1,582 @@
@@ -620,7 +620,7 @@ index 000000000..57974dac8
 +}
 diff --git a/ggml/src/ggml-cuda/qsa-attn.cu b/ggml/src/ggml-cuda/qsa-attn.cu
 new file mode 100644
-index 000000000..b37e0456c
+index 00000000..b37e0456
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/qsa-attn.cu
 @@ -0,0 +1,150 @@
@@ -776,7 +776,7 @@ index 000000000..b37e0456c
 +}
 diff --git a/ggml/src/ggml-cuda/qsa-attn.cuh b/ggml/src/ggml-cuda/qsa-attn.cuh
 new file mode 100644
-index 000000000..428572893
+index 00000000..42857289
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/qsa-attn.cuh
 @@ -0,0 +1,8 @@
@@ -789,22 +789,21 @@ index 000000000..428572893
 +bool ggml_cuda_qsa_attn_supported(const ggml_tensor * dst);
 +void ggml_cuda_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 7740e4d1d..6853ad96c 100644
+index b076ff47..519147a3 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2962,7 +2962,9 @@ void llama_context::output_reorder() {
+@@ -3209,6 +3209,9 @@ void llama_context::output_reorder() {
  
  uint32_t llama_context::graph_max_nodes() const {
-     uint32_t res;
--    if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
 +    if (model.arch == LLM_ARCH_MUSE_GLIMMER && model.hparams.indexer_head_size > 0) {
 +        res = std::max<uint32_t>(cparams.n_ubatch * 40, 24576u);
-+    } else if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
-         model.arch == LLM_ARCH_HRM_TEXT) {
-         res = std::max<uint32_t>(1024u, 64u * model.n_tensors());
-     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
++    }
+     for (const auto & lora : model.loras) {
+         res += lora->get_n_nodes();
+     }
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 8ce8e0165..0d736d513 100644
+index 8ce8e016..0d736d51 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
 @@ -66,7 +66,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -1085,7 +1084,7 @@ index 8ce8e0165..0d736d513 100644
 +    return true;
 +}
 diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
-index 65aba2af7..19844040e 100644
+index 65aba2af..19844040 100644
 --- a/src/llama-kv-cache-iswa.h
 +++ b/src/llama-kv-cache-iswa.h
 @@ -89,12 +89,27 @@ public:
@@ -1154,10 +1153,10 @@ index 65aba2af7..19844040e 100644
      const llama_memory_status status;
  };
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 5707538b1..65726bd19 100644
+index fc4fdecd..caef8b00 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -3214,3 +3214,24 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+@@ -3360,3 +3360,24 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
  void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
      kv->get_prev_tokens(ubatch, n, res);
  }
@@ -1183,10 +1182,10 @@ index 5707538b1..65726bd19 100644
 +    return cells.used_max_p1() == end && cells.get_used() == end;
 +}
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 648627c7c..9cf94aa04 100644
+index 9f086a49..8072e308 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -403,6 +403,9 @@ public:
+@@ -415,6 +415,9 @@ public:
              slot_info_vec_t sinfos,
              std::vector<llama_ubatch> ubatches);
  
@@ -1197,7 +1196,7 @@ index 648627c7c..9cf94aa04 100644
  
      //
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
-index fa532f63a..6866685ac 100644
+index feca0161..a410d80b 100644
 --- a/src/models/muse-glimmer.cpp
 +++ b/src/models/muse-glimmer.cpp
 @@ -1,4 +1,151 @@
@@ -1485,13 +1484,13 @@ index fa532f63a..6866685ac 100644
  
              auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                      n_embd_head, n_head, n_head_kv, il);
-@@ -118,11 +363,189 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+@@ -114,11 +359,189 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
              Kcur = build_rope(Kcur, inp_pos, il);
              cb(Kcur, "Kcur_rope", il);
  
 -            // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
 -            cur = build_attn(inp_attn,
--                    NULL, NULL, NULL,
+-                    NULL, NULL,
 -                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 -            cb(cur, "attn_out", il);
 +            const bool use_qsa_layer =
@@ -1656,7 +1655,7 @@ index fa532f63a..6866685ac 100644
 +                        };
 +                        ggml_tensor * kg = gather_blk(k_all);
 +                        ggml_tensor * vg = gather_blk(v_all);
-+                        cur = build_attn_mha(Qcur, kg, vg, nullptr, qsa_blk_inp->sel_mask, nullptr, nullptr, nullptr, 0, kq_scale, il);
++                        cur = build_attn_mha(Qcur, kg, vg, qsa_blk_inp->sel_mask, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
 +                        cb(cur, "kqv_out", il);
 +                        if (inp_attn->self_v_rot[il]) {
 +                            cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot[il]);
@@ -1666,21 +1665,21 @@ index fa532f63a..6866685ac 100644
 +                } else {
 +                    // Short prefix (<= top_k tokens): exact Dense SDPA while kv_idx & kv_blk are already updated above!
 +                    cur = build_attn(inp_attn,
-+                            NULL, NULL, NULL,
++                            NULL, NULL,
 +                            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 +                    cb(cur, "attn_out", il);
 +                }
 +            } else {
 +                // Standard Dense SDPA (SWA layers or Dense mode)
 +                cur = build_attn(inp_attn,
-+                        NULL, NULL, NULL,
++                        NULL, NULL,
 +                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 +                cb(cur, "attn_out", il);
 +            }
  
-             gate = ggml_sigmoid(ctx0, gate);
-             cb(gate, "attn_gate_sig", il);
-@@ -189,6 +612,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             if (il == n_layer - 1 && inp_out_ids) {
+                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+@@ -190,6 +613,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
  
      cb(cur, "result_output", -1);
      res->t_logits = cur;

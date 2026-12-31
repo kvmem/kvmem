@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 15cc9ab..2d7caa6 100644
+index 84c41387..f4699a06 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,5 +1,7 @@
@@ -10,7 +10,7 @@ index 15cc9ab..2d7caa6 100644
  #include "build-info.h"
  #include "chat.h"
  #include "common.h"
-@@ -2439,6 +2441,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2455,6 +2457,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_type_v = kv_cache_type_from_str(value);
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
@@ -30,10 +30,10 @@ index 15cc9ab..2d7caa6 100644
          {"--hellaswag"},
          "compute HellaSwag score over random tasks from datafile supplied with -f",
 diff --git a/common/common.cpp b/common/common.cpp
-index f167c98..ada7fc0 100644
+index a9a828d3..cc40e2dc 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -1770,6 +1770,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1780,6 +1780,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
@@ -44,10 +44,10 @@ index f167c98..ada7fc0 100644
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 diff --git a/common/common.h b/common/common.h
-index 173ef40..6517f09 100644
+index 43bd4660..13273b26 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -363,6 +363,7 @@ struct common_params_speculative_draft {
+@@ -369,6 +369,7 @@ struct common_params_speculative_draft {
  
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
@@ -55,17 +55,17 @@ index 173ef40..6517f09 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -615,6 +616,7 @@ struct common_params {
+@@ -621,6 +622,7 @@ struct common_params {
  
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 +    int32_t   sealkv_mode  = -1;            // SealKV mode (-1 = env/default, 0 = none, 1 = sk4v4, 2 = sk4v2, 3 = sk2v2)
  
-     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 diff --git a/ggml/include/ggml-sealkv.h b/ggml/include/ggml-sealkv.h
 new file mode 100644
-index 0000000..592f85b
+index 00000000..592f85b9
 --- /dev/null
 +++ b/ggml/include/ggml-sealkv.h
 @@ -0,0 +1,114 @@
@@ -184,7 +184,7 @@ index 0000000..592f85b
 +}
 +#endif
 diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
-index ad62ac8..b4954bc 100644
+index 1402ab97..d9ba23ec 100644
 --- a/ggml/src/CMakeLists.txt
 +++ b/ggml/src/CMakeLists.txt
 @@ -189,6 +189,7 @@ add_library(ggml-base
@@ -204,10 +204,10 @@ index ad62ac8..b4954bc 100644
              ggml-threading.h
              ggml-quants.c
 diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
-index d3c8f0a..d40cedc 100644
+index 72dffd04..931e8649 100644
 --- a/ggml/src/ggml-cuda/CMakeLists.txt
 +++ b/ggml/src/ggml-cuda/CMakeLists.txt
-@@ -171,6 +171,67 @@ if (CUDAToolkit_FOUND)
+@@ -168,6 +168,67 @@ if (CUDAToolkit_FOUND)
          message(STATUS "trellis: libtrellis from ${GGML_CUDA_TRELLIS_DIR} for ${TRELLIS_ARCHS}")
      endif()
  
@@ -276,16 +276,18 @@ index d3c8f0a..d40cedc 100644
          add_compile_definitions(GGML_CUDA_USE_GRAPHS)
      endif()
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 78aaf46..89305bd 100644
+index 7df57671..9a08bb1e 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -1,4 +1,5 @@
- #include "qsa-attn.cuh"
+@@ -4,6 +4,7 @@
+ #include "common-launch.cuh"
+ #include "common-reduce.cuh"
+ #include "common-fastdiv.cuh"
 +#include "sealkv-attn.cuh"
- #include "common.cuh"
  #include "fattn-common.cuh"
  #include "fattn-mma-f16.cuh"
-@@ -793,6 +794,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ #include "fattn-tile.cuh"
+@@ -1050,6 +1051,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  }
  
  size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
@@ -293,7 +295,7 @@ index 78aaf46..89305bd 100644
      if (ggml_cuda_qsa_attn_is_sparse(dst)) { return ggml_nbytes(dst); }
      GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
  
-@@ -830,6 +832,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1090,6 +1092,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  }
  
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -301,7 +303,7 @@ index 78aaf46..89305bd 100644
      if (ggml_cuda_qsa_attn_is_sparse(dst)) { ggml_cuda_qsa_attn(ctx, dst); return; }
      ggml_cuda_set_device(ctx.device);
      switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
-@@ -848,6 +851,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1108,6 +1111,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
  }
  
  bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
@@ -310,18 +312,19 @@ index 78aaf46..89305bd 100644
      return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
  }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6854d29..cc35a9b 100644
+index 365b3114..280634df 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -27,6 +27,7 @@
- #include "ggml-cuda/cumsum.cuh"
+@@ -30,6 +30,8 @@
  #include "ggml-cuda/diag.cuh"
  #include "ggml-cuda/fattn.cuh"
+ #include "ggml-cuda/fusion.cuh"
 +#include "ggml-cuda/sealkv-attn.cuh"
- #include "ggml-cuda/fp8.cuh"
++#include "ggml-cuda/fp8.cuh"
  #include "ggml-cuda/fwht.cuh"
  #include "ggml-cuda/trellis.cuh"
-@@ -3270,6 +3271,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+ #include "ggml-cuda/getrows.cuh"
+@@ -2515,6 +2517,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
              }
          }
  
@@ -338,7 +341,7 @@ index 6854d29..cc35a9b 100644
          }
 diff --git a/ggml/src/ggml-cuda/sealkv-attn.cu b/ggml/src/ggml-cuda/sealkv-attn.cu
 new file mode 100644
-index 0000000..552a8c8
+index 00000000..552a8c89
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv-attn.cu
 @@ -0,0 +1,120 @@
@@ -464,7 +467,7 @@ index 0000000..552a8c8
 +}
 diff --git a/ggml/src/ggml-cuda/sealkv-attn.cuh b/ggml/src/ggml-cuda/sealkv-attn.cuh
 new file mode 100644
-index 0000000..9eb0c11
+index 00000000..9eb0c11e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv-attn.cuh
 @@ -0,0 +1,8 @@
@@ -478,7 +481,7 @@ index 0000000..9eb0c11
 +void ggml_cuda_sealkv_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/sealkv/LICENSE b/ggml/src/ggml-cuda/sealkv/LICENSE
 new file mode 100644
-index 0000000..261eeb9
+index 00000000..261eeb9e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/LICENSE
 @@ -0,0 +1,201 @@
@@ -685,7 +688,7 @@ index 0000000..261eeb9
 +   limitations under the License.
 diff --git a/ggml/src/ggml-cuda/sealkv/NOTICE b/ggml/src/ggml-cuda/sealkv/NOTICE
 new file mode 100644
-index 0000000..f3c7bd7
+index 00000000..f3c7bd74
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/NOTICE
 @@ -0,0 +1,7 @@
@@ -698,7 +701,7 @@ index 0000000..f3c7bd7
 +- Algorithm:  SealKV (CPTC trellis-coded sealed KV-cache compression, Apache-2.0)
 diff --git a/ggml/src/ggml-cuda/sealkv/core/device_launch.h b/ggml/src/ggml-cuda/sealkv/core/device_launch.h
 new file mode 100644
-index 0000000..29ea704
+index 00000000..29ea7042
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/core/device_launch.h
 @@ -0,0 +1,41 @@
@@ -745,7 +748,7 @@ index 0000000..29ea704
 +} // namespace ninfer
 diff --git a/ggml/src/ggml-cuda/sealkv/core/paged_kv_page.h b/ggml/src/ggml-cuda/sealkv/core/paged_kv_page.h
 new file mode 100644
-index 0000000..d29e6ee
+index 00000000..d29e6eee
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/core/paged_kv_page.h
 @@ -0,0 +1,13 @@
@@ -764,7 +767,7 @@ index 0000000..d29e6ee
 +} // namespace ninfer
 diff --git a/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h b/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
 new file mode 100644
-index 0000000..8403d23
+index 00000000..8403d234
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/core/sealed_kv.h
 @@ -0,0 +1,88 @@
@@ -858,7 +861,7 @@ index 0000000..8403d23
 +#undef NINFER_SEALED_KV_HD
 diff --git a/ggml/src/ggml-cuda/sealkv/ninfer/kv_cache_storage.h b/ggml/src/ggml-cuda/sealkv/ninfer/kv_cache_storage.h
 new file mode 100644
-index 0000000..2a46f0e
+index 00000000..2a46f0e3
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ninfer/kv_cache_storage.h
 @@ -0,0 +1,53 @@
@@ -917,7 +920,7 @@ index 0000000..2a46f0e
 +} // namespace ninfer
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/device_limits.h b/ggml/src/ggml-cuda/sealkv/ops/common/device_limits.h
 new file mode 100644
-index 0000000..46febe2
+index 00000000..46febe2a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/device_limits.h
 @@ -0,0 +1,38 @@
@@ -961,7 +964,7 @@ index 0000000..46febe2
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/device_tier.h b/ggml/src/ggml-cuda/sealkv/ops/common/device_tier.h
 new file mode 100644
-index 0000000..b8cf432
+index 00000000..b8cf4326
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/device_tier.h
 @@ -0,0 +1,216 @@
@@ -1183,7 +1186,7 @@ index 0000000..b8cf432
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/load_kernel.h b/ggml/src/ggml-cuda/sealkv/ops/common/load_kernel.h
 new file mode 100644
-index 0000000..6101792
+index 00000000..6101792d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/load_kernel.h
 @@ -0,0 +1,15 @@
@@ -1204,7 +1207,7 @@ index 0000000..6101792
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/math.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/math.cuh
 new file mode 100644
-index 0000000..0ee559a
+index 00000000..0ee559a1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/math.cuh
 @@ -0,0 +1,127 @@
@@ -1337,7 +1340,7 @@ index 0000000..0ee559a
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/math.h b/ggml/src/ggml-cuda/sealkv/ops/common/math.h
 new file mode 100644
-index 0000000..dbbb88f
+index 00000000..dbbb88f5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/math.h
 @@ -0,0 +1,43 @@
@@ -1386,7 +1389,7 @@ index 0000000..dbbb88f
 +#undef NINFER_KERNEL_HD
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/memory.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/memory.cuh
 new file mode 100644
-index 0000000..b890637
+index 00000000..b890637c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/memory.cuh
 @@ -0,0 +1,120 @@
@@ -1512,7 +1515,7 @@ index 0000000..b890637
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/mma.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/mma.cuh
 new file mode 100644
-index 0000000..4bd19c4
+index 00000000..4bd19c42
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/mma.cuh
 @@ -0,0 +1,212 @@
@@ -1730,7 +1733,7 @@ index 0000000..4bd19c4
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/pre_sm80.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/pre_sm80.cuh
 new file mode 100644
-index 0000000..dbd592a
+index 00000000..dbd592a7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/pre_sm80.cuh
 @@ -0,0 +1,209 @@
@@ -1945,7 +1948,7 @@ index 0000000..dbd592a
 +} // namespace ninfer::ops::pre_sm80
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/sm70_emulation.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/sm70_emulation.cuh
 new file mode 100644
-index 0000000..15824e2
+index 00000000..15824e24
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/sm70_emulation.cuh
 @@ -0,0 +1,144 @@
@@ -2095,7 +2098,7 @@ index 0000000..15824e2
 +} // namespace ninfer::ops::sm70
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/sm75_mma.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/sm75_mma.cuh
 new file mode 100644
-index 0000000..913df08
+index 00000000..913df083
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/sm75_mma.cuh
 @@ -0,0 +1,191 @@
@@ -2292,7 +2295,7 @@ index 0000000..913df08
 +#endif
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/common/warp.cuh b/ggml/src/ggml-cuda/sealkv/ops/common/warp.cuh
 new file mode 100644
-index 0000000..00597ab
+index 00000000..00597abc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/common/warp.cuh
 @@ -0,0 +1,59 @@
@@ -2357,7 +2360,7 @@ index 0000000..00597ab
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/kv_cache/hadamard_d256.cuh b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/hadamard_d256.cuh
 new file mode 100644
-index 0000000..63690f0
+index 00000000..63690f0f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/hadamard_d256.cuh
 @@ -0,0 +1,67 @@
@@ -2430,7 +2433,7 @@ index 0000000..63690f0
 +} // namespace ninfer::ops
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/decode.cuh b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/decode.cuh
 new file mode 100644
-index 0000000..6938c43
+index 00000000..6938c436
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/decode.cuh
 @@ -0,0 +1,94 @@
@@ -2530,7 +2533,7 @@ index 0000000..6938c43
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/format.h b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/format.h
 new file mode 100644
-index 0000000..8705422
+index 00000000..8705422c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/format.h
 @@ -0,0 +1,274 @@
@@ -2810,7 +2813,7 @@ index 0000000..8705422
 +#undef NINFER_SEALED_HD
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/launch.h b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/launch.h
 new file mode 100644
-index 0000000..661ec81
+index 00000000..661ec817
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/launch.h
 @@ -0,0 +1,29 @@
@@ -2845,7 +2848,7 @@ index 0000000..661ec81
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/seal.cu b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/seal.cu
 new file mode 100644
-index 0000000..9b4a49e
+index 00000000..9b4a49e9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/seal.cu
 @@ -0,0 +1,74 @@
@@ -2925,7 +2928,7 @@ index 0000000..9b4a49e
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/seal.cuh b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/seal.cuh
 new file mode 100644
-index 0000000..c8cfb5a
+index 00000000..c8cfb5a7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/kv_cache/sealed/seal.cuh
 @@ -0,0 +1,275 @@
@@ -3206,7 +3209,7 @@ index 0000000..c8cfb5a
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/launch.h b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/launch.h
 new file mode 100644
-index 0000000..7f48c6e
+index 00000000..7f48c6e0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/launch.h
 @@ -0,0 +1,153 @@
@@ -3365,7 +3368,7 @@ index 0000000..7f48c6e
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/prepare.cuh b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/prepare.cuh
 new file mode 100644
-index 0000000..5781b9a
+index 00000000..5781b9aa
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/prepare.cuh
 @@ -0,0 +1,127 @@
@@ -3498,7 +3501,7 @@ index 0000000..5781b9a
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/prompt.cu b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/prompt.cu
 new file mode 100644
-index 0000000..279dfc0
+index 00000000..279dfc0e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/prompt.cu
 @@ -0,0 +1,653 @@
@@ -4157,7 +4160,7 @@ index 0000000..279dfc0
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/reduce.cuh b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/reduce.cuh
 new file mode 100644
-index 0000000..881986c
+index 00000000..881986c9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/reduce.cuh
 @@ -0,0 +1,161 @@
@@ -4324,7 +4327,7 @@ index 0000000..881986c
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/relative_bias.cuh b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/relative_bias.cuh
 new file mode 100644
-index 0000000..c787b28
+index 00000000..c787b28d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/relative_bias.cuh
 @@ -0,0 +1,102 @@
@@ -4432,7 +4435,7 @@ index 0000000..c787b28
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/rotate.cuh b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/rotate.cuh
 new file mode 100644
-index 0000000..e3f15d8
+index 00000000..e3f15d85
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/rotate.cuh
 @@ -0,0 +1,27 @@
@@ -4465,7 +4468,7 @@ index 0000000..e3f15d8
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/row_tile.cuh b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/row_tile.cuh
 new file mode 100644
-index 0000000..b147c90
+index 00000000..b147c903
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/row_tile.cuh
 @@ -0,0 +1,932 @@
@@ -5403,7 +5406,7 @@ index 0000000..b147c90
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/small.cu b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/small.cu
 new file mode 100644
-index 0000000..e7cfd34
+index 00000000..e7cfd341
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/ops/softmax_attention/dense/sealed/small.cu
 @@ -0,0 +1,322 @@
@@ -5731,7 +5734,7 @@ index 0000000..e7cfd34
 +} // namespace ninfer::ops::sealed
 diff --git a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 new file mode 100644
-index 0000000..cad3fd5
+index 00000000..cad3fd54
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 @@ -0,0 +1,514 @@
@@ -6251,7 +6254,7 @@ index 0000000..cad3fd5
 +}
 diff --git a/ggml/src/ggml-sealkv.c b/ggml/src/ggml-sealkv.c
 new file mode 100644
-index 0000000..32f1aeb
+index 00000000..32f1aeba
 --- /dev/null
 +++ b/ggml/src/ggml-sealkv.c
 @@ -0,0 +1,115 @@
@@ -6371,7 +6374,7 @@ index 0000000..32f1aeb
 +        : false;
 +}
 diff --git a/include/llama.h b/include/llama.h
-index c1de588..2a57a19 100644
+index a7dc3bb9..8968fa35 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -443,6 +443,9 @@ extern "C" {
@@ -6385,7 +6388,7 @@ index c1de588..2a57a19 100644
  
      struct llama_model_tensor_override {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 93187b0..4d59444 100644
+index 86122507..25747455 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,6 +1,7 @@
@@ -6396,7 +6399,7 @@ index 93187b0..4d59444 100644
  #include "llama-arch.h"
  #include "llama-graph.h"
  #include "llama-impl.h"
-@@ -334,8 +335,17 @@ llama_context::llama_context(
+@@ -346,8 +347,17 @@ llama_context::llama_context(
          cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
      }
  
@@ -6416,7 +6419,7 @@ index 93187b0..4d59444 100644
  
      // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
      // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
-@@ -546,12 +556,13 @@ llama_context::llama_context(
+@@ -579,12 +589,13 @@ llama_context::llama_context(
      // init the memory module
      if (!hparams.vocab_only) {
          llama_memory_params params_mem = {
@@ -6436,7 +6439,7 @@ index 93187b0..4d59444 100644
          };
  
          memory.reset(model.create_memory(params_mem, cparams));
-@@ -4702,8 +4713,16 @@ llama_context_params llama_context_default_params() {
+@@ -4972,8 +4983,16 @@ llama_context_params llama_context_default_params() {
          /*.sampler                     =*/ nullptr,
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
@@ -6454,10 +6457,10 @@ index 93187b0..4d59444 100644
  }
  
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 52c85bd..3c4de01 100644
+index 096c3d88..e466e32a 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -73,4 +73,6 @@ struct llama_cparams {
+@@ -76,4 +76,6 @@ struct llama_cparams {
  
      // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
      llama_context * ctx_state_src;
@@ -6465,7 +6468,7 @@ index 52c85bd..3c4de01 100644
 +    int32_t sealkv_mode = 0;
  };
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 5323646..f3f0887 100644
+index ad6a65f1..d71735c9 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1,5 +1,6 @@
@@ -6475,7 +6478,7 @@ index 5323646..f3f0887 100644
  #include "llama-impl.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -648,6 +649,13 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+@@ -761,6 +762,13 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
      if (self_v_idxs && self_v_idxs->buffer) {
          mctx->set_input_v_idxs(self_v_idxs, ubatch);
      }
@@ -6489,7 +6492,7 @@ index 5323646..f3f0887 100644
  
      // the mask is left unallocated when the graph only stores K/V without attending
      // (e.g. DFlash's KV-injection pass)
-@@ -666,7 +674,15 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -779,7 +787,15 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
      res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
    //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
  
@@ -6506,7 +6509,7 @@ index 5323646..f3f0887 100644
  
      return res;
  }
-@@ -785,9 +801,18 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+@@ -898,9 +914,18 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
              mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
          }
      }
@@ -6526,7 +6529,7 @@ index 5323646..f3f0887 100644
  
      // swa tensors may not be allocated if there are no SWA attention layers
      if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
-@@ -813,6 +838,10 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
+@@ -926,6 +951,10 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
        //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
      }
  
@@ -6537,7 +6540,7 @@ index 5323646..f3f0887 100644
      if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
          res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
      }
-@@ -1207,11 +1236,24 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+@@ -1320,11 +1349,24 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
  }
  
  void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
@@ -6566,7 +6569,7 @@ index 5323646..f3f0887 100644
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
-@@ -1236,7 +1278,15 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+@@ -1351,7 +1393,15 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
      res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
    //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
  
@@ -6583,7 +6586,7 @@ index 5323646..f3f0887 100644
  
      res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
  
-@@ -3443,6 +3493,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3678,6 +3728,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
  
@@ -6596,7 +6599,7 @@ index 5323646..f3f0887 100644
          inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
      }
  
-@@ -3534,32 +3590,51 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3748,33 +3804,59 @@ ggml_tensor * llm_graph_context::build_attn(
      ggml_build_forward_expand(gf, v_cur);
      ggml_build_forward_expand(gf, k_cur);
  
@@ -6616,6 +6619,16 @@ index 5323646..f3f0887 100644
  
 -        k = k_cur;
 -        v = v_cur;
+-    } else {
+-        {
+-            const auto & k_idxs = inp->get_k_idxs();
+-            const auto & v_idxs = inp->get_v_idxs();
++        if (ggml_tensor * k_scale = mctx_cur->get_k_scale(il)) {
++            q_c = ggml_mul(ctx0, q_c, k_scale);
++        }
+ 
+-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 +        ggml_tensor * q_p = ggml_permute(ctx0, q_c, 0, 2, 1, 3);
 +        ggml_tensor * k_p = ggml_permute(ctx0, k_c, 0, 2, 1, 3);
 +        ggml_tensor * v_p = ggml_permute(ctx0, v_c, 0, 2, 1, 3);
@@ -6624,50 +6637,49 @@ index 5323646..f3f0887 100644
 +        ggml_flash_attn_ext_add_sinks(cur, sinks);
 +        ggml_flash_attn_ext_set_sealkv(cur, inp->self_sealkv_pos, il, -1, mctx_cur->get_sealkv_ctx());
 +        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
-     } else {
--        {
--            const auto & k_idxs = inp->get_k_idxs();
--            const auto & v_idxs = inp->get_v_idxs();
++        if (ggml_tensor * v_scale = mctx_cur->get_v_scale(il)) {
++            cur = ggml_mul(ctx0, cur, v_scale);
+         }
++    } else {
 +        ggml_tensor * q = q_cur;
 +        ggml_tensor * k;
 +        ggml_tensor * v;
  
--            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
--            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
--        }
-+        if (cparams.training) {
-+            GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
- 
 -        k = mctx_cur->get_k(ctx0, il);
 -        v = mctx_cur->get_v(ctx0, il);
 -    }
++        if (cparams.training) {
++            GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
+ 
+-    const auto & kq_mask = inp->self_attn_mask.raw;
+-    const auto & kv_rows = inp->self_attn_mask.rows;
 +            k = k_cur;
 +            v = v_cur;
 +        } else {
 +            {
 +                const auto & k_idxs = inp->get_k_idxs();
 +                const auto & v_idxs = inp->get_v_idxs();
- 
--    const auto & kq_mask = inp->self_attn_mask.raw;
--    const auto & kv_rows = inp->self_attn_mask.rows;
++
 +                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
 +                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 +            }
- 
--    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++
 +            k = mctx_cur->get_k(ctx0, il);
 +            v = mctx_cur->get_v(ctx0, il);
 +        }
-+
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
 +        const auto & kq_mask = inp->self_attn_mask.raw;
 +        const auto & kv_rows = inp->self_attn_mask.rows;
 +
-+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++        cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
++                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
 +    }
-     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
      cb(cur, "kqv_out", il);
  
-@@ -3846,29 +3921,49 @@ ggml_tensor * llm_graph_context::build_attn(
+     if (inp->self_v_rot[il]) {
+@@ -4047,25 +4129,52 @@ static ggml_tensor * build_attn_iswa_impl(
  
      const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
  
@@ -6680,7 +6692,7 @@ index 5323646..f3f0887 100644
 -    }
 +    if (!is_swa && !use_kv_cur && k_cur && v_cur &&
 +        mctx_cur->is_sealkv_layer(il) && inp->self_sealkv_pos &&
-+        cparams.flash_attn && kq_b == nullptr && (!sinks || ggml_is_vector(sinks)) &&
++        cparams.flash_attn && bias == nullptr && (!sinks || ggml_is_vector(sinks)) &&
 +        hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap) {
 +        ggml_tensor * q_c = ggml_is_contiguous(q_cur) ? q_cur : ggml_cont(ctx0, q_cur);
 +        ggml_tensor * k_c = ggml_is_contiguous(k_cur) ? k_cur : ggml_cont(ctx0, k_cur);
@@ -6688,53 +6700,53 @@ index 5323646..f3f0887 100644
  
 -    if (store_kv && v_cur) {
 -        const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
++        if (ggml_tensor * k_scale = mctx_cur->get_k_scale(il)) {
++            q_c = ggml_mul(ctx0, q_c, k_scale);
++        }
+ 
+-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+-    }
 +        ggml_tensor * q_p = ggml_permute(ctx0, q_c, 0, 2, 1, 3);
 +        ggml_tensor * k_p = ggml_permute(ctx0, k_c, 0, 2, 1, 3);
 +        ggml_tensor * v_p = ggml_permute(ctx0, v_c, 0, 2, 1, 3);
  
--        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
--    }
+-    ggml_tensor * q = q_cur;
+-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 +        cur = ggml_flash_attn_ext(ctx0, q_p, k_p, v_p, nullptr, kq_scale, 0.0f, 0.0f);
 +        ggml_flash_attn_ext_add_sinks(cur, sinks);
 +        ggml_flash_attn_ext_set_sealkv(cur, inp->self_sealkv_pos, il, -1, mctx_cur->get_sealkv_ctx());
 +        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
++        if (ggml_tensor * v_scale = mctx_cur->get_v_scale(il)) {
++            cur = ggml_mul(ctx0, cur, v_scale);
++        }
 +    } else {
 +        // optionally store to KV cache
 +        if (store_kv && k_cur) {
 +            const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
- 
--    if (!kq_mask) {
--        kq_mask = is_swa ? inp->self_attn_mask_swa.raw : inp->self_attn_mask.raw;
--    }
--    const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
++
 +            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
 +        }
- 
--    ggml_tensor * q = q_cur;
--    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
--    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
++
 +        if (store_kv && v_cur) {
 +            const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
- 
--    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++
 +            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 +        }
-+
-+        if (!kq_mask) {
-+            kq_mask = is_swa ? inp->self_attn_mask_swa.raw : inp->self_attn_mask.raw;
-+        }
-+        const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
-+
+ 
+-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
 +        ggml_tensor * q = q_cur;
 +        ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
 +        ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 +
-+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++        cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
++                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
 +    }
-     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
-     cb(cur, "kqv_out", il);
+     gctx.cb(cur, "kqv_out", il);
  
-@@ -4111,6 +4206,12 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+     if (v_rot) {
+@@ -4321,6 +4430,12 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -6748,10 +6760,10 @@ index 5323646..f3f0887 100644
      }
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 3238452..c8d0c38 100644
+index ec72a001..5ebb6a95 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -381,6 +381,7 @@ public:
+@@ -439,6 +439,7 @@ public:
  
      ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
      ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
@@ -6759,7 +6771,7 @@ index 3238452..c8d0c38 100644
  
      llm_attn_mask self_attn_mask;
  
-@@ -537,6 +538,7 @@ public:
+@@ -595,6 +596,7 @@ public:
      ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
      ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
      ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
@@ -6768,7 +6780,7 @@ index 3238452..c8d0c38 100644
      llm_attn_mask self_attn_mask;
      llm_attn_mask self_attn_mask_swa;
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 0d736d5..82be524 100644
+index 0d736d51..82be5248 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
 @@ -26,9 +26,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -6805,7 +6817,7 @@ index 0d736d5..82be524 100644
      LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
  
 diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
-index 1984404..babcd69 100644
+index 19844040..babcd692 100644
 --- a/src/llama-kv-cache-iswa.h
 +++ b/src/llama-kv-cache-iswa.h
 @@ -28,7 +28,8 @@ public:
@@ -6829,7 +6841,7 @@ index 1984404..babcd69 100644
      ~llama_kv_cache_iswa() = default;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 65726bd..568e48e 100644
+index caef8b00..d67fa247 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,5 +1,6 @@
@@ -6962,7 +6974,7 @@ index 65726bd..568e48e 100644
          LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
                  (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
                  ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
-@@ -424,12 +492,23 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+@@ -421,12 +489,23 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
      }
  }
  
@@ -6986,7 +6998,7 @@ index 65726bd..568e48e 100644
      if (data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
-@@ -437,9 +516,53 @@ void llama_kv_cache::clear(bool data) {
+@@ -434,9 +513,53 @@ void llama_kv_cache::clear(bool data) {
      }
  }
  
@@ -7040,7 +7052,7 @@ index 65726bd..568e48e 100644
      for (uint32_t s = 0; s < n_stream; ++s) {
          auto & cells = v_cells[s];
          for (uint32_t i = 0; i < cells.size(); ++i) {
-@@ -459,6 +582,11 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -456,6 +579,11 @@ bool llama_kv_cache::seq_rm_logical(llama_seq_id seq_id, llama_pos p0, llama_pos
              v_heads[s] = std::min(v_heads[s], i);
          }
      }
@@ -7052,7 +7064,7 @@ index 65726bd..568e48e 100644
      return true;
  }
  
-@@ -479,6 +607,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -476,6 +604,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          p1 = std::numeric_limits<llama_pos>::max();
      }
  
@@ -7066,7 +7078,7 @@ index 65726bd..568e48e 100644
      if (seq_id >= 0) {
          auto & cells = v_cells[seq_to_stream[seq_id]];
          auto & head  = v_heads[seq_to_stream[seq_id]];
-@@ -528,6 +663,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -513,6 +648,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          }
      }
  
@@ -7077,7 +7089,7 @@ index 65726bd..568e48e 100644
      return true;
  }
  
-@@ -772,6 +911,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown()
+@@ -757,6 +896,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown()
          ret[buft] += size;
      }
  
@@ -7097,7 +7109,7 @@ index 65726bd..568e48e 100644
      return ret;
  }
  
-@@ -1271,6 +1423,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1275,6 +1427,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -7125,7 +7137,7 @@ index 65726bd..568e48e 100644
      }
      return res;
  }
-@@ -2177,7 +2332,11 @@ size_t llama_kv_cache::size_k_bytes() const {
+@@ -2318,7 +2473,11 @@ size_t llama_kv_cache::size_k_bytes() const {
      size_t size_k_bytes = 0;
  
      for (const auto & layer : layers) {
@@ -7138,7 +7150,7 @@ index 65726bd..568e48e 100644
      }
  
      return size_k_bytes;
-@@ -2187,7 +2346,11 @@ size_t llama_kv_cache::size_v_bytes() const {
+@@ -2328,7 +2487,11 @@ size_t llama_kv_cache::size_v_bytes() const {
      size_t size_v_bytes = 0;
  
      for (const auto & layer : layers) {
@@ -7151,7 +7163,7 @@ index 65726bd..568e48e 100644
      }
  
      return size_v_bytes;
-@@ -2322,6 +2485,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2463,6 +2626,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -7162,7 +7174,7 @@ index 65726bd..568e48e 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2403,6 +2570,10 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2544,6 +2711,10 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -7173,7 +7185,7 @@ index 65726bd..568e48e 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -3187,6 +3358,18 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
+@@ -3328,6 +3499,18 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
      return kv->get_v_rot();
  }
  
@@ -7193,7 +7205,7 @@ index 65726bd..568e48e 100644
      kv->set_input_k_shift(dst);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 9cf94aa..42f27ab 100644
+index 8072e308..91729a70 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -12,6 +12,7 @@ struct llama_cparams;
@@ -7230,7 +7242,7 @@ index 9cf94aa..42f27ab 100644
      void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
      void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
  
-@@ -344,6 +352,14 @@ private:
+@@ -356,6 +364,14 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
@@ -7245,7 +7257,7 @@ index 9cf94aa..42f27ab 100644
      size_t total_size() const;
  
      size_t size_k_bytes() const;
-@@ -453,6 +469,10 @@ public:
+@@ -465,6 +481,10 @@ public:
      std::vector<ggml_tensor *> get_k_rot() const;
      std::vector<ggml_tensor *> get_v_rot() const;
  
@@ -7257,10 +7269,10 @@ index 9cf94aa..42f27ab 100644
      void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
  
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index 6708a34..e6f3d30 100644
+index 50239dd4..9accb1df 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
-@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
+@@ -31,7 +31,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                              /* layer filters */
      const layer_filter_cb & filter_attn,
      const layer_filter_cb & filter_recr,
@@ -7270,7 +7282,7 @@ index 6708a34..e6f3d30 100644
      hparams(model.hparams),
      mem_attn(new llama_kv_cache(
          model,
-@@ -50,7 +51,10 @@ llama_memory_hybrid::llama_memory_hybrid(
+@@ -51,7 +52,10 @@ llama_memory_hybrid::llama_memory_hybrid(
              [&](int32_t il) { return !hparams.is_recr(il); }
              : filter_attn,
          nullptr,
@@ -7283,10 +7295,10 @@ index 6708a34..e6f3d30 100644
      mem_recr(new llama_memory_recurrent(
          model,
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
-index 495c62c..e5f3a7c 100644
+index d3053edb..7c6b1cf4 100644
 --- a/src/llama-memory-hybrid.h
 +++ b/src/llama-memory-hybrid.h
-@@ -40,7 +40,8 @@ public:
+@@ -41,7 +41,8 @@ public:
                              /* layer filters */
      const layer_filter_cb & filter_attn = nullptr,
      const layer_filter_cb & filter_recr = nullptr,
@@ -7297,7 +7309,7 @@ index 495c62c..e5f3a7c 100644
      ~llama_memory_hybrid() = default;
  
 diff --git a/src/llama-memory.h b/src/llama-memory.h
-index 37d01ed..9636d08 100644
+index 37d01ed1..9636d085 100644
 --- a/src/llama-memory.h
 +++ b/src/llama-memory.h
 @@ -29,6 +29,9 @@ struct llama_memory_params {
@@ -7311,10 +7323,10 @@ index 37d01ed..9636d08 100644
  
  // the tensor contexts and backend buffers of a memory instance
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 919461b..c7cf99b 100644
+index 7008be02..cb3bd88b 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3637,7 +3637,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3789,7 +3789,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
@@ -7325,7 +7337,7 @@ index 919461b..c7cf99b 100644
                      }
                  } else {
                      llama_kv_cache::layer_filter_cb filter = nullptr;
-@@ -3712,7 +3714,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3864,7 +3866,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                                      nullptr,
                                      filter,
                                      reuse,
@@ -7335,7 +7347,7 @@ index 919461b..c7cf99b 100644
                          }
                      } else {
                          GGML_ASSERT(!hparams.is_swa_any());
-@@ -3733,7 +3736,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3885,7 +3888,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                                  nullptr,
                                  filter,
                                  nullptr,

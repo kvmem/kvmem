@@ -1,9 +1,9 @@
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 0000000..1111111 100644
+index 0220f4f7..f00b66b9 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -2586,7 +2586,8 @@ struct llama_vocab::impl {
-                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN2;
+@@ -2616,7 +2616,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_BILGE;
                  clean_spaces = false;
              } else if (
 -                    tokenizer_pre == "qwen35") {

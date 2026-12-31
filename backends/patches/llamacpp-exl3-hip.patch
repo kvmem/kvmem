@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 5aae13b..2fc23ae 100644
+index aabe9eb9..0c8c3353 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -6489,9 +6489,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3693,9 +3693,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  default:
                      return false;
              }
@@ -22,7 +22,7 @@ index 5aae13b..2fc23ae 100644
              return false; // trellis fork: the coded embedding stays in host memory (CPU op)
          case GGML_OP_MUL_MAT:
 diff --git a/ggml/src/ggml-cuda/trellis.cu b/ggml/src/ggml-cuda/trellis.cu
-index a825694..9ac0e99 100644
+index a825694d..9ac0e99f 100644
 --- a/ggml/src/ggml-cuda/trellis.cu
 +++ b/ggml/src/ggml-cuda/trellis.cu
 @@ -417,7 +417,7 @@ static __device__ __forceinline__ void trellis_warp_stages(float (&v)[E], int la
@@ -35,10 +35,10 @@ index a825694..9ac0e99 100644
          }
      }
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index 5c58294..3348223 100644
+index db915fb9..8bf94bfe 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
-@@ -133,6 +133,71 @@ else()
+@@ -129,6 +129,71 @@ else()
      set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE HIP)
  endif()
  
@@ -112,7 +112,7 @@ index 5c58294..3348223 100644
  option(GGML_HIP_Q2_K_UNROLL_WORKAROUND "Limit Q2_K MMQ loop unrolling with HIP 7.15+" ON)
 diff --git a/ggml/src/ggml-hip/trellis/common_hip.cuh b/ggml/src/ggml-hip/trellis/common_hip.cuh
 new file mode 100644
-index 0000000..d9923f3
+index 00000000..d9923f31
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/common_hip.cuh
 @@ -0,0 +1,698 @@
@@ -816,7 +816,7 @@ index 0000000..d9923f3
 +#endif  // TQ_HIP_GEMM_INTERNAL
 diff --git a/ggml/src/ggml-hip/trellis/decode_hip.cu b/ggml/src/ggml-hip/trellis/decode_hip.cu
 new file mode 100644
-index 0000000..689ede0
+index 00000000..689ede0c
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/decode_hip.cu
 @@ -0,0 +1,194 @@
@@ -1016,7 +1016,7 @@ index 0000000..689ede0
 +}  // extern "C"
 diff --git a/ggml/src/ggml-hip/trellis/exl3-hip-parity-test.cpp b/ggml/src/ggml-hip/trellis/exl3-hip-parity-test.cpp
 new file mode 100644
-index 0000000..e7d7c13
+index 00000000..e7d7c13f
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/exl3-hip-parity-test.cpp
 @@ -0,0 +1,2195 @@
@@ -3217,7 +3217,7 @@ index 0000000..e7d7c13
 +}
 diff --git a/ggml/src/ggml-hip/trellis/gemm_hip.cu b/ggml/src/ggml-hip/trellis/gemm_hip.cu
 new file mode 100644
-index 0000000..5244b0f
+index 00000000..5244b0f4
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/gemm_hip.cu
 @@ -0,0 +1,280 @@
@@ -3503,7 +3503,7 @@ index 0000000..5244b0f
 +}  // extern "C"
 diff --git a/ggml/src/ggml-hip/trellis/gemm_hip_hi.cu b/ggml/src/ggml-hip/trellis/gemm_hip_hi.cu
 new file mode 100644
-index 0000000..b36096b
+index 00000000..b36096b8
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/gemm_hip_hi.cu
 @@ -0,0 +1,49 @@
@@ -3558,7 +3558,7 @@ index 0000000..b36096b
 +}  // namespace tq_gemm_hip
 diff --git a/ggml/src/ggml-hip/trellis/gemm_hip_lo.cu b/ggml/src/ggml-hip/trellis/gemm_hip_lo.cu
 new file mode 100644
-index 0000000..76d9f43
+index 00000000..76d9f436
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/gemm_hip_lo.cu
 @@ -0,0 +1,52 @@
@@ -3616,7 +3616,7 @@ index 0000000..76d9f43
 +}  // namespace tq_gemm_hip
 diff --git a/ggml/src/ggml-hip/trellis/gemv_hip.cu b/ggml/src/ggml-hip/trellis/gemv_hip.cu
 new file mode 100644
-index 0000000..18627b9
+index 00000000..18627b98
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/gemv_hip.cu
 @@ -0,0 +1,517 @@
@@ -4139,7 +4139,7 @@ index 0000000..18627b9
 +}  // extern "C"
 diff --git a/ggml/src/ggml-hip/trellis/gemv_hip_dot2.cu b/ggml/src/ggml-hip/trellis/gemv_hip_dot2.cu
 new file mode 100644
-index 0000000..58b4706
+index 00000000..58b47061
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/gemv_hip_dot2.cu
 @@ -0,0 +1,348 @@
@@ -4493,7 +4493,7 @@ index 0000000..58b4706
 +}  // namespace tq_gemv_hip
 diff --git a/ggml/src/ggml-hip/trellis/gemv_hip_internal.cuh b/ggml/src/ggml-hip/trellis/gemv_hip_internal.cuh
 new file mode 100644
-index 0000000..762d2f3
+index 00000000..762d2f3b
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/gemv_hip_internal.cuh
 @@ -0,0 +1,89 @@
@@ -4588,7 +4588,7 @@ index 0000000..762d2f3
 +}  // namespace tq_gemv_hip
 diff --git a/ggml/src/ggml-hip/trellis/rotate_hip.cu b/ggml/src/ggml-hip/trellis/rotate_hip.cu
 new file mode 100644
-index 0000000..8595e8f
+index 00000000..8595e8f5
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/rotate_hip.cu
 @@ -0,0 +1,514 @@
@@ -5108,7 +5108,7 @@ index 0000000..8595e8f
 +}  // extern "C"
 diff --git a/ggml/src/ggml-hip/trellis/runtime_hip.cu b/ggml/src/ggml-hip/trellis/runtime_hip.cu
 new file mode 100644
-index 0000000..d67206e
+index 00000000..d67206e7
 --- /dev/null
 +++ b/ggml/src/ggml-hip/trellis/runtime_hip.cu
 @@ -0,0 +1,119 @@
