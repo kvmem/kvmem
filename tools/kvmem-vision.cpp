@@ -109,11 +109,26 @@ std::string kvmem_parse_media_messages(const std::string & body, bool allow_imag
     params.allow_image = allow_images;
     params.allow_audio = false;
     params.allow_video = allow_video;
-    oaicompat_chat_process_media(parsed, params, files);
+    // v1.2.0 generates a fresh per-request marker and writes it into the content
+    // parts; rewrite it to the process-wide marker that mtmd/the vision context
+    // were initialised with, otherwise mtmd_tokenize cannot find it in the prompt.
+    const std::string request_marker = oaicompat_chat_process_media(parsed, params, files);
+    const std::string vision_marker = get_media_marker();
+    if (request_marker != vision_marker && parsed.contains("messages") && parsed["messages"].is_array()) {
+        for (auto & msg : parsed["messages"]) {
+            if (!msg.is_object() || !msg.contains("content") || !msg["content"].is_array()) continue;
+            for (auto & part : msg["content"]) {
+                if (part.is_object() && part.value("type", std::string()) == "media_marker" &&
+                        part.value("text", std::string()) == request_marker) {
+                    part["text"] = vision_marker;
+                }
+            }
+        }
+    }
     return parsed.dump();
 }
 
-const char * kvmem_vision_media_marker() {
+std::string kvmem_vision_media_marker() {
     return get_media_marker();
 }
 
@@ -123,7 +138,8 @@ kvmem_vision::kvmem_vision(llama_model * model, const std::string & path, bool g
     : model_(model), path_(path), device_(device), min_tokens_(min_tokens),
       max_tokens_(max_tokens), n_threads_(n_threads), dynamic_(dynamic), video_fps_(video_fps) {
     auto params = mtmd_context_params_default();
-    params.media_marker = get_media_marker();
+    const std::string media_marker = get_media_marker();
+    params.media_marker = media_marker.c_str();
     // In dynamic residency mode, keep the persistent context on CPU (0 GiB VRAM)
     // for metadata, tokenization, and decode dispatch; GPU encoder contexts are
     // loaded on-demand inside prepare() only for uncached media chunks and freed
@@ -295,7 +311,8 @@ mtmd_context * kvmem_vision::acquire_encode_ctx(mtmd_context *& dynamic_gpu,
     if (dynamic_gpu) return dynamic_gpu;
     if (dynamic_fallback) return ctx_;
     auto gparams = mtmd_context_params_default();
-    gparams.media_marker = get_media_marker();
+    const std::string marker = get_media_marker();
+    gparams.media_marker = marker.c_str();
     gparams.use_gpu = true;
     gparams.device = device_;
     gparams.image_min_tokens = min_tokens_;

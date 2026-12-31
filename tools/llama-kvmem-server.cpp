@@ -232,6 +232,7 @@ static void print_usage(const char * argv0) {
             "  --spec-draft-n-max N       draft tokens (default 3)\n"
             "  --spec-draft-p-min P       min draft probability (default 0)\n"
             "  --spec-draft-model PATH    DFlash2 draft GGUF; optional sidecar for MTP\n"
+            "  --spec-draft-device, -devd NAMES  draft model device, e.g. CUDA1 (default: follows --device)\n"
             "  --spec-draft-ngl, -ngld N  GPU layers for draft model (default: same as target)\n"
             "  --jinja                    native Jinja rendering (always enabled)\n"
             "  --chat-template TEMPLATE   override model chat template (Jinja text)\n"
@@ -376,8 +377,8 @@ static common_json nlohmann_to_common(const json & j) {
     return common_json::parse(j.dump());
 }
 
-static const char * tool_choice_cstr(common_chat_tool_choice c) {
-    switch (c) {
+static const char * tool_choice_cstr(const common_chat_tool_choice & c) {
+    switch (c.mode) {
         case COMMON_CHAT_TOOL_CHOICE_NONE:     return "none";
         case COMMON_CHAT_TOOL_CHOICE_REQUIRED: return "required";
         default:                               return "auto";
@@ -545,7 +546,7 @@ static bool history_seam_part_limit(const common_chat_params & formatted, size_t
     for (const auto & part : formatted.prompt.parts) {
         const size_t end = begin + part.text.size();
         if (seam < end) {
-            if (part.is_input) return false;
+            if (part.is_input()) return false;
             limit = end - seam;
             return true;
         }
@@ -874,11 +875,8 @@ static bool parse_chat_request(const json & body, ChatRequest & out, std::string
     if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
         const auto & tc = body.at("tool_choice");
         try {
-            if (tc.is_string()) {
-                out.tool_choice = common_chat_tool_choice_parse_oaicompat(tc.get<std::string>());
-            } else if (tc.is_object()) {
-                // OpenAI named-function form → required (template/grammar in T2).
-                out.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            if (tc.is_string() || tc.is_object()) {
+                out.tool_choice = common_chat_tool_choice_parse_oaicompat(nlohmann_to_common(tc), out.tools);
             } else {
                 err = "tool_choice must be a string or object";
                 return false;
@@ -1024,6 +1022,7 @@ int main(int argc, char ** argv) {
     int n_ctx = 2048;
     int ngl = 99;
     int draft_ngl = -1;
+    std::string draft_device;
     kvmem_server_devices device_config;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> shared_model(nullptr, llama_model_free);
     std::unique_ptr<llama_adapter_lora, decltype(&llama_adapter_lora_free)> adapter(nullptr, llama_adapter_lora_free);
@@ -1245,6 +1244,8 @@ int main(int argc, char ** argv) {
             st.spec_enabled = st.spec_algorithm != kvmem::SpeculativeAlgorithm::None;
         } else if (eq(arg, "--spec-draft-ngl") || eq(arg, "-ngld") || eq(arg, "--n-gpu-layers-draft")) {
             draft_ngl = kvmem_cli_int(arg, need(arg));
+        } else if (eq(arg, "--spec-draft-device") || eq(arg, "-devd") || eq(arg, "--device-draft")) {
+            draft_device = need(arg);
         } else if (eq(arg, "--spec-draft-model") || eq(arg, "-md")) {
             st.spec_draft_model = need(arg);
         } else if (eq(arg, "--spec-draft-n-max")) {
@@ -1654,6 +1655,7 @@ int main(int argc, char ** argv) {
             kvmem_spec_opts sopts;
             sopts.algorithm = st.spec_algorithm;
             sopts.draft_model = st.spec_draft_model;
+            sopts.draft_device = draft_device;
             sopts.n_max = st.spec_n_max;
             sopts.p_min = st.spec_p_min;
             sopts.n_gpu_layers = ngl;
