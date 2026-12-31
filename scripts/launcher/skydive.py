@@ -1,4 +1,4 @@
-"""KVMem Console controller for Skydive Mode (local voice desktop agent).
+"""KVMem Console controller for Fly Mode (local voice desktop agent).
 
 Manages binary/runtime/model readiness inspection, explicit desktop consent
 persistence, asynchronous SenseVoice-Small INT8 installation and voice runtime
@@ -157,7 +157,7 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
 
 
 class SkydiveManager:
-    """Thread-safe controller for Skydive Mode inside the KVMem local console."""
+    """Thread-safe controller for Fly Mode inside the KVMem local console."""
 
     def __init__(
         self,
@@ -859,16 +859,16 @@ class SkydiveManager:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 raise ValueError(
-                    "Skydive 模式已在运行中，请先停止后再重新启动。 / "
-                    "Skydive Mode is already running; stop it before starting again."
+                    "Fly 模式已在运行中，请先停止后再重新启动。 / "
+                    "Fly Mode is already running; stop it before starting again."
                 )
             self._release_proc_locked()
 
             binary = self.binary_path()
             if not binary.is_file():
                 raise ValueError(
-                    "未找到 Skydive 桌面代理程序（tools/kvdive/kv-dive.exe），请确认完整解压安装包。 / "
-                    "Skydive desktop agent executable not found (tools/kvdive/kv-dive.exe); verify the package is complete."
+                    "未找到 Fly 桌面代理程序（tools/kvdive/kv-dive.exe），请确认完整解压安装包。 / "
+                    "Fly desktop agent executable not found (tools/kvdive/kv-dive.exe); verify the package is complete."
                 )
 
             settings = self._settings_status()
@@ -1001,7 +1001,7 @@ class SkydiveManager:
         return result
 
     def close(self) -> None:
-        """Terminate all managed Skydive processes cleanly when the console exits."""
+        """Terminate all managed Fly Mode processes cleanly when the console exits."""
         with self._lock:
             proc = self._proc
             if proc is not None and proc.stdin is not None:
