@@ -23,7 +23,8 @@ def main():
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    for name in ("original", "integrated", "model", "fixture", "reference", "out"):
+    args.model = args.model.absolute()
+    for name in ("original", "integrated", "fixture", "reference", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     fixture = json.loads(args.fixture.read_text(encoding="utf-8"))

@@ -24,7 +24,9 @@ if a.dflash2:
   ap.error('--dflash2 requires Q8_0 and 1..7 drafts without batch MTP or a draft vocabulary override')
  a.kv_type='q8_0'
 elif a.mtp_drafts>3:ap.error('embedded MTP supports up to 3 drafts')
-for name in ('source','worker','model','tokenizer','out'):setattr(a,name,getattr(a,name).resolve())
+a.model = a.model.absolute()
+for name in ("source", "worker", "tokenizer", "out"):
+    setattr(a, name, getattr(a, name).resolve())
 out=a.out;out.mkdir(parents=True,exist_ok=True)
 # The two request waves may overlap in the prefix pool before an older conversation is read.
 retained=a.retained_sessions or (2*a.lanes if a.batch_mtp or a.dflash2 else max(4,a.lanes+1))
