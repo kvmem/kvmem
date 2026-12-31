@@ -323,12 +323,31 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        # An inferred owner can cover multiple concurrent branches. Only one
+        # request may update its retained history, never serialize upstream work.
+        with gateway._session_lock:
+            isolated = session_id in gateway._active_sessions
+            if not isolated:
+                gateway._active_sessions.add(session_id)
+        try:
+            self._run_chat(body, raw_body, auth_headers, session_id, isolated)
+        finally:
+            if not isolated:
+                with gateway._session_lock:
+                    gateway._active_sessions.remove(session_id)
+
+    def _run_chat(
+        self, body: dict[str, Any], raw_body: bytes, auth_headers: dict[str, str], session_id: str, isolated: bool
+    ) -> None:
+        gateway: PluginGateway = self.server.gateway  # type: ignore[attr-defined]
         model = str(body.get("model") or "kvmem-local")
         want_stream = bool(body.get("stream"))
         ctx: dict[str, Any] = {
             "session_id": session_id,
             "model": model,
             "headers": dict(self.headers.items()),
+            "isolated": isolated,
+            "completion_limit": body.get("max_completion_tokens") or body.get("max_tokens"),
             "messages": list(body.get("messages")) if isinstance(body.get("messages"), list) else [],
             "tools": list(body.get("tools")) if isinstance(body.get("tools"), list) else [],
             "internal_round": 0,
@@ -406,10 +425,12 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
             try:
                 status, result, ctype = self._call_upstream_json("/v1/chat/completions", upstream_payload, auth_headers)
             except (OSError, http.client.HTTPException, ValueError):
-                gateway.runner.on_abort(session_id)
+                if not isolated:
+                    gateway.runner.on_abort(session_id)
                 raise
             if status != 200 or not isinstance(result, dict):
-                gateway.runner.on_abort(session_id)
+                if not isolated:
+                    gateway.runner.on_abort(session_id)
                 raw_err = result.encode("utf-8") if isinstance(result, str) else json.dumps(result).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
@@ -459,7 +480,8 @@ class _PluginGatewayHandler(BaseHTTPRequestHandler):
             if all_virtual:
                 # A backend may request the private tool even after tool removal.
                 # Never expose its call or keep the incomplete exchange for retries.
-                gateway.runner.on_abort(session_id)
+                if not isolated:
+                    gateway.runner.on_abort(session_id)
                 self._send_json(502, {"error": {"message": "Internal archive recall could not complete."}})
                 return
 
@@ -555,6 +577,8 @@ class PluginGateway:
         self.api_key = api_key
         self._probed = False
         self._probe_lock = threading.Lock()
+        self._session_lock = threading.Lock()
+        self._active_sessions: set[str] = set()
         self._server: _GatewayThreadingServer | None = None
         self._thread: threading.Thread | None = None
 
