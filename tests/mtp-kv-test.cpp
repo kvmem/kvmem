@@ -634,6 +634,16 @@ static void check_replay_logits(llama_model * model, ggml_type type, int mtp_sta
             for (int i = 0; i < width; ++i) positions[i] = next + i;
             auto batch = llama_batch_get_one(proposed.data(), width);
             batch.pos = batch.logical_pos = positions.data();
+            // The recurrent snapshots start after the first evaluated token.
+            // Rejecting the entire batch needs the pre-evaluation state, just
+            // as in the GDN snapshot-vs-replay test below.
+            std::vector<uint8_t> prior;
+            if (hybrid && !keep) {
+                prior.resize(llama_state_seq_get_size_ext(ctx.get(), 0, flags));
+                require(!prior.empty() &&
+                        llama_state_seq_get_data_ext(ctx.get(), prior.data(), prior.size(), 0, flags) == prior.size(),
+                        "zero-accept recurrent checkpoint save failed");
+            }
             const auto means_before = kvmem_transfer_test_access::mean_tokens(*mem);
             llama_kvmem_begin_speculative_evaluation();
             require(llama_decode(ctx.get(), batch) == 0, "acceptance fixture evaluation failed");
@@ -650,7 +660,13 @@ static void check_replay_logits(llama_model * model, ggml_type type, int mtp_sta
                     "mean-K count differs from accepted prefix");
             require(kvmem_transfer_test_access::stamp(*mem).frontier == (uint64_t) (next + keep),
                     "accepted KV frontier differs");
+            if (!prior.empty()) {
+                require(llama_state_seq_set_data_ext(ctx.get(), prior.data(), prior.size(), 0, flags) == prior.size(),
+                        "zero-accept recurrent checkpoint restore failed");
+            }
             if (keep != width) require(llama_kvmem_remove_logical(ctx.get(), next + keep, -1), "rejected tail removal failed");
+            if (hybrid) require(hybrid->get_mem_recr()->seq_pos_max(0) == next + keep - 1,
+                    "recurrent state differs from accepted prefix");
             llama_kvmem_truncate_cached(next + keep);
             next += keep;
             require(mem->attention_view(false).valid && mem->store_n_tokens() == (uint32_t) next &&
