@@ -53,7 +53,8 @@ def main():
         parser.error("more than three drafts requires --dmtp-dir")
     if not args.mtp_drafts and (args.draft_model or args.dmtp_dir):
         parser.error("draft weights require a positive --mtp-drafts")
-    for name in ("source", "worker", "vision_worker", "mmproj", "model", "tokenizer", "out"):
+    args.model = args.model.absolute()
+    for name in ("source", "worker", "vision_worker", "mmproj", "tokenizer", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     png = args.image.read_bytes() if args.image else make_image()

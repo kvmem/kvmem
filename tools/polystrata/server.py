@@ -580,7 +580,9 @@ def main():
     if not (math.isfinite(args.lrfu_lambda) and 0 <= args.lrfu_lambda <= 1 and
             math.isfinite(args.lrfu_top_frac) and 0 < args.lrfu_top_frac <= 1):
         parser.error("invalid finite LRFU coefficients")
-    for name in ("source", "worker", "tokenizer", "model", "vision_worker", "mmproj"):
+    # The worker looks up the other split GGUF shards beside this link.
+    args.model = args.model.absolute()
+    for name in ("source", "worker", "tokenizer", "vision_worker", "mmproj"):
         if getattr(args, name) is None:
             continue
         setattr(args, name, getattr(args, name).resolve())

@@ -52,7 +52,8 @@ def main():
         parser.error("multiple retained sessions require --history-reuse")
     if args.disk_mib < 0 or (args.disk_mib and not args.baseline):
         parser.error("SSD performance runs require nonnegative --disk-mib and a saved original --baseline")
-    for name in ("source", "original", "integrated", "model", "tokenizer", "out"):
+    args.model = args.model.absolute()
+    for name in ("source", "original", "integrated", "tokenizer", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     disk_path = (args.out / "native cache with spaces").resolve()
