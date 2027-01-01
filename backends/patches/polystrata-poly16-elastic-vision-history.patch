@@ -1,0 +1,526 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index b807d7876c8ecf41b8348984790914302a0cc36d..e538d0a0da0f589a1a38919a53beabac1ce07b0e 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -625,11 +625,11 @@ bool read_ahead_on() {
+ }
+ 
+ #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+-bool prefill_read_ahead_on(const Engine& engine, bool small_card) {
++bool prefill_read_ahead_on(const Engine& engine, bool small_card, bool mapper_done) {
+ #ifdef STRATA_KVMEM
+     const bool mapped_qwen4 = engine.kvmem_enabled() && engine.ram_experts_mib() == -1 &&
+                               dynamic_cast<const Qwen4*>(&engine) != nullptr;
+-    return kvmem_prefill_read_ahead(mapped_qwen4, small_card, std::getenv("STRATA_READ_AHEAD"));
++    return kvmem_prefill_read_ahead(mapped_qwen4, small_card, mapper_done, std::getenv("STRATA_READ_AHEAD"));
+ #else
+     return read_ahead_on();
+ #endif
+@@ -2651,7 +2651,8 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
+         // A smaller DXGI grant with ample headroom is still usable. The next
+         // iteration rechecks the live grant, CUDA free bytes and any learned cap.
+         if (budget_collapsed && opt_.memory.budget && wddm_cliff_cap_ == 0 &&
+-            kvmem_wddm_can_rebase(ct2, cf2, dxgi_b2, total_u2, margin_bytes, step_unit, kCliffDropBytes)) {
++            kvmem_wddm_can_rebase(ct2, cf2, dxgi_b2, total_u2, margin_bytes, step_unit, kCliffDropBytes,
++                                  start_mapped > 0 && dxgi_ok && dxgi_s2 <= dxgi_s)) {
+             peak_dxgi_b = dxgi_b2;
+             continue;
+         }
+@@ -22578,7 +22579,7 @@ void Engine::run(const int32_t* tokens, int n) {
+     // kicks while waiting, and release finished layer's cold working set pages just like Engine::read().
+     const bool win_run_ahead =
+         !in_read_ && n >= 256 && mmq_ && !all_cached() && gg_ != nullptr && !pool_uncached_ &&
+-        prefill_read_ahead_on(*this, wddm_small_gpu_);
++        prefill_read_ahead_on(*this, wddm_small_gpu_, mapper_done_.load(std::memory_order_acquire));
+     struct WinRunAhead {
+         std::mutex m;
+         std::condition_variable cv;
+@@ -26318,7 +26319,7 @@ bool Engine::read_native(const int32_t* tokens, int n, const Mark* marks, int n_
+     // then VirtualUnlock layer il's non-kept cold pages back to Windows Standby RAM so working set stays bounded.
+     const bool win_layer_ahead =
+         (n_packs >= 2) && !all_cached() && gg_ != nullptr && !pool_uncached_ &&
+-        prefill_read_ahead_on(*this, wddm_small_gpu_);
++        prefill_read_ahead_on(*this, wddm_small_gpu_, mapper_done_.load(std::memory_order_acquire));
+     struct WinLayerAhead {
+         std::mutex m;
+         std::condition_variable cv;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index cea0664f4366a78cd981fa23cf7afdc2cb467472..d258cc159bcadfcf744aeabd97bfd8c09425bfda 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1963,17 +1963,18 @@ struct Session {
+             if (managed && passive_capture_idx < passive_captures.size()) {
+                 const auto& seg = passive_captures[passive_capture_idx];
+                 // The planner already clipped m at every mandatory boundary.
+-                // Capture only the user span inside the first native text call.
++                // Capture only the user span when it fits in the current native batch.
+                 static const bool join_query = strata::poly::prefill_enabled(
+                     "KVMEM_POLY_PREFILL_QUERY", "KVMEM_POLY_QWEN4_PREFILL_QUERY");
+                 // An active decode slot gets a turn at the prefix/query boundary.
+                 // Keep that turn when the scheduler is slicing prefill for writers.
+                 const bool writers_active = between && piece_max_tokens > 0;
+-                if (join_query && !writers_active && i == 0 && full_prefix && !layerwise && !pictures_any &&
++                const bool join_user = join_query && !writers_active && full_prefix && !layerwise &&
+                     !resident_input && !tool_refresh_planned &&
+-                    passive_captures.size() == 1 && seg.begin > 0 && seg.end <= m && seg.end <= engine.max_rows() &&
++                    passive_captures.size() == 1 && seg.begin > i && seg.end - i <= m && seg.end - i <= engine.max_rows() &&
+                     seg.role == strata::poly::KvmemMemory::PassiveCaptureKind::UserTask &&
+-                    !engine.memory().capture_query() && !engine.memory().replaying()) {
++                    !engine.memory().capture_query() && !engine.memory().replaying();
++                if (join_user) {
+                     engine.memory().begin_passive_query_capture(seg.begin, seg.end, seg.role);
+                     passive_capture_started = true;
+                     if (engine.memory_options().verify)
+@@ -1997,7 +1998,10 @@ struct Session {
+                     passive_capture_started = true;
+                 }
+                 if (!passive_capture_started && i < seg.begin) m = std::min(m, seg.begin - i);
+-                else if (passive_capture_started && i < seg.end) m = std::min(m, seg.end - i);
++                // Query rows are sliced inside the batch. Keep the trailing rows in
++                // that same call, without crossing a second pack or checkpoint.
++                else if (passive_capture_started && i < seg.end && (!join_user || m > engine.max_rows()))
++                    m = std::min(m, seg.end - i);
+             }
+             // At the aligned boundary eval() projects every row together and
+             // returns the last row's logits. No isolated last token or probe.
+diff --git a/engine/src/poly/vram_budget_test.cpp b/engine/src/poly/vram_budget_test.cpp
+index 2c145db80d59ef57ff1615d794c880b622533972..a204e769233019c84bc856f9133da0d126c4bc8b 100644
+--- a/engine/src/poly/vram_budget_test.cpp
++++ b/engine/src/poly/vram_budget_test.cpp
+@@ -1092,12 +1092,15 @@ void test_wait_with_periodic_kick() {
+ }
+ 
+ void test_kvmem_prefill_read_ahead() {
+-    CHECK(!kvmem_prefill_read_ahead(true, false, nullptr));
+-    CHECK(kvmem_prefill_read_ahead(true, true, nullptr));
+-    CHECK(kvmem_prefill_read_ahead(false, false, nullptr));
+-    CHECK(kvmem_prefill_read_ahead(true, false, "1"));
+-    CHECK(!kvmem_prefill_read_ahead(true, true, "0"));
+-    CHECK(!kvmem_prefill_read_ahead(false, false, "0"));
++    CHECK(!kvmem_prefill_read_ahead(true, false, false, nullptr));
++    CHECK(!kvmem_prefill_read_ahead(true, false, true, nullptr));
++    CHECK(kvmem_prefill_read_ahead(true, true, false, nullptr));
++    CHECK(!kvmem_prefill_read_ahead(true, true, true, nullptr));
++    CHECK(kvmem_prefill_read_ahead(false, true, true, nullptr));
++    CHECK(kvmem_prefill_read_ahead(false, false, true, nullptr));
++    CHECK(kvmem_prefill_read_ahead(true, true, true, "1"));
++    CHECK(!kvmem_prefill_read_ahead(true, true, false, "0"));
++    CHECK(!kvmem_prefill_read_ahead(false, false, true, "0"));
+ }
+ 
+ void test_kvmem_wddm_budget_rebase() {
+@@ -1113,6 +1116,15 @@ void test_kvmem_wddm_budget_rebase() {
+     CHECK(!fits(16, 720, 14511, 13792));
+     CHECK(!fits(16, 3300, 14511, 14512));
+     CHECK(!fits(16, 3300, 0, 0));
++    const auto growth = [](uint64_t free, uint64_t used, uint64_t margin, bool stable) {
++        return kvmem_wddm_can_rebase(8 * GiB, free * MiB, 6171 * MiB, used * MiB,
++                                     margin * MiB, 128 * MiB, 256 * MiB, stable);
++    };
++    CHECK(growth(2800, 4382, 894, true));
++    CHECK(!growth(2800, 4382, 894, false));
++    CHECK(!growth(2800, 4382, 2076, true));
++    CHECK(!growth(1277, 4382, 894, true));
++    CHECK(!growth(2800, 4894, 894, true));
+ }
+ 
+ void test_adaptive_wddm_headroom() {
+diff --git a/engine/src/poly/wddm_runtime_floor.hpp b/engine/src/poly/wddm_runtime_floor.hpp
+index 593cb2ac383ec234a287a44b1a3e9142b6a1c687..d756809f2f10d54396ca384931a77ac92cf56d7d 100644
+--- a/engine/src/poly/wddm_runtime_floor.hpp
++++ b/engine/src/poly/wddm_runtime_floor.hpp
+@@ -14,19 +14,21 @@
+ namespace strata::poly {
+ 
+ // Keep load-time read-ahead. For mapped Qwen4 experts, fetching the same
+-// spans on every KVMem prefill chunk can compete with staging from hot RAM.
+-inline bool kvmem_prefill_read_ahead(bool mapped_qwen4, bool small_card, const char* override_value) noexcept {
++// spans on every KVMem prefill chunk competes with staging from hot RAM.
++// Small cards still overlap cold reads until the background mapper finishes.
++inline bool kvmem_prefill_read_ahead(bool mapped_qwen4, bool small_card, bool mapper_done,
++                                     const char* override_value) noexcept {
+     if (override_value && *override_value)
+         return !(override_value[0] == '0' && override_value[1] == '\0');
+-    return !mapped_qwen4 || small_card;
++    return !mapped_qwen4 || (small_card && !mapper_done);
+ }
+ 
+-// A WDDM budget reduction on a large card can still leave several GiB for experts.
+-// Rebase the peak only if BOTH live budgets can fit another piece, the requested
+-// reserve and a full drop-sized cushion. Do not relax the small-card guard.
++// A smaller grant may still fit another piece, reserve and a full drop-sized cushion.
++// Small cards additionally require an established arena and no rise in shared usage.
+ inline bool kvmem_wddm_can_rebase(uint64_t total, uint64_t free, uint64_t budget, uint64_t used,
+-                                  uint64_t reserve, uint64_t piece, uint64_t cushion) noexcept {
+-    if (total <= (uint64_t(10) << 30) || used >= budget) return false;
++                                  uint64_t reserve, uint64_t piece, uint64_t cushion,
++                                  bool stable_growth = false) noexcept {
++    if ((!stable_growth && total <= (uint64_t(10) << 30)) || used >= budget) return false;
+     const uint64_t room = std::min(free, budget - used);
+     return room >= reserve && room - reserve >= piece && room - reserve - piece >= cushion;
+ }
+diff --git a/terminal/serve/codesign.py b/terminal/serve/codesign.py
+index b1da16042cd712db71a4146fd8d7fd16fb4e74d1..c074e8551651dc0e8e92b1bbc6cb4ad2e75c4c5c 100644
+--- a/terminal/serve/codesign.py
++++ b/terminal/serve/codesign.py
+@@ -758,11 +758,7 @@ def run_vision_preencode(
+             if not svc.fifo.acquire(blocking=False):
+                 return {"ok": True, "preempted": True, "elapsed_ms": 0.0, "on_cpu": False}
+             try:
+-                if callable(vision_up):
+-                    vision_up()
+-                res = v.encode(image_url)
+-                if hasattr(svc, "last_image_at"):
+-                    svc.last_image_at = time.time()
++                res = svc._encode_images([image_url], cancel)[0]
+             finally:
+                 svc.fifo.release()
+     duplex.note_vision_preencode()
+diff --git a/terminal/serve/generated_history.py b/terminal/serve/generated_history.py
+index ab101d943c226283a50cbe75824fd3b2e9c6b6c8..fbe5ecccee4dcca2c0c11550fa7c247fe9d16e09 100644
+--- a/terminal/serve/generated_history.py
++++ b/terminal/serve/generated_history.py
+@@ -3,6 +3,7 @@ from array import array
+ from collections import OrderedDict
+ from hashlib import sha256
+ import json
++import re
+ import threading
+ 
+ 
+@@ -89,6 +90,56 @@ def pieces(tokenizer, ids):
+     return b"".join(tokenizer.token_bytes(i) for i in ids)
+ 
+ 
++def _tool_history_text(text, calls, streams):
++    """Prove each generated block before matching the template's rendering of the wire call."""
++    pos, rendered = 0, []
++    for call in calls:
++        fn = call["function"]
++        args = fn["arguments"]
++        # The parser streams strings immediately and holds structured values until close.
++        # Use only the observed top-level order. Keep all values from the parsed call.
++        order = args
++        if call["id"] in streams:
++            try:
++                order = json.loads("".join(streams[call["id"]]))
++            except ValueError:
++                return text
++            if order != args:
++                return text
++        head = f"<tool_call>\n<function={fn['name']}>\n"
++        if not text.startswith(head, pos):
++            return text
++        pos += len(head)
++        params = {}
++        for name, value in args.items():
++            tag = f"<parameter={name}>\n"
++            if not text.startswith(tag, pos):
++                return text
++            pos += len(tag)
++            end = text.find("\n</parameter>\n", pos)
++            if end < 0:
++                return text
++            body = text[pos:end]
++            shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
++            if body != shown and isinstance(value, (list, dict)):
++                # Only JSON whitespace may differ. Quoted bytes, numeric spellings
++                # and nested key order must all survive the round trip.
++                compact = re.sub(r'"(?:[^"\\]|\\.)*"|[ \t\r\n]+',
++                                 lambda m: m[0] if m[0].startswith('"') else "", body)
++                if compact != json.dumps(value, ensure_ascii=False, separators=(",", ":")):
++                    return text
++            elif body != shown:
++                return text
++            params[name] = tag + shown + "\n</parameter>\n"
++            pos = end + len("\n</parameter>\n")
++        tail = "</function>\n</tool_call>"
++        if not text.startswith(tail, pos):
++            return text
++        pos += len(tail)
++        rendered.append(head + "".join(params[name] for name in order) + tail)
++    return "".join(rendered) if pos == len(text) else text
++
++
+ class Directory:
+     def __init__(self, max_records=32, max_bytes=32 << 20):
+         self.max_records = max_records
+@@ -148,6 +199,7 @@ class Request:
+         self.prompt_ids = None
+         self.reused = 0
+         self.pre_expansion_reused = 0
++        self.accepted_prefix = ([], 0)
+         self.original = ""
+         self.output = None
+ 
+@@ -199,6 +251,7 @@ class Request:
+             ids = saved.tolist()
+             self.reused = len(ids)
+             self.pre_expansion_reused = len(ids)
++            self.accepted_prefix = (ids, seam)
+ 
+             def effective(text):
+                 if text == original:
+@@ -212,12 +265,15 @@ class Request:
+     def observe(self, service, ids, events, cancel):
+         from .frontend import unmark_think_literals
+         text, reasoning, calls = [], [], []
++        streams = {}
+         for kind, value in events:
+             if kind == "event":
+                 if value.kind == "content":
+                     text.append(value.text)
+                 elif value.kind == "reasoning":
+                     reasoning.append(value.text)
++                elif value.kind == "tool_args" and service.qwen4 and service.call_format == "function":
++                    streams.setdefault(value.call.id, []).append(value.text)
+                 elif value.kind == "tool_call":
+                     call = value.call
+                     calls.append({"id": call.id, "function": {"name": call.name, "arguments": call.arguments}})
+@@ -238,8 +294,12 @@ class Request:
+                     raw = self.output
+                     if raw[-1] in getattr(service.engine, "eos_ids", ()):
+                         raw = raw[:-1]
+-                    prompt_text, _ = unmark_think_literals(self.original, service.literals)
+-                    if raw and pieces(service.tok, base_ids) == prompt_text.encode("utf-8"):
++                    # An accepted prefix can carry the model's original argument order and spacing.
++                    # Prove that prefix by ID, and the newly rendered tail by bytes.
++                    prefix, seam = self.accepted_prefix if self.pre_expansion_reused else ([], 0)
++                    prompt_text, _ = unmark_think_literals(self.original[seam:], service.literals)
++                    if (raw and base_ids[:len(prefix)] == prefix
++                            and pieces(service.tok, base_ids[len(prefix):]) == prompt_text.encode("utf-8")):
+                         suffix = pieces(service.tok, raw)
+                         try:
+                             decoded = suffix.decode("utf-8")
+@@ -250,6 +310,9 @@ class Request:
+                             # An actual model output containing one would change bytes on the next unmark.
+                             unmarked, translated = unmark_think_literals(decoded, service.literals)
+                             if unmarked == decoded and not translated:
++                                if (calls and service.qwen4 and service.call_format == "function"
++                                        and decoded.startswith("<tool_call>")):
++                                    suffix = _tool_history_text(decoded, calls, streams).encode("utf-8")
+                                 record = (self.original.encode("utf-8") + suffix,
+                                           array("i", list(base_ids) + raw).tobytes(),
+                                           self.incoming_media)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 853cdd6aef21e2f7aad4c06596f0769733721e8a..6b442eeb1714144181894d07320e71734a5df818 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8343,6 +8343,7 @@ class Service:
+         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
+         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
+         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
++        self.vision_resident_mib = 0
+         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
+         self.vision_no_shrink_said = False
+         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
+@@ -9794,6 +9795,7 @@ class Service:
+                     out = self.engine.vram(base_res + v.elastic_mib)
+                     shrink_out = out
+                     self.vision_held = True
++                    self.vision_resident_mib = 0
+                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                           f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                     free_after = out.get("vram_free_mib")
+@@ -9893,6 +9895,38 @@ class Service:
+                 else:
+                     self.vision_held = False
+ 
++    def _encode_images(self, images, cancel=None):
++        """Run under the caller's FIFO turn, including speculative GPU preencode."""
++        v = self.vision
++        with contextlib.nullcontext() if getattr(v, "cpu_only", False) else self._quiesce_batch(cancel):
++            if not (hasattr(v, "all_cached") and v.all_cached(images)):
++                self._vision_up(cancel)
++            try:
++                encoded = (v.encode_all(images, cancel) if hasattr(v, "encode_all")
++                           else [v.encode(src) for src in images])
++                self._vision_encoded()
++                return encoded
++            finally:
++                self.last_image_at = time.time()
++
++    def _vision_encoded(self):
++        """Settle once under the encoding gate, after the first real GPU encode.
++
++        READY reports resident allocations. Leave the rest of the peak allowance
++        free for later images. Other processes' free-memory deltas are not ours.
++        """
++        v = self.vision
++        resident = getattr(v, "reported_vram_mib", None)
++        if not resident or getattr(v, "on_cpu", False) or not self.vision_held or self.vision_resident_mib:
++            return
++        base = self._engine_reserve()
++        if base is None:
++            base = self._poly_startup_reserve()
++        extra = max(0, v.elastic_mib - resident)
++        self.engine.vram(base + extra)
++        self.vision_resident_mib = resident
++        print(f"[strata] images: {resident} MiB resident, keeping {extra} MiB above the {base} MiB reserve", flush=True)
++
+     def _vision_room_check(self, v, note: str):
+         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
+         CPU reader reads (a picture is read right either way)."""
+@@ -10148,7 +10182,11 @@ class Service:
+                         "note": "applied when the model loads"}
+             # an elastic encoder that runs keeps its VRAM on top of the asked reserve
+             base_res = reserve_mib if reserve_mib is not None else self._poly_startup_reserve()
+-            out = self.engine.vram((base_res + self.vision.elastic_mib) if self.vision_held else reserve_mib, device=device)
++            if self.vision_held:
++                reserve = base_res + max(0, self.vision.elastic_mib - self.vision_resident_mib)
++            else:
++                reserve = reserve_mib
++            out = self.engine.vram(reserve, device=device)
+             self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
+             print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
+                   f"{out.get('expert_cache_full_mib')} MiB ({out.get('expert_slots')} experts)", flush=True)
+@@ -11518,12 +11556,7 @@ class Service:
+                             )
+                             if not cached_hit:
+                                 with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+-                                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+-                                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+-                                    with quiesce_ctx:
+-                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+-                                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+-                                        self.vision.encode(src)
++                                    self._encode_images([src], cancel)
+                         else:
+                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
+                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+@@ -11772,16 +11805,7 @@ class Service:
+                 # same FIFO as the requests.
+                 self.warm_stop.set()
+                 with self._turn(cancel):
+-                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+-                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+-                    with quiesce_ctx:
+-                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+-                            self._vision_up(cancel)
+-                        try:
+-                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+-                                       else [self.vision.encode(src) for src in images])
+-                        finally:
+-                            self.last_image_at = time.time()
++                    encoded = self._encode_images(images, cancel)
+             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
+             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
+             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
+diff --git a/terminal/serve/test_generated_history.py b/terminal/serve/test_generated_history.py
+index e48c5f38a9b678a0d49df8ba4ee40e6993162d48..5891779ba843b9e1d2feb85c1b4cb4820bb2545a 100644
+--- a/terminal/serve/test_generated_history.py
++++ b/terminal/serve/test_generated_history.py
+@@ -1,5 +1,6 @@
+ """Exercise accepted IDs at the Service/worker boundary, including cold native KV."""
+ import base64
++import json
+ from pathlib import Path
+ import tempfile
+ import threading
+@@ -75,6 +76,52 @@ class GeneratedHistoryTests(unittest.TestCase):
+         self.worker.max_context += CTX_SLACK - 1
+         self.assertEqual(self.prepare(self.next).generated_history.reused, 0)
+ 
++    def test_qwen4_structured_arguments_keep_accepted_ids_across_tools(self):
++        from serve.test_qwen4 import QWEN4_TPL, parse_steps
++        self.service = Service(self.worker, self.tok, ChatTemplate(QWEN4_TPL))
++        tools = [{"name": "batch", "parameters": {"properties": {
++            "items": {"type": "array"}, "label": {"type": "string"}}}}]
++        messages = list(self.first)
++        for i in range(2):
++            ids = self.prepare(messages)
++            raw = ('<tool_call>\n<function=batch>\n<parameter=items>\n'
++                   '[{"key":"a b","n":' + str(i) + '}]\n</parameter>\n'
++                   '<parameter=label>\nhello\n</parameter>\n</function>\n</tool_call>')
++            parsed = parse_steps(raw, 3, thinking=False, tools=tools, stream_tools=True, recover=True)
++            call = next(e.call for e in parsed if e.kind == "tool_call")
++            args = json.loads("".join(e.text for e in parsed if e.kind == "tool_args"))
++            self.assertEqual(list(args), ["label", "items"])
++            history = ids.generated_history
++            history.output = self.tok.encode(raw, parse_special=True)
++            events = [("event", e) for e in parsed] + [("done", {"finish": "stop"})]
++            list(history.observe(self.service, ids, events, threading.Event()))
++            messages += [{"role": "assistant", "content": "", "tool_calls": [
++                {"id": call.id, "function": {"name": call.name, "arguments": args}}]},
++                {"role": "tool", "tool_call_id": call.id, "content": "ok"}]
++            follow = self.prepare(messages)
++            accepted = list(ids) + history.output
++            self.assertEqual(follow.generated_history.reused, len(accepted))
++            self.assertEqual(list(follow)[:len(accepted)], accepted)
++        messages[1]["tool_calls"][0]["function"]["arguments"]["items"][0]["key"] = "ab"
++        self.assertEqual(self.prepare(messages).generated_history.reused, 0)
++
++    def test_structured_tool_matching_preserves_json_values_and_key_order(self):
++        from serve.generated_history import _tool_history_text
++        calls = [{"id": "c", "function": {"name": "f", "arguments": {"arg": {"k": "a b", "v": 1}}}}]
++        def param(value):
++            return (f"<tool_call>\n<function=f>\n<parameter=arg>\n{value}\n</parameter>\n"
++                    "</function>\n</tool_call>")
++        self.assertEqual(_tool_history_text(param('{"k":"a b",\n"v":1}'), calls, {}),
++                         param('{"k": "a b", "v": 1}'))
++        for body in ('{"k":"ab","v":1}', '{"v":1,"k":"a b"}', '{"k":"a b","v":1.0}'):
++            self.assertEqual(_tool_history_text(param(body), calls, {}), param(body))
++        raw = param('{"k":"a b","v":1}')
++        for streamed in ('{"arg":', '{"arg":{"k":"ab","v":1}}'):
++            self.assertEqual(_tool_history_text(raw, calls, {"c": [streamed]}), raw)
++        self.assertEqual(_tool_history_text(raw + "\ntext", calls, {}), raw + "\ntext")
++        calls[0]["function"]["arguments"]["arg"] = '{"k":"a b","v":1}'
++        self.assertEqual(_tool_history_text(raw, calls, {}), raw)
++
+     def test_tool_sentinel_and_structured_identity(self):
+         ids = self.prepare(self.first)
+         request = ids.generated_history
+diff --git a/terminal/serve/test_vision_budget.py b/terminal/serve/test_vision_budget.py
+index 8331cb231f1694952712371ac554f2883229ac5c..688b94097097cf570ac9f77def7e59c796e2df24 100644
+--- a/terminal/serve/test_vision_budget.py
++++ b/terminal/serve/test_vision_budget.py
+@@ -794,6 +794,49 @@ class RuntimeCalibrationSettleAndOomRetryTests(unittest.TestCase):
+         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+         return svc, eng
+ 
++    def test_resident_credit_applied_once_and_preserved_by_vram_controls(self):
++        v = self._make_vision()
++        v.elastic_mib = 1600
++        def start():
++            v.reported_vram_mib = 1054
++            v.proc = mock.Mock()
++            v.proc.poll.return_value = None
++            v.stopped = False
++        v._start_reader = start
++        svc, eng = self._make_service(v)
++        svc.free_vram_mib = lambda: 4000
++        from serve import codesign
++        v.all_cached = lambda images: False
++        v.encode = mock.Mock(return_value=("shm", 512))
++        svc.duplex = codesign.DuplexCoordinator()
++        svc.fifo = codesign.PriorityFifoLock()
++        self.assertTrue(codesign.run_vision_preencode(svc, "first")["ok"])
++        self.assertEqual(eng.calls, [1856, 674])
++        svc._encode_images(["second"])
++        self.assertEqual(eng.calls, [1856, 674])
++        svc.vram(512)
++        svc.vram(None)
++        self.assertEqual(eng.calls[-2:], [930, 674])
++        self.assertEqual(v.elastic_mib, 1472)
++        v.unload = lambda: setattr(v, "stopped", True)
++        svc._wait_vram_settle = mock.Mock(return_value=4000)
++        self.assertEqual(svc._vision_idle_down(force=True), "down")
++        self.assertIsNone(eng.calls[-1])
++        v.encode.side_effect = ValueError("failed encode")
++        with self.assertRaisesRegex(ValueError, "failed encode"):
++            svc._encode_images(["third"])
++        self.assertEqual(eng.calls[-1], 1728)
++        v.encode.side_effect = None
++        svc._encode_images(["next"])
++        self.assertEqual(eng.calls[-1], 674)
++
++    def test_no_credit_without_gpu_report(self):
++        v = self._make_vision()
++        svc, eng = self._make_service(v)
++        svc.vision_held = True
++        svc._vision_encoded()
++        self.assertEqual(eng.calls, [])
++
+     def test_runtime_self_calibration_downward_upward_clamped_and_explicit_lock(self):
+         # 1. Downward calibration: auto elastic_mib=2048 -> measured max(1200, 1054+256=1310) -> align64(1310+128)=1472
+         v = self._make_vision()
