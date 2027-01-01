@@ -18,6 +18,8 @@ MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
 MAX_COMPANION_SCAN = 16
+_PLE_TENSOR = 'per_layer_token_embd.weight'
+_PLE_RANGES = {'qwen4exp.ple.head_offsets', 'qwen4exp.ple.head_vocab_sizes'}
 FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
           'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType', 'DraftVocabFile', 'BatchMtpCap',
@@ -633,6 +635,28 @@ class Invalid(ValueError):
     pass
 
 
+def _validate_qwen4_ple(meta, shape):
+    """The table may have padding after the rows addressed by the model's n-gram heads."""
+    ngram = meta.get('qwen4exp.ple.ngram_size')
+    heads_per_ngram = meta.get('qwen4exp.ple.heads_per_ngram')
+    width = meta.get('qwen4exp.embedding_length_per_layer_input')
+    offsets = meta.get('qwen4exp.ple.head_offsets')
+    sizes = meta.get('qwen4exp.ple.head_vocab_sizes')
+    if (meta.get('qwen4exp.ple.layers') != {'count': 1}
+            or type(ngram) is not int or not 2 <= ngram <= 8
+            or type(heads_per_ngram) is not int or heads_per_ngram < 1
+            or type(width) is not int or len(shape) != 2 or shape[0] != width
+            or not isinstance(offsets, tuple) or not isinstance(sizes, tuple)
+            or len(offsets) != len(sizes) or len(offsets) != (ngram - 1) * heads_per_ngram
+            or len(offsets) * width != meta.get('qwen4exp.embedding_length')):
+        raise Invalid('Incompatible Qwen4 PLE table or head metadata')
+    end = 0
+    for offset, size in sorted(zip(offsets, sizes)):
+        if not size or offset < end or offset + size > shape[1]:
+            raise Invalid('Overlapping or out-of-range Qwen4 PLE vocabulary')
+        end = offset + size
+
+
 def request_parameters(data):
     if not isinstance(data, dict) or data.get('schema_version') != 1 or not isinstance(data.get('parameters'), dict):
         raise ValueError('Expected configuration schema 1')
@@ -780,7 +804,7 @@ class Inspection:
 
             types = {0:'B', 1:'b', 2:'H', 3:'h', 4:'I', 5:'i', 6:'f', 7:'B', 10:'Q', 11:'q', 12:'d'}
 
-            def value(kind, keep=True):
+            def value(key, kind, keep):
                 if kind in types:
                     result = number(types[kind])
                     if kind == 7 and result not in (0, 1):
@@ -795,6 +819,9 @@ class Inspection:
                 subtype, count = number('I'), number('Q')
                 if count > 2000000:
                     raise Incomplete('GGUF array exceeds inspection limit')
+                # Only materialize the two small per-head arrays (LLAMA_MAX_PLE_HEADS).
+                if key in _PLE_RANGES and subtype in (4, 10) and count <= 64:
+                    return tuple(number(types[subtype]) for _ in range(count))
                 if subtype in types:
                     skip(count * struct.calcsize(types[subtype]))
                 elif subtype == 8:
@@ -818,21 +845,29 @@ class Inspection:
                     raise Invalid('Duplicate GGUF metadata key: ' + key[:100])
                 keys.add(key)
                 kind = number('I')
+                if key in {'split.no', 'split.count', 'split.tensors.count'} and kind not in (0, 1, 2, 3, 4, 5, 10, 11):
+                    raise Invalid('Expected integer GGUF metadata: ' + key)
                 keep = (key == 'tokenizer.chat_template'
                         or key.startswith(('general.', 'split.'))
+                        or key in _PLE_RANGES
+                        or key in {'qwen4exp.ple.layers', 'qwen4exp.ple.ngram_size', 'qwen4exp.ple.heads_per_ngram',
+                                   'qwen4exp.embedding_length_per_layer_input'}
                         or key.endswith(('.block_count', '.context_length', '.expert_count',
                                          '.nextn_predict_layers', '.embedding_length'))
                         or key in {'clip.has_vision_encoder', 'clip.projector_type',
                                    'clip.vision.projector_type', 'clip.vision.projection_dim',
                                    'tokenizer.ggml.model', 'tokenizer.ggml.pre'}
                         or (key.startswith('tokenizer.ggml.') and key.endswith('_token_id')))
-                result = value(kind, keep)
+                result = value(key, kind, keep)
                 if keep or key in {'tokenizer.ggml.tokens', 'tokenizer.ggml.merges', 'tokenizer.chat_template'}:
                     metadata[key] = result
             from model_health_ninfer.formats import GGUF_FORMATS_BY_TYPE
             blocks = {k: (v.block_elements, v.block_bytes) for k, v in GGUF_FORMATS_BY_TYPE.items()}
+            # Raw integer tensors have known sizes but are not embedding weight formats.
+            integer_blocks = {24:(1,1), 25:(1,2), 26:(1,4), 27:(1,8)}
+            blocks.update(integer_blocks)
             blocks.update({0:(1,4), 1:(1,2), 3:(32,20), 7:(32,24), 9:(32,40), 15:(256,292),
-                           24:(1,1), 25:(1,2), 26:(1,4), 27:(1,8), 28:(1,8), 30:(1,2),
+                           28:(1,8), 30:(1,2),
                            34:(256,54), 35:(256,66), 39:(32,17), 40:(64,36), 41:(128,18),
                            42:(64,18), 43:(1,1),
                            44:(16,2), 45:(16,4), 46:(16,6), 47:(16,8), 48:(16,10), 49:(16,12),
@@ -840,6 +875,7 @@ class Inspection:
                            146:(128,30), 147:(128,42), 148:(128,50), 149:(128,58),
                            150:(16,3), 151:(16,5), 152:(16,7), 153:(16,14), 154:(16,16)})
             names, spans, unknown = set(), [], set()
+            ple_shape = ple_bytes = None
             dspark_quantized = False
             exl3_trellis = False
             alignment = metadata.get('general.alignment', 32)
@@ -871,14 +907,22 @@ class Inspection:
                     extent = math.prod(dims) // block * nbytes
                 else:
                     unknown.add(kind)
+                if tensors == 1 and name == _PLE_TENSOR:
+                    ple_shape = dims
+                    if offset == 0 and kind not in integer_blocks:
+                        ple_bytes = extent
                 spans.append((offset, extent, name))
             start = (f.tell() + alignment - 1) // alignment * alignment
+            # A standalone table must account for the entire data section, except final alignment padding.
+            complete_ple = (ple_bytes is not None
+                            and size - start in (ple_bytes, ple_bytes + (-ple_bytes % alignment)))
             end = 0
             for offset, extent, name in sorted(spans):
                 if offset < end or start + offset >= size or (extent is not None and start + offset + extent > size):
                     raise Invalid('Overlapping or truncated GGUF tensor: ' + name)
                 end = offset + (extent or 1)
         return dict(metadata=metadata, names=names, unknown=unknown, bytes=size, version=version,
+                    ple_shape=ple_shape, complete_ple=complete_ple,
                     dspark_quantized=dspark_quantized, exl3_trellis=exl3_trellis)
 
     def inspect_gguf(self, path):
@@ -907,6 +951,7 @@ class Inspection:
                 return
             if meta.get('split.no') != 0:
                 raise Invalid('Inconsistent GGUF shard metadata')
+            expected_tensors = meta.get('split.tensors.count')
             for index in range(1, count):
                 part_path = path.with_name(f'{match[1]}-{index+1:05}-of-{count:05}.gguf')
                 try:
@@ -917,14 +962,24 @@ class Inspection:
                     return
                 pm = part['metadata']
                 if (pm.get('split.no') != index or pm.get('split.count') != count
-                        or pm.get('split.tensors.count') != meta.get('split.tensors.count')
                         or ('general.architecture' in pm and pm.get('general.architecture') != meta.get('general.architecture'))):
                     raise Invalid('Inconsistent GGUF shard metadata')
                 if names & part['names']:
                     raise Invalid('Duplicate tensors across GGUF shards')
+                part_total = pm.get('split.tensors.count', 0)
+                allow_source_total = False
+                if count == 2 and meta.get('general.architecture') == 'qwen4exp' and part['ple_shape'] is not None:
+                    if not names:
+                        raise Invalid('No Qwen4 model tensors in the first GGUF shard')
+                    _validate_qwen4_ple(meta, part['ple_shape'])
+                    # set_split.py leaves the source model's tensor total on the table.
+                    # Check the combined directory against the selected model below.
+                    allow_source_total = part['complete_ple'] and 0 < part_total <= MAX_TENSORS
+                if part_total != expected_tensors and not allow_source_total:
+                    raise Invalid('Inconsistent GGUF shard metadata')
                 names.update(part['names']); total += part['bytes']; unknown.update(part['unknown'])
                 exl3_trellis = exl3_trellis or bool(part.get('exl3_trellis'))
-            if len(names) != meta.get('split.tensors.count'):
+            if len(names) != expected_tensors:
                 raise Invalid('GGUF split tensor count does not match')
         if not names:
             raise Invalid('GGUF contains no tensors')
