@@ -18,13 +18,26 @@ def gguf(path, *, meta=None, tensor='weight', tensors=None, kind=0, offset=0, pa
     def string(s):
         raw = s.encode('utf-8'); return struct.pack('<Q', len(raw)) + raw
     metadata = {'general.architecture':'qwen35', **(meta or {})}
+    metadata = {k: v for k, v in metadata.items() if v is not None}
     names = list(tensors) if tensors is not None else [tensor]
     raw = struct.pack('<4sIQQ', b'GGUF', 3, len(names), len(metadata))
     for key, value in metadata.items():
         raw += string(key)
-        raw += struct.pack('<I', 8) + string(value) if isinstance(value, str) else struct.pack('<IQ', 10, value)
+        if isinstance(value, tuple):
+            raw += struct.pack('<IIQ', 9, 10, len(value)) + struct.pack(f'<{len(value)}Q', *value)
+        elif isinstance(value, str):
+            raw += struct.pack('<I', 8) + string(value)
+        elif isinstance(value, float):
+            raw += struct.pack('<If', 6, value)
+        elif key in ('split.no', 'split.count'):
+            raw += struct.pack('<IH', 2, value)
+        elif key == 'split.tensors.count':
+            raw += struct.pack('<Ii', 5, value)
+        else:
+            raw += struct.pack('<IQ', 10, value)
     if tensors is None:
-        raw += string(names[0]) + struct.pack('<IQIQ', 1, columns, kind, offset)
+        dims = columns if isinstance(columns, tuple) else (columns,)
+        raw += string(names[0]) + struct.pack(f'<I{len(dims)}QIQ', len(dims), *dims, kind, offset)
         raw += b'\0' * (-len(raw) % 32) + payload
     else:
         stride = max(32, ((len(payload) + 31) // 32) * 32)
@@ -473,6 +486,99 @@ class HealthTests(unittest.TestCase):
         gguf(first, meta={**meta, 'split.no': 1}, tensor='first')
         self.assertEqual(self.inspect(first)['checks'][0]['code'], 'invalid_file')
         self.assertEqual(self.inspect(self.root / 'absent.gguf')['checks'][0]['code'], 'invalid_file')
+
+    def qwen4_ple_pair(self, *, main=None, table=None, name='per_layer_token_embd.weight',
+                       dims=(32, 6), kind=8, size=204, offset=0, first_names=('token_embd.weight',)):
+        first = self.root / 'model-00001-of-00002.gguf'
+        second = self.root / 'model-00002-of-00002.gguf'
+        # Two heads use rows [0, 3) and [3, 5). The exported table can have padding.
+        gguf(first, tensors=first_names, meta={
+            'general.architecture': 'qwen4exp', 'split.no': 0, 'split.count': 2,
+            'split.tensors.count': len(first_names) + 1,
+            'qwen4exp.embedding_length': 64, 'qwen4exp.embedding_length_per_layer_input': 32,
+            'qwen4exp.ple.layers': (1,), 'qwen4exp.ple.ngram_size': 2, 'qwen4exp.ple.heads_per_ngram': 2,
+            'qwen4exp.ple.head_offsets': (0, 3), 'qwen4exp.ple.head_vocab_sizes': (3, 2), **(main or {})})
+        # Unsloth's set_split.py 2 2 updates only split.no and split.count. Its standalone
+        # Engrams retain 882 even when the selected model declares a different total.
+        gguf(second, tensor=name, columns=dims, kind=kind, offset=offset, payload=b'\0' * size, meta={
+            'general.architecture': None, 'split.no': 1, 'split.count': 2, 'split.tensors.count': 882,
+            **(table or {})})
+        return first
+
+    def test_qwen4_ple_swap_keeps_first_shard_tensor_total(self):
+        for kind, row_bytes in ((20, 18), (7, 24), (8, 34), (30, 64)):
+            with self.subTest(kind=kind):
+                path = self.qwen4_ple_pair(kind=kind, size=6 * row_bytes)
+                report = self.inspect(path, 'polystrata')
+                self.assertEqual(report['status'], 'ready', report)
+                self.assertTrue(report['can_start'], report)
+                self.assertEqual(report['model']['files'], 2)
+                self.assertEqual(report['model']['tensors'], 2)
+                self.assertEqual(report['checks'][-1]['status'], 'unknown')
+
+        path = self.qwen4_ple_pair(table={'split.tensors.count': 2}, dims=(32, 5), size=170)
+        self.assertTrue(self.inspect(path, 'polystrata')['can_start'])
+
+    def test_qwen4_ple_swap_allows_different_source_totals(self):
+        # A standalone table can retain a smaller or larger total from its source model.
+        for main_count, retained in ((2, 1), (3, 17), (4, 3)):
+            with self.subTest(main_count=main_count, retained=retained):
+                names = [f'blk.{i}.attn_norm.weight' for i in range(main_count)]
+                path = self.qwen4_ple_pair(first_names=names, table={'split.tensors.count': retained})
+                report = self.inspect(path, 'polystrata')
+                self.assertEqual(report['status'], 'ready', report)
+                self.assertEqual(report['model']['tensors'], main_count + 1)
+
+    def test_qwen4_ple_swap_uses_gguf_block_layouts(self):
+        # F32, F16, Q4_0 (with and without alignment padding), Q5_0 and Q2_K.
+        for kind, width, size in ((0, 32, 768), (1, 32, 384), (2, 32, 108), (2, 32, 128),
+                                  (6, 32, 132), (10, 256, 504)):
+            with self.subTest(kind=kind, width=width, size=size):
+                path = self.qwen4_ple_pair(kind=kind, dims=(width, 6), size=size, main={
+                    'qwen4exp.embedding_length_per_layer_input': width, 'qwen4exp.embedding_length': 2 * width})
+                report = self.inspect(path, 'polystrata')
+                self.assertEqual(report['status'], 'ready', report)
+
+    def test_qwen4_ple_swap_preserves_shard_checks(self):
+        for case in (
+            dict(main={'general.architecture': 'qwen35moe'}),
+            dict(table={'general.architecture': 'qwen35moe'}),
+            dict(main={'split.tensors.count': 3}),
+            dict(table={'split.no': 0}), dict(table={'split.count': 1}),
+            dict(table={'split.no': 1.0}), dict(table={'split.count': 2.0}),
+            dict(table={'split.tensors.count': None}), dict(table={'split.tensors.count': 0}),
+            dict(table={'split.tensors.count': -1}), dict(table={'split.tensors.count': 17.0}),
+            dict(table={'split.tensors.count': health.MAX_TENSORS + 1}),
+            dict(main={'split.tensors.count': 3}, table={'split.tensors.count': 3}),
+            dict(first_names=()), dict(first_names=('per_layer_token_embd.weight',)),
+            dict(name='output.weight'), dict(kind=9999), dict(kind=24, size=192),
+            dict(kind=10, size=504), dict(size=203), dict(size=205), dict(size=256),
+            dict(offset=32, size=236),
+        ):
+            with self.subTest(case=case):
+                report = self.inspect(self.qwen4_ple_pair(**case), 'polystrata')
+                self.assertFalse(report['can_start'], report)
+                self.assertEqual(report['checks'][0]['code'], 'invalid_file')
+
+        # Adding any other tensor makes this an ordinary shard, even if the aggregate is correct.
+        first = self.qwen4_ple_pair(main={'split.tensors.count': 3})
+        gguf(self.root / 'model-00002-of-00002.gguf', tensors=('per_layer_token_embd.weight', 'extra'),
+             meta={'general.architecture': None, 'split.no': 1, 'split.count': 2, 'split.tensors.count': 882})
+        self.assertFalse(self.inspect(first, 'polystrata')['can_start'])
+
+    def test_qwen4_ple_table_must_fit_the_model(self):
+        for total in (2, 882):
+            for case in (
+                dict(dims=192), dict(dims=(64, 6), size=408), dict(dims=(32, 4), size=136),
+                dict(main={'qwen4exp.embedding_length_per_layer_input': None}),
+                dict(main={'qwen4exp.ple.head_offsets': (0, 5)}),
+                dict(main={'qwen4exp.ple.head_offsets': (0, 2)}),
+                dict(main={'qwen4exp.ple.head_vocab_sizes': (3,)}),
+                dict(main={'qwen4exp.ple.head_vocab_sizes': (3, 0)}),
+            ):
+                with self.subTest(total=total, case=case):
+                    path = self.qwen4_ple_pair(table={'split.tensors.count': total}, **case)
+                    self.assertFalse(self.inspect(path, 'polystrata')['can_start'])
 
     def test_gguf_shards_missing_wrong_index_and_tensor_overlap(self):
         path=self.root/'model-00001-of-00002.gguf'; second=self.root/'model-00002-of-00002.gguf'
