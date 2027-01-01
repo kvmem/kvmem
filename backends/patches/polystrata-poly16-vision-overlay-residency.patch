@@ -1,0 +1,669 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 6b442eeb1714144181894d07320e71734a5df818..e3e36a0323744d70d2635486c335cd9ef1d3fadb 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6149,6 +6149,10 @@ class Vision:
+         self.elastic = self.elastic_of(cfg)
+         self.elastic_mib_explicit = bool(cfg.get("elastic_mib")) and not bool(cfg.get("elastic_mib_auto"))
+         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
++        self.mmproj = cfg.get("mmproj")
++        self.cuda_device = cfg.get("cuda_device")
++        self.overlay_mode = None
++        self.parked = False
+         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+         if not lazy and not self.elastic:
+             self._start()
+@@ -6291,8 +6295,35 @@ class Vision:
+         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
+         return True
+ 
++    def plan_overlay(self, cache_mib):
++        """Use two matrix buffers when they recover a substantial share of the expert cache."""
++        if self.overlay_mode or self.elastic_mib_explicit or not self.mmproj or not cache_mib:
++            return
++        if (self.spawn[2] or os.environ).get("STRATA_VIT_Q8_EXPAND", "0") != "0":
++            return
++        detail = reader_room.estimate_mmproj_vram_detail(self.mmproj, self.max_tokens)
++        if not detail:
++            return
++        self.overlay_mode = "resident"
++        if 6 * (detail["total_mib"] - detail["stream_mib"]) >= cache_mib:
++            self.overlay_mode = "stream"
++            self.elastic_mib = detail["stream_mib"]
++
++    def _read_ahead(self):
++        # Populate the Windows file cache during CUDA startup. Faulting the
++        # mapped tensors in GEMM order otherwise serializes I/O and compute.
++        with contextlib.suppress(OSError), open(self.mmproj, "rb", buffering=0) as f:
++            buf = bytearray(4 << 20)
++            while f.readinto(buf):
++                pass
++
+     def _start_reader(self):
+         args, log, env = self.spawn
++        self.parked = False
++        if getattr(self, "overlay_mode", None) and not self.on_cpu:
++            env = dict(env if env is not None else os.environ, STRATA_VIT_OVERLAY=self.overlay_mode)
++            if os.name == "nt":
++                threading.Thread(target=self._read_ahead, daemon=True).start()
+         self.reported_vram_mib = None
+         self._ensure_dir()
+         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
+@@ -6431,9 +6462,19 @@ class Vision:
+     def alive(self) -> bool:
+         return self.proc is not None and not self.stopped and self.proc.poll() is None
+ 
++    def park(self):
++        """Drop the idle GPU tower, keeping the mapped file and the encoder pipe."""
++        with self.lock:
++            self.proc.stdin.write("PARK\n")
++            self.proc.stdin.flush()
++            if self._readline(VISION_ENCODE_S, "parking the image encoder").strip() != "OK":
++                raise RuntimeError("the image encoder did not release its GPU memory")
++            self.parked = True
++
+     def unload(self):
+         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
+         self.close()
++        self.parked = False
+         self.stopped = True
+         if self.elastic and self.on_cpu:                # the next start tries the card again
+             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
+@@ -9767,7 +9808,10 @@ class Service:
+         anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM: it just starts,
+         and the cache is not asked."""
+         v = self.vision
+-        if not getattr(v, "elastic", False) or v.alive():
++        if not getattr(v, "elastic", False):
++            return
++        live = v.alive()
++        if live and not getattr(v, "parked", False):
+             return
+         if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
+             t0 = time.time()
+@@ -9789,10 +9833,21 @@ class Service:
+                     info_before = getattr(self.engine, "info", None) or {}
+                     prev_slots = info_before.get("expert_slots")
+                     prev_cache_mib = info_before.get("expert_cache_mib")
++                    if (isinstance(v, Vision) and getattr(self, "backend", None) == "cuda" and info_before.get("vram_elastic")
++                            and not info_before.get("all_cached") and v.cuda_device in (None, self.gpu_index)):
++                        v.plan_overlay(prev_cache_mib)
+                     base_res = self._engine_reserve()
+                     if base_res is None:
+                         base_res = self._poly_startup_reserve()
+-                    out = self.engine.vram(base_res + v.elastic_mib)
++                    peak = base_res + v.elastic_mib
++                    # After PARK the card can already have room while the engine's
++                    # process budget still lags. Avoid evicting hot experts twice.
++                    # The FIFO stays held through ENC and normal reserve settlement.
++                    if live and (self.free_vram_mib() or 0) >= peak:
++                        self.vision_held, self.vision_resident_mib = True, 0
++                        v.parked = False
++                        return
++                    out = self.engine.vram(peak)
+                     shrink_out = out
+                     self.vision_held = True
+                     self.vision_resident_mib = 0
+@@ -9815,6 +9870,9 @@ class Service:
+                     self._vision_room_check(v, note)
+             elif self.vision_no_shrink:
+                 self._vision_room_check(v, "")
++            if live and not v.on_cpu:
++                v.parked = False  # the next ENC rebuilds the workspace inside this reservation
++                return
+             if self.vision_held and not getattr(v, "on_cpu", False):
+                 free0 = self._settle_after_vision_shrink(shrink_out, base_res, int(v.elastic_mib), prev_slots, prev_cache_mib)
+             else:
+@@ -9963,10 +10021,14 @@ class Service:
+                     self._vision_quiesce_depth += 1
+                     self._vision_quiescing = True
+                     quiesced = True
+-            was_alive = v.alive()
++            was_alive = v.alive() and (force or not getattr(v, "parked", False))
++            if not was_alive and not self.vision_held:
++                return "nothing"
+             settle_idle = was_alive and self.vision_held and not getattr(v, "cpu_only", False)
+             free_before_unload = self.free_vram_mib() if settle_idle else None
+-            if was_alive:
++            if settle_idle and not force and "park=1" in getattr(v, "caps", ()):
++                v.park()
++            elif was_alive:
+                 v.unload()
+             if settle_idle:
+                 reported = getattr(v, "reported_vram_mib", None)
+@@ -9981,7 +10043,8 @@ class Service:
+                 self.vision_held = False
+             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
+             if was_alive:
+-                print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
++                action = "parked" if getattr(v, "parked", False) else "stopped"
++                print(f"[strata] images: the image encoder {action} after {v.elastic_idle_s:g} s without a picture{back}",
+                       flush=True)
+             elif back:
+                 print(f"[strata] images: the expert cache took its VRAM back after an earlier encoder stop{back[1:]}",
+@@ -10000,7 +10063,7 @@ class Service:
+         v = self.vision
+         if not getattr(v, "elastic", False):
+             return
+-        print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
++        print(f"[strata] images: the image encoder starts with the first picture and releases memory after {v.elastic_idle_s:g} s "
+               "without one" + ("; it runs on the CPU, and its RAM is free in between ('\"elastic\": false' in the vision "
+                                "section keeps it running)" if getattr(v, "on_cpu", False) else ""), flush=True)
+ 
+diff --git a/terminal/serve/test_vision_budget.py b/terminal/serve/test_vision_budget.py
+index 688b94097097cf570ac9f77def7e59c796e2df24..5f2b29d2207da6fde3cd430aabf1c3567caab88a 100644
+--- a/terminal/serve/test_vision_budget.py
++++ b/terminal/serve/test_vision_budget.py
+@@ -563,6 +563,7 @@ class GgufVramEstimatorTests(unittest.TestCase):
+         self.assertAlmostEqual(d1k["work_mib"], 196.0, delta=0.5)
+         self.assertAlmostEqual(d1k["device_mib"], 1053.6, delta=0.5)
+         self.assertEqual(d1k["total_mib"], 1600)
++        self.assertEqual(d1k["stream_mib"], 832)
+         self.assertEqual(reader_room.estimate_mmproj_vram_mib(qwen4, 4096), 1792)
+         self.assertEqual(reader_room.estimate_mmproj_vram_mib(qwen4, 16384), 3648)
+ 
+@@ -620,6 +621,7 @@ class GgufVramEstimatorTests(unittest.TestCase):
+         self.assertAlmostEqual(dm["weights_mib"], 2976.4, delta=0.5)
+         self.assertAlmostEqual(dm["work_mib"], 324.0, delta=0.5)
+         self.assertEqual(dm["total_mib"], 3840)
++        self.assertEqual(dm["stream_mib"], 3008)  # the 50 Q8 value and FFN-down pairs share two FFN-down buffers
+         self.assertEqual(reader_room.estimate_mmproj_vram_mib(muse, 4096), 4096)
+         self.assertEqual(reader_room.estimate_mmproj_vram_mib(muse, 16384), 6144)
+ 
+@@ -794,6 +796,69 @@ class RuntimeCalibrationSettleAndOomRetryTests(unittest.TestCase):
+         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+         return svc, eng
+ 
++    def test_streaming_needs_a_shared_elastic_card_and_meaningful_cache_savings(self):
++        for cache, full, device, backend, cfg, expected in (
++            (3200, False, 0, "cuda", {}, "stream"),
++            (9900, False, 0, "cuda", {}, "resident"),
++            (3200, True, 0, "cuda", {}, None),
++            (3200, False, 1, "cuda", {}, None),
++            (3200, False, 0, "hip", {}, None),
++            (3200, False, 0, "cuda", {"elastic_mib": 1600}, None),
++        ):
++            with self.subTest(cache=cache, full=full, device=device, backend=backend, cfg=cfg):
++                v = self._make_vision(dict(cfg, cuda_device=device))
++                v.elastic_mib = 1600
++                svc, eng = self._make_service(v)
++                svc.backend, svc.gpu_index = backend, 0
++                eng.info.update(expert_cache_mib=cache, all_cached=full)
++                svc.free_vram_mib = lambda: 4000
++                v.restart = mock.Mock()
++                detail = {"total_mib": 1600, "stream_mib": 832}
++                with mock.patch.object(reader_room, "estimate_mmproj_vram_detail", return_value=detail):
++                    svc._vision_up()
++                self.assertEqual(v.overlay_mode, expected)
++                self.assertEqual(eng.calls, [1088 if expected == "stream" else 1856])
++
++    def test_park_only_after_ack_and_reacquire_once_on_a_cache_miss(self):
++        v = self._make_vision()
++        v.stopped, v.overlay_mode, v.caps = False, "stream", {"park=1"}
++        v.elastic_mib, v.reported_vram_mib = 704, 293
++        v.proc = mock.Mock()
++        v.proc.poll.return_value = None
++        v._readline = mock.Mock(side_effect=["ERR", "OK", "OK"])
++        v.encode = mock.Mock(return_value=("shm", 512))
++        v.restart = mock.Mock()
++        svc, eng = self._make_service(v)
++        svc.free_vram_mib = lambda: 4000
++        svc._wait_vram_settle = mock.Mock()
++        svc.vision_held, svc.vision_resident_mib = True, 293
++        with self.assertRaisesRegex(RuntimeError, "did not release"):
++            svc._vision_idle_down()
++        self.assertFalse(v.parked)
++        self.assertEqual(eng.calls, [])
++        self.assertEqual(svc._vision_idle_down(), "down")
++        self.assertTrue(v.alive() and v.parked)
++        self.assertEqual(svc._vision_idle_down(), "nothing")
++        v.all_cached = lambda images: images == ["cached"]
++        svc._encode_images(["cached"])
++        self.assertTrue(v.parked)
++        self.assertEqual(eng.calls, [None])
++        svc.free_vram_mib = lambda: 959  # peak includes the engine's reserve
++        svc._encode_images(["cached", "new"])
++        svc._encode_images(["next"])
++        v.restart.assert_not_called()
++        self.assertFalse(v.parked)
++        self.assertEqual(eng.calls, [None, 960, 667])
++        self.assertEqual(svc._vision_idle_down(), "busy")
++        svc.last_image_at -= v.elastic_idle_s + 1
++        self.assertEqual(svc._vision_idle_down(), "down")
++        svc.free_vram_mib = lambda: 960
++        svc._encode_images(["new"])
++        self.assertFalse(v.parked)
++        self.assertEqual(eng.calls, [None, 960, 667, None, 667])
++        self.assertEqual(svc._vision_idle_down(force=True), "down")
++        self.assertFalse(v.alive())
++
+     def test_resident_credit_applied_once_and_preserved_by_vram_controls(self):
+         v = self._make_vision()
+         v.elastic_mib = 1600
+diff --git a/terminal/strata_control/reader_room.py b/terminal/strata_control/reader_room.py
+index c5fea90339188981ae1cc2d39c9521c129a14db2..9ec25d5e9f808e15adbeb5d35e6da9d9375cab27 100644
+--- a/terminal/strata_control/reader_room.py
++++ b/terminal/strata_control/reader_room.py
+@@ -150,6 +150,7 @@ _GGUF_SCALAR: dict[int, tuple[str, int]] = {
+ }
+ _GV_STRING = 8
+ _GV_ARRAY = 9
++_GT_F16 = 1
+ _GT_Q8_0 = 8
+ 
+ _VIT_KROWS = 4096
+@@ -345,6 +346,7 @@ def estimate_mmproj_vram_detail(
+     merger_hidden = 0
+     ds_ffn = _kv_int(kv, "clip.vision.ds_ffn")
+     weights_bytes = 0
++    direct_bytes = largest_direct = 0
+     q8_scratch_elems = 0
+     q8_compact_tensors = 0
+ 
+@@ -383,15 +385,22 @@ def estimate_mmproj_vram_detail(
+             (projector in _JOINED_QKV_PROJECTORS and name.endswith(_JOINED_QKV_SUFFIXES))
+             or (projector == "gemma4v" and name.endswith(_JOINED_GATE_UP_SUFFIXES))
+         )
+-        if ggml_type == _GT_Q8_0 and not joined and (nelem % 32 == 0):
+-            weights_bytes += (nelem // 32) * 34
++        compact = ggml_type == _GT_Q8_0 and not joined and nelem % 32 == 0
++        if compact:
++            matrix_bytes = (nelem // 32) * 34
+             if nelem > q8_scratch_elems:
+                 q8_scratch_elems = nelem
+             q8_compact_tensors += 1
+         else:
+             # F16, BF16, F32, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, IQ*, and joined Q8_0
+             # are all stored in 16-bit (F16 or BF16) device matrices in VitGpu.
+-            weights_bytes += nelem * 2
++            matrix_bytes = nelem * 2
++        weights_bytes += matrix_bytes
++        # Matrices used as stored can share two transfer buffers. Joined and
++        # converted matrices keep their original device representation.
++        if compact or (ggml_type == _GT_F16 and not joined):
++            direct_bytes += matrix_bytes
++            largest_direct = max(largest_direct, matrix_bytes)
+ 
+     if projector == "inkling2v" and "mm.1.bias" not in tensor_names:
+         weights_bytes += (merger_hidden + out_dim) * 4
+@@ -440,6 +449,8 @@ def estimate_mmproj_vram_detail(
+     work_mib = work_bytes / 1048576.0
+     device_mib = device_bytes / 1048576.0
+     total_mib = _align64_mib(device_mib + float(runtime_ctx_mib) + float(margin_mib))
++    saved = max(0, direct_bytes - 2 * largest_direct)
++    stream_mib = _align64_mib(device_mib - saved / 1048576.0 + runtime_ctx_mib + margin_mib)
+ 
+     return {
+         "projector": projector,
+@@ -467,6 +478,7 @@ def estimate_mmproj_vram_detail(
+         "runtime_ctx_mib": float(runtime_ctx_mib),
+         "margin_mib": float(margin_mib),
+         "total_mib": total_mib,
++        "stream_mib": stream_mib,
+     }
+ 
+ 
+diff --git a/terminal/tools/vision/own/gguf_lite.cpp b/terminal/tools/vision/own/gguf_lite.cpp
+index bfd3dd9b2971346fc84baf776a3194e1ca0c7dde..ea72042d32681bd91c4d11f7c4e30b3015bfcede 100644
+--- a/terminal/tools/vision/own/gguf_lite.cpp
++++ b/terminal/tools/vision/own/gguf_lite.cpp
+@@ -5,8 +5,12 @@
+ #include <cstdlib>
+ 
+ #if defined(_WIN32)
++#define NOMINMAX
++#include <windows.h>
++#include <io.h>
+ #define STRATA_FSEEK _fseeki64
+ #else
++#include <sys/mman.h>
+ #define STRATA_FSEEK fseeko
+ #endif
+ 
+@@ -113,9 +117,20 @@ uint64_t tensor_nbytes(uint32_t type, int64_t nelem, int64_t row) {
+ 
+ }  // namespace
+ 
+-Gguf::~Gguf() = default;
++Gguf::~Gguf() { unmap(); }
+ 
+-bool Gguf::open(const std::string& path, std::string& err) {
++void Gguf::unmap() {
++    if (!mapped_) return;
++#if defined(_WIN32)
++    UnmapViewOfFile(mapped_);
++#else
++    munmap(const_cast<unsigned char*>(mapped_), file_size_);
++#endif
++    mapped_ = nullptr;
++}
++
++bool Gguf::open(const std::string& path, std::string& err, bool map_weights) {
++    unmap();
+     kv_.clear(); tensors_.clear(); by_name_.clear();
+     path_ = path;
+     File file(path);
+@@ -188,11 +203,24 @@ bool Gguf::open(const std::string& path, std::string& err) {
+     if (align == 0 || (align & (align - 1)) != 0) { err = "general.alignment is not a power of two"; return false; }
+     data_start_ = (c.pos + align - 1) / align * align;
+     for (const auto& t : tensors_) {
+-        if (t.nbytes && (t.offset > file_size_ || data_start_ + t.offset + t.nbytes > file_size_)) {
++        if (t.nbytes && (data_start_ > file_size_ || t.offset > file_size_ - data_start_ || t.nbytes > file_size_ - data_start_ - t.offset)) {
+             err = "tensor " + t.name + " lies beyond the end of the file";
+             return false;
+         }
+     }
++    if (map_weights) {
++#if defined(_WIN32)
++        const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.f)));
++        if (HANDLE mapping = CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
++            mapped_ = static_cast<const unsigned char*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
++            CloseHandle(mapping);
++        }
++#else
++        void* p = mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fileno(file.f), 0);
++        if (p != MAP_FAILED) mapped_ = static_cast<const unsigned char*>(p);
++#endif
++        if (!mapped_) { err = "cannot map the vision weights"; return false; }
++    }
+     return true;
+ }
+ 
+@@ -245,6 +273,10 @@ const GgufTensorInfo* Gguf::tensor(const std::string& name) const {
+ }
+ 
+ bool Gguf::read_at(uint64_t pos, void* dst, uint64_t n, std::string& err) const {
++    if (mapped_) {
++        std::memcpy(dst, mapped_ + pos, (size_t) n);
++        return true;
++    }
+     File file(path_);
+     if (!file.f) { err = "cannot open " + path_; return false; }
+     if (STRATA_FSEEK(file.f, (long long) pos, SEEK_SET) != 0) { err = "cannot seek in " + path_; return false; }
+diff --git a/terminal/tools/vision/own/gguf_lite.h b/terminal/tools/vision/own/gguf_lite.h
+index 586bd8508b7cbc3ca29a0e68973615d4966a5dca..a04e87ead1dfba2ace8b46e5bc38463bcfcfad45 100644
+--- a/terminal/tools/vision/own/gguf_lite.h
++++ b/terminal/tools/vision/own/gguf_lite.h
+@@ -45,7 +45,12 @@ public:
+     ~Gguf();
+ 
+     // Reads the header and the tensor directory (never the tensor data).  False and `err` when the file is not a GGUF this reader handles.
+-    bool open(const std::string& path, std::string& err);
++    bool open(const std::string& path, std::string& err, bool map_weights = false);
++    // Lifetime of a view is the open GGUF. Only directory entries from this file are valid.
++    const unsigned char* view(const GgufTensorInfo& t) const {
++        return mapped_ && t.nbytes ? mapped_ + data_start_ + t.offset : nullptr;
++    }
++    bool mapped() const { return mapped_ != nullptr; }
+ 
+     const std::string& path() const { return path_; }
+     uint64_t file_size() const { return file_size_; }
+@@ -80,6 +85,8 @@ private:
+     };
+     bool read_at(uint64_t pos, void* dst, uint64_t n, std::string& err) const;
+     std::string path_;
++    void unmap();
++    const unsigned char* mapped_ = nullptr;
+     uint64_t file_size_ = 0, data_start_ = 0;
+     std::map<std::string, Value> kv_;
+     std::vector<GgufTensorInfo> tensors_;
+diff --git a/terminal/tools/vision/own/own_reader.cpp b/terminal/tools/vision/own/own_reader.cpp
+index 98c1b684f2120e87694c83dc0017e20ae6441c00..8ea286fc9e6b0ec2ce80f543da3d125d7fe8d41d 100644
+--- a/terminal/tools/vision/own/own_reader.cpp
++++ b/terminal/tools/vision/own/own_reader.cpp
+@@ -176,7 +176,11 @@ int own_reader_run(const OwnReaderOptions& o) {
+     Gguf gg;
+     VitGeometry geo;
+     std::string err;
+-    if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
++    bool overlay = false;
++#ifdef STRATA_VIT_CUDA
++    overlay = o.gpu && std::getenv("STRATA_VIT_OVERLAY");
++#endif
++    if (!gg.open(o.mmproj, err, overlay) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
+         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
+     std::vector<float> seps;   // minicpmv4_7: the separator rows written between a picture's tiles
+     if (geo.minicpmv()) {
+@@ -189,6 +193,15 @@ int own_reader_run(const OwnReaderOptions& o) {
+     std::unique_ptr<VitCpu> fast;
+ #ifdef STRATA_VIT_GPU
+     std::unique_ptr<VitGpu> gpu;
++    // Claim the initial workspace before READY. Larger pictures can still grow it.
++    auto load_gpu = [&](std::string& error) {
++        const int tokens = std::min(o.max_tokens > 0 ? o.max_tokens : geo.max_tokens, 4096);
++        const int side = geo.minicpmv() ? geo.slice_size / geo.patch : 0;
++        auto tower = std::make_unique<VitGpu>();
++        if (!tower->load(gg, geo, 0, geo.minicpmv() ? 2 * side * side : tokens * 4, error)) return false;
++        gpu = std::move(tower);
++        return true;
++    };
+     if (o.gpu) {
+         std::string why;
+         if (geo.head_dim > kVitGpuMaxHeadDim)
+@@ -196,13 +209,7 @@ int own_reader_run(const OwnReaderOptions& o) {
+                             std::to_string(kVitGpuMaxHeadDim) + " (the CPU picture reader reads it)", 1);
+         if (own_reader_inject_failure("gpu")) return fail("this picture reader found no GPU" + injected, 3);
+         if (!VitGpu::available(why)) return fail("this picture reader found no GPU (" + why + ")", 3);
+-        gpu.reset(new VitGpu());
+-        // buffers for the warm-up picture below (2048 x 2048: 4,096 tokens at most, fewer under a lower limit): claimed now, before READY.  A larger limit
+-        // (the app allows up to 16,384 image tokens) grows them when such a picture comes: slower for that picture, never an error.
+-        // (MiniCPM-V reads a picture tile by tile, each about one slice: twice a slice's patches leaves room for the stretched shapes)
+-        const int tokens = std::min(o.max_tokens > 0 ? o.max_tokens : geo.max_tokens, 4096);
+-        const int side = geo.minicpmv() ? geo.slice_size / geo.patch : 0;
+-        if (!gpu->load(gg, geo, 0, geo.minicpmv() ? 2 * side * side : tokens * 4, err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
++        if (!load_gpu(err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
+         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);   // after the load: its memory is freed on return
+     }
+ #endif
+@@ -223,6 +230,11 @@ int own_reader_run(const OwnReaderOptions& o) {
+                  std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
+     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
+ #ifdef STRATA_VIT_GPU
++        if (o.gpu && !gpu) {
++            const auto begin = clock::now();
++            if (!load_gpu(e)) return false;
++            std::fprintf(stderr, "strata-vision: GPU restore %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - begin).count());
++        }
+         if (gpu) return gpu->encode(prep, rows, nx, ny, e);
+ #endif
+         if (fast) return fast->encode(prep, threads, rows, nx, ny, e);
+@@ -256,7 +268,7 @@ int own_reader_run(const OwnReaderOptions& o) {
+ #endif
+ #ifdef STRATA_VIT_GPU
+     if (gpu) {
+-        std::printf("READY %d own shm=1 vram_mib=%llu\n", geo.out_dim, own_reader_vram_mib(gpu->device_bytes()));
++        std::printf("READY %d own shm=1 vram_mib=%llu%s\n", geo.out_dim, own_reader_vram_mib(gpu->device_bytes()), overlay ? " park=1" : "");
+     } else {
+         std::printf("READY %d own shm=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
+     }
+@@ -272,6 +284,14 @@ int own_reader_run(const OwnReaderOptions& o) {
+     while (std::getline(std::cin, line)) {
+         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+         if (line == "QUIT") break;
++#ifdef STRATA_VIT_CUDA
++        if (line == "PARK" && overlay) {
++            gpu.reset();   // The GGUF, CUDA context and host embeddings outlive the tower.
++            std::puts("OK");
++            std::fflush(stdout);
++            continue;
++        }
++#endif
+         if (line.rfind("REL ", 0) == 0) {
+             const std::string out_name = line.substr(4);
+             held_handles.erase(out_name);
+diff --git a/terminal/tools/vision/own/test_gguf_geometry.cpp b/terminal/tools/vision/own/test_gguf_geometry.cpp
+index d25ed461fef2532442daf0d4eb3a07ea64c9a216..069da1291622fd523ca5f6a55062ffbdb569227d 100644
+--- a/terminal/tools/vision/own/test_gguf_geometry.cpp
++++ b/terminal/tools/vision/own/test_gguf_geometry.cpp
+@@ -241,6 +241,17 @@ int main(int argc, char** argv) {
+         CHECK(g.tensor("nope") == nullptr);
+         CHECK(std::fabs(gguf_f16_to_f32(0x0001) - 5.9604645e-08f) < 1e-12f);   // the smallest subnormal half
+         CHECK(gguf_f16_to_f32(0x7C00) > 1e30f);                                // inf
++        // The overlay uses the same packed bytes as the regular reader. Reopening
++        // without mapping releases the old view before the file is truncated below.
++        unsigned char packed[68] = {};
++        t = g.tensor("t.q8");
++        CHECK(!g.mapped() && t && t->nbytes == sizeof(packed) && g.read_raw(*t, packed, err));
++        CHECK(g.open(tmp, err, true) && g.mapped());
++        t = g.tensor("t.q8");
++        CHECK(t && g.view(*t) && std::memcmp(g.view(*t), packed, sizeof(packed)) == 0);
++        t = g.tensor("t.f16");
++        CHECK(t && g.read_f32(*t, v, err) && v[0] == 1.0f && v[3] == 3.5f);
++        CHECK(g.open(tmp, err) && !g.mapped());
+         // not a GGUF / cut short
+         FILE* bad = std::fopen(tmp.c_str(), "wb");
+         if (bad) { std::fwrite("GGUF", 1, 4, bad); std::fclose(bad); }
+diff --git a/terminal/tools/vision/own/vit_gpu.cu b/terminal/tools/vision/own/vit_gpu.cu
+index 73f82b1b3cfab5c181929841f50d379097a7b468..d6a331f6544a7267280672ab5c9dcda2e4240138 100644
+--- a/terminal/tools/vision/own/vit_gpu.cu
++++ b/terminal/tools/vision/own/vit_gpu.cu
+@@ -80,6 +80,8 @@ enum Kind { K_F32 = 0, K_F16 = 1, K_BF16 = 2, K_BH = 3, K_HF = 4 };
+ 
+ struct DevW {            // a weight matrix [rows = out][cols = in] on the device
+     void* p = nullptr;
++    const unsigned char* mapped = nullptr;
++    size_t mapped_bytes = 0;
+     Kind kind = K_BF16;
+     int rows = 0, cols = 0;
+     bool is_q8 = false;  // #6470: stored as raw Q8_0 blocks (34 bytes per 32 weights), dequantized into d_q8_f16 before GEMM
+@@ -1585,6 +1587,36 @@ struct VitGpuImpl {
+     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
+     uint16_t* d_q8_f16 = nullptr;     // shared F16 dequant scratch for compact Q8_0 weight matrices (#6470)
+     size_t q8_scratch_elems = 0;
++#ifdef STRATA_VIT_CUDA
++    struct Stage {
++        const DevW* weight = nullptr;
++        unsigned char* device = nullptr;
++        void* host = nullptr;
++        cudaEvent_t consumed = nullptr, uploaded = nullptr;
++    } slots[2];
++    size_t stage_bytes = 0;
++    int current = 0;
++    cudaStream_t copy = nullptr;
++
++    // GPU work already enqueued can run while the next matrix crosses PCIe.
++    // Host staging is reusable once uploaded, device storage only after its GEMM.
++    bool stage_matrix(const DevW& w) {
++        if (slots[current].weight == &w) return true;
++        if (cudaEventRecord(slots[current].consumed) != cudaSuccess) return false;
++        current ^= 1;
++        Stage& s = slots[current];
++        if (s.weight == &w) return true;
++        s.weight = nullptr;
++        if (cudaEventSynchronize(s.uploaded) != cudaSuccess) return false;
++        std::memcpy(s.host, w.mapped, w.mapped_bytes);
++        if (cudaStreamWaitEvent(copy, s.consumed) != cudaSuccess ||
++            cudaMemcpyAsync(s.device, s.host, w.mapped_bytes, cudaMemcpyHostToDevice, copy) != cudaSuccess ||
++            cudaEventRecord(s.uploaded, copy) != cudaSuccess ||
++            cudaStreamWaitEvent(nullptr, s.uploaded) != cudaSuccess) return false;
++        s.weight = &w;
++        return true;
++    }
++#endif
+ 
+     int cap_patches = 0;
+     // Work buffers, sized for cap_patches patches N (D = width).  The GPU memory is what a reader costs next to the engine, so the matrix products run in
+@@ -1805,6 +1837,14 @@ struct VitGpuImpl {
+ 
+     ~VitGpuImpl() {
+         (void) cudaSetDevice(device);
++#ifdef STRATA_VIT_CUDA
++        if (copy) cudaStreamDestroy(copy);
++        for (auto& s : slots) {
++            if (s.uploaded) cudaEventDestroy(s.uploaded);
++            if (s.consumed) cudaEventDestroy(s.consumed);
++            if (s.host) cudaFreeHost(s.host);
++        }
++#endif
+ #if defined(STRATA_VIT_HIPBLASLT)
+         lt_close();
+ #endif
+@@ -1908,6 +1948,28 @@ struct VitGpuImpl {
+         w.cols = (int) t->ne[0];
+         w.rows = (int) t->ne[1];
+         const size_t n = (size_t) t->nelem();
++        const bool compact = t->type == GT_Q8_0 && !q8_expand && n % 32 == 0 && t->nbytes == (n / 32) * 34;
++#ifdef STRATA_VIT_CUDA
++        if (gg.mapped() && (t->type == GT_F16 || compact)) {
++            w.kind = K_F16;
++            w.is_q8 = compact;
++            if (compact) q8_scratch_elems = std::max(q8_scratch_elems, n);
++            if (copy) {
++                w.mapped = gg.view(*t);
++                w.mapped_bytes = (size_t) t->nbytes;
++                stage_bytes = std::max(stage_bytes, w.mapped_bytes);
++            } else {
++                unsigned char* dev = nullptr;
++                if (!alloc(dev, (size_t) t->nbytes, err, true)) return false;
++                w.p = dev;
++                if (cudaMemcpy(dev, gg.view(*t), (size_t) t->nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
++                    err = "GPU copy failed";
++                    return false;
++                }
++            }
++            return true;
++        }
++#endif
+         std::vector<unsigned char> raw;
+         if (t->type == GT_BF16 && bf16_mode == BF16_TO_F16) {    // BF16 -> F16 (K_HF) unless a weight is beyond F16's range
+             raw.resize(n * 2);
+@@ -1932,7 +1994,7 @@ struct VitGpuImpl {
+             raw.resize(n * 2);
+             if (!gg.read_raw(*t, raw.data(), err)) return false;
+             w.kind = t->type == GT_F16 ? K_F16 : K_BF16;
+-        } else if (t->type == GT_Q8_0 && !q8_expand && (n % 32 == 0) && t->nbytes == (n / 32) * 34) {
++        } else if (compact) {
+             // #6470: keep Q8_0 matrices compact in VRAM (~1.06 B/elem instead of 2 B/elem F16) and dequantize into d_q8_f16 before GEMM.
+             raw.resize((size_t) t->nbytes);
+             if (!gg.read_raw(*t, raw.data(), err)) return false;
+@@ -1972,9 +2034,15 @@ struct VitGpuImpl {
+     bool gemm(const DevW& w, const void* A, int M, void* y, cudaDataType_t kind_a, std::string& err) {
+         const float alpha = 1.0f, beta = 0.0f;
+         const void* wp = w.p;
++#ifdef STRATA_VIT_CUDA
++        if (w.mapped) {
++            if (!stage_matrix(w)) { err = "GPU matrix upload failed"; return false; }
++            wp = slots[current].device;
++        }
++#endif
+         if (w.is_q8) {
+             const size_t n = (size_t) w.rows * (size_t) w.cols;
+-            k_dequant_q8_0_f16<<<blocks_for(n), 256>>>((const uint8_t*) w.p, d_q8_f16, n / 32);
++            k_dequant_q8_0_f16<<<blocks_for(n), 256>>>((const uint8_t*) wp, d_q8_f16, n / 32);
+             const cudaError_t e = cudaGetLastError();
+             if (e != cudaSuccess) { err = std::string("the Q8_0 weight dequantization failed: ") + cudaGetErrorString(e); return false; }
+             wp = d_q8_f16;
+@@ -2158,6 +2226,13 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
+         if (se != cudaSuccess) { err = std::string("cannot use GPU ") + std::to_string(device) + ": " + cudaGetErrorString(se); return false; }
+     }
+     if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) { err = "cannot create the BLAS handle"; return false; }
++#ifdef STRATA_VIT_CUDA
++    const char* mode = std::getenv("STRATA_VIT_OVERLAY");
++    if (mode && std::string(mode) == "stream" && cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) {
++        err = "cannot create GPU matrix upload stream";
++        return false;
++    }
++#endif
+ #if defined(STRATA_VIT_HIPBLASLT)
+     m.lt_setup();
+ #endif
+@@ -2219,6 +2294,19 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
+         }
+     }
+     if (m.q8_scratch_elems > 0 && !m.alloc(m.d_q8_f16, m.q8_scratch_elems, err, true)) return false;
++#ifdef STRATA_VIT_CUDA
++    if (m.stage_bytes) {
++        for (auto& s : m.slots) {
++            if (!m.alloc(s.device, m.stage_bytes, err, true)) return false;
++            if (cudaHostAlloc(&s.host, m.stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
++                cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming) != cudaSuccess ||
++                cudaEventCreateWithFlags(&s.uploaded, cudaEventDisableTiming) != cudaSuccess) {
++                err = "cannot allocate GPU matrix staging buffer";
++                return false;
++            }
++        }
++    }
++#endif
+     m.n_weight_allocs = m.allocs.size();
+     if (m.trace && !m.f16_notes.empty()) {
+         for (const VitGpuImpl::F16Note& f : m.f16_notes)
