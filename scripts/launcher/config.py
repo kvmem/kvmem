@@ -122,7 +122,8 @@ INTEGERS = {'QueryPeakPercent', 'BatchMtpCap', 'CpuThreads', 'VisionCacheMiB', '
             'VisionTokens', 'ThinkingBudget', 'SinkTokens', 'RecentTokens', 'DiskMiB', 'DraftTokens',
             'QueryMaxTokens', 'QueryReplayMaxTokens', 'ReplayMaxTokens', 'CheckpointExtraRecomputeTokens', 'CacheMinTokens'}
 BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel',
-            'DraftScreen', 'Leviathan'}
+            'DraftScreen', 'Leviathan', 'PluginLiveCompact', 'PluginLiveCompactBudgetGuard',
+            'PluginLiveCompactFailureEvidence', 'PluginLiveCompactDelayedEvidence', 'PluginLiveCompactFocusedEvidence'}
 DECIMALS = {'LrfuLambda', 'LrfuTopFraction', 'GraphAlpha'}
 STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory', 'LayerwiseQueryScorer', 'LayerwisePrefillScorer'))
 INTEGERS.update(('LayerwiseIndexerHalfLife', 'PinEditSteps', 'PinRereadSteps', 'PinReadSteps', 'PinCap'))

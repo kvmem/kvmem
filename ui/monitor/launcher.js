@@ -176,7 +176,7 @@
     return Math.min(rawBlocks, capBlocks) * block;
   }
   // Resource and feature edits belong to each engine; placement and listener stay explicit.
-  const sharedSettings=['Gpu','Port','ListenHost'];
+  const sharedSettings=['Gpu','Port','ListenHost','PluginLiveCompact','PluginLiveCompactBudgetGuard','PluginLiveCompactFailureEvidence','PluginLiveCompactDelayedEvidence','PluginLiveCompactFocusedEvidence'];
   const names={llamacpp:'llama.cpp · Dense',ninfer:'NInfer · Dense',polystrata:'PolyStrata · MoE',radiance:'Radiance · AMD'};
   const modelFormat=b=>info?.backend_capabilities?.[b]?.model_format||(b==='radiance'?'.rad':b==='ninfer'?'.ninfer':'.gguf');
   const groups=[['缓存与历史','Cache & history'],['硬件与加速','Hardware & acceleration'],['多卡设置','Multi-GPU'],['思考设置','Thinking settings'],['模板与图像','Templates & vision'],['服务与并发','Service & concurrency'],['召回策略','Recall policy']];
@@ -3138,9 +3138,19 @@
     }
     fields.append(resourceFields);
     const section=make('section',{class:'s-card'}),tabs=make('div',{class:'l-tabs',role:'tablist','aria-label':tr('共性参数分组','Common settings groups')});section.append(tabs);form.append(section);const panels=[];
-    const visibleGroups=poly?[...groups,['弹性专家','Elastic experts']]:groups;
-    if(activeTab>=visibleGroups.length)activeTab=1;
-    visibleGroups.forEach((g,i)=>{const tab=make('button',{type:'button',class:'l-tab',role:'tab',id:'launch-tab-'+i,'aria-selected':String(activeTab===i),'aria-controls':'launch-panel-'+i},tr(...g));tabs.append(tab);const panel=make('div',{class:'l-panel',id:'launch-panel-'+i,role:'tabpanel','aria-labelledby':tab.id});panel.hidden=activeTab!==i;const grid=make('div',{class:'l-fields'});panel.append(grid);panels.push(grid);section.append(panel);tab.onclick=()=>{activeTab=i;tabs.querySelectorAll('button').forEach((x,j)=>x.setAttribute('aria-selected',String(i===j)));section.querySelectorAll('.l-panel').forEach((x,j)=>x.hidden=i!==j);};});
+    const visibleGroups=poly?[...groups,['弹性专家','Elastic experts'],['插件','Plugins']]:[...groups,['插件','Plugins']];
+    const pluginsTabIndex=visibleGroups.length-1;
+    // Plugins moves when switching to or from a backend with Elastic experts.
+    if(activeTab!=='plugins'&&activeTab>=pluginsTabIndex)activeTab=1;
+    visibleGroups.forEach((g,i)=>{
+      const key=i===pluginsTabIndex?'plugins':i;
+      const tab=make('button',{type:'button',class:'l-tab',role:'tab',id:'launch-tab-'+i,'aria-selected':String(activeTab===key),'aria-controls':'launch-panel-'+i,...(i===pluginsTabIndex?{'data-plugin-tab':''}:{})},tr(...g));
+      tabs.append(tab);
+      const panel=make('div',{class:'l-panel',id:'launch-panel-'+i,role:'tabpanel','aria-labelledby':tab.id,...(i===pluginsTabIndex?{'data-plugins-panel':''}:{})});
+      panel.hidden=activeTab!==key;
+      const grid=make('div',{class:'l-fields'});panel.append(grid);panels.push(grid);section.append(panel);
+      tab.onclick=()=>{activeTab=key;tabs.querySelectorAll('button').forEach((x,j)=>x.setAttribute('aria-selected',String(i===j)));section.querySelectorAll('.l-panel').forEach((x,j)=>x.hidden=i!==j);};
+    });
     const multi=panels[2];multi.classList.add('l-multi-gpu');
     multi.append(make('p',{class:'l-multi-status l-wide','data-multi-gpu-status':'',role:'status','aria-live':'polite'}));
     const orderView=root.querySelector('[data-gpu-order]');if(orderView)multi.append(orderView);
@@ -3603,6 +3613,7 @@
     argumentsPanel.grid.append(nativeLabel);form.append(native);
     if(n&&info.native_options.ninfer?.includes(cudaGraphFlag))cudaGraphAllowanceControl(panels[1],raw);
     if(poly)elasticControls(panels[7],p,raw);
+    pluginControls(panels[pluginsTabIndex],p);
     const actions=make('div',{class:'l-actions l-draft-actions'});const save=make('button',{type:'button',class:'s-button','data-action':'template'},tr('另存为模板','Save as template'));const preview=make('button',{type:'button',class:'s-button','data-action':'preview'},tr('检查配置','Check configuration'));actions.append(preview,save);heading.append(actions);const output=make('pre',{class:'l-result l-notice','data-launch-message':'','aria-live':'polite'});heading.after(updateBanner(),output);
     if(info.script_export_version){const generate=make('button',{type:'button',class:'s-button','data-action':'export'},tr('生成启动脚本','Generate launch script'));generate.onclick=exportDialog;actions.append(generate);}
     if(info.script_export_version){const services=make('button',{type:'button',class:'s-button','data-services-open':''},tr('后台服务管理','Background services'));services.onclick=servicesDialog;actions.append(services);}
@@ -3660,7 +3671,119 @@
     updateStatus(runtime);
     draftStatus();
   }
-  function updateStatus(status,confirmed=false){runtime=status;if(!status)return;if(confirmed)configUncertain=false;syncRunningConfiguration(status);window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:status}));const running=['starting','ready'].includes(status.state);const label=root.querySelector('[data-runtime-state]');if(!label)return;const translations={stopped:['未启动','Stopped'],starting:['正在加载模型','Loading model'],ready:['服务已就绪','Ready'],exited:['进程已退出','Process exited']};label.textContent=tr(...(translations[status.state]||translations.stopped));label.dataset.state=status.state;const dl=root.querySelector('[data-runtime-details]');dl.replaceChildren();const p=status.active_config?.parameters,o=status.effective_scoring,recallStrategyVal=o?.strategy??(p?p.RecallStrategy||'legacy':null);for(const [zh,en,value] of [['召回策略','Recall strategy',recallStrategyVal==='layerwise'?tr('分层召回（实验）','Layerwise (Experimental)'):recallStrategyVal],['MTP 历史来源','MTP history',o?.mtp_history],['MTP 历史来源（配置）','MTP history (configured)',!o?.mtp_history?p?.LayerwiseMtpHistory:null],['当前层 Q','Current-layer Q',o?.current_layer_q===undefined?null:o.current_layer_q?tr('开启','On'):tr('关闭','Off')],['Query 回放','Query replay',o?.query_replay===undefined?null:o.query_replay?tr('开启','On'):tr('关闭','Off')],['思考期采样','Thinking sampling',o?.sample_thinking===undefined?null:o.sample_thinking?tr('开启','On'):tr('关闭','Off')],['引擎','Backend',p?names[p.Backend]:null],['模型','Model',p?.Model],['监听地址','Listen address',p?p.ListenHost||'127.0.0.1':null],['本机地址','Local URL',status.url],['进程','PID',status.pid],['退出码','Exit code',status.exit_code],['KV 块大小','KV block size',o?.block_tokens],['评分器','Query scorer',o?.query_scorer??o?.scorer],['Prefill 淘汰评分','Prefill scoring',o?.prefill_scorer],['Indexer 半衰期','Indexer half-life',o?.indexer_half_life],['文件保护','File protection',o?.pins_enabled==null?null:o.pins_enabled?tr('开启','On'):tr('关闭','Off')],['聚合','Aggregation',o?.agg],['图传播强度','Graph strength',o?.graph_alpha],['历史累计','LRFU',o?.lrfu===undefined?null:o.lrfu?tr('开启','On'):tr('关闭','Off')],['问题／回放上限','Query / replay limits',o?.query_max_tokens===undefined?null:`${o.query_max_tokens} / ${o.query_replay_max_tokens??'—'}`],['配置确认','Configuration',p?(status.scoring_confirmed?tr('服务已确认','Confirmed by service'):status.scoring_mismatch?tr('与启动计划不一致','Differs from launch plan'):tr('等待完整服务报告','Awaiting full service report')):null],['程序校验值','Worker SHA-256',status.worker?.executable_sha256?.slice(0,12)]]){if(value!==null&&value!==undefined){dl.append(make('dt',{},tr(zh,en)),make('dd',{title:String(value)},zh==='模型'?String(value).split(/[\\/]/).pop():String(value)));}}root.querySelector('[data-action=start]').disabled=busy||running||status.budget_planning||configurationLocked()||healthBlocks()||workerBlocks();root.querySelector('[data-action=stop]').disabled=busy||!running;const chat=document.querySelector('[data-chat-link]');if(info){chat.hidden=false;chat.href='/chat/';chat.removeAttribute('aria-disabled');}renderLaunchProgress();renderMemoryRecovery();renderBudgetAdjustment();}
+  function pluginControls(parent,p){
+    const fallback=[
+      {
+        "id": "live-compact",
+        "config_key": "PluginLiveCompact",
+        "layer": "L1",
+        "default_enabled": false,
+        "name_zh": "Live Compact · L1 工具结果瘦身",
+        "name_en": "Live Compact · L1 tool output compaction",
+        "summary_zh": "缩短长日志和源码输出，供编程 Agent 按需回查。摘要可能漏掉关键细节。",
+        "summary_en": "Compacts large tool outputs for coding agents. Summaries may omit details. Disable for tasks requiring full text.",
+        "detail_zh": "仅处理聊天补全接口的工具输出。原文临时保存在本地内存中，可能被淘汰。模型每次请求最多内部回查 3 轮，可能漏查、误改代码或在达到上限后仍输出工具调用，未给出答案。节省 Token 不保证提速或保持准确率。通读文档、逐字引用、跨段核对时建议关闭，并在新会话重新提供原文。也可用请求头 X-KVMem-L1: off 跳过本次网关插件处理（含证据保护）。",
+        "detail_en": "For Chat Completions tool output. Originals are kept temporarily in local memory and may be evicted. Up to three internal recall rounds per request may miss evidence, introduce coding errors or end with a tool call instead of an answer. Fewer tokens do not guarantee faster or equally accurate results. For full documents, exact quotes or cross-section checks, disable and resend the original in a fresh session. Use X-KVMem-L1: off to bypass all gateway plugins for one request, including evidence protection.",
+        "options": [
+          {
+            "config_key": "PluginLiveCompactBudgetGuard",
+            "type": "boolean",
+            "default": true,
+            "label_zh": "KVMem 预算护栏",
+            "label_en": "KVMem budget guard",
+            "help_zh": "自动读取 KVMem 历史预算：在预算充裕时仅外置超大工具输出，接近预算上限时提高瘦身灵敏度。",
+            "help_en": "Reads KVMem history budget from /props: keeps moderate tool outputs inline while comfortably within budget."
+          },
+          {
+            "config_key": "PluginLiveCompactFailureEvidence",
+            "type": "boolean",
+            "default": false,
+            "label_zh": "测试失败后补回证据（实验性）",
+            "label_en": "Restore evidence on test failure (experimental)",
+            "help_zh": "已有压缩记录时，从当前会话中提取 pytest 失败信息、测试断言和相关 Python 源码。最多补回两次。片段可能过时或无关，编辑前请核对当前文件。短日志可能更慢，修好目标用例后也可能引入回归。",
+            "help_en": "After compaction, surface pytest failures, assertions and related Python excerpts from this session, at most twice. Snippets can be stale or unrelated. Verify before editing. Short logs can be slower. Run independent regression tests."
+          },
+          {
+            "config_key": "PluginLiveCompactDelayedEvidence",
+            "type": "boolean",
+            "default": false,
+            "label_zh": "补回时等待重复查找失败（B）",
+            "label_en": "Wait for repeated lookup failures (B)",
+            "help_zh": "仅在开启自动补回后生效。查找多轮落空时再提示，优先保留断言和未定义名称。对部分任务可能延缓修复。",
+            "help_en": "Only with evidence recovery. Wait for misses across multiple turns and prioritize assertion mismatches and unresolved names. May delay a fix."
+          },
+          {
+            "config_key": "PluginLiveCompactFocusedEvidence",
+            "type": "boolean",
+            "default": false,
+            "label_zh": "按需补回（B 精简版，实验性）",
+            "label_en": "Selective evidence (experimental)",
+            "help_zh": "需开启自动补回和 B。只统计整轮落空，同一表达式跨三轮搜索落空或空替换被拒时可补充提示。遇到同名类的身份断言时沿用 B。只使用当前会话资料，可能错过有效线索、重复搜索或令代码回归。短日志未必提速，提交前应独立复测。",
+            "help_en": "Requires recovery and B. Checks fully missed turns, repeated searches and rejected empty edits. Class identity assertions keep B behavior. Session excerpts can mislead or delay repairs. Check regressions independently."
+          }
+        ]
+      }
+    ];
+    const catalog=Array.isArray(info?.plugins_catalog)&&info.plugins_catalog.length?info.plugins_catalog:fallback;
+    parent.classList.add('l-plugins-panel');
+    parent.append(make('p',{class:'l-muted l-wide'},tr(
+      '插件默认关闭。开启后，控制台在服务端口前运行本地 Python 网关。更改设置后请重新启动模型服务。',
+      'Plugins are off by default. Enabling one adds a local Python gateway. Restart the model service after changing settings.')));
+    const list=make('div',{class:'l-plugin-list l-wide','data-plugin-list':''});
+    parent.append(list);
+    for(const item of catalog){
+      const card=make('section',{class:'l-plugin-card','data-plugin-card':item.id});
+      const head=make('div',{class:'l-plugin-head'});
+      const toggleLabel=make('label',{class:'l-plugin-toggle'});
+      const checkbox=make('input',{type:'checkbox','data-param':item.config_key});
+      checkbox.checked=Boolean(p[item.config_key]??item.default_enabled);
+      const title=make('strong',{},tr(item.name_zh,item.name_en));
+      toggleLabel.append(checkbox,title);
+      const badges=make('div',{class:'l-plugin-badges'});
+      if(item.layer)badges.append(make('span',{class:'l-plugin-layer'},item.layer));
+      const stateBadge=make('span',{class:'l-plugin-state','data-plugin-state':item.id});
+      badges.append(stateBadge);
+      head.append(toggleLabel,badges);
+      card.append(head);
+      if(item.summary_zh||item.summary_en)card.append(make('p',{class:'l-plugin-summary'},tr(item.summary_zh||'',item.summary_en||'')));
+      if(item.detail_zh||item.detail_en)card.append(make('p',{class:'l-muted l-plugin-detail'},tr(item.detail_zh||'',item.detail_en||'')));
+      const childControls=[];
+      if(Array.isArray(item.options)&&item.options.length){
+        const optsWrap=make('div',{class:'l-plugin-options'});
+        for(const opt of item.options){
+          if(opt.type!=='boolean')continue;
+          const optLabel=make('label',{class:'l-plugin-option'});
+          const optInput=make('input',{type:'checkbox','data-param':opt.config_key});
+          optInput.dataset.explicitBoolean='true';
+          optInput.checked=typeof p[opt.config_key]==='boolean'?p[opt.config_key]:Boolean(opt.default);
+          const optText=make('span',{},tr(opt.label_zh,opt.label_en));
+          optInput.addEventListener('change',()=>syncCard());
+          optLabel.append(optInput,optText);
+          if(opt.help_zh||opt.help_en)help(optLabel,tr(opt.label_zh,opt.label_en),tr(opt.help_zh||'',opt.help_en||''),optInput);
+          optsWrap.append(optLabel);
+          childControls.push(optInput);
+        }
+        card.append(optsWrap);
+      }
+      const syncCard=()=>{
+        const on=checkbox.checked;
+        card.dataset.enabled=String(on);
+        stateBadge.textContent=on?tr('已开启','Enabled'):tr('默认关闭','Off');
+        const checked=key=>childControls.some(el=>el.dataset.param===key&&el.checked);
+        const evidence=checked('PluginLiveCompactFailureEvidence');
+        const delayed=evidence&&checked('PluginLiveCompactDelayedEvidence');
+        for(const child of childControls){
+          child.disabled=configurationLocked()||!on||
+            (child.dataset.param==='PluginLiveCompactDelayedEvidence'&&!evidence)||
+            (child.dataset.param==='PluginLiveCompactFocusedEvidence'&&!delayed);
+        }
+      };
+      checkbox.addEventListener('change',syncCard);
+      syncCard();
+      list.append(card);
+    }
+  }
+  function updateStatus(status,confirmed=false){runtime=status;if(!status)return;if(confirmed)configUncertain=false;syncRunningConfiguration(status);window.dispatchEvent(new CustomEvent('kvmem-runtime-status',{detail:status}));const running=['starting','ready'].includes(status.state);const label=root.querySelector('[data-runtime-state]');if(!label)return;const translations={stopped:['未启动','Stopped'],starting:['正在加载模型','Loading model'],ready:['服务已就绪','Ready'],exited:['进程已退出','Process exited']};label.textContent=tr(...(translations[status.state]||translations.stopped));label.dataset.state=status.state;const dl=root.querySelector('[data-runtime-details]');dl.replaceChildren();const p=status.active_config?.parameters,o=status.effective_scoring,recallStrategyVal=o?.strategy??(p?p.RecallStrategy||'legacy':null);const lcState=status.plugins?.plugins?.['live-compact'];const pluginSummary=status.plugins?.enabled?(lcState&&lcState.total_offloads>0?tr(`Live Compact (L1) · ${lcState.total_offloads} 次外置 · 省 ~${lcState.total_saved_tokens.toLocaleString()} tok`,`Live Compact (L1) · ${lcState.total_offloads} offloads · ~${lcState.total_saved_tokens.toLocaleString()} tok saved`):'Live Compact (L1)'):(p?.PluginLiveCompact?'Live Compact (L1)':null);for(const [zh,en,value] of [['召回策略','Recall strategy',recallStrategyVal==='layerwise'?tr('分层召回（实验）','Layerwise (Experimental)'):recallStrategyVal],['插件网关','Plugins',pluginSummary],['MTP 历史来源','MTP history',o?.mtp_history],['MTP 历史来源（配置）','MTP history (configured)',!o?.mtp_history?p?.LayerwiseMtpHistory:null],['当前层 Q','Current-layer Q',o?.current_layer_q===undefined?null:o.current_layer_q?tr('开启','On'):tr('关闭','Off')],['Query 回放','Query replay',o?.query_replay===undefined?null:o.query_replay?tr('开启','On'):tr('关闭','Off')],['思考期采样','Thinking sampling',o?.sample_thinking===undefined?null:o.sample_thinking?tr('开启','On'):tr('关闭','Off')],['引擎','Backend',p?names[p.Backend]:null],['模型','Model',p?.Model],['监听地址','Listen address',p?p.ListenHost||'127.0.0.1':null],['本机地址','Local URL',status.url],['进程','PID',status.pid],['退出码','Exit code',status.exit_code],['KV 块大小','KV block size',o?.block_tokens],['评分器','Query scorer',o?.query_scorer??o?.scorer],['Prefill 淘汰评分','Prefill scoring',o?.prefill_scorer],['Indexer 半衰期','Indexer half-life',o?.indexer_half_life],['文件保护','File protection',o?.pins_enabled==null?null:o.pins_enabled?tr('开启','On'):tr('关闭','Off')],['聚合','Aggregation',o?.agg],['图传播强度','Graph strength',o?.graph_alpha],['历史累计','LRFU',o?.lrfu===undefined?null:o.lrfu?tr('开启','On'):tr('关闭','Off')],['问题／回放上限','Query / replay limits',o?.query_max_tokens===undefined?null:`${o.query_max_tokens} / ${o.query_replay_max_tokens??'—'}`],['配置确认','Configuration',p?(status.scoring_confirmed?tr('服务已确认','Confirmed by service'):status.scoring_mismatch?tr('与启动计划不一致','Differs from launch plan'):tr('等待完整服务报告','Awaiting full service report')):null],['程序校验值','Worker SHA-256',status.worker?.executable_sha256?.slice(0,12)]]){if(value!==null&&value!==undefined){dl.append(make('dt',{},tr(zh,en)),make('dd',{title:String(value)},zh==='模型'?String(value).split(/[\\/]/).pop():String(value)));}}root.querySelector('[data-action=start]').disabled=busy||running||status.budget_planning||configurationLocked()||healthBlocks()||workerBlocks();root.querySelector('[data-action=stop]').disabled=busy||!running;const chat=document.querySelector('[data-chat-link]');if(info){chat.hidden=false;chat.href='/chat/';chat.removeAttribute('aria-disabled');}renderLaunchProgress();renderMemoryRecovery();renderBudgetAdjustment();}
   function renderBudgetAdjustment(){
     const button=root.querySelector('[data-budget-auto]'),status=root.querySelector('[data-budget-status]');if(!button||!status)return;
     const gpu=root.querySelector('[data-param=Gpu]'),selection=gpu?.multiple?Array.from(gpu.selectedOptions).map(x=>x.value):(gpu?.value||'').split(',').filter(Boolean);
@@ -3799,6 +3922,11 @@
     const user=make('input',{type:'text','data-export-user':''});user.value=info.runtime_user||'';userLabel.append(user);userLabel.hidden=true;scope.onchange=()=>{userLabel.hidden=scope.value!=='system';user.required=scope.value==='system';};
     const secretLabel=make('label',{class:'l-field'}),store=make('input',{type:'checkbox','data-export-store-key':''});secretLabel.append(store,make('span',{},tr('将 API 密钥保存到本机私有文件，供后台启动使用','Save the API key to a private local file for background startup')));secretLabel.hidden=!launchData().parameters.ApiKey;
     const note=make('p',{class:'l-muted'},tr('每次生成保留独立版本，可直接在终端运行。服务文件同时生成；安装、启动和开机自启分别操作。','Each export preserves a separate version that can run from a terminal. A service file is included; installation, startup and boot activation are separate actions.'));
+    if(launchData().parameters.PluginLiveCompact){
+      note.textContent=tr(
+        '单独导出的脚本、此处启动的版本和 systemd 服务仅运行推理引擎，不加载 Live Compact。使用插件时，请返回主面板点击“生成并启动”。',
+        'Manually exported scripts, versions started here and systemd services run the worker without Live Compact. To use the plugin, choose Generate and start on the main panel.');
+    }
     const row=make('div',{class:'l-actions'}),generate=make('button',{type:'button',class:'s-button l-primary','data-export-generate':''},tr('生成文件','Generate files')),start=make('button',{type:'button',class:'s-button',disabled:'','data-export-start':''},tr('启动此版本','Start this version'));
     const register=make('button',{type:'button',class:'s-button',disabled:'','data-export-register':''},tr('登记后台服务','Register background service'));
     const result=make('pre',{class:'l-result','data-export-result':'',role:'status'});row.append(generate,start,register);form.append(heading,nameLabel,scopeLabel,userLabel,secretLabel,note,row,result);dialog.append(form);root.append(dialog);

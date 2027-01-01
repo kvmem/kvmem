@@ -14,6 +14,8 @@ for argument in "$@"; do
     esac
 done
 for relative in scripts/local-console.py scripts/launcher/config.py scripts/launcher/keep_bands.py scripts/launcher/plan.py \
+    scripts/plugins/__init__.py scripts/plugins/gateway.py scripts/plugins/live_compact.py \
+    scripts/plugins/failure_evidence.py scripts/plugins/usage.py \
     scripts/launcher/export.py scripts/launcher/systemd.py scripts/launcher/process_linux.py \
     scripts/launcher/services.py scripts/launcher/worker.py \
     scripts/launcher-capabilities.json scripts/console_chat.py scripts/model_health.py \

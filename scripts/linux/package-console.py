@@ -42,7 +42,7 @@ def package(source, output, chat, wheel, expected, backend='ninfer'):
     if backend in ('radiance','all'):
         files.extend(('backends/radiance/tools/inspect_rad.py',
                       'backends/radiance/tools/draft_control.py'))
-    for folder in ('scripts/launcher', 'scripts/model_health_ninfer', 'ui/monitor'):
+    for folder in ('scripts/launcher', 'scripts/plugins', 'scripts/model_health_ninfer', 'ui/monitor'):
         files.extend(str(p.relative_to(source)).replace('\\', '/') for p in (source / folder).iterdir()
                      if p.is_file() and p.suffix not in ('.pyc', '.map'))
     for name in files:
