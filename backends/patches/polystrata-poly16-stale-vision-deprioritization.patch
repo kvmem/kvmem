@@ -1,0 +1,354 @@
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 1ceeb2c..92262ed 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -521,6 +521,57 @@ std::vector<uint64_t> KvmemMemory::mandatory_at(uint64_t frontier, uint32_t rece
+     return legacy_mandatory_pages(
+         frontier, block_tokens, budget_blocks, options_.sink / block_tokens, recent_pages, media);
+ }
++std::vector<uint8_t> KvmemMemory::stale_vision_page_mask(uint32_t page_count) const {
++    if (page_count == 0) return {};
++    const char* env = std::getenv("KVMEM_STALE_VISION_KEEP_RECENT");
++    if (!env || !*env) return {};
++    char* endptr = nullptr;
++    const unsigned long keep_recent_ul = std::strtoul(env, &endptr, 10);
++    if (endptr == env || keep_recent_ul == 0) return {};
++    const size_t keep_recent = size_t(keep_recent_ul);
++
++    std::vector<std::pair<uint64_t, uint64_t>> imgs;
++    imgs.reserve(engine_.images_.size());
++    for (const auto& image : engine_.images_) {
++        if (image.at < 0 || image.n <= 0) continue;
++        const uint64_t start = uint64_t(image.at);
++        const uint64_t end = std::min<uint64_t>(stamp_.frontier, start + uint64_t(image.n));
++        if (start < end) imgs.emplace_back(start, end);
++    }
++    if (imgs.size() <= keep_recent) return {};
++    std::sort(imgs.begin(), imgs.end());
++    const size_t keep_from = imgs.size() - keep_recent;
++
++    std::vector<uint8_t> mask(page_count, 0);
++    const uint32_t sink_pages = std::min<uint32_t>(page_count, options_.sink / block_tokens);
++    const uint32_t recent_pages = std::min<uint32_t>(page_count, options_.recent / block_tokens);
++    const uint32_t recent_begin = page_count > recent_pages ? page_count - recent_pages : 0u;
++
++    for (size_t idx = 0; idx < keep_from; ++idx) {
++        const uint64_t img_lo = imgs[idx].first;
++        const uint64_t img_hi = imgs[idx].second;
++        const uint32_t p_lo = uint32_t(img_lo / block_tokens);
++        const uint32_t p_hi = std::min<uint32_t>(page_count, pages(img_hi));
++        for (uint32_t p = p_lo; p < p_hi; ++p) {
++            if (p < sink_pages || p >= recent_begin) continue;
++            const uint64_t tok_lo = uint64_t(p) * block_tokens;
++            const uint64_t tok_hi = std::min<uint64_t>(stamp_.frontier, tok_lo + block_tokens);
++            const uint64_t ov_lo = std::max(tok_lo, img_lo);
++            const uint64_t ov_hi = std::min(tok_hi, img_hi);
++            const uint64_t page_len = tok_hi > tok_lo ? (tok_hi - tok_lo) : 1u;
++            if (ov_hi > ov_lo && (ov_hi - ov_lo) * 2u >= page_len) {
++                mask[p] = 1;
++            }
++        }
++    }
++    // Never mark any page overlapping the kept recent images as stale.
++    for (size_t idx = keep_from; idx < imgs.size(); ++idx) {
++        const uint32_t p_lo = uint32_t(imgs[idx].first / block_tokens);
++        const uint32_t p_hi = std::min<uint32_t>(page_count, pages(imgs[idx].second));
++        for (uint32_t p = p_lo; p < p_hi; ++p) mask[p] = 0;
++    }
++    return mask;
++}
+ std::vector<double> KvmemMemory::score_query_tensor(const StoredQueryTensor& qt, const kvmem::QueryScoreFrame& frame) const {
+     if (publication_) publication_->drain();
+     const uint32_t count = uint32_t(frame.starts.size());
+@@ -1109,11 +1160,27 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+         if (percent==100) scores.swap(peaks);
+         if (options_.graph_alpha)
+             scores=kvmem::propagate_query_scores(scores,query_frame_,graph_,options_.graph_alpha);
++        const auto stale = stale_vision_page_mask(uint32_t(scores.size()));
++        if (!stale.empty()) {
++            for (size_t p = 0; p < stale.size(); ++p) {
++                if (stale[p]) scores[p] = -1e6;
++            }
++        }
+         if (percent>0 && percent<100 && count>selector_->budget_blocks()) {
+             if (options_.graph_alpha)
+                 peaks=kvmem::propagate_query_scores(peaks,query_frame_,graph_,options_.graph_alpha);
++            if (!stale.empty()) {
++                for (size_t p = 0; p < stale.size() && p < peaks.size(); ++p) {
++                    if (stale[p]) peaks[p] = -1e6;
++                }
++            }
+             scores=kvmem::query_page_quota(scores,peaks,selector_->query_fixed_blocks(small),
+                                            selector_->budget_blocks(),unsigned(percent));
++            if (!stale.empty()) {
++                for (size_t p = 0; p < stale.size(); ++p) {
++                    if (stale[p]) scores[p] = -1e6;
++                }
++            }
+         }
+         selector_->set_retrieval_scores(scores);
+         const auto chosen=selector_->pick_topk_blocks(small);
+@@ -1129,7 +1196,24 @@ std::vector<uint64_t> KvmemMemory::select(bool retrieval) const {
+         active_query_begin_,active_query_end_,output_phase_);
+     std::vector<uint64_t> starts;
+     for (auto id:resident_) starts.push_back(id*block_tokens);
+-    auto chosen=kvmem::pressure_selection(candidates,feedback_.pressure_scores(starts),required,budget_blocks);
++    auto pscores = feedback_.pressure_scores(starts);
++    if (const auto stale = stale_vision_page_mask(pages(stamp_.frontier)); !stale.empty()) {
++        size_t stale_candidates = 0;
++        for (size_t i = 0; i < candidates.size(); ++i) {
++            const uint32_t id = candidates[i];
++            if (id < stale.size() && stale[id]) {
++                pscores[i] = std::min(pscores[i] * 1e-6, 0.5);
++                ++stale_candidates;
++            } else {
++                pscores[i] += 1.0;
++            }
++        }
++        if (stale_candidates > 0 && std::getenv("KVMEM_POLY_PROFILE")) {
++            std::fprintf(stderr, "KVMEM_STALE_VISION_PRESSURE frontier=%llu resident=%zu stale_candidates=%zu\n",
++                (unsigned long long)stamp_.frontier, candidates.size(), stale_candidates);
++        }
++    }
++    auto chosen=kvmem::pressure_selection(candidates,pscores,required,budget_blocks);
+     return {chosen.begin(),chosen.end()};
+ }
+ // Only pair reads for the supported single-card Qwen4 geometry.
+@@ -2316,6 +2400,14 @@ void KvmemMemory::begin_query(int64_t first, int64_t last) {
+     std::fill(query_sum_.begin(), query_sum_.end(), 0.f);
+     query_frame_=kvmem::query_score_frame(stamp_.frontier,block_tokens,options_.budget/block_tokens,
+         options_.sink/block_tokens,options_.recent/block_tokens,{});
++    if (const auto stale = stale_vision_page_mask(uint32_t(query_frame_.starts.size())); !stale.empty()) {
++        for (size_t p = 0; p < stale.size(); ++p) {
++            if (stale[p]) {
++                query_frame_.score_mask[p] = 0;
++                query_frame_.transport_mask[p] = 0;
++            }
++        }
++    }
+     std::fprintf(stderr,"KVMEM_QUERY query_begin=%lld query_end=%lld prefix=%llu scorer=%s\n",
+         (long long)first,(long long)last,(unsigned long long)stamp_.frontier,kvmem::query_scorer_name(options_.scorer));
+ }
+@@ -2373,9 +2465,17 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+         report.ms = finish_ms();
+         return report;
+     }
+-    const auto frame = kvmem::query_score_frame(
++    auto frame = kvmem::query_score_frame(
+         stamp_.frontier, block_tokens, options_.budget / block_tokens,
+         options_.sink / block_tokens, options_.recent / block_tokens, {});
++    if (const auto stale = stale_vision_page_mask(uint32_t(frame.starts.size())); !stale.empty()) {
++        for (size_t p = 0; p < stale.size(); ++p) {
++            if (stale[p]) {
++                frame.score_mask[p] = 0;
++                frame.transport_mask[p] = 0;
++            }
++        }
++    }
+     const size_t page_count = frame.starts.size();
+     if (page_count == 0) {
+         report.reason = "empty_frame";
+@@ -2540,6 +2640,11 @@ KvmemMemory::ToolRefreshReport KvmemMemory::refresh_for_tool_turn(uint64_t new_i
+     if (options_.graph_alpha)
+         scores = kvmem::propagate_query_scores(scores, frame, graph_, options_.graph_alpha);
+ 
++    if (const auto stale = stale_vision_page_mask(uint32_t(scores.size())); !stale.empty()) {
++        for (size_t p = 0; p < stale.size(); ++p) {
++            if (stale[p]) scores[p] = -1e6;
++        }
++    }
+     const auto prev_retrieval = selector_->retrieval_checkpoint();
+     selector_->begin_retrieval_round();
+     selector_->set_retrieval_scores(scores);
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index bd55e1a..01ca5c2 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -335,6 +335,7 @@ private:
+     void save_tool_tail_from_current();
+     std::vector<uint64_t> select(bool retrieval) const;
+     std::vector<uint64_t> mandatory() const;
++    std::vector<uint8_t> stale_vision_page_mask(uint32_t page_count) const;
+     std::vector<uint64_t> mandatory_at(uint64_t frontier, uint32_t recent_pages) const;
+     void exchange(const std::vector<uint64_t>&);
+     void exchange(const std::vector<uint64_t>& selected, const std::vector<uint64_t>& required);
+diff --git a/terminal/serve/codesign.py b/terminal/serve/codesign.py
+index b1da160..a475eb0 100644
+--- a/terminal/serve/codesign.py
++++ b/terminal/serve/codesign.py
+@@ -28,6 +28,7 @@ from __future__ import annotations
+ 
+ from contextlib import contextmanager
+ from dataclasses import dataclass
++import os
+ import hashlib
+ import heapq
+ import json
+@@ -519,6 +520,10 @@ class DuplexCoordinator:
+         kvmem_budget: int | None = None,
+         kvmem_sparse_paging: bool | None = None,
+         kv_pin_native: bool = False,
++        expert_slots: int = 0,
++        experts: int = 0,
++        all_cached: bool = False,
++        stale_vision_keep_recent: int = 0,
+     ) -> dict[str, Any]:
+         with self._lock:
+             feats = list(self.FEATURES)
+@@ -543,16 +548,34 @@ class DuplexCoordinator:
+             pin_native = bool(kv_pin_native)
+             if pin_native and "native_kv_pin" not in feats:
+                 feats.append("native_kv_pin")
++            sv_keep = (
++                max(0, int(stale_vision_keep_recent))
++                if isinstance(stale_vision_keep_recent, (int, float)) and not isinstance(stale_vision_keep_recent, bool)
++                else 0
++            )
++            if sv_keep > 0 and "stale_vision_eviction" not in feats:
++                feats.append("stale_vision_eviction")
++            exp_total = (
++                max(0, int(experts))
++                if isinstance(experts, (int, float)) and not isinstance(experts, bool)
++                else 0
++            )
++            exp_slots = (
++                max(0, int(expert_slots))
++                if isinstance(expert_slots, (int, float)) and not isinstance(expert_slots, bool)
++                else 0
++            )
+             stats = dict(self._stats)
+             if self._fifo_lock is not None:
+                 stats["priority_fastlane_jumps"] = int(self._fifo_lock.fastlane_jumps)
+-            return {
++            payload: dict[str, Any] = {
+                 "codesign_version": self.CODESIGN_VERSION,
+                 "features": feats,
+                 "max_context": mc,
+                 "kvmem_budget": kb,
+                 "kvmem_sparse_paging": sp,
+                 "kv_pin_native": pin_native,
++                "stale_vision_keep_recent": sv_keep,
+                 "pinned_slots": sorted(self._pinned_slots.keys()),
+                 "active": {
+                     "fast": len(self._fast_cancels),
+@@ -563,6 +586,11 @@ class DuplexCoordinator:
+                 "stats": stats,
+                 "slots": {k: dict(v) for k, v in self._pinned_slots.items()},
+             }
++            if exp_total > 0:
++                payload["experts"] = exp_total
++                payload["expert_slots"] = exp_slots
++                payload["all_cached"] = bool(all_cached)
++            return payload
+ 
+ 
+ def capabilities_for_service(svc: Any) -> dict[str, Any]:
+@@ -599,12 +627,29 @@ def capabilities_for_service(svc: Any) -> dict[str, Any]:
+     kvmem_on = info.get("kvmem") in (1, "1", True) or kvmem_budget > 0
+     kvmem_sparse_paging = bool(kvmem_on and kvmem_budget > 0 and max_context > kvmem_budget)
+     kv_pin_native = bool(info.get("kv_pin") in (1, "1", True))
++    try:
++        experts = max(0, int(info.get("experts") or 0))
++    except (TypeError, ValueError):
++        experts = 0
++    try:
++        expert_slots = max(0, int(info.get("expert_slots") or 0))
++    except (TypeError, ValueError):
++        expert_slots = 0
++    all_cached = bool(info.get("all_cached") in (1, "1", True))
++    try:
++        stale_keep = max(0, int(os.environ.get("KVMEM_STALE_VISION_KEEP_RECENT", "0") or 0))
++    except ValueError:
++        stale_keep = 0
+     return svc.duplex.capabilities_payload(
+         vision_preencode=has_vis,
+         max_context=max_context,
+         kvmem_budget=kvmem_budget,
+         kvmem_sparse_paging=kvmem_sparse_paging,
+         kv_pin_native=kv_pin_native,
++        expert_slots=expert_slots,
++        experts=experts,
++        all_cached=all_cached,
++        stale_vision_keep_recent=stale_keep,
+     )
+ 
+ 
+diff --git a/terminal/serve/test_codesign.py b/terminal/serve/test_codesign.py
+index e679ee5..0f2b25b 100644
+--- a/terminal/serve/test_codesign.py
++++ b/terminal/serve/test_codesign.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ 
+ import http.client
+ import json
++import os
+ from pathlib import Path
+ import sys
+ import tempfile
+@@ -1154,5 +1155,66 @@ while True:
+             self.assertNotIn("kv_pin=", line)
+ 
+ 
++    def test_capabilities_reports_stale_vision_and_expert_ratio(self):
++        c = codesign.DuplexCoordinator()
++        cap_default = c.capabilities_payload(vision_preencode=True, max_context=65536, kvmem_budget=32768)
++        self.assertNotIn("stale_vision_eviction", cap_default["features"])
++        self.assertEqual(cap_default["stale_vision_keep_recent"], 0)
++        self.assertNotIn("experts", cap_default)
++
++        cap = c.capabilities_payload(
++            vision_preencode=True,
++            max_context=65536,
++            kvmem_budget=28672,
++            expert_slots=1454,
++            experts=10496,
++            all_cached=False,
++            stale_vision_keep_recent=2,
++        )
++        self.assertIn("stale_vision_eviction", cap["features"])
++        self.assertEqual(cap["stale_vision_keep_recent"], 2)
++        self.assertEqual(cap["experts"], 10496)
++        self.assertEqual(cap["expert_slots"], 1454)
++        self.assertFalse(cap["all_cached"])
++
++    def test_capabilities_for_service_reads_stale_vision_env_and_experts(self):
++        class _DummyEng:
++            info = {
++                "kvmem": 1,
++                "kvmem_budget": 32768,
++                "experts": 10496,
++                "expert_slots": 10496,
++                "all_cached": 1,
++            }
++
++        class _DummySvc:
++            vision = object()
++            engine = _DummyEng()
++            duplex = codesign.DuplexCoordinator()
++
++            def reported_ctx(self):
++                return 65536
++
++        prev = os.environ.get("KVMEM_STALE_VISION_KEEP_RECENT")
++        try:
++            os.environ["KVMEM_STALE_VISION_KEEP_RECENT"] = "2"
++            cap = codesign.capabilities_for_service(_DummySvc())
++            self.assertIn("stale_vision_eviction", cap["features"])
++            self.assertEqual(cap["stale_vision_keep_recent"], 2)
++            self.assertEqual(cap["experts"], 10496)
++            self.assertEqual(cap["expert_slots"], 10496)
++            self.assertTrue(cap["all_cached"])
++
++            os.environ["KVMEM_STALE_VISION_KEEP_RECENT"] = "invalid"
++            cap_bad = codesign.capabilities_for_service(_DummySvc())
++            self.assertNotIn("stale_vision_eviction", cap_bad["features"])
++            self.assertEqual(cap_bad["stale_vision_keep_recent"], 0)
++        finally:
++            if prev is None:
++                os.environ.pop("KVMEM_STALE_VISION_KEEP_RECENT", None)
++            else:
++                os.environ["KVMEM_STALE_VISION_KEEP_RECENT"] = prev
++
++
+ if __name__ == "__main__":
+     unittest.main()
