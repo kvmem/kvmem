@@ -389,7 +389,7 @@
     "base_commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.16 (bb3381bd) with a 52-patch KVMem stack with shared single- and multi-slot prefill and buffered Windows PLE reads for Qwen4-35B-A3B (qwen4exp, including native KVMem + DMTP cascade drafting up to window 8, QSA indexer pool & PLE state checkpointing, RO15 read-only verify with KVMem tree-verify guard, opt-in CUDA Layerwise recall with bounded first-turn Query extraction, final-window Query reservation, optional QSA scoring, image inputs including GPU Overlay, embedded or external MTP, solo DMTP and dynamically budgeted file pins with targeted tool-return repair, fast-solo CUDA/HIP decode, fast-batch CUDA decode, and opt-in Q8_0 or NVFP4 batch MTP with a slot cap and curated draft vocabularies), Qwen3.5 MoE, Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, single-sequence Windows CUDA Q4_0 KV, Tier-2 attend_batch, dSpark with BF16 and Q8_0 projections), unified symmetric auto keep bands, SoloHold/tool-refresh, WDDM headroom and mapped-expert prefill policy, --kvmem-plan-budget, native Qwen4 NVFP4-G16 KV on CUDA SM80+, managed Qwen4 DFlash2 on CUDA Q8_0 with native batched verification, adaptive draft widths, buffered PLE verification, optional high-occupancy probes and compact-slot CUDA graphs, KVMem Terminal frontend, opt-in CUDA SM80+ Qwen4 SealKV (sk4v4/sk4v2) native and Layerwise KV compression with bundled CUDA headers and single-stream text serving, and eager fixed-budget KVMem KV mapping by default on single-slot Windows HIP; configurable Legacy tool-tail replay after refresh; automatic Legacy tool packs and expert reuse on eligible CUDA requests with opt-in parity diagnostics; bounded Legacy mandatory media pages with nearby-image retention for multi-turn vision sessions; true greedy sampling filter omission on temperature<=0; and Skydive-mode full-duplex Co-Design v2 serving hooks; and incremental CUDA VMM elastic vision overlay resizing with --no-warmup and header-only GGUF VRAM estimation; and native KvmemSessions snapshot pinning (kv_pin=1) with bounded pin quota and atomic same-owner replacement.",
-    "patched_tree": "41b3641b237219cbe5f83525a00e14f405485ec0",
+    "patched_tree": "65bb37ea85f6eb3e1f52256c8ab0cb29676e2084",
     "patches": [
       {
         "id": "kvmem-core",
@@ -553,7 +553,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -641,7 +641,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",
@@ -974,6 +974,20 @@
         "after_tree": "41b3641b237219cbe5f83525a00e14f405485ec0",
         "source": "Preserve a proven history checkpoint before Qwen4's transient trailing effort turn for user and tool continuations.",
         "track": "B"
+      },
+      {
+        "id": "inplace-view-and-checkpoint-reuse",
+        "path": "backends/patches/polystrata-poly16-inplace-view-and-checkpoint-reuse.patch",
+        "sha256": "e87fdbf7db6c9461d8763292499017d45884dbbffc07278f8916d3a90b045cc0",
+        "requires": [
+          "kvmem-core",
+          "qwen4-sealkv",
+          "legacy-nearby-media",
+          "native-kv-pin",
+          "batch-budget-planning"
+        ],
+        "after_tree": "65bb37ea85f6eb3e1f52256c8ab0cb29676e2084",
+        "source": "Add three opt-in (default-off) PolyStrata in-place view and checkpoint reuse optimizations: KVMEM_INPLACE_SAME_VIEW=1 (zero-copy live GPU prefix rewind with trailing idx_pool clear, excluding layerwise/draft/SealKV), KVMEM_INPLACE_LIVE_CONTINUE=1 (in-place continuation on input-prefix checkpoint while strictly preserving pinned anchors), and KVMEM_SKIP_CLOSE_END_CP=1 (skip redundant end-of-prefill checkpoint within 64 tokens, preserving kv_pin/prefill-only/query-replayed/tool-refresh turns), with C++ unit tests."
       }
     ]
   }
