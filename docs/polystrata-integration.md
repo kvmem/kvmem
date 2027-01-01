@@ -1069,7 +1069,7 @@ RX 7000 `hip_archs` gfx1100/gfx1101/gfx1102/gfx1151, used unmodified) covered
 Qwen4-35B-A3B (`qwen4exp`) on a gfx1102 RX 7650 GRE (8 GB): 64K/128K/192K/256K `Q8_0`
 cold prefill and decode, a 172K single-shot prefill with correct recall, embedded MTP
 with the BELL decode switches, and 256K runs with thinking on; see the
-[gfx1102 HIP validation record](benchmarks/polystrata-poly13-hip-gfx1102-rx7650gre-20261230.md).
+[gfx1102 HIP validation record](benchmarks/polystrata-poly13-hip-gfx1102-rx7650gre-20261230.md). A local HIP `gfx1102` source build of `v0.2.20-poly.16` on the same RX 7650 GRE (8 GB), including the Windows build recipe, a same-condition comparison against the released `poly.13` package (+16.4% thinking-off / +9.8% high-reasoning decode at 256K `Q8_0`), and storage profiling, is in the [poly.16 gfx1102 validation record](benchmarks/polystrata-poly16-hip-gfx1102-rx7650gre-20270101.md) ([中文版](benchmarks/polystrata-poly16-hip-gfx1102-rx7650gre-20270101.zh-CN.md)).
 
 For dSpark on Windows CUDA or HIP, select **MTP** and a matching dSpark GGUF in the
 console, or launch the native worker with `--kvmem-mtp --draft-model FILE
