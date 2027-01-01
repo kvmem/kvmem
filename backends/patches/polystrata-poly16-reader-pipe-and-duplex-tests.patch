@@ -1,0 +1,199 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index e3e36a0323744d70d2635486c335cd9ef1d3fadb..3db3608931651dbd0e53f287d1d778d22eb7bfd9 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6332,14 +6332,8 @@ class Vision:
+                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                           env=env, cwd=self.dir)
+         strays: list[str] = []
+-        try:
+-            line = self._await_ready(VISION_READY_S, strays)
+-        except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
+-            self.proc, self.stopped = None, True
+-            if VISION_READY_S:
+-                raise RuntimeError(vision_start_error("", log, waited=VISION_READY_S, strays=strays, since=since)) from None
+-            raise RuntimeError(str(e)) from None
+-        if not line.startswith("READY"):
++        line = self._await_ready(VISION_READY_S, strays)
++        if not line or not line.startswith("READY"):
+             proc, self.proc = self.proc, None
+             self.stopped = True
+             code = proc.poll() if hasattr(proc, "poll") else None   # an encoder that died by itself has its status already
+@@ -6348,10 +6342,12 @@ class Vision:
+                 proc.wait(timeout=5)
+             except (OSError, subprocess.TimeoutExpired):
+                 pass
+-            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+-                if stream is not None:
+-                    with contextlib.suppress(OSError, ValueError):
+-                        stream.close()
++            # The READY reader owns stdout until success. Closing it here can
++            # block behind readline while a descendant holds the write end.
++            with contextlib.suppress(OSError, ValueError):
++                proc.stdin.close()
++            if line is None:
++                raise RuntimeError(vision_start_error("", log, waited=VISION_READY_S, strays=strays, since=since))
+             if code is None:
+                 code = getattr(proc, "returncode", None)
+             diag_text = line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)
+@@ -6386,13 +6382,13 @@ class Vision:
+     #: lines kept from a reader's output before its answer (and written to the log): enough to see what it said, not a flood
+     STRAY_KEEP = 20
+ 
+-    def _await_ready(self, timeout: float | None, strays: list) -> str:
++    def _await_ready(self, timeout: float | None, strays: list) -> str | None:
+         """The reader's answer to its start: "READY ..." or "ERR ..." (what strata-vision prints on stdout; everything else it says goes to stderr),
+         or "" when it has ended.  Any other line on stdout is a stray line - a debugger a crashing reader started, a library's banner - and is not an
+         answer: it is kept in `strays` (the last STRAY_KEEP), written to the log, and the wait goes on.  A reader that is only printing is never killed.
+-        The wait has ONE deadline of `timeout` s (None: for ever); on it the reader is killed and the read raises RuntimeError, as `_readline` does.  A
+-        reader whose process has ended while a debugger or a child still holds its pipe open counts as ended after READY_GRACE_S.  The thread that
+-        reads stops at the answer, so the encode answers that follow are never taken by it."""
++        Return None at the startup deadline so the caller can stop and reap the reader.
++        An exited process counts as ended after READY_GRACE_S even if its child holds the pipe open.
++        Only READY hands the output pipe to the encoder."""
+         proc = self.proc
+         got: queue.Queue = queue.Queue()
+ 
+@@ -6402,8 +6398,12 @@ class Vision:
+                     line = proc.stdout.readline()
+                 except (OSError, ValueError):           # killed under the read
+                     line = ""
++                failed = not line or line.startswith("ERR") or proc.stdin.closed
++                if failed:
++                    with contextlib.suppress(OSError, ValueError):
++                        proc.stdout.close()
+                 got.put(line)
+-                if not line or line.startswith(("READY", "ERR")):
++                if failed or line.startswith("READY"):
+                     return
+ 
+         threading.Thread(target=read, daemon=True).start()
+@@ -6413,22 +6413,20 @@ class Vision:
+         while True:
+             now = time.monotonic()
+             if deadline is not None and now >= deadline:
+-                try:
+-                    proc.kill()
+-                except OSError:
+-                    pass
+-                raise RuntimeError(f"the vision encoder did not start: it said nothing for {timeout:.0f} s")
++                return None
+             try:
+                 line = got.get(timeout=0.25 if deadline is None else max(0.01, min(0.25, deadline - now)))
+             except queue.Empty:
+-                code = proc.poll() if hasattr(proc, "poll") else None
+-                if code is not None:
+-                    ended_at = now if ended_at is None else ended_at
+-                    if now - ended_at >= self.READY_GRACE_S:
+-                        return ""
+-                continue
+-            if not line or line.startswith(("READY", "ERR")):
++                line = None
++            if line is not None and (not line or line.startswith(("READY", "ERR"))):
+                 return line
++            # A debugger can keep writing after the reader exits.
++            if hasattr(proc, "poll") and proc.poll() is not None:
++                ended_at = now if ended_at is None else ended_at
++                if now - ended_at >= self.READY_GRACE_S:
++                    return ""
++            if line is None:
++                continue
+             stray = line.strip()
+             if stray:
+                 strays.append(stray[:300])
+diff --git a/terminal/serve/test_codesign.py b/terminal/serve/test_codesign.py
+index e679ee5e855b4bbe258515d8c4d94c6590cac96f..00af3c119506c1f7239bf32a168bf505828a3c4e 100644
+--- a/terminal/serve/test_codesign.py
++++ b/terminal/serve/test_codesign.py
+@@ -859,9 +859,11 @@ class DuplexServerHttpTests(unittest.TestCase):
+         eng.next_gate = first_gate
+         eng.enter_hook = lambda info: (order_lock.acquire(), order.append(info["owner"]), order_lock.release())
+ 
++        statuses = []
++
+         def send(body):
+             s, _, _ = _http_req(host, port, "POST", "/v1/chat/completions", body)
+-            self.assertEqual(s, 200)
++            statuses.append(s)
+ 
+         t1 = threading.Thread(
+             target=send,
+@@ -895,8 +897,11 @@ class DuplexServerHttpTests(unittest.TestCase):
+         first_gate.set()
+         for t in (t1, t_ext, t_fast):
+             t.join(timeout=10.0)
++        self.assertEqual(statuses, [200, 200, 200])
+         self.assertEqual(order, ["h", "fast", "ext"])
+-        self.assertEqual(svc.real_requests_pending, 0)
++        # The client can finish reading before the handler leaves its request contexts.
++        with svc.pin_idle_cond:
++            self.assertTrue(svc.pin_idle_cond.wait_for(lambda: svc.real_requests_pending == 0, timeout=5.0))
+         self.assertFalse(svc.pin_preempt.is_set())
+         self.assertFalse(svc.duplex.bg_preempt.is_set())
+ 
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index d1d35d8979ea824039ae5d9f288999349a5c2417..2a4516a70b2e3fc71119c5764caceb835ecc7917 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -7861,7 +7861,8 @@ class UntimedReads(unittest.TestCase):
+     def test_vision_ready_read_times_out(self):
+         import serve.server as server
+         silent = self.Silent()
+-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: None)
++        proc = SimpleNamespace(stdin=io.StringIO(), stdout=mock.Mock(readline=silent.readline),
++                               kill=silent.kill, wait=mock.Mock(), poll=lambda: None)
+         v = server.Vision.__new__(server.Vision)
+         v.spawn = (["strata-vision"], None, None)
+         v.dir = Path(tempfile.mkdtemp(prefix="strata-vision-test-"))
+@@ -7871,6 +7872,8 @@ class UntimedReads(unittest.TestCase):
+                     v._start()
+             self.assertIn("did not start", str(cm.exception))
+             self.assertTrue(silent.killed)
++            self.assertTrue(proc.stdin.closed)
++            proc.wait.assert_called_once()
+             self.assertFalse(v.alive())
+         finally:
+             shutil_rmtree(v.dir)
+diff --git a/terminal/serve/test_vision_ready_pipe.py b/terminal/serve/test_vision_ready_pipe.py
+index dd34491274fb103f39847c9e463b61f92b1036d5..23fd97b531515a361828570d7ef5fa45c8b7b35e 100644
+--- a/terminal/serve/test_vision_ready_pipe.py
++++ b/terminal/serve/test_vision_ready_pipe.py
+@@ -130,6 +130,7 @@ class ReadyPipe(unittest.TestCase):
+         text = str(error)
+         self.assertIn("ERR cannot load the vision encoder", text)
+         self.assertIn("[New LWP 5]", text)
++        self.assertTrue(self.procs[-1].stdout.closed)
+ 
+     def test_a_reader_that_only_prints_is_ended_at_the_deadline_with_its_lines_in_the_message(self):
+         v = self.reader("""
+@@ -157,8 +158,22 @@ class ReadyPipe(unittest.TestCase):
+             error, _, took = self.start(v)
+         self.assertIsNotNone(error)
+         self.assertIn("exit code 3", str(error))
++        self.assertTrue(self.procs[-1].stdin.closed)
+         self.assertLess(took, 4.5, "the pipe's end (5 s) is not waited for: the process's end is what counts")
+ 
++    def test_output_from_a_child_does_not_extend_the_grace(self):
++        v = self.reader("""
++            child = "import time\\nfor _ in range(60):\\n print('debugger')\\n time.sleep(0.05)"
++            # The child outlives the test reader. Keep its cwd outside the temporary directory on Windows.
++            subprocess.Popen([sys.executable, "-u", "-c", child], stdout=sys.stdout, cwd=sys.prefix)
++            os._exit(4)
++        """)
++        with mock.patch.object(server.Vision, "READY_GRACE_S", 0.5):
++            error, said, took = self.start(v)
++        self.assertIn("debugger", said)
++        self.assertIn("exit code 4", str(error))
++        self.assertLess(took, 2.5)
++
+     def test_a_silent_reader_that_dies_is_the_same_as_before(self):
+         v = self.reader("""
+             sys.exit(7)
+@@ -166,6 +181,7 @@ class ReadyPipe(unittest.TestCase):
+         error, _, _ = self.start(v)
+         self.assertIn("exit code 7", str(error))
+         self.assertIn("without saying anything", str(error))
++        self.assertTrue(self.procs[-1].stdout.closed)
+ 
+     def test_the_cause_in_a_stray_line_is_named(self):
+         v = self.reader("""
