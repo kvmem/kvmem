@@ -109,4 +109,4 @@ private:
 // Rejects media that the configured projector/build does not support.
 std::string kvmem_parse_media_messages(const std::string & body, bool allow_images, bool allow_video,
                                       std::vector<std::vector<uint8_t>> & files);
-const char * kvmem_vision_media_marker();
+std::string kvmem_vision_media_marker();

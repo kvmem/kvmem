@@ -1,0 +1,55 @@
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cuh b/ggml/src/ggml-cuda/gated_delta_net.cuh
+index ea53937..9a2dd7e 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cuh
++++ b/ggml/src/ggml-cuda/gated_delta_net.cuh
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "common-reduce.cuh"
+ #include "ggml.h"
+ 
+ template <int rows, int width>
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6c334c4..48c9466 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1514,7 +1514,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
+     return process_mtmd_prompt(mctx, prompt, files, init_opt);
+ }
+ 
+-void oaicompat_chat_process_media(json & body, const server_chat_params & opt,
++std::string oaicompat_chat_process_media(json & body, const server_chat_params & opt,
+                                  std::vector<raw_buffer> & out_files, bool allow_media_marker_parts) {
+     // get input files
+     if (!body.contains("messages")) {
+@@ -1551,6 +1551,7 @@ void oaicompat_chat_process_media(json & body, const server_chat_params & opt,
+         oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
+     }
+ 
++    return media_marker;
+ }
+ 
+ // used by /chat/completions endpoint
+@@ -1622,7 +1623,7 @@ json oaicompat_chat_params_parse(
+         json_schema["type"] = "object";
+     }
+ 
+-    oaicompat_chat_process_media(body, opt, out_files, allow_media_marker_parts);
++    const std::string media_marker = oaicompat_chat_process_media(body, opt, out_files, allow_media_marker_parts);
+     json & messages = body.at("messages");
+ 
+     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 748c5f1..25f237c 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -397,8 +397,8 @@ struct server_chat_params {
+ json oaicompat_completion_params_parse(const json & body);
+ 
+ // used by /chat/completions endpoint
+-void oaicompat_chat_process_media(json & body, const server_chat_params & opt,
+-                                 std::vector<raw_buffer> & out_files);
++std::string oaicompat_chat_process_media(json & body, const server_chat_params & opt,
++                                 std::vector<raw_buffer> & out_files, bool allow_media_marker_parts = false);
+ 
+ json oaicompat_chat_params_parse(
+     const llama_vocab * vocab,

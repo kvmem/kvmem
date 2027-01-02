@@ -329,19 +329,43 @@ struct kvmem_gpu_state {
 };
 
 namespace {
-Stage & stage() { return kvmem_current_execution().gpu->staging; }
-MeanKAcc & mean_k() { return kvmem_current_execution().gpu->mean; }
+int g_target_device = -1;
+void select_execution_device() {
+    auto & state = *kvmem_current_execution().gpu;
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+        return;
+    }
+    if (g_target_device >= 0) {
+        state.device = g_target_device;
+        if (current != g_target_device) {
+            (void) cudaSetDevice(g_target_device);
+        }
+        return;
+    }
+    if (state.device < 0) {
+        state.device = current;
+        return;
+    }
+    if (current != state.device) {
+        (void) cudaSetDevice(state.device);
+    }
+}
+Stage & stage() { select_execution_device(); return kvmem_current_execution().gpu->staging; }
+MeanKAcc & mean_k() { select_execution_device(); return kvmem_current_execution().gpu->mean; }
 cudaStream_t execution_stream() {
     auto & state = *kvmem_current_execution().gpu;
+    select_execution_device();
     if (!state.stream) {
-        if (!cuda_ok(cudaGetDevice(&state.device), "get device") ||
-            !cuda_ok(cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking), "create stream")) {
+        if (!cuda_ok(cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking), "create stream")) {
             throw std::runtime_error("KVMem transfer stream initialization failed");
         }
     }
     return state.stream;
 }
 }
+
+void kvmem_stagein_bind_device(int device) { g_target_device = device; }
 
 kvmem_gpu_state * kvmem_gpu_state_create() { return new kvmem_gpu_state; }
 void kvmem_gpu_state_free(kvmem_gpu_state * state) {

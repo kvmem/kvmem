@@ -11,6 +11,10 @@
 
 struct kvmem_gpu_state;
 kvmem_gpu_state * kvmem_gpu_state_create();
+// Pin the CUDA device that owns the target KV cache. Draft/vision models may
+// live on another GPU and leave their device current; stagein/stageout must
+// always run on the target's device. <0 clears the binding.
+void kvmem_stagein_bind_device(int device);
 // The owning execution state must be active while destroying GPU scratch.
 void kvmem_gpu_state_free(kvmem_gpu_state * state);
 

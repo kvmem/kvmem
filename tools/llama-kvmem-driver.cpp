@@ -1870,7 +1870,7 @@ std::vector<kvmem::GraphMessageSpan> llama_driver_graph_messages(const LlamaEngi
     std::vector<size_t> boundaries;
     size_t base=0;
     for(const auto& part:formatted.prompt.parts) {
-        if(!part.is_input) for(size_t at=part.text.find(marker);at!=std::string::npos;
+        if(!part.is_input()) for(size_t at=part.text.find(marker);at!=std::string::npos;
             at=part.text.find(marker,at+marker.size())) boundaries.push_back(base+at);
         base+=part.text.size();
     }

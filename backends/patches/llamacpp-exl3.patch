@@ -1,8 +1,8 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 085f0c3ad..ef3b97439 100644
+index e6620167..579826ad 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -1572,6 +1572,13 @@ extern "C" {
+@@ -1620,6 +1620,13 @@ extern "C" {
      // s16 F16 [K/16], pre F32 [K], post F32 [N]; the gathers pin I32 [K] and pout I32 [N] may be NULL
      // desc: rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, nparts, parts... (kind 0: none, 1: blockwise Hadamard, 2: whole-slice Hadamard)
  #define GGML_TRELLIS_MAX_PARTS 8
@@ -17,10 +17,10 @@ index 085f0c3ad..ef3b97439 100644
              struct ggml_context * ctx,
              struct ggml_tensor  * w,
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index e772864a2..512ac8a18 100644
+index 15e8f48c..f14a880d 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -468,7 +468,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -476,7 +476,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                  // trellis fork: src1 is x (F32) or ids (I32); an embedding's row side must be unrotated
                  const bool rows = op->op == GGML_OP_TRELLIS_GET_ROWS;
                  const int32_t * desc = (const int32_t *) op->op_params;
@@ -30,7 +30,7 @@ index e772864a2..512ac8a18 100644
                  if (!ggml_is_trellis_type(src0->type) || !src1_ok || desc[6] < 0 || desc[6] > GGML_TRELLIS_MAX_PARTS ||
                      !ggml_trellis_desc_supported(src0->ne[0], src0->ne[1], desc, 7 + desc[6])) {
 diff --git a/ggml/src/ggml-cpu/trellis.cpp b/ggml/src/ggml-cpu/trellis.cpp
-index 67a430ff6..69f9b2840 100644
+index 67a430ff..69f9b284 100644
 --- a/ggml/src/ggml-cpu/trellis.cpp
 +++ b/ggml/src/ggml-cpu/trellis.cpp
 @@ -4,15 +4,32 @@
@@ -298,7 +298,7 @@ index 67a430ff6..69f9b2840 100644
                  const int nc = (int) std::min<int64_t>(GGML_TRELLIS_CT, T - t0);
                  const float * xs[GGML_TRELLIS_CT];
 diff --git a/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h b/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
-index 855aeb05d..afaaf87e9 100644
+index 855aeb05..afaaf87e 100644
 --- a/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
 +++ b/ggml/src/ggml-cuda/libtrellis/include/libtrellis.h
 @@ -27,9 +27,15 @@
@@ -337,7 +337,7 @@ index 855aeb05d..afaaf87e9 100644
  // ---- rotations (fp32, in place allowed: y == x with equal strides) ------------------------------------------------
  
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/common.cuh b/ggml/src/ggml-cuda/libtrellis/src/common.cuh
-index bf2fd4ec6..0b357748d 100644
+index bf2fd4ec..0b357748 100644
 --- a/ggml/src/ggml-cuda/libtrellis/src/common.cuh
 +++ b/ggml/src/ggml-cuda/libtrellis/src/common.cuh
 @@ -69,52 +69,97 @@ __device__ __forceinline__ void anchors(const uint32_t (&w)[2 * Plan<K>::ANCH],
@@ -548,7 +548,7 @@ index bf2fd4ec6..0b357748d 100644
  }
  
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/decode.cu b/ggml/src/ggml-cuda/libtrellis/src/decode.cu
-index 077e4ca0e..d00242c91 100644
+index 077e4ca0..d00242c9 100644
 --- a/ggml/src/ggml-cuda/libtrellis/src/decode.cu
 +++ b/ggml/src/ggml-cuda/libtrellis/src/decode.cu
 @@ -26,8 +26,8 @@ constexpr int DSTRIDE = 132;  // floats per staged row (128 + 4)
@@ -613,7 +613,7 @@ index 077e4ca0e..d00242c91 100644
          snprintf(msg, sizeof(msg), "%s: codes must be 16-byte aligned", fn);
          return fail(TQ_E_ARG, msg);
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/gemm.cu b/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
-index 5d5f9aaf9..509e67422 100644
+index 5d5f9aaf..509e6742 100644
 --- a/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
 +++ b/ggml/src/ggml-cuda/libtrellis/src/gemm.cu
 @@ -152,6 +152,11 @@ struct Pf {
@@ -734,7 +734,7 @@ index 5d5f9aaf9..509e67422 100644
      a.post = post, a.had = (flags & TQ_HAD128_OUT) ? 1 : 0;
      a.out = out, a.out_type = out_type, a.out_stride = out_stride;
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/gemv.cu b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
-index 5ee016304..0a7db6bc4 100644
+index 5ee01630..0a7db6bc 100644
 --- a/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
 +++ b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
 @@ -66,8 +66,32 @@ struct Args {
@@ -1052,7 +1052,7 @@ index 5ee016304..0a7db6bc4 100644
          if (e != cudaSuccess) return tq::check(e, "tq_gemv_group launch");
      }
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/host.cpp b/ggml/src/ggml-cuda/libtrellis/src/host.cpp
-index c40dbb694..0a483d138 100644
+index c40dbb69..0a483d13 100644
 --- a/ggml/src/ggml-cuda/libtrellis/src/host.cpp
 +++ b/ggml/src/ggml-cuda/libtrellis/src/host.cpp
 @@ -37,13 +37,64 @@ inline float half_to_float(uint16_t h) {
@@ -1148,7 +1148,7 @@ index c40dbb694..0a483d138 100644
 +                             n_rows, out, ld);
 +}
 diff --git a/ggml/src/ggml-cuda/libtrellis/src/runtime.cu b/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
-index b79a79fac..cd26e9fab 100644
+index b79a79fa..cd26e9fa 100644
 --- a/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
 +++ b/ggml/src/ggml-cuda/libtrellis/src/runtime.cu
 @@ -64,18 +64,20 @@ const char* tq_last_error(void) { return g_error; }
@@ -1175,7 +1175,7 @@ index b79a79fac..cd26e9fab 100644
  }
  }
 diff --git a/ggml/src/ggml-cuda/trellis.cu b/ggml/src/ggml-cuda/trellis.cu
-index 82dbce26e..0fa05d30a 100644
+index 82dbce26..0fa05d30 100644
 --- a/ggml/src/ggml-cuda/trellis.cu
 +++ b/ggml/src/ggml-cuda/trellis.cu
 @@ -68,7 +68,7 @@ static char * trellis_align256(char * p) {
@@ -1211,7 +1211,7 @@ index 82dbce26e..0fa05d30a 100644
      bool out_fused() const { return rows_kind == 1 && rows_block == 128; }  // TQ_HAD128_OUT
      // the GEMV's post: the side's when it fuses (128-point) or there is none; else applied by the output side
 diff --git a/ggml/src/ggml-trellis.cpp b/ggml/src/ggml-trellis.cpp
-index f75756edc..36b60bd1b 100644
+index f75756ed..36b60bd1 100644
 --- a/ggml/src/ggml-trellis.cpp
 +++ b/ggml/src/ggml-trellis.cpp
 @@ -223,6 +223,11 @@ bool ggml_trellis_desc_supported(int64_t K, int64_t N, const int32_t * desc, int
@@ -1311,10 +1311,10 @@ index f75756edc..36b60bd1b 100644
                  return false;
              }
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index eaec61d01..34628ae72 100644
+index 4ef6cd7b..ac759c78 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4068,7 +4068,7 @@ struct ggml_tensor * ggml_trellis_get_rows(
+@@ -4209,7 +4209,7 @@ struct ggml_tensor * ggml_trellis_get_rows(
      GGML_ASSERT(s16->type == GGML_TYPE_F16 && s16->ne[0] == w->ne[0] / 16);
      GGML_ASSERT(pre->type == GGML_TYPE_F32 && pre->ne[0] == w->ne[0]);
      GGML_ASSERT(post->type == GGML_TYPE_F32 && post->ne[0] == w->ne[1]);
@@ -1323,7 +1323,7 @@ index eaec61d01..34628ae72 100644
  
      struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], ids->ne[0]);
      ggml_set_op_params(result, desc, n_desc * sizeof(int32_t));
-@@ -4102,7 +4102,7 @@ struct ggml_tensor * ggml_trellis_get_rows_band(
+@@ -4243,7 +4243,7 @@ struct ggml_tensor * ggml_trellis_get_rows_band(
      GGML_ASSERT(s16->type == GGML_TYPE_F16 && s16->ne[0] == w->ne[0] / 16);
      GGML_ASSERT(pre->type == GGML_TYPE_F32 && pre->ne[0] == w->ne[0]);
      GGML_ASSERT(post->type == GGML_TYPE_F32 && post->ne[0] == w->ne[1]);
@@ -1333,10 +1333,10 @@ index eaec61d01..34628ae72 100644
      struct ggml_tensor * result;
      if (prev) {
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 26d1d5a4c..33aef48a6 100644
+index 32bcadcf..033849fc 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -7046,6 +7046,12 @@ class GGMLQuantizationType(IntEnum):
+@@ -7750,6 +7750,12 @@ class GGMLQuantizationType(IntEnum):
  
      Q2_0    = 42
      F8_E4M3 = 43
@@ -1346,10 +1346,10 @@ index 26d1d5a4c..33aef48a6 100644
 +    TRL4    = 47
 +    TRL5    = 48
 +    TRL6    = 49
+     PTQ1_0  = 143
  
  
- class ExpertGatingFuncType(IntEnum):
-@@ -7294,6 +7300,12 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
+@@ -8013,6 +8019,12 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
  
      GGMLQuantizationType.Q2_0:    (64, 2 + 16),
      GGMLQuantizationType.F8_E4M3: (1, 1),
@@ -1359,14 +1359,14 @@ index 26d1d5a4c..33aef48a6 100644
 +    GGMLQuantizationType.TRL4:    (16, 8),
 +    GGMLQuantizationType.TRL5:    (16, 10),
 +    GGMLQuantizationType.TRL6:    (16, 12),
+     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
  }
  
- 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index dfc2b89c1..bb7ff2496 100644
+index 34fa2292..610ee3f6 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1813,6 +1813,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+@@ -2051,6 +2051,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
          if (gf) {
              ggml_build_forward_expand(gf, res);
          }
@@ -1377,11 +1377,11 @@ index dfc2b89c1..bb7ff2496 100644
 +                               res->nb[1], res->nb[2], res->nb[3], 0);
 +            res = ggml_cont(ctx0, res);
 +        }
-         if (w_s) {
+         if (ggml_tensor * w_s = get_weight_scale(w)) {
              res = ggml_mul(ctx0, res, w_s);
          }
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index a8c5b6398..dc4088fa1 100644
+index 6c12f057..a4387d35 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -817,9 +817,12 @@ llama_model_loader::llama_model_loader(
@@ -1401,10 +1401,10 @@ index a8c5b6398..dc4088fa1 100644
      }
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 719dd0de1..919461b84 100644
+index 902c7d39..7008be02 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2597,9 +2597,23 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2626,9 +2626,23 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                      "(this tensor is used by %s)", tn.str().c_str(), ggml_op_name(op)));
          }
      }
@@ -1431,7 +1431,7 @@ index 719dd0de1..919461b84 100644
      if (t != nullptr && ggml_is_trellis_type(t->type)) {
          create_trellis_sides(ml, tn, t);
      }
-@@ -2643,9 +2657,26 @@ void llama_model_base::create_trellis_sides(llama_model_loader & ml, const LLM_T
+@@ -2718,9 +2732,26 @@ void llama_model_base::create_trellis_sides(llama_model_loader & ml, const LLM_T
      check_trellis_type(tw.post, GGML_TYPE_F32);
      check_trellis_type(tw.pin,  GGML_TYPE_I32);
      check_trellis_type(tw.pout, GGML_TYPE_I32);

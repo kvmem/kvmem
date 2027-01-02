@@ -4,6 +4,7 @@
 #include "kvmem/reasoning_loop.hpp"
 #include "../backends/llamacpp/src/llama-ext.h"
 #include "llama-kvmem-hooks.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -148,6 +149,15 @@ bool kvmem_spec_start(kvmem_spec_session & sess,
     p.speculative.draft.n_gpu_layers = opts.draft_gpu_layers >= 0 ? opts.draft_gpu_layers : opts.n_gpu_layers;
     if (!opts.draft_model.empty()) {
         p.speculative.draft.mparams.path = opts.draft_model;
+    }
+    if (!opts.draft_device.empty()) {
+        ggml_backend_load_all();
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(opts.draft_device.c_str());
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            fprintf(stderr, "kvmem_spec_start: invalid draft device %s\n", opts.draft_device.c_str());
+            return false;
+        }
+        p.speculative.draft.devices = { dev, nullptr };
     }
     p.n_gpu_layers = opts.n_gpu_layers;
     p.n_ctx = opts.n_ctx > 0 ? opts.n_ctx : (int) llama_n_ctx(ctx_tgt);

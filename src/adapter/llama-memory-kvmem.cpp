@@ -1018,6 +1018,32 @@ llama_memory_kvmem::llama_memory_kvmem(
     std::sort(layers_.begin(), layers_.end());
     layers_.erase(std::unique(layers_.begin(), layers_.end()), layers_.end());
 
+    // Pin KVMem's transfer stream to the GPU that owns the target KV cache:
+    // the draft model and the vision encoder may run on another device and
+    // leave that device current when the adapter touches CUDA.
+    {
+        int target_device = -1;
+        bool uniform = !layers_.empty();
+        for (uint32_t il : layers_) {
+            ggml_backend_dev_t dev = model.dev_layer(static_cast<int>(il));
+            ggml_backend_dev_props props{};
+            int device = -1;
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_dev_get_props(dev, &props);
+                if (props.name && std::strncmp(props.name, "CUDA", 4) == 0) {
+                    char * end = nullptr;
+                    const long parsed = std::strtol(props.name + 4, &end, 10);
+                    if (end != props.name + 4 && parsed >= 0) device = static_cast<int>(parsed);
+                }
+            }
+            if (device < 0 || (target_device >= 0 && target_device != device)) uniform = false;
+            if (device >= 0 && target_device < 0) target_device = device;
+        }
+        if (uniform && target_device >= 0) {
+            kvmem_stagein_bind_device(target_device);
+        }
+    }
+
     const kvmem_pool_plan pool = kvmem_compute_pool(
             model, params, cparams,
             ext_kv && (model.n_devices() > 1 || kvmem_tensor_multi_gpu(model)) ? ext_kv->get_size() : 0,

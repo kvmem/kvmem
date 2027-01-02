@@ -1,8 +1,8 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index dfc8c94..93187b0 100644
+index 62f4e069..86122507 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -887,11 +887,25 @@ void llama_context::sched_reserve() {
+@@ -1058,11 +1058,25 @@ void llama_context::sched_reserve() {
      int n_inputs_tg        = -1;
      int n_input_tensors_tg = -1;
  
@@ -30,7 +30,7 @@ index dfc8c94..93187b0 100644
                  model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
          if (!gf) {
              if (cparams.pipeline_parallel) {
-@@ -902,7 +916,7 @@ void llama_context::sched_reserve() {
+@@ -1073,7 +1087,7 @@ void llama_context::sched_reserve() {
                      /*.parallel   =*/ false,
                      /*.op_offload =*/ cparams.op_offload,
                  });
@@ -39,8 +39,8 @@ index dfc8c94..93187b0 100644
              }
              if (!gf) {
                  throw std::runtime_error("failed to allocate compute pp buffers");
-@@ -917,6 +931,20 @@ void llama_context::sched_reserve() {
-         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+@@ -1097,6 +1111,20 @@ void llama_context::sched_reserve() {
+         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0);
      }
  
 +    if (is_dflash_decoder) {
@@ -60,7 +60,7 @@ index dfc8c94..93187b0 100644
      // reserve with tg (token generation) graph to get the number of splits and nodes
      if (cparams.training) {
          // no tg graph for training
-@@ -948,7 +976,7 @@ void llama_context::sched_reserve() {
+@@ -1128,7 +1156,7 @@ void llama_context::sched_reserve() {
                  gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                  break;
              default:
@@ -69,7 +69,7 @@ index dfc8c94..93187b0 100644
          };
  
          if (!gf) {
-@@ -979,7 +1007,7 @@ void llama_context::sched_reserve() {
+@@ -1159,7 +1187,7 @@ void llama_context::sched_reserve() {
  
          LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
                  __func__,
@@ -78,7 +78,7 @@ index dfc8c94..93187b0 100644
                  val(n_nodes_pp, n_nodes_tg).c_str(),
                  val(n_splits_pp, n_splits_tg).c_str(),
                  val(n_inputs_pp, n_inputs_tg).c_str(),
-@@ -3211,7 +3239,7 @@ static void ubatch_prepare_reserve(
+@@ -3450,7 +3478,7 @@ static void ubatch_prepare_reserve(
  }
  
  ggml_cgraph * llama_context::graph_reserve(
@@ -87,7 +87,7 @@ index dfc8c94..93187b0 100644
      LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
      GGML_ASSERT(n_outputs >= 1);
  
-@@ -3233,6 +3261,17 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3472,6 +3500,17 @@ ggml_cgraph * llama_context::graph_reserve(
  
      llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
      llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
@@ -106,10 +106,10 @@ index dfc8c94..93187b0 100644
      ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
  
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e324c9f..a4c86c3 100644
+index 11c5e4d1..7adbdbec 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -282,7 +282,7 @@ public:
+@@ -288,7 +288,7 @@ public:
  
      // reserve a graph with a dummy ubatch of the specified size
      ggml_cgraph * graph_reserve(

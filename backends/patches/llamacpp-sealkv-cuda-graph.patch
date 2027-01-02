@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml-sealkv.h b/ggml/include/ggml-sealkv.h
-index 9861360..9c4441d 100644
+index 98613609..9c4441db 100644
 --- a/ggml/include/ggml-sealkv.h
 +++ b/ggml/include/ggml-sealkv.h
 @@ -55,6 +55,15 @@ struct ggml_sealkv_backend_ops {
@@ -41,10 +41,10 @@ index 9861360..9c4441d 100644
  GGML_API bool ggml_sealkv_forward_cuda(
          struct ggml_sealkv_ctx * ctx,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index cc35a9b..f8d2709 100644
+index 280634df..eda87629 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3271,13 +3271,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+@@ -2517,13 +2517,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
              }
          }
  
@@ -60,7 +60,7 @@ index cc35a9b..f8d2709 100644
  
          if (!use_cuda_graph) {
              break;
-@@ -5682,6 +5683,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3019,6 +3020,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      bool graph_incompatible = false;
  
  #ifdef USE_CUDA_GRAPH
@@ -68,7 +68,7 @@ index cc35a9b..f8d2709 100644
      graph_key = ggml_cuda_graph_get_key(cgraph);
  
      ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-@@ -5692,37 +5694,51 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3029,37 +3031,51 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
          const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
          if (graph_compatible) {
@@ -149,7 +149,7 @@ index cc35a9b..f8d2709 100644
              }
          } else {
 diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
-index 7b9c277..d037107 100644
+index 9ef1a3f4..fe36193b 100644
 --- a/ggml/src/ggml-cuda/graph.cuh
 +++ b/ggml/src/ggml-cuda/graph.cuh
 @@ -53,6 +53,7 @@ struct ggml_cuda_graph {
@@ -161,7 +161,7 @@ index 7b9c277..d037107 100644
      struct node_properties {
          ggml_tensor node;
 diff --git a/ggml/src/ggml-cuda/sealkv-attn.cu b/ggml/src/ggml-cuda/sealkv-attn.cu
-index 6051ec8..5de47c3 100644
+index 6051ec87..5de47c30 100644
 --- a/ggml/src/ggml-cuda/sealkv-attn.cu
 +++ b/ggml/src/ggml-cuda/sealkv-attn.cu
 @@ -124,3 +124,115 @@ void ggml_cuda_sealkv_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -281,7 +281,7 @@ index 6051ec8..5de47c3 100644
 +#endif
 +}
 diff --git a/ggml/src/ggml-cuda/sealkv-attn.cuh b/ggml/src/ggml-cuda/sealkv-attn.cuh
-index 9eb0c11..3f79e2e 100644
+index 9eb0c11e..3f79e2e6 100644
 --- a/ggml/src/ggml-cuda/sealkv-attn.cuh
 +++ b/ggml/src/ggml-cuda/sealkv-attn.cuh
 @@ -2,7 +2,29 @@
@@ -315,7 +315,7 @@ index 9eb0c11..3f79e2e 100644
 +        ggml_cuda_sealkv_graph_state & state,
 +        uint64_t *                     out_sig);
 diff --git a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
-index 3ad7ca7..a654db2 100644
+index 3ad7ca71..a654db28 100644
 --- a/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 +++ b/ggml/src/ggml-cuda/sealkv/sealkv_runtime.cu
 @@ -17,6 +17,7 @@
@@ -1007,7 +1007,7 @@ index 3ad7ca7..a654db2 100644
      };
      return &ops;
 diff --git a/ggml/src/ggml-sealkv.c b/ggml/src/ggml-sealkv.c
-index c760d22..a4174f4 100644
+index c760d229..a4174f44 100644
 --- a/ggml/src/ggml-sealkv.c
 +++ b/ggml/src/ggml-sealkv.c
 @@ -211,6 +211,26 @@ void ggml_flash_attn_ext_set_sealkv(
