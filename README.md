@@ -241,6 +241,7 @@ Building only PolyStrata on Linux? Follow the [CUDA build and API smoke test](do
 | AMD Radiance | [Integration](docs/radiance-integration.md) · [Comparisons](docs/radiance/PERFORMANCE-COMPARISON.md) · [Overhead](docs/radiance-execution-overhead-20261107.md) |
 | KV Memory Design | [Architecture](docs/architecture.md) · [Graph recall](docs/graph-recall.md) · [RAM / SSD tiering](docs/active-kv-tiering.md) · [Contract](docs/memory-backend-contract.md) |
 | Validation & Data | [Workflow](docs/multi-backend-repository.md) · [Versions](backends/versions.json) · [Docker](docs/docker-image.md) · [Qwen4 256K](docs/benchmarks/polystrata-poly10-qwen4-256k-20261205.md) · [256K A/B](docs/benchmarks/kvmem-on-vs-off-256k-20261204.md) · [Records](docs/multi-backend-validation.md) · [Performance](docs/recommended-config-performance.md) · [Benchmarks](docs/benchmarks/) |
+| Community | [Basalt / Basalt-Ada Ada 16 GB port](docs/basalt-kvmem-ada.md) |
 
 ---
 
