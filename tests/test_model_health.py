@@ -24,7 +24,9 @@ def gguf(path, *, meta=None, tensor='weight', tensors=None, kind=0, offset=0, pa
     for key, value in metadata.items():
         raw += string(key)
         if isinstance(value, tuple):
-            raw += struct.pack('<IIQ', 9, 10, len(value)) + struct.pack(f'<{len(value)}Q', *value)
+            # Qwen4 converters can write signed layer IDs alongside UINT64 multipliers.
+            subtype, fmt = (5, 'i') if key == 'qwen4exp.ple.layers' else (10, 'Q')
+            raw += struct.pack('<IIQ', 9, subtype, len(value)) + struct.pack(f'<{len(value)}{fmt}', *value)
         elif isinstance(value, str):
             raw += struct.pack('<I', 8) + string(value)
         elif isinstance(value, float):
@@ -496,7 +498,9 @@ class HealthTests(unittest.TestCase):
             'general.architecture': 'qwen4exp', 'split.no': 0, 'split.count': 2,
             'split.tensors.count': len(first_names) + 1,
             'qwen4exp.embedding_length': 64, 'qwen4exp.embedding_length_per_layer_input': 32,
-            'qwen4exp.ple.layers': (1,), 'qwen4exp.ple.ngram_size': 2, 'qwen4exp.ple.heads_per_ngram': 2,
+            'qwen4exp.block_count': 2, 'qwen4exp.ple.layers': (1,), 'qwen4exp.ple.ngram_size': 2,
+            'qwen4exp.ple.heads_per_ngram': 2, 'qwen4exp.ple.conv_kernel': 4,
+            'qwen4exp.ple.eos_token_id': 0, 'qwen4exp.ple.layer_multipliers': (131, 257),
             'qwen4exp.ple.head_offsets': (0, 3), 'qwen4exp.ple.head_vocab_sizes': (3, 2), **(main or {})})
         # Unsloth's set_split.py 2 2 updates only split.no and split.count. Its standalone
         # Engrams retain 882 even when the selected model declares a different total.
@@ -579,6 +583,29 @@ class HealthTests(unittest.TestCase):
                 with self.subTest(total=total, case=case):
                     path = self.qwen4_ple_pair(table={'split.tensors.count': total}, **case)
                     self.assertFalse(self.inspect(path, 'polystrata')['can_start'])
+
+    def test_qwen4_ple_swap_checks_the_target_layer_and_hash_config(self):
+        for total in (2, 882):
+            table = {'split.tensors.count': total}
+            for key, value in (
+                ('block_count', None), ('ple.layers', (-1,)), ('ple.layers', (2,)), ('ple.layers', (0, 1)),
+                ('nextn_predict_layers', 1),  # Layer 1 would be the draft block.
+                ('ple.conv_kernel', 0), ('ple.conv_kernel', None),
+                ('ple.layer_multipliers', None), ('ple.layer_multipliers', (131,)),
+                ('ple.layer_multipliers', (131, 257, 521)), ('ple.eos_token_id', None),
+            ):
+                with self.subTest(total=total, key=key, value=value):
+                    path = self.qwen4_ple_pair(main={'qwen4exp.' + key: value}, table=table)
+                    report = self.inspect(path, 'polystrata')
+                    self.assertFalse(report['can_start'], report)
+                    self.assertEqual(report['checks'][0]['code'], 'invalid_file')
+                    self.assertIn(key.split('.')[-1], report['checks'][0]['detail'])
+
+        # A real trunk layer remains valid when an MTP block follows it.
+        path = self.qwen4_ple_pair(main={
+            'qwen4exp.block_count': 3, 'qwen4exp.nextn_predict_layers': 1,
+            'qwen4exp.ple.layer_multipliers': (131, 1 << 44)})
+        self.assertTrue(self.inspect(path, 'polystrata')['can_start'])
 
     def test_gguf_shards_missing_wrong_index_and_tensor_overlap(self):
         path=self.root/'model-00001-of-00002.gguf'; second=self.root/'model-00002-of-00002.gguf'
