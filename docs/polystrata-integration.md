@@ -215,6 +215,15 @@ avoiding mmap readahead amplification (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to 
 `--ple-mmap`, set `STRATA_POLY_AUTO_PLE_DIRECT=0`, or set `STRATA_PLE_DIRECT=0|1|auto` explicitly
 to override prefill PLE selection; direct `strata-poly` invocations keep upstream's opt-in default.
 
+For a two-shard Qwen4 GGUF, select the first shard in the console. The second
+shard can supply a different quantization of the same `per_layer_token_embd.weight`
+table. The console checks the row ranges and width against the first shard, as
+well as the PLE layer index, convolution width, end-of-sequence token ID and
+n-gram multiplier count. The PLE layer must precede any appended MTP blocks.
+A compatible table can retain its source file's tensor total. Passing these
+checks does not establish tokenizer compatibility or support for a cross-model
+adapter that injects embeddings into multiple layers.
+
 Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) support F16 and Q8_0 for KVMem.
 Qwen4 also supports native NVFP4 on NVIDIA CUDA SM80+ with Legacy or Layerwise recall.
 Select `nvfp4` in the console, pass `--kv-type nvfp4` to `tools/polystrata/server.py`

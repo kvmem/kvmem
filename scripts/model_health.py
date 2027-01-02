@@ -19,7 +19,12 @@ MAX_TENSORS = 200000
 MAX_PARTS = 128
 MAX_COMPANION_SCAN = 16
 _PLE_TENSOR = 'per_layer_token_embd.weight'
-_PLE_RANGES = {'qwen4exp.ple.head_offsets', 'qwen4exp.ple.head_vocab_sizes'}
+_PLE_ARRAY_TYPES = {
+    'qwen4exp.ple.head_offsets': (4, 10),
+    'qwen4exp.ple.head_vocab_sizes': (4, 10),
+    'qwen4exp.ple.layers': (0, 1, 2, 3, 4, 5, 10, 11),
+    'qwen4exp.ple.layer_multipliers': (4, 5, 10, 11),
+}
 FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
           'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType', 'DraftVocabFile', 'BatchMtpCap',
@@ -642,14 +647,30 @@ def _validate_qwen4_ple(meta, shape):
     width = meta.get('qwen4exp.embedding_length_per_layer_input')
     offsets = meta.get('qwen4exp.ple.head_offsets')
     sizes = meta.get('qwen4exp.ple.head_vocab_sizes')
-    if (meta.get('qwen4exp.ple.layers') != {'count': 1}
-            or type(ngram) is not int or not 2 <= ngram <= 8
+    if (type(ngram) is not int or not 2 <= ngram <= 8
             or type(heads_per_ngram) is not int or heads_per_ngram < 1
             or type(width) is not int or len(shape) != 2 or shape[0] != width
             or not isinstance(offsets, tuple) or not isinstance(sizes, tuple)
             or len(offsets) != len(sizes) or len(offsets) != (ngram - 1) * heads_per_ngram
             or len(offsets) * width != meta.get('qwen4exp.embedding_length')):
         raise Invalid('Incompatible Qwen4 PLE table or head metadata')
+    # PolyStrata indexes the trunk only. Appended MTP blocks are not PLE targets.
+    blocks = meta.get('qwen4exp.block_count')
+    draft = meta.get('qwen4exp.nextn_predict_layers', 0)
+    layers = meta.get('qwen4exp.ple.layers')
+    if type(blocks) is not int or type(draft) is not int or not 0 <= draft < blocks:
+        raise Invalid('Invalid Qwen4 block_count or nextn_predict_layers for PLE')
+    if not isinstance(layers, tuple) or len(layers) != 1 or not 0 <= layers[0] < blocks - draft:
+        raise Invalid('Qwen4 ple.layers must select one layer below block_count - nextn_predict_layers')
+    kernel = meta.get('qwen4exp.ple.conv_kernel')
+    if type(kernel) is not int or kernel < 1:
+        raise Invalid('Expected a positive Qwen4 ple.conv_kernel')
+    multipliers = meta.get('qwen4exp.ple.layer_multipliers')
+    if not isinstance(multipliers, tuple) or len(multipliers) != ngram:
+        raise Invalid('Qwen4 ple.layer_multipliers must contain one integer per n-gram position')
+    eos = meta.get('qwen4exp.ple.eos_token_id')
+    if type(eos) is not int or eos < 0:
+        raise Invalid('Expected a non-negative Qwen4 ple.eos_token_id')
     end = 0
     for offset, size in sorted(zip(offsets, sizes)):
         if not size or offset < end or offset + size > shape[1]:
@@ -819,8 +840,9 @@ class Inspection:
                 subtype, count = number('I'), number('Q')
                 if count > 2000000:
                     raise Incomplete('GGUF array exceeds inspection limit')
-                # Only materialize the two small per-head arrays (LLAMA_MAX_PLE_HEADS).
-                if key in _PLE_RANGES and subtype in (4, 10) and count <= 64:
+                # PLE layers can be signed INT32. Multipliers can require UINT64.
+                # Keep bounded metadata only, never the table or tokenizer arrays.
+                if count <= 64 and subtype in _PLE_ARRAY_TYPES.get(key, ()):
                     return tuple(number(types[subtype]) for _ in range(count))
                 if subtype in types:
                     skip(count * struct.calcsize(types[subtype]))
@@ -849,8 +871,9 @@ class Inspection:
                     raise Invalid('Expected integer GGUF metadata: ' + key)
                 keep = (key == 'tokenizer.chat_template'
                         or key.startswith(('general.', 'split.'))
-                        or key in _PLE_RANGES
-                        or key in {'qwen4exp.ple.layers', 'qwen4exp.ple.ngram_size', 'qwen4exp.ple.heads_per_ngram',
+                        or key in _PLE_ARRAY_TYPES
+                        or key in {'qwen4exp.ple.conv_kernel', 'qwen4exp.ple.eos_token_id',
+                                   'qwen4exp.ple.ngram_size', 'qwen4exp.ple.heads_per_ngram',
                                    'qwen4exp.embedding_length_per_layer_input'}
                         or key.endswith(('.block_count', '.context_length', '.expert_count',
                                          '.nextn_predict_layers', '.embedding_length'))
