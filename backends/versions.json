@@ -252,6 +252,16 @@
         "category": "kv-compress"
       },
       {
+        "id": "cann-ascend950",
+        "path": "backends/patches/llamacpp-cann-ascend950.patch",
+        "sha256": "2366be723e60e540032870a88bf493dc4a567a99c4627c8e3176f04067839375",
+        "requires": [
+          "sealkv"
+        ],
+        "after_tree": "61340674fc0eaed32b090dafb0783e1e09ca9655",
+        "source": "Use aclnnFusedInferAttentionScoreV5 when provided by CANN, retaining V2 for older toolkits where Ascend950 V1-V4 are not removed."
+      },
+      {
         "id": "sealkv-cache-rows",
         "path": "backends/patches/llamacpp-sealkv-cache-rows.patch",
         "sha256": "3aa9839a5eeb8bf0b18aa7006b2b7e00344c1b86a1d36b3d0c1ef0aec9fc51c1",
@@ -553,7 +563,7 @@
           "dynamic-pin-budget"
         ],
         "after_tree": "9c98980441cf82f55fa38fb65458cb3c680673c2",
-        "source": "Adapt Di Chai’s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
+        "source": "Adapt Di Chai\u2019s #496 final-window Query reservation for Qwen4 Layerwise with the existing Pressure policy."
       },
       {
         "id": "recall-report",
@@ -641,7 +651,7 @@
           "layerwise-prefill-graph"
         ],
         "after_tree": "fec73ace3b3404df5ffb252c59fa7495b20ab02d",
-        "source": "Adapt Di Chai’s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
+        "source": "Adapt Di Chai\u2019s #496 targeted file pin repair to the per-layer dynamic budget on external Qwen4 tool returns."
       },
       {
         "id": "managed-prefill",

@@ -267,6 +267,11 @@ void llama_memory_kvmem::set_recurrent(llama_memory_recurrent * recr) {
             recr->replay_capacity ? "replay" : "snapshots", recurrent_bytes / planes, conv_bytes / planes,
             (recurrent_bytes + conv_bytes) / planes * (planes - 1));
     if (!recr->replay_capacity) return;
+#if defined(KVMEM_CANN)
+    // CANN uses the stock recurrent backend. CUDA GDN replay descriptors are
+    // not valid CANN tensors, so leave replay disabled on this path.
+    return;
+#else
     auto replay = std::make_unique<GdnReplay>();
     struct GroupBuild {
         std::vector<ggml_cuda_gdn_replay_layer> layers;
@@ -319,6 +324,7 @@ void llama_memory_kvmem::set_recurrent(llama_memory_recurrent * recr) {
         replay->groups.push_back(std::move(group));
     }
     gdn_replay_ = std::move(replay);
+#endif
 }
 
 bool llama_memory_kvmem::gdn_replay_enabled() const {
@@ -330,6 +336,11 @@ bool llama_memory_kvmem::gdn_replay_begin(llama_pos start, uint32_t width) {
 }
 
 bool llama_memory_kvmem::gdn_replay_commit(llama_context * ctx, uint32_t n_keep) {
+#if defined(KVMEM_CANN)
+    (void) ctx;
+    (void) n_keep;
+    return false;
+#else
     if (!gdn_replay_ || !recr_->replay_recording || n_keep > recr_->replay_width) return false;
     llama_synchronize(ctx);
     auto & replay = *gdn_replay_;
@@ -371,6 +382,7 @@ bool llama_memory_kvmem::gdn_replay_commit(llama_context * ctx, uint32_t n_keep)
     replay.fold_us += ggml_time_us() - started;
     replay.folds += n_keep != 0;
     return true;
+#endif
 }
 static std::atomic<uint64_t> transfer_bytes[3]{};
 static std::atomic<uint64_t> transfer_calls[3]{};
@@ -506,6 +518,13 @@ static bool kvmem_cuda_ok(cudaError_t e, const char * what) {
 }
 
 static uint8_t * kvmem_cuda_tensor_ptr(ggml_tensor * t) {
+#if defined(KVMEM_CANN)
+    // CANN device pointers are opaque to the CUDA-shaped adapter fast paths.
+    // Page movement uses the backend tensor callbacks below, which preserve
+    // the backend's ACL stream and memory semantics.
+    (void) t;
+    return nullptr;
+#else
     if (!t || !t->data) {
         return nullptr;
     }
@@ -514,6 +533,7 @@ static uint8_t * kvmem_cuda_tensor_ptr(ggml_tensor * t) {
         return nullptr;
     }
     return static_cast<uint8_t *>(t->data);
+#endif
 }
 
 static bool kvmem_d2d(uint8_t * dst, const uint8_t * src, size_t n, cudaStream_t st) {
